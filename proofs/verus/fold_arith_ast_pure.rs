@@ -50,6 +50,12 @@ pub struct Ty {
 // ids 1,2,4 are `+ - *`; 5 is `/` with bash's zero-divisor abort; 3 is
 // unary minus. A shape outside the model refuses (None), which is exactly
 // how the shipped table treats the arms it does not fold.
+// bash's i64 floor is `i64::MIN`; the shipped table excludes it explicitly
+// because `MIN / -1` overflows i64 (and `MIN % -1` traps in C).
+pub open spec fn min_i64() -> int {
+    -9223372036854775808
+}
+
 pub open spec fn fold_bin_op(op: Str, a: int, b: int) -> Option<int> {
     if op.id == 1 {
         Some(a + b)
@@ -58,10 +64,29 @@ pub open spec fn fold_bin_op(op: Str, a: int, b: int) -> Option<int> {
     } else if op.id == 4 {
         Some(a * b)
     } else if op.id == 5 {
-        if b == 0 {
+        // `/`: zero divisor AND `MIN / -1` both abort in bash — refuse.
+        if b == 0 || (a == min_i64() && b == -1) {
             None
         } else {
             Some(a / b)
+        }
+    } else if op.id == 6 {
+        // `%`: REFUSAL-ONLY model. The accepted value is out of scope (int
+        // `%` semantics are not bash's truncating mod), but the two abort
+        // guards are the shipped ones, so mod-by-zero is refused by name.
+        if b == 0 || (a == min_i64() && b == -1) {
+            None
+        } else {
+            None
+        }
+    } else if op.id == 8 {
+        // `**`: REFUSAL-ONLY model. A negative exponent is a bash runtime
+        // error (shipped guard `b >= 0`); the accepted repeated-squaring
+        // value stays out of this model (see VERUS.md §(b).4).
+        if b < 0 {
+            None
+        } else {
+            None
         }
     } else {
         None
@@ -332,6 +357,61 @@ proof fn pin_div_zero_refuses()
         op: div(),
         lhs: Box::new(Ast::Num(1)),
         rhs: Box::new(Ast::Num(0)),
+    }),
+{
+    reveal_with_fuel(fold_arith_ast, 8);
+}
+
+// `MIN / -1` overflows i64: the shape survives (the shipped guard's
+// second refusal arm).
+proof fn pin_min_by_neg_one_refuses()
+    ensures fold_arith_ast(Ast::Bin {
+        op: div(),
+        lhs: Box::new(Ast::Num(min_i64())),
+        rhs: Box::new(Ast::Num(-1)),
+    }) == (Ast::Bin {
+        op: div(),
+        lhs: Box::new(Ast::Num(min_i64())),
+        rhs: Box::new(Ast::Num(-1)),
+    }),
+{
+    reveal_with_fuel(fold_arith_ast, 8);
+}
+
+// `1 % 0` is a bash runtime error: refused by name (the mod arm is
+// refusal-only in this model).
+pub open spec fn rem_() -> Str {
+    Str { id: 6 }
+}
+proof fn pin_mod_by_zero_refuses()
+    ensures fold_arith_ast(Ast::Bin {
+        op: rem_(),
+        lhs: Box::new(Ast::Num(7)),
+        rhs: Box::new(Ast::Num(0)),
+    }) == (Ast::Bin {
+        op: rem_(),
+        lhs: Box::new(Ast::Num(7)),
+        rhs: Box::new(Ast::Num(0)),
+    }),
+{
+    reveal_with_fuel(fold_arith_ast, 8);
+}
+
+// A NEGATIVE exponent is a bash runtime error (shipped guard `b >= 0`):
+// the shape survives. The accepted repeated-squaring value is not modelled
+// here (the arm is refusal-only), so this pin is the refusal half only.
+pub open spec fn pow_op() -> Str {
+    Str { id: 8 }
+}
+proof fn pin_negative_exponent_refuses()
+    ensures fold_arith_ast(Ast::Bin {
+        op: pow_op(),
+        lhs: Box::new(Ast::Num(2)),
+        rhs: Box::new(Ast::Num(-3)),
+    }) == (Ast::Bin {
+        op: pow_op(),
+        lhs: Box::new(Ast::Num(2)),
+        rhs: Box::new(Ast::Num(-3)),
     }),
 {
     reveal_with_fuel(fold_arith_ast, 8);
