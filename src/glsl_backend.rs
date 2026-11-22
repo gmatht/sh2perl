@@ -72,6 +72,11 @@ pub struct Render {
     depth: usize,
     types: BTreeMap<String, IrType>,
     vars: BTreeSet<String>,   // scalar vars (int or ivec2 by A2 verdict)
+    // Variables READ anywhere (never populated by assignment targets).
+    // A non-numeric target outside this set receives a value no code can
+    // observe, so its numeric→string conversion can be dropped instead of
+    // emitting `cat(itos(x), ivec2(0,0))` without the string runtime.
+    read_vars: BTreeSet<String>,
     arith_vars: BTreeSet<String>, // vars used in arithmetic → forced Int
     arrays: BTreeSet<String>, // indexed arrays
     arith_assigned: BTreeSet<String>, // vars assigned from $((...)) → Num in GLSL
@@ -961,6 +966,7 @@ impl Default for Render {
             depth: 0,
             types: BTreeMap::new(),
             vars: BTreeSet::new(),
+            read_vars: BTreeSet::new(),
             arith_vars: BTreeSet::new(),
             arrays: BTreeSet::new(),
             arith_assigned: BTreeSet::new(),
@@ -1590,9 +1596,11 @@ impl Render {
                 if n == "uv_x" || n == "uv_y" {
                     self.reads_uv = true;
                 }
+                self.read_vars.insert(n.clone());
                 self.vars.insert(n.clone());
             }
             IrExpr::Index { var, key } => {
+                self.read_vars.insert(var.clone());
                 self.arrays.insert(var.clone());
                 self.collect_expr(key);
             }
@@ -3335,6 +3343,19 @@ impl Render {
                     }
                 }
                 for t in targets {
+                    // Dead numeric→string conversion (the stage-binding
+                    // blocker): a non-numeric target that nothing reads was
+                    // lowering to `cat(itos(x), ivec2(0, 0))`, which needs
+                    // the string runtime the shader never emits — so the
+                    // stage text did not compile. The value is unobservable,
+                    // so drop the store rather than pull in cat/itos/s_tab
+                    // (which would also make the shader rename-sensitive).
+                    if t.indices.is_empty()
+                        && !self.is_num(&t.var)
+                        && !self.read_vars.contains(&t.var)
+                    {
+                        continue;
+                    }
                     if t.indices.is_empty() {
                         let v = self.ident(&t.var);
                         // a float var assigned from a float var (`vp_x=$wx`
@@ -3376,6 +3397,9 @@ impl Render {
                 if let Some(i) = init {
                     let expr = i;
                     for Decl { name, .. } in vars {
+                        if !self.is_num(name) && !self.read_vars.contains(name) {
+                            continue;
+                        }
                         let v = self.ident(name);
                         let val = if self.is_num(name) {
                             self.expr_num(expr)

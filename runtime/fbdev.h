@@ -30,6 +30,7 @@
 #define FBDEV_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 /* Surface lifecycle. fb_open picks the backend:
  *   FB_BACKEND_AUTO (0) -> /dev/fb0 if present and mmap-able, else RAM
@@ -46,6 +47,30 @@ void fb_clear(uint32_t argb);
  * cos/sin pair internally. shift is the right-shift already in world
  * units (MIMEcroft's cam_shift, normally 0). */
 void fb_set_camera(double x, double y, double z, double yaw, double shift);
+
+/* The camera as the DEVICE currently has it (the cos/sin pair, not the
+ * yaw it was given). The GPU host takes the same uniforms the CPU
+ * rasterizer uses, so the two paths project identically — reading them
+ * back is what keeps a second transcription of `yaw*pi/180` out of the
+ * GPU path. */
+void fb_camera(double *x, double *y, double *z,
+               double *cos_yaw, double *sin_yaw, double *shift);
+
+/* The fragment program's switches and canvas, as set by fb_frag_flags /
+ * fb_frag_view. `0` for w/h means "the surface", which is what the CPU
+ * stage uses when nobody has resized. */
+void fb_frag_state(int *crt_on, int *corrupt_on, int *view_w, int *view_h);
+
+/* The live surface, for a GPU readback's comparison against the frame
+ * the CPU would have produced. Read-only; `w`/`h` may be NULL. */
+const uint32_t *fb_surface(int *w, int *h);
+
+/* Store one 0xAARRGGBB pixel into the surface AND (when a device is
+ * open) the real fb mapping — the same store the CPU rasterizer makes.
+ * Used by the GPU path to land a read-back frame; the alpha is forced
+ * opaque exactly as `put_px` does, so a GPU frame and a CPU frame are
+ * comparable byte for byte. */
+void fb_store_px(int x, int y, uint32_t argb);
 
 /* Batched cubes: one "x y z sx sy sz r g b tx dam" record per line of
  * `payload`. Records are drawn in order (painter's algorithm).

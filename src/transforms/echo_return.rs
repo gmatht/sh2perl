@@ -45,6 +45,34 @@
 use crate::ir::{AssignTarget, InterpPart, IrExpr, IrStmt, StrStyle};
 use std::collections::HashSet;
 
+thread_local! {
+    /// The functions whose trailing `Return(Some(v))` is a VALUE TAIL this
+    /// transform produced — it stands for the original `echo V`, so the
+    /// renderer must keep the value on stdout (a `$(f)` capture reads
+    /// stdout). Every OTHER `Return(Some(v))` is bash's status-only
+    /// `return N` (`shir.rs`: `Command::Return(w) => IrStmt::Return(..)`),
+    /// which writes `$?` and prints nothing — the two shapes are the same IR
+    /// node, so the producer has to say which one it made
+    /// (BUGS_FOUND.md 14).
+    /// `None` = the transform has not run in this pipeline run, so the
+    /// renderer cannot know which `Return(Some(v))` are value tails.
+    static VALUE_TAIL_FNS: std::cell::RefCell<Option<HashSet<String>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Record (replace) the value-tail function set for the current pipeline run.
+pub fn set_value_tail_fns(names: HashSet<String>) {
+    VALUE_TAIL_FNS.with(|s| *s.borrow_mut() = Some(names));
+}
+
+/// Read AND clear the set, so a stale one can never leak into the next render
+/// on the same thread. `None` means this program never went through the
+/// transform (e.g. a pre-transformed JSON ingress): the renderer must keep
+/// its historical reading of `Return(Some(v))` rather than guess.
+pub fn take_value_tail_fns() -> Option<HashSet<String>> {
+    VALUE_TAIL_FNS.with(|s| s.borrow_mut().take())
+}
+
 /// Per-path echo state: no value echo yet / exactly one value echo /
 /// path ended (a `return` after the echo).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -104,6 +132,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
         }
     }
     if eligible.is_empty() {
+        set_value_tail_fns(HashSet::new());
         return false;
     }
     // Pass 2 — body rewrite: value echoes → Return(Some(value)), the
@@ -145,6 +174,10 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     // `echo`/external pattern is left exactly as-is.
     let mut seq = 0usize;
     c |= hoist_case_pattern_captures(stmts, &eligible, &mut seq);
+    // Every eligible function's body tail is now a value `Return(Some(v))`
+    // standing for its original `echo V`. Publish that set for the renderer
+    // (see VALUE_TAIL_FNS).
+    set_value_tail_fns(eligible);
     c
 }
 

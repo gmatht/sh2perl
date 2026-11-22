@@ -1,14 +1,19 @@
-/* fb_gpu.h — Phase 2 GPU raster + present path (Vulkan swapchain, live no-readback).
+/* fb_gpu.h — the GPU draw/present path, and the emitted `_sh_gpu_*` split.
  *
- * Scaffold/contract:
- * - Live path renders to an acquired swapchain image and presents directly
- *   (no host readback/copy on present). --first-frame/dump and
- *   SH2_FB_GPU_PROVE=compare use a separate on-demand readback path.
- * - Refuse > guess: init/capability/surface/swapchain/SPIR-V/dispatch failure
- *   => unavailable with a clear reason and CPU fallback; never claim success.
- * - Project overrides win: SH2_FB_CPU_ONLY=1 or SH2_FB_GPU=0 disables GPU.
- * - Nvidia preferred when enumerating; mixed ICDs tolerated; honors
- *   VK_ICD_FILENAMES/VK_DRIVER_FILES for diagnosis. Lavapipe correctness-only.
+ * What this is now: the generated C calls `_sh_gpu_blocks` at an accepted
+ * draw site and `_sh_gpu_flush` before anything observes a frame. The
+ * payload is drawn offscreen by the Rust host (`bash-o4/src/fb_gpu_ffi.rs`,
+ * reached by dlopen — the generated program is a separate executable) and
+ * read back; no swapchain/WSI is required, so headless is the normal case.
+ *
+ * - Refuse > guess: host/symbol/device/open/draw/readback failure => a
+ *   stable reason string, a `refused:` log line and a printed
+ *   `fb_gpu: REFUSED: <reason>`, and the CPU frame. Never claim success.
+ * - Dispatch is OPT-IN: SH2_FB_GPU=1. Unset and =0 are distinct refusals.
+ * - The parity gate (default) compares the read-back frame with the CPU
+ *   frame for the same payloads and keeps the CPU frame on a mismatch;
+ *   SH2_FB_GPU_PROVE=raw opts into the GPU-authoritative frame.
+ * - Honors VK_ICD_FILENAMES/VK_DRIVER_FILES; lavapipe correctness-only.
  */
 #ifndef FB_GPU_H
 #define FB_GPU_H
@@ -55,5 +60,44 @@ void fb_gpu_log_counters(void);
 
 /* Shutdown/release GPU resources (idempotent). */
 void fb_gpu_shutdown(void);
+
+/* ── P3/P4: the emitted host split ───────────────────────────────────
+ *
+ * The C backend wraps an ACCEPTED draw site as
+ *
+ *     if (!_sh_gpu_blocks(payload)) { fb_blocks(payload); }
+ *
+ * so the CPU draw is ALWAYS emitted and runs exactly when the GPU path
+ * declines the site. `_sh_gpu_flush()` is emitted before fb_present /
+ * fb_dump_ppm: it reads the GPU frame back and reconciles it with the
+ * device surface, and on any failure replays the queued payloads
+ * through `fb_blocks` so the frame still exists.
+ *
+ * Both return 1 only when the GPU really did the work. 0 means "the
+ * CPU owns this", never a silent success — a dispatch that did not
+ * happen is never counted as one.
+ */
+int _sh_gpu_blocks(const char *payload);
+int _sh_gpu_flush(void);
+
+/* The generated-stage split (C2+C3): the compiler embedded the pair's
+ * SPIR-V at build time and emits this call before the flush. The pair
+ * draws INTO the frame (colour is loaded, not cleared) and joins the
+ * parity gate: the flush compares the readback against the replayed
+ * world plus the stage reference the compiler derived, and presents the
+ * GPU pixels only when that comparison is exact. A frame that differs
+ * keeps the CPU pixels, with a reason. Returns 1 only when the pair
+ * really rendered. */
+int _sh_gpu_stages(const unsigned char *vspv, unsigned long vlen,
+                   const unsigned char *fspv, unsigned long flen);
+
+/* The CPU implementation of that split, emitted immediately beside it.
+ * `stage_ref` evaluates the SAME bound stage functions the SPIR-V was
+ * compiled from and reports the rectangle (centre/half-extent in milli-NDC)
+ * and colour they draw for the stage host's fixed quad. This is what a
+ * CPU-only run draws and what the parity gate compares against — the
+ * compiler derives it, so no program supplies numbers for it. */
+void fb_stage_ref(long long cx, long long cy, long long hw, long long hh,
+                  int r, int g, int b);
 
 #endif /* FB_GPU_H */

@@ -80,6 +80,11 @@ pub mod optimize; // const_prop + dead_store_elim (the A1 optimizer family)
 /// runtime word-printing helper.
 pub mod echo_fold;
 pub mod pattern;
+/// GPU lift (docs/GENERAL-GPU-LIFT.md): contract-keyed stage/draw/present
+/// verdicts for the general-purpose graphics lift. Analysis-only — it
+/// mutates nothing and no transform registry entry exists (there is no IR
+/// change to gate); the driver reads the verdicts for `--check`.
+pub mod gpu_lift;
 pub mod restructure;
 /// Frontend numeric typing: the A2 `Int` verdicts as a set (see the module doc).
 pub mod frontend_types;

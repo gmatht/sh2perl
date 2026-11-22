@@ -99,9 +99,14 @@ fn assert_matches_bash_named(script: &str, name: &str) {
         .expect("write C")
         .write_all(c.as_bytes())
         .expect("write C");
+    // `-lgmp`: a rendered program that touches a bigint slot links against
+    // libgmp (the C runtime's `_bigint_init`/`_sh_mpz_str` helpers), so a
+    // link line with only `-lm` fails on `__gmpz_*` — a test-harness gap,
+    // not a renderer defect. Every other C differential test already
+    // links it (c_bigint_gmp, c_div_magic, c_isqrt, c_sorted_join).
     let cc = Command::new("gcc")
         .arg(&src)
-        .arg("-lm")
+        .args(["-lgmp", "-lm"])
         .arg("-o")
         .arg(&bin)
         .output()

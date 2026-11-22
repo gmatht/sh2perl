@@ -234,6 +234,16 @@ pub struct Render {
     /// the definitions themselves (name, body) — emitted in the
     /// preamble (BEFORE main: C has no nested function definitions).
     fn_defs: Vec<(String, Vec<IrStmt>)>,
+    /// Functions whose trailing `Return(Some(v))` is a VALUE TAIL produced
+    /// by the `echo-return` transform (it stands for the original `echo V`),
+    /// not bash's status-only `return N`. The Return arm echoes only these;
+    /// every other `return N` sets `$?` and returns silently, which is what
+    /// bash does (BUGS_FOUND.md 14). Filled once per render from the
+    /// transform's own record (`echo_return::take_value_tail_fns`); `None`
+    /// means the program never ran that transform (pre-transformed JSON
+    /// ingress), where the historical "every Return(Some) echoes" reading
+    /// is kept rather than guessed.
+    value_tail_fns: Option<BTreeSet<String>>,
     /// forward declarations for the hoisted functions (emitted before
     /// their definitions so call order never matters)
     fn_fwd_decls: Vec<String>,
@@ -464,6 +474,12 @@ pub struct Render {
     /// not executables, so the call fails outright. Set by
     /// `fb_call_opt` when a script names an fb_* primitive.
     need_fb: bool,
+    /// GPU host split needed: emit `#include <fb_gpu.h>` and the
+    /// `_sh_gpu_blocks(...)` / `_sh_gpu_flush()` split around accepted
+    /// draw and present/observe sites. Set when the renderer actually
+    /// EMITS a split (not when a site is merely recognised), so the
+    /// linked runtime and the emitted calls cannot disagree.
+    need_fb_gpu: bool,
     /// index range in self.out covering the need_sh runtime helper block
     /// (recorded at emit_runtime; trim_sh_runtime drops unreferenced
     /// helpers from it after the body is rendered)
@@ -10990,6 +11006,12 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
     r.var_ranges = ranges;
     r.var_widths = widths;
     r.lifted_fns = scan_fn_lifts(&prog.stmts);
+    // The `echo-return` transform records which functions' `Return(Some(v))`
+    // nodes are VALUE TAILS (its `echo V` rewrite). bash's own `return N`
+    // reaches the renderer as the same node; this set is the only way to tell
+    // them apart (BUGS_FOUND.md 14). Consumed once per render.
+    r.value_tail_fns = crate::transforms::echo_return::take_value_tail_fns()
+        .map(|s| s.into_iter().collect::<BTreeSet<String>>());
     r.void_fns = scan_void_lifts(&prog.stmts);
     r.native_positions = analyze_native_positions(&prog, &numstr_positions);
     r.native_num_fns = analyze_native_num_fns(&prog, &r.native_positions);
@@ -13133,6 +13155,14 @@ impl Render {
             // rather than a failure. bash-O4 links fbsound.c and -ldl
             // (it dlopens libasound) when the render names <fbsound.h>.
             self.emit("#include <fbsound.h>");
+        }
+        if self.need_fb_gpu {
+            // The GPU host split (runtime/fb_gpu.{h,c}). One header, no
+            // separate device: the split only exists where a draw or a
+            // present site is actually emitted with `_sh_gpu_*` calls,
+            // and `sh2perl/runtime/fb_gpu.c` is linked then (bash-O4
+            // pulls it in on <fb_gpu.h>, exactly like the fb device).
+            self.emit("#include <fb_gpu.h>");
         }
         self.emit("");
         // bash RESETS an inherited IFS to " \t\n" at startup, so the
@@ -25934,9 +25964,10 @@ fn param_copy_alias(
                     // bare call — no register, nothing for the rc
                     // passes to strip.
                     if Self::fb_is_void(&fb) {
-                        format!("({fb})")
+                        format!("({})", self.fb_gpu_split(&fb))
                     } else {
                         let ok = Self::fb_status(&fb);
+                        let ok = self.fb_gpu_before_observe(&fb, ok);
                         format!("(_sh_rc = {ok}, _sh_rc == 0)")
                     }
                 } else if let Some(uu) = self.uu_run_opt(&cmd, &args) {
@@ -26071,6 +26102,48 @@ fn param_copy_alias(
     /// know a frame was SHOWN, and a blanket "the device returns 0 on
     /// success" would make that test permanently false on exactly the
     /// runs where a window exists.
+    /// THE HOST SPLIT, emitted (not merely recognised): an accepted
+    /// draw site becomes
+    ///
+    ///   ((_sh_gpu_blocks(P)) ? (void)0 : (void)(fb_blocks(P)))
+    ///
+    /// so `fb_blocks`'s CPU call is in the generated C either way, and
+    /// runs exactly when the GPU path declines (no host, no device, a
+    /// refused draw, or an earlier refusal in the same frame). The
+    /// payload is a plain single-value word by `fb_word_one_value`'s
+    /// gate, so evaluating it in both arms is free of side effects.
+    ///
+    /// Returns the call unchanged for every other primitive: this is
+    /// the DRAW contract (C1), and pretending to split a call the
+    /// runtime does not dispatch would be the silent-CPU-copy failure
+    /// the lift exists to prevent.
+    fn fb_gpu_split(&mut self, fb: &str) -> String {
+        let head = fb.split('(').next().unwrap_or(fb);
+        if head != "fb_blocks" || !fb.ends_with(')') {
+            return fb.to_string();
+        }
+        let args = &fb[head.len()..];
+        let inner = &args[1..args.len() - 1];
+        self.need_fb_gpu = true;
+        format!("((_sh_gpu_blocks({inner})) ? (void)0 : (void)(fb_blocks({inner})))")
+    }
+
+    /// Emitted BEFORE anything can OBSERVE a frame — `fb_present` and
+    /// `fb_dump_ppm` — so a GPU-owned frame is read back (and, under
+    /// SH2_FB_GPU_PROVE=compare, checked against the CPU frame) before
+    /// it is presented or dumped. A comma expression keeps the
+    /// primitive's own status value byte-for-byte: the flush's return
+    /// value is discarded here on purpose, because the frame is not
+    /// the verdict — the present/dump result is.
+    fn fb_gpu_before_observe(&mut self, fb: &str, ok: String) -> String {
+        let head = fb.split('(').next().unwrap_or(fb);
+        if head == "fb_present" || head == "fb_dump_ppm" {
+            self.need_fb_gpu = true;
+            return format!("(_sh_gpu_flush(), {ok})");
+        }
+        ok
+    }
+
     fn fb_status(call: &str) -> String {
         let name = call.split('(').next().unwrap_or(call);
         match name {
@@ -38604,19 +38677,41 @@ fn param_copy_alias(
                     if let Some(v) = e {
                         // `return N`: status is the value (forcing
                         // _sh_rc=0 made `if f` true for `return 1` —
-                        // BASHC_FIX §2.2). The echo is the
-                        // fnValue/capture value channel, so it stays —
-                        // but statement/condition callers set _sh_noecho
-                        // around the call (bash prints nothing), while
-                        // capture dispatch leaves it zero and reads
-                        // stdout. Stabilize once: value may be impure.
-                        let v = self.value_c(v);
-                        let rv = format!("_rv{}", self.temp_seq);
-                        self.temp_seq += 1;
-                        self.emit(&format!("char *{rv} = ({v});"));
-                        self.emit(&format!(
-                            "{{ _sh_rc = (int)atoll({rv}); if (!_sh_noecho) printf(\"%s\\n\", (char*)({rv})); }}"
-                        ));
+                        // BASHC_FIX §2.2).
+                        //
+                        // TWO producers share this node and they differ on
+                        // stdout: bash's `return N` writes `$?` and prints
+                        // NOTHING, while the `echo-return` transform's
+                        // `Return(Some(v))` IS the original `echo V` (a
+                        // `$(f)` capture reads the function's stdout, so the
+                        // value has to be printed). The transform records
+                        // which functions it rewrote; only those echo.
+                        // Printing for both made `f() { setg; }` emit a
+                        // spurious `0` per call (BUGS_FOUND.md 14).
+                        let is_value_tail = match (&self.value_tail_fns, &self.current_fn) {
+                            (Some(set), Some(n)) => set.contains(n),
+                            // provenance unknown: keep the historical reading
+                            (None, _) => true,
+                            (Some(_), None) => true,
+                        };
+                        if is_value_tail {
+                            // statement/condition callers set _sh_noecho
+                            // around the call (bash prints nothing there),
+                            // while capture dispatch leaves it zero and
+                            // reads stdout. Stabilize once: value may be
+                            // impure.
+                            let v = self.value_c(v);
+                            let rv = format!("_rv{}", self.temp_seq);
+                            self.temp_seq += 1;
+                            self.emit(&format!("char *{rv} = ({v});"));
+                            self.emit(&format!(
+                                "{{ _sh_rc = (int)atoll({rv}); if (!_sh_noecho) printf(\"%s\\n\", (char*)({rv})); }}"
+                            ));
+                        } else {
+                            // bash `return N`: status only, no stdout.
+                            let n = self.value_num(v);
+                            self.emit(&format!("_sh_rc = (int)({n});"));
+                        }
                     } else {
                         self.emit("_sh_rc = 0;");
                     }
@@ -39799,8 +39894,35 @@ fn param_copy_alias(
         let fn_defs = self.fn_defs.clone();
         let mut fn_out = Vec::new();
         let saved_out = std::mem::replace(&mut self.out, Vec::new());
-        for (name, body) in &fn_defs {
-            self.emit_function(name, body, &vars);
+        // A name defined more than once: bash makes the LAST definition
+        // current, while this renderer emitted one `static void NAME(void)`
+        // per definition — which `cc` rejects (`redefinition of 'sq'`), so a
+        // program bash runs became unbuildable (BUGS_FOUND.md entry 12).
+        // Only the last definition is live for any call after it, which is
+        // every call the corpus makes, so the superseded bodies are emitted
+        // INERT (`#if 0`): their codegen effects (site/capture helpers,
+        // runtime flags) happen exactly as before, but they no longer
+        // collide. A call BETWEEN two definitions still reaches the final
+        // body where bash reaches the earlier one — definition-scoped
+        // dispatch is the remaining work, and it is stated as such.
+        let mut def_count: std::collections::BTreeMap<&str, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        for (i, (name, _)) in fn_defs.iter().enumerate() {
+            let e = def_count.entry(name.as_str()).or_insert((0, 0));
+            *e = (e.0 + 1, i);
+        }
+        for (i, (name, body)) in fn_defs.iter().enumerate() {
+            let (count, last) = def_count[name.as_str()];
+            if count > 1 && i != last {
+                self.emit(&format!(
+                    "/* {name}: superseded definition (bash keeps the last); inert, see BUGS_FOUND.md 12 */"
+                ));
+                self.emit("#if 0");
+                self.emit_function(name, body, &vars);
+                self.emit("#endif");
+            } else {
+                self.emit_function(name, body, &vars);
+            }
         }
         fn_out = std::mem::replace(&mut self.out, saved_out);
         // No forward declarations head the function block: the preamble's

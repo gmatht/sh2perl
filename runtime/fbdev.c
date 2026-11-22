@@ -980,6 +980,12 @@ int fb_open(int w, int h) {
 int fb_w(void) { return S_w; }
 int fb_h(void) { return S_h; }
 
+const uint32_t *fb_surface(int *w, int *h) {
+    if (w) *w = S_w;
+    if (h) *h = S_h;
+    return S_px;
+}
+
 void fb_clear(uint32_t argb) {
     size_t n;
     if (!S_px) return;
@@ -996,6 +1002,23 @@ void fb_set_camera(double x, double y, double z, double yaw, double shift) {
     rad = yaw * 3.14159265358979323846 / 180.0;
     C_cos = cos(rad);
     C_sin = sin(rad);
+}
+
+void fb_camera(double *x, double *y, double *z,
+               double *cos_yaw, double *sin_yaw, double *shift) {
+    if (x) *x = C_x;
+    if (y) *y = C_y;
+    if (z) *z = C_z;
+    if (cos_yaw) *cos_yaw = C_cos;
+    if (sin_yaw) *sin_yaw = C_sin;
+    if (shift) *shift = C_shift;
+}
+
+void fb_frag_state(int *crt_on, int *corrupt_on, int *view_w, int *view_h) {
+    if (crt_on) *crt_on = T_crt;
+    if (corrupt_on) *corrupt_on = T_corrupt;
+    if (view_w) *view_w = T_vw;
+    if (view_h) *view_h = T_vh;
 }
 
 /* ── pixel store ──────────────────────────────────────────────────── */
@@ -1017,6 +1040,10 @@ static void put_px(int x, int y, uint32_t rgb) {
          * that channel and flattens every gradient. Guard on length. */
         if (S_fb_toff) p[S_fb_toff / 8] = (uint8_t)((rgb >> 24) & 0xFF);
     }
+}
+
+void fb_store_px(int x, int y, uint32_t argb) {
+    put_px(x, y, argb & 0x00FFFFFFu);
 }
 
 /* ── triangle rasterizer ──────────────────────────────────────────── */
