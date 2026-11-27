@@ -27,7 +27,7 @@ fn __sh_wq(ws: &[Word]) -> String {
     o
 }
 
-fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
@@ -37,10 +37,12 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     let mut s = String::new();
     let mut first = true;
     for w in ws {
-        for x in w {
+        // `w: &&[W]`: iterate the slice itself (not `.iter()`, which is the
+        // same thing written louder)
+        for x in *w {
             if !first { s.push(' '); }
             first = false;
-            s.push_str(x);
+            s.push_str(x.as_ref());
         }
     }
     if nl { s.push('\n'); }
@@ -413,7 +415,7 @@ fn main() {
     __sh_v_set_s("GREETING", format!("{} world", __sh_v_s("GREETING")));
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("greeting={}", __sh_v_s("GREETING")).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("greeting={}", __sh_v_s("GREETING")).into()]], true);
     __sh_v_unwind_clear();
     __SH_RC.store(__sh_run(&__sh_wq(&["bash".into(), "-c".into(), "echo \"child=$GREETING\"".into()])), Ordering::SeqCst);
     __sh_v_unwind_clear();
@@ -424,28 +426,29 @@ fn main() {
     __sh_v_set_s("LIMIT", "9".to_string());
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("limit={} rc={}", __sh_v_s("LIMIT"), __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("limit={} rc={}", __sh_v_s("LIMIT"), __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(17);
     __sh_v_unset("LIMIT");
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("unset-ro={} rc={}", __sh_v_s("LIMIT"), __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("unset-ro={} rc={}", __sh_v_s("LIMIT"), __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(20);
     __sh_v_unset("GREETING");
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("unset=[{}]", __sh_v_s("GREETING")).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("unset=[{}]", __sh_v_s("GREETING")).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(23);
     __sh_v_set_s("n", "5".to_string());
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_unwind_clear();
-    let __shv_p = &[vec![grow().into()]];
-    if !__sh_v_unwind_pending() { __sh_print_words(__shv_p, true); }
+    let __shv_w: Vec<Vec<Word>> = vec![vec![grow().into()]];
+    let __shv_p: Vec<&[Word]> = __shv_w.iter().map(std::vec::Vec::as_slice).collect();
+    if !__sh_v_unwind_pending() { __sh_print_words(&__shv_p, true); }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("afterfn={}", __sh_v_s("n")).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("afterfn={}", __sh_v_s("n")).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(31);
     let __sh_sv0 = __sh_v_save("n");
@@ -454,12 +457,12 @@ fn main() {
     __sh_v_at(31);
         __sh_v_set_s("n", "11".to_string());
         if __sh_v_unwind_pending() { break 'unwind; }
-        __sh_print_words(&[vec![format!("sub={}", __sh_v_s("n")).into()]], true);
+        __sh_print_words::<Word>(&[&[format!("sub={}", __sh_v_s("n")).into()]], true);
     }
     __sh_v_restore_one("n", __sh_sv0);
     if __sh_v_unwind_pending() { __SH_RC.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("aftersub={}", __sh_v_s("n")).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("aftersub={}", __sh_v_s("n")).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(34);
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
@@ -495,7 +498,7 @@ __any
             __sh_while_ran3 = true;
             'unwind1: {
                 if __sh_v_unwind_pending() { break 'unwind1; }
-                __sh_print_words(&[vec![format!("pipe={} n={}", __sh_v_s("w"), __sh_v_s("n")).into()]], true);
+                __sh_print_words::<Word>(&[&[format!("pipe={} n={}", __sh_v_s("w"), __sh_v_s("n")).into()]], true);
                 __SH_RC.store(0, Ordering::SeqCst);
             }
             __sh_while_last4 = __SH_RC.load(Ordering::SeqCst);
@@ -507,19 +510,19 @@ __any
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(__SH_RC.load(Ordering::SeqCst));
 }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("after={}", __sh_v_s("n")).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("after={}", __sh_v_s("n")).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(44);
     __sh_v_set_s("LIMIT", "31".to_string());
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("refuse-top rc={} after={}", __SH_RC.load(Ordering::SeqCst), __sh_v_s("LIMIT")).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("refuse-top rc={} after={}", __SH_RC.load(Ordering::SeqCst), __sh_v_s("LIMIT")).into()]], true);
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_unwind_clear();
     refuse_fn();
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("refuse-fn rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("refuse-fn rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(55);
     if !format!("{}x", __sh_v_s("LIMIT")).is_empty() {
@@ -529,14 +532,14 @@ __any
             __sh_v_set_s("LIMIT", "33".to_string());
             __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             if __sh_v_unwind_pending() { break 'unwind; }
-            __sh_print_words(&[vec!["if-after-refusal".into()]], true);
+            __sh_print_words(&[&["if-after-refusal"]], true);
             __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         }
     } else {
         __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("refuse-if rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("refuse-if rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(61);
     for __sh_w5 in ["a", "b"] {
@@ -547,13 +550,13 @@ __any
             __sh_v_set_s("LIMIT", "34".to_string());
             __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             if __sh_v_unwind_pending() { break 'unwind; }
-            __sh_print_words(&[vec!["for-after-refusal".into()]], true);
+            __sh_print_words(&[&["for-after-refusal"]], true);
             __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         }
         if __sh_v_unwind_pending() { break; }
     }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("refuse-for rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("refuse-for rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(67);
     {
@@ -577,7 +580,7 @@ __any
                     __sh_v_set_s("LIMIT", "35".to_string());
                     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                     if __sh_v_unwind_pending() { break 'unwind1; }
-                    __sh_print_words(&[vec!["while-after-refusal".into()]], true);
+                    __sh_print_words(&[&["while-after-refusal"]], true);
                     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                 }
                 __sh_while_last7 = __SH_RC.load(Ordering::SeqCst);
@@ -588,7 +591,7 @@ __any
         *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __oldin;
     }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("refuse-while rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("refuse-while rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(76);
     'unwind: {
@@ -597,11 +600,11 @@ __any
         __sh_v_set_s("LIMIT", "36".to_string());
         __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         if __sh_v_unwind_pending() { break 'unwind; }
-        __sh_print_words(&[vec!["block-after-refusal".into()]], true);
+        __sh_print_words(&[&["block-after-refusal"]], true);
         __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("refuse-block rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("refuse-block rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(79);
     let __sh_sv8 = __sh_v_save("LIMIT");
@@ -617,13 +620,13 @@ __any
     __sh_v_restore_one("LIMIT", __sh_sv8);
     if __sh_v_unwind_pending() { __SH_RC.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("refuse-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("refuse-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_unwind_clear();
     unset_refuse_fn();
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("unset-fn rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("unset-fn rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(89);
     if !format!("{}x", __sh_v_s("LIMIT")).is_empty() {
@@ -633,14 +636,14 @@ __any
             __sh_v_unset("LIMIT");
             __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             if __sh_v_unwind_pending() { break 'unwind; }
-            __sh_print_words(&[vec![format!("unset-if-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+            __sh_print_words::<Word>(&[&[format!("unset-if-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
             __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         }
     } else {
         __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("unset-if rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("unset-if rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(95);
     for __sh_w9 in ["a", "b"] {
@@ -651,13 +654,13 @@ __any
             __sh_v_unset("LIMIT");
             __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             if __sh_v_unwind_pending() { break 'unwind; }
-            __sh_print_words(&[vec![format!("unset-for-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+            __sh_print_words::<Word>(&[&[format!("unset-for-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
             __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         }
         if __sh_v_unwind_pending() { break; }
     }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("unset-for rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("unset-for rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(101);
     {
@@ -681,7 +684,7 @@ __any
                     __sh_v_unset("LIMIT");
                     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                     if __sh_v_unwind_pending() { break 'unwind1; }
-                    __sh_print_words(&[vec![format!("unset-while-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+                    __sh_print_words::<Word>(&[&[format!("unset-while-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
                     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                 }
                 __sh_while_last11 = __SH_RC.load(Ordering::SeqCst);
@@ -692,7 +695,7 @@ __any
         *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __oldin;
     }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("unset-while rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("unset-while rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_at(110);
@@ -703,15 +706,15 @@ __any
         __sh_v_unset("LIMIT");
         __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         if __sh_v_unwind_pending() { break 'unwind; }
-        __sh_print_words(&[vec![format!("unset-sub-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+        __sh_print_words::<Word>(&[&[format!("unset-sub-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
         __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_restore_one("LIMIT", __sh_sv12);
     if __sh_v_unwind_pending() { __SH_RC.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("unset-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("unset-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("limit={}", __sh_v_s("LIMIT")).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("limit={}", __sh_v_s("LIMIT")).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(121);
     __sh_v_set_i("TRAPPED", 0);
@@ -726,13 +729,13 @@ __any
     __sh_v_unwind_clear();
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("alias={} target={}", __sh_v_s("NAMEREF_TARGET"), __sh_v_s("NAMEREF_TARGET")).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("alias={} target={}", __sh_v_s("NAMEREF_TARGET"), __sh_v_s("NAMEREF_TARGET")).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(130);
     __sh_v_set_s("POSARG", __sh_arg(0));
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words(&[vec![format!("pos=[{}] argc={}", __sh_v_s("POSARG"), __SH_ARGV.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("pos=[{}] argc={}", __sh_v_s("POSARG"), __SH_ARGV.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()).into()]], true);
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     let __sh_final = __SH_RC.load(Ordering::SeqCst);
     __sh_run_traps();

@@ -94,7 +94,7 @@ fn __sh_atof(s: &str) -> f64 {
     s.trim().parse().unwrap_or(0.0)
 }
 
-fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
     // a word's `$((…))` arith expansion FAILED (an empty positional
@@ -104,10 +104,12 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     let mut s = String::new();
     let mut first = true;
     for w in ws {
-        for x in w {
+        // `w: &&[W]`: iterate the slice itself (not `.iter()`, which is the
+        // same thing written louder)
+        for x in *w {
             if !first { s.push(' '); }
             first = false;
-            s.push_str(x);
+            s.push_str(x.as_ref());
         }
     }
     if nl { s.push('\n'); }
@@ -231,5 +233,5 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
 
 fn main() {
     let fmt = format!("{}/{}\\n", "%s", "%s");
-    __sh_print_words(&[vec![__sh_printf(&fmt, &["a".to_string().into(), "b".to_string().into()]).into()]], false);
+    __sh_print_words::<Word>(&[&[__sh_printf(&fmt, &["a".into(), "b".into()]).into()]], false);
 }

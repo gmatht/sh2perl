@@ -78,7 +78,9 @@ Re-render after a backend change, then look at the diff:
 
    The gate still prints the structural census per fixture — `lines`, `let`
    bindings and store accesses (the promoted-vs-stored split), `pfx`/`pfi`
-   specialized vs interpreted printf sites, `pfl` interpreter lines — but the
+   specialized vs interpreted printf sites, `pfl` interpreter lines, `wvb`
+   word lists emitted as borrowed slices of slices and `tos` `.to_string()`
+   calls in the emitted file — but the
    hand-written idiom families (`.clone()`, `.to_string()`, `#[allow(`,
    abort, `Command::new("bash")`, emitted `__sh_*` helpers) are GONE from it:
    they are now whatever clippy says. What was a hard gate in them stays a hard
@@ -95,11 +97,45 @@ Every word list — `__sh_print_words`, `__sh_wq`, `__sh_cat`, `__sh_split_ifs`,
 
     type Word = std::borrow::Cow<'static, str>;
 
-so a word that is a compile-time literal is emitted as `vec!["done".into()]`
-and stays *borrowed* (`Cow::Borrowed`) with no allocation and no
-`.to_string()`, while a runtime value (a capture, an interpolation, an
-integer read) is adopted as `Cow::Owned` from the `String` it already built.
-The alias is pruned from programs that use no word list.
+so a runtime word (a capture, an interpolation, an integer read) is adopted as
+`Cow::Owned` from the `String` it already built, while a literal word stays
+`Cow::Borrowed`. The alias is pruned from programs that use no `Word` at all.
+
+### Ownership: one decision point
+
+`borrow_word_vecs` in `src/rust_backend.rs` is the single documented place
+that classifies every word-vector construction site, by its elements:
+
+| class | emitted form | example |
+|---|---|---|
+| (a) all-literal | `&'static [&'static str]` | `__sh_print_words(&[&["done"]], true)` |
+| (b) literal + runtime | `&'static [Word]`, the literals `Cow::Borrowed` | `__sh_print_words::<Word>(&[&["a".into(), x]], false)` |
+| (c) all-runtime | the same `&[Word]`; the expression decides borrow vs owned | `__sh_print_words::<Word>(&[v.as_slice()], true)` |
+
+No class builds a `Vec` for the list itself, and a literal never becomes a
+`String` first: `vec!["100%\n".to_string().into()]` allocated a heap `String`
+only to hand the `Cow` a copy of it, so the pass rewrites that element to
+`"100%\n".into()` — and to a bare `"100%\n"` when the whole list is literal.
+The read-only helpers take the borrowed form:
+`__sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl)`, its no-`-e` twin, and
+`__sh_pipe<W: AsRef<str>>(stages: &[&[W]], …)`. `W` is inferred as `&str` for
+an all-literal list; a `Word` list carries `::<Word>` because `.into()` would
+otherwise be ambiguous against every `AsRef<str>` type. A helper that only
+reads words therefore never allocates a `Vec` per word list.
+
+Two helpers genuinely own their input, and this is the place that says so:
+`__sh_v_set_w(name, v: Vec<Word>)` — the store KEEPS the vector as the array
+payload — and `__sh_cat(ws: &[Vec<Word>]) -> Vec<Word>`, which returns an
+owned, concatenated word. A `String`-typed variable binding is a scalar, not a
+word vector, and keeps its owned form.
+
+Measured over the 22 fixtures: `.to_string()` in the emitted files **110 → 92**
+(the remainder is the store's own `String` payload and helpers that return
+`String`, not word lists), `vec![` word-group constructions **72 → 20** (all 20
+are the two owning helpers above), and **62** call sites now pass a borrowed
+slice of slices (`wvb`). Emitted lines **3456 → 3471**: a guarded echo keeps
+its words in a `__shv_w`/`__shv_p` pair so the borrow outlives the call, and a
+program whose only `Word` mention is a turbofish gets the alias back.
 
 What still carries `.to_string()`, and why. The counter covers the WHOLE
 emitted file, helpers included, so it is two numbers. Over the 21 fixtures
@@ -281,8 +317,8 @@ struct __ShVal   { s: String, int: Option<i64>, words: Option<Vec<Word>>,
 Measured over the fixture set (before = `5a41d43a0`, after = this tree):
 per-variable `static __SHV_…` **6 → 0**; programs carrying the store: **7**
 (one `__SH_VARS` each, `05`, `13`, `14`, `15`, `18`, `21`, `22`); store call
-sites naming a key **21 → 89**; emitted lines over all 22 fixtures **3456**
-(`22_vars_store` alone: 772 lines, 65 store call sites). The store helper costs
+sites naming a key **21 → 89**; emitted lines over all 22 fixtures **3471**
+(`22_vars_store` alone: 775 lines, 65 store call sites). The store helper costs
 ~200 lines per program that uses it — the location plumbing
 (`__sh_prog`/`__sh_v_at`/`__sh_v_where`) is part of that budget — and that is
 the trade: one shared, documented, flag-carrying store instead of a static plus
@@ -435,12 +471,12 @@ the emitted file). From `cargo run --bin rust_fixtures`:
 
 | fixture | lines | pfx | pfi | pfl |
 |---|---|---|---|---|
-| 07_redirect | 44 | 1 | 0 | 0 |
-| 19_printf_literal | 31 | 4 | 0 | 0 |
-| 20_printf_dynamic | 235 | 0 | 1 | 114 |
-| 21_pipeline_interleave | 727 | 4 | 4 | 114 |
+| 07_redirect | 46 | 1 | 0 | 0 |
+| 19_printf_literal | 33 | 4 | 0 | 0 |
+| 20_printf_dynamic | 237 | 0 | 1 | 114 |
+| 21_pipeline_interleave | 729 | 4 | 4 | 114 |
 | the other 18 fixtures | — | 0 | 0 | 0 |
-| **TOTAL (22 fixtures)** | **3456** | **9** | **5** | **228** |
+| **TOTAL (22 fixtures)** | **3471** | **9** | **5** | **228** |
 
 Before/after, measured rather than remembered:
 
@@ -449,7 +485,7 @@ Before/after, measured rather than remembered:
 | census columns | none (the split was unmeasured) | `pfx` 5 / `pfi` 1 / `pfl` 114 |
 | fixtures calling `__sh_printf` | 0 of 18 (`git grep -c` over the expected files) | 1 of 20 (`20_printf_dynamic`) |
 | interpreter lines emitted, total | 0 measured — and reachable by any literal-format site that fell back, e.g. a slotless `printf '100%%\n'`, which used to keep the 114-line body | 114, all in `20` |
-| 07_redirect | 44 lines, `__sh_print_words(&[…], nl, esc)` called with `false, false` | 44 lines, `__sh_print_words(&[…], nl)` |
+| 07_redirect | 44 lines, `__sh_print_words(&[vec![…]], nl, esc)` called with `false, false` | 46 lines, `__sh_print_words(&[…], nl)` — a literal list is `&["…"]`, a runtime one borrows with `::<Word>(&[…])` |
 | 19_printf_literal | did not exist | 31 lines, 4 specialized, 0 interpreter lines |
 
 The cost of keeping the interpreter is visible in the same table: `20` is
@@ -518,7 +554,7 @@ gate asserts zero):
 |---|---|
 | `01_assign` | plain scalar assignment, arithmetic |
 | `02_regex` | `=~` lowered to the native ERE matcher |
-| `03_capture` | `$( … )` capture block whose `ls -1 \| wc -l` is wired by the emitted program (`__sh_pipe`), no `bash -c`; word lists are `Cow`/`Word` (`vec!["ls".into()]`) |
+| `03_capture` | `$( … )` capture block whose `ls -1 \| wc -l` is wired by the emitted program (`__sh_pipe`), no `bash -c`; every pipeline stage is an all-literal borrowed argv (`&["ls", "-1"]`), so the stage list is `&[&[…]]` with no `Vec` and no `String` |
 | `04_function` | user function with a parameter |
 | `05_array` | array in the ONE store (`Vec<Word>` payload; arrays are not promoted) |
 | `06_arith_i64` | integer arithmetic, pow helper |

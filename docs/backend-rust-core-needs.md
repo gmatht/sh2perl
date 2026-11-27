@@ -238,8 +238,8 @@ struct __ShVal   { s: String, int: Option<i64>, words: Option<Vec<Word>>,
 
 Measured over the fixture set (`fixtures/rust_idiom/expected/*.rs`): per-
 variable `static __SHV_…` **6 → 0**, store call sites naming a key
-**21 → 72**, programs carrying the store **7 of 22** (one `__SH_VARS` each),
-emitted lines **3456** over all 22 fixtures (`22_vars_store`: 772 lines, 65
+**21 → 89**, programs carrying the store **7 of 22** (one `__SH_VARS` each),
+emitted lines **3471** over all 22 fixtures (`22_vars_store`: 775 lines, 65
 store call sites). The cost is helper lines: ~210 per program that uses it
 (the `$0`/line plumbing for the refusal diagnostic is inside that budget), so
 emitted lines went **1371 → 2682** over the 21 pre-existing fixtures. The per-variable static it
@@ -370,15 +370,33 @@ with the reason per name.
   `unused_assignments` for a promoted local whose first write is
   control-flow dependent (bash zero-initializes; `let mut x;` is not
   provably assigned on every path).
-- Every word list (the `__sh_print_words` argument, `__sh_wq`, `__sh_cat`,
+- Every word list (the `__sh_print_words` argument, `__sh_wq`,
   `__sh_split_ifs`, `__sh_lines`, `__sh_read_fields`, `__sh_glob`,
   `__sh_brace`, `__sh_aindex`, `__sh_printf`'s arguments) and the text-array
   store carry `Word = std::borrow::Cow<'static, str>`, emitted once in the
-  prelude and pruned when unused. A literal word is `vec!["done".into()]` and
-  stays `Cow::Borrowed` (no allocation, no `.to_string()`); a runtime value is
-  adopted from the `String` it already built. The alias is what lets one call
-  site hold both: a bare `&str` element and an owned `String` element cannot
-  live in the same `&[Vec<S>]` under a generic `S`.
+  prelude and pruned when unused; a runtime word is adopted from the `String`
+  it already built. The alias is what lets one call site hold both a bare
+  `&str` element and an owned `String` element.
+- Word vectors are BORROWED wherever they can be. `borrow_word_vecs` in
+  `src/rust_backend.rs` is the one documented decision point, and it sorts
+  every construction site by its elements: all-literal →
+  `&'static [&'static str]` (`__sh_print_words(&[&["done"]], true)`),
+  literal + runtime → `&'static [Word]` with the literals `Cow::Borrowed`
+  (`__sh_print_words::<Word>(&[&["a".into(), x]], false)`, the turbofish
+  pinning `W` because `.into()` is ambiguous across `AsRef<str>`), all-runtime
+  → the same `&[Word]` (`.as_slice()` when the word list is a `Vec` local).
+  The read-only helpers take that shape and never allocate a `Vec` per list:
+  `__sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl)`, its no-`-e` twin, and
+  `__sh_pipe<W: AsRef<str>>(stages: &[&[W]], …)`. Two helpers own their input
+  on purpose and are declared at that same point: `__sh_v_set_w(name, v:
+  Vec<Word>)` (the store keeps the vector as the array payload) and
+  `__sh_cat(ws: &[Vec<Word>]) -> Vec<Word>` (it returns an owned word). A
+  literal in a word list must never be a `String`: `"100%\n".to_string()
+  .into()` was an allocation discarded immediately, and the pass emits
+  `"100%\n".into()`. Measured over the 22 fixtures: `.to_string()` **110 → 92**
+  (the rest is the store's own text and helpers that return `String`),
+  `vec![` word groups **72 → 20** (all 20 at the two owning helpers), 62 call
+  sites on the borrowed form (`wvb` in the census).
 - Numbers stay numbers. A value the source compares or does arithmetic with
   is carried as `i64` in the emitted program: a numeric-comparison operand
   (`[ "$c" -gt 0 ]`, `-eq … -ge`) resolves to the number when its home is

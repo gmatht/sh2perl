@@ -1,6 +1,4 @@
 use std::sync::atomic::Ordering;
-type Word = std::borrow::Cow<'static, str>;
-
 static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 static __SH_OUT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
@@ -12,7 +10,7 @@ static __SH_PIPESTATUS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
@@ -22,10 +20,12 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     let mut s = String::new();
     let mut first = true;
     for w in ws {
-        for x in w {
+        // `w: &&[W]`: iterate the slice itself (not `.iter()`, which is the
+        // same thing written louder)
+        for x in *w {
             if !first { s.push(' '); }
             first = false;
-            s.push_str(x);
+            s.push_str(x.as_ref());
         }
     }
     if nl { s.push('\n'); }
@@ -39,7 +39,7 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     print!("{s}");
 }
 
-fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
+fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
     // handed back to `bash -c`. SIGPIPE works because the kernel closes the
@@ -133,6 +133,8 @@ fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u
     statuses.last().copied().unwrap_or(0)
 }
 
+type Word = std::borrow::Cow<'static, str>;
+
 fn main() {
     let files = {
     let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
@@ -140,7 +142,7 @@ fn main() {
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
     let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-    __SH_RC.store(__sh_pipe(&[vec!["ls".into(), "-1".into()], vec!["wc".into(), "-l".into()]], None, None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["ls".into(), "-1".into()].as_slice(), vec!["wc".into(), "-l".into()].as_slice()], None, None), Ordering::SeqCst);
     *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
     let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
@@ -149,5 +151,5 @@ fn main() {
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
-    __sh_print_words(&[vec![format!("count={files}").into()]], true);
+    __sh_print_words::<Word>(&[&[format!("count={files}").into()]], true);
 }

@@ -335,6 +335,13 @@ struct Census {
     printf_interpreted: usize,
     /// lines the emitted `__sh_printf` interpreter body costs (0 = absent)
     printf_lines: usize,
+    /// word lists emitted as a borrowed slice of slices (`&[&[`): the
+    /// all-literal and `Cow`-element forms of `borrow_word_vecs`
+    word_borrowed: usize,
+    /// `.to_string()` calls in the emitted program — the literal-allocation
+    /// census: a literal word or a literal `String` that became one counts
+    /// here, so the drop is a printed number
+    to_string: usize,
 }
 
 impl Census {
@@ -348,6 +355,8 @@ impl Census {
             printf_specialized: 0,
             printf_interpreted: 0,
             printf_lines: 0,
+            word_borrowed: count("&[&["),
+            to_string: count(".to_string()"),
         }
     }
 
@@ -359,6 +368,8 @@ impl Census {
         self.printf_specialized += o.printf_specialized;
         self.printf_interpreted += o.printf_interpreted;
         self.printf_lines += o.printf_lines;
+        self.word_borrowed += o.word_borrowed;
+        self.to_string += o.to_string;
     }
 }
 
@@ -619,8 +630,8 @@ fn main() {
         }
     };
     println!(
-        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>6} {:>7}",
-        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "idiom", "status"
+        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
+        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "wvb", "tos", "idiom", "status"
     );
     let mut idiom_total = Idioms::default();
     let mut mirror_ok = 0usize;
@@ -904,16 +915,17 @@ fn main() {
             .filter(|s| s.fixture == name)
             .count();
         println!(
-            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>6}  {status}",
+            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
             c.lines, c.promoted, c.stored, c.printf_specialized, c.printf_interpreted,
-            c.printf_lines, own_idioms
+            c.printf_lines, c.word_borrowed, c.to_string, own_idioms
         );
     }
 
     println!(
-        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>6}",
+        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}",
         "TOTAL", total.lines, total.promoted, total.stored, total.printf_specialized,
-        total.printf_interpreted, total.printf_lines, idiom_total.total()
+        total.printf_interpreted, total.printf_lines, total.word_borrowed, total.to_string,
+        idiom_total.total()
     );
 
     // ── the metric: clippy's per-lint counts against the measured baseline ──

@@ -11,7 +11,7 @@ thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::c
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
@@ -21,10 +21,12 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     let mut s = String::new();
     let mut first = true;
     for w in ws {
-        for x in w {
+        // `w: &&[W]`: iterate the slice itself (not `.iter()`, which is the
+        // same thing written louder)
+        for x in *w {
             if !first { s.push(' '); }
             first = false;
-            s.push_str(x);
+            s.push_str(x.as_ref());
         }
     }
     if nl { s.push('\n'); }
@@ -256,7 +258,7 @@ fn main() {
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
     let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     __sh_v_set_i("n", __sh_v_i("n") + 1);
-    __sh_print_words(&[vec![__sh_v_i("n").to_string().into()]], true);
+    __sh_print_words::<Word>(&[&[__sh_v_i("n").to_string().into()]], true);
     __SH_RC.store(0, Ordering::SeqCst);
     *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
     let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
@@ -266,5 +268,5 @@ fn main() {
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
-    __sh_print_words(&[vec![format!("{} {}", out, "0").into()]], true);
+    __sh_print_words::<Word>(&[&[format!("{} {}", out, "0").into()]], true);
 }

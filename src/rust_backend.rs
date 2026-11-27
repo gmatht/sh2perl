@@ -2123,7 +2123,13 @@ fn prune_unused_helpers(text: String) -> String {
         let mut drop: Vec<usize> = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             let t = line.trim_start();
-            let Some(name) = helpers.iter().find(|n| t.starts_with(&format!("fn {n}("))) else {
+            // a definition is `fn NAME(` or `fn NAME<…>(`: a generic helper
+            // (`__sh_print_words<W: AsRef<str>>`) must still be recognised,
+            // or it can never be pruned
+            let Some(name) = helpers
+                .iter()
+                .find(|n| t.starts_with(&format!("fn {n}(")) || t.starts_with(&format!("fn {n}<")))
+            else {
                 continue;
             };
             // is the name mentioned on any other non-comment line?
@@ -2630,6 +2636,294 @@ fn unwrap_policy(t: &str) -> String {
     s = s.replace(".take().unwrap()", ".take().unwrap_or_default()");
     s = s.replace(".to_digit(16).unwrap()", ".to_digit(16).unwrap_or(0)");
     s
+}
+
+/// ── WORD-VECTOR REPRESENTATION: THE ONE DECISION POINT ───────────────────
+///
+/// Every word-vector construction site is classified here, in one place, by
+/// looking at its elements. Three classes:
+///
+///   (a) **all-literal** → `&'static [&'static str]`, written `&[&["done"]]`.
+///       No `Vec`, no `String`, no allocation: the slice and every word are
+///       compile-time constants.
+///   (b) **literal + runtime mix** → `&'static [Word]` where
+///       `Word = Cow<'static, str>`: the literal parts are `Cow::Borrowed`
+///       (`"a".into()` — a tag, not a copy) and only the computed words are
+///       owned. Still a borrowed slice.
+///   (c) **all-runtime** → the same `&[Word]`; the runtime expression decides
+///       whether a word is borrowed (`__sh_v_s` returns an owning `String`,
+///       which becomes `Word::Owned`). No bare `Vec` at the call site.
+///
+/// The read-only helpers take the borrowed form: `__sh_print_words<W:
+/// AsRef<str>>(ws: &[&[W]], nl)` and `__sh_pipe<W: AsRef<str>>(stages:
+/// &[&[W]], …)` accept (a) and (b)/(c) without allocating a `Vec` per word
+/// list, and `__sh_printf`'s flat argument list is `&[Word]` — its literals
+/// are `Cow::Borrowed`, so it does not allocate either.
+///
+/// Genuinely owning helpers, kept and declared here:
+///   * `__sh_v_set_w(name, v: Vec<Word>)` — the store KEEPS the vector past
+///     the call (array payload); the call site passes the `vec![…]` building
+///     that payload, so it owns by construction.
+///   * `__sh_cat(ws: &[Vec<Word>]) -> Vec<Word>` — the word joiner RETURNS an
+///     owned vector (the concatenated word), so it owns its input shape.
+///   * a `String`-typed variable binding (`let x = "…".to_string()`) — that is
+///     a scalar, not a word vector, and keeps the owned form by design.
+///
+/// Literals must never dress up as ownership: `"100%\n".to_string().into()` in
+/// a word list is a bug (a heap `String` immediately discarded for a `Cow`),
+/// so [`borrow_word_vecs`] rewrites it to `"100%\n".into()`.
+/// One word-list group in the borrowed form the print helpers take
+/// (`&[&[W]]`, see [`borrow_word_vecs`]): a `vec![…]` group is written
+/// `&[…]` and a Vec-valued expression borrows its storage.
+fn word_group_expr(w: &str) -> String {
+    let w = w.trim();
+    if w.ends_with(".as_slice()") || w.starts_with("&[") {
+        w.to_string()
+    } else if let Some(rest) = w.strip_prefix("vec![") {
+        format!("&[{rest}")
+    } else {
+        format!("{w}.as_slice()")
+    }
+}
+
+/// The `ws` argument of a `__sh_print_words` call. All-`vec!` groups are
+/// left for the word-vector pass to classify (it knows which of them are
+/// all-literal); once a group is a runtime `Vec`, every group is written
+/// borrowed, which also pins the element type.
+fn word_groups_arg(ws: &[String]) -> String {
+    if ws.iter().all(|w| w.trim_start().starts_with("vec![")) {
+        format!("&[{}]", ws.join(", "))
+    } else {
+        let g: Vec<String> = ws.iter().map(|w| word_group_expr(w)).collect();
+        format!("&[{}]", g.join(", "))
+    }
+}
+
+fn is_str_lit(s: &str) -> bool {
+    s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && !s[1..s.len() - 1].contains('"')
+}
+
+/// `"x".into()` → `Some("x")`; a bare literal is `Some(itself)`.
+fn lit_core(s: &str) -> Option<&str> {
+    if is_str_lit(s) {
+        return Some(s);
+    }
+    let base = s.strip_suffix(".into()")?.trim_end();
+    if is_str_lit(base) {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+fn borrow_word_vecs(text: &str) -> String {
+    // 1. `"lit".to_string().into()` → `"lit".into()`: a literal word needs a
+    //    borrowed tag, never a freshly allocated `String`.
+    let mut t = text.to_string();
+    let mut pos = 0usize;
+    const LIT_TO_STR: &str = ".to_string().into()";
+    while let Some(rel) = t[pos..].find(LIT_TO_STR) {
+        let at = pos + rel; // the `.` of `.to_string()`
+        let end = at + LIT_TO_STR.len();
+        let b = t.as_bytes();
+        let mut start = None;
+        if at > 0 && b[at - 1] == b'"' {
+            // walk back over the literal body to its opening quote
+            let mut i = at - 1;
+            while i > 0 {
+                i -= 1;
+                if b[i] == b'"' {
+                    let mut k = i;
+                    let mut esc = false;
+                    while k > 0 && b[k - 1] == b'\\' {
+                        esc = !esc;
+                        k -= 1;
+                    }
+                    if !esc {
+                        start = Some(i);
+                    }
+                    break;
+                }
+            }
+        }
+        match start {
+            Some(s0) => {
+                let lit = t[s0..at].to_string();
+                t.replace_range(s0..end, &format!("{lit}.into()"));
+                pos = s0 + lit.len() + ".into()".len();
+            }
+            None => pos = end,
+        }
+    }
+    // 2. the word-list arguments of the read-only helpers: `&[vec![a], …]`
+    //    becomes a borrowed slice of slices, and an all-literal call site
+    //    drops the `Cow` tag entirely (`&[&["done"]]`). A rebuilt argument
+    //    can itself contain a call (a command substitution inside an echo
+    //    word), so repeat until nothing changes.
+    let mut cur = t;
+    for _ in 0..8 {
+        let next = word_slice_pass(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    let mut out = cur;
+    // The `Word` alias is pruned when nothing names it; a turbofish does.
+    if out.contains("::<Word>(") && !out.contains("type Word = ") {
+        if let Some(at) = out.find("\nfn main() {") {
+            out.insert_str(at + 1, "type Word = std::borrow::Cow<'static, str>;\n\n");
+        }
+    }
+    out
+}
+
+/// One rewrite pass over the helper call sites (see [`borrow_word_vecs`] for
+/// the representation decision).
+fn word_slice_pass(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut i = 0usize;
+    let b = t.as_bytes();
+    while i < t.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < t.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &t[start..i];
+            let helper = matches!(word, "__sh_print_words" | "__sh_pipe");
+            if !helper || b.get(i) != Some(&b'(') {
+                out.push_str(word);
+                continue;
+            }
+            let open = i;
+            let Some(close) = scan_matching(&t, open) else {
+                out.push_str(word);
+                continue;
+            };
+            let args = split_args(&t[open + 1..close]);
+            let Some(list) = args.first() else {
+                out.push_str(&t[start..close + 1]);
+                i = close + 1;
+                continue;
+            };
+            let rebuilt = (|| -> Option<String> {
+                // an empty word list cannot infer `W` on its own
+                if list.trim() == "&[]" {
+                    let mut call = format!("{word}::<Word>(&[]");
+                    for a in args.iter().skip(1) {
+                        call.push_str(", ");
+                        call.push_str(a);
+                    }
+                    call.push(')');
+                    return Some(call);
+                }
+                let inner = list.strip_prefix("&[")?.strip_suffix(']')?;
+                // a group that is not a plain `vec![…]` is a runtime `Vec`
+                // (`.as_slice()`): the list is already in its borrowed form,
+                // so keep it verbatim and pin the element type
+                let all_vec = split_args(inner).iter().all(|g| {
+                    let g = g.trim();
+                    g.starts_with("vec![") && g.ends_with(']')
+                });
+                if !all_vec {
+                    // every group in its borrowed form: a `&[…]` slice as
+                    // itself, a runtime `Vec` through `.as_slice()`
+                    let fixed: Vec<String> =
+                        split_args(inner).iter().map(|g| word_group_expr(g)).collect();
+                    let new_list = format!("&[{}]", fixed.join(", "));
+                    // already the final all-literal form this pass emits
+                    // (`&[&["done"]]`): nothing left to say
+                    let already_final = new_list == list.trim()
+                        && !new_list.contains(".into()")
+                        && !new_list.contains(".as_slice()");
+                    if already_final {
+                        return None;
+                    }
+                    let mut call = format!("{word}::<Word>({new_list}");
+                    for a in args.iter().skip(1) {
+                        call.push_str(", ");
+                        call.push_str(a);
+                    }
+                    call.push(')');
+                    return Some(call);
+                }
+                let mut groups: Vec<String> = Vec::new();
+                let mut all_literal = true;
+                let mut any_elem = false;
+                for g in split_args(inner) {
+                    let elems_src = g.strip_prefix("vec![")?.strip_suffix(']')?;
+                    let elems = split_args(elems_src);
+                    if !elems.is_empty() && !elems.iter().all(|e| e.is_empty()) {
+                        any_elem = true;
+                    }
+                    let lits: Vec<Option<&str>> = elems.iter().map(|e| lit_core(e)).collect();
+                    if lits.iter().any(|l| l.is_none()) {
+                        all_literal = false;
+                    }
+                    groups.push(format!("&[{}]", elems.join(", ")));
+                    let _ = lits;
+                }
+                let mut body = groups.join(", ");
+                // Class (a) needs no type annotation: every element is a
+                // `&'static str`, so `W = &str` is inferred. Classes (b)/(c)
+                // carry `Word` values (a `Cow`), where `.into()` would be
+                // ambiguous against every `AsRef<str>` type — the turbofish
+                // pins `W = Word`.
+                let needs_word_ty = !all_literal || !any_elem;
+                if all_literal && any_elem {
+                    body = body.replace(".into()]", "]").replace(".into(),", ",");
+                } else {
+                    // (b)/(c): a literal in a `Cow` list still carries the
+                    // borrowed tag so the element type is `Word`
+                    let mut fixed: Vec<String> = Vec::new();
+                    for g in split_args(&body) {
+                        let inner = g.strip_prefix("&[")?.strip_suffix(']')?;
+                        let elems: Vec<String> = split_args(inner)
+                            .iter()
+                            .map(|e| {
+                                if is_str_lit(e) {
+                                    format!("{e}.into()")
+                                } else {
+                                    (*e).to_string()
+                                }
+                            })
+                            .collect();
+                        fixed.push(format!("&[{}]", elems.join(", ")));
+                    }
+                    body = fixed.join(", ");
+                }
+                let rest: Vec<&str> = args[1..].to_vec();
+                let head = if needs_word_ty {
+                    format!("{word}::<Word>(")
+                } else {
+                    format!("{word}(")
+                };
+                let mut call = format!("{head}&[{}]", body);
+                for a in rest {
+                    call.push_str(", ");
+                    call.push_str(a);
+                }
+                call.push(')');
+                Some(call)
+            })();
+            match rebuilt {
+                Some(call) => {
+                    out.push_str(&call);
+                    i = close + 1;
+                }
+                None => {
+                    out.push_str(&t[start..close + 1]);
+                    i = close + 1;
+                }
+            }
+            continue;
+        }
+        let ch = t[i..].chars().next().unwrap_or('\u{0}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// `format!("hi {}", who)` → `format!("hi {who}")`: a bare identifier is
@@ -3845,8 +4139,10 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     } else {
         text
     };
-    // Idiom pass on the FINAL text (after golf, so the names are the ones that
-    // ship): a bare argument candidate moves into its `{}` placeholder.
+    // Word vectors: borrowed static slices instead of per-call `Vec`s (the
+    // one decision point is `borrow_word_vecs`), then the idiom pass that
+    // moves a bare argument into its `{}` placeholder.
+    let text = borrow_word_vecs(&text);
     let text = inline_format_args(&text);
     // Post-render guard: a pass-2 local must never be referenced through
     // its (undeclared) static name — the failure would otherwise surface
@@ -9269,7 +9565,7 @@ impl Render {
                 } else {
                     "None".to_string()
                 };
-                let arr = format!("&[{}]", argv_stages.join(", "));
+                let arr = word_groups_arg(&argv_stages);
                 if j == n {
                     // the run ends the pipeline: its last stage writes to fd 1
                     // (or the active `$(…)`/redirect sink, which `__sh_pipe`
@@ -10837,9 +11133,13 @@ impl Render {
             }
             if calls_fn {
                 self.add_helper("print_words");
-                self.emit(&format!("let __shv_p = &[{}];", ws.join(", ")));
+                // the word lists are OWNED here (the flag check comes after
+                // they are built), so the borrowed view is taken from a local
+                // that outlives the call
+                self.emit(&format!("let __shv_w: Vec<Vec<Word>> = vec![{}];", ws.join(", ")));
+                self.emit("let __shv_p: Vec<&[Word]> = __shv_w.iter().map(std::vec::Vec::as_slice).collect();");
                 self.emit(&format!(
-                    "if !__sh_v_unwind_pending() {{ __sh_print_words(__shv_p, {}, {}); }}",
+                    "if !__sh_v_unwind_pending() {{ __sh_print_words(&__shv_p, {}, {}); }}",
                     nl, esc
                 ));
                 self.emit("__SH_RC.store(0, Ordering::SeqCst);");
@@ -10856,7 +11156,7 @@ impl Render {
             self.emit("__SH_ARITH_WORD_FAIL.store(false, Ordering::SeqCst);");
             self.emit(&format!(
                 "{{ let __ws = __sh_cat(&[{}]); let __wf = __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst); \
-                 if !__wf {{ __sh_print_words(&[__ws], {}, {}); }} __SH_RC.store(i32::from(__wf), Ordering::SeqCst); }}",
+                 if !__wf {{ __sh_print_words(&[__ws.as_slice()], {}, {}); }} __SH_RC.store(i32::from(__wf), Ordering::SeqCst); }}",
                 ws.join(", "), nl, esc
             ));
         } else {
@@ -10901,7 +11201,12 @@ impl Render {
                 return;
             }
             self.sink_check_needed = true;
-            self.emit(&format!("__sh_print_words(&[{}], {}, {});", ws.join(", "), nl, esc));
+            self.emit(&format!(
+                "__sh_print_words({}, {}, {});",
+                word_groups_arg(&ws),
+                nl,
+                esc
+            ));
             self.emit("__SH_RC.store(0, Ordering::SeqCst);");
         }
     }
@@ -12409,7 +12714,11 @@ impl Render {
                 }
                 let w = self.words_expr(value);
                 self.add_helper("print_words");
-                self.emit(&format!("__sh_print_words(&[{w}], {}, false);", newline));
+                self.emit(&format!(
+                    "__sh_print_words({}, {}, false);",
+                    word_groups_arg(std::slice::from_ref(&w)),
+                    newline
+                ));
                 self.emit("__SH_RC.store(0, Ordering::SeqCst);");
             }
             IrStmt::WriteFile { path, content, append } => {
@@ -14474,7 +14783,7 @@ fn helper_source(h: &str) -> &'static str {
         "atof" => r#"fn __sh_atof(s: &str) -> f64 {
     s.trim().parse().unwrap_or(0.0)
 }"#,
-        "print_words" => r#"fn __sh_print_words(ws: &[Vec<Word>], nl: bool, esc: bool) {
+        "print_words" => r#"fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool, esc: bool) {
     // a word's `$((…))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) — bash suppresses the
     // WHOLE simple command, not just the word
@@ -14482,10 +14791,12 @@ fn helper_source(h: &str) -> &'static str {
     let mut s = String::new();
     let mut first = true;
     for w in ws {
-        for x in w {
+        // `w: &&[W]`: iterate the slice itself (not `.iter()`, which is the
+        // same thing written louder)
+        for x in *w {
             if !first { s.push(' '); }
             first = false;
-            s.push_str(x);
+            s.push_str(x.as_ref());
         }
     }
     if esc { s = __sh_echo_esc(&s); }
@@ -14504,7 +14815,7 @@ fn helper_source(h: &str) -> &'static str {
         // used `-e`, so the 19-line `__sh_echo_esc` need not be dragged
         // in. `esc` stays a parameter (call sites pass `false`) so the
         // two variants are drop-in interchangeable.
-        "print_words_noesc" => r#"fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
+        "print_words_noesc" => r#"fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
     // a word's `$((…))` arith expansion FAILED (an empty positional
@@ -14514,10 +14825,12 @@ fn helper_source(h: &str) -> &'static str {
     let mut s = String::new();
     let mut first = true;
     for w in ws {
-        for x in w {
+        // `w: &&[W]`: iterate the slice itself (not `.iter()`, which is the
+        // same thing written louder)
+        for x in *w {
             if !first { s.push(' '); }
             first = false;
-            s.push_str(x);
+            s.push_str(x.as_ref());
         }
     }
     if nl { s.push('\n'); }
@@ -15029,7 +15342,7 @@ fn __sh_v_len(name: &str) -> i64 {
         None => 0,
     }
 }"#,
-        "pipe" => r#"fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
+        "pipe" => r#"fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
     // handed back to `bash -c`. SIGPIPE works because the kernel closes the
@@ -21468,6 +21781,60 @@ mod tests {
     }
 
     #[test]
+    fn borrow_word_vecs_renders_static_slices_and_keeps_cow_for_runtime() {
+        // (a) all-literal → a static slice of static slices, no `vec!`,
+        // no `.into()`, no `String`
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_print_words(&[vec!["done".into()]], true)"#),
+            r#"__sh_print_words(&[&["done"]], true)"#
+        );
+        // a literal that was dressed up as an owned String loses the heap
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_print_words(&[vec!["100%\n".to_string().into()]], false)"#),
+            r#"__sh_print_words(&[&["100%\n"]], false)"#
+        );
+        // (b) literal + runtime → `Cow` elements, still a borrowed slice; the
+        // turbofish pins `W = Word` because `.into()` is otherwise ambiguous
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_print_words(&[vec!["a".into(), x]], false)"#),
+            r#"__sh_print_words::<Word>(&[&["a".into(), x]], false)"#
+        );
+        // an empty list has no element to infer `W` from
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_print_words(&[], true)"#),
+            r#"__sh_print_words::<Word>(&[], true)"#
+        );
+        // a runtime `Vec` group arrives already borrowed (`.as_slice()`);
+        // the list is kept verbatim and the type is pinned
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_print_words(&[__ws.as_slice()], true)"#),
+            r#"__sh_print_words::<Word>(&[__ws.as_slice()], true)"#
+        );
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_pipe(&[vec!["ls".into()].as_slice()], None, None)"#),
+            r#"__sh_pipe::<Word>(&[vec!["ls".into()].as_slice()], None, None)"#
+        );
+        // every stage of a pipeline is a literal argv
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_pipe(&[vec!["ls".into(), "-1".into()], vec!["wc".into()]], None, None)"#),
+            r#"__sh_pipe(&[&["ls", "-1"], &["wc"]], None, None)"#
+        );
+        // a runtime `Vec` group (a `__sh_cat` whose callers were inlined
+        // away) is borrowed through `.as_slice()`, never passed by value
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_print_words(&[__sh_cat(&[vec![a]])], true)"#),
+            r#"__sh_print_words::<Word>(&[__sh_cat(&[vec![a]]).as_slice()], true)"#
+        );
+        // shapes we do not classify are left exactly as emitted
+        for unchanged in [
+            r#"let name = "world".to_string();"#,
+            r#"__sh_v_set_w("arr", vec!["1".into()]);"#,
+        ] {
+            assert_eq!(borrow_word_vecs(unchanged), unchanged);
+        }
+    }
+
+    #[test]
     fn inline_format_args_moves_bare_idents_into_the_placeholder() {
         // one placeholder, one ident
         assert_eq!(
@@ -21943,7 +22310,7 @@ mod tests {
             "dead loop-var static kept:\n{out}"
         );
         assert!(
-            out.contains("println!(\"{}\", n)"),
+            out.contains("println!(\"{n}\")"),
             "read not bound to the element:\n{out}"
         );
     }
@@ -22519,8 +22886,10 @@ mod tests {
         let out = render("echo hi > /tmp/sh2_probe.txt\n");
         assert!(out.contains("__SH_OUTFILE_TL"), "{out}");
         assert!(out.contains("let mut used = false"), "{out}");
+        // a literal word vector is a borrowed static slice: no `Vec`, no
+        // `String`, no `.into()` tag
         assert!(
-            out.contains("__sh_print_words(&[vec![\"hi\".into()]], true)"),
+            out.contains("__sh_print_words(&[&[\"hi\"]], true)"),
             "{out}"
         );
     }
@@ -22586,8 +22955,13 @@ mod tests {
         // an UNQUOTED variable field-splits ($IFS), so its word is a
         // genuine multi-element Vec — the join helper is needed
         let out = render("echo $x\n");
-        assert!(out.contains("__sh_print_words("), "{out}");
-        assert!(out.contains("__sh_split_ifs("), "{out}");
+        // the split word list is a runtime `Vec`, so the call borrows it
+        // (`.as_slice()`) and pins the word type
+        assert!(
+            out.contains("__sh_print_words::<Word>(&[__sh_split_ifs("),
+            "{out}"
+        );
+        assert!(out.contains(".as_slice()]"), "{out}");
     }
 
     #[test]
@@ -22684,12 +23058,12 @@ mod tests {
         assert!(!out.contains("__SHV_x"), "{out}");
         // single-word dynamic echo prints directly (no helper)
         assert!(!out.contains("__sh_print_words"), "{out}");
-        // x is numerically typed here (assigned 5), so `{}` takes it
-        // directly rather than through a .to_string() copy
-        assert!(out.contains("println!(\"{}\", x)"), "{out}");
+        // x is numerically typed here (assigned 5), so the inline capture
+        // takes it directly rather than through a .to_string() copy
+        assert!(out.contains("println!(\"{x}\")"), "{out}");
         // `echo "x is $x"` prints the interpolation directly: no
         // `println!("{}", format!(..))` wrapper around it
-        assert!(out.contains("println!(\"x is {}\", x)"), "{out}");
+        assert!(out.contains("println!(\"x is {x}\")"), "{out}");
         assert!(!out.contains("format!(\"x is {}\""), "{out}");
     }
 
