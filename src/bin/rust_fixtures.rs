@@ -194,12 +194,14 @@ impl Idioms {
 /// — or one that is not here at all — fails the gate and names its sites; a
 /// lint that drops is reported so the baseline comes down with it.
 /// Measured on this tree, `cargo run --bin rust_fixtures -- --idiom-only`:
-/// 82 findings over the 22 generated programs, in 14 families. Two families
-/// the metric named (43 `bool_to_int_with_if` status conversions and 118
-/// `redundant_closure_for_method_calls`) are now 0 in the emitter and gone
-/// from this list — that is the ratchet working: the metric found them, the
-/// emitter was fixed, the baseline came down. `many_single_char_names` (11)
-/// is still clippy's observation about freshly emitted names, not ours.
+/// 66 findings over the 22 generated programs, in 14 families. Three families
+/// the metric named are now 0 in the emitter and gone from this list — 43
+/// `bool_to_int_with_if` status conversions, 118
+/// `redundant_closure_for_method_calls` and (in the promotion slice) most of
+/// `uninlined_format_args` (26 → 10) — that is the ratchet working: the metric
+/// found them, the emitter was fixed, the baseline came down.
+/// `many_single_char_names` (11) is still clippy's observation about freshly
+/// emitted names, not ours.
 const IDIOM_BASELINE: &[(&str, usize)] = &[
     ("clippy::cast_possible_wrap", 4),
     ("clippy::cast_sign_loss", 10),
@@ -213,7 +215,7 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[
     ("clippy::needless_pass_by_value", 4),
     ("clippy::single_match_else", 2),
     ("clippy::too_many_lines", 5),
-    ("clippy::uninlined_format_args", 26),
+    ("clippy::uninlined_format_args", 10),
     ("clippy::unreadable_literal", 2),
 ];
 

@@ -10,7 +10,7 @@ fn __sh_q_printf(s: &str) -> String {
         if (c as u32) < 32 || c as u32 == 127 { ansi = true; }
     }
     if ansi {
-        // control chars — bash switches to $'...' ANSI-C quoting
+        // control chars â bash switches to $'...' ANSI-C quoting
         let mut body = String::new();
         for c in s.chars() {
             match c {
@@ -23,9 +23,9 @@ fn __sh_q_printf(s: &str) -> String {
                 _ => body.push(c),
             }
         }
-        return format!("$'{}'", body);
+        return format!("$'{body}'");
     }
-    // plain word — backslash-escape the shell metachars bash %q escapes
+    // plain word â backslash-escape the shell metachars bash %q escapes
     let mut o = String::new();
     for c in s.chars() {
         match c {

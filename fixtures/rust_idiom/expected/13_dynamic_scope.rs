@@ -43,7 +43,7 @@ impl __ShVar {
 
 /// The store itself: every unpromoted name plus the one piece of `$?`-adjacent
 /// state a refused write leaves behind. `ro_trip` is consumed by the next
-/// status write, so `$?` is 1 exactly until the next command runs — what bash
+/// status write, so `$?` is 1 exactly until the next command runs â what bash
 /// reports for a failed assignment (`x=1` on a readonly name).
 struct __ShStore {
     vars: std::collections::BTreeMap<String, __ShVar>,
@@ -51,7 +51,7 @@ struct __ShStore {
     /// set by a REFUSED ASSIGNMENT: bash answers one by unwinding every
     /// enclosing compound command back to the top level (the shell keeps
     /// running, the statement's status is 1). Cleared at the top level, so a
-    /// refused `unset` — which bash fails without unwinding — never sets it.
+    /// refused `unset` â which bash fails without unwinding â never sets it.
     unwind: bool,
     /// source line of the statement being executed (`__sh_v_at`), which is
     /// what bash prefixes a refused write's diagnostic with
@@ -65,7 +65,7 @@ fn __sh_v_rc_trip() -> bool {
 /// happened in, then every body around it, up to the top-level statement list.
 /// Each emitted body asks this at the end of every statement and leaves itself
 /// when it is set; the top level clears it, so the shell carries on with the
-/// refused assignment's status — exactly what bash does.
+/// refused assignment's status â exactly what bash does.
 fn __sh_v_unwind_pending() -> bool {
     __SH_VARS.with(|s| s.borrow().unwind)
 }
@@ -85,7 +85,7 @@ fn __sh_prog() -> String {
     std::env::args().next().unwrap_or_default()
 }
 /// Record the source line of the statement whose store write can be refused
-/// (`readonly`). Bash's message is `<prog>: line N: <name>: …`; the renderer
+/// (`readonly`). Bash's message is `<prog>: line N: <name>: â¦`; the renderer
 /// knows N and hands it here, so no accessor formats a location itself.
 fn __sh_v_at(line: u32) {
     __SH_VARS.with(|s| s.borrow_mut().at_line = line);
@@ -134,7 +134,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
 }
 
 /// Save one name's whole entry (value plus flags) for a scope that must put
-/// it back afterwards — a subshell, a background capture, a dynamic scope.
+/// it back afterwards â a subshell, a background capture, a dynamic scope.
 fn __sh_v_save(name: &str) -> Option<__ShVar> {
     __sh_v_get(name)
 }
@@ -148,7 +148,7 @@ fn __sh_v_restore_one(name: &str, saved: Option<__ShVar>) {
     });
 }
 
-/// `unset NAME` — a readonly name keeps its entry and fails like bash.
+/// `unset NAME` â a readonly name keeps its entry and fails like bash.
 fn __sh_v_unset(name: &str) {
     let mut denied = false;
     __SH_VARS.with(|s| {
@@ -173,7 +173,7 @@ fn __sh_v_unset(name: &str) {
     }
 }
 
-/// `export NAME` — the flag lives in the store, so every later write keeps
+/// `export NAME` â the flag lives in the store, so every later write keeps
 /// the child environment in sync.
 fn __sh_v_export(name: &str) {
     let mut val = None;
@@ -186,7 +186,7 @@ fn __sh_v_export(name: &str) {
     if let Some(v) = val { std::env::set_var(name, v); }
 }
 
-/// `readonly NAME` / `declare -r` — refusal happens on every later write.
+/// `readonly NAME` / `declare -r` â refusal happens on every later write.
 fn __sh_v_mark_readonly(name: &str) {
     __SH_VARS.with(|s| {
         let mut s = s.borrow_mut();

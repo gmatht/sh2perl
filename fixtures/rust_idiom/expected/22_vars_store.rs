@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
 static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
+static __SH_ARGV: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static __SH_OUT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 static __SH_STDIN: std::sync::Mutex<Option<Box<dyn std::io::Read + Send>>> = std::sync::Mutex::new(None);
@@ -10,6 +10,7 @@ static __SH_STDIN_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync
 
 static __SH_PIPESTATUS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
+static __SH_TRAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -29,8 +30,8 @@ fn __sh_wq(ws: &[Word]) -> String {
 fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
-    // a word's `$((…))` arith expansion FAILED (an empty positional
-    // makes the expanded text a syntax error) — bash suppresses the
+    // a word's `$((â¦))` arith expansion FAILED (an empty positional
+    // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
     if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
@@ -50,7 +51,7 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
         b.extend_from_slice(s.as_bytes());
         return;
     }
-    print!("{}", s);
+    print!("{s}");
 }
 
 fn __sh_puts(s: &str) {
@@ -66,12 +67,12 @@ fn __sh_puts(s: &str) {
         b.extend_from_slice(s.as_bytes());
         return;
     }
-    print!("{}", s);
+    print!("{s}");
 }
 
 fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin
-    // (`echo x | grep -f <(…)` — the grep reads the echo's buffer)
+    // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
     let mut input = input.map(<[u8]>::to_vec);
     let stdin_path = __SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if input.is_none() && stdin_path.is_none() {
@@ -85,7 +86,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
     if !want_out {
-        // the child inherits fd 1 raw — flush Rust's buffered stdout
+        // the child inherits fd 1 raw â flush Rust's buffered stdout
         // first so prints BEFORE the child hit the pipe first
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
@@ -172,6 +173,15 @@ fn __sh_read_fields(line: &str, ifs: &str, n: usize) -> Vec<Word> {
     fields
 }
 
+fn __sh_arg(i: usize) -> String {
+    __SH_ARGV.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(i).cloned().unwrap_or_default()
+}
+
+fn __sh_run_traps() {
+    let hs = std::mem::take(&mut *__SH_TRAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    for h in hs { let _ = __sh_spawn(&h, None); }
+}
+
 /// One stored value: the shell-visible text plus whichever typed payload
 /// the renderer chose for the name. `text` reads every payload, so the value
 /// type is complete in every program without a dead field.
@@ -210,7 +220,7 @@ impl __ShVar {
 
 /// The store itself: every unpromoted name plus the one piece of `$?`-adjacent
 /// state a refused write leaves behind. `ro_trip` is consumed by the next
-/// status write, so `$?` is 1 exactly until the next command runs — what bash
+/// status write, so `$?` is 1 exactly until the next command runs â what bash
 /// reports for a failed assignment (`x=1` on a readonly name).
 struct __ShStore {
     vars: std::collections::BTreeMap<String, __ShVar>,
@@ -218,7 +228,7 @@ struct __ShStore {
     /// set by a REFUSED ASSIGNMENT: bash answers one by unwinding every
     /// enclosing compound command back to the top level (the shell keeps
     /// running, the statement's status is 1). Cleared at the top level, so a
-    /// refused `unset` — which bash fails without unwinding — never sets it.
+    /// refused `unset` â which bash fails without unwinding â never sets it.
     unwind: bool,
     /// source line of the statement being executed (`__sh_v_at`), which is
     /// what bash prefixes a refused write's diagnostic with
@@ -232,7 +242,7 @@ fn __sh_v_rc_trip() -> bool {
 /// happened in, then every body around it, up to the top-level statement list.
 /// Each emitted body asks this at the end of every statement and leaves itself
 /// when it is set; the top level clears it, so the shell carries on with the
-/// refused assignment's status — exactly what bash does.
+/// refused assignment's status â exactly what bash does.
 fn __sh_v_unwind_pending() -> bool {
     __SH_VARS.with(|s| s.borrow().unwind)
 }
@@ -252,7 +262,7 @@ fn __sh_prog() -> String {
     std::env::args().next().unwrap_or_default()
 }
 /// Record the source line of the statement whose store write can be refused
-/// (`readonly`). Bash's message is `<prog>: line N: <name>: …`; the renderer
+/// (`readonly`). Bash's message is `<prog>: line N: <name>: â¦`; the renderer
 /// knows N and hands it here, so no accessor formats a location itself.
 fn __sh_v_at(line: u32) {
     __SH_VARS.with(|s| s.borrow_mut().at_line = line);
@@ -301,7 +311,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
 }
 
 /// Save one name's whole entry (value plus flags) for a scope that must put
-/// it back afterwards — a subshell, a background capture, a dynamic scope.
+/// it back afterwards â a subshell, a background capture, a dynamic scope.
 fn __sh_v_save(name: &str) -> Option<__ShVar> {
     __sh_v_get(name)
 }
@@ -315,7 +325,7 @@ fn __sh_v_restore_one(name: &str, saved: Option<__ShVar>) {
     });
 }
 
-/// `unset NAME` — a readonly name keeps its entry and fails like bash.
+/// `unset NAME` â a readonly name keeps its entry and fails like bash.
 fn __sh_v_unset(name: &str) {
     let mut denied = false;
     __SH_VARS.with(|s| {
@@ -340,7 +350,7 @@ fn __sh_v_unset(name: &str) {
     }
 }
 
-/// `export NAME` — the flag lives in the store, so every later write keeps
+/// `export NAME` â the flag lives in the store, so every later write keeps
 /// the child environment in sync.
 fn __sh_v_export(name: &str) {
     let mut val = None;
@@ -353,12 +363,33 @@ fn __sh_v_export(name: &str) {
     if let Some(v) = val { std::env::set_var(name, v); }
 }
 
-/// `readonly NAME` / `declare -r` — refusal happens on every later write.
+/// `readonly NAME` / `declare -r` â refusal happens on every later write.
 fn __sh_v_mark_readonly(name: &str) {
     __SH_VARS.with(|s| {
         let mut s = s.borrow_mut();
         s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty).readonly = true;
     });
+}
+
+fn __sh_v_i(name: &str) -> i64 {
+    match __sh_v_get(name) {
+        Some(v) => match v.val.int {
+            Some(n) => n,
+            None => v.val.text().trim().parse::<i64>().unwrap_or(0),
+        },
+        None => 0,
+    }
+}
+fn __sh_v_set_i(name: &str, v: i64) {
+    __sh_v_put(name, __ShVal { int: Some(v), ..__ShVal::default() });
+}
+/// In-place mutation of an int home: the store materializes the value, runs
+/// the body, and writes it back through `__sh_v_put` (readonly/export apply).
+fn __sh_vw_i<R>(name: &str, f: impl FnOnce(&std::cell::Cell<i64>) -> R) -> R {
+    let tmp = std::cell::Cell::new(__sh_v_i(name));
+    let r = f(&tmp);
+    __sh_v_set_i(name, tmp.get());
+    r
 }
 
 fn __sh_v_s(name: &str) -> String {
@@ -681,7 +712,31 @@ __any
     __sh_print_words(&[vec![format!("unset-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_print_words(&[vec![format!("limit={}", __sh_v_s("LIMIT")).into()]], true);
+    __sh_v_unwind_clear();
+    __sh_v_at(121);
+    __sh_v_set_i("TRAPPED", 0);
+    __sh_v_unwind_clear();
+    __SH_TRAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("TRAPPED=9".to_string());
+    __sh_v_unwind_clear();
+    __sh_v_at(124);
+    { let __src = std::fs::read_to_string("/dev/null").unwrap_or_default(); for __line in __src.lines() { if let Some((__n, __val)) = __line.trim().split_once('=') { if __n == "GREETING" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("GREETING", __v.trim().to_string()); } else if __n == "LIMIT" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("LIMIT", __v.trim().to_string()); } else if __n == "NAMEREF_ALIAS" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_ALIAS", __v.trim().to_string()); } else if __n == "NAMEREF_TARGET" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_TARGET", __v.trim().to_string()); } else if __n == "POSARG" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("POSARG", __v.trim().to_string()); } else if __n == "TRAPPED" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_i("TRAPPED", __v.trim().parse::<i64>().unwrap_or(0)); } else if __n == "i" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("i", __v.trim().to_string()); } else if __n == "n" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("n", __v.trim().to_string()); } else if __n == "w" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("w", __v.trim().to_string()); } else { std::env::set_var(__n, __val.trim()); } } } }
+    __sh_v_unwind_clear();
+    __sh_v_at(126);
+    __sh_v_set_s("NAMEREF_TARGET", "1".to_string());
+    __sh_v_unwind_clear();
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __sh_v_unwind_clear();
+    __sh_print_words(&[vec![format!("alias={} target={}", __sh_v_s("NAMEREF_TARGET"), __sh_v_s("NAMEREF_TARGET")).into()]], true);
+    __sh_v_unwind_clear();
+    __sh_v_at(130);
+    __sh_v_set_s("POSARG", __sh_arg(0));
+    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __sh_v_unwind_clear();
+    __sh_print_words(&[vec![format!("pos=[{}] argc={}", __sh_v_s("POSARG"), __SH_ARGV.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()).into()]], true);
+    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    let __sh_final = __SH_RC.load(Ordering::SeqCst);
+    __sh_run_traps();
+    std::process::exit(__sh_final);
 }
 
 fn grow() -> String {

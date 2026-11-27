@@ -30,7 +30,7 @@ fn __sh_q_printf(s: &str) -> String {
         if (c as u32) < 32 || c as u32 == 127 { ansi = true; }
     }
     if ansi {
-        // control chars — bash switches to $'...' ANSI-C quoting
+        // control chars â bash switches to $'...' ANSI-C quoting
         let mut body = String::new();
         for c in s.chars() {
             match c {
@@ -43,9 +43,9 @@ fn __sh_q_printf(s: &str) -> String {
                 _ => body.push(c),
             }
         }
-        return format!("$'{}'", body);
+        return format!("$'{body}'");
     }
-    // plain word — backslash-escape the shell metachars bash %q escapes
+    // plain word â backslash-escape the shell metachars bash %q escapes
     let mut o = String::new();
     for c in s.chars() {
         match c {
@@ -721,5 +721,7 @@ fn main() {
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(__SH_RC.load(Ordering::SeqCst));
     __SH_RC.store(__sh_spawn(&format!("{} < {}", __sh_wq(&["wc".into(), "-l".into()]), __sh_q("joined.txt")), None), Ordering::SeqCst);
     __sh_print_words(&[vec!["end\n".to_string().into()]], false);
+    __sh_v_set_s("PRINTF_NUM", __sh_printf("%d", &["42".to_string().into()]));
+    __sh_print_words(&[vec![format!("pn={}", __sh_v_s("PRINTF_NUM")).into()]], true);
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }

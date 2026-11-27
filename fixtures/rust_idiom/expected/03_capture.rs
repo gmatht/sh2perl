@@ -15,8 +15,8 @@ static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::
 fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
-    // a word's `$((…))` arith expansion FAILED (an empty positional
-    // makes the expanded text a syntax error) — bash suppresses the
+    // a word's `$((â¦))` arith expansion FAILED (an empty positional
+    // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
     if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
@@ -36,14 +36,14 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
         b.extend_from_slice(s.as_bytes());
         return;
     }
-    print!("{}", s);
+    print!("{s}");
 }
 
 fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
     // handed back to `bash -c`. SIGPIPE works because the kernel closes the
-    // read end — buffering a stage's bytes in a Vec between stages would
+    // read end â buffering a stage's bytes in a Vec between stages would
     // deadlock `yes | head`.
     if stages.is_empty() { return 0; }
     let mut input = input.map(<[u8]>::to_vec);
@@ -149,5 +149,5 @@ fn main() {
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
-    __sh_print_words(&[vec![format!("count={}", files).into()]], true);
+    __sh_print_words(&[vec![format!("count={files}").into()]], true);
 }

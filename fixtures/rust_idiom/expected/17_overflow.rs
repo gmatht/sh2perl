@@ -9,5 +9,5 @@ fn main() {
         i += 1;
     }
     let b: i64 = a * a;
-    println!("{}", b);
+    println!("{b}");
 }

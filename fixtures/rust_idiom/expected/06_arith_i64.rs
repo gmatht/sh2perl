@@ -20,5 +20,5 @@ fn main() {
     let x = __sh_div(7,2);
     let y = __sh_mod(7,3);
     let p = __sh_pow(2,10);
-    println!("{} {} {}", x, y, p);
+    println!("{x} {y} {p}");
 }

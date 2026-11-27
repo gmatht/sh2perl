@@ -8,5 +8,5 @@ fn main() {
 fn greet(p0: String) -> String {
     let who = p0;
     __SH_RC.store(0, Ordering::SeqCst);
-    format!("hi {}", who)
+    format!("hi {who}")
 }

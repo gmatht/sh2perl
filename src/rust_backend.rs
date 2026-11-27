@@ -2632,6 +2632,136 @@ fn unwrap_policy(t: &str) -> String {
     s
 }
 
+/// `format!("hi {}", who)` → `format!("hi {who}")`: a bare identifier is
+/// captured by the inline placeholder, so the positional argument was never
+/// needed. Same text, same evaluation order, one less argument for clippy's
+/// `uninlined_format_args` to name — the family the idiom metric found.
+///
+/// Deliberately conservative: the macro must be `print!`/`println!`/
+/// `format!`, its first argument a plain `"…"` literal, every placeholder in
+/// that literal a bare `{}` (a `{:.*}` precision spec consumes two arguments
+/// and is left alone), and every argument after the literal a bare
+/// identifier. Anything else keeps the call exactly as emitted. Runs on the
+/// whole text as a scanner, so macro names inside string contents are not
+/// touched.
+fn inline_format_args(text: &str) -> String {
+    const MACROS: [&str; 3] = ["format!", "println!", "print!"];
+    fn is_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    /// Rewrite one `"…"` literal body: `{}` slots become `{ident}`, `{{`/`}}`
+    /// stay escapes. `None` = a placeholder we do not handle.
+    fn fill(body: &str, idents: &[&str]) -> Option<String> {
+        let mut out = String::with_capacity(body.len() + 8 * idents.len());
+        let mut it = body.chars().peekable();
+        let mut n = 0usize;
+        while let Some(c) = it.next() {
+            if c == '{' {
+                match it.peek() {
+                    Some('{') => {
+                        it.next();
+                        out.push_str("{{");
+                    }
+                    Some('}') => {
+                        it.next();
+                        let id = idents.get(n)?;
+                        n += 1;
+                        out.push('{');
+                        out.push_str(id);
+                        out.push('}');
+                    }
+                    _ => return None,
+                }
+            } else if c == '}' {
+                // `}}` is the escaped brace; a lone `}` is not our shape
+                if it.peek() != Some(&'}') {
+                    return None;
+                }
+                it.next();
+                out.push_str("}}");
+            } else {
+                out.push(c);
+            }
+        }
+        if n == idents.len() { Some(out) } else { None }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let b = text.as_bytes();
+    while i < text.len() {
+        let c = b[i];
+        if c == b'"' {
+            // copy a string literal (escapes included)
+            let start = i;
+            i += 1;
+            while i < text.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if b[i - 1] == b'"' {
+                    break;
+                }
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // a macro name must start at a word boundary
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < text.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            let macro_name = MACROS.iter().find(|m| m.trim_end_matches('!') == word);
+            if let Some(m) = macro_name {
+                let bang = start + m.len() - 1;
+                if text.as_bytes().get(bang) == Some(&b'!') && text.as_bytes().get(bang + 1) == Some(&b'(') {
+                    let open = bang + 1;
+                    if let Some(close) = scan_matching(text, open) {
+                        let args = split_args(&text[open + 1..close]);
+                        let mut done = None;
+                        if args.len() >= 2 {
+                            let lit = args[0];
+                            if lit.len() > 1 && lit.starts_with('"') && lit.ends_with('"') {
+                                let idents: Option<Vec<&str>> = args[1..]
+                                    .iter()
+                                    .map(|a| if is_ident(a) { Some(*a) } else { None })
+                                    .collect();
+                                if let Some(ids) = idents {
+                                    if let Some(filled) = fill(&lit[1..lit.len() - 1], &ids) {
+                                        done = Some(format!("{}(\"{filled}\")", m));
+                                    }
+                                }
+                            }
+                        }
+                        match done {
+                            Some(call) => {
+                                out.push_str(&call);
+                                i = close + 1;
+                                continue;
+                            }
+                            None => {
+                                out.push_str(&text[start..close + 1]);
+                                i = close + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push_str(word);
+            continue;
+        }
+        out.push(c as char);
+        i += 1;
+    }
+    out
+}
+
 /// Drop the literal `false` `esc` argument from `__sh_print_words` calls.
 ///
 /// Only used when the program contains no `echo -e`, i.e. when the renderer
@@ -3715,6 +3845,9 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     } else {
         text
     };
+    // Idiom pass on the FINAL text (after golf, so the names are the ones that
+    // ship): a bare argument candidate moves into its `{}` placeholder.
+    let text = inline_format_args(&text);
     // Post-render guard: a pass-2 local must never be referenced through
     // its (undeclared) static name — the failure would otherwise surface
     // as a confusing rustc error, or silently bind a different static.
@@ -19871,11 +20004,45 @@ fn loop_var_scan_arith(a: &ArithAst, var: &str, u: &mut LoopVarUse) {
 }
 
 /// Pass-2 locals: scalar vars whose every mention sits in a single scope
-/// (main, or one user function) and none of whose mentions is PINNED. Arrays
-/// and assoc keep global storage (the list lowering owns them), and anything
-/// a dynamic-name builtin can reach (`export`, `read`, `unset`,
-/// `printf -v`, `trap`, `eval`/`source`, … — see `dynamic_var_names`) stays
-/// global too.
+/// (main, or one user function) and none of whose mentions is PINNED.
+///
+/// # THE PROMOTION POISON LIST
+///
+/// This function is the single place the safe slice is defined, and this
+/// list is the whole reason a name is refused. Each entry names the mechanism
+/// that enforces it, so there is no scattered special case:
+///
+/// 1. **dynamic scope** — every mention must sit in ONE scope (main, or one
+///    function). A name read in a function and written at top level is not a
+///    `let`: bash resolves it in the CALLER's frame at run time, which a
+///    lexical binding cannot reproduce. (`13_dynamic_scope`.)
+/// 2. **pinned mention** — subshell `( )`, `&`, a pipeline child, a closure
+///    body or opaque asm (`use_scopes`'s `pin` bit). A separate process
+///    cannot see a `let`, so a value one may write stays in the store.
+///    (`14_capture_pin`, `22_vars_store`.)
+/// 3. **`eval`, `source`/`.`** — `dynamic_var_names` returns `None` and NO
+///    name in the program is promoted: either can touch any name at run
+///    time. (`18_eval_poison`.)
+/// 4. **name-taking builtins** — `trap`, `export`, `readonly`, `read`,
+///    `unset`, `mapfile`/`readarray`, `getopts`, `set`, `printf -v` poison
+///    every name they name (`head_poison`); `declare`/`local`/`typeset` do
+///    NOT (a function-local binding is exactly what a `let` renders), but
+///    `-n` (nameref) and `-g` (write the global) veto the program
+///    (`program_binds_nameref`, `head_poison`). (`15_export_poison`,
+///    `22_vars_store`.)
+/// 5. **indirect expansion** `${!name}` — a name computed at run time cannot
+///    be served by a `let`, so `walk_expr` bails on the whole program.
+/// 6. **arrays / associative arrays** — every name in `arrays`/`assoc` is
+///    skipped: the list lowering owns their storage. (`05_array`.)
+/// 7. **specials and positionals** — `is_special_var`: `$@`/`$*`/`$#`/`$?`,
+///    `$0…`, `SECONDS`, `RANDOM`, `LINENO`, `PIPESTATUS`, `OPTARG`, `OPTIND`,
+///    `IFS`, `FUNCNAME`, `BASH_*`. The shell maintains them, not the
+///    statement that appears to write them.
+/// 8. **a name the emitter cannot attribute** — a `getVar`/`setVar` whose
+///    argument is not a literal string bails the whole program (`walk_expr`).
+///
+/// Widening any entry is a semantics change: 11_promote is the control that
+/// must stay `let`-bound, and each poison fixture above must stay store-backed.
 ///
 /// The shared [`crate::shir_passes::list_profile::local_scope`] also refuses
 /// a name with any `risky` mention. That bit models a renderer that lowers an
@@ -20057,7 +20224,18 @@ fn program_binds_nameref(prog: &IrProgram) -> bool {
 fn is_special_var(name: &str) -> bool {
     name.is_empty()
         || name.chars().all(|c| c.is_ascii_digit())
-        || matches!(name, "@" | "*" | "#" | "?" | "$" | "!" | "-" | "_" | "PPID" | "BASHPID")
+        // Shell-maintained names: bash writes them around every statement
+        // (`LINENO`, `PIPESTATUS`), on a timer (`SECONDS`), on each expansion
+        // (`RANDOM`), or from the option parser (`OPTARG`/`OPTIND`). A `let`
+        // bound at the statement that appears to write the name would keep
+        // the stale value the shell never had, so they stay in the store.
+        || name.starts_with("BASH_")
+        || matches!(
+            name,
+            "@" | "*" | "#" | "?" | "$" | "!" | "-" | "_"
+                | "PPID" | "BASHPID" | "SECONDS" | "RANDOM" | "LINENO" | "PIPESTATUS"
+                | "OPTARG" | "OPTIND" | "IFS" | "FUNCNAME" | "SHELLOPTS" | "EUID" | "UID"
+        )
 }
 
 /// The subset of `arrays` that is written with an ELEMENT index
@@ -21287,6 +21465,36 @@ mod tests {
         let out = render("echo -n \"a\"\necho -e \"x\\ty\"\n");
         assert!(out.contains("print!(\"a\")"), "{out}");
         assert!(out.contains("println!(\"x\\ty\")"), "{out}");
+    }
+
+    #[test]
+    fn inline_format_args_moves_bare_idents_into_the_placeholder() {
+        // one placeholder, one ident
+        assert_eq!(
+            inline_format_args(r#"println!("hi {}", who)"#),
+            r#"println!("hi {who}")"#
+        );
+        // several, in order
+        assert_eq!(
+            inline_format_args(r#"format!("{} {}", a, b)"#),
+            r#"format!("{a} {b}")"#
+        );
+        // escaped braces stay escaped
+        assert_eq!(
+            inline_format_args(r#"format!("x {{y}} {}", v)"#),
+            r#"format!("x {{y}} {v}")"#
+        );
+        // anything else is left exactly as emitted
+        for unchanged in [
+            r#"format!("{:.*}", p, v)"#,
+            r#"format!("{}", foo())"#,
+            r#"format!("{} {}", a)"#,
+            r#"format!("{a}")"#,
+            r#"write!(f, "{}", s)"#,
+            r#"let s = "format!(\"{}\", x)";"#,
+        ] {
+            assert_eq!(inline_format_args(unchanged), unchanged);
+        }
     }
 
     #[test]

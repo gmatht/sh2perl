@@ -9,8 +9,8 @@ static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::
 fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
-    // a word's `$((…))` arith expansion FAILED (an empty positional
-    // makes the expanded text a syntax error) — bash suppresses the
+    // a word's `$((â¦))` arith expansion FAILED (an empty positional
+    // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
     if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
@@ -30,7 +30,7 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
         b.extend_from_slice(s.as_bytes());
         return;
     }
-    print!("{}", s);
+    print!("{s}");
 }
 
 fn main() {

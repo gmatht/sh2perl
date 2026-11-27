@@ -19,3 +19,8 @@ echo "lines=$lastcats"
 grep -h . alpha.txt beta.txt > joined.txt | wc -c
 wc -l < joined.txt
 printf 'end\n'
+
+# POISON LIST: `printf -v NAME` writes the name it is handed, so NAME stays in
+# the store (no `let` for it) — the same `head_poison` entry as `export`.
+printf -v PRINTF_NUM "%d" 42
+echo "pn=$PRINTF_NUM"

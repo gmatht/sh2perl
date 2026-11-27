@@ -109,8 +109,10 @@ when all of these hold:
   separate-process construct (`( )`, `&`, a pipeline) or opaque asm;
 - no construct can reach the name dynamically: `eval`/`source` bail the whole
   analysis; `export`/`readonly`/`unset`/`read`/`mapfile`/`getopts`/`set`/
-  `trap`/`printf -v` poison the name; `declare -n`/`-g` bail it; arrays,
-  assoc arrays and shell specials never promote.
+  `trap`/`printf -v` poison the name; `declare -n`/`-g` bail it; arrays and
+  assoc arrays never promote, and neither do shell specials — `SECONDS`,
+  `RANDOM`, `LINENO`, `PIPESTATUS`, `OPTARG`, `OPTIND`, `IFS`, `FUNCNAME`,
+  `BASH_*`, and the positionals `$0…`/`$@`/`$*`/`$#`/`$?` (`is_special_var`).
 
 The shared `Use::risky` bit is deliberately not consulted — it models a
 renderer that lowers an argument through a *capturing* file-scope helper, and
@@ -237,7 +239,7 @@ struct __ShVal   { s: String, int: Option<i64>, words: Option<Vec<Word>>,
 Measured over the fixture set (`fixtures/rust_idiom/expected/*.rs`): per-
 variable `static __SHV_…` **6 → 0**, store call sites naming a key
 **21 → 72**, programs carrying the store **7 of 22** (one `__SH_VARS` each),
-emitted lines **3399** over all 22 fixtures (`22_vars_store`: 717 lines, 50
+emitted lines **3456** over all 22 fixtures (`22_vars_store`: 772 lines, 65
 store call sites). The cost is helper lines: ~210 per program that uses it
 (the `$0`/line plumbing for the refusal diagnostic is inside that budget), so
 emitted lines went **1371 → 2682** over the 21 pre-existing fixtures. The per-variable static it
@@ -255,8 +257,11 @@ whole-program poison list is `eval`, `.`/`source`, `declare -n` (nameref),
 computed at run time) and any non-literal `getVar`/`setVar` name; the
 per-name poisons are `export`/`readonly`/`declare -g`/`unset`/`read`/
 `mapfile`/`getopts`/`set`/`trap`/`printf -v NAME`/`let` and the `NAME=value`
-words those take. The harness reports the promoted-vs-stored split per
-fixture (24 promoted / 46 store accesses over 22 fixtures) from the same
+words those take. The list is written down once — the doc comment on
+`compute_local_vars` ("THE PROMOTION POISON LIST"), each entry naming the
+function that enforces it — so widening the slice means editing that list,
+not hunting scattered refusals. The harness reports the promoted-vs-stored split per
+fixture (24 promoted / 89 store accesses over 22 fixtures) from the same
 verdict the renderer uses, and fails a fixture when a promoted name has no
 binding in the emitted text or when a per-variable `static __SHV_…`
 reappears. What stays stored is documented in `fixtures/rust_idiom/README.md`
@@ -395,7 +400,7 @@ with the reason per name.
   profiles; **clippy `-D warnings` in debug *and* `-O`**, which must be
   EMPTY; and the **idiom metric**: every `clippy::*` diagnostic the `pedantic`
   group raises over the generated program, counted by lint name and ratcheted
-  against the measured `IDIOM_BASELINE` — **82 findings in 14 families** on
+  against the measured `IDIOM_BASELINE` — **66 findings in 14 families** on
   this tree, and a family that grows or is not in the baseline fails the gate
   and prints every `fixture:line: message`. Nothing is a hand-written pattern
   list, so an idiom nobody classified is measured by the same number:
@@ -404,7 +409,9 @@ with the reason per name.
   metric was made clippy-derived, and fixing them in the emitter —
   `i32::from(cond)` for every `if cond { 1 } else { 0 }` status write, method
   paths instead of `|e| e.into_inner()` / `|x| x.to_string()` closures — took
-  the score 243 → 82; `clippy::many_single_char_names` (11) is still an
+  the score 243 → 82, and the `inline_format_args` pass (a bare identifier
+  moves into its `{}` placeholder) took `uninlined_format_args` 26 → 10, so the
+  tree measures 66; `clippy::many_single_char_names` (11) is still an
   emitted-name finding nobody predicted. The targeted
   assertions survive as hard failures — zero `#[allow(`, zero
   `.unwrap()`/`.expect(`/`panic!`/`unreachable!`, zero per-variable store

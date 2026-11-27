@@ -9,5 +9,5 @@ fn main() {
     for n in [1, 2, 3] {
         total += n;
     }
-    println!("total={}", total);
+    println!("total={total}");
 }

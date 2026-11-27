@@ -67,9 +67,12 @@ Re-render after a backend change, then look at the diff:
    emitter (`i32::from(cond)` instead of the if/else, and
    `std::sync::PoisonError::into_inner` / `ToString::to_string` /
    `char::to_lowercase` / `<[u8]>::to_vec` as paths instead of closures), which
-   took the score to **82 findings in 14 families**. What is left is mostly
-   `clippy::uninlined_format_args` (26) and `clippy::many_single_char_names`
-   (11) — clippy's observations about the rendered text, not ours.
+   took the score to 82, and a final pass that moves a bare identifier into its
+   `{}` placeholder (`format!("hi {}", who)` → `format!("hi {who}")`, in
+   `inline_format_args`) took `uninlined_format_args` 26 → 10: the score is now
+   **66 findings in 14 families**. What is left is mostly
+   `clippy::many_single_char_names` (11) and `clippy::cast_sign_loss` (10) —
+   clippy's observations about the rendered text, not ours.
    `cargo run --bin rust_fixtures -- --idiom-only` runs the
    render, census, metric and mirror check without the rustc/behaviour passes.
 
@@ -159,8 +162,8 @@ The hand-written families that metric replaced summed, over the 22 fixtures, to
 while 43 `if b { 1 } else { 0 }` status conversions and 118 redundant closures
 sat unmeasured. The replacement measured **243** findings over the same 22
 generated programs in 16 clippy families; fixing those two families in the
-emitter (they are named, so they can be) left **82 in 14**, ratcheted per
-family.
+emitter (they are named, so they can be) left 82 in 14, and the format-argument
+pass left **66 in 14**, ratcheted per family.
 
 Per fixture, `to_string`/`clone`/`parse` (`05`, `15`, `16`, `17` are the ones
 that moved): `01 1/0/0`, `02 1/0/0`, `03 1/1/0`, `04 1/0/0`, `05 0/0/1`,
@@ -278,8 +281,8 @@ struct __ShVal   { s: String, int: Option<i64>, words: Option<Vec<Word>>,
 Measured over the fixture set (before = `5a41d43a0`, after = this tree):
 per-variable `static __SHV_…` **6 → 0**; programs carrying the store: **7**
 (one `__SH_VARS` each, `05`, `13`, `14`, `15`, `18`, `21`, `22`); store call
-sites naming a key **21 → 72**; emitted lines over all 22 fixtures **3399**
-(`22_vars_store` alone: 717 lines, 50 store call sites). The store helper costs
+sites naming a key **21 → 89**; emitted lines over all 22 fixtures **3456**
+(`22_vars_store` alone: 772 lines, 65 store call sites). The store helper costs
 ~200 lines per program that uses it — the location plumbing
 (`__sh_prog`/`__sh_v_at`/`__sh_v_where`) is part of that budget — and that is
 the trade: one shared, documented, flag-carrying store instead of a static plus
@@ -331,9 +334,21 @@ Measured per fixture (`cargo run --bin rust_fixtures`), `let` / `store`:
 | 14_capture_pin | 1 | 4 | `n` is written inside `$( … )` (a subshell) |
 | 15_export_poison | 0 | 5 | `COUNT` is exported (reachable by name from a child) |
 | 18_eval_poison | 0 | 6 | `eval` can reach `n` at run time |
-| 21_pipeline_interleave | 1 | 2 | the stage variables of the pipeline/pin paths |
-| 22_vars_store | 0 | 50 | `GREETING` (export + unset), `LIMIT` (readonly), `n` (function + main), `w` (pipeline `read`) |
-| **TOTAL** | **24** | **72** | |
+| 21_pipeline_interleave | 1 | 4 | the stage variables of the pipeline/pin paths, plus `PRINTF_NUM` (`printf -v` names it) |
+| 22_vars_store | 0 | 65 | `GREETING` (export + unset), `LIMIT` (readonly), `n` (function + main), `w` (pipeline `read`), `TRAPPED` (`trap`), `NAMEREF_TARGET` (`declare -n`), `POSARG`, and every name after the `. /dev/null` (`source` bails the whole program) |
+| **TOTAL** | **24** | **89** | |
+
+The refusals are one named list, not scattered special cases: the doc comment
+on `compute_local_vars` is **the** definition of the slice and enumerates each
+poison entry with the function that enforces it (dynamic scope, pinned
+subshell/pipeline mentions, `eval`/`source`, the name-taking builtins
+their `head_poison` table names — `export`/`readonly`/`read`/`unset`/
+`printf -v`/`trap`/`getopts`/… — `declare -n`, `${!name}`, arrays, the
+`is_special_var` set (`SECONDS`, `RANDOM`, `LINENO`, `PIPESTATUS`, `OPTARG`,
+`OPTIND`, `IFS`, `BASH_*`), positionals, and any name the emitter cannot
+attribute). `22_vars_store` exercises `trap`, `source`, `declare -n` and a
+positional read, `21_pipeline_interleave` exercises `printf -v`, and 13/14/15/18
+cover the dynamic-scope, capture, `export` and `eval` entries.
 
 11_promote and 18_eval_poison are the two halves of the boundary written
 down as programs: `count`, `name`, `total` and `n` in 11 become `let`
@@ -423,9 +438,9 @@ the emitted file). From `cargo run --bin rust_fixtures`:
 | 07_redirect | 44 | 1 | 0 | 0 |
 | 19_printf_literal | 31 | 4 | 0 | 0 |
 | 20_printf_dynamic | 235 | 0 | 1 | 114 |
-| 21_pipeline_interleave | 672 | 4 | 3 | 114 |
+| 21_pipeline_interleave | 727 | 4 | 4 | 114 |
 | the other 18 fixtures | — | 0 | 0 | 0 |
-| **TOTAL (22 fixtures)** | **2774** | **9** | **4** | **228** |
+| **TOTAL (22 fixtures)** | **3456** | **9** | **5** | **228** |
 
 Before/after, measured rather than remembered:
 

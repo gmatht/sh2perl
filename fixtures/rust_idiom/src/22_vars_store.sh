@@ -110,3 +110,22 @@ echo "unset-while rc=$?"
 ( unset LIMIT; echo "unset-sub-after rc=$?" )
 echo "unset-sub rc=$?"
 echo "limit=$LIMIT"
+
+# ── THE POISON LIST, EXERCISED ────────────────────────────────────────────
+# Each statement below is one entry of `compute_local_vars`'s poison list
+# (see its doc). The name it reaches must keep store traffic: no `let` for it,
+# whatever the value looks like. If the slice is ever widened, this fixture's
+# golden changes and the harness fails it instead of silently changing what
+# bash sees.
+# trap: the handler runs at EXIT and may write any name
+TRAPPED=0
+trap 'TRAPPED=9' EXIT
+# source/`.`: an empty file, but the analysis cannot know that
+. /dev/null
+# declare -n: the alias resolves storage by run-time name
+NAMEREF_TARGET=1
+declare -n NAMEREF_ALIAS=NAMEREF_TARGET
+echo "alias=$NAMEREF_ALIAS target=$NAMEREF_TARGET"
+# positional parameter read into a name
+POSARG=$1
+echo "pos=[$POSARG] argc=$#"

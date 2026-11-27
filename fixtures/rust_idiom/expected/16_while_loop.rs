@@ -6,5 +6,5 @@ fn main() {
     while { let __b = c > 0; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b } {
         c -= 1;
     }
-    println!("{}", c);
+    println!("{c}");
 }
