@@ -216,6 +216,25 @@ impl Idioms {
 /// recorded once in `rust_backend::UNAVOIDABLE_PEDANTIC`.
 const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 5)];
 
+/// The PINNED census thresholds — the numbers the mission fixed, with the
+/// DIRECTION each one runs in. Checked here so prose cannot drift away from
+/// the measurement.
+///
+/// The census mixes two directions, and the column headings say which:
+///
+/// * `wvb` (`word_borrowed`) counts word lists emitted as a borrowed slice of
+///   slices (`&[&[…]]`) — a shape that SHOULD exist, so its pinned **62 is a
+///   MINIMUM** (`wvb >= 62`; higher is better).
+/// * `tos` (`to_string`) counts `.to_string()` calls in the emitted program —
+///   every one is an owned `String` a literal did not need, so its pinned
+///   **92 is a MAXIMUM** (`tos <= 92`; lower is better). The measured 85 is a
+///   TIGHTENING against that bound, not a lowered floor.
+///
+/// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
+/// LOWERED (a lint dropping off the list is the ratchet working).
+const WBV_MIN: usize = 62;
+const TOS_MAX: usize = 92;
+
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
 /// the diagnostic envelope: every lint clippy names is a data point.
@@ -988,6 +1007,32 @@ fn main() {
             );
             failures += 1;
         }
+    }
+    // ── the pinned thresholds, machine-checked ──────────────────────────
+    // Both numbers and BOTH directions are printed: a tightening (`tos`
+    // 92 -> 85) must be impossible to read as a loosened floor.
+    println!("\nthresholds (pinned -> measured on the committed tree):");
+    let mut thr_ok = true;
+    for (label, pinned, got, dir, higher_better) in [
+        ("wvb  word vectors borrowed", WBV_MIN, total.word_borrowed, ">=", true),
+        ("tos  .to_string() calls", TOS_MAX, total.to_string, "<=", false),
+    ] {
+        let ok = if higher_better { got >= pinned } else { got <= pinned };
+        thr_ok &= ok;
+        println!(
+            "  {label:<28} pinned {dir} {pinned:>4}   measured {got:>4}   {}",
+            if ok { "satisfied" } else { "VIOLATED" }
+        );
+    }
+    let idiom_cap: usize = base.values().sum();
+    println!(
+        "  {:<28} pinned <= {idiom_cap:>4}   measured {:>4}   {}",
+        "idiom  pedantic findings",
+        idiom_total.total(),
+        if over == 0 { "satisfied" } else { "VIOLATED" }
+    );
+    if !thr_ok {
+        failures += 1;
     }
     if let Some(e) = &clippy_err {
         eprintln!(

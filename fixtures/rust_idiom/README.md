@@ -720,6 +720,42 @@ of a string, and silently stopped inlining anywhere after that line — 21's
 pipeline stage format and 22's loop-status formats had been left uninlined for
 that reason, not by choice. The scanner now skips char literals.
 
+## Gate thresholds: pinned, direction, measured
+
+The census mixes two directions, and each threshold below states which one it
+runs in — reading a tighter measurement as a loosened floor is exactly the
+mistake this table exists to prevent. `wvb` and `tos` are now **enforced**
+(`rust_fixtures`' `WBV_MIN`/`TOS_MAX`), not printed columns.
+
+| threshold | pinned | direction | measured | verdict |
+|---|---|---|---|---|
+| `wvb` word lists emitted as `&[&[…]]` | `>= 62` | **MINIMUM** — a shape that should exist, so higher is better | **62** | satisfied (at the floor) |
+| `tos` `.to_string()` calls in emitted text | `<= 92` | **MAXIMUM** — a badness count (an owned `String` a literal never needed), so lower is better | **85** | satisfied (7 under the bound) |
+| idiom findings, `clippy::pedantic` | `<= 5` (was `<= 66`, ratcheted down) | **MAXIMUM** — badness; `IDIOM_BASELINE` may only fall | **5** (`too_many_lines` only) | satisfied |
+| `#[allow(…)]` in emitted text | `0` | maximum | `0` over all 22 goldens | satisfied |
+| `.unwrap()`/`.expect(`/`panic!`/`unreachable!` in emitted text | `0` | maximum | `0` | satisfied |
+| per-variable store statics (`static __SHV_…`) | `0` | maximum | `0` | satisfied |
+| render mirror vs `shir_render --target rust` | `22/22` | equality | `22/22` | satisfied |
+| fixtures matching `bash` | `22` × debug **and** release | equality | 22 + 22 | satisfied |
+| rustc and clippy `-D warnings`, both profiles | `0` findings | maximum | `0` | satisfied |
+| fuzz `diverged`/`render_fail`/`rustc_fail`/`clippy_fail` | `0` each | maximum | `0` each, seeds 1 (60 cases) and 7 (100 cases), `dead_case` 7 and 17 | satisfied |
+| NEEDS-CRATE fixtures | `1` (`08_bigint`, `num_bigint`) | equality | `1` | satisfied |
+
+The `tos` figure is the one to read twice: since it counts badness, `92` is an
+UPPER bound and the drop `92 → 85` is a tightening. It is never "re-floored" —
+`TOS_MAX` stays at the pinned 92, and a future drop is extra headroom under the
+same number.
+
+### What moved, in which direction (audit)
+
+| commit | threshold change | direction |
+|---|---|---|
+| `eefa78035` | `uninlined_format_args` baseline `26 → 10` | down (ratchet) |
+| `c3a75d77d` | 13 families reached `0` and left `IDIOM_BASELINE`; `too_many_lines` stays `5` | down; nothing raised |
+| `c3a75d77d` | the metric invocation is still plain `-W clippy::pedantic` (no `-A`) — `UNAVOIDABLE_PEDANTIC` is passed only to the *gate* run | measurement not narrowed |
+| `c3a75d77d` | allow surface: `UNAVOIDABLE_PEDANTIC` gained `clippy::many_single_char_names` (with `clippy::too_many_lines`) | widened, ONCE, documented in code + this README + `docs/backend-rust-core-needs.md` |
+| this commit | `wvb`/`tos` became enforced constants at the pinned values | both pinned bounds are now machine-checked |
+
 ## What each fixture pins
 
 | fixture | shape |

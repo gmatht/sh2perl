@@ -511,6 +511,31 @@ with the reason per name.
   fixed in the emitter (`println!("x")` instead of `print!("x\n")`, one
   `format!` instead of a nested pair, `&[a, b]` instead of `&vec![a, b]`).
 
+#### 5.2c-bis The gate thresholds, with direction
+
+The census mixes two directions. `wvb` (`word_borrowed`, word lists emitted as
+`&[&[…]]`) is a shape that SHOULD exist, so its pinned value is a MINIMUM;
+`tos` (`.to_string()` call sites) is a badness count, so its pinned value is a
+MAXIMUM. Both are enforced in `rust_fixtures` (`WBV_MIN`, `TOS_MAX`) at the
+pinned numbers, and the harness prints the direction next to the measurement:
+
+| threshold | pinned | direction | measured | verdict |
+|---|---|---|---|---|
+| `wvb` | `>= 62` | minimum | 62 | satisfied |
+| `tos` | `<= 92` | maximum | 85 | satisfied (a tightening, not a lowered floor) |
+| idiom findings | `<= 5` (from `<= 66`) | maximum | 5 | satisfied |
+| `#[allow(` / `.unwrap()` / panic macros / per-variable statics in emitted text | `0` | maximum | 0 | satisfied |
+| render mirror | `22/22` | equality | 22/22 | satisfied |
+| fuzz `diverged`/`render_fail`/`rustc_fail`/`clippy_fail` | `0` | maximum | 0 on seeds 1 and 7 | satisfied |
+| NEEDS-CRATE | `1` (`08_bigint`) | equality | 1 | satisfied |
+
+Threshold direction audit: `uninlined_format_args` fell `26 → 10`
+(`eefa78035`), thirteen families reached zero and left `IDIOM_BASELINE`
+(`c3a75d77d`) — every baseline change is downward. The metric run is still
+`-W clippy::pedantic` with no `-A`, so the measurement is unchanged; the only
+allow surface is `UNAVOIDABLE_PEDANTIC` (two lints, each with why it cannot be
+fixed in emitted text and what it would take), passed only to the gate run.
+
 ### 5.2d Pipelines and stdout: the emitted program owns the process wiring
 
 A pipeline used to be reconstructed as command text and handed to
