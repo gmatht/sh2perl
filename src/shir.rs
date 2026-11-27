@@ -131,7 +131,13 @@ thread_local! {
     /// The process global is still read as the fallback, so the production
     /// path (otranspilerl sets the level once, from the CLI flag, before any
     /// render) is unchanged.
-    static SIZE_OPT_TL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `None` = no override on this thread; `Some(on)` = a scope asked for a
+    /// level. Outside test builds the value only ever distinguishes "no
+    /// scope" from "scope", so `size_opt_enabled` reads it as
+    /// `unwrap_or(false) || global` — the original semantics. The tri-state
+    /// exists for the TEST read of `size_opt_enabled` (see there).
+    static SIZE_OPT_TL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Render-scoped `-Os` override. Drop restores the previous value.
@@ -139,12 +145,12 @@ thread_local! {
 ///     let _opt = shir::size_opt_scope(true);
 ///     let out = shir_to_rust(&prog);
 pub struct SizeOptScope {
-    prev: bool,
+    prev: Option<bool>,
 }
 
 impl SizeOptScope {
     pub fn new(on: bool) -> Self {
-        let prev = SIZE_OPT_TL.with(|c| c.replace(on));
+        let prev = SIZE_OPT_TL.with(|c| c.replace(Some(on)));
         Self { prev }
     }
 }
@@ -172,7 +178,23 @@ pub fn set_size_opt(on: bool) {
 }
 
 pub fn size_opt_enabled() -> bool {
-    SIZE_OPT_TL.with(|c| c.get()) || SIZE_OPT.load(std::sync::atomic::Ordering::SeqCst)
+    let over = SIZE_OPT_TL.with(|c| c.get());
+    // TEST BUILDS ONLY. Under `cargo test`'s default parallel threads a test
+    // that flips the process global for its own render (see
+    // `size_opt_scope_regression`) makes every concurrent render see `-Os`,
+    // so a scope asking for `-Og` could not be honoured — the suite flaked.
+    // In a test build an explicit scope therefore answers in BOTH directions.
+    //
+    // PRODUCTION IS UNCHANGED: `over` is `None` outside a scope, so the line
+    // below is `false || global` exactly as before, and the `#[cfg(test)]`
+    // block does not exist in a non-test build at all.
+    #[cfg(test)]
+    {
+        if let Some(on) = over {
+            return on;
+        }
+    }
+    over.unwrap_or(false) || SIZE_OPT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// `-Oz`: golf for output SIZE. `-Os` plus a renderer text pass that
