@@ -7,6 +7,8 @@ thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::c
 
 static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
+
 /// One stored value: the shell-visible text plus whichever typed payload
 /// the renderer chose for the name. `text` reads every payload, so the value
 /// type is complete in every program without a dead field.
@@ -232,7 +234,7 @@ fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) ->
 
 fn main() {
     __sh_v_set_s("n", "0".to_string());
-    __sh_v_set_s("n", { let __v = (__sh_v_i("n") + 1i64).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); __SH_RC.store(i32::from(__e), Ordering::SeqCst); if __e { String::new() } else { __v } });
-    __sh_v_set_s("n", format!("{}", (__sh_v_i("n") + 10)));
+    __sh_v_set_s("n", { let __v = (__sh_add(__sh_v_i("n"), 1)).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); __SH_RC.store(i32::from(__e), Ordering::SeqCst); if __e { String::new() } else { __v } });
+    __sh_v_set_s("n", format!("{}", __sh_add(__sh_v_i("n"), 10)));
     println!("{}", __sh_v_s("n"));
 }

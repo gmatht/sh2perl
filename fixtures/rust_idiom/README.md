@@ -31,10 +31,14 @@ Re-render after a backend change, then look at the diff:
    --target rust`, and an unavailable renderer is a **hard gap** (exit 2), not
    a skip.
 3. **rustc** — the program compiles under `rustc --edition 2021 -D warnings`
-   in BOTH a debug and a `-O` build. Debug matters: generated arithmetic uses
-   plain operators (release wraps like bash, debug panics on overflow), so a
-   fixture that exercises that divergence must say so in its own source with
-   `# debug-overflow: <reason>`; any other debug panic is a failure.
+   in BOTH a debug and a `-O` build. Debug matters: every integer operation
+   that can overflow goes through a `wrapping_*` runtime helper
+   (`__sh_add`/`__sh_sub`/`__sh_mul`/`__sh_shl`/`__sh_shr`/`__sh_neg`, plus the
+   checked `__sh_div`/`__sh_mod`), so a debug build (overflow checks ON) wraps
+   exactly like bash and like a release build instead of panicking with rc
+   101. Both profiles are always compared with bash; there is deliberately no
+   per-fixture opt-out (an earlier `# debug-overflow:` marker was exactly the
+   hole this closes).
 4. **behaviour** — each build runs in a scratch directory seeded with the same
    three files the `bash` run sees, and stdout, exit status and every file it
    creates must equal `bash <fixture>`. A fixture may additionally opt into a
@@ -79,8 +83,9 @@ Re-render after a backend change, then look at the diff:
    The gate still prints the structural census per fixture — `lines`, `let`
    bindings and store accesses (the promoted-vs-stored split), `pfx`/`pfi`
    specialized vs interpreted printf sites, `pfl` interpreter lines, `wvb`
-   word lists emitted as borrowed slices of slices and `tos` `.to_string()`
-   calls in the emitted file — but the
+   word lists emitted as borrowed slices of slices, `tos` `.to_string()`
+   calls in the emitted file and `wrap` integer operations routed through the
+   wrapping helpers — but the
    hand-written idiom families (`.clone()`, `.to_string()`, `#[allow(`,
    abort, `Command::new("bash")`, emitted `__sh_*` helpers) are GONE from it:
    they are now whatever clippy says. What was a hard gate in them stays a hard
@@ -162,6 +167,43 @@ Inside the store helper the same conversions appear once (`int.to_string()`,
 54 above, and it is the price of the consolidation, paid once per program
 instead of once per variable.
 
+## Integer arithmetic: one decision point
+
+bash arithmetic is signed 64-bit two's complement and **wraps**. A release
+build of the emitted program wraps the same way, but a debug build has
+overflow checks on and *panics* (rc 101, a message on stderr) — the identical
+program behaves differently under the two profiles. It cannot be fixed by a
+flag either: `overflow-checks` is a crate-level compiler option with no stable
+per-item attribute, so the semantics have to be in the code.
+
+`Render::num_binop` in `src/rust_backend.rs` is the single documented decision
+point. Every emitted `+ - * << >> / %` and unary `-` on a shell integer
+becomes a call to a wrapping runtime helper, and those helpers are the only
+place that names `wrapping_add`/`wrapping_mul`/…:
+
+| op | emitted | why not the plain operator |
+|---|---|---|
+| `+` `-` `*` | `__sh_add` `__sh_sub` `__sh_mul` | wraps in bash, panics in a debug build |
+| `<<` `>>` | `__sh_shl` `__sh_shr` | bash masks the count to 63 bits and wraps; a plain shift panics |
+| `/` `%` | `__sh_div` `__sh_mod` | keep bash's divide-by-zero *error* arm, then `wrapping_div`/`wrapping_rem` for `i64::MIN / -1` |
+| unary `-` | `__sh_neg` | `-i64::MIN` wraps in bash |
+| `&` `|` `^` `~`, comparisons, `&&` `||` `!` | plain | cannot overflow |
+
+The shift helpers apply bash's mask before the conversion
+(`a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0))`), so `$(( 1 << 64 ))` is
+1, `$(( 1 << 65 ))` is 2, `$(( 1 << -1 ))` is `i64::MIN` and `$(( -1 >> 64 ))`
+is -1 — exactly what bash prints. The `try_from` keeps the conversion total
+*and* keeps clippy quiet (an `as u32` would add `cast_possible_truncation`
+findings to the metric).
+
+Measured: `wrap` **34** call sites over the 22 fixtures (`17_overflow` alone:
+23), emitted lines **3471 → 3528** — every program that does arithmetic now
+carries the few helpers it calls, and `prune_unused_helpers` still drops the
+rest — and the idiom score is unchanged at **66**: clippy has no opinion about
+a wrapping helper call. The one visible idiom shift is `let`-bound arithmetic:
+`count += 1` is now `count = __sh_add(count, 1)`, because the compound-
+assignment operator carries the same debug panic a plain `+` does.
+
 ## Numeric text round-trips
 
 A value that the shell compares or does arithmetic with must stay *numeric*
@@ -209,7 +251,7 @@ that moved): `01 1/0/0`, `02 1/0/0`, `03 1/1/0`, `04 1/0/0`, `05 0/0/1`,
 
 The two surviving parses, and the one surviving `len() as i64`:
 
-* `05_array` — `sum += x.trim().parse::<i64>()` where `x` iterates a *text*
+* `05_array` — `sum = __sh_add(sum, x.trim().parse::<i64>())` where `x` iterates a *text*
   array (`["1", "2", "3"]`). The element is a `&str` by construction and
   bash's `$((sum + x))` accepts any numeric *text*; parsing is the semantic
   operation, not a detour through a number that already existed.
@@ -317,8 +359,10 @@ struct __ShVal   { s: String, int: Option<i64>, words: Option<Vec<Word>>,
 Measured over the fixture set (before = `5a41d43a0`, after = this tree):
 per-variable `static __SHV_…` **6 → 0**; programs carrying the store: **7**
 (one `__SH_VARS` each, `05`, `13`, `14`, `15`, `18`, `21`, `22`); store call
-sites naming a key **21 → 89**; emitted lines over all 22 fixtures **3471**
-(`22_vars_store` alone: 775 lines, 65 store call sites). The store helper costs
+sites naming a key **21 → 89**; emitted lines over all 22 fixtures **3528**
+(`22_vars_store` alone: 775 lines, 65 store call sites; the 57 lines over the
+pre-arithmetic-helpers 3471 are the wrapping helpers `17_overflow` and the
+other arithmetic fixtures now call). The store helper costs
 ~200 lines per program that uses it — the location plumbing
 (`__sh_prog`/`__sh_v_at`/`__sh_v_where`) is part of that budget — and that is
 the trade: one shared, documented, flag-carrying store instead of a static plus
@@ -364,6 +408,7 @@ Measured per fixture (`cargo run --bin rust_fixtures`), `let` / `store`:
 | 01, 02, 04, 06, 08, 09, 10, 11, 12, 16, 17 | 2,1,1,3,1,1,1,3,2,1,3 | 0 | — |
 | 03_capture, 19_printf_literal | 1,0 | 0 | — |
 | 07_redirect | 0 | 0 | no variables |
+| 17_overflow | 6 | 0 | `a`, `i`, `b`, `mmax`, `big`, `j` are single-scope scalars (the wrapping helpers keep them plain `i64` locals) |
 | 20_printf_dynamic | 1 | 0 | — |
 | 05_array | 1 | 2 | `arr` is an array (`Vec<Word>` payload) |
 | 13_dynamic_scope | 0 | 3 | `value` is written in `main` and read in `show` — two scopes |
@@ -372,7 +417,7 @@ Measured per fixture (`cargo run --bin rust_fixtures`), `let` / `store`:
 | 18_eval_poison | 0 | 6 | `eval` can reach `n` at run time |
 | 21_pipeline_interleave | 1 | 4 | the stage variables of the pipeline/pin paths, plus `PRINTF_NUM` (`printf -v` names it) |
 | 22_vars_store | 0 | 65 | `GREETING` (export + unset), `LIMIT` (readonly), `n` (function + main), `w` (pipeline `read`), `TRAPPED` (`trap`), `NAMEREF_TARGET` (`declare -n`), `POSARG`, and every name after the `. /dev/null` (`source` bails the whole program) |
-| **TOTAL** | **24** | **89** | |
+| **TOTAL** | **27** | **89** | |
 
 The refusals are one named list, not scattered special cases: the doc comment
 on `compute_local_vars` is **the** definition of the slice and enumerates each
@@ -476,7 +521,7 @@ the emitted file). From `cargo run --bin rust_fixtures`:
 | 20_printf_dynamic | 237 | 0 | 1 | 114 |
 | 21_pipeline_interleave | 729 | 4 | 4 | 114 |
 | the other 18 fixtures | — | 0 | 0 | 0 |
-| **TOTAL (22 fixtures)** | **3471** | **9** | **5** | **228** |
+| **TOTAL (22 fixtures)** | **3528** | **9** | **5** | **228** |
 
 Before/after, measured rather than remembered:
 
@@ -561,13 +606,13 @@ gate asserts zero):
 | `07_redirect` | redirect + a literal-`printf` site decomposed to `format!`: the emitted file calls no part of the 115-line `__sh_printf` interpreter |
 | `08_bigint` | `num_bigint` lowering for out-of-`i64` constants |
 | `09_regex_group`, `10_regex_alt` | best-effort `[[ =~ ]]` (see below) |
-| `11_promote` | promoted scalars: `let mut count = 0; count += 1;` |
+| `11_promote` | promoted scalars: `let mut count = 0; count = __sh_add(count, 1);` (the compound operator would panic on overflow in a debug build) |
 | `12_local_fn` | function-local promotion: `let who = p0;` |
 | `13_dynamic_scope` | **must stay in the store**: a function reads a `main` variable (bash dynamic scoping) |
 | `14_capture_pin` | **must stay in the store**: a variable written inside `$( … )` is pinned by the closure/process boundary |
 | `15_export_poison` | **must stay in the store**: `export COUNT=…` reaches the name by word, so a `let` would drop the export |
 | `16_while_loop` | a `while [ … ]` condition whose status write keeps a block expression |
-| `17_overflow` | the documented debug/`-O` divergence: bash wraps, a debug build panics (`# debug-overflow:` marker) |
+| `17_overflow` | **pins bash's 64-bit wrap**: add/multiply past the boundary, shifts masked to 63 bits, and a run-time-built `i64::MIN` negated, doubled, decremented, divided and moduloed by -1 — all through the wrapping helpers, so debug and `-O` both match bash (this was the `# debug-overflow:` divergence; it is a passing fixture now) |
 | `18_eval_poison` | **must stay in the store**: `eval` reaches `n` by text, so no promotion |
 | `19_printf_literal` | **pins the specialized path**: four literal formats (`%s`, `%%`, literal braces) render as `format!`, zero `__sh_printf` in the file |
 | `20_printf_dynamic` | **pins the fallback**: a format assembled at run time must keep *and call* the 115-line interpreter |

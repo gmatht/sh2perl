@@ -74,27 +74,29 @@ NUL rule applies). The contract's marker format is directly consumable.
 
 ### 5.2 Arithmetic
 Rust `/` and `%` truncate toward zero + sign-follow-dividend ✓ — matches
-bash exactly. Overflow: Rust's *release* builds wrap two's-complement on
-overflow — exactly bash's 64-bit wrap — while *debug* builds panic.
-The renderer therefore emits plain `+ - * /` for source arithmetic (what
-a Rust programmer writes) and reserves `wrapping_*` for arithmetic it
-emits as an explicit loop, where the wrap is the loop's semantics rather
-than an accident: `__sh_pow` uses `wrapping_mul` for that reason.
-Consequence worth stating plainly: generated programs are expected to be
-built in release mode (as the `-O` pipeline does); a generated program
-compiled with `-C debug-assertions=on` will panic on an overflow that
-bash would have wrapped. `wrapping_*` on every expression was the
-earlier rule here; it was dropped because it is both unreadable and not
-what `rustc` needs in the shipped artifact. An overflow that no size
-analysis can bound is instead handled where it is *observable* — a
-constant-folded arithmetic expression that cannot fit an `i64` is
-rendered through `num_bigint`, producing the exact mathematical value
-(`9223372036854775807 + 1` → `9223372036854775808`) where bash would
-print the wrapped `-9223372036854775808`. That is a known, deliberate
-divergence for constants that overflow at render time; it is the one
-shape in `fixtures/rust_idiom/` whose output is not bash-identical.
-Right-assoc `**` → `__sh_pow` (wrapping semantics). NaN guard →
-`str::parse::<i64>()` error → the whole test is false ✓.
+bash exactly, including divide-by-zero, which bash reports as an arithmetic
+*error* rather than a wrap (the checked `__sh_div`/`__sh_mod` keep that arm).
+Overflow is bash's signed 64-bit two's-complement WRAP in **every** build
+profile, and the two profiles of a generated program must not disagree: a
+release build of a plain `a * b` wraps, a debug build panics (rc 101).
+`overflow-checks` is a crate-level compiler flag with no stable per-item
+attribute, so the semantics have to be in the code. `Render::num_binop` in
+`src/rust_backend.rs` is the ONE decision point: every emitted
+`+ - * << >> / %` and unary `-` on a shell integer becomes a call to
+`__sh_add`/`__sh_sub`/`__sh_mul`/`__sh_shl`/`__sh_shr`/`__sh_div`/
+`__sh_mod`/`__sh_neg`, and those helpers are the only place that spells
+`wrapping_add`/`wrapping_mul`/`wrapping_div`/… The shift helpers apply
+bash's 6-bit mask first (`a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0))`),
+so `$(( 1 << 64 ))` is 1, `$(( 1 << -1 ))` is `i64::MIN` and
+`$(( -1 >> 64 ))` is -1, exactly as bash prints them. Ops that cannot
+overflow (`& | ^ ~`, comparisons, `&& || !`) stay plain operators; `**` is
+the wrapping `__sh_pow` loop. A constant-folded expression that cannot fit an
+`i64` is still rendered through `num_bigint`, producing the exact
+mathematical value (`9223372036854775807 + 1` → `9223372036854775808`) where
+bash would print the wrapped `-9223372036854775808`: that is the one
+remaining deliberate divergence, and it is why `08_bigint` is the only
+NEEDS-CRATE fixture left in the gate.
+NaN guard → `str::parse::<i64>()` error → the whole test is false ✓.
 
 ### 5.2b Variable storage: `let` where provable, ONE store elsewhere
 
@@ -121,8 +123,11 @@ this renderer splices every read inline. `Use::pin` is the half that applies.
 That is what makes the emitted shapes match what a Rust programmer writes:
 
 ```rust
-let mut count = 0;          // was: __sh_vw_i("count", |v| v.set(0))
-count += 1;                 // was: __sh_vw_i("count", |v| v.set(v.get() + 1))
+let mut count = 0;                  // was: __sh_vw_i("count", |v| v.set(0))
+count = __sh_add(count, 1);         // was: __sh_vw_i("count", |v| v.set(v.get() + 1))
+                                    // (the wrapping helper, not `+=`: bash wraps
+                                    // on overflow, a compound assign panics in
+                                    // a debug build — see §5.2)
 let name = "world".to_string();
 ```
 
@@ -239,8 +244,9 @@ struct __ShVal   { s: String, int: Option<i64>, words: Option<Vec<Word>>,
 Measured over the fixture set (`fixtures/rust_idiom/expected/*.rs`): per-
 variable `static __SHV_…` **6 → 0**, store call sites naming a key
 **21 → 89**, programs carrying the store **7 of 22** (one `__SH_VARS` each),
-emitted lines **3471** over all 22 fixtures (`22_vars_store`: 775 lines, 65
-store call sites). The cost is helper lines: ~210 per program that uses it
+emitted lines **3528** over all 22 fixtures (`22_vars_store`: 775 lines, 65
+store call sites; 57 of the total are the wrapping-arithmetic helpers of
+§5.2, which `17_overflow` and the other arithmetic fixtures now call). The cost is helper lines: ~210 per program that uses it
 (the `$0`/line plumbing for the refusal diagnostic is inside that budget), so
 emitted lines went **1371 → 2682** over the 21 pre-existing fixtures. The per-variable static it
 replaced was one line each, so this is a shape/robustness win, not a line-count
@@ -261,7 +267,7 @@ words those take. The list is written down once — the doc comment on
 `compute_local_vars` ("THE PROMOTION POISON LIST"), each entry naming the
 function that enforces it — so widening the slice means editing that list,
 not hunting scattered refusals. The harness reports the promoted-vs-stored split per
-fixture (24 promoted / 89 store accesses over 22 fixtures) from the same
+fixture (27 promoted / 89 store accesses over 22 fixtures) from the same
 verdict the renderer uses, and fails a fixture when a promoted name has no
 binding in the emitted text or when a per-variable `static __SHV_…`
 reappears. What stays stored is documented in `fixtures/rust_idiom/README.md`
@@ -527,7 +533,7 @@ already uses these names in `sh2_call`).
 | `builtin` | a table of ~30 functions |
 | `getVar`/`setVar`/`setArray`/... | a `HashMap` store behind a `RefCell`/`Mutex` (single-threaded: `RefCell` — same as sh2runtime's map) |
 | `param`/`caseMatch`/`test` | `regex`/`globset` crates + a test parser |
-| `arith`/`arithEval`/`idiv`/`imod` | `i64` with plain ops (`wrapping_*` only in the emitted `__sh_pow` loop — see §5.2) |
+| `arith`/`arithEval`/`idiv`/`imod` | `i64` through the `wrapping_*` helpers of §5.2 (bash's 64-bit wrap in every profile) |
 | `bc*` | the SHARED wasm module (a Rust runtime loads `bcwasm.wasm` via `wasmtime`/`wasmer` — or compiles the same `number.rs` in — it's the same crate!) |
 | `fs.*` | `std::fs` |
 | `positional`/`lastExit`/`functions.set`/`shoptState.set` | module-level statics |
@@ -536,11 +542,11 @@ already uses these names in `sh2_call`).
 
 A1–A7 (shared) + Rust-specific:
 - **R1**: the arith contract must say *which* overflow semantics the
-  target owes. For Rust the answer is the native one: release builds wrap
-  exactly as bash does (§5.2), so the emitted code uses plain operators;
-  `wrapping_*` is applied only where the renderer itself writes the loop
-  (`__sh_pow`). Generated programs are release-mode artifacts; a debug
-  build of one may panic where bash wraps.
+  target owes. For Rust the answer is bash's: signed 64-bit two's-complement
+  wrap in every build profile (§5.2), so the emitted code calls the
+  `wrapping_*` helpers rather than the plain operators — a release build
+  would agree either way, but a debug build panics where bash wraps, and a
+  generated program must not change meaning with the profile it is built in.
 - **R2**: A6's hygiene list includes Rust's keywords; the raw-identifier
   escape (`r#name`) is the preferred fix.
 - **R3**: the A1 serializer (`shir_to_shir_json`) is *the* Rust

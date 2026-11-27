@@ -44,12 +44,16 @@
 //!
 //! ## Debug builds and overflow
 //!
-//! Generated arithmetic uses plain operators: bash wraps on overflow and so
-//! does a release build, but a DEBUG build panics. A fixture that exercises
-//! that divergence declares it in its own source —
-//! `# debug-overflow: <reason>` — and the harness then reports it as a
-//! documented divergence instead of a failure. Any OTHER debug panic is a
-//! real failure.
+//! Both profiles must match bash, always. Generated arithmetic calls the
+//! `__sh_add`/`__sh_sub`/`__sh_mul`/`__sh_shl`/`__sh_shr`/`__sh_neg`
+//! helpers (and the checked `__sh_div`/`__sh_mod`), which are `wrapping_*`
+//! inside — so a debug build (overflow checks ON) wraps exactly like bash
+//! and like a release build, instead of panicking with rc 101.
+//!
+//! There is deliberately no per-fixture escape hatch any more: an earlier
+//! `# debug-overflow: <reason>` marker let a fixture opt out of the debug
+//! comparison, which is precisely the bug the wrapping helpers remove. A
+//! debug panic is now a plain FAIL in every fixture.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -342,6 +346,10 @@ struct Census {
     /// census: a literal word or a literal `String` that became one counts
     /// here, so the drop is a printed number
     to_string: usize,
+    /// integer operations routed through the wrapping helpers (`__sh_add(`, …,
+    /// call sites only, not their definitions) — the footprint of bash's
+    /// 64-bit wrap semantics, which used to be bare `+`/`*`
+    wrap: usize,
 }
 
 impl Census {
@@ -357,6 +365,14 @@ impl Census {
             printf_lines: 0,
             word_borrowed: count("&[&["),
             to_string: count(".to_string()"),
+            wrap: WRAP_HELPERS
+                .iter()
+                .map(|h| {
+                    let call = format!("__sh_{h}(");
+                    let def = format!("fn {call}");
+                    count(&call) - count(&def)
+                })
+                .sum(),
         }
     }
 
@@ -370,8 +386,13 @@ impl Census {
         self.printf_lines += o.printf_lines;
         self.word_borrowed += o.word_borrowed;
         self.to_string += o.to_string;
+        self.wrap += o.wrap;
     }
 }
+
+/// The wrapping-arithmetic helpers `Render::num_binop` routes integer ops
+/// through; the census counts their CALL SITES.
+const WRAP_HELPERS: &[&str] = &["add", "sub", "mul", "shl", "shr", "neg", "div", "mod"];
 
 // ── compile / run ────────────────────────────────────────────────────────
 
@@ -630,8 +651,8 @@ fn main() {
         }
     };
     println!(
-        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
-        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "wvb", "tos", "idiom", "status"
+        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
+        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "wvb", "tos", "wrap", "idiom", "status"
     );
     let mut idiom_total = Idioms::default();
     let mut mirror_ok = 0usize;
@@ -833,36 +854,21 @@ fn main() {
                     &scratch.join(&name).join("run_rel"),
                     argv0,
                 );
-                let declared_overflow = src
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("# debug-overflow:"))
-                    .map(|s| s.trim().to_string());
+                // No per-fixture escape hatch: overflow must wrap in BOTH
+                // profiles (the wrapping helpers are what make that true).
                 let mut bits: Vec<&str> = Vec::new();
                 let mut bad = false;
-                match declared_overflow {
-                    Some(_) => {
-                        bits.push("debug-overflow(documented)");
-                        if !got_r.eq(&want) {
-                            bad = true;
-                            bits.push("RELEASE!=bash");
-                        } else {
-                            bits.push("release=bash");
-                        }
-                    }
-                    None => {
-                        if got_d.eq(&want) {
-                            bits.push("debug=bash");
-                        } else {
-                            bad = true;
-                            bits.push("DEBUG!=bash");
-                        }
-                        if got_r.eq(&want) {
-                            bits.push("release=bash");
-                        } else {
-                            bad = true;
-                            bits.push("RELEASE!=bash");
-                        }
-                    }
+                if got_d.eq(&want) {
+                    bits.push("debug=bash");
+                } else {
+                    bad = true;
+                    bits.push("DEBUG!=bash");
+                }
+                if got_r.eq(&want) {
+                    bits.push("release=bash");
+                } else {
+                    bad = true;
+                    bits.push("RELEASE!=bash");
                 }
                 if stderr_exact {
                     if !got_d.stderr_eq(&want) {
@@ -888,7 +894,7 @@ fn main() {
                     for m in &lint_msgs {
                         println!("\n{name}: {m}");
                     }
-                    if !got_d.eq(&want) && declared_overflow.is_none() {
+                    if !got_d.eq(&want) {
                         println!("\n{name}: bash → {:?} rc={} files={:?}", want.stdout, want.code, want.files.keys().collect::<Vec<_>>());
                         println!("{name}: dbg  → {:?} rc={} files={:?}", got_d.stdout, got_d.code, got_d.files.keys().collect::<Vec<_>>());
                     }
@@ -915,17 +921,17 @@ fn main() {
             .filter(|s| s.fixture == name)
             .count();
         println!(
-            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
+            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
             c.lines, c.promoted, c.stored, c.printf_specialized, c.printf_interpreted,
-            c.printf_lines, c.word_borrowed, c.to_string, own_idioms
+            c.printf_lines, c.word_borrowed, c.to_string, c.wrap, own_idioms
         );
     }
 
     println!(
-        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}",
+        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}",
         "TOTAL", total.lines, total.promoted, total.stored, total.printf_specialized,
         total.printf_interpreted, total.printf_lines, total.word_borrowed, total.to_string,
-        idiom_total.total()
+        total.wrap, idiom_total.total()
     );
 
     // ── the metric: clippy's per-lint counts against the measured baseline ──

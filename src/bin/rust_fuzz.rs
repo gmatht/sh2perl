@@ -26,6 +26,15 @@
 //! in a debug build is a divergence, not a crash to ignore. A generated-code
 //! panic is a divergence by construction: it writes to stderr and exits 101.
 //!
+//! Overflow is a first-class case, not an operator detail: bash arithmetic is
+//! signed 64-bit and WRAPS. One arm builds `i64::MIN` at run time and then
+//! negates it, doubles it, subtracts from it, divides and modulos it by -1,
+//! and another multiplies/shifts a value past the 64-bit boundary. Because
+//! both profiles are compiled and run, a resolved-to-plain-operator `+`/`*`
+//! would surface as `DIVERGED (debug) bash rc=0 rust rc=101` instead of a
+//! silent profile split. The summary prints `overflow_case=` so a generator
+//! change that stops covering the class is visible.
+//!
 //! The generator is deterministic (a seeded LCG). The seed is a first-class
 //! input and every failing case is left on disk with the exact command that
 //! replays it, so a failure is one command away from reproducing.
@@ -110,7 +119,7 @@ fn generate(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(37) {
+        match rng.below(38) {
             0 => s.push_str(&format!("a=$((a + {}))\n", 1 + rng.below(5))),
             1 => s.push_str("c=$((c - 1))\n"),
             2 => s.push_str("echo \"b=$b\"\n"),
@@ -299,12 +308,69 @@ fn generate(rng: &mut Rng) -> String {
                 }
                 s.push_str("unset R\necho \"ru=$R rc=$?\"\n");
             }
+            // OVERFLOW-HEAVY arithmetic. `mmax` is i64::MIN built at RUN
+            // time (a literal would be const-folded into the
+            // `arithmetic_overflow` lint), so each operation really executes
+            // and wraps: negation of the minimum, MIN+MIN, MIN-1, MIN/-1,
+            // MIN%-1, and a multiply/shift past the boundary. bash wraps all
+            // of them; a debug build of the generated program used to panic
+            // (rc 101) where the -O build wrapped. Both profiles are run, so
+            // that split is a divergence here.
+            37 => {
+                match rng.below(6) {
+                    0 => {
+                        overflow_min(&mut s);
+                        s.push_str("echo \"ov-neg=$((-mmax))\"\n");
+                    }
+                    1 => {
+                        overflow_min(&mut s);
+                        s.push_str("echo \"ov-add=$((mmax + mmax))\"\n");
+                    }
+                    2 => {
+                        overflow_min(&mut s);
+                        s.push_str("echo \"ov-sub=$((mmax - 1))\"\n");
+                    }
+                    3 => {
+                        overflow_min(&mut s);
+                        s.push_str("echo \"ov-div=$((mmax / -1)) mod=$((mmax % -1))\"\n");
+                    }
+                    4 => {
+                        overflow_big(&mut s);
+                        s.push_str("echo \"ov-mul=$((big * 2))\"\n");
+                    }
+                    _ => {
+                        overflow_big(&mut s);
+                        s.push_str(
+                            "echo \"ov-shl=$((big << 2)) shl64=$((big << 64)) shr=$((big >> 40))\"\n",
+                        );
+                    }
+                }
+            }
             // an arithmetic word inside a printed expansion
             _ => s.push_str("echo \"n=$((c + 1))\"\n"),
         }
     }
     s.push_str("echo \"end $a $b $c\"\n");
     s
+}
+
+/// `i64::MIN` built at RUN time (a literal would be const-folded into the
+/// `arithmetic_overflow` lint). Emitted at most once per program, and only by
+/// the arms that READ `mmax` — an unused second write would be
+/// `unused_assignments` under the net's `-D warnings`.
+fn overflow_min(s: &mut String) {
+    if !s.contains("mmax=1\n") {
+        s.push_str("mmax=1\nmmax=$((mmax << 63))\n");
+    }
+}
+
+/// 5e18 built in a loop (5 * 1000^6): past the 64-bit multiply/shift
+/// boundary, and spelled without a long literal. Emitted at most once per
+/// program (a second `big=…` would be a second declaration).
+fn overflow_big(s: &mut String) {
+    if !s.contains("jj=0\n") {
+        s.push_str("big=5\njj=0\nwhile [ \"$jj\" -lt 6 ]; do big=$((big * 1000)); jj=$((jj + 1)); done\n");
+    }
 }
 
 fn render(src: &str) -> Result<String, String> {
@@ -515,11 +581,17 @@ fn main() {
     // how many generated programs carry the readonly/unset case (its refused
     // writes are the only ones whose `<prog>: line N:` stderr is compared)
     let mut readonly_case = 0u64;
+    // how many generated programs carry the overflow arm — the class this net
+    // now runs in both profiles
+    let mut overflow_case = 0u64;
 
     for case in 0..cases {
         let src = generate(&mut rng);
         if src.contains("readonly R=") {
             readonly_case += 1;
+        }
+        if src.contains("mmax=1") || src.contains("jj=0") {
+            overflow_case += 1;
         }
         let dir = scratch.join(format!("case{case:04}"));
         let outcome = check_one(&src, &dir, &profiles);
@@ -544,7 +616,7 @@ fn main() {
     println!(
         "rust_fuzz: seed={seed} profile={profile_label} programs={cases} matched={matched} \
          diverged={diverged} render_fail={render_fail} rustc_fail={rustc_fail} \
-         readonly_case={readonly_case}"
+         readonly_case={readonly_case} overflow_case={overflow_case}"
     );
     if diverged + render_fail + rustc_fail > 0 {
         std::process::exit(1);

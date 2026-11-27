@@ -5,6 +5,8 @@ static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
 
+fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
+
 /// One stored value: the shell-visible text plus whichever typed payload
 /// the renderer chose for the name. `text` reads every payload, so the value
 /// type is complete in every program without a dead field.
@@ -241,7 +243,7 @@ fn main() {
     __sh_v_set_w("arr", vec!["1".into(), "2".into(), "3".into()]);
     let mut sum: i64 = 0;
     for x in ["1", "2", "3"] {
-        sum += x.trim().parse::<i64>().unwrap_or(0);
+        sum = __sh_add(sum, x.trim().parse::<i64>().unwrap_or(0));
     }
     println!("sum={} len={}", sum, (__sh_v_len("arr")));
 }

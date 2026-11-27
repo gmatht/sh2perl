@@ -11,6 +11,8 @@ thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::c
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
+
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
@@ -257,7 +259,7 @@ fn main() {
     let __old = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
     let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    __sh_v_set_i("n", __sh_v_i("n") + 1);
+    __sh_v_set_i("n", __sh_add(__sh_v_i("n"), 1));
     __sh_print_words::<Word>(&[&[__sh_v_i("n").to_string().into()]], true);
     __SH_RC.store(0, Ordering::SeqCst);
     *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;

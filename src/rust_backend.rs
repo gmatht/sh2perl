@@ -6033,12 +6033,8 @@ impl Render {
                 self.array_index_num(var, &k)
             }
             IrExpr::BinOp { lhs, op, rhs } => {
-                format!(
-                    "({} {} {})",
-                    self.expr_num(lhs),
-                    self.arith_op(op),
-                    self.expr_num(rhs)
-                )
+                let (l, r) = (self.expr_num(lhs), self.expr_num(rhs));
+                self.num_binop(self.arith_op(op), &l, &r)
             }
             IrExpr::Call { func, args } if func == "getVar" => {
                 if let Some(IrExpr::Str(name, _)) = args.first() {
@@ -6717,12 +6713,8 @@ impl Render {
                 format!("__sh_pow({}, {}).to_string()", self.expr_num(lhs), self.expr_num(rhs))
             }
             IrExpr::BinOp { lhs, op, rhs } => {
-                format!(
-                    "({} {} {}).to_string()",
-                    self.expr_num(lhs),
-                    self.arith_op(op),
-                    self.expr_num(rhs)
-                )
+                let (l, r) = (self.expr_num(lhs), self.expr_num(rhs));
+                format!("{}.to_string()", self.num_binop(self.arith_op(op), &l, &r))
             }
             IrExpr::Arith(a) => self.arith_str(a),
             IrExpr::Interpolate(parts) => self.interpolate(parts),
@@ -6955,6 +6947,11 @@ impl Render {
                         self.add_helper("pow");
                         format!("__sh_pow({l},{r})")
                     }
+                    // every op that can overflow goes through the wrapping
+                    // helpers (see [`Self::num_binop`])
+                    "+" | "-" | "*" | "<<" | ">>" | "/" | "%" => {
+                        self.num_binop(op, &l, &r)
+                    }
                     "&&" => format!("(({l} != 0 && {r} != 0) as i64)"),
                     "||" => format!("(({l} != 0 || {r} != 0) as i64)"),
                     "==" | "!=" | "<" | ">" | "<=" | ">=" => {
@@ -6989,22 +6986,10 @@ impl Render {
                     // widen to i64 (unconstrained literal-literal ops
                     // default i32 and hard-error on overflow at compile
                     // time). A bare integer literal gets an `i64` suffix
-                    // (readable: `1i64 + 2i64`) instead of a whole-
+                    // (readable: `1i64 | 2i64`) instead of a whole-
                     // expression cast; a non-literal operand is already
-                    // i64-typed.
-                    ">>" | "<<" => format!(
-                        "({} {op} {})",
-                        self.arith_i64(&l, rhs),
-                        self.arith_i64(&r, lhs)
-                    ),
-                    "/" => {
-                        self.add_helper("div");
-                        format!("__sh_div({l},{r})")
-                    }
-                    "%" => {
-                        self.add_helper("mod");
-                        format!("__sh_mod({l},{r})")
-                    }
+                    // i64-typed. Only the ops that cannot overflow are
+                    // still written as plain operators.
                     _ => format!(
                         "({} {op} {})",
                         self.arith_i64(&l, rhs),
@@ -7017,7 +7002,9 @@ impl Render {
                 match op.as_str() {
                     "!" => format!("(({a} == 0) as i64)"),
                     "~" => format!("(!{a})"),
-                    _ => format!("({op}{a})"),
+                    // negation overflows at i64::MIN (bash wraps it back to
+                    // i64::MIN, a plain `-` panics in a debug build)
+                    _ => self.wrapping_neg(&a),
                 }
             }
             ArithAst::Cond { test, then, else_ } => format!(
@@ -7033,21 +7020,23 @@ impl Render {
                     "=" => format!("{{ let __v = {r}; {} __v }}", self.write_num_or_str(var, "__v")),
                     _ => {
                         let aop = op.trim_end_matches('=');
-                        let stmt = self.write_num_or_str(var, &format!("({cur} {aop} {r})"));
+                        let e = self.num_binop(aop, &cur, &r);
+                        let stmt = self.write_num_or_str(var, &e);
                         let new = self.getvar_num(var);
                         format!("{{ {stmt} {new} }}")
                     }
                 }
             }
             ArithAst::IncDec { var, delta, prefix } => {
-                let d = if *delta >= 0 {
-                    format!("+{delta}")
-                } else {
-                    format!("{delta}")
-                };
+                // `x += 1` / `x -= 1` spelled as the wrapping helper: the
+                // compound-assignment operator carries the same debug-build
+                // panic a plain `+`/`-` does
+                let d = delta.to_string();
+                let dop = if *delta >= 0 { "+" } else { "-" };
                 let cur = self.getvar_num(var);
                 let _m = self.tls(var);
-                let stmt = self.write_num_or_str(var, &format!("({cur} {d})"));
+                let e = self.num_binop(dop, &cur, &d);
+                let stmt = self.write_num_or_str(var, &e);
                 if *prefix {
                     let new = self.getvar_num(var);
                     format!("{{ {stmt} {new} }}")
@@ -7112,6 +7101,56 @@ impl Render {
             ArithAst::Cast { .. } | ArithAst::Sizeof(_) => true,
             _ => false,
         }
+    }
+
+    // ── integer arithmetic: THE decision point ────────────────────────
+    /// Every emitted integer operation whose result can overflow goes
+    /// through here, and here only: `+ - * << >> / %` (and unary `-`, in
+    /// [`Self::arith`]) become calls to a `wrapping_*` runtime helper.
+    ///
+    /// Why not the plain operators: bash arithmetic is 64-bit two's
+    /// complement with WRAP on overflow (`$(( 2**62 * 4 ))` is
+    /// `-4611686018427387904`, `$(( -2**63 / -1 ))` is `-2**63`, and a
+    /// shift count is masked to 63 bits). A release build of the emitted
+    /// program wraps the same way, but a DEBUG build has overflow checks
+    /// on and PANICS (rc 101, a message on stderr) — the same program
+    /// would behave differently under `cargo run` and `cargo run
+    /// --release`, which is a correctness bug, not a fixture annotation.
+    /// The generated program must not depend on the build profile, and it
+    /// cannot change it either: `overflow-checks` is a crate-level compiler
+    /// flag with no stable per-item attribute, so the semantics have to be
+    /// in the code.
+    ///
+    /// The helpers are the one place that names `wrapping_add`/
+    /// `wrapping_mul`/… — emission sites stay a readable call (`__sh_add(a,
+    /// b)`), not a hand-written wrapping method on every operand, and
+    /// `prune_unused_helpers` drops any helper the program never calls.
+    /// `/` and `%` keep their zero-divisor arm in `__sh_div`/`__sh_mod`
+    /// (bash reports dividing by zero as an error, which is NOT a wrap) and
+    /// add `wrapping_div`/`wrapping_rem` for the `i64::MIN / -1` overflow.
+    ///
+    /// Ops that cannot overflow (`& | ^ ~`, comparisons, `&& || !`) stay
+    /// plain operators.
+    fn num_binop(&mut self, op: &str, l: &str, r: &str) -> String {
+        let helper = match op {
+            "+" => "add",
+            "-" => "sub",
+            "*" => "mul",
+            "<<" => "shl",
+            ">>" => "shr",
+            "/" => "div",
+            "%" => "mod",
+            _ => return format!("({l} {op} {r})"),
+        };
+        self.add_helper(helper);
+        format!("__sh_{helper}({l}, {r})")
+    }
+
+    /// Unary minus, the same decision (bash wraps `-i64::MIN` back to
+    /// `i64::MIN`; a plain `-` panics in a debug build).
+    fn wrapping_neg(&mut self, a: &str) -> String {
+        self.add_helper("neg");
+        format!("__sh_neg({a})")
     }
 
     fn arith_op(&self, op: &BinOpKind) -> &'static str {
@@ -8356,7 +8395,8 @@ impl Render {
                         let re = self.arith_text(rhs)?;
                         let cur = self.getvar_num(name);
                         let aop = op.trim_end_matches('=');
-                        let stmt = self.write_num_or_str(name, &format!("({cur} {aop} {re})"));
+                        let e = self.num_binop(aop, &cur, &re);
+                        let stmt = self.write_num_or_str(name, &e);
                         return Some(format!("{{ {stmt} {} }}", self.getvar_num(name)));
                     }
                 }
@@ -8417,9 +8457,12 @@ impl Render {
     }
 
     fn incdec(&mut self, name: &str, delta: i64, prefix: bool) -> String {
-        let d = if delta >= 0 { format!("+{delta}") } else { format!("{delta}") };
+        // the compound step carries the same debug-build overflow a plain
+        // `+=`/`-=` does (see [`Self::num_binop`])
+        let dop = if delta >= 0 { "+" } else { "-" };
         let cur = self.getvar_num(name);
-        let stmt = self.write_num_or_str(name, &format!("({cur} {d})"));
+        let e = self.num_binop(dop, &cur, &delta.to_string());
+        let stmt = self.write_num_or_str(name, &e);
         if prefix {
             let new = self.getvar_num(name);
             format!("{{ {stmt} {new} }}")
@@ -11770,7 +11813,7 @@ impl Render {
         let new = if op == "=" {
             val.clone()
         } else {
-            format!("({cur} {aop} {val})")
+            self.num_binop(aop, &cur, &val)
         };
         if self.is_num(&name) {
             let stmt = self.write_num(&name, &new);
@@ -14515,6 +14558,9 @@ struct IrRedirectInfo {
 // ── helpers registry ─────────────────────────────────────────────────
 
 const HELPER_ORDER: &[&str] = &[
+    // the wrapping arithmetic helpers `Render::num_binop` emits (bash's
+    // 64-bit wrap; a plain operator panics in a debug build)
+    "add", "sub", "mul", "neg", "shl", "shr",
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "printf",
     "cap_bytes", "capture_rc", "spawn", "pipe", "run", "readline", "read_fields", "split_ifs",
     "fnmatch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
@@ -14709,11 +14755,26 @@ fn helper_source(h: &str) -> &'static str {
     while i < b { r = r.wrapping_mul(a); i += 1; }
     r
 }"#,
+        // ── integer arithmetic: bash's 64-bit wrap (see Render::num_binop) ─
+        // bash wraps on overflow; a plain Rust operator PANICS in a debug
+        // build. These are the only `wrapping_*` call sites in emitted code.
+        "add" => r#"fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }"#,
+        "sub" => r#"fn __sh_sub(a: i64, b: i64) -> i64 { a.wrapping_sub(b) }"#,
+        "mul" => r#"fn __sh_mul(a: i64, b: i64) -> i64 { a.wrapping_mul(b) }"#,
+        "neg" => r#"fn __sh_neg(a: i64) -> i64 { a.wrapping_neg() }"#,
+        // bash (x86 `shl`/`sar`) masks the count to the low 6 bits and wraps
+        // on overflow: `$(( 1 << 64 ))` is 1, `$(( 1 << -1 ))` is i64::MIN.
+        // `wrapping_shl`/`wrapping_shr` mask the same way.
+        // `b & 63` first: that IS bash's mask, and it keeps the `u32`
+        // conversion total (no `as` cast for clippy to flag, no truncating
+        // conversion to get wrong)
+        "shl" => r#"fn __sh_shl(a: i64, b: i64) -> i64 { a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)) }"#,
+        "shr" => r#"fn __sh_shr(a: i64, b: i64) -> i64 { a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }"#,
         "div" => r#"fn __sh_div(a: i64, b: i64) -> i64 {
-    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a / b }
+    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
 }"#,
         "mod" => r#"fn __sh_mod(a: i64, b: i64) -> i64 {
-    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a % b }
+    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
 }"#,
         // zero-remainder test for huge dividends (t89 `n % i == 0`).
         // Parses via BigInt (correct past i64); small divisors fast
@@ -17968,7 +18029,9 @@ impl<'a, 'r> ArithParser<'a, 'r> {
             if op == "<<" || op == ">>" {
                 self.pos += 1;
                 let r = self.parse_add()?;
-                l = format!("({l} {op} {r})");
+                // bash masks the shift count to 63 bits and wraps; a plain
+                // `<<` panics in a debug build (see `Render::num_binop`)
+                l = self.render.num_binop(&op, &l, &r);
                 self.last_is_bool = false;
             } else {
                 break;
@@ -17983,7 +18046,7 @@ impl<'a, 'r> ArithParser<'a, 'r> {
             if op == "+" || op == "-" {
                 self.pos += 1;
                 let r = self.parse_mul()?;
-                l = format!("({l} {op} {r})");
+                l = self.render.num_binop(&op, &l, &r);
                 self.last_is_bool = false;
             } else {
                 break;
@@ -17998,7 +18061,7 @@ impl<'a, 'r> ArithParser<'a, 'r> {
             if op == "*" || op == "/" || op == "%" {
                 self.pos += 1;
                 let r = self.parse_unary()?;
-                l = format!("({l} {op} {r})");
+                l = self.render.num_binop(&op, &l, &r);
                 self.last_is_bool = false;
             } else {
                 break;
@@ -18036,7 +18099,7 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                 self.pos += 1;
                 let a = self.parse_unary()?;
                 self.last_is_bool = false;
-                Some(format!("(-{a})"))
+                Some(self.render.wrapping_neg(&a))
             }
             Some("+") => {
                 self.pos += 1;
@@ -23071,11 +23134,12 @@ mod tests {
     fn if_arith_test() {
         let out = render("x=3\nif [ \"$x\" -gt 3 ]; then\ny=$((x+1))\necho \"$y\"\nfi\n");
         assert!(out.contains("> 3"), "{out}");
-        // the arith lowering reads x numerically and adds 1. `x` is an i64
-        // read, so it supplies the operation's type: the literal stays
-        // UNSUFFIXED (`x + 1`, not `x + 1i64`). The suffix is only needed
-        // when BOTH sides are bare literals (see `literal_literal_ops_are_widened`).
-        assert!(out.contains("x + 1)"), "{out}");
+        // the arith lowering reads x numerically and adds 1 through the
+        // WRAPPING helper: bash wraps on overflow, a plain `+` panics in a
+        // debug build. The helper's `i64` parameters pin the literal, so it
+        // stays UNSUFFIXED (see `literal_literal_ops_use_the_wrapping_helpers`).
+        assert!(out.contains("__sh_add(x, 1)"), "{out}");
+        assert!(!out.contains("x + 1"), "plain operator survived:\n{out}");
         assert!(!out.contains("1i64"), "needless i64 suffix:\n{out}");
         // `x` is read only through the test text `"$x"`; the borrow walk
         // reads those `$` references, so the verdict holds and x binds as a
@@ -23086,37 +23150,33 @@ mod tests {
         assert!(!out.contains("sh2"), "{out}");
     }
 
-    /// A bare-literal operation WOULD infer as `i32` (and a sum past i32
-    /// range hard-errors at compile time), so those operands keep the
-    /// widening suffix. An operation with an i64-typed operand (`x + 1`,
-    /// `x << 2`) takes its type from it, so the literal stays plain.
+    /// Every overflowing integer operation is a CALL to a wrapping helper,
+    /// whose `i64` parameters pin both operands — so a bare-literal sum can
+    /// no longer fall back to `i32`, and the `i64` literal-suffix machinery
+    /// is gone from these sites. Ops that cannot overflow (`& | ^`) keep
+    /// plain operators (and their widening suffixes).
     ///
-    /// `-Os` (the literal-arith fold) is a process-global other tests
-    /// flip; force it OFF for the render so the asserted shapes are the
-    /// `-Og` ones this rule is about, then restore it.
+    /// `-Os` (the literal-arith fold) is a process-global other tests flip,
+    /// so the literal-only subtree may arrive pre-folded; both shapes are the
+    /// helper's, which is what is pinned here.
     #[test]
-    fn literal_literal_ops_are_widened() {
-        // NOTE: `-Os` is a process-global other tests flip, and the
-        // literal-only subtree below FOLDS under it. Both accepted shapes
-        // therefore carry the suffix — the invariant pinned is that a
-        // literal-only operation never loses its widening either way.
+    fn literal_literal_ops_use_the_wrapping_helpers() {
         let out = render("x=1\nz=$((2000000000 + 2000000000 + x))\necho \"$z\"\n");
+        assert!(out.contains("__sh_add("), "no wrapping helper:\n{out}");
+        assert!(!out.contains(" + x"), "plain operator survived:\n{out}");
         assert!(
-            out.contains("2000000000i64 + 2000000000i64") || out.contains("4000000000i64"),
-            "the literal-only sum lost its i64:\n{out}"
+            !out.contains("2000000000i64 +"),
+            "literal-literal sum still spells a plain op:\n{out}"
         );
-        assert!(!out.contains("4000000000 +"), "wide literal went i32:\n{out}");
-        // the outer `+ x` takes `x`'s type, so it adds no suffix of its own
-        assert!(out.contains("+ x"), "{out}");
-        // a literal shift mixed with a variable operand: the literal-only
-        // SHIFT widens, its enclosing op takes the variable's type
+        // a shift is the masking helper, not `<<`
         let sh = render("x=1\nz=$((x + (1 << 2)))\necho \"$z\"\n");
-        assert!(sh.contains("1i64 << 2i64"), "{sh}");
+        assert!(sh.contains("__sh_shl(1, 2)"), "{sh}");
+        assert!(!sh.contains(" << "), "{sh}");
         // an operation on an i64-homed var carries NO literal suffix (the
         // local itself is inferred, not `: i64` — the range fits i32)
         let mixed = render("x=1\nz=$((x << 2))\necho \"$z\"\n");
         assert!(mixed.contains("let x = 1;"), "{mixed}");
-        assert!(mixed.contains("x << 2"), "{mixed}");
+        assert!(mixed.contains("__sh_shl(x, 2)"), "{mixed}");
         assert!(!mixed.contains("2i64"), "needless widening:\n{mixed}");
     }
 
@@ -23508,7 +23568,7 @@ mod size_opt_scope_regression {
         // -Og does not restore the literal SPELLING (`1 + 2`); it renders the
         // same sum in the widened, unfolded form. What matters is that the
         // fold did not happen — the operands are still there.
-        assert!(plain.contains("1i64 + 2i64"),
+        assert!(plain.contains("__sh_add(1, 2)"),
             "global -Og no longer keeps the unfolded sum:\n{plain}");
     }
 }
