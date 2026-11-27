@@ -26,7 +26,7 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     let mut used = false;
     __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
-    if let Some(b) = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
         b.extend_from_slice(s.as_bytes());
         return;
     }

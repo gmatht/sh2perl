@@ -224,7 +224,7 @@ struct __ShVal   { s: String, int: Option<i64>, words: Option<Vec<Word>>,
   Guards and labels exist only in a program that declares a `readonly` name,
   so no other fixture's text moves.
 - `ro_trip` is the `$?`-adjacent half: a refused write sets it and the next
-  status write consumes it (`__SH_RC.store(if __sh_v_rc_trip() { 1 } else { 0 } …)`),
+  status write consumes it (`__SH_RC.store(i32::from(__sh_v_rc_trip()) …)`),
   so `$?` is 1 for the failed statement and 0 after the next command, like
   bash.
 - A scope saves the **entry** (`__sh_v_save` / `__sh_v_restore_one`), so a
@@ -338,7 +338,8 @@ with the reason per name.
     on); the store key is derived in one place (`tls`), so every accessor and
     the body agree.
   - A poisoned lock still yields its data
-    (`unwrap_or_else(|e| e.into_inner())`), the capture slot defaults to the
+    (`unwrap_or_else(std::sync::PoisonError::into_inner)` — the same hand-back
+    as a path rather than a closure), the capture slot defaults to the
     empty buffer, and a non-hex digit reads as 0 (`unwrap_policy`).
   - The two remaining panicking shapes are gone by construction:
     `split_first` uses `let Some(..) = .. else { .. }` (the compiler sees the
@@ -394,12 +395,17 @@ with the reason per name.
   profiles; **clippy `-D warnings` in debug *and* `-O`**, which must be
   EMPTY; and the **idiom metric**: every `clippy::*` diagnostic the `pedantic`
   group raises over the generated program, counted by lint name and ratcheted
-  against the measured `IDIOM_BASELINE` — **243 findings in 16 families** on
+  against the measured `IDIOM_BASELINE` — **82 findings in 14 families** on
   this tree, and a family that grows or is not in the baseline fails the gate
   and prints every `fixture:line: message`. Nothing is a hand-written pattern
   list, so an idiom nobody classified is measured by the same number:
-  `clippy::bool_to_int_with_if` (43) and `clippy::many_single_char_names` (11)
-  only appeared when the metric was made clippy-derived. The targeted
+  `clippy::bool_to_int_with_if` (43) and
+  `clippy::redundant_closure_for_method_calls` (118) only appeared when the
+  metric was made clippy-derived, and fixing them in the emitter —
+  `i32::from(cond)` for every `if cond { 1 } else { 0 }` status write, method
+  paths instead of `|e| e.into_inner()` / `|x| x.to_string()` closures — took
+  the score 243 → 82; `clippy::many_single_char_names` (11) is still an
+  emitted-name finding nobody predicted. The targeted
   assertions survive as hard failures — zero `#[allow(`, zero
   `.unwrap()`/`.expect(`/`panic!`/`unreachable!`, zero per-variable store
   static) plus the

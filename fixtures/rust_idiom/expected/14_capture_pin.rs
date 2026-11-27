@@ -31,7 +31,7 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     let mut used = false;
     __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
-    if let Some(b) = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
         b.extend_from_slice(s.as_bytes());
         return;
     }
@@ -52,8 +52,8 @@ struct __ShVal {
 impl __ShVal {
     fn text(&self) -> String {
         if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(|n| n.to_string()).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(|x| x.to_string()).unwrap_or_default(); }
+        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
+        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
         if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
         self.s.clone()
     }
@@ -252,15 +252,15 @@ fn main() {
     __sh_v_set_i("n", 0);
     let out = {
     let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
-    let __old = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).take();
-    *__SH_OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-    let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let __old = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     __sh_v_set_i("n", __sh_v_i("n") + 1);
     __sh_print_words(&[vec![__sh_v_i("n").to_string().into()]], true);
     __SH_RC.store(0, Ordering::SeqCst);
-    *__SH_STDIN.lock().unwrap_or_else(|e| e.into_inner()) = __cap_oldin;
-    let __cap = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    *__SH_OUT.lock().unwrap_or_else(|e| e.into_inner()) = __old;
+    *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
+    let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
+    *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
     let mut __s = String::from_utf8_lossy(&__cap).to_string();
     while __s.ends_with('\n') { __s.pop(); }

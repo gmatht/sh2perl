@@ -60,10 +60,17 @@ Re-render after a backend change, then look at the diff:
    is not in the baseline at all, fails the gate and prints every offending
    `fixture:line: message`. Because the families are clippy's catalog rather
    than a list we wrote, an idiom nobody has named yet is measured by the same
-   number — of the current 243 findings, 43 are `clippy::bool_to_int_with_if`
-   (the `if b { 1 } else { 0 }` status shape) and 11
-   `clippy::many_single_char_names`, neither of which any hand-written counter
-   here looked at. `cargo run --bin rust_fixtures -- --idiom-only` runs the
+   number — and the ratchet then takes it down. Of the 243 findings first
+   measured, 43 were `clippy::bool_to_int_with_if` (the `if b { 1 } else { 0 }`
+   status shape) and 118 `clippy::redundant_closure_for_method_calls`, neither
+   of which any hand-written counter here looked at; both are now 0 in the
+   emitter (`i32::from(cond)` instead of the if/else, and
+   `std::sync::PoisonError::into_inner` / `ToString::to_string` /
+   `char::to_lowercase` / `<[u8]>::to_vec` as paths instead of closures), which
+   took the score to **82 findings in 14 families**. What is left is mostly
+   `clippy::uninlined_format_args` (26) and `clippy::many_single_char_names`
+   (11) — clippy's observations about the rendered text, not ours.
+   `cargo run --bin rust_fixtures -- --idiom-only` runs the
    render, census, metric and mirror check without the rustc/behaviour passes.
 
    The gate still prints the structural census per fixture — `lines`, `let`
@@ -150,8 +157,10 @@ The hand-written families that metric replaced summed, over the 22 fixtures, to
 `.clone()` 19, `.to_string()` 115, `#[allow(` 0, `abort` 0,
 `Command::new("bash")` 2 — four of those five numbers were zero or trivial
 while 43 `if b { 1 } else { 0 }` status conversions and 118 redundant closures
-sat unmeasured. The replacement is **243** findings over the same 22 generated
-programs, in 16 clippy families, ratcheted per family.
+sat unmeasured. The replacement measured **243** findings over the same 22
+generated programs in 16 clippy families; fixing those two families in the
+emitter (they are named, so they can be) left **82 in 14**, ratcheted per
+family.
 
 Per fixture, `to_string`/`clone`/`parse` (`05`, `15`, `16`, `17` are the ones
 that moved): `01 1/0/0`, `02 1/0/0`, `03 1/1/0`, `04 1/0/0`, `05 0/0/1`,

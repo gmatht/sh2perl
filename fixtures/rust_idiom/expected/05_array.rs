@@ -19,8 +19,8 @@ struct __ShVal {
 impl __ShVal {
     fn text(&self) -> String {
         if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(|n| n.to_string()).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(|x| x.to_string()).unwrap_or_default(); }
+        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
+        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
         if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
         self.s.clone()
     }

@@ -136,12 +136,12 @@ fn __sh_re_ere(text: &str, pat: &str, ci: bool) -> bool {
     }
 
     let p: Vec<char> = if ci {
-        pat.chars().flat_map(|c| c.to_lowercase()).collect()
+        pat.chars().flat_map(char::to_lowercase).collect()
     } else {
         pat.chars().collect()
     };
     let t: Vec<char> = if ci {
-        text.chars().flat_map(|c| c.to_lowercase()).collect()
+        text.chars().flat_map(char::to_lowercase).collect()
     } else {
         text.chars().collect()
     };

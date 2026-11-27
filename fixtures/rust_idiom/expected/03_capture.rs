@@ -32,7 +32,7 @@ fn __sh_print_words(ws: &[Vec<Word>], nl: bool) {
     let mut used = false;
     __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
-    if let Some(b) = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
         b.extend_from_slice(s.as_bytes());
         return;
     }
@@ -46,10 +46,10 @@ fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u
     // read end — buffering a stage's bytes in a Vec between stages would
     // deadlock `yes | head`.
     if stages.is_empty() { return 0; }
-    let mut input = input.map(|d| d.to_vec());
-    let stdin_path = __SH_STDIN_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut input = input.map(<[u8]>::to_vec);
+    let stdin_path = __SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if input.is_none() && stdin_path.is_none() {
-        if let Some(mut r) = __SH_STDIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(mut r) = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             let mut d = Vec::new();
             let _ = std::io::Read::read_to_end(&mut r, &mut d);
             input = Some(d);
@@ -57,7 +57,7 @@ fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u
     }
     let mut sink = sink;
     let want_out = sink.is_some()
-        || __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
         || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
     let last = stages.len() - 1;
     if sink.is_none() && !want_out {
@@ -112,7 +112,7 @@ fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u
         statuses.push(ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1));
     }
     {
-        let mut ps = __SH_PIPESTATUS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ps = __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for st in &statuses { ps.push(*st); }
     }
     if !out.is_empty() {
@@ -122,7 +122,7 @@ fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u
             __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
         }
         if !used {
-            if let Some(b) = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
                 b.extend_from_slice(&out);
             } else {
                 let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
@@ -136,14 +136,14 @@ fn __sh_pipe(stages: &[Vec<Word>], input: Option<&[u8]>, sink: Option<&mut Vec<u
 fn main() {
     let files = {
     let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
-    let __old = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).take();
-    *__SH_OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-    let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(|e| e.into_inner()).take();
-    __SH_PIPESTATUS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let __old = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     __SH_RC.store(__sh_pipe(&[vec!["ls".into(), "-1".into()], vec!["wc".into(), "-l".into()]], None, None), Ordering::SeqCst);
-    *__SH_STDIN.lock().unwrap_or_else(|e| e.into_inner()) = __cap_oldin;
-    let __cap = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    *__SH_OUT.lock().unwrap_or_else(|e| e.into_inner()) = __old;
+    *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
+    let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
+    *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
     let mut __s = String::from_utf8_lossy(&__cap).to_string();
     while __s.ends_with('\n') { __s.pop(); }

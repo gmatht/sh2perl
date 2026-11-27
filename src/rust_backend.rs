@@ -2620,11 +2620,13 @@ fn literal_printf_replacement(inner: &str) -> Option<String> {
 
 /// No bare `.unwrap()` in emitted code — a generated program must not abort
 /// on a poisoned lock or a malformed digit. A poisoned mutex still hands
-/// back its data (the shell has no notion of poisoning), `Option::take()`
+/// back its data (the shell has no notion of poisoning — `PoisonError::
+/// into_inner` IS that hand-back, and as a path it is also what clippy asks
+/// for instead of `|e| e.into_inner()`), `Option::take()`
 /// of the capture slot defaults to the empty buffer, and a non-hex digit
 /// reads as 0 (the byte loop has already checked `is_ascii_hexdigit`).
 fn unwrap_policy(t: &str) -> String {
-    let mut s = t.replace(".lock().unwrap()", ".lock().unwrap_or_else(|e| e.into_inner())");
+    let mut s = t.replace(".lock().unwrap()", ".lock().unwrap_or_else(std::sync::PoisonError::into_inner)");
     s = s.replace(".take().unwrap()", ".take().unwrap_or_default()");
     s = s.replace(".to_digit(16).unwrap()", ".to_digit(16).unwrap_or(0)");
     s
@@ -3852,7 +3854,7 @@ impl Render {
             if line.trim() == "__SH_RC.store(0, Ordering::SeqCst);" {
                 *line = line.replace(
                     "__SH_RC.store(0, Ordering::SeqCst);",
-                    "__SH_RC.store(if __sh_v_rc_trip() { 1 } else { 0 }, Ordering::SeqCst);",
+                    "__SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);",
                 );
             }
         }
@@ -4281,15 +4283,15 @@ impl Render {
         if any { out } else { s.to_string() }
     }
 
-    /// Peel ONE leading `{ let __b = EXPR; __SH_RC.store(if __b { 0 } else
-    /// { 1 }, …); __b }` wrapper off `s`, returning `(EXPR, remainder)`.
+    /// Peel ONE leading `{ let __b = EXPR; __SH_RC.store(i32::from(!__b), …);
+    /// __b }` wrapper off `s`, returning `(EXPR, remainder)`.
     fn strip_one_wrapper(s: &str) -> Option<(String, &str)> {
         let t = s.trim_start();
         let rest = t.strip_prefix("{ let __b = ")?;
         let marker = "; __SH_RC.store(";
         let (expr, after) = rest.split_once(marker)?;
-        // the store must be the `if __b { 0 } else { 1 }` status write …
-        let tail = after.strip_prefix("if __b { 0 } else { 1 }, Ordering::SeqCst); ")?;
+        // the store must be the `i32::from(!__b)` status write …
+        let tail = after.strip_prefix("i32::from(!__b), Ordering::SeqCst); ")?;
         // … and the block must close right there
         let rem = tail.strip_prefix("__b }")?;
         Some((Self::unparen(expr.trim()).to_string(), rem))
@@ -5993,7 +5995,7 @@ impl Render {
                             // so `unwrap_cond` can strip it in condition
                             // position — same contract as `test_call_bool`.
                             return format!(
-                                "{{ let __b = {r};\n__SH_RC.store(if __b {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __b }}"
+                                "{{ let __b = {r};\n__SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}"
                             );
                         }
                     }
@@ -6158,9 +6160,9 @@ impl Render {
             IrExpr::Call { func, args } if func == "arith" => {
                 let text = str_arg(args, 0).unwrap_or("").replace(GLOB_SENTINEL, "");
                 if let Some(e) = self.arith_text_bool(&text) {
-                    format!("{{ let __b = ({e}); __SH_RC.store(if __b {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __b }}")
+                    format!("{{ let __b = ({e}); __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}")
                 } else if text.contains("$(") {
-                    format!("{{ let __v = {}; __SH_RC.store(if __v != 0 {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __v != 0 }}", self.arith_text_unparsed(&text, true))
+                    format!("{{ let __v = {}; __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v != 0 }}", self.arith_text_unparsed(&text, true))
                 } else {
                     "{{ __SH_RC.store(1, Ordering::SeqCst); false }}".to_string()
                 }
@@ -6869,7 +6871,7 @@ impl Render {
                     .join(" ");
                 if let Some(e) = self.let_expr(&text) {
                     self.emit(&format!(
-                        "let _ = {{ let __v = ({e}); __SH_RC.store(if __v != 0 {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __v }};"
+                        "let _ = {{ let __v = ({e}); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v }};"
                     ));
                 } else {
                     self.mark_todo("let");
@@ -6960,7 +6962,7 @@ impl Render {
                     .join(" ");
                 if let Some(c) = self.test_expr(&text, "[") {
                     self.emit(&format!(
-                        "let _ = {{ let __b = {}; __SH_RC.store(if __b {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __b }};", Self::unparen(&c)
+                        "let _ = {{ let __b = {}; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }};", Self::unparen(&c)
                     ));
                 } else {
                     self.mark_todo("test");
@@ -7118,9 +7120,9 @@ impl Render {
                     .join(" ");
                 let (e, is_bool) = self.let_expr_bool(&text);
                 if is_bool {
-                    format!("{{ let __b = {e}; __SH_RC.store(if __b {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __b }}")
+                    format!("{{ let __b = {e}; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}")
                 } else {
-                    format!("{{ let __v = ({e}); __SH_RC.store(if __v != 0 {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __v != 0 }}")
+                    format!("{{ let __v = ({e}); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v != 0 }}")
                 }
             }
             "test" => {
@@ -7130,7 +7132,7 @@ impl Render {
                     .collect::<Vec<_>>()
                     .join(" ");
                 if let Some(c) = self.test_expr(&text, "[") {
-                    format!("{{ let __b = {}; __SH_RC.store(if __b {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __b }}", Self::unparen(&c))
+                    format!("{{ let __b = {}; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}", Self::unparen(&c))
                 } else {
                     self.mark_todo("test");
                     "true".to_string()
@@ -7264,7 +7266,7 @@ impl Render {
         format!(
             "{{ let __d = {dir}; let __r = std::env::set_current_dir(&__d); \
              if __r.is_ok() {{ std::env::set_var(\"PWD\", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()); }} \
-             __SH_RC.store(if __r.is_ok() {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __r.is_ok() }}"
+             __SH_RC.store(i32::from(__r.is_err()), Ordering::SeqCst); __r.is_ok() }}"
         )
     }
 
@@ -7781,7 +7783,7 @@ impl Render {
                 }
             }
         }
-        lines.push("__SH_RC.store(if __any { 0 } else { 1 }, Ordering::SeqCst);".to_string());
+        lines.push("__SH_RC.store(i32::from(!__any), Ordering::SeqCst);".to_string());
         lines.push("__any".to_string());
         format!("{{\n{}\n}}", lines.join("\n"))
     }
@@ -9071,7 +9073,7 @@ impl Render {
         if let Some(s) = str_arg(args, 0).map(|s| s.to_string()) {
             if let Some(c) = self.test_expr(&s, &style) {
                 return format!(
-                    "{{ let __b = {}; __SH_RC.store(if __b {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __b }}", Self::unparen(&c)
+                    "{{ let __b = {}; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}", Self::unparen(&c)
                 );
             }
         }
@@ -10721,7 +10723,7 @@ impl Render {
             self.emit("__SH_ARITH_WORD_FAIL.store(false, Ordering::SeqCst);");
             self.emit(&format!(
                 "{{ let __ws = __sh_cat(&[{}]); let __wf = __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst); \
-                 if !__wf {{ __sh_print_words(&[__ws], {}, {}); }} __SH_RC.store(if __wf {{ 1 }} else {{ 0 }}, Ordering::SeqCst); }}",
+                 if !__wf {{ __sh_print_words(&[__ws], {}, {}); }} __SH_RC.store(i32::from(__wf), Ordering::SeqCst); }}",
                 ws.join(", "), nl, esc
             ));
         } else {
@@ -12103,11 +12105,11 @@ impl Render {
                             "let {nv} = if __SH_ARITH_ERR.swap(false, Ordering::SeqCst) {{ 0 }} else {{ {v} }};"
                         ));
                         self.emit(&format!(
-                            "__SH_RC.store(if {nv} != 0 {{ 0 }} else {{ 1 }}, Ordering::SeqCst);"
+                            "__SH_RC.store(i32::from({nv} == 0), Ordering::SeqCst);"
                         ));
                     } else {
                         self.emit(&format!(
-                            "let _ = {{ let __v = {v}; let __n = __v.trim().parse::<i64>().unwrap_or(0); __SH_RC.store(if __n != 0 {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __v }};"
+                            "let _ = {{ let __v = {v}; let __n = __v.trim().parse::<i64>().unwrap_or(0); __SH_RC.store(i32::from(__n == 0), Ordering::SeqCst); __v }};"
                         ));
                     }
                     return;
@@ -12127,7 +12129,7 @@ impl Render {
                             let b = self.arith_bigint(a);
                                                 format!(
                                 "{{ let __v = ({b}).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); \
-                         __SH_RC.store(if __e {{ 1 }} else {{ 0 }}, Ordering::SeqCst); if __e {{ String::new() }} else {{ __v }} }}"
+                         __SH_RC.store(i32::from(__e), Ordering::SeqCst); if __e {{ String::new() }} else {{ __v }} }}"
                             )
                         } else {
                     // `x=$((...))` — bash collapses the expansion to
@@ -12136,7 +12138,7 @@ impl Render {
                     // helpers flag the error via __SH_ARITH_ERR.
                                 format!(
                         "{{ let __v = ({}).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); \
-                         __SH_RC.store(if __e {{ 1 }} else {{ 0 }}, Ordering::SeqCst); if __e {{ String::new() }} else {{ __v }} }}",
+                         __SH_RC.store(i32::from(__e), Ordering::SeqCst); if __e {{ String::new() }} else {{ __v }} }}",
                         self.arith(a)
                     )
                         }
@@ -14467,7 +14469,7 @@ fn helper_source(h: &str) -> &'static str {
                 let conv = ch[j];
                 i = j + 1;
                 if conv == '%' { out.push('%'); continue; }
-                let arg = args.get(ai).map(|w| w.to_string()).unwrap_or_default();
+                let arg = args.get(ai).map(ToString::to_string).unwrap_or_default();
                 ai += 1;
                 let w: usize = width.parse().unwrap_or(0);
                 let left = flags.contains('-');
@@ -14584,8 +14586,8 @@ struct __ShVal {
 impl __ShVal {
     fn text(&self) -> String {
         if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(|n| n.to_string()).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(|x| x.to_string()).unwrap_or_default(); }
+        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
+        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
         if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
         self.s.clone()
     }
@@ -14901,10 +14903,10 @@ fn __sh_v_len(name: &str) -> i64 {
     // read end — buffering a stage's bytes in a Vec between stages would
     // deadlock `yes | head`.
     if stages.is_empty() { return 0; }
-    let mut input = input.map(|d| d.to_vec());
-    let stdin_path = __SH_STDIN_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut input = input.map(<[u8]>::to_vec);
+    let stdin_path = __SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if input.is_none() && stdin_path.is_none() {
-        if let Some(mut r) = __SH_STDIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(mut r) = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             let mut d = Vec::new();
             let _ = std::io::Read::read_to_end(&mut r, &mut d);
             input = Some(d);
@@ -14912,7 +14914,7 @@ fn __sh_v_len(name: &str) -> i64 {
     }
     let mut sink = sink;
     let want_out = sink.is_some()
-        || __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
         || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
     let last = stages.len() - 1;
     if sink.is_none() && !want_out {
@@ -14967,7 +14969,7 @@ fn __sh_v_len(name: &str) -> i64 {
         statuses.push(ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1));
     }
     {
-        let mut ps = __SH_PIPESTATUS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ps = __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for st in &statuses { ps.push(*st); }
     }
     if !out.is_empty() {
@@ -14977,7 +14979,7 @@ fn __sh_v_len(name: &str) -> i64 {
             __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
         }
         if !used {
-            if let Some(b) = __SH_OUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
                 b.extend_from_slice(&out);
             } else {
                 let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
@@ -14990,7 +14992,7 @@ fn __sh_v_len(name: &str) -> i64 {
         "spawn" => r#"fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin
     // (`echo x | grep -f <(…)` — the grep reads the echo's buffer)
-    let mut input = input.map(|d| d.to_vec());
+    let mut input = input.map(<[u8]>::to_vec);
     let stdin_path = __SH_STDIN_PATH.lock().unwrap().clone();
     if input.is_none() && stdin_path.is_none() {
         if let Some(mut r) = __SH_STDIN.lock().unwrap().take() {
@@ -15603,12 +15605,12 @@ fn __sh_v_len(name: &str) -> i64 {
     }
 
     let p: Vec<char> = if ci {
-        pat.chars().flat_map(|c| c.to_lowercase()).collect()
+        pat.chars().flat_map(char::to_lowercase).collect()
     } else {
         pat.chars().collect()
     };
     let t: Vec<char> = if ci {
-        text.chars().flat_map(|c| c.to_lowercase()).collect()
+        text.chars().flat_map(char::to_lowercase).collect()
     } else {
         text.chars().collect()
     };
@@ -21289,7 +21291,7 @@ mod tests {
 
     #[test]
     fn unwrap_cond_strips_every_top_level_wrapper() {
-        let w = |e: &str| format!("{{ let __b = {e}; __SH_RC.store(if __b {{ 0 }} else {{ 1 }}, Ordering::SeqCst); __b }}");
+        let w = |e: &str| format!("{{ let __b = {e}; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}");
         // a whole-condition wrapper
         assert_eq!(Render::unwrap_cond(&w("x")), "x");
         // an `&&` tree: EACH operand is wrapped separately

@@ -21,8 +21,8 @@ struct __ShVal {
 impl __ShVal {
     fn text(&self) -> String {
         if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(|n| n.to_string()).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(|x| x.to_string()).unwrap_or_default(); }
+        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
+        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
         if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
         self.s.clone()
     }
@@ -232,7 +232,7 @@ fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) ->
 
 fn main() {
     __sh_v_set_s("n", "0".to_string());
-    __sh_v_set_s("n", { let __v = (__sh_v_i("n") + 1i64).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); __SH_RC.store(if __e { 1 } else { 0 }, Ordering::SeqCst); if __e { String::new() } else { __v } });
+    __sh_v_set_s("n", { let __v = (__sh_v_i("n") + 1i64).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); __SH_RC.store(i32::from(__e), Ordering::SeqCst); if __e { String::new() } else { __v } });
     __sh_v_set_s("n", format!("{}", (__sh_v_i("n") + 10)));
     println!("{}", __sh_v_s("n"));
 }

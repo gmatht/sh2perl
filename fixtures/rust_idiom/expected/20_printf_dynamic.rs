@@ -171,7 +171,7 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 let conv = ch[j];
                 i = j + 1;
                 if conv == '%' { out.push('%'); continue; }
-                let arg = args.get(ai).map(|w| w.to_string()).unwrap_or_default();
+                let arg = args.get(ai).map(ToString::to_string).unwrap_or_default();
                 ai += 1;
                 let w: usize = width.parse().unwrap_or(0);
                 let left = flags.contains('-');
