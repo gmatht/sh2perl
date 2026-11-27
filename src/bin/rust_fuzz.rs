@@ -35,6 +35,15 @@
 //! silent profile split. The summary prints `overflow_case=` so a generator
 //! change that stops covering the class is visible.
 //!
+//! Assigned-but-never-read variables are generated on purpose (`dd=1;
+//! dd=$((dd << 63))` with no later read, and a second one conditionally). In
+//! bash such a store has no observable effect; in Rust it is what
+//! `unused_assignments`/`unused_variables` flag, and the emitted program must
+//! still compile under `-D warnings` in BOTH profiles — the renderer drops
+//! the store and the binding instead of silencing the lint. The summary
+//! prints `dead_case=` so this surface cannot silently disappear either. A
+//! non-zero `rustc_fail` here is a failure, never an acceptable avoidance.
+//!
 //! The generator is deterministic (a seeded LCG). The seed is a first-class
 //! input and every failing case is left on disk with the exact command that
 //! replays it, so a failure is one command away from reproducing.
@@ -119,7 +128,7 @@ fn generate(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(38) {
+        match rng.below(39) {
             0 => s.push_str(&format!("a=$((a + {}))\n", 1 + rng.below(5))),
             1 => s.push_str("c=$((c - 1))\n"),
             2 => s.push_str("echo \"b=$b\"\n"),
@@ -346,6 +355,19 @@ fn generate(rng: &mut Rng) -> String {
                     }
                 }
             }
+            // ASSIGNED BUT NEVER READ. The store's value is read by nobody
+            // (the second write reads the first, and nothing reads the
+            // second), so bash observes nothing — and rustc would see
+            // `unused_assignments`/`unused_variables` in a debug-assert build.
+            // The renderer must DROP the store and the binding, not allow it.
+            38 => {
+                if !s.contains("dd=1\n") {
+                    s.push_str("dd=1\ndd=$((dd << 63))\n");
+                }
+                if rng.chance(2) && !s.contains("ee=0\n") {
+                    s.push_str("ee=0\nee=$((ee * 7))\n");
+                }
+            }
             // an arithmetic word inside a printed expansion
             _ => s.push_str("echo \"n=$((c + 1))\"\n"),
         }
@@ -355,12 +377,18 @@ fn generate(rng: &mut Rng) -> String {
 }
 
 /// `i64::MIN` built at RUN time (a literal would be const-folded into the
-/// `arithmetic_overflow` lint). Emitted at most once per program, and only by
-/// the arms that READ `mmax` — an unused second write would be
-/// `unused_assignments` under the net's `-D warnings`.
+/// `arithmetic_overflow` lint). Emitted at most once per program.
+///
+/// `mmax2` is the SAME pair and is read by NOBODY: an
+/// assigned-but-never-read variable riding along with every overflow arm
+/// (whose `mmax` is read). A debug-assert build rejects that shape as
+/// `unused_assignments`, so it must stay in the net — the emitter drops the
+/// store (`drop_dead_local_stores`), it does not `#[allow]` it.
 fn overflow_min(s: &mut String) {
     if !s.contains("mmax=1\n") {
-        s.push_str("mmax=1\nmmax=$((mmax << 63))\n");
+        s.push_str(
+            "mmax=1\nmmax=$((mmax << 63))\nmmax2=1\nmmax2=$((mmax2 << 63))\n",
+        );
     }
 }
 
@@ -584,6 +612,8 @@ fn main() {
     // how many generated programs carry the overflow arm — the class this net
     // now runs in both profiles
     let mut overflow_case = 0u64;
+    // how many carry an assigned-but-never-read variable (the dead-store arm)
+    let mut dead_case = 0u64;
 
     for case in 0..cases {
         let src = generate(&mut rng);
@@ -592,6 +622,9 @@ fn main() {
         }
         if src.contains("mmax=1") || src.contains("jj=0") {
             overflow_case += 1;
+        }
+        if src.contains("dd=1\n") {
+            dead_case += 1;
         }
         let dir = scratch.join(format!("case{case:04}"));
         let outcome = check_one(&src, &dir, &profiles);
@@ -616,7 +649,7 @@ fn main() {
     println!(
         "rust_fuzz: seed={seed} profile={profile_label} programs={cases} matched={matched} \
          diverged={diverged} render_fail={render_fail} rustc_fail={rustc_fail} \
-         readonly_case={readonly_case} overflow_case={overflow_case}"
+         readonly_case={readonly_case} overflow_case={overflow_case} dead_case={dead_case}"
     );
     if diverged + render_fail + rustc_fail > 0 {
         std::process::exit(1);

@@ -585,13 +585,66 @@ The rules behind the zeros:
   spelling, so nothing inlines a live sink away.
 
 Remaining `#[allow]` shapes the emitter can still produce, recorded at the
-emission site in `src/rust_backend.rs` and absent from all 17 fixtures (the
+emission site in `src/rust_backend.rs` and absent from all 22 fixtures (the
 gate asserts zero):
 
 | lint | when | why the emission cannot avoid it |
 |---|---|---|
 | `non_snake_case` | a *promoted local* whose shell name has an uppercase letter (`let COUNT = …`) | the local keeps the shell spelling so one name maps to one storage class for the whole program (the leak guard and the golf renamer both rely on that); renaming it would need a second name map |
-| `unused_assignments` | a promoted local whose first write is control-flow dependent (`local_dead_init`) | bash zero-initializes; `let mut x;` is not provably assigned on every path, so the default init stays and may be overwritten unread |
+
+There used to be a second row here — `unused_assignments` for a promoted
+local whose first write is control-flow dependent. It is gone: the emission no
+longer allows anything, the dead store is dropped instead (below).
+
+## Dead stores: one decision point, no allow
+
+A promoted variable is a plain `let`, so rustc's lints now judge the emitted
+program: a store whose value is never read is `unused_assignments`, a binding
+nobody reads is `unused_variables`, a `mut` that never mutates is
+`unused_mut`. bash prints none of that — assigning a scalar has no observable
+effect — so the faithful translation DROPS the store rather than silencing the
+lint:
+
+```sh
+a=1; a=$((a << 63)); echo "$b"   # the whole `a` pair renders NOTHING
+a=1; a=2; echo "$a"              # `let a = 2;` (dead init merged, no `mut`)
+```
+
+ONE function owns the rule, `drop_dead_local_stores` in `src/rust_backend.rs`
+(it replaces the old `local_dead_init` analysis and the
+`#[allow(unused_assignments)]` it emitted). Four rules, applied to a fixpoint
+over the program text, for promoted names only:
+
+1. `name = rhs;` with no mention of `name` later in its function, not inside a
+   `while`/`for`/`loop` body, and a side-effect-free right-hand side → drop the
+   line; if the right-hand side is not provably pure it becomes `let _ = rhs;`
+   so no work is lost.
+2. `let … x = INIT;` followed immediately by `x = V;` at the same indent (V
+   never mentioning x) → one declaration holding `V`: nothing could read INIT.
+3. a declaration whose name is mentioned nowhere else loses the binding (or
+   becomes `let _ = INIT;` when the initializer can have an effect).
+4. `mut` is stripped when no store to the name remains.
+
+Aggregate bindings (`let mut a = [1, 2, 3];`, `vec![…]`) are left alone
+entirely: bash mutates an array through indexed stores (`a[0]=x`), which this
+text pass does not model, and stripping their `mut` would break the program
+(E0596) as well as the const-length index folding that keys on the `mut`.
+
+Purity is a whitelist (`PURE`: the emitted helpers, the inline-able methods and
+macro names). An unknown call keeps the store as `let _ = …;` — the pass never
+drops something it cannot prove is effect-free. Promotion is per function, so a
+helper body that reuses a short name (`let mut c = std::process::Command::new(…)`)
+is never touched: each rule is gated on the line sitting inside the function
+that owns the name. A dropped store can orphan the helper (or the store static)
+it was the only caller of, so the unused-helper/static prunes run again
+afterwards — and a helper defined on ONE line now drops as its own line (the
+old scan ran to the next bare `}`, swallowing the following function).
+
+The differential fuzz net keeps the shape adversarial: every overflow arm also
+emits `mmax2=1; mmax2=$((mmax2 << 63))` that nothing reads, and one arm emits
+nothing but that shape. `rust_fuzz` compiles those programs with
+`-D warnings` in debug and `-O`, so a non-zero rustc exit is a failure — the
+reverse of avoiding the shape.
 
 ## What each fixture pins
 

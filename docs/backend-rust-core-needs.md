@@ -369,13 +369,25 @@ with the reason per name.
     explicit `i < len` test on the same expression, and slice boundaries come
     from `char_indices`/`is_ascii_*` checks, so no helper can panic on a
     boundary or an index.
-- Two `#[allow]` shapes remain emittable but never fire on the fixtures
-  (census 0), each recorded at its emission site: `non_snake_case` for a
-  promoted local whose shell name has an uppercase letter (the local keeps
-  the shell spelling so one name maps to one storage class), and
-  `unused_assignments` for a promoted local whose first write is
-  control-flow dependent (bash zero-initializes; `let mut x;` is not
-  provably assigned on every path).
+- A store whose value nobody reads is **dropped, not allowed**. This is ONE
+  decision point, `drop_dead_local_stores` in `src/rust_backend.rs`; it
+  replaces the old `local_dead_init` analysis and the
+  `#[allow(unused_assignments)]` it emitted. A plain shell assignment has no
+  observable effect, so the faithful translation of `x=1; x=$((x << 63))` with
+  no reader is no store at all, and `x=1; x=2; echo $x` is `let x = 2;`
+  (`unused_variables`/`unused_mut` go the same way: the binding disappears and
+  `mut` is stripped). The right-hand side is dropped only when it is provably
+  pure — a whitelist, so an unknown call keeps the work as `let _ = …;`. Rules
+  are gated to the function that owns the promoted name (a helper's own
+  short-name local is never rewritten), aggregate bindings (`[1, 2, 3]`,
+  `vec![…]`) are skipped whole because bash mutates them through indexed
+  stores a text pass cannot model, and the unused-helper/static prunes re-run
+  because a dropped store can orphan the helper it was the only caller of.
+- ONE `#[allow]` shape remains emittable but never fires on the fixtures
+  (census 0), recorded at its emission site: `non_snake_case` for a promoted
+  local whose shell name has an uppercase letter (the local keeps the shell
+  spelling so one name maps to one storage class). `unused_assignments` is no
+  longer in that list: nothing allows it, the dead store is dropped.
 - Every word list (the `__sh_print_words` argument, `__sh_wq`,
   `__sh_split_ifs`, `__sh_lines`, `__sh_read_fields`, `__sh_glob`,
   `__sh_brace`, `__sh_aindex`, `__sh_printf`'s arguments) and the text-array

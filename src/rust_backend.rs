@@ -52,7 +52,7 @@
 
 use crate::ir::{ArithAst, BinOpKind, InterpPart, IrExpr, IrProgram, IrStmt, IrType};
 use num_bigint::BigInt;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The core's marker for an UNQUOTED glob word (`` `*.txt` `` arrives as
 /// `"\u{1}SH2GLOB\u{1}*.txt"`).
@@ -263,10 +263,6 @@ pub struct Render {
     local_init: BTreeSet<String>,
     /// pass-2 locals written more than once (need `mut`)
     local_mut: BTreeSet<String>,
-    /// pass-2 locals whose FIRST write is overwritten before any read
-    /// (`x=1; x=2; echo $x`): the deferred `let` needs
-    /// `#[allow(unused_assignments)]` so we stay warning-clean
-    local_dead_init: BTreeSet<String>,
     /// pass-3 signatures: fn name -> fixed-arity typed signature (filled
     /// by the probe loop before main renders, so call sites know them)
     fn_sigs: HashMap<String, FnSig>,
@@ -2149,10 +2145,18 @@ fn prune_unused_helpers(text: String) -> String {
             });
             if !called {
                 // drop the whole definition: the signature line + body until
-                // the matching closing brace at column 0
-                let mut j = i + 1;
-                while j < lines.len() && lines[j] != "}" {
-                    j += 1;
+                // the matching closing brace at column 0. A helper defined on
+                // ONE line (`fn __sh_shl(a: i64, b: i64) -> i64 { … }`) has
+                // its closing brace on the signature line — scanning forward
+                // for a bare `}` there would swallow the NEXT function, which
+                // is exactly what happened when a dead store orphaned a
+                // one-line arithmetic helper.
+                let mut j = i;
+                if !lines[i].trim_end().ends_with('}') {
+                    j = i + 1;
+                    while j < lines.len() && lines[j] != "}" {
+                        j += 1;
+                    }
                 }
                 for k in i..=j.min(lines.len().saturating_sub(1)) {
                     drop.push(k);
@@ -3788,6 +3792,423 @@ fn drop_dead_literal_lets(t: &str) -> String {
     s
 }
 
+// ── dead promoted-local stores: THE decision point ─────────────────────
+//
+// A promoted variable is a plain Rust `let`, so rustc's own lints judge the
+// emitted code: a store whose value is never read is `unused_assignments`, a
+// binding that is never read is `unused_variables`, and a `mut` that never
+// mutates is `unused_mut`. bash has no such diagnostics — assigning a scalar
+// has no observable effect — so the faithful translation DROPS the store
+// instead of silencing the lint. Silencing it (`#[allow(unused_assignments)]`
+// on the binding) was the old behaviour, and it hid exactly the redundancy
+// that made the emitted code non-idiomatic.
+//
+// Only names in `promoted` are considered, which is what makes the textual
+// analysis sound: a promoted name lives in ONE scope, is never captured by a
+// closure and never reaches another process, so no code outside its own
+// function body can read it. The rules, iterated to a fixed point (dropping
+// one store can orphan another):
+//
+//  1. `<name> = <rhs>;` is dead when NO later line mentions `<name>` and the
+//     statement is not inside a `while`/`for`/`loop` body — a back edge could
+//     read the value on the next iteration, and a textual forward scan cannot
+//     see that.
+//     The evaluation still happens: the line is deleted when `<rhs>` has no
+//     side effect, and becomes `let _ = <rhs>;` when it does (a command
+//     substitution or shell-out is the statement, not the store).
+//  2. `let … x = INIT;` immediately followed by `x = V;` at the same indent:
+//     nothing can read INIT, so the two merge into one declaration holding
+//     V. This is the shape the old allow existed for (`x=1; x=2; echo $x`),
+//     and it is why no `#[allow(unused_assignments)]` is emitted any more.
+//  3. a declaration whose name is mentioned nowhere else loses the binding
+//     (its initializer is evaluated only when it has an effect).
+//  4. `mut` goes away when no assignment to the name remains.
+//
+// A wrong "no side effect" verdict would drop work, so the purity test is a
+// WHITELIST of calls: an unknown call makes the store suspicious and it is
+// kept as `let _ = <rhs>;` instead of being dropped.
+fn drop_dead_local_stores(t: &str, promoted: &BTreeMap<String, String>) -> String {
+    if promoted.is_empty() {
+        return t.to_string();
+    }
+    let trailing = t.ends_with('\n');
+    let mut lines: Vec<String> = t.lines().map(|l| l.to_string()).collect();
+    loop {
+        // Which emitted `fn` each line belongs to. A promoted name is only
+        // visible in ITS function body — helper bodies reuse the same short
+        // names (`c`, `o`, `p`), and rewriting one of those would be a real
+        // bug (a stripped `mut` on `let mut c = Command::new(…)` shows up as
+        // E0596 in the generated program).
+        let (unit_of, unit_names) = line_units(&lines);
+        let aggregates = aggregate_locals(&lines);
+        let mut changed = false;
+        // rule 1: assignments whose value nobody reads
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        for i in 0..lines.len() {
+            let line = &lines[i];
+            let dead = match assign_of(line) {
+                Some((name, _))
+                    if !aggregates.contains(&name)
+                        && in_name_scope(&unit_of, &unit_names, i, promoted, &name) =>
+                {
+                    !inside_loop_body(&lines, i)
+                        && !mentioned_after(&lines, i, &name, unit_of[i].end_of(&lines))
+                }
+                _ => false,
+            };
+            if !dead {
+                out.push(line.clone());
+                continue;
+            }
+            changed = true;
+            let Some((_, rhs)) = assign_of(line) else { unreachable!() };
+            if !store_rhs_is_side_effect_free(&rhs) {
+                let ind = " ".repeat(line_indent(line));
+                out.push(format!("{ind}let _ = {rhs}"));
+            }
+        }
+        lines = out;
+        // rules 2-4: the binding itself
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut i = 0usize;
+        while i < lines.len() {
+            let Some(decl) = decl_of(&lines[i]) else {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            };
+            if aggregates.contains(&decl.name)
+                || !in_name_scope(&unit_of, &unit_names, i, promoted, &decl.name)
+            {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+            let unit_end = unit_of[i].end_of(&lines);
+            let ind = " ".repeat(decl.indent);
+            // the next code line, if it is an unconditional write of this
+            // very name (same indent = same block, so it always runs)
+            let mut j = i + 1;
+            while j <= unit_end && (lines[j].trim().is_empty() || is_comment_line(&lines[j])) {
+                j += 1;
+            }
+            let next_write = lines.get(j).and_then(|l| {
+                let (n, v) = assign_of(l)?;
+                (n == decl.name && line_indent(l) == decl.indent && !mentions_ident(&v, &decl.name))
+                    .then_some(v)
+            });
+            if let Some(v) = next_write {
+                changed = true;
+                if store_rhs_is_side_effect_free(&decl.init) {
+                    out.push(format!("{ind}{}{v}", decl.head));
+                } else {
+                    out.push(format!("{ind}let _ = {}", decl.init));
+                    out.push(format!("{ind}{}{v}", decl.head));
+                }
+                i = j + 1;
+                continue;
+            }
+            // any mention outside the declaration keeps the binding
+            let mentioned = lines
+                .iter()
+                .enumerate()
+                .any(|(k, l)| k != i && k <= unit_end && !is_comment_line(l) && mentions_ident(l, &decl.name));
+            if !mentioned {
+                changed = true;
+                if !store_rhs_is_side_effect_free(&decl.init) {
+                    out.push(format!("{ind}let _ = {}", decl.init));
+                }
+                i += 1;
+                continue;
+            }
+            let still_written = lines.iter().enumerate().any(|(k, l)| {
+                k != i && k <= unit_end && assign_of(l).map(|(n, _)| n == decl.name).unwrap_or(false)
+            });
+            if decl.mutable && !still_written {
+                changed = true;
+                out.push(format!(
+                    "{ind}{}{}",
+                    decl.head.replacen("let mut ", "let ", 1),
+                    decl.init
+                ));
+                i += 1;
+                continue;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        lines = out;
+        if !changed {
+            break;
+        }
+    }
+    let mut s = lines.join("\n");
+    if trailing {
+        s.push('\n');
+    }
+    s
+}
+
+fn line_indent(l: &str) -> usize {
+    l.len() - l.trim_start().len()
+}
+
+fn is_comment_line(l: &str) -> bool {
+    l.trim_start().starts_with("//")
+}
+
+/// `#[allow(…)] ` prefixes the emitter may have put on a binding.
+fn strip_attrs(t: &str) -> &str {
+    let mut s = t.trim_start();
+    while let Some(rest) = s.strip_prefix("#[") {
+        match rest.find("] ") {
+            Some(k) => s = rest[k + 2..].trim_start(),
+            None => break,
+        }
+    }
+    s
+}
+
+fn ident_at(s: &str) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    Some((s[..i].to_string(), i))
+}
+
+struct Decl {
+    name: String,
+    /// `let mut x: i64 = ` — the binding text before the initializer
+    head: String,
+    init: String,
+    mutable: bool,
+    indent: usize,
+}
+
+/// `let [mut] NAME[: TYPE] = INIT;` (attributes stripped).
+fn decl_of(line: &str) -> Option<Decl> {
+    let t = strip_attrs(line);
+    let rest = t.strip_prefix("let ")?;
+    let (mutable, rest) = match rest.strip_prefix("mut ") {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let (name, at) = ident_at(rest)?;
+    let tail = &rest[at..];
+    let eq = tail.find(" = ")?;
+    let between = tail[..eq].trim();
+    if !between.is_empty() && !between.starts_with(':') {
+        return None;
+    }
+    let init = tail[eq + 3..].trim_end();
+    if !init.ends_with(';') {
+        return None;
+    }
+    Some(Decl {
+        name,
+        // `let [mut] NAME[: TYPE] = ` — everything before the initializer
+        head: format!("{}{} = ", &t[..t.len() - tail.len()], between),
+        init: init.to_string(),
+        mutable,
+        indent: line_indent(line),
+    })
+}
+
+/// `NAME = RHS;` (a plain assignment, not `==`).
+fn assign_of(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    let (name, at) = ident_at(t)?;
+    let rhs = t[at..].strip_prefix(" = ")?;
+    if rhs.starts_with('=') || !rhs.ends_with(';') {
+        return None;
+    }
+    Some((name, rhs.to_string()))
+}
+
+/// Is this statement inside a `while`/`for`/`loop` body? A back edge can read
+/// a value a forward textual scan cannot see, so such stores are never dead.
+fn inside_loop_body(lines: &[String], i: usize) -> bool {
+    let mut depth = line_indent(&lines[i]);
+    let mut j = i;
+    while depth > 0 {
+        let mut found = None;
+        while j > 0 {
+            j -= 1;
+            if lines[j].trim().is_empty() {
+                continue;
+            }
+            let ind = line_indent(&lines[j]);
+            if ind < depth {
+                found = Some((j, ind));
+                break;
+            }
+        }
+        let Some((k, ind)) = found else { break };
+        let head = lines[k].trim_start();
+        if head.starts_with("while ")
+            || head.starts_with("for ")
+            || head == "loop {"
+            || head.starts_with("loop ")
+        {
+            return true;
+        }
+        depth = ind;
+        j = k;
+    }
+    false
+}
+
+fn mentioned_after(lines: &[String], i: usize, name: &str, unit_end: usize) -> bool {
+    let end = unit_end.min(lines.len().saturating_sub(1));
+    lines[i + 1..=end]
+        .iter()
+        .any(|l| !is_comment_line(l) && mentions_ident(l, name))
+}
+
+/// The emitted `fn`s: for each line, which unit it belongs to (plus the last
+/// line of that unit). Module-level lines (statics, `use`) map to unit 0,
+/// which no promoted name belongs to.
+#[derive(Clone, Copy)]
+struct LineUnit {
+    unit: usize,
+    end: usize,
+}
+
+impl LineUnit {
+    fn end_of(self, lines: &[String]) -> usize {
+        if self.unit == usize::MAX {
+            lines.len().saturating_sub(1)
+        } else {
+            self.end
+        }
+    }
+}
+
+fn line_units(lines: &[String]) -> (Vec<LineUnit>, Vec<String>) {
+    const OUTSIDE: LineUnit = LineUnit {
+        unit: usize::MAX,
+        end: 0,
+    };
+    // A unit runs from one top-level `fn …` to the line before the next one.
+    // NOT to the next bare `}`: the emitted redirect block closes with `}`
+    // at column 0 INSIDE `main`, so a brace-based end cut the function short
+    // and made every later store look out of scope (E0384 on a `mut` that was
+    // stripped, E0425 on a binding dropped as unmentioned).
+    let starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| line_indent(l) == 0 && l.trim_start().starts_with("fn "))
+        .map(|(i, _)| i)
+        .collect();
+    let mut out = vec![OUTSIDE; lines.len()];
+    let mut names: Vec<String> = Vec::new();
+    for (unit, &start) in starts.iter().enumerate() {
+        let end = starts.get(unit + 1).map(|n| n - 1).unwrap_or(lines.len() - 1);
+        for slot in out.iter_mut().take(end + 1).skip(start) {
+            *slot = LineUnit { unit, end };
+        }
+        names.push(
+            lines[start]
+                .trim_start()
+                .strip_prefix("fn ")
+                .and_then(ident_at)
+                .map(|(n, _)| n)
+                .unwrap_or_default(),
+        );
+    }
+    (out, names)
+}
+
+/// Locals bound to an AGGREGATE (`let mut a = [1, 2, 3];`). bash mutates
+/// those through indexed stores (`a[0]=x`), which this text pass does not
+/// model, so it leaves every one of them alone: stripping their `mut` would
+/// break real programs (E0596) and deleting the binding would lose the array.
+fn aggregate_locals(lines: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for l in lines {
+        if let Some(d) = decl_of(l) {
+            let init = d.init.trim_start();
+            if init.starts_with('[') || init.starts_with("vec![") || init.starts_with("Vec::") {
+                out.insert(d.name);
+            }
+        }
+    }
+    out
+}
+
+/// Does line `i` sit inside the function that owns `name`? (The promotion
+/// verdict puts the name in `main` or in one user function; helper bodies are
+/// emitted functions too, so a helper's own short-name local can never be
+/// mistaken for the promoted variable.)
+fn in_name_scope(
+    unit_of: &[LineUnit],
+    unit_names: &[String],
+    i: usize,
+    promoted: &BTreeMap<String, String>,
+    name: &str,
+) -> bool {
+    let Some(scope) = promoted.get(name) else {
+        return false;
+    };
+    let Some(u) = unit_of.get(i) else { return false };
+    if u.unit == usize::MAX {
+        return false;
+    }
+    unit_names.get(u.unit).map(|n| n == scope).unwrap_or(false)
+}
+
+/// Does evaluating this store's RHS have an effect the shell would observe?
+/// A WHITELIST: every call in the text must be a known-pure helper, method or
+/// macro, so an unfamiliar call is treated as effectful (the store is then
+/// kept as `let _ = …;`) rather than silently dropped.
+fn store_rhs_is_side_effect_free(rhs: &str) -> bool {
+    const PURE: &[&str] = &[
+        // arithmetic + string helpers this renderer emits (pure by construction)
+        "add", "sub", "mul", "shl", "shr", "neg", "div", "mod", "pow", "atoi", "atou",
+        "atof", "v_i", "v_s", "v_len", "len", "q", "wq", "basename", "dirname", "substr",
+        "case", "fnmatch", "globlike", "strippre", "stripsuf", "arg", "env",
+        // macros / constructors / methods that only build or read a value
+        "format", "vec", "write", "String", "Vec", "Word", "Some", "Ok", "Owned",
+        "Borrowed", "i64", "u32", "usize", "char", "new", "from", "default", "trim",
+        "trim_start", "trim_end", "parse", "unwrap_or", "unwrap_or_else",
+        "unwrap_or_default", "to_string", "to_owned", "clone", "as_str", "as_ref",
+        "as_slice", "to_lowercase", "to_uppercase", "replace", "starts_with", "ends_with",
+        "contains", "chars", "bytes", "lines", "split", "split_whitespace", "join", "iter",
+        "into_iter", "map", "collect", "copied", "sum", "push", "push_str", "with_capacity",
+        "to_vec", "get", "first", "last", "is_empty", "as_bytes", "repeat", "into",
+    ];
+    let b = rhs.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        let ident = &rhs[start..i];
+        let helper = rhs[start..].starts_with("__sh_");
+        match b.get(i) {
+            Some(b'(') | Some(b'!') => {
+                let known = PURE.contains(&ident)
+                    || (helper && PURE.contains(&&ident[5..]));
+                if !known {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Does the native ERE matcher cover this pattern? The subset is the
 /// POSIX ERE core — literals, `.`, `[...]` with ranges/negation, `^`, `$`,
 /// `*`, `+`, `?`, `|`, `( )`, `\`-escapes. Anything else (interval
@@ -3855,7 +4276,7 @@ pub fn promoted_names(prog: &IrProgram) -> Vec<String> {
     }
     written.extend(arrays.iter().cloned());
     written.extend(assoc.iter().cloned());
-    let (locals, _, _) = compute_local_vars(&prog, &arrays, &assoc, &functions, &written);
+    let (locals, _) = compute_local_vars(&prog, &arrays, &assoc, &functions, &written);
     let mut promoted: Vec<String> = locals.keys().cloned().collect();
     promoted.sort();
     promoted
@@ -4126,6 +4547,30 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // runtime statics they shadow (`__SHV_x`, still referenced by a
     // closure parameter until the prune above) are out of the text.
     let text = drop_dead_literal_lets(&text);
+    // Dead promoted-local stores: ONE decision point
+    // (`drop_dead_local_stores`). A store or binding whose value is never
+    // read is what rustc flags as `unused_assignments`/`unused_variables`/
+    // `unused_mut`; bash has no such diagnostic, so the store is dropped
+    // rather than the lint silenced with an `#[allow]`.
+    let promoted_stores: BTreeMap<String, String> = r
+        .local_vars
+        .iter()
+        .map(|(n, s)| {
+            (
+                n.clone(),
+                match s {
+                    crate::shir_passes::list_profile::Scope::Main => "main".to_string(),
+                    crate::shir_passes::list_profile::Scope::Func(f) => f.clone(),
+                },
+            )
+        })
+        .collect();
+    let text = drop_dead_local_stores(&text, &promoted_stores);
+    // A dropped store can orphan the helper or the store static it was the
+    // only caller of, so the prunes run once more (they are idempotent).
+    let text = prune_unused_helpers(text);
+    let text = prune_unused_statics(text);
+    let text = prune_unused_ordering_import(text);
     // Cosmetic, so it runs after every structural pass: generated code never
     // carries a bare `.unwrap()` (a poisoned lock still hands back its data,
     // the capture slot defaults to the empty buffer, a non-hex digit is 0 —
@@ -5466,14 +5911,11 @@ impl Render {
         if self.local_init.remove(name) {
             let kw = if self.local_mut.contains(name) { "let mut" } else { "let" };
             let mut attr = String::new();
-            // bash zero-initializes, so a local whose first write is
-            // control-flow-dependent needs a default init that may be
-            // overwritten before any read; `let mut x;` is not provably
-            // assigned on every path. Recorded, and absent from the
-            // fixtures (census 0).
-            if self.local_dead_init.contains(name) {
-                attr.push_str("#[allow(unused_assignments)] ");
-            }
+            // A binding whose initializer is dead (`x=1; x=2`) needs NO
+            // allow here: `drop_dead_local_stores` merges the two writes
+            // (and drops a store nobody reads), so the lint has nothing to
+            // fire on. The only attribute the emitter can still put on a
+            // binding is `non_snake_case`, below.
             if m.chars().any(|c| c.is_ascii_uppercase()) {
                 attr.push_str("#[allow(non_snake_case)] ");
             }
@@ -13924,11 +14366,10 @@ impl Render {
         }
         // Pass 2: pick the pass-2 locals (scalar vars confined to one
         // non-risky scope) and the assigned set (drives `let`/`let mut`).
-        let (locals, local_mut, dead_init) =
+        let (locals, local_mut) =
             compute_local_vars(prog, &self.arrays, &self.assoc, &self.functions, &written);
         self.local_vars = locals;
         self.local_mut = local_mut;
-        self.local_dead_init = dead_init;
         // Deferred `let`s: pre-seed the statements that OWN each local's
         // declaration (its first write in render order, at any nesting
         // depth). Every other write of that name then renders as a plain
@@ -20437,20 +20878,18 @@ fn compute_local_vars(
 ) -> (
     HashMap<String, crate::shir_passes::list_profile::Scope>,
     BTreeSet<String>,
-    BTreeSet<String>,
 ) {
     use crate::shir_passes::list_profile::{use_scopes, Scope};
     let mut need_mut: BTreeSet<String> = BTreeSet::new();
-    let mut dead_init: BTreeSet<String> = BTreeSet::new();
     let Some(dyns) = dynamic_var_names(prog) else {
-        return (HashMap::new(), need_mut, dead_init);
+        return (HashMap::new(), need_mut);
     };
     // A nameref (`declare -n ref=target`) aliases storage by RUNTIME name and
     // can be retargeted (`ref=other`), so no name in such a program is
     // provably local. Refusing the whole program is the sound answer and
     // costs nothing on real scripts.
     if program_binds_nameref(prog) {
-        return (HashMap::new(), need_mut, dead_init);
+        return (HashMap::new(), need_mut);
     }
     let mut out: HashMap<String, Scope> = HashMap::new();
     for (name, us) in use_scopes(prog) {
@@ -20472,24 +20911,6 @@ fn compute_local_vars(
         // a local is written more than once => needs `mut`
         if us.iter().filter(|u| u.write).count() > 1 {
             need_mut.insert(name.clone());
-            // first write dead when no read sits between it and the
-            // second write (`x=1; x=2; echo $x`: the `1` is never read)
-            let mut seen_first = false;
-            let mut read_before_second = false;
-            for u in &us {
-                if u.write {
-                    if seen_first {
-                        break;
-                    }
-                    seen_first = true;
-                } else if seen_first {
-                    read_before_second = true;
-                    break;
-                }
-            }
-            if seen_first && !read_before_second {
-                dead_init.insert(name.clone());
-            }
         }
         // PINNED (closure body / separate process / asm): a `let` cannot
         // serve the mention, so the name keeps global storage.
@@ -20516,7 +20937,7 @@ fn compute_local_vars(
             _ => {}
         }
     }
-    (out, need_mut, dead_init)
+    (out, need_mut)
 }
 
 /// Does the program declare a nameref (`declare -n` / `typeset -n` /
@@ -22755,7 +23176,14 @@ mod tests {
         ]}"#;
         let prog = crate::shir_json_in::shir_json_to_ir(a1).expect("A1 ingress");
         let out = shir_to_rust(&prog);
-        assert!(out.contains("let mut a = \"foo\".to_string();"), "{out}");
+        // `a` is overwritten before any read, so the two writes collapse
+        // into ONE owned binding (the dead initializer is gone —
+        // `drop_dead_local_stores` — and no `#[allow]` replaces it), and the
+        // binding stays owned because two reads clone it.
+        assert!(out.contains("let a = \"bar\".to_string();"), "{out}");
+        assert!(!out.contains("\"foo\""), "dead initializer survived:\n{out}");
+        assert!(!out.contains("allow(unused"), "an allow crept back:\n{out}");
+        assert_eq!(out.matches("a.clone()").count(), 2, "{out}");
     }
 
     /// A local whose binding is a TEMPORARY (a capture result) stays owned:
@@ -22803,7 +23231,7 @@ mod tests {
         let a1 = r#"{"type":"Program","contract_version":1,"imports":[],"requires":[],"var_types":[{"name":"a","type":"Str"},{"name":"b","type":"Str"}],"stmt_lines":[],"subs":[],"stmts":[
             {"type":"Assign","targets":[{"var":"a","indices":[],"sigil":null}],"expr":{"type":"Str","value":"a","style":"DoubleQuoted"}},
             {"type":"Assign","targets":[{"var":"b","indices":[],"sigil":null}],"expr":{"type":"Str","value":"b","style":"DoubleQuoted"}},
-            {"type":"Expr","expr":{"type":"Call","func":"exec","args":[{"type":"Str","value":"echo","style":"DoubleQuoted"},{"type":"Array","elements":[{"type":"Str","value":"both","style":"DoubleQuoted"}]}]}}
+            {"type":"Expr","expr":{"type":"Call","func":"exec","args":[{"type":"Str","value":"echo","style":"DoubleQuoted"},{"type":"Array","elements":[{"type":"Call","func":"getVar","args":[{"type":"Str","value":"a","style":"DoubleQuoted"}]},{"type":"Call","func":"getVar","args":[{"type":"Str","value":"b","style":"DoubleQuoted"}]}]}]}}
         ]}"#;
         let prog = crate::shir_json_in::shir_json_to_ir(a1).expect("A1 ingress");
         crate::shir::set_source_lang(Some("py"));
@@ -23178,6 +23606,32 @@ mod tests {
         assert!(mixed.contains("let x = 1;"), "{mixed}");
         assert!(mixed.contains("__sh_shl(x, 2)"), "{mixed}");
         assert!(!mixed.contains("2i64"), "needless widening:\n{mixed}");
+    }
+
+    /// THE dead-store decision point: a store nobody reads is DROPPED, with
+    /// its binding — never silenced with `#[allow(unused_assignments)]` — and
+    /// a dead initializer merges into the write that replaces it.
+    #[test]
+    fn dead_promoted_stores_are_dropped_not_allowed() {
+        // the fuzz counterexample: `m` is read only by the store nobody reads
+        let dead = render("m=1\nm=$((m << 63))\necho hi\n");
+        assert!(!dead.contains("allow(unused"), "an allow crept back:\n{dead}");
+        assert!(!dead.contains("let mut m"), "dead binding survived:\n{dead}");
+        assert!(!dead.contains("__sh_shl"), "dead store survived:\n{dead}");
+        // a read after the second write keeps everything that is live
+        let live = render("m=1\nm=$((m << 63))\necho \"$m\"\n");
+        assert!(live.contains("let mut m"), "live binding lost:\n{live}");
+        assert!(live.contains("m = __sh_shl(m, 63);"), "live store lost:\n{live}");
+        // an initializer nobody reads merges into the replacing write
+        let merged = render("x=1\nx=2\necho \"$x\"\n");
+        assert!(!merged.contains("allow(unused"), "an allow crept back:\n{merged}");
+        assert!(merged.contains("let x"), "binding lost:\n{merged}");
+        assert_eq!(
+            merged.matches("= 2;").count(),
+            1,
+            "the dead initializer survived next to the live write:\n{merged}"
+        );
+        assert!(merged.contains("let x = 2;"), "merged binding missing:\n{merged}");
     }
 
     #[test]
