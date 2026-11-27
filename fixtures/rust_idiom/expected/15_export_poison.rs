@@ -222,8 +222,8 @@ fn __sh_vw_i<R>(name: &str, f: impl FnOnce(&std::cell::Cell<i64>) -> R) -> R {
 fn __sh_v_s(name: &str) -> String {
     match __sh_v_get(name) { Some(v) => v.val.text(), None => String::new() }
 }
-fn __sh_v_set_s<T: ToString>(name: &str, v: T) {
-    __sh_v_put(name, __ShVal { s: v.to_string(), ..__ShVal::default() });
+fn __sh_v_set_s(name: &str, v: impl Into<String>) {
+    __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
 }
 fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) -> R {
     let tmp = std::cell::RefCell::new(__sh_v_s(name));

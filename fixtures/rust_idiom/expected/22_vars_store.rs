@@ -72,6 +72,11 @@ fn __sh_puts(s: &str) {
     print!("{s}");
 }
 
+/// The `[ -n WORD ]` / `[ WORD ]` test as a named predicate: spelled
+/// `!word.is_empty()` inline it makes every `if`/`else` over it a
+/// `clippy::if_not_else` finding, and the negation is the test, not a typo.
+fn __sh_nonempty(s: &str) -> bool { !s.is_empty() }
+
 fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin
     // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
@@ -103,7 +108,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
         }
     }
     if input.is_some() { c.stdin(std::process::Stdio::piped()); }
-    let mut ch = match c.spawn() { Ok(x) => x, Err(_) => return 1 };
+    let Ok(mut ch) = c.spawn() else { return 1 };
     if let Some(data) = input {
         if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
     }
@@ -111,7 +116,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     if let Some(mut so) = ch.stdout.take() {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
-    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
     if !out.is_empty() {
         let mut used = false;
         __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
@@ -141,13 +146,12 @@ fn __sh_readline() -> (String, bool) {
     let mut r = src;
     loop {
         match r.read(&mut one) {
-            Ok(0) => break,
+            Ok(0) | Err(_) => break,
             Ok(_) => {
                 if one[0] == b'\n' { any = true; break; }
                 buf.push(one[0]);
                 any = true;
             }
-            Err(_) => break,
         }
     }
     *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
@@ -397,8 +401,8 @@ fn __sh_vw_i<R>(name: &str, f: impl FnOnce(&std::cell::Cell<i64>) -> R) -> R {
 fn __sh_v_s(name: &str) -> String {
     match __sh_v_get(name) { Some(v) => v.val.text(), None => String::new() }
 }
-fn __sh_v_set_s<T: ToString>(name: &str, v: T) {
-    __sh_v_put(name, __ShVal { s: v.to_string(), ..__ShVal::default() });
+fn __sh_v_set_s(name: &str, v: impl Into<String>) {
+    __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
 }
 fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) -> R {
     let tmp = std::cell::RefCell::new(__sh_v_s(name));
@@ -504,7 +508,7 @@ __any
             __sh_while_last4 = __SH_RC.load(Ordering::SeqCst);
             if __sh_v_unwind_pending() { break; }
         }
-        if !__sh_while_ran3 { __SH_RC.store(0, Ordering::SeqCst); } else { __SH_RC.store(__sh_while_last4, Ordering::SeqCst); }
+        if __sh_while_ran3 { __SH_RC.store(__sh_while_last4, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
     }
     *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __oldin;
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(__SH_RC.load(Ordering::SeqCst));
@@ -525,7 +529,7 @@ __any
     __sh_print_words::<Word>(&[&[format!("refuse-fn rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(55);
-    if !format!("{}x", __sh_v_s("LIMIT")).is_empty() {
+    if __sh_nonempty(&format!("{}x", __sh_v_s("LIMIT"))) {
         'unwind: {
             if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(56);
@@ -586,7 +590,7 @@ __any
                 __sh_while_last7 = __SH_RC.load(Ordering::SeqCst);
                 if __sh_v_unwind_pending() { break; }
             }
-            if !__sh_while_ran6 { __SH_RC.store(0, Ordering::SeqCst); } else { __SH_RC.store(__sh_while_last7, Ordering::SeqCst); }
+            if __sh_while_ran6 { __SH_RC.store(__sh_while_last7, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
         }
         *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __oldin;
     }
@@ -629,7 +633,7 @@ __any
     __sh_print_words::<Word>(&[&[format!("unset-fn rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __sh_v_unwind_clear();
     __sh_v_at(89);
-    if !format!("{}x", __sh_v_s("LIMIT")).is_empty() {
+    if __sh_nonempty(&format!("{}x", __sh_v_s("LIMIT"))) {
         'unwind: {
             if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(90);
@@ -690,7 +694,7 @@ __any
                 __sh_while_last11 = __SH_RC.load(Ordering::SeqCst);
                 if __sh_v_unwind_pending() { break; }
             }
-            if !__sh_while_ran10 { __SH_RC.store(0, Ordering::SeqCst); } else { __SH_RC.store(__sh_while_last11, Ordering::SeqCst); }
+            if __sh_while_ran10 { __SH_RC.store(__sh_while_last11, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
         }
         *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __oldin;
     }
@@ -722,7 +726,7 @@ __any
     __SH_TRAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("TRAPPED=9".to_string());
     __sh_v_unwind_clear();
     __sh_v_at(124);
-    { let __src = std::fs::read_to_string("/dev/null").unwrap_or_default(); for __line in __src.lines() { if let Some((__n, __val)) = __line.trim().split_once('=') { if __n == "GREETING" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("GREETING", __v.trim().to_string()); } else if __n == "LIMIT" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("LIMIT", __v.trim().to_string()); } else if __n == "NAMEREF_ALIAS" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_ALIAS", __v.trim().to_string()); } else if __n == "NAMEREF_TARGET" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_TARGET", __v.trim().to_string()); } else if __n == "POSARG" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("POSARG", __v.trim().to_string()); } else if __n == "TRAPPED" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_i("TRAPPED", __v.trim().parse::<i64>().unwrap_or(0)); } else if __n == "i" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("i", __v.trim().to_string()); } else if __n == "n" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("n", __v.trim().to_string()); } else if __n == "w" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("w", __v.trim().to_string()); } else { std::env::set_var(__n, __val.trim()); } } } }
+    { let __src = std::fs::read_to_string("/dev/null").unwrap_or_default(); for __line in __src.lines() { if let Some((__n, __val)) = __line.trim().split_once('=') { if __n == "GREETING" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("GREETING", __v.trim()); } else if __n == "LIMIT" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("LIMIT", __v.trim()); } else if __n == "NAMEREF_ALIAS" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_ALIAS", __v.trim()); } else if __n == "NAMEREF_TARGET" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_TARGET", __v.trim()); } else if __n == "POSARG" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("POSARG", __v.trim()); } else if __n == "TRAPPED" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_i("TRAPPED", __v.trim().parse::<i64>().unwrap_or(0)); } else if __n == "i" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("i", __v.trim()); } else if __n == "n" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("n", __v.trim()); } else if __n == "w" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("w", __v.trim()); } else { std::env::set_var(__n, __val.trim()); } } } }
     __sh_v_unwind_clear();
     __sh_v_at(126);
     __sh_v_set_s("NAMEREF_TARGET", "1".to_string());

@@ -44,6 +44,12 @@
 //! prints `dead_case=` so this surface cannot silently disappear either. A
 //! non-zero `rustc_fail` here is a failure, never an acceptable avoidance.
 //!
+//! Every program is also linted with `clippy-driver` at the SAME strictness as
+//! the fixture gate (`-W clippy::pedantic -A <UNAVOIDABLE_PEDANTIC>
+//! -D warnings`) in both profiles, so a pedantic finding in generated code
+//! fails the net as `CLIPPY-FAIL` and is counted in `clippy_fail` — the net
+//! and the fixture gate agree on what "idiomatic" means.
+//!
 //! The generator is deterministic (a seeded LCG). The seed is a first-class
 //! input and every failing case is left on disk with the exact command that
 //! replays it, so a failure is one command away from reproducing.
@@ -444,11 +450,30 @@ fn run(
     )
 }
 
+/// The clippy binary that shares this rustc's sysroot (`cargo clippy` needs
+/// a manifest; the net lints one file, so the driver is the right tool).
+fn clippy_driver() -> Option<std::path::PathBuf> {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let driver = Path::new(&root).join("bin").join("clippy-driver");
+    driver.exists().then_some(driver)
+}
+
 /// A divergence: which stage failed and what the two sides said.
 enum Outcome {
     Matched,
     RenderFail(String),
     RustcFail(String),
+    ClippyFail {
+        profile: &'static str,
+        msg: String,
+    },
     Diverged {
         profile: &'static str,
         bash: (String, String, i32),
@@ -469,6 +494,7 @@ fn check_one(src: &str, dir: &Path, profiles: &[&'static str]) -> Outcome {
     // the bash side once: same bytes, its own scratch directory
     let bash_dir = dir.join("run_bash");
     let (b_out, b_err, b_rc) = run(&bash_dir, Path::new("bash"), Some(&sh), None);
+    let clippy = clippy_driver();
     for profile in profiles {
         let bin = dir.join(format!("main_{profile}"));
         let mut cmd = Command::new("rustc");
@@ -479,6 +505,32 @@ fn check_one(src: &str, dir: &Path, profiles: &[&'static str]) -> Outcome {
         let built = cmd.arg("-o").arg(&bin).arg(&rs).output().expect("rustc");
         if !built.status.success() {
             return Outcome::RustcFail(String::from_utf8_lossy(&built.stderr).to_string());
+        }
+        // clippy with the SAME strictness as the fixture gate: pedantic (a
+        // finding is a failure, not a data point) plus the documented
+        // unavoidable list, in both profiles.
+        if let Some(driver) = &clippy {
+            let mut cc = Command::new(driver);
+            cc.args(["--edition", "2021", "--error-format=short", "-W", "clippy::pedantic"]);
+            for lint in debashl::rust_backend::UNAVOIDABLE_PEDANTIC {
+                cc.arg("-A").arg(lint);
+            }
+            cc.args(["-D", "warnings"]);
+            if *profile == "release" {
+                cc.arg("-O");
+            }
+            let linted = cc
+                .arg("-o")
+                .arg(dir.join(format!("clippy_{profile}")))
+                .arg(&rs)
+                .output()
+                .expect("clippy-driver");
+            if !linted.status.success() {
+                return Outcome::ClippyFail {
+                    profile,
+                    msg: String::from_utf8_lossy(&linted.stderr).to_string(),
+                };
+            }
         }
         let (r_out, r_err, r_rc) =
             run(&dir.join(format!("run_rust_{profile}")), &bin, None, Some(&sh));
@@ -503,6 +555,9 @@ fn show(case: &str, src: &str, outcome: &Outcome) {
         }
         Outcome::RustcFail(e) => {
             println!("{case} RUSTC-FAIL\n{e}\n--- script ---\n{src}");
+        }
+        Outcome::ClippyFail { profile, msg } => {
+            println!("{case} CLIPPY-FAIL ({profile})\n{msg}\n--- script ---\n{src}");
         }
         Outcome::Diverged {
             profile,
@@ -605,7 +660,8 @@ fn main() {
     }
 
     let mut rng = Rng(seed);
-    let (mut matched, mut diverged, mut render_fail, mut rustc_fail) = (0u64, 0u64, 0u64, 0u64);
+    let (mut matched, mut diverged, mut render_fail, mut rustc_fail, mut clippy_fail) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     // how many generated programs carry the readonly/unset case (its refused
     // writes are the only ones whose `<prog>: line N:` stderr is compared)
     let mut readonly_case = 0u64;
@@ -632,6 +688,7 @@ fn main() {
             Outcome::Matched => matched += 1,
             Outcome::RenderFail(_) => render_fail += 1,
             Outcome::RustcFail(_) => rustc_fail += 1,
+            Outcome::ClippyFail { .. } => clippy_fail += 1,
             Outcome::Diverged { .. } => diverged += 1,
         }
         if !matches!(outcome, Outcome::Matched) {
@@ -649,9 +706,10 @@ fn main() {
     println!(
         "rust_fuzz: seed={seed} profile={profile_label} programs={cases} matched={matched} \
          diverged={diverged} render_fail={render_fail} rustc_fail={rustc_fail} \
-         readonly_case={readonly_case} overflow_case={overflow_case} dead_case={dead_case}"
+         clippy_fail={clippy_fail} readonly_case={readonly_case} \
+         overflow_case={overflow_case} dead_case={dead_case}"
     );
-    if diverged + render_fail + rustc_fail > 0 {
+    if diverged + render_fail + rustc_fail + clippy_fail > 0 {
         std::process::exit(1);
     }
 }

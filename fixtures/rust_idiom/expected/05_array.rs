@@ -230,10 +230,10 @@ fn __sh_vw_w<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<Vec<Word>>) -> R)
 fn __sh_v_len(name: &str) -> i64 {
     match __sh_v_get(name) {
         Some(v) => {
-            if let Some(w) = &v.val.words { return w.len() as i64; }
-            if let Some(n) = &v.val.ints { return n.len() as i64; }
-            if let Some(m) = &v.val.assoc { return m.len() as i64; }
-            v.val.text().len() as i64
+            if let Some(w) = &v.val.words { return i64::try_from(w.len()).unwrap_or(i64::MAX); }
+            if let Some(n) = &v.val.ints { return i64::try_from(n.len()).unwrap_or(i64::MAX); }
+            if let Some(m) = &v.val.assoc { return i64::try_from(m.len()).unwrap_or(i64::MAX); }
+            i64::try_from(v.val.text().chars().count()).unwrap_or(i64::MAX)
         }
         None => 0,
     }

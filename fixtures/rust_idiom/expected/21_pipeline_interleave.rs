@@ -31,6 +31,7 @@ fn __sh_q_printf(s: &str) -> String {
     }
     if ansi {
         // control chars â bash switches to $'...' ANSI-C quoting
+        use std::fmt::Write as _;
         let mut body = String::new();
         for c in s.chars() {
             match c {
@@ -39,7 +40,7 @@ fn __sh_q_printf(s: &str) -> String {
                 '\r' => body.push_str("\\r"),
                 '\'' => body.push_str("\\'"),
                 '\\' => body.push_str("\\\\"),
-                c if (c as u32) < 32 || c as u32 == 127 => body.push_str(&format!("\\x{:02x}", c as u32)),
+                c if (c as u32) < 32 || c as u32 == 127 => { let _ = write!(body, "\\x{:02x}", c as u32); }
                 _ => body.push(c),
             }
         }
@@ -69,40 +70,40 @@ fn __sh_wq(ws: &[Word]) -> String {
     o
 }
 
-fn __sh_echo_esc(s: &str) -> String {
-    let mut o = String::new();
-    let ch: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < ch.len() {
-        if ch[i] == '\\' && i + 1 < ch.len() {
-            i += 1;
-            match ch[i] {
-                'n' => o.push('\n'), 't' => o.push('\t'), 'r' => o.push('\r'),
-                'a' => o.push('\x07'), 'b' => o.push('\x08'), 'f' => o.push('\x0c'),
-                'v' => o.push('\x0b'), 'e' => o.push('\x1b'), '\\' => o.push('\\'),
-                'c' => return o,
+fn __sh_echo_esc(text: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        if chars[idx] == '\\' && idx + 1 < chars.len() {
+            idx += 1;
+            match chars[idx] {
+                'n' => out.push('\n'), 't' => out.push('\t'), 'r' => out.push('\r'),
+                'a' => out.push('\x07'), 'b' => out.push('\x08'), 'f' => out.push('\x0c'),
+                'v' => out.push('\x0b'), 'e' => out.push('\x1b'), '\\' => out.push('\\'),
+                'c' => return out,
                 '0'..='7' => {
-                    let mut n = 0; let mut k = 0;
-                    while k < 3 && i + k < ch.len() && ch[i + k].is_ascii_digit() && ch[i + k] <= '7' {
-                        n *= 8 + (ch[i + k] as u32 - '0' as u32); k += 1;
+                    let mut num = 0; let mut nk = 0;
+                    while nk < 3 && idx + nk < chars.len() && chars[idx + nk].is_ascii_digit() && chars[idx + nk] <= '7' {
+                        num *= 8 + (chars[idx + nk] as u32 - '0' as u32); nk += 1;
                     }
-                    o.push(char::from_u32(n & 0xff).unwrap_or('\0'));
-                    i += k - 1;
+                    out.push(char::from_u32(num & 0xff).unwrap_or('\0'));
+                    idx += nk - 1;
                 }
                 'x' => {
-                    let mut n = 0; let mut k = 0;
-                    while k < 2 && i + 1 + k < ch.len() && ch[i + 1 + k].is_ascii_hexdigit() {
-                        n *= 16 + ch[i + 1 + k].to_digit(16).unwrap_or(0); k += 1;
+                    let mut num = 0; let mut nk = 0;
+                    while nk < 2 && idx + 1 + nk < chars.len() && chars[idx + 1 + nk].is_ascii_hexdigit() {
+                        num *= 16 + chars[idx + 1 + nk].to_digit(16).unwrap_or(0); nk += 1;
                     }
-                    if k > 0 { o.push(char::from_u32(n).unwrap_or('\0')); i += k; }
-                    else { o.push('x'); }
+                    if nk > 0 { out.push(char::from_u32(num).unwrap_or('\0')); idx += nk; }
+                    else { out.push('x'); }
                 }
-                c => { o.push('\\'); o.push(c); }
+                lit => { out.push('\\'); out.push(lit); }
             }
-            i += 1;
-        } else { o.push(ch[i]); i += 1; }
+            idx += 1;
+        } else { out.push(chars[idx]); idx += 1; }
     }
-    o
+    out
 }
 
 fn __sh_printf_b(s: &str) -> String { __sh_echo_esc(s) }
@@ -130,8 +131,8 @@ fn __sh_atof(s: &str) -> f64 {
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
-    // a word's `$((…))` arith expansion FAILED (an empty positional
-    // makes the expanded text a syntax error) — bash suppresses the
+    // a word's `$((â¦))` arith expansion FAILED (an empty positional
+    // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
     if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
@@ -153,7 +154,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
         b.extend_from_slice(s.as_bytes());
         return;
     }
-    print!("{}", s);
+    print!("{s}");
 }
 
 fn __sh_printf(fmt: &str, args: &[Word]) -> String {
@@ -193,72 +194,68 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 continue;
             }
             if c == '%' && i + 1 < ch.len() {
-                let mut j = i + 1;
+                let mut jp = i + 1;
                 let mut flags = String::new();
-                while j < ch.len() && "-+ 0#".contains(ch[j]) { flags.push(ch[j]); j += 1; }
+                while jp < ch.len() && "-+ 0#".contains(ch[jp]) { flags.push(ch[jp]); jp += 1; }
                 let mut width = String::new();
-                while j < ch.len() && ch[j].is_ascii_digit() { width.push(ch[j]); j += 1; }
+                while jp < ch.len() && ch[jp].is_ascii_digit() { width.push(ch[jp]); jp += 1; }
                 let mut prec: Option<String> = None;
-                if j < ch.len() && ch[j] == '.' {
-                    j += 1;
+                if jp < ch.len() && ch[jp] == '.' {
+                    jp += 1;
                     let mut p = String::new();
-                    while j < ch.len() && ch[j].is_ascii_digit() { p.push(ch[j]); j += 1; }
+                    while jp < ch.len() && ch[jp].is_ascii_digit() { p.push(ch[jp]); jp += 1; }
                     prec = Some(p);
                 }
-                // C LENGTH MODIFIERS (`%lld`, `%zu`, `%hhd`) — skip them:
+                // C LENGTH MODIFIERS (`%lld`, `%zu`, `%hhd`) â skip them:
                 // an unconsumed 'l' leaked into the output verbatim
                 // (corpus-c 008_sized_ints printed "4000000000ld")
-                while j < ch.len() && "lhLzjt".contains(ch[j]) { j += 1; }
-                if j >= ch.len() { out.push('%'); break; }
-                let conv = ch[j];
-                i = j + 1;
+                while jp < ch.len() && "lhLzjt".contains(ch[jp]) { jp += 1; }
+                if jp >= ch.len() { out.push('%'); break; }
+                let conv = ch[jp];
+                i = jp + 1;
                 if conv == '%' { out.push('%'); continue; }
                 let arg = args.get(ai).map(ToString::to_string).unwrap_or_default();
                 ai += 1;
-                let w: usize = width.parse().unwrap_or(0);
+                let want: usize = width.parse().unwrap_or(0);
                 let left = flags.contains('-');
                 let zero = flags.contains('0');
-                let p = prec.as_ref().map(|s| s.parse().unwrap_or(0)).unwrap_or(-1);
+                let p = prec.as_ref().map_or(-1, |s| s.parse().unwrap_or(0));
+                let pu = usize::try_from(p).unwrap_or(0);
                 let mut piece;
                 match conv {
                     's' => {
                         piece = arg.clone();
-                        if p >= 0 { piece = piece.chars().take(p as usize).collect(); }
+                        if p >= 0 { piece = piece.chars().take(pu).collect(); }
                     }
                     'b' => {
                         piece = __sh_printf_b(&arg);
-                        if p >= 0 { piece = piece.chars().take(p as usize).collect(); }
+                        if p >= 0 { piece = piece.chars().take(pu).collect(); }
                     }
                     'q' => { piece = __sh_q_printf(&arg); }
                     'c' => { piece = arg.chars().next().map(|c| c.to_string()).unwrap_or_default(); }
-                    'd' | 'i' => { piece = format!("{}", __sh_atoi(&arg)); }
-                    'u' => { piece = format!("{}", __sh_atou(&arg)); }
+                    'd' | 'i' => { piece = (__sh_atoi(&arg)).to_string(); }
+                    'u' => { piece = (__sh_atou(&arg)).to_string(); }
                     'o' => { piece = format!("{:o}", __sh_atou(&arg)); }
                     'x' => { piece = format!("{:x}", __sh_atou(&arg)); }
                     'X' => { piece = format!("{:X}", __sh_atou(&arg)); }
-                    'f' | 'F' => {
+                    'f' | 'F' | 'g' | 'G' => {
                         let fv = __sh_atof(&arg);
-                        let p2 = if p < 0 { 6 } else { p as usize };
-                        piece = format!("{:.*}", p2, fv);
+                        let p2 = if p < 0 { 6 } else { pu };
+                        piece = format!("{fv:.p2$}");
                     }
                     'e' | 'E' => {
                         let fv = __sh_atof(&arg);
-                        let p2 = if p < 0 { 6 } else { p as usize };
-                        piece = format!("{:.*e}", p2, fv);
+                        let p2 = if p < 0 { 6 } else { pu };
+                        piece = format!("{fv:.p2$e}");
                         if conv == 'E' { piece = piece.to_uppercase(); }
-                    }
-                    'g' | 'G' => {
-                        let fv = __sh_atof(&arg);
-                        let p2 = if p < 0 { 6 } else { p as usize };
-                        piece = format!("{:.*}", p2, fv);
                     }
                     _ => { piece = arg.clone(); }
                 }
-                if w > piece.chars().count() {
-                    let pad = w - piece.chars().count();
-                    if left { piece = format!("{}{}", piece, " ".repeat(pad)); }
-                    else if zero { piece = format!("{}{}", "0".repeat(pad), piece); }
-                    else { piece = format!("{}{}", " ".repeat(pad), piece); }
+                if want > piece.chars().count() {
+                    let pad = want - piece.chars().count();
+                    if left { piece = format!("{piece}{}", " ".repeat(pad)); }
+                    else if zero { piece = format!("{}{piece}", "0".repeat(pad)); }
+                    else { piece = format!("{}{piece}", " ".repeat(pad)); }
                 }
                 out.push_str(&piece);
                 continue;
@@ -273,7 +270,7 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
 
 fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin
-    // (`echo x | grep -f <(…)` — the grep reads the echo's buffer)
+    // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
     let mut input = input.map(<[u8]>::to_vec);
     let stdin_path = __SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if input.is_none() && stdin_path.is_none() {
@@ -287,7 +284,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
     if !want_out {
-        // the child inherits fd 1 raw — flush Rust's buffered stdout
+        // the child inherits fd 1 raw â flush Rust's buffered stdout
         // first so prints BEFORE the child hit the pipe first
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
@@ -302,7 +299,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
         }
     }
     if input.is_some() { c.stdin(std::process::Stdio::piped()); }
-    let mut ch = match c.spawn() { Ok(x) => x, Err(_) => return 1 };
+    let Ok(mut ch) = c.spawn() else { return 1 };
     if let Some(data) = input {
         if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
     }
@@ -310,7 +307,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     if let Some(mut so) = ch.stdout.take() {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
-    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
     if !out.is_empty() {
         let mut used = false;
         __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
@@ -329,7 +326,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
     // handed back to `bash -c`. SIGPIPE works because the kernel closes the
-    // read end — buffering a stage's bytes in a Vec between stages would
+    // read end â buffering a stage's bytes in a Vec between stages would
     // deadlock `yes | head`.
     if stages.is_empty() { return 0; }
     let mut input = input.map(<[u8]>::to_vec);
@@ -374,7 +371,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
             c.stdin(std::process::Stdio::from(p));
         }
         if i < last || sink.is_some() || want_out { c.stdout(std::process::Stdio::piped()); }
-        let mut ch = match c.spawn() { Ok(x) => x, Err(_) => { spawn_err = true; break; } };
+        let Ok(mut ch) = c.spawn() else { spawn_err = true; break; };
         if i == 0 {
             if let Some(data) = input.take() {
                 if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
@@ -394,8 +391,8 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     // bash gives PIPESTATUS one entry per stage; the last stage's status is
     // the pipeline's `$?`
     let mut statuses: Vec<i32> = Vec::new();
-    for ch in children.iter_mut() {
-        statuses.push(ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1));
+    for ch in &mut children {
+        statuses.push(ch.wait().map_or(1, |s| s.code().unwrap_or(1)));
     }
     {
         let mut ps = __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -457,7 +454,7 @@ impl __ShVar {
 
 /// The store itself: every unpromoted name plus the one piece of `$?`-adjacent
 /// state a refused write leaves behind. `ro_trip` is consumed by the next
-/// status write, so `$?` is 1 exactly until the next command runs — what bash
+/// status write, so `$?` is 1 exactly until the next command runs â what bash
 /// reports for a failed assignment (`x=1` on a readonly name).
 struct __ShStore {
     vars: std::collections::BTreeMap<String, __ShVar>,
@@ -465,7 +462,7 @@ struct __ShStore {
     /// set by a REFUSED ASSIGNMENT: bash answers one by unwinding every
     /// enclosing compound command back to the top level (the shell keeps
     /// running, the statement's status is 1). Cleared at the top level, so a
-    /// refused `unset` — which bash fails without unwinding — never sets it.
+    /// refused `unset` â which bash fails without unwinding â never sets it.
     unwind: bool,
     /// source line of the statement being executed (`__sh_v_at`), which is
     /// what bash prefixes a refused write's diagnostic with
@@ -479,7 +476,7 @@ fn __sh_v_rc_trip() -> bool {
 /// happened in, then every body around it, up to the top-level statement list.
 /// Each emitted body asks this at the end of every statement and leaves itself
 /// when it is set; the top level clears it, so the shell carries on with the
-/// refused assignment's status — exactly what bash does.
+/// refused assignment's status â exactly what bash does.
 fn __sh_v_unwind_pending() -> bool {
     __SH_VARS.with(|s| s.borrow().unwind)
 }
@@ -499,7 +496,7 @@ fn __sh_prog() -> String {
     std::env::args().next().unwrap_or_default()
 }
 /// Record the source line of the statement whose store write can be refused
-/// (`readonly`). Bash's message is `<prog>: line N: <name>: …`; the renderer
+/// (`readonly`). Bash's message is `<prog>: line N: <name>: â¦`; the renderer
 /// knows N and hands it here, so no accessor formats a location itself.
 fn __sh_v_at(line: u32) {
     __SH_VARS.with(|s| s.borrow_mut().at_line = line);
@@ -548,7 +545,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
 }
 
 /// Save one name's whole entry (value plus flags) for a scope that must put
-/// it back afterwards — a subshell, a background capture, a dynamic scope.
+/// it back afterwards â a subshell, a background capture, a dynamic scope.
 fn __sh_v_save(name: &str) -> Option<__ShVar> {
     __sh_v_get(name)
 }
@@ -562,7 +559,7 @@ fn __sh_v_restore_one(name: &str, saved: Option<__ShVar>) {
     });
 }
 
-/// `unset NAME` — a readonly name keeps its entry and fails like bash.
+/// `unset NAME` â a readonly name keeps its entry and fails like bash.
 fn __sh_v_unset(name: &str) {
     let mut denied = false;
     __SH_VARS.with(|s| {
@@ -587,7 +584,7 @@ fn __sh_v_unset(name: &str) {
     }
 }
 
-/// `export NAME` — the flag lives in the store, so every later write keeps
+/// `export NAME` â the flag lives in the store, so every later write keeps
 /// the child environment in sync.
 fn __sh_v_export(name: &str) {
     let mut val = None;
@@ -600,7 +597,7 @@ fn __sh_v_export(name: &str) {
     if let Some(v) = val { std::env::set_var(name, v); }
 }
 
-/// `readonly NAME` / `declare -r` — refusal happens on every later write.
+/// `readonly NAME` / `declare -r` â refusal happens on every later write.
 fn __sh_v_mark_readonly(name: &str) {
     __SH_VARS.with(|s| {
         let mut s = s.borrow_mut();
@@ -611,8 +608,8 @@ fn __sh_v_mark_readonly(name: &str) {
 fn __sh_v_s(name: &str) -> String {
     match __sh_v_get(name) { Some(v) => v.val.text(), None => String::new() }
 }
-fn __sh_v_set_s<T: ToString>(name: &str, v: T) {
-    __sh_v_put(name, __ShVal { s: v.to_string(), ..__ShVal::default() });
+fn __sh_v_set_s(name: &str, v: impl Into<String>) {
+    __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
 }
 fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) -> R {
     let tmp = std::cell::RefCell::new(__sh_v_s(name));
@@ -713,12 +710,12 @@ fn main() {
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
-    __sh_print_words::<Word>(&[&[format!("lines={}", lastcats).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("lines={lastcats}").into()]], true);
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     let __sh_pbuf9: Vec<u8> = Vec::new();
     let __sh_stg10: String = format!("{} > {}", __sh_wq(&["grep".into(), "-h".into(), ".".into(), "alpha.txt".into(), "beta.txt".into()]), __sh_q("joined.txt"));
     let __sh_stg11: String = __sh_wq(&["wc".into(), "-c".into()]);
-    let __sh_stg12: String = format!("{} | {}", __sh_stg10, __sh_stg11);
+    let __sh_stg12: String = format!("{__sh_stg10} | {__sh_stg11}");
     __SH_RC.store(__sh_spawn(&__sh_stg12, Some(&__sh_pbuf9)), Ordering::SeqCst);
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(__SH_RC.load(Ordering::SeqCst));
     __SH_RC.store(__sh_spawn(&format!("{} < {}", __sh_wq(&["wc".into(), "-l".into()]), __sh_q("joined.txt")), None), Ordering::SeqCst);

@@ -222,8 +222,8 @@ fn __sh_vw_i<R>(name: &str, f: impl FnOnce(&std::cell::Cell<i64>) -> R) -> R {
 fn __sh_v_s(name: &str) -> String {
     match __sh_v_get(name) { Some(v) => v.val.text(), None => String::new() }
 }
-fn __sh_v_set_s<T: ToString>(name: &str, v: T) {
-    __sh_v_put(name, __ShVal { s: v.to_string(), ..__ShVal::default() });
+fn __sh_v_set_s(name: &str, v: impl Into<String>) {
+    __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
 }
 fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) -> R {
     let tmp = std::cell::RefCell::new(__sh_v_s(name));
@@ -235,6 +235,6 @@ fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) ->
 fn main() {
     __sh_v_set_s("n", "0".to_string());
     __sh_v_set_s("n", { let __v = (__sh_add(__sh_v_i("n"), 1)).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); __SH_RC.store(i32::from(__e), Ordering::SeqCst); if __e { String::new() } else { __v } });
-    __sh_v_set_s("n", format!("{}", __sh_add(__sh_v_i("n"), 10)));
+    __sh_v_set_s("n", (__sh_add(__sh_v_i("n"), 10)).to_string());
     println!("{}", __sh_v_s("n"));
 }

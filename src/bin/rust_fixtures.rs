@@ -197,31 +197,24 @@ impl Idioms {
 /// The ratchet: the measured per-lint counts for this tree. A lint that grows
 /// — or one that is not here at all — fails the gate and names its sites; a
 /// lint that drops is reported so the baseline comes down with it.
-/// Measured on this tree, `cargo run --bin rust_fixtures -- --idiom-only`:
-/// 66 findings over the 22 generated programs, in 14 families. Three families
-/// the metric named are now 0 in the emitter and gone from this list — 43
+///
+/// Measured on this tree with `--idiom-only`: **5 findings over the 22
+/// generated programs, in ONE family**. Thirteen families the metric named
+/// are now 0 in the emitter and gone from this list — 43
 /// `bool_to_int_with_if` status conversions, 118
-/// `redundant_closure_for_method_calls` and (in the promotion slice) most of
-/// `uninlined_format_args` (26 → 10) — that is the ratchet working: the metric
-/// found them, the emitter was fixed, the baseline came down.
-/// `many_single_char_names` (11) is still clippy's observation about freshly
-/// emitted names, not ours.
-const IDIOM_BASELINE: &[(&str, usize)] = &[
-    ("clippy::cast_possible_wrap", 4),
-    ("clippy::cast_sign_loss", 10),
-    ("clippy::explicit_iter_loop", 2),
-    ("clippy::format_push_string", 2),
-    ("clippy::if_not_else", 5),
-    ("clippy::manual_let_else", 4),
-    ("clippy::many_single_char_names", 11),
-    ("clippy::map_unwrap_or", 2),
-    ("clippy::match_same_arms", 3),
-    ("clippy::needless_pass_by_value", 4),
-    ("clippy::single_match_else", 2),
-    ("clippy::too_many_lines", 5),
-    ("clippy::uninlined_format_args", 10),
-    ("clippy::unreadable_literal", 2),
-];
+/// `redundant_closure_for_method_calls`, the promotion slice's 26 -> 10
+/// `uninlined_format_args`, and the whole group the hard `-D warnings` gate
+/// forced out (manual-let-else, single-match-else, map-unwrap-or,
+/// if-not-else, format-push-string, needless-pass-by-value,
+/// explicit-iter-loop, match-same-arms, many-single-char-names,
+/// uninlined-format-args, unreadable-literal, cast-sign-loss,
+/// cast-possible-wrap) — that is the ratchet working: the metric found them,
+/// the emitter was fixed, the baseline came down.
+///
+/// `too_many_lines` stays because the length of an emitted FUNCTION is the
+/// length of the script it came from; the reason, and what it would take, is
+/// recorded once in `rust_backend::UNAVOIDABLE_PEDANTIC`.
+const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 5)];
 
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
@@ -578,7 +571,15 @@ fn clippy_lints(code: &str, name: &str, dir: &Path, optimised: bool) -> Result<(
     if optimised {
         c.arg("--release");
     }
-    c.args(["--", "-D", "warnings"]);
+    // pedantic + `-D warnings`: a pedantic finding is a FAILURE, not a data
+    // point. The one exception is the documented list in
+    // `rust_backend::UNAVOIDABLE_PEDANTIC` (emitted-function length, which no
+    // emission shape can control).
+    c.args(["--", "-W", "clippy::pedantic"]);
+    for lint in debashl::rust_backend::UNAVOIDABLE_PEDANTIC {
+        c.arg("-A").arg(lint);
+    }
+    c.args(["-D", "warnings"]);
     let res = c.output().expect("run cargo clippy");
     if res.status.success() && res.stderr.is_empty() {
         return Ok(());
@@ -681,13 +682,19 @@ fn main() {
         c.statics = code.matches("static __SHV_").count();
         c.stored = store_accesses(&code);
         total.add(c);
+        // A program that names an external crate never compiles, so clippy
+        // cannot score it: that is the documented NEEDS-CRATE exception, not
+        // an idiom gap (the metric and the hard gate both skip it).
+        let needed = needed_crate(&code);
         // ── 5. the idiomatic metric: clippy's own catalog over the emitted
         // program. The count IS the score — no hand-written pattern list.
-        match clippy_idioms(&code, &name, &scratch.join(&name).join("idiom")) {
-            Ok(i) => idiom_total.add(i),
-            Err(m) => {
-                println!("{name:<20} IDIOM-UNAVAILABLE: {m}");
-                failures += 1;
+        if needed.is_none() {
+            match clippy_idioms(&code, &name, &scratch.join(&name).join("idiom")) {
+                Ok(i) => idiom_total.add(i),
+                Err(m) => {
+                    println!("{name:<20} IDIOM-UNAVAILABLE: {m}");
+                    failures += 1;
+                }
             }
         }
         for name in &promoted {
@@ -805,7 +812,7 @@ fn main() {
         let mut status;
         if idiom_only {
             status = "render-only".into();
-        } else if let Some(krate) = needed_crate(&code) {
+        } else if let Some(krate) = needed {
             status = format!("NEEDS-CRATE {krate}");
         } else {
             let dbg_dir = scratch.join(&name).join("dbg");

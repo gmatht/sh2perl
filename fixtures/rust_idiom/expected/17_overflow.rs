@@ -27,7 +27,7 @@ fn main() {
     let mut a: i64 = 0;
     let mut i: i64 = 0;
     while { let __b = i < 2; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b } {
-        a = __sh_add(a, 2000000000);
+        a = __sh_add(a, 2_000_000_000);
         i = __sh_add(i, 1);
     }
     let b: i64 = __sh_mul(a, a);

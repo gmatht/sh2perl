@@ -434,11 +434,27 @@ with the reason per name.
   byte-for-byte or the gate names the fixture and the first differing line;
   `rustc -D warnings` in debug *and* `-O`; behaviour vs `bash` in both
   profiles; **clippy `-D warnings` in debug *and* `-O`**, which must be
-  EMPTY; and the **idiom metric**: every `clippy::*` diagnostic the `pedantic`
-  group raises over the generated program, counted by lint name and ratcheted
-  against the measured `IDIOM_BASELINE` — **66 findings in 14 families** on
-  this tree, and a family that grows or is not in the baseline fails the gate
-  and prints every `fixture:line: message`. Nothing is a hand-written pattern
+  EMPTY — the invocation is `-W clippy::pedantic -A <UNAVOIDABLE_PEDANTIC>
+  -D warnings`, so a PEDANTIC finding is a hard failure, and `rust_fuzz` runs
+  the same check over every generated program in both profiles (a
+  `clippy_fail` is a failure, never "the metric's job"); and the **idiom
+  metric**: every `clippy::*` diagnostic the `pedantic` group raises over the
+  generated program, counted by lint name and ratcheted against the measured
+  `IDIOM_BASELINE` — **5 findings in ONE family** on this tree, and a family
+  that grows or is not in the baseline fails the gate and prints every
+  `fixture:line: message`. Two lints are suppressed — `clippy::too_many_lines`
+  (an emitted `fn` is as long as the script) and
+  `clippy::many_single_char_names` (the bindings are the SCRIPT'S variable
+  names: five one-character variables make five single-character bindings, and
+  renaming them would rename the user's variables in the output) — and both
+  decisions are recorded once, in
+  `rust_backend::UNAVOIDABLE_PEDANTIC`: an emitted `fn` is as long as the
+  script it came from (`22_vars_store`'s `main` is 332 lines, the ERE matcher
+  142, `__sh_printf` 109), and shortening it needs a body-chunking emission
+  architecture (per-block functions with an explicit continuation) that
+  `let` scoping, `break`/`return` targets, `'unwind` blocks and redirect
+  guards would not survive. Nothing else is `-A`'d, no `#[allow(` is
+  emitted, and the metric still counts that lint. Nothing is a hand-written pattern
   list, so an idiom nobody classified is measured by the same number:
   `clippy::bool_to_int_with_if` (43) and
   `clippy::redundant_closure_for_method_calls` (118) only appeared when the
@@ -447,14 +463,34 @@ with the reason per name.
   paths instead of `|e| e.into_inner()` / `|x| x.to_string()` closures — took
   the score 243 → 82, and the `inline_format_args` pass (a bare identifier
   moves into its `{}` placeholder) took `uninlined_format_args` 26 → 10, so the
-  tree measures 66; `clippy::many_single_char_names` (11) is still an
-  emitted-name finding nobody predicted. The targeted
+  tree measured 66 at that point. The hard gate then drove the remaining
+  thirteen families to zero in the emitter: a long literal is emitted
+  `2_000_000_000`, a spawn becomes `let Ok(mut ch) = c.spawn() else { … }`,
+  `map_or(1, …)` replaces `map(…).unwrap_or(1)`, the loop status store is
+  `if ran { last } else { 0 }`, a non-empty test is the named predicate
+  `__sh_nonempty`, `write!` replaces `push_str(&format!(…))`,
+  `__sh_v_set_s` takes `impl Into<String>`, helper bindings are named rather
+  than single letters, and `i64::try_from(…)` replaces the `as i64`/`as usize`
+  casts. The metric also caught a real defect on the way: `inline_format_args`
+  treated the CHAR literal `'"'` in an emitted escape helper as the start of a
+  string and silently stopped inlining everything after that line. The targeted
   assertions survive as hard failures — zero `#[allow(`, zero
   `.unwrap()`/`.expect(`/`panic!`/`unreachable!`, zero per-variable store
   static) plus the
   differential net `cargo run --bin rust_fuzz` (seeded; 60 generated programs
   by default, each run under `bash` and under the rendered+compiled Rust in
-  BOTH a debug and a `-O` build, comparing stdout, stderr and the exit status;
+  BOTH a debug and a `-O` build, comparing stdout, stderr and the exit status,
+  and **linted at the fixture gate's strictness** — a pedantic finding is a
+  `CLIPPY-FAIL` counted in `clippy_fail`, so the net cannot disagree with the
+  gate about idiomaticity. It found ten families the fixtures never showed:
+  `nonminimal_bool` (`if !(i < len)`), `blocks_in_conditions` (a command
+  lowered to a block in a condition), `cmp_owned`, `useless_format`, the
+  literal-in-`{}` family, `needless_bool`, `needless_else`,
+  `items_after_statements`, `unnecessary_to_owned` and `unnecessary_flatten`.
+  The fixture path fixes those with `cond_hoisted` (a block condition becomes
+  `let __sh_ok = { … };`), two textual format passes
+  (`unformat_single_slot`, `fold_literal_format_args`) and the `case`
+  catch-all check that keeps a dead `else { }` out of the output;
   `--script` replays a minimized case and the summary line reports
   seed/programs/divergences). Its grammar includes a capture glued to literal
   text in one unquoted word (`x=$(cmd)z`, `x=z$(cmd)`, `x=$(cmd)-$(cmd)`) —

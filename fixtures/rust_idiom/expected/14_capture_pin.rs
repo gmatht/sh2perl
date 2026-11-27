@@ -270,5 +270,5 @@ fn main() {
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
-    __sh_print_words::<Word>(&[&[format!("{} {}", out, "0").into()]], true);
+    __sh_print_words::<Word>(&[&[format!("{out} 0").into()]], true);
 }

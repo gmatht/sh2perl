@@ -88,7 +88,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
             c.stdin(std::process::Stdio::from(p));
         }
         if i < last || sink.is_some() || want_out { c.stdout(std::process::Stdio::piped()); }
-        let mut ch = match c.spawn() { Ok(x) => x, Err(_) => { spawn_err = true; break; } };
+        let Ok(mut ch) = c.spawn() else { spawn_err = true; break; };
         if i == 0 {
             if let Some(data) = input.take() {
                 if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
@@ -108,8 +108,8 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     // bash gives PIPESTATUS one entry per stage; the last stage's status is
     // the pipeline's `$?`
     let mut statuses: Vec<i32> = Vec::new();
-    for ch in children.iter_mut() {
-        statuses.push(ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1));
+    for ch in &mut children {
+        statuses.push(ch.wait().map_or(1, |s| s.code().unwrap_or(1)));
     }
     {
         let mut ps = __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

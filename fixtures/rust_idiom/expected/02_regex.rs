@@ -85,28 +85,28 @@ fn __sh_re_ere(text: &str, pat: &str, ci: bool) -> bool {
 
     fn cat(v: &[N], t: &[char], i: usize, k: &mut dyn FnMut(usize) -> bool) -> bool {
         let Some((head, rest)) = v.split_first() else { return k(i); };
-        m(head, t, i, &mut |j| cat(rest, t, j, &mut *k))
+        m(head, t, i, &mut |after| cat(rest, t, after, &mut *k))
     }
 
     fn m(n: &N, t: &[char], i: usize, k: &mut dyn FnMut(usize) -> bool) -> bool {
         match n {
-            N::Chr(c) => i < t.len() && t[i] == *c && k(i + 1),
+            N::Chr(ch) => i < t.len() && t[i] == *ch && k(i + 1),
             N::Any => i < t.len() && k(i + 1),
             N::Bol => i == 0 && k(i),
             N::Eol => i == t.len() && k(i),
             N::Cls(neg, rs) => {
                 if i >= t.len() { return false; }
-                let c = t[i];
+                let ch = t[i];
                 let mut hit = false;
                 for (lo, hi) in rs {
-                    if c >= *lo && c <= *hi { hit = true; }
+                    if ch >= *lo && ch <= *hi { hit = true; }
                 }
                 (hit != *neg) && k(i + 1)
             }
-            N::Cat(v) => cat(v, t, i, k),
-            N::Alt(v) => {
-                for a in v {
-                    if m(a, t, i, &mut *k) { return true; }
+            N::Cat(seq) => cat(seq, t, i, k),
+            N::Alt(seq) => {
+                for alt in seq {
+                    if m(alt, t, i, &mut *k) { return true; }
                 }
                 false
             }
@@ -115,12 +115,12 @@ fn __sh_re_ere(text: &str, pat: &str, ci: bool) -> bool {
                 let mut cur = i;
                 while pos.len() - 1 < *max {
                     let mut next: Option<usize> = None;
-                    m(inner, t, cur, &mut |j| {
-                        if j > cur && next.is_none() { next = Some(j); }
+                    m(inner, t, cur, &mut |after| {
+                        if after > cur && next.is_none() { next = Some(after); }
                         false
                     });
                     match next {
-                        Some(j) => { pos.push(j); cur = j; }
+                        Some(step) => { pos.push(step); cur = step; }
                         None => break,
                     }
                 }
