@@ -529,12 +529,31 @@ pinned numbers, and the harness prints the direction next to the measurement:
 | fuzz `diverged`/`render_fail`/`rustc_fail`/`clippy_fail` | `0` | maximum | 0 on seeds 1 and 7 | satisfied |
 | NEEDS-CRATE | `1` (`08_bigint`) | equality | 1 | satisfied |
 
+**`tos` is an UPPER bound.** It counts `.to_string()` call sites — each one an
+owned `String` a literal never needed — so lower is better, the pinned `92` is
+a MAXIMUM, and the measured `85` is a tightening seven under that bound, not a
+lowered floor. `TOS_MAX` stays pinned at 92, and the harness prints
+`pinned <= 92   measured 85   satisfied` so the direction is read off the
+output rather than remembered. `wvb` runs the other way: it counts word lists
+emitted as `&[&[…]]`, a shape that should exist, so its pinned `62` is a
+MINIMUM (`WBV_MIN`).
+
 Threshold direction audit: `uninlined_format_args` fell `26 → 10`
 (`eefa78035`), thirteen families reached zero and left `IDIOM_BASELINE`
 (`c3a75d77d`) — every baseline change is downward. The metric run is still
 `-W clippy::pedantic` with no `-A`, so the measurement is unchanged; the only
 allow surface is `UNAVOIDABLE_PEDANTIC` (two lints, each with why it cannot be
 fixed in emitted text and what it would take), passed only to the gate run.
+
+Test-hygiene note (not renderer policy): one test verifies the PRODUCTION
+`-Os` entry point by flipping the process global for its own render, which
+under `cargo test`'s default parallel threads made concurrent renders observe
+`-Os` — the parallel-suite flake. The fix is confined to test builds: in a
+test build an explicit `size_opt_scope` answers in both directions, while the
+non-test read stays `override OR global` exactly as before (the `#[cfg(test)]`
+block is absent from a non-test build). A permanent production change to
+`size_opt_enabled` would be a core-owner request per AGENTS.md, not a
+backend edit.
 
 ### 5.2d Pipelines and stdout: the emitted program owns the process wiring
 
