@@ -3463,6 +3463,13 @@ fn fold_literal_format_args(text: &str) -> String {
         if edits.is_empty() {
             return s;
         }
+        // The scan walks `format!`, then `println!`, then `print!`, so the
+        // edit list is NOT globally ordered — applying it "in reverse" without
+        // sorting applied a later-positioned `format!` edit with offsets from
+        // before an EARLIER `println!` fold had shifted the text. The splice
+        // landed bytes late and ate the statement terminator, emitting
+        // `formatformat!("{}-0", x)__SH_RC.store(…)` (found by the fuzz net).
+        edits.sort_by_key(|e| e.0);
         for (a, b, rep) in edits.into_iter().rev() {
             s.replace_range(a..b, &rep);
         }
@@ -12054,8 +12061,27 @@ impl Render {
                     && matches!(r.target.as_ref(), Some(t) if !matches!(self.dup_target(t), Ok(0) | Ok(1)) || (matches!(self.dup_target(t), Ok(2)) && fd2_file.is_none()))
             })
             .copied();
+        // `1>&2` (or `>&2`) with no fd-2 FILE target is NOT "discard": bash
+        // hands the bytes to stderr, and the differential net compares
+        // stderr too — so capture the statement's stdout through the store's
+        // capture sink and write it to the real stderr. A closed-fd dup
+        // (`>&-`) or a dead fd still discards, via `null_dup` below.
+        let stderr_dup = file_redirs.is_empty()
+            && out_redirs.iter().any(|r| {
+                r.fd == 1
+                    && matches!(r.target.as_ref(), Some(t) if matches!(self.dup_target(t), Ok(2)))
+            });
         let mut used_outfile = false;
-        if let Some(r) = file_redirs.first().copied().or(null_dup) {
+        if stderr_dup {
+            pre.push("let __oldcap = __SH_OUT.lock().unwrap().take();".to_string());
+            pre.push("*__SH_OUT.lock().unwrap() = Some(Vec::new());".to_string());
+            post.push(
+                "if let Some(__b) = __SH_OUT.lock().unwrap().take() { use std::io::Write as _; \
+                 let _ = std::io::stderr().write_all(&__b); }"
+                    .to_string(),
+            );
+            post.push("*__SH_OUT.lock().unwrap() = __oldcap;".to_string());
+        } else if let Some(r) = file_redirs.first().copied().or(null_dup) {
             let te = if null_dup.is_some() && file_redirs.is_empty() {
                 // the closed-fd dup / stderr dup: /dev/null (the
                 // command's output is gone either way; bash would not
@@ -15061,7 +15087,12 @@ impl Render {
                             .or_else(|| match other {
                                 IrExpr::Array(elems) => crate::shir::static_word_list(elems),
                                 _ => None,
-                            });
+                            })
+                            // A GLOB word is not a literal: the shared verdict
+                            // carries the raw marker, which only `words_expr`
+                            // expands. Baking it into the loop shipped
+                            // `\x01SH2GLOB\x01*.txt` to the user (fuzz net).
+                            .filter(|ts| !ts.iter().any(|t| t.contains(GLOB_SENTINEL)));
                         if let Some(texts) = texts {
                             if let Some(n) = &named {
                                 self.static_list_used.insert(n.clone());
@@ -26233,6 +26264,36 @@ mod size_opt_scope_regression {
 
 /// The process-wide state a render installs and then reads, and the gate that
 /// keeps a second render out of it (see [`level_window`]).
+#[cfg(test)]
+mod text_pass_regression {
+    /// Regression for the `formatformat!` splice the differential fuzz net
+    /// found at seed 6. The literal-format fold collects `format!` /
+    /// `println!` / `print!` edits in SCAN order and applied them "in
+    /// reverse" without a global sort, so a `format!` edit positioned AFTER
+    /// a `println!` edit used offsets from before that earlier fold shifted
+    /// the text: the replacement landed six bytes late, swallowed the `;`
+    /// and glued the next statement's status store onto the binding.
+    #[test]
+    fn literal_fold_keeps_every_statement_separate() {
+        // `echo "$a" "$b"` folds a literal into a `println!` BEFORE the
+        // `format!` for `tmp` appears in the text — exactly the ordering the
+        // unsorted edit list mis-handled.
+        let src = "a=0\necho \"$a\" \"$b\"\ntmp=\"$b-$a\"\necho \"tmp=$tmp\"\n";
+        let commands = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&commands);
+        let out = crate::rust_backend::shir_to_rust(&prog);
+        assert!(
+            !out.contains("formatformat"),
+            "the literal fold spliced two statements:\n{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|l| l.contains("let tmp = format!(") && l.trim_end().ends_with(';')),
+            "the `tmp` binding is not a complete statement of its own:\n{out}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod process_wide_state {
     fn ir(src: &str) -> crate::ir::IrProgram {
