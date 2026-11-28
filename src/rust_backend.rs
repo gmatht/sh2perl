@@ -23698,6 +23698,40 @@ mod tests {
     }
 
     #[test]
+    fn promoted_locals_and_a_named_write_split_inside_one_program() {
+        // The promotion split, decided by shape in ONE program: `plain` (one
+        // scope, one write, read once) and `greeting` (reassigned, so `mut`)
+        // become `let` bindings; `target` is written by `printf -v`, which
+        // NAMES the variable in its arguments, so the renderer cannot prove
+        // who writes it and it keeps its store round-trip (set AND read).
+        let out = render(concat!(
+            "plain=\"alpha\"\n",
+            "greeting=\"hi\"\n",
+            "greeting=\"$greeting there\"\n",
+            "printf -v target '%s' \"beta\"\n",
+            "echo \"$plain $greeting $target\"\n",
+        ));
+        assert!(out.contains("let plain = "), "no promoted binding:\n{out}");
+        assert!(out.contains("let mut greeting = "), "reassigned local lost its mut:\n{out}");
+        assert!(
+            !out.contains("let plain = __sh_v_"),
+            "a promoted local round-tripped through the store:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_v_set_s(\"target\""),
+            "the named write left the store:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_v_s(\"target\")"),
+            "the poisoned read left the store:\n{out}"
+        );
+        assert!(
+            !out.contains("let target"),
+            "a printf -v target was promoted:\n{out}"
+        );
+    }
+
+    #[test]
     fn escaping_loop_var_keeps_its_store() {
         // Reading the loop var AFTER the loop (bash leaves it set) must
         // keep the per-iteration write-back — the shared escape verdict
