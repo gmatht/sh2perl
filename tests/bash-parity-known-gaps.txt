@@ -11,9 +11,9 @@
 # renderer's optional `sh2perl: uu-ffi ` notice is stripped.
 #
 # `bash tests/bash-parity.sh --all` (2026-11-29, shipped CLI, default stack)
-# sweeps every one of the 556 `examples/*.sh`: 539 match bash on stdout, stderr
+# sweeps every one of the 556 `examples/*.sh`: 540 match bash on stdout, stderr
 # and exit status (5 of them are parse-error fixtures, asserted to be REJECTED
-# rather than rendered); 17 are the known divergences listed below, each with
+# rather than rendered); 16 are the known divergences listed below, each with
 # its reason (two of them are order-only, compared as a sorted multiset).
 # EVERY remaining entry differs on STDERR TEXT ONLY — stdout and exit status are
 # identical — so none of them hides a wrong answer. Two consecutive sweeps
@@ -74,7 +74,6 @@ examples/parse-substring-expansion	undef positional read: Perl warns `Use of uni
 examples/test-expression-backslash-continuation	undef `$FILE` read in file tests: Perl warns `Use of uninitialized value $argv[1] in open`, bash treats unset as empty — stdout and exit status identical
 #
 # Escaping.
-examples/062_05_nested_command_substitution	stderr only: the q<delim>-delimited shell text hands Perl one more unescape level than the word quoter assumed, so `tr -d '/\\'` gets a lone trailing backslash and GNU tr prints its portability warning; bash is silent. Stdout and exit are identical (the tr argument is text-only noise here) and the fix is the q-vs-word escaping unification, not a status bug — a local double-escape attempt broke backslash-dollar-brace, so it stays here — stdout and exit status identical
 #
 #
 # ── The undef-read warning class ─────────────────────────────────────────
@@ -117,6 +116,34 @@ examples/062_05_nested_command_substitution	stderr only: the q<delim>-delimited 
 #   typeset-cmdsub                    unicode-in-string
 #   zsh-style-eval-redirect
 #
+# ── Backslashes through the two quoting layers: FIXED ───────────────────
+#
+# A capture body that nests `$()` and carries a backslash-bearing argument
+# (`echo "${PWD:-$(pwd)}" | tr -d '/\\'`, examples/062_05) lost one backslash:
+# the WORD quoter writes the shell text bash must receive, and the `q<delim>`
+# literal re-quotes it for Perl, and the two layers disagreed by exactly one
+# level. The same disagreement in the OTHER direction was the reason a global
+# fix broke examples/backslash-dollar-brace (`\\${v+set}: bad substitution`).
+#
+# The word level now keeps an escape pair that is already an escape (`\$`, `\``,
+# `\"`, `\\`) instead of escaping its `$` a second time, and the `q<delim>`
+# form doubles backslashes exactly as the `'…'` form always did. Both shapes
+# now match bash with stdout, stderr and exit:
+#
+#   examples/062_05_nested_command_substitution.sh    (was stderr: GNU tr
+#     warning from the lost backslash)  — out of this ledger, compared for real
+#   examples/backslash-dollar-brace.sh                (no `bad substitution`)
+#   tests/tier1/nested_backtick_backslash_arg.sh      (new pin: `$()` inside a
+#     capture with a `\\` argument reaching sed byte-exactly)
+#
+# Not covered by the corpus, found while writing that pin: a variable that
+# appears ONLY inside a `${name+word}` expansion in rebuilt shell text is not
+# exported to the child (`v=set; eval test \${v+set} && echo ok` prints ok in
+# bash, nothing in the render, exit 1) because `var_exports_str` matches `$name`
+# and not `${name…}`. Fixing it changes which names the export prelude emits for
+# every rebuilt command, so it is recorded here rather than fixed inside the
+# escaping pass.
+
 # ── A heredoc inside a command substitution: FIXED (was double-emitted) ──
 #
 # `x=$(sed 's/a/A/' <<EOF …)` and the tab form `x=$(cat <<-END …)` emitted the

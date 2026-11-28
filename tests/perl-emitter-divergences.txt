@@ -122,7 +122,7 @@
 # Regenerate after a REVIEWED emitter change:
 #   SH2_UPDATE_EMITTER_LEDGER=1 cargo test --test perl_emitter_corpus_parity
 #
-# observed: 149 scripts byte-identical, 285 scripts diverging
+# observed: 149 scripts byte-identical, 286 scripts diverging
 #
 # path	classes	behaviour-evidence	differing-line-count
 examples/000__02_output_formatting_commands.sh	output-idiom,runtime-seam	render-eq+bash-eq	16
@@ -407,6 +407,7 @@ tests/tier1/dup_stderr_to_stdout.sh	output-idiom	render-eq+bash-eq	2
 tests/tier1/native_builtin_compound.sh	output-idiom,runtime-seam	render-eq+bash-eq	110
 tests/tier1/native_capture_cmdsub.sh	output-idiom	render-eq+bash-eq	18
 tests/tier1/native_status_builtins.sh	output-idiom,runtime-seam	render-eq+bash-eq	20
+tests/tier1/nested_backtick_backslash_arg.sh	output-idiom,runtime-seam	render-eq+bash-eq	14
 tests/tier1/nested_backtick_cmdsub.sh	output-idiom,runtime-seam,structural-lift	render-eq+bash-eq	50
 tests/tier1/nested_capture_cd.sh	output-idiom,runtime-seam	render-eq+bash-eq	16
 tests/tier1/redirect_forms.sh	output-idiom,runtime-seam	render-eq+bash-eq	8

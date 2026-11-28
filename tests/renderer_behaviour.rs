@@ -63,6 +63,7 @@ const TIER1: &[&str] = &[
     "native_capture_cmdsub",      // captures without a constant to fold into
     "redirect_forms",             // >, >>, <, >&2, group redirect, exec N>
     "dup_stderr_to_stdout",       // `cmd 2>&1` is a DUP, never a file named `&1`
+    "nested_backtick_backslash_arg", // `$()` inside a capture + a `\\` argument
 ];
 
 /// A dozen `examples/*.sh` spanning capture, redirection, here-docs,

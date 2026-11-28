@@ -8204,7 +8204,32 @@ fn bash_word_for(w: &IrExpr) -> String {
             for p in parts {
                 match p {
                     InterpPart::Lit(t) => {
-                        for ch in t.chars() {
+                        // A BACKSLASH that already escapes the next character
+                        // is kept AS the escape: the loop below would add a
+                        // second one (`\$` for `$`), and the word then carries
+                        // one backslash more than bash's. For
+                        // `eval test \${$var+y}` that extra backslash reached
+                        // `eval` as a literal and turned a working
+                        // `${BASH_ENV+y}` into `\\${$var+y}: bad substitution`
+                        // (backslash-dollar-brace).
+                        let mut chars = t.chars().peekable();
+                        while let Some(ch) = chars.next() {
+                            if ch == '\\' {
+                                match chars.peek() {
+                                    Some(&n) if matches!(n, '$' | '`' | '"' | '\\') => {
+                                        // Emit the pair verbatim: it is already
+                                        // an escape for the shell.
+                                        s.push('\\');
+                                        s.push(n);
+                                        chars.next();
+                                        continue;
+                                    }
+                                    _ => {
+                                        s.push('\\');
+                                        continue;
+                                    }
+                                }
+                            }
                             match ch {
                                 '"' => s.push_str("\\\""),
                                 '$' => s.push_str("\\$"),
@@ -17514,7 +17539,14 @@ pub(crate) fn safe_perl_q_string(s: &str) -> String {
         let open_s = open.to_string();
         let close_s = close.to_string();
         if !s.contains(&open_s) && !s.contains(&close_s) {
-            return format!("q{}{}{}", open, s, close);
+            // `q<delim>…` is NOT fully literal: Perl still turns `\\` into
+            // `\`. The text handed here is the SHELL text (raw bytes bash must
+            // receive), so a backslash has to be doubled for the delimiter form
+            // exactly as for the `'…'` form above — without this, `tr -d
+            // '/\\'` reached tr as `'/\'` plus a lone trailing backslash and
+            // GNU tr warned where bash is silent (062_05).
+            let body = s.replace('\\', "\\\\");
+            return format!("q{}{}{}", open, body, close);
         }
     }
 
