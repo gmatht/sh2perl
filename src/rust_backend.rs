@@ -26036,87 +26036,106 @@ mod tok2_tests {
     }
 }
 
-/// TEST-ONLY ISOLATION FOR THE PROCESS-WIDE `-Os` LEVEL.
+/// TEST-ONLY ISOLATION FOR THE PROCESS-WIDE RENDER STATE.
 ///
-/// `shir::size_opt_scope` makes a per-render override thread-local, which
-/// removed the common flake. It could not remove the last one: a test that
-/// exercises the PRODUCTION path must flip the PROCESS global
-/// (`shir::set_size_opt`), and for that window any sibling render with no
-/// scope of its own reads the transient value — the suite stayed
-/// non-deterministic by construction, only ever *observed* to pass.
+/// A rust render is not self-contained. `shir_to_rust_with_census` first
+/// INSTALLS per-program analyses into process-wide statics
+/// (`shir::install_lastexit_deadness` / `install_unread_status_writes` →
+/// `LASTEXIT_DEAD` / `LASTEXIT_UNREAD`), then reads them from deep inside
+/// the emission (`shir::stmt_status_write_is_unread`, seven call sites). The
+/// ESTree emitter guards exactly that install/read pair with
+/// `shir::COMPILE_LOCK`; the rust path has no such guard, so two renders in
+/// flight each REPLACE the other's verdict between its install and its
+/// reads. Observable consequence: a `py -> rs` render whose verdict says
+/// "no status write is observable" keeps the `__SH_RC` stores a sibling
+/// test's shell program installed over it, and a test asserting the
+/// register's absence fails by scheduling. (Probed with a throwaway test:
+/// install A, render B, then A's `stmt_status_write_is_unread` is false.)
 ///
-/// So the level has an OWNER while it is taken process-wide: a test that
-/// flips the global asks for a [`LevelWindow`], and every other thread that
-/// enters a render waits for that window to close. The suite is isolated by
-/// construction rather than by luck of scheduling, and it costs one
-/// uncontended mutex acquire per render in a test build.
+/// This was found by auditing every process-wide knob the render can READ:
+///
+/// * `LASTEXIT_UNREAD` / `LASTEXIT_DEAD` — installed and read mid-render
+///   (above). Process-wide and unguarded: the reason this gate exists.
+/// * `shir::size_opt_enabled` — the `-Os` fold; a test that exercises the
+///   production path must flip the process global, so the flip has an owner
+///   ([`LevelWindow`]).
+/// * `shir::golf_enabled` — `-Oz` golf, read at the end of the render and
+///   again while golfing identifiers. Process-wide, but NO test flips it
+///   (`set_golf` has no caller in the workspace); it is covered by the same
+///   gate, and a future golf test must take a window rather than flip it.
+/// * NOT knobs: `nocasematch` is a `Render` FIELD (assigned from `shopt`
+///   while walking, never shared), `shir::SOURCE_LANG` and
+///   `transforms::CURRENT_TARGET` are thread-locals, `debug::DEBUG_ENABLED`
+///   is only reached through `debug_println!` (never from this backend), and
+///   the remaining `shir` statics (`VAR_TYPES`, `BIGINT_HOMED`,
+///   `LOOP_PERSIST`, `TEST_COND_DEAD`, …) are written only by the ESTree
+///   install — this render neither sets nor reads them.
+///
+/// So in a test build ONE OWNER holds the process at a time: a render holds
+/// the gate for its whole duration, and a process-wide level window holds
+/// the same gate, so neither can overlap the other. That costs parallel
+/// renders; it buys a suite that is deterministic by construction instead of
+/// by luck of scheduling, and it gives this render the same exclusion the
+/// ESTree emitter has had all along.
 ///
 /// Nothing here exists outside `#[cfg(test)]`: a production build's
-/// `size_opt_enabled` and render path are byte-identical to before.
+/// `size_opt_enabled`, `golf_enabled` and render path are byte-identical.
 #[cfg(test)]
 mod level_window {
     use std::cell::Cell;
-    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    /// The render/window gate. A render holds it SHARED for its whole
-    /// duration (parallel renders stay parallel); a process-wide level holds
-    /// it EXCLUSIVE, so it cannot be open while any render is in flight.
-    static GATE: RwLock<()> = RwLock::new(());
+    /// The one owner of the process-wide render state. A render holds it for
+    /// its whole duration; a level window holds it for its whole window.
+    static GATE: Mutex<()> = Mutex::new(());
 
     thread_local! {
         /// How many renders this thread is inside (the gate is taken once,
         /// by the outermost).
         static RENDER_DEPTH: Cell<usize> = const { Cell::new(0) };
         /// How many level windows this thread holds (its own renders do not
-        /// take the gate — it already holds it exclusively).
+        /// take the gate — it already holds it).
         static WINDOW_DEPTH: Cell<usize> = const { Cell::new(0) };
     }
 
-    fn read_gate() -> RwLockReadGuard<'static, ()> {
-        GATE.read().unwrap_or_else(PoisonError::into_inner)
+    fn take_gate() -> MutexGuard<'static, ()> {
+        GATE.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write_gate() -> RwLockWriteGuard<'static, ()> {
-        GATE.write().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Held for the duration of ONE render. Dropping it releases the gate.
+    /// Held for the duration of ONE render. Dropping it releases ownership.
     pub struct RenderGate {
-        _read: Option<RwLockReadGuard<'static, ()>>,
+        _owner: Option<MutexGuard<'static, ()>>,
     }
 
-    /// Enter a render. If another thread holds the process-wide level, this
-    /// BLOCKS until that window closes; if this thread holds its own window
-    /// (or is already inside an outer render) it proceeds without the gate.
+    /// Enter a render. If another thread owns the process (a render or a
+    /// process-wide level), this BLOCKS until that owner is done; if this
+    /// thread already owns it (an outer render, or its own level window) the
+    /// render proceeds without re-taking the gate.
     pub fn render_gate() -> RenderGate {
-        if WINDOW_DEPTH.with(Cell::get) > 0 {
-            return RenderGate { _read: None };
-        }
-        let outer = RENDER_DEPTH.with(|d| {
-            let n = d.get();
-            d.set(n + 1);
-            n == 0
-        });
-        RenderGate { _read: if outer { Some(read_gate()) } else { None } }
+        let owned = WINDOW_DEPTH.with(Cell::get) > 0 || RENDER_DEPTH.with(Cell::get) > 0;
+        RENDER_DEPTH.with(|d| d.set(d.get() + 1));
+        RenderGate { _owner: if owned { None } else { Some(take_gate()) } }
     }
 
     impl Drop for RenderGate {
         fn drop(&mut self) {
-            self._read.take();
+            self._owner.take();
             RENDER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
     }
 
-    /// A PROCESS-WIDE `-Os` level, exclusive to one thread. Drop restores the
+    /// A PROCESS-WIDE `-Os` level, owned by one thread. Drop restores the
     /// level the process had before and lets blocked renders continue.
     pub struct LevelWindow {
         prev: bool,
-        _write: Option<RwLockWriteGuard<'static, ()>>,
+        _owner: Option<MutexGuard<'static, ()>>,
     }
 
     /// Take the process-wide level for this thread: every other render waits
     /// for the returned window to drop. This is the PRODUCTION path
-    /// (`shir::set_size_opt`) made exclusive for the test suite.
+    /// (`shir::set_size_opt`) made exclusive for the test suite. Renders it
+    /// makes must run on THIS thread (a child thread would block on the gate
+    /// this window holds, and a `join` would deadlock).
     pub fn open(on: bool) -> LevelWindow {
         // A window taken from inside a render on the same thread would
         // self-deadlock; the suite has no such shape, and this is loud.
@@ -26129,16 +26148,16 @@ mod level_window {
             d.set(n + 1);
             n > 0
         });
-        let write = if nested { None } else { Some(write_gate()) };
+        let owner = if nested { None } else { Some(take_gate()) };
         let prev = crate::shir::size_opt_enabled();
         crate::shir::set_size_opt(on);
-        LevelWindow { prev, _write: write }
+        LevelWindow { prev, _owner: owner }
     }
 
     impl Drop for LevelWindow {
         fn drop(&mut self) {
             crate::shir::set_size_opt(self.prev);
-            self._write.take();
+            self._owner.take();
             WINDOW_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
     }
@@ -26209,6 +26228,74 @@ mod size_opt_scope_regression {
         let out = sibling.join().expect("sibling render");
         assert!(out.contains("__sh_add(1, 2)"),
             "a render observed another thread's -Os window:\n{out}");
+    }
+}
+
+/// The process-wide state a render installs and then reads, and the gate that
+/// keeps a second render out of it (see [`level_window`]).
+#[cfg(test)]
+mod process_wide_state {
+    fn ir(src: &str) -> crate::ir::IrProgram {
+        let commands = crate::Parser::new(src).parse().expect("parse");
+        crate::shir::ast_to_ir(&commands)
+    }
+
+    /// WHY the gate is exclusive: the status-write liveness verdict a render
+    /// INSTALLS is one process-wide static, replaced wholesale by the next
+    /// install. Two renders in flight would each wipe the other's verdict
+    /// between its install and its emission reads.
+    #[test]
+    fn the_status_write_verdict_is_process_wide() {
+        // This test writes the same static a render does: own the process.
+        let _owner = super::level_window::render_gate();
+        let a = ir("echo a\necho b\n");
+        crate::shir::install_unread_status_writes(&a, false);
+        assert!(
+            crate::shir::stmt_status_write_is_unread(&a.stmts[0]),
+            "baseline: the first echo's status write should be provably unread"
+        );
+        // A second program's install REPLACES the verdict set entirely.
+        let b = ir("echo c\n");
+        crate::shir::install_unread_status_writes(&b, false);
+        assert!(
+            !crate::shir::stmt_status_write_is_unread(&a.stmts[0]),
+            "the verdict set became per-render: the exclusive gate can be relaxed"
+        );
+    }
+
+    /// The isolation is BY CONSTRUCTION, not a lucky schedule: while one
+    /// thread is inside a render, a sibling's render waits for it, so it can
+    /// neither replace this render's installed analyses nor read a transient
+    /// process-wide level.
+    #[test]
+    fn a_render_cannot_share_the_process_with_another_render() {
+        let prog = ir("echo $((1 + 2))\n");
+        // Stand in for an in-flight render: the exact guard
+        // `shir_to_rust_with_census` holds for its whole duration.
+        let held = super::level_window::render_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let sibling = {
+            let prog = prog.clone();
+            std::thread::spawn(move || {
+                tx.send(()).expect("signal");
+                let out = crate::rust_backend::shir_to_rust(&prog);
+                (out, started.elapsed())
+            })
+        };
+        rx.recv().expect("sibling entered");
+        // far longer than the sibling's render takes when it runs freely
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        drop(held);
+        let (out, elapsed) = sibling.join().expect("sibling render");
+        assert!(
+            out.contains("__sh_add(1, 2)"),
+            "the sibling render produced wrong output:\n{out}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(100),
+            "the sibling rendered inside another render ({elapsed:?}): the gate is not exclusive"
+        );
     }
 }
 
