@@ -6,7 +6,6 @@ static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
-static __SH_TRAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin

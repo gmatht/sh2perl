@@ -149,6 +149,34 @@
 //! crate the offline cache does not have is an UNCHECKED error rather than a
 //! quiet exclusion.
 //!
+//! ## One variable store, and the statics census
+//!
+//! Shell VARIABLES live in exactly one place per program:
+//! `thread_local! { static __SH_VARS: RefCell<__ShStore> }`, a name-keyed
+//! store. The promoted `let` bindings from the earlier slice never touch it;
+//! the names the analysis had to leave behind (`export`, `readonly`, `unset`,
+//! `trap`, namerefs, writes inside functions and subshells) are exactly its
+//! contents. Twelve stored variables in `22_vars_store` are ONE static.
+//!
+//! Why a thread-local `RefCell` and not the `__SH_STATE` mutex: variable
+//! access NESTS (a `local` guard around a write, a readonly check inside the
+//! assignment that triggered it), so a non-reentrant lock would deadlock, and
+//! variables must be per-thread so a subshell/capture thread cannot see the
+//! parent's writes. The borrows are statement-scoped: every accessor takes
+//! `&mut` inside one call and returns an owned value or a copy, so no borrow
+//! is ever held across a helper that could touch the store again.
+//!
+//! Non-variable shell state (argv, capture sink, stdin, pipestatus, traps,
+//! background jobs, the return cell) is ONE `__SH_STATE: Mutex<__ShState>`
+//! with only the fields the program uses; each access is a statement-scoped
+//! temporary, never a guard held across a call into emitted code.
+//!
+//! The census pins that from both sides: `vst` (variable-storage statics per
+//! program) is 1, `statics` (`__SHV_<name>`, per-variable) is 0, and the
+//! whole-static census `st` is pinned per program ([`STATICS_MAX`]) and over
+//! the corpus ([`STATICS_TOTAL`]) so a fan-out cannot come back as "one more
+//! helper static".
+//!
 //! ## Debug builds and overflow
 //!
 //! Both profiles must match bash, always. Generated arithmetic calls the
@@ -440,6 +468,34 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// nothing at a call site gained an allocation.
 const TOS_MAX: usize = 89;
 
+/// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
+/// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
+/// flags and the merged `__SH_STATE`. Pinned per program because a corpus
+/// TOTAL cannot see one program fanning out while another shrinks — and a
+/// fan-out is exactly the shape this replaced (one static per variable, one
+/// per state cell).
+///
+/// 6 -> 5: `22_vars_store` carried a SECOND state static, a dead
+/// `__SH_TRAPS: Mutex<Vec<String>>`, because the merge pass deletes the
+/// declaration by its exact type and the emitter still wrote the pre-merge
+/// `Vec<String>`; the field it duplicated was already in `__SH_STATE`.
+const STATICS_MAX: usize = 5;
+/// Static declarations over the WHOLE corpus, same reasoning: the ratchet
+/// only allows it to fall. 87 -> 85 (the two dead `__SH_TRAPS` above).
+const STATICS_TOTAL: usize = 85;
+/// Variable-STORAGE statics in one program: the one shared store
+/// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
+/// per-variable `__SHV_<name>` left over. Twelve stored variables in
+/// `22_vars_store` are ONE static here; a count above 1 means the
+/// per-variable fan-out is back, and the per-variable half is separately
+/// pinned at zero by `statics` above (`__SHV_` count).
+const VSTORE_MAX: usize = 1;
+
+/// Per-variable statics (`thread_local! { static __SHV_<name> }`) in one
+/// program: the exact shape the one store replaced. Must be ZERO — a single
+/// `declare`d name that keeps its own static puts this above the pin.
+const PER_VAR_STATICS_MAX: usize = 0;
+
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
 /// the diagnostic envelope: every lint clippy names is a data point.
@@ -560,9 +616,21 @@ fn store_accesses(code: &str) -> usize {
 #[derive(Default, Clone, Copy)]
 struct Census {
     lines: usize,
-    /// per-variable `thread_local!` statics in the emitted program — the
-    /// shape the ONE store replaced, so any non-zero count is a failure
+    /// VARIABLE-STORE statics in the emitted program (`__SH_VARS` plus any
+    /// `__SHV_<name>`): the shape the ONE store replaced, so the per-program
+    /// maximum may only be 1. Pinned by [`VSTORE_MAX`].
     statics: usize,
+    /// every `static` DECLARATION in the emitted program (a bare `static`, or
+    /// a `thread_local! { static … }` wrapper) — the whole-static census:
+    /// shell state, variable store and user-var statics together. Pinned by
+    /// [`STATICS_MAX`] per program and [`STATICS_TOTAL`] over the corpus, so
+    /// a fan-out (one static per variable, or per state cell) cannot come
+    /// back unnoticed.
+    static_decls: usize,
+    /// VARIABLE-STORAGE statics in this program: the one shared store
+    /// (`__SH_VARS`) plus any per-variable `__SHV_<name>` left. Pinned by
+    /// [`VSTORE_MAX`] at 1: the store is per PROGRAM, never per variable.
+    vstore: usize,
     /// vars emitted as a bare `let` (promoted out of the store)
     promoted: usize,
     /// store accesses in the emitted body: call sites that name a store key
@@ -608,6 +676,14 @@ impl Census {
         Census {
             lines: code.lines().count(),
             statics: count("thread_local! { ") + count("static __SHV_"),
+            vstore: 0,
+            static_decls: code
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("static ") || t.contains("thread_local! { static ")
+                })
+                .count(),
             promoted: 0,
             stored: 0,
             printf_specialized: 0,
@@ -636,6 +712,8 @@ impl Census {
     fn add(&mut self, o: Census) {
         self.lines += o.lines;
         self.statics += o.statics;
+        self.static_decls += o.static_decls;
+        self.vstore += o.vstore;
         self.promoted += o.promoted;
         self.stored += o.stored;
         self.printf_specialized += o.printf_specialized;
@@ -1344,14 +1422,19 @@ fn main() {
         std::process::exit(if failures == 0 { 0 } else { 1 });
     }
     println!(
-        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
-        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "pfn", "pfc", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
+        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
+        "fixture", "lines", "let", "store", "st", "pfx", "pfi", "pfl", "pfn", "pfc", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
     );
     let mut idiom_total = Idioms::default();
     let mut mirror_ok = 0usize;
 
     let mut failures = 0usize;
     let mut total = Census::default();
+    // the per-program maxima the static census is pinned on: a corpus TOTAL
+    // cannot see one program fanning out while another shrinks
+    let mut max_static_decls = 0usize;
+    let mut max_vstore = 0usize;
+    let mut max_per_var = 0usize;
     for f in &files {
         let name = f.file_stem().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(f).expect("read fixture");
@@ -1405,6 +1488,8 @@ fn main() {
         // name a key (a helper BODY takes `name: &str`, so it does not
         // count — this is call traffic, not helper size).
         c.statics = code.matches("static __SHV_").count();
+        // variable-STORAGE statics: the shared store plus any per-variable one
+        c.vstore = c.statics + code.matches("static __SH_VARS:").count();
         c.stored = store_accesses(&code);
         // The printf interpreter, asserted from emitted TEXT: a fixture whose
         // formats are all literals must carry neither the definition nor a
@@ -1425,6 +1510,9 @@ fn main() {
             );
             failures += 1;
         }
+        max_static_decls = max_static_decls.max(c.static_decls);
+        max_vstore = max_vstore.max(c.vstore);
+        max_per_var = max_per_var.max(c.statics);
         total.add(c);
         // A program that names an external crate never compiles, so clippy
         // cannot score it: that is the documented NEEDS-CRATE exception, not
@@ -1672,16 +1760,16 @@ fn main() {
             .filter(|s| s.fixture == name)
             .count();
         println!(
-            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
-            c.lines, c.promoted, c.stored, c.printf_specialized, c.printf_interpreted,
+            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
+            c.lines, c.promoted, c.stored, c.static_decls, c.printf_specialized, c.printf_interpreted,
             c.printf_lines, c.printf_fn, c.printf_call, c.word_borrowed, c.to_string,
             c.lit_tos, c.owned_tables, c.wrap, own_idioms
         );
     }
 
     println!(
-        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}",
-        "TOTAL", total.lines, total.promoted, total.stored, total.printf_specialized,
+        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}",
+        "TOTAL", total.lines, total.promoted, total.stored, total.static_decls, total.printf_specialized,
         total.printf_interpreted, total.printf_lines, total.printf_fn, total.printf_call,
         total.word_borrowed, total.to_string, total.lit_tos, total.owned_tables, total.wrap,
         idiom_total.total()
@@ -1747,6 +1835,10 @@ fn main() {
         ("pfc  __sh_printf call sites", PRINTF_CALL_MAX, total.printf_call, "<=", false),
         ("vtbl owned word tables", OWNED_TABLES_MAX, total.owned_tables, "<=", false),
         ("tos  .to_string() calls", TOS_MAX, total.to_string, "<=", false),
+        ("st   statics per program", STATICS_MAX, max_static_decls, "<=", false),
+        ("st   static declarations", STATICS_TOTAL, total.static_decls, "<=", false),
+        ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<=", false),
+        ("pvar per-variable statics", PER_VAR_STATICS_MAX, max_per_var, "<=", false),
     ] {
         let ok = if higher_better { got >= pinned } else { got <= pinned };
         thr_ok &= ok;

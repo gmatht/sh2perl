@@ -16914,7 +16914,11 @@ impl Render {
         if self.helpers.contains("vars") {
             self.emit("thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }");
         }
-        self.emit("static __SH_TRAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());");
+        // the SAME element type the merged `__ShState::traps` field has: the
+        // merge pass removes the declaration by its exact type, and a
+        // `Vec<String>` here left a second, dead state static behind in every
+        // program with a trap
+        self.emit("static __SH_TRAPS: std::sync::Mutex<Vec<std::borrow::Cow<'static, str>>> = std::sync::Mutex::new(Vec::new());");
         self.emit("static __SH_BGPID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);");
         self.emit("static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);");
         self.emit("static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);");
@@ -25372,6 +25376,24 @@ mod tests {
         assert!(!out.contains("__SH_TRAPS"), "unused static kept:\n{out}");
         assert!(!out.contains("__SH_OUT"), "dead sink static kept:\n{out}");
         assert!(!out.contains("__SH_RC"), "dead rc static kept:\n{out}");
+    }
+
+    /// Registering a trap must not add a SECOND state static: the handler
+    /// table is `__SH_STATE.traps` like every other piece of shell state.
+    /// The merge pass deletes the legacy declaration by its exact type, so
+    /// the emitted type and the merged field type have to agree — a stale
+    /// `Vec<String>` here left a dead `__SH_TRAPS` in every trapping program.
+    #[test]
+    fn trap_registration_shares_the_one_state_store() {
+        let out = render("trap 'echo bye' EXIT\necho hi\n");
+        assert!(!out.contains("__SH_TRAPS"), "second state static kept:\n{out}");
+        assert!(
+            out.contains("traps: Vec<std::borrow::Cow<'static, str>>"),
+            "the handler table is not a `__SH_STATE` field:\n{out}"
+        );
+        assert!(out.contains(".traps.push("), "the handler is not stored there:\n{out}");
+        // exactly ONE static carries shell state
+        assert_eq!(out.matches("static __SH_STATE:").count(), 1, "{out}");
     }
 
     #[test]
