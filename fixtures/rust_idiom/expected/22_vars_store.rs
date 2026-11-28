@@ -227,6 +227,7 @@ impl __ShVar {
 /// state a refused write leaves behind. `ro_trip` is consumed by the next
 /// status write, so `$?` is 1 exactly until the next command runs â what bash
 /// reports for a failed assignment (`x=1` on a readonly name).
+#[derive(Clone)]
 struct __ShStore {
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,
@@ -376,6 +377,13 @@ fn __sh_v_mark_readonly(name: &str) {
     });
 }
 
+fn __sh_v_fork() -> __ShStore {
+    __SH_VARS.with(|s| s.borrow().clone())
+}
+fn __sh_v_restore(sv: __ShStore) {
+    __SH_VARS.with(|s| *s.borrow_mut() = sv);
+}
+
 fn __sh_v_i(name: &str) -> i64 {
     match __sh_v_get(name) {
         Some(v) => match v.val.int {
@@ -490,6 +498,7 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf1: Vec<u8> = Vec::new();
     {
+let __sh_vsnap3 = __sh_v_fork();
     let __sh_oldout2 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
@@ -502,14 +511,16 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout2);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
+__sh_v_restore(__sh_vsnap3);
 }
     {
+let __sh_vsnap6 = __sh_v_fork();
     let __oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = Some(Box::new(std::io::Cursor::new(__sh_pbuf1)));
     'unwind: {
         if __sh_v_unwind_pending() { break 'unwind; }
-        let mut __sh_while_ran3 = false;
-        let mut __sh_while_last4 = 0;
+        let mut __sh_while_ran4 = false;
+        let mut __sh_while_last5 = 0;
         while {
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
@@ -517,19 +528,20 @@ __sh_v_set_s("w", __f.first().cloned().unwrap_or_default());
 __SH_RC.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
-            __sh_while_ran3 = true;
+            __sh_while_ran4 = true;
             'unwind1: {
                 if __sh_v_unwind_pending() { break 'unwind1; }
                 __sh_print_words::<Word>(&[&[format!("pipe={} n={}", __sh_v_s("w"), __sh_v_s("n")).into()]]);
                 __SH_RC.store(0, Ordering::SeqCst);
             }
-            __sh_while_last4 = __SH_RC.load(Ordering::SeqCst);
+            __sh_while_last5 = __SH_RC.load(Ordering::SeqCst);
             if __sh_v_unwind_pending() { break; }
         }
-        if __sh_while_ran3 { __SH_RC.store(__sh_while_last4, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
+        if __sh_while_ran4 { __SH_RC.store(__sh_while_last5, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
     }
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
+__sh_v_restore(__sh_vsnap6);
 }
     __sh_v_unwind_clear();
     __sh_print_words::<Word>(&[&[format!("after={}", __sh_v_s("n")).into()]]);
@@ -564,8 +576,8 @@ __any
     __sh_print_words::<Word>(&[&[format!("refuse-if rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(61);
-    for __sh_w5 in ["a", "b"] {
-        __sh_v_set_s("i", __sh_w5.to_string());
+    for __sh_w7 in ["a", "b"] {
+        __sh_v_set_s("i", __sh_w7.to_string());
         'unwind: {
             if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(62);
@@ -586,8 +598,8 @@ __any
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = Some(Box::new(std::io::Cursor::new(Vec::from("line1\nline2\n"))));
         'unwind: {
             if __sh_v_unwind_pending() { break 'unwind; }
-            let mut __sh_while_ran6 = false;
-            let mut __sh_while_last7 = 0;
+            let mut __sh_while_ran8 = false;
+            let mut __sh_while_last9 = 0;
             while {
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
@@ -595,7 +607,7 @@ __sh_v_set_s("w", __f.first().cloned().unwrap_or_default());
 __SH_RC.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
-                __sh_while_ran6 = true;
+                __sh_while_ran8 = true;
                 'unwind1: {
                     if __sh_v_unwind_pending() { break 'unwind1; }
     __sh_v_at(68);
@@ -605,10 +617,10 @@ __any
                     __sh_print_words(&[&["while-after-refusal"]]);
                     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                 }
-                __sh_while_last7 = __SH_RC.load(Ordering::SeqCst);
+                __sh_while_last9 = __SH_RC.load(Ordering::SeqCst);
                 if __sh_v_unwind_pending() { break; }
             }
-            if __sh_while_ran6 { __SH_RC.store(__sh_while_last7, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
+            if __sh_while_ran8 { __SH_RC.store(__sh_while_last9, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
         }
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
     }
@@ -629,7 +641,7 @@ __any
     __sh_print_words::<Word>(&[&[format!("refuse-block rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(79);
-    let __sh_sv8 = __sh_v_save("LIMIT");
+    let __sh_sv10 = __sh_v_save("LIMIT");
     'unwind: {
         if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(79);
@@ -639,7 +651,7 @@ __any
         __sh_puts("sub-after-refusal\n");
         __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
-    __sh_v_restore_one("LIMIT", __sh_sv8);
+    __sh_v_restore_one("LIMIT", __sh_sv10);
     if __sh_v_unwind_pending() { __SH_RC.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
     __sh_v_unwind_clear();
     __sh_print_words::<Word>(&[&[format!("refuse-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
@@ -668,8 +680,8 @@ __any
     __sh_print_words::<Word>(&[&[format!("unset-if rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(95);
-    for __sh_w9 in ["a", "b"] {
-        __sh_v_set_s("i", __sh_w9.to_string());
+    for __sh_w11 in ["a", "b"] {
+        __sh_v_set_s("i", __sh_w11.to_string());
         'unwind: {
             if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(96);
@@ -690,8 +702,8 @@ __any
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = Some(Box::new(std::io::Cursor::new(Vec::from("line1\nline2\n"))));
         'unwind: {
             if __sh_v_unwind_pending() { break 'unwind; }
-            let mut __sh_while_ran10 = false;
-            let mut __sh_while_last11 = 0;
+            let mut __sh_while_ran12 = false;
+            let mut __sh_while_last13 = 0;
             while {
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
@@ -699,7 +711,7 @@ __sh_v_set_s("w", __f.first().cloned().unwrap_or_default());
 __SH_RC.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
-                __sh_while_ran10 = true;
+                __sh_while_ran12 = true;
                 'unwind1: {
                     if __sh_v_unwind_pending() { break 'unwind1; }
     __sh_v_at(102);
@@ -709,10 +721,10 @@ __any
                     __sh_print_words::<Word>(&[&[format!("unset-while-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
                     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                 }
-                __sh_while_last11 = __SH_RC.load(Ordering::SeqCst);
+                __sh_while_last13 = __SH_RC.load(Ordering::SeqCst);
                 if __sh_v_unwind_pending() { break; }
             }
-            if __sh_while_ran10 { __SH_RC.store(__sh_while_last11, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
+            if __sh_while_ran12 { __SH_RC.store(__sh_while_last13, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
         }
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
     }
@@ -721,7 +733,7 @@ __any
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_at(110);
-    let __sh_sv12 = __sh_v_save("LIMIT");
+    let __sh_sv14 = __sh_v_save("LIMIT");
     'unwind: {
         if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(110);
@@ -731,7 +743,7 @@ __any
         __sh_print_words::<Word>(&[&[format!("unset-sub-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
         __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
-    __sh_v_restore_one("LIMIT", __sh_sv12);
+    __sh_v_restore_one("LIMIT", __sh_sv14);
     if __sh_v_unwind_pending() { __SH_RC.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
     __sh_v_unwind_clear();
     __sh_print_words::<Word>(&[&[format!("unset-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);

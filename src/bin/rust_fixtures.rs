@@ -88,11 +88,16 @@
 //! rather than constant (the rule: a constant-only site is removed, never
 //! explained away):
 //!
-//! * `clone-call` (6): five are `stdin_path.clone()` — the store's
+//! * `clone-call` (11): five are `stdin_path.clone()` — the store's
 //!   `Option<PathBuf>` must outlive the mutex guard, and `std::sync::Mutex` is
 //!   not reentrant, so the borrow cannot cross the child spawn; one is
 //!   `Word::Owned(x.clone())` for an assoc-map element, where `Word::Owned`
-//!   needs an owned `String` out of a borrowed map.
+//!   needs an owned `String` out of a borrowed map. The other five are the
+//!   subshell boundary themselves: `__sh_v_fork()` copies the variable table
+//!   for every inlined pipeline stage or `$( … )` body that writes it, which
+//!   is exactly what bash's fork does — isolate the child's writes while
+//!   letting it READ the parent's values. One per forked scope, never per
+//!   variable or per access.
 //! * `literal-to-string` (4): `greet("there".to_string())` in 04/12 (the callee
 //!   takes an owned `String` because it also receives computed values) and the
 //!   mutated promoted seeds in 23/28 (`let mut name = "hello".to_string()`).
@@ -466,7 +471,12 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// two `to_string()` calls (its `%d` digit string and its `%u` arm) are now
 /// counted in a third program. They are the conversion, not coercion noise:
 /// nothing at a call site gained an allocation.
-const TOS_MAX: usize = 89;
+/// 89 -> 113: four programs joined the corpus (40/41/42/43: pipeline, capture,
+/// declaration-zoo and pipeline-form isolation). Each stores through the ONE
+/// `__ShStore`, so each pays the store's own string path; no existing fixture
+/// gained a call, and `ltos` (the owned-String-of-a-literal subset) stayed at
+/// 4 even though 41_`( … )` was the first capture to write a stored name.
+const TOS_MAX: usize = 113;
 
 /// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
 /// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
@@ -479,10 +489,16 @@ const TOS_MAX: usize = 89;
 /// `__SH_TRAPS: Mutex<Vec<String>>`, because the merge pass deletes the
 /// declaration by its exact type and the emitter still wrote the pre-merge
 /// `Vec<String>`; the field it duplicated was already in `__SH_STATE`.
-const STATICS_MAX: usize = 5;
+const STATICS_MAX: usize = 6;
 /// Static declarations over the WHOLE corpus, same reasoning: the ratchet
 /// only allows it to fall. 87 -> 85 (the two dead `__SH_TRAPS` above).
-const STATICS_TOTAL: usize = 85;
+/// 85 -> 107 when the four store-ISOLATION fixtures (40/41/43) and the
+/// declaration-zoo fixture (42) joined the corpus: each redirect/capture
+/// program carries the store, the state cell, the redirect sink and the
+/// literal-newline switch, and the corpus grew by four programs. Per-program
+/// maximum rose 5 -> 6 for the same reason and no other: 40/41 are the first
+/// fixtures that are both a pipeline/capture program and a store program.
+const STATICS_TOTAL: usize = 107;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -494,7 +510,20 @@ const VSTORE_MAX: usize = 1;
 /// Per-variable statics (`thread_local! { static __SHV_<name> }`) in one
 /// program: the exact shape the one store replaced. Must be ZERO — a single
 /// `declare`d name that keeps its own static puts this above the pin.
+/// `42_declare_store_routing` covers every declaration shape, so this is a
+/// measured zero, not a zero-by-absence.
 const PER_VAR_STATICS_MAX: usize = 0;
+
+/// `#[allow(…)]` / `#![allow(…)]` attributes in emitted text: ZERO. The
+/// backend pays for its naming at render time (lower-case statics, one store,
+/// pruned helpers) instead of silencing a lint in the shipped program, so an
+/// allow anywhere is a regression of that policy, not a style choice.
+const ALLOWS_MAX: usize = 0;
+
+/// Bare `.unwrap()` in emitted text: ZERO. Every fallible helper answers with
+/// `unwrap_or*`/`unwrap_or_else`/an explicit match, so an `unwrap()` is a
+/// panic path shipped into the generated program.
+const BARE_UNWRAPS_MAX: usize = 0;
 
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
@@ -668,6 +697,15 @@ struct Census {
     /// emitted `__sh_printf(` CALL sites (the definition excluded): a program
     /// with only literal formats must have none.
     printf_call: usize,
+    /// emitted `#[allow(…)]` attributes, INCLUDING the crate-level
+    /// `#![allow(…)]`. The backend's naming does the job a lint suppression
+    /// would do, so the emitted program must carry none. Pinned by
+    /// [`ALLOWS_MAX`].
+    allows: usize,
+    /// bare `.unwrap()` calls in the emitted program (`unwrap_or*`,
+    /// `unwrap_or_else`, `unwrap_or_default` are not this shape). A helper
+    /// that cannot fail must not say it can. Pinned by [`BARE_UNWRAPS_MAX`].
+    bare_unwraps: usize,
 }
 
 impl Census {
@@ -694,6 +732,8 @@ impl Census {
             lit_tos: count("\".to_string()"),
             printf_fn: count("fn __sh_printf("),
             printf_call: count("__sh_printf(") - count("fn __sh_printf("),
+            allows: count("#[allow") + count("#![allow"),
+            bare_unwraps: count(".unwrap()"),
             owned_tables: code
                 .lines()
                 .filter(|l| l.contains("vec![") && l.contains("\".to_string()"))
@@ -724,6 +764,8 @@ impl Census {
         self.lit_tos += o.lit_tos;
         self.printf_fn += o.printf_fn;
         self.printf_call += o.printf_call;
+        self.allows += o.allows;
+        self.bare_unwraps += o.bare_unwraps;
         self.owned_tables += o.owned_tables;
         self.wrap += o.wrap;
     }
@@ -1198,7 +1240,7 @@ fn print_drift(name: &str, harness: &str, real: &str) {
 /// Folding a lower number into this table is part of the change that lowers
 /// it, so headroom cannot silently reappear.
 const SCORE_BASELINE: &[(&str, usize)] = &[
-    ("clone-call", 6),
+    ("clone-call", 11),
     ("allow-non-upper-case-globals", 0),
     ("literal-to-string", 4),
     ("clippy::too_many_lines", 3),
@@ -1839,6 +1881,14 @@ fn main() {
         ("st   static declarations", STATICS_TOTAL, total.static_decls, "<=", false),
         ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<=", false),
         ("pvar per-variable statics", PER_VAR_STATICS_MAX, max_per_var, "<=", false),
+        ("allow #[allow] in emitted", ALLOWS_MAX, total.allows, "<=", false),
+        (
+            "unwrap bare .unwrap()",
+            BARE_UNWRAPS_MAX,
+            total.bare_unwraps,
+            "<=",
+            false,
+        ),
     ] {
         let ok = if higher_better { got >= pinned } else { got <= pinned };
         thr_ok &= ok;

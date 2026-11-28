@@ -50,10 +50,51 @@ The three "detected, not refusing" rows are reported so they cannot silently
 disappear, but the test table pins them with that classification and the reason
 above; `export` is what actually reaches a child process, and it refuses.
 
+## Store isolation at a subshell boundary
+
+bash runs every pipeline element and every `$( … )` / backtick body in a
+**subshell**: it reads the parent's variables and its writes die with the
+child. The emitter inlines a builtin stage (no process), so "die with the
+child" has to be modelled explicitly — otherwise
+
+```sh
+i=1; export i
+echo x | while read -r v; do i=$(( i + 1 )); done
+echo "$i"          # bash: 1
+```
+
+prints `2`. The rule is one fork per boundary, and only where it can matter:
+
+* `__sh_v_fork()` copies the variable table into a local and `__sh_v_restore`
+  puts the parent's table back, so the stage reads the parent's values (a
+  plain `mem::take` would empty the store under the stage's reads) and its
+  writes never escape. `__ShStore: Clone` exists for this one call site.
+* The wrapper is emitted only when the inlined body actually mentions a store
+  access (`__sh_v_`). A read-only stage, or a program with no store at all,
+  is byte-identical to before: no snapshot, no clone, no lines.
+* `( … )` keeps its own isolation, which was already correct — the two paths
+  do not interact (the subshell body runs against its own store from the
+  start).
+* An input REDIRECTION is **not** a subshell: `while read …; done <<EOF`
+  writes the parent, and `43_pipeline_store_forms` asserts that so the fork
+  cannot be widened to redirections.
+* `21_pipeline_interleave` covers stage ORDER; the fork changes nothing there
+  because its stages never write a stored name.
+
+Declaration shapes (`declare`, `declare -i`, `typeset`, `readonly`, `local`,
+`local -i`, `declare -n`) were already routed through the one store or a
+`let`; what was missing was a fixture, so the `pvar` pin (per-variable
+statics) was satisfied by absent coverage. `42_declare_store_routing` declares
+all of them, so `pvar = 0` is now a measured zero.
+
 ## Fixtures
 
 | fixture | proves |
 |---|---|
+| `40_pipeline_store_isolation` | a pipeline stage's arithmetic and plain writes (exported and not) never reach the parent (`while read` and bare `read`) |
+| `41_capture_store_isolation` | the same for `$( … )` and a backtick body, exported and not, plain and arithmetic |
+| `42_declare_store_routing` | every declaration shape binds through the store or a `let`; zero per-variable statics |
+| `43_pipeline_store_forms` | a `printf`-fed stage is isolated; a heredoc loop is NOT (it writes the parent); a `( … )` stays isolated |
 | `28_promote_safe` | `name`, `n` are `let mut` bindings; no store call for either |
 | `23_promote_split` | `plain` (borrow) and `greeting` promote in the same program where `printf -v target` stays stored |
 | `29_promote_poison` | `export`/`readonly`/`unset`/`printf -v` names keep the store |
@@ -66,6 +107,31 @@ above; `export` is what actually reaches a child process, and it refuses.
 `PROMOTION_EXPECT` in `src/bin/rust_fixtures.rs` pins the positive and negative
 names per fixture, so a silent widening (a poison name becoming a `let`) or a
 silent narrowing (a safe name falling back) fails `--check` by name.
+
+## Known gaps (found by this slice, not fixed by it)
+
+These are pre-existing and each has a minimal repro; none of them is exercised
+by a committed fixture, which is why they are written down here instead.
+
+1. **Process substitution is not modelled by the core.** `cat <( echo hi )`
+   and `cat < <( echo hi )` both lower to `bash -c "… \`IR debug dump\`"`, so
+   the consumer prints nothing. The backend's `__ps_tmp` / FIFO path only
+   handles producers the core already lowered; nothing does today. Fixing it
+   is a front-end + IR slice, not an emitter one.
+2. **`__sh_print_words` arity can disagree between call sites.** A capture
+   body printing a stored word emitted `(…, true)` while the one-argument
+   helper was the definition → E0061. `drop_true_nl_arg` now bakes the
+   constant `nl` when no call passes `false`, which closes the shape seen
+   here; the underlying inconsistency (one emission path omits the argument,
+   another passes it) is still there for a program that mixes `echo` and
+   `echo -n` with captures.
+3. **`declare -x/-a/-A` do not compile.** They route through the store (so no
+   static appears) but leave store fields no live accessor reads
+   (`readonly`, `ro_trip`, `unwind`, `at_line`), which `-D warnings` rejects as
+   `dead_code`. The write path reads `readonly` unconditionally, so pruning the
+   field is not enough — the write path needs to be split before those shapes
+   can be fixtures. `declare -r`, `readonly`, `typeset`, `declare -i`,
+   `declare plain` and `local*` do compile and are covered.
 
 ## Checks
 

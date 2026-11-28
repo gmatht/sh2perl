@@ -2403,6 +2403,55 @@ fn prune_store_block(text: String) -> String {
     cur
 }
 
+/// `format!("literal")` with no placeholder is the literal itself (clippy's
+/// `useless_format`, a `-D warnings` failure in the emitted program). The
+/// `format!` is built while a word list still has a computed element; when the
+/// last element folds — `echo "read=$k"` with `k` known — the placeholder goes
+/// and nothing but the template is left.
+fn collapse_empty_format(t: &str) -> String {
+    const NEEDLE: &str = "format!(";
+    let mut out = String::new();
+    let mut i = 0usize;
+    while let Some(p) = t[i..].find(NEEDLE) {
+        let at = i + p;
+        let open = at + NEEDLE.len() - 1;
+        let Some(close) = scan_matching(t, open) else { break };
+        out.push_str(&t[i..at]);
+        let inner = t[open + 1..close].trim();
+        let literal = top_comma_ranges(inner).len() == 1
+            && is_str_lit(inner)
+            && parse_rust_str_lit(inner)
+                .map(|b| !b.contains('{') && !b.contains('}'))
+                .unwrap_or(false);
+        if literal {
+            out.push_str(inner);
+        } else {
+            out.push_str(&t[at..=close]);
+        }
+        i = close + 1;
+    }
+    out.push_str(&t[i..]);
+    out
+}
+
+/// Count `ident` as a whole word in `hay`.
+fn word_count(hay: &str, ident: &str) -> usize {
+    let mut n = 0usize;
+    let mut from = 0usize;
+    while let Some(p) = hay[from..].find(ident) {
+        let at = from + p;
+        let before = hay[..at].chars().next_back();
+        let after = hay[at + ident.len()..].chars().next();
+        let boundary = |c: Option<char>| !c.map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
+        if boundary(before) && boundary(after) {
+            n += 1;
+        }
+        from = at + ident.len();
+    }
+    n
+}
+
+
 // ── idiom pass ───────────────────────────────────────────────────────
 //
 // Everything above this line is about *semantics*: which Rust statements
@@ -4056,6 +4105,109 @@ fn drop_esc_arg(t: &str) -> String {
     out
 }
 
+/// Bake the trailing-newline flag into the helper once it is constant.
+///
+/// `drop_constant_nl_arg` pairs the definition with every call site it can
+/// delimit, so a call nested inside another call's argument list (a capture
+/// block printing through a print word) survives with `, true` still
+/// attached — and then the program does not compile at all (E0061). This
+/// pass decides from the WHOLE text instead: when the definition is the
+/// two-argument form and no `__sh_print_words` call passes `false`, the
+/// newline is a render-time constant for every call, so the argument goes,
+/// the definition becomes the one-argument form, and a call that already
+/// dropped the argument (one top-level argument) is left as it is.
+fn drop_true_nl_arg(t: &str) -> String {
+    const DEF1: &str = "fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {";
+    const DEF2: &str = "fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {";
+    if !t.contains(DEF1) && !t.contains(DEF2) {
+        return t.to_string();
+    }
+    let calls = print_words_calls(t);
+    // A `, false` on any call is a real `echo -n`: keep the parameter. Every
+    // other shape either already dropped it (one argument) or passes the
+    // literal `true`.
+    let mut all_newline = true;
+    for (open, close) in &calls {
+        if t[open + 1..*close].trim_end().ends_with(", false") {
+            all_newline = false;
+            break;
+        }
+    }
+    if !all_newline {
+        return t.to_string();
+    }
+    let mut out = strip_true_nl(t);
+    out = out.replace(DEF2, DEF1);
+    out
+}
+
+/// The `(open, close)` span of every `__sh_print_words` CALL in `t` (the
+/// definition is not one), nested calls included.
+fn print_words_calls(t: &str) -> Vec<(usize, usize)> {
+    const NEEDLE: &str = "__sh_print_words";
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while let Some(p) = t[i..].find(NEEDLE) {
+        let at = i + p;
+        i = at + NEEDLE.len();
+        if t[..at].ends_with("fn ") {
+            continue;
+        }
+        let mut j = at + NEEDLE.len();
+        if t[j..].starts_with("::<") {
+            match t[j..].find('>') {
+                Some(k) => j += k + 1,
+                None => break,
+            }
+        }
+        if !t[j..].starts_with('(') {
+            continue;
+        }
+        let Some(close) = scan_matching(t, j) else { break };
+        spans.push((j, close));
+    }
+    spans
+}
+
+fn strip_true_nl(t: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    const NEEDLE: &str = "__sh_print_words";
+    while let Some(p) = t[i..].find(NEEDLE) {
+        let at = i + p;
+        out.push_str(&t[i..at]);
+        let mut j = at + NEEDLE.len();
+        if t[j..].starts_with("::<") {
+            match t[j..].find('>') {
+                Some(k) => j += k + 1,
+                None => break,
+            }
+        }
+        if !t[j..].starts_with('(') {
+            out.push_str(&t[at..j]);
+            i = j;
+            continue;
+        }
+        let Some(close) = scan_matching(t, j) else {
+            out.push_str(&t[at..j]);
+            i = j;
+            continue;
+        };
+        let inner = strip_true_nl(&t[j + 1..close]);
+        match inner.trim_end().strip_suffix(", true") {
+            Some(short) => {
+                out.push_str(&t[at..j + 1]);
+                out.push_str(short);
+                out.push(')');
+            }
+            None => out.push_str(&t[at..close + 1]),
+        }
+        i = close + 1;
+    }
+    out.push_str(&t[i..]);
+    out
+}
+
 /// Drop the `nl: bool` parameter when every call site passes the same
 /// literal — a mode argument that is constant in the whole program belongs
 /// in the render-time decomposition, not in shipped code.
@@ -5082,6 +5234,69 @@ fn drop_redundant_mut(t: &str) -> String {
     s
 }
 
+/// Drop the value binding of an assignment whose result is DISCARDED.
+///
+/// `i=1` in statement position renders as `let _ = { let __v = E; <write>;
+/// __v };` so the assignment can also be an expression. When the write does
+/// not read `__v` (a folded constant write), the binding only exists to be
+/// returned into `let _ =`: dropping it removes a `.to_string()` on a
+/// literal that never needed ownership.
+fn drop_discarded_assign_value(t: &str) -> String {
+    const NEEDLE: &str = "let _ = { let __v = ";
+    let mut out = String::new();
+    let mut i = 0usize;
+    while let Some(p) = t[i..].find(NEEDLE) {
+        let at = i + p;
+        let e_start = at + NEEDLE.len();
+        // end of the value expression: the first `;` at depth 0
+        let mut depth = 0i32;
+        let mut e_end = None;
+        for (k, c) in t[e_start..].char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' => depth -= 1,
+                '}' if depth == 0 => break,
+                ';' if depth == 0 => {
+                    e_end = Some(e_start + k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(e_end) = e_end else {
+            out.push_str(&t[i..e_start]);
+            i = e_start;
+            continue;
+        };
+        let rest_start = e_end + 1;
+        let Some(tail) = t[rest_start..].find(" __v };") else {
+            out.push_str(&t[i..rest_start]);
+            i = rest_start;
+            continue;
+        };
+        let rest = &t[rest_start..rest_start + tail];
+        if rest.contains("__v") {
+            out.push_str(&t[i..rest_start]);
+            i = rest_start;
+            continue;
+        }
+        out.push_str(&t[i..at]);
+        if rest.trim_end().ends_with(';') {
+            // the write is already a statement: `let _ = { … };` around it
+            // would be a unit-valued let binding (clippy)
+            out.push_str(rest.trim_start_matches(' '));
+        } else {
+            out.push_str("let _ = {");
+            out.push_str(rest);
+            out.push_str(" };");
+        }
+        i = rest_start + tail + " __v };".len();
+    }
+    out.push_str(&t[i..]);
+    out
+}
+
+
 /// Drop `let name = <literal>;` bindings the rest of the program never
 /// mentions.
 ///
@@ -5952,6 +6167,7 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // runtime statics they shadow (`__SHV_x`, still referenced by a
     // closure parameter until the prune above) are out of the text.
     let text = drop_dead_literal_lets(&text);
+    let text = drop_discarded_assign_value(&text);
     // Dead promoted-local stores: ONE decision point
     // (`drop_dead_local_stores`). A store or binding whose value is never
     // read is what rustc flags as `unused_assignments`/`unused_variables`/
@@ -5977,6 +6193,10 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     let text = prune_unused_statics(text);
     let text = prune_unused_ordering_import(text);
     let text = prune_store_block(text);
+    // The store's field set has to match the helpers that SURVIVED the prune:
+    // a declaration shape that only writes (`declare -x x`) leaves `ro_trip`/
+    // `unwind`/`at_line`/`readonly` unread, and an unread field is `dead_code`
+    // under `-D warnings`.
     // Cosmetic, so it runs after every structural pass: generated code never
     // carries a bare `.unwrap()` (a poisoned lock still hands back its data,
     // the capture slot defaults to the empty buffer, a non-hex digit is 0 —
@@ -6015,6 +6235,14 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // `format!("{}", x)` → `(x).to_string()` (clippy::useless_format): one
     // textual pass over every producer of a rendered word.
     let text = unformat_single_slot(&text);
+    // A folded word can leave `format!("literal")` with NO placeholder
+    // (`fold_literal_format_args` folds the last argument into the template),
+    // which is `clippy::useless_format` in the emitted program. Runs after
+    // every format pass, so it sees the final template.
+    let text = collapse_empty_format(&text);
+    // LAST: a call nested in another call's argument list can survive every
+    // earlier pairing pass with a redundant `, true`; see `drop_true_nl_arg`.
+    let text = drop_true_nl_arg(&text);
     // Post-render guard: a pass-2 local must never be referenced through
     // its (undeclared) static name — the failure would otherwise surface
     // as a confusing rustc error, or silently bind a different static.
@@ -11692,11 +11920,25 @@ impl Render {
         // the captured commands must NOT consume the stage's stdin (a
         // nested mktemp would eat the pipeline buffer)
         self.emit("let __cap_oldin = __SH_STDIN.lock().unwrap().take();");
+        // `$( … )` (and a backtick form of it) is a SUBSHELL: emit its body
+        // into its own buffer so the store fork can wrap exactly the body and
+        // the parent's variables survive the capture.
+        let cap_pre = std::mem::take(&mut self.out);
         self.unwind_begin();
         for s in stmts {
             self.stmt(s);
         }
         self.unwind_end();
+        let cap_body = std::mem::take(&mut self.out);
+        self.out = cap_pre;
+        if cap_body.iter().any(|l| l.contains("__sh_v_")) {
+            self.add_helper("vars_fork");
+            self.emit("let __cap_vsnap = __sh_v_fork();");
+            self.out.extend(cap_body);
+            self.emit("__sh_v_restore(__cap_vsnap);");
+        } else {
+            self.out.extend(cap_body);
+        }
         self.emit("*__SH_STDIN.lock().unwrap() = __cap_oldin;");
         self.emit("let __cap = __SH_OUT.lock().unwrap().take().unwrap();");
         self.emit("*__SH_OUT.lock().unwrap() = __old;");
@@ -11914,9 +12156,22 @@ impl Render {
                     self.emit("*__SH_STDIN.lock().unwrap() = __oldin;");
                 }
                 self.emit("__SH_PIPESTATUS.lock().unwrap().push(__SH_RC.load(Ordering::SeqCst));");
-                let block = self.out.join("\n");
+                let mut block = self.out.join("\n");
                 self.out = saved;
                 self.depth = old_depth;
+                // bash gives every pipeline element its own subshell: a
+                // variable the stage writes is gone when it finishes. The
+                // emitted program INLINED this stage, so fork the store (only
+                // when the stage really touches it — a read-only stage cannot
+                // observe a write it did not make, and an untouched program
+                // must not grow a store it never had).
+                if block.contains("__sh_v_") {
+                    self.add_helper("vars_fork");
+                    let snap = self.gensym("__sh_vsnap");
+                    block = format!(
+                        "let {snap} = __sh_v_fork();\n{block}\n__sh_v_restore({snap});"
+                    );
+                }
                 self.emit(&format!("{{\n{block}\n}}"));
             }
             idx += 1;
@@ -17089,7 +17344,7 @@ const HELPER_ORDER: &[&str] = &[
     "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
     "div", "mod", "capture", "run_traps", "lines",
-    "vars", "vars_i", "vars_s", "vars_w", "vars_n", "vars_m", "vars_len",
+    "vars", "vars_fork", "vars_i", "vars_s", "vars_w", "vars_n", "vars_m", "vars_len",
 ];
 
 /// `__sh_*` names that are NOT in `HELPER_ORDER` but still own an
@@ -17207,6 +17462,7 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "vars" => &[],
         "vars_i" | "vars_s" | "vars_w" | "vars_m" | "vars_len" => &["vars"],
         "vars_n" => &["vars", "vars_w"],
+        "vars_fork" => &["vars"],
         "grepmatches" => &["cap_bytes"],
         _ => &[],
     }
@@ -17727,6 +17983,21 @@ impl Drop for __ShLocalGuard {
         // accessors are split per class so the helper pruner drops the ones a
         // script does not use (an unused variant or method would be a
         // dead-code error in the `-D warnings` build).
+        // ── SUBSHELL ISOLATION ───────────────────────────────────────
+        // bash runs every pipeline element, `$(…)`, BACKTICK and `<(…)`
+        // producer in a SUBSHELL: a variable it writes is gone when the
+        // child exits. The emitted program inlines a builtin stage instead
+        // of forking a process, so the stage would otherwise write the
+        // PARENT's store (`i=1; echo x | while read v; do i=$((i+1)); done`
+        // left `i=2`). Forking the store at the boundary is the minimal
+        // faithful model: snapshot, run the child body against the copy,
+        // put the parent's store back.
+        "vars_fork" => r#"fn __sh_v_fork() -> __ShStore {
+    __SH_VARS.with(|s| s.borrow().clone())
+}
+fn __sh_v_restore(sv: __ShStore) {
+    __SH_VARS.with(|s| *s.borrow_mut() = sv);
+}"#,
         "vars" => r#"/// One stored value: the shell-visible text plus whichever typed payload
 /// the renderer chose for the name. `text` reads every payload, so the value
 /// type is complete in every program without a dead field.
@@ -17772,6 +18043,7 @@ impl __ShVar {
 /// state a refused write leaves behind. `ro_trip` is consumed by the next
 /// status write, so `$?` is 1 exactly until the next command runs — what bash
 /// reports for a failed assignment (`x=1` on a readonly name).
+#[derive(Clone)]
 struct __ShStore {
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,
@@ -25383,6 +25655,30 @@ mod tests {
     /// The merge pass deletes the legacy declaration by its exact type, so
     /// the emitted type and the merged field type have to agree — a stale
     /// `Vec<String>` here left a dead `__SH_TRAPS` in every trapping program.
+    /// The store's FIELD SET follows the helpers that survived: a shape that
+    /// only writes (`declare -x`) leaves `ro_trip`/`unwind`/`at_line`/
+    /// `readonly` unread, and an unread field is `dead_code` under `-D
+    /// warnings` — the backend strips it instead of adding an `#[allow]`.
+    #[test]
+    fn capture_echo_does_not_pass_a_dropped_nl_argument() {
+        let out = render("c=1\nexport c\nq=$( echo \"$c\" )\necho \"see=$q\"\n");
+        assert!(!out.contains(", true)"), "redundant nl argument survived:\n{out}");
+    }
+
+    #[test]
+    fn empty_format_collapses_to_the_literal() {
+        assert_eq!(
+            collapse_empty_format("let x = format!(\"read=1\");"),
+            "let x = \"read=1\";"
+        );
+        // a real placeholder stays
+        assert_eq!(
+            collapse_empty_format("format!(\"a={}\" , x)"),
+            "format!(\"a={}\" , x)"
+        );
+    }
+
+
     #[test]
     fn trap_registration_shares_the_one_state_store() {
         let out = render("trap 'echo bye' EXIT\necho hi\n");

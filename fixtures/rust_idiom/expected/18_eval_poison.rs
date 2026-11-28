@@ -54,6 +54,7 @@ impl __ShVar {
 /// state a refused write leaves behind. `ro_trip` is consumed by the next
 /// status write, so `$?` is 1 exactly until the next command runs â what bash
 /// reports for a failed assignment (`x=1` on a readonly name).
+#[derive(Clone)]
 struct __ShStore {
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,

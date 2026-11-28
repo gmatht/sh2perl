@@ -85,6 +85,7 @@ impl __ShVar {
 /// state a refused write leaves behind. `ro_trip` is consumed by the next
 /// status write, so `$?` is 1 exactly until the next command runs â what bash
 /// reports for a failed assignment (`x=1` on a readonly name).
+#[derive(Clone)]
 struct __ShStore {
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,
@@ -234,6 +235,13 @@ fn __sh_v_mark_readonly(name: &str) {
     });
 }
 
+fn __sh_v_fork() -> __ShStore {
+    __SH_VARS.with(|s| s.borrow().clone())
+}
+fn __sh_v_restore(sv: __ShStore) {
+    __SH_VARS.with(|s| *s.borrow_mut() = sv);
+}
+
 fn __sh_v_i(name: &str) -> i64 {
     match __sh_v_get(name) {
         Some(v) => match v.val.int {
@@ -273,9 +281,11 @@ fn main() {
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
+    let __cap_vsnap = __sh_v_fork();
     __sh_v_set_i("n", __sh_add(__sh_v_i("n"), 1));
     __sh_print_words::<Word>(&[&[__sh_v_i("n").to_string().into()]]);
     __SH_RC.store(0, Ordering::SeqCst);
+    __sh_v_restore(__cap_vsnap);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
