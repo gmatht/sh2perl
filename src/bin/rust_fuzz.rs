@@ -75,18 +75,16 @@
 //! function calls (positional parameters, nested refusal) and dynamic-scope
 //! constructs (a name written in a body and read across the call boundary).
 //!
-//! Shapes this net already proved DIVERGENT are deliberately NOT generated
-//! (a gate must be green on the unbroken tree); each one is a known defect,
-//! not a licence: `local v=…` is not restored on function return (`f() {
-//! local v=inner; g; }` leaves `v=inner` after the call); `echo x >&2` writes
-//! to stdout; a glob in a `for` list reaches the loop as the raw
-//! `\u{1}SH2GLOB\u{1}` sentinel; `${unset:+alt}` yields `alt` instead of the
-//! empty string; `exec 3>f`, `while read -r l < f` and `(exit 3); echo $?`
-//! fail to compile; a `$?` read after a single-use `format!` local makes the
-//! renderer splice `formatformat!(…)__SH_RC.store(…)` (a missing statement
-//! terminator — found at seed 6 while widening this net); and several
-//! expansions trip `clippy::pedantic` in generated code. Fixing any of them
-//! should let its arm move back in here.
+//! NO SHAPE IS QUARANTINED. Every shape this net once proved divergent is
+//! generated again and compared against bash: `local v=…` restores the outer
+//! value on return (Rust scope for a promoted name, the `__ShLocalGuard`
+//! strip for a store-backed one); `echo x >&2` reaches stderr; a glob in a
+//! `for` list or as a builtin argument expands to real words, never to the
+//! `\u{1}SH2GLOB\u{1}` sentinel; `${unset:+alt}` and `${empty:+alt}` are the
+//! empty string while `${set:+alt}` is the alternate; `exec 3>f` followed by
+//! `>&3` writes the file; `while read -r l < f` and `(exit 3); echo $?`
+//! compile and match bash. [`SHAPES`] names the six, and a DEFAULT run FAILS
+//! loudly when any of them was never generated — silence is not success.
 //!
 //! ## Summary line
 //!
@@ -168,7 +166,25 @@ fn generate(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(45) {
+        match rng.below(50) {
+            // `local` shadow + restore: the caller's value must survive the call.
+            // NOT named `lf`: arm 14 guards on `f() {` and `lf() {` contains it.
+            45 => {
+                if !s.contains("lvz() {") {
+                    s.push_str("lv=orig\nlvz() { local lv=inner; echo \"lvz:$lv\"; }\n");
+                }
+                s.push_str("lvz\necho \"lv=$lv\"\n");
+            }
+            // a numbered fd bound to a FILE: `>&3` must reach it
+            46 => s.push_str("exec 3>ef.txt\necho fi >&3\nexec 3>&-\ncat ef.txt\n"),
+            // a subshell exit is the SUBSHELL's status, not the program's
+            47 => s.push_str(&format!("(exit {})\necho \"x=$?\"\n", rng.below(4))),
+            // `${v:+alt}` — the alternate only when set AND non-empty
+            48 => s.push_str(
+                "echo \"a[${nn:+alt}]\"\nnn=\necho \"b[${nn:+alt}]\"\nnn=v\necho \"c[${nn:+alt}]\"\n",
+            ),
+            // a glob as a BUILTIN argument: the matching words, no sentinel
+            49 => s.push_str("printf '%s\\n' g1 > y1.txt\nprintf '<%s>\\n' *y*\n"),
             0 => s.push_str(&format!("a=$((a + {}))\n", 1 + rng.below(5))),
             1 => s.push_str("c=$((c - 1))\n"),
             2 => s.push_str("echo \"b=$b\"\n"),
@@ -732,9 +748,11 @@ fn show(case: &str, src: &str, outcome: &Outcome) {
     }
 }
 
-/// The default gate: four seeded program sets. `--seed` runs one seed alone,
-/// `--cases` widens it, and neither changes what a failure means.
-const DEFAULT_SEEDS: [u64; 4] = [1, 2, 3, 4];
+/// The default gate: seeds 1–4 plus 6–9. Seed 6 stays in because it is the one
+/// that first exposed the `formatformat!` splice while this net was widened.
+/// `--seed` runs one seed alone, `--cases` widens it, and neither changes what
+/// a failure means.
+const DEFAULT_SEEDS: [u64; 8] = [1, 2, 3, 4, 6, 7, 8, 9];
 
 /// How many statements the minimiser may try to delete before it stops.
 const MINIMISE_ATTEMPTS: usize = 16;
@@ -774,11 +792,24 @@ impl Tally {
 /// How many generated programs carried a surface whose silent disappearance
 /// would otherwise be invisible (a generator change that stops covering the
 /// overflow or dead-store class shows up here).
+/// The six shapes this net exists to prove. Every one must be GENERATED in a
+/// default run — a quiet generator is a failed gate, not a green one.
+const SHAPES: [(&str, &str); 6] = [
+    ("local restore", "local "),
+    ("exec N>f + >&N", "exec 3>"),
+    ("(exit N); echo $?", "(exit "),
+    ("${x:+alt}", ":+alt"),
+    ("while read -r pipe", "| while read -r"),
+    ("printf glob arg", "*y*"),
+];
+
 #[derive(Default)]
 struct Coverage {
     readonly_case: u64,
     overflow_case: u64,
     dead_case: u64,
+    /// Per-shape generation counts, index-aligned with [`SHAPES`].
+    shapes: [u64; 6],
 }
 
 impl Coverage {
@@ -792,11 +823,19 @@ impl Coverage {
         if src.contains("dd=1\n") {
             self.dead_case += 1;
         }
+        for (i, (_, marker)) in SHAPES.iter().enumerate() {
+            if src.contains(marker) {
+                self.shapes[i] += 1;
+            }
+        }
     }
     fn merge(&mut self, o: &Coverage) {
         self.readonly_case += o.readonly_case;
         self.overflow_case += o.overflow_case;
         self.dead_case += o.dead_case;
+        for i in 0..SHAPES.len() {
+            self.shapes[i] += o.shapes[i];
+        }
     }
 }
 
@@ -956,6 +995,26 @@ fn main() {
             cov.overflow_case,
             cov.dead_case
         );
+    }
+    // The gate must not be quiet because the generator is quiet: a DEFAULT run
+    // has to generate every shape in [`SHAPES`], or this net proves nothing
+    // about them.
+    if seed.is_none() {
+        let mut missing = Vec::new();
+        println!("rust_fuzz: coverage (default run)");
+        for (i, (name, _)) in SHAPES.iter().enumerate() {
+            println!("  {name:<22} {:>7}", cov.shapes[i]);
+            if cov.shapes[i] == 0 {
+                missing.push(*name);
+            }
+        }
+        if !missing.is_empty() {
+            eprintln!(
+                "rust_fuzz: COVERAGE FAILURE — never generated in a default run: {}",
+                missing.join(", ")
+            );
+            std::process::exit(1);
+        }
     }
     if total.failed() > 0 {
         std::process::exit(1);
