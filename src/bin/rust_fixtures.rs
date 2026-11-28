@@ -255,6 +255,12 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 4)];
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
 const WBV_MIN: usize = 62;
+/// Re-pinned 66 -> 86 when the remaining poison fixtures landed
+/// (`30_promote_eval`, `31_promote_trap`, `32_promote_nameref`,
+/// `33_promote_read`). All four are ALL-STORE programs by construction — the
+/// whole point is that their names cannot be promoted — so their calls are the
+/// `__SH_VARS` store's own string path, not new waste in promoted code.
+///
 /// Re-pinned 58 -> 66 when `28_promote_safe` and `29_promote_poison` landed
 /// (the promotion boundary's two fixtures). The eight extra calls are not new
 /// waste: seven are the `__SH_VARS` store's own string path for the four POISON
@@ -262,7 +268,7 @@ const WBV_MIN: usize = 62;
 /// binding that is mutated (`name = format!(…)`) and therefore genuinely needs
 /// an owned `String`. The idiom measurement is unchanged at 0 findings, which
 /// is the number that would catch a NEW unnecessary one.
-const TOS_MAX: usize = 66;
+const TOS_MAX: usize = 86;
 
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
@@ -678,6 +684,17 @@ const PROMOTION_EXPECT: &[(&str, &[&str], &[&str])] = &[
         &[],
         &["exported", "fixed", "gone", "made"],
     ),
+    // `eval` — a whole-program bail: it can write any name at run time.
+    ("30_promote_eval", &[], &["p", "q"]),
+    // `trap` — the name appears inside code that runs later.
+    ("31_promote_trap", &[], &["n"]),
+    // `declare -n` — a nameref aliases storage by runtime name; the program
+    // is refused as a whole and must STILL render and match bash. `ref` has
+    // no store key of its own: an alias with a LITERAL target is substituted
+    // at render time, so its writes land on `target`'s key.
+    ("32_promote_nameref", &[], &["target"]),
+    // `read` — the name is an argument, not a statement target.
+    ("33_promote_read", &[], &["l"]),
 ];
 
 /// The strict idiom set: the idiomatic-vs-ugly idioms the generated Rust is

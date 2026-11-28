@@ -22064,6 +22064,17 @@ fn dynamic_var_names(prog: &IrProgram) -> Option<BTreeSet<String>> {
                 // `${!name}` arrives as a `!`-prefixed name: indirection
                 // reads a name computed at run time, which a `let` cannot
                 // serve, so the whole program keeps its store.
+                //
+                // NOT EXERCISED BY A FIXTURE, on purpose: the front end does
+                // not LOWER indirection. The parser keeps the `!` in the name,
+                // so `echo "${!ref}"` becomes `getVar("!ref")` and renders
+                // as `__sh_env("!ref")` — an environment lookup of a literal
+                // key, never a store read of `ref`. A fixture for it would
+                // therefore compare bash's indirect expansion against an
+                // unrelated env lookup and prove nothing about this branch.
+                // The branch stays as the guard for any ingress that DOES
+                // lower indirection (hand-written A1 JSON, a future front
+                // end); when one exists it becomes a fixture.
                 if func == "getVar" || func == "setVar" {
                     if let Some(IrExpr::Str(name, _)) = args.first() {
                         if name.starts_with('!') {

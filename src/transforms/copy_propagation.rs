@@ -101,6 +101,25 @@ fn collect_defs(stmts: &[IrStmt]) -> HashMap<String, Def> {
     if dynamic {
         return HashMap::new();
     }
+    // NAMEREF TAINT: with `declare -n A=T`, a write to A IS a write to T, so
+    // T's single-def count must include it or a read of T would fold to a
+    // stale seed literal (`declare -n ref=target; ref=two; echo "$target"`
+    // must print `two`, not the seed `one`). The declaration itself counts as
+    // A's first write, so more than one means a real write went through the
+    // alias.
+    let Ok(aliases) = nameref_aliases(stmts) else {
+        // A nameref whose TARGET is not a static name (computed, retargeted,
+        // or bare `declare -n A`) can reach any name at run time: no read in
+        // the program is provably a literal, so the whole fold bails.
+        return HashMap::new();
+    };
+    for (alias, target) in &aliases {
+        if let Some(&writes) = counts.get(alias) {
+            if writes > 1 {
+                *counts.entry(target.clone()).or_insert(0) += writes;
+            }
+        }
+    }
     counts
         .into_iter()
         .filter(|(_, c)| *c == 1)
@@ -120,6 +139,141 @@ fn collect_defs(stmts: &[IrStmt]) -> HashMap<String, Def> {
             }
         })
         .collect()
+}
+
+/// Collect `declare -n A=T` aliases whose target is a STATIC name.
+///
+/// `Err(())` means the program binds a nameref the fold cannot follow: a
+/// computed target (`declare -n A="$x"`), a bare `declare -n A` (retargeted by
+/// a later `A=other`), or a target that is not a plain name. This is the
+/// corner the fold cannot make honest — an alias like that can reach any
+/// variable at run time, so guessing which reads are literals is unsound.
+/// REFUSE > GUESS: the caller bails the whole fold.
+fn nameref_aliases(stmts: &[IrStmt]) -> Result<HashMap<String, String>, ()> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    for s in stmts {
+        walk_nameref(s, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn is_static_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn walk_nameref(st: &IrStmt, out: &mut HashMap<String, String>) -> Result<(), ()> {
+    fn has_n_flag(args: &[IrExpr]) -> bool {
+        args.iter().any(|a| match a {
+            IrExpr::Str(w, _) => w == "-n" || (w.starts_with("-n") && !w.starts_with("--")),
+            IrExpr::Array(items) => has_n_flag(items),
+            _ => false,
+        })
+    }
+    let args: Option<&[IrExpr]> = match st {
+        IrStmt::Exec { args, .. } => Some(args),
+        IrStmt::Expr(IrExpr::Call { func, args })
+            if matches!(func.as_str(), "exec" | "builtin" | "callDirect") =>
+        {
+            Some(args)
+        }
+        _ => None,
+    };
+    if let Some(args) = args {
+        if has_n_flag(args) {
+            let mut target_seen = false;
+            for a in args {
+                let w = match a {
+                    IrExpr::Str(w, _) => w,
+                    // a COMPUTED word (`declare -n A=$x`, `A[$i]=…`): the
+                    // alias target is only known at run time
+                    _ => return Err(()),
+                };
+                if w.starts_with('-') {
+                    continue;
+                }
+                match w.split_once('=') {
+                    Some((alias, target))
+                        if is_static_name(alias) && is_static_name(target) =>
+                    {
+                        out.insert(alias.to_string(), target.to_string());
+                        target_seen = true;
+                    }
+                    // a computed target, or a bare `-n A` that a later write
+                    // may retarget
+                    _ => return Err(()),
+                }
+            }
+            if !target_seen {
+                return Err(());
+            }
+        }
+    }
+    match st {
+        IrStmt::If { then, elsifs, else_, .. } => {
+            for s in then {
+                walk_nameref(s, out)?;
+            }
+            for (_, b) in elsifs {
+                for s in b {
+                    walk_nameref(s, out)?;
+                }
+            }
+            for s in else_ {
+                walk_nameref(s, out)?;
+            }
+        }
+        IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } => {
+            for s in body {
+                walk_nameref(s, out)?;
+            }
+        }
+        IrStmt::For { body, .. } => {
+            for s in body {
+                walk_nameref(s, out)?;
+            }
+        }
+        IrStmt::Case { clauses, .. } => {
+            for c in clauses {
+                for s in &c.body {
+                    walk_nameref(s, out)?;
+                }
+            }
+        }
+        IrStmt::Function { body, .. } => {
+            for s in body {
+                walk_nameref(s, out)?;
+            }
+        }
+        IrStmt::Subshell(b) | IrStmt::Background(b) | IrStmt::Block(b) => {
+            for s in b {
+                walk_nameref(s, out)?;
+            }
+        }
+        IrStmt::Redirect { inner, .. } => {
+            for s in inner {
+                walk_nameref(s, out)?;
+            }
+        }
+        IrStmt::Pipeline { stages, .. } => {
+            for s in stages {
+                for st in s {
+                    walk_nameref(st, out)?;
+                }
+            }
+        }
+        IrStmt::ForInit { init, body, .. } => {
+            for s in init {
+                walk_nameref(s, out)?;
+            }
+            for s in body {
+                walk_nameref(s, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn count_assigns(
@@ -823,6 +977,42 @@ mod tests {
 
     fn expr_stmt(e: IrExpr) -> IrStmt {
         IrStmt::Expr(e)
+    }
+
+    fn call_stmt(func: &str, args: Vec<IrExpr>) -> IrStmt {
+        IrStmt::Expr(IrExpr::Call { func: func.to_string(), args })
+    }
+
+    fn declare_n(args: Vec<IrExpr>) -> IrStmt {
+        call_stmt("exec", args)
+    }
+
+    /// `declare -n ref=target; ref=two; echo "$target"` — the alias write IS a
+    /// write to `target`, so the read must not fold to the seed `one`.
+    #[test]
+    fn nameref_write_keeps_its_target_unfolded() {
+        let mut stmts = vec![
+            assign("target", str_lit("one")),
+            declare_n(vec![str_lit("declare"), str_lit("-n"), str_lit("ref=target")]),
+            assign("ref", str_lit("two")),
+            expr_stmt(getvar("target")),
+        ];
+        assert!(!transform(&mut stmts));
+        assert_eq!(stmts[3], expr_stmt(getvar("target")));
+    }
+
+    /// A nameref whose target is computed can reach ANY name, so the whole
+    /// fold bails rather than guessing (`declare -n ref=$which`).
+    #[test]
+    fn computed_nameref_target_bails_the_fold() {
+        let mut stmts = vec![
+            assign("which", str_lit("dyn")),
+            assign("dyn", str_lit("one")),
+            declare_n(vec![str_lit("declare"), str_lit("-n"), getvar("which")]),
+            expr_stmt(getvar("dyn")),
+        ];
+        assert!(!transform(&mut stmts));
+        assert_eq!(stmts[3], expr_stmt(getvar("dyn")));
     }
 
     /// `x=5; echo $x` → the read folds to the literal.
