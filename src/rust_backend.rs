@@ -13137,6 +13137,14 @@ impl Render {
                     self.add_helper("split_ifs");
                     format!("__sh_split_ifs(&{c}, \" \\t\\n\")")
                 }
+                // A GLOB word is MANY arguments, like a `split` word list:
+                // expanding it here is what keeps the raw
+                // `\u{1}SH2GLOB\u{1}` marker out of the program
+                // (`printf '%s\n' *.txt`).
+                IrExpr::Str(s, _) if s.starts_with(GLOB_SENTINEL) => {
+                    self.add_helper("glob");
+                    format!("__sh_glob({})", Self::rust_str(&s[GLOB_SENTINEL.len()..]))
+                }
                 w => format!("vec![{}.into()]", self.expr_str(w)),
             })
             .collect();
@@ -26293,6 +26301,25 @@ mod text_pass_regression {
             out.lines()
                 .any(|l| l.contains("let tmp = format!(") && l.trim_end().ends_with(';')),
             "the `tmp` binding is not a complete statement of its own:\n{out}"
+        );
+    }
+
+    /// `printf '%s\n' *.txt` — a glob in a BUILTIN argument is many words,
+    /// like a split list: the raw `\u{1}SH2GLOB\u{1}` marker must never reach
+    /// the program (it used to be printed verbatim).
+    #[test]
+    fn a_glob_builtin_argument_never_ships_the_marker() {
+        let src = "printf '%s\\n' *.txt\n";
+        let commands = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&commands);
+        let out = crate::rust_backend::shir_to_rust(&prog);
+        assert!(
+            !out.contains("SH2GLOB"),
+            "the glob marker reached the program:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_glob("),
+            "the glob argument was not expanded:\n{out}"
         );
     }
 }
