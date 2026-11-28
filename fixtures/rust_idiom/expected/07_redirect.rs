@@ -33,13 +33,11 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     print!("{s}");
 }
 
-type Word = std::borrow::Cow<'static, str>;
-
 fn main() {
     {
         let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File::create("out.txt").or_else(|_| std::fs::File::open("/dev/null")).ok());
-        __sh_print_words::<Word>(&[&[format!("{}\n", "a b").into()]], false);
+        __sh_print_words(&[&["a b\n"]], false);
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __oldout);
     }
     __sh_print_words(&[&["done"]], true);

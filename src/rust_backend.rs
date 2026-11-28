@@ -2489,73 +2489,82 @@ enum PrintfFallback {
     /// not a Rust string literal — the format is built at run time
     NotLiteral,
     /// a conversion or flag the specializer does not model exactly
-    /// (`%d`, `%i`, `%u`, `%c`, `%q`, widths, precision, `*`)
+    /// (`%u`, `%o`, `%x`, `%c`, `%q`, floats, widths, precision, `*`).
+    /// `%s`, `%d`/`%i` and `%%` ARE modelled; arity is not a refusal (bash
+    /// repeats the format for extra arguments and pads the last pass).
     Unsupported,
     /// `%b` re-expands backslash escapes from the ARGUMENT at run time
     BackslashB,
-    /// the number of arguments does not match the number of `%s` slots
-    Arity,
+}
+
+/// One piece of a decomposed literal printf format.
+#[derive(Debug, PartialEq, Eq)]
+enum PrintfSeg {
+    /// literal text, kept RAW (the `format!` template doubles its braces
+    /// when it is built, the exact-output path does not)
+    Lit(String),
+    /// `%s` — the argument's text verbatim (bash neither pads nor quotes it)
+    Str,
+    /// `%d` / `%i` — the argument through bash's integer parse
+    Int,
 }
 
 /// The decompose-at-render-time plan for one literal printf format.
 #[derive(Debug, PartialEq, Eq)]
 struct PrintfPlan {
-    /// the `format!` template (`{`/`}` doubled, `%s` → `{}`)
-    fmt_src: String,
-    /// the exact output when the format takes no arguments
-    text: String,
-    /// how many arguments the format consumes (`%s` slots)
-    args: usize,
+    /// literal text and conversion slots, in emission order
+    segs: Vec<PrintfSeg>,
+    /// how many arguments ONE pass over the format consumes
+    slots: usize,
 }
 
 /// DECIDE, don't spot-fix: what a literal printf format decomposes into,
 /// or why it cannot. Only what is provably identical to the interpreter is
-/// accepted — the literal text, `%%` and `%s` (bash pads, truncates and
-/// quotes neither), with `%s` → `{}` and the format's own backslash and
-/// brace handling done here. Everything else returns a reason and the call
-/// site keeps `__sh_printf`.
+/// accepted — the literal text, `%%`, `%s` (bash pads, truncates and quotes
+/// neither) and `%d`/`%i` (the interpreter's own `__sh_atoi`), with the
+/// format's backslash and brace handling done here. Everything else returns
+/// a reason and the call site keeps `__sh_printf`.
 fn classify_printf_format(fmt: &str) -> Result<PrintfPlan, PrintfFallback> {
-    let mut fmt_src = String::new();
-    let mut text = String::new();
-    let mut args = 0usize;
+    let mut segs: Vec<PrintfSeg> = Vec::new();
+    let mut lit = String::new();
+    let mut slots = 0usize;
     let mut it = fmt.chars().peekable();
     while let Some(c) = it.next() {
         if c != '%' {
-            text.push(c);
-            match c {
-                // a literal brace is not a format specifier: double it
-                '{' => fmt_src.push_str("{{"),
-                '}' => fmt_src.push_str("}}"),
-                _ => fmt_src.push(c),
-            }
+            lit.push(c);
             continue;
         }
         match it.next().ok_or(PrintfFallback::Unsupported)? {
-            '%' => {
-                text.push('%');
-                fmt_src.push('%');
-            }
-            's' => {
-                args += 1;
-                fmt_src.push_str("{}");
+            '%' => lit.push('%'),
+            conv @ ('s' | 'd' | 'i') => {
+                if !lit.is_empty() {
+                    segs.push(PrintfSeg::Lit(std::mem::take(&mut lit)));
+                }
+                segs.push(if conv == 's' { PrintfSeg::Str } else { PrintfSeg::Int });
+                slots += 1;
             }
             'b' => return Err(PrintfFallback::BackslashB),
             _ => return Err(PrintfFallback::Unsupported),
         }
     }
-    Ok(PrintfPlan { fmt_src, text, args })
+    if !lit.is_empty() {
+        segs.push(PrintfSeg::Lit(lit));
+    }
+    Ok(PrintfPlan { segs, slots })
 }
 
 /// Constant-argument specialization: `__sh_printf("<literal fmt>", &[…])`
-/// whose format needs nothing but text, `%s` and `%%` becomes a `format!`
-/// at the call site.
+/// whose format needs nothing but text, `%s`, `%d`/`%i` and `%%` becomes a
+/// `format!` at the call site — or a plain string literal when the
+/// arguments are literals too.
 ///
 /// That is what retires the ~260-line `__sh_printf` interpreter: a program
 /// that only ever formats a literal template (`printf '%s\n' "$x"`) never
 /// needs the interpreter, and `prune_unused_helpers` then drops it together
-/// with its `atoi`/`atou`/`atof`/`printf_b`/`q_printf` dependencies. The
-/// interpreter stays for computed formats and for the conversions this does
-/// not model (`%d`, widths, `%b`, `%q`, `%c`).
+/// with its `atou`/`atof`/`printf_b`/`q_printf` dependencies (a `%d` keeps
+/// only `__sh_atoi`, the same parse the interpreter does). The interpreter
+/// stays for formats that are genuinely computed at run time, and for the
+/// conversions this does not model (widths/flags, `%b`, `%q`, `%c`, floats).
 /// Returns the rewritten text and how many call sites it specialized.
 fn specialize_literal_printf(t: &str) -> (String, usize) {
     let mut out = String::new();
@@ -2591,46 +2600,203 @@ fn literal_printf_replacement(inner: &str) -> Option<String> {
     }
     let fmt_lit = &inner[ranges[0].0..ranges[0].1];
     let fmt = printf_unescape(&parse_rust_str_lit(fmt_lit)?)?;
-    // The classification IS the rule: text, `%%` and `%s` decompose
-    // exactly; anything else keeps the interpreter.
+    // The classification IS the rule: text, `%%`, `%s` and `%d`/`%i`
+    // decompose exactly; anything else keeps the interpreter.
     let plan = classify_printf_format(&fmt).ok()?;
-    // A format with no `%s` slot prints its literal text once — but bash
-    // RE-APPLIES the format for each argument group, so a call that passes
-    // arguments is not a single string (`&[]` is an empty list, not an
-    // argument).
-    if plan.args == 0 {
-        let no_args = ranges.len() == 1
-            || matches!(
-                inner[ranges[1].0..ranges[1].1].trim(),
-                "&[]" | "[]" | "&vec![]" | "vec![]"
-            );
-        return if no_args {
-            Some(format!("{}.to_string()", rust_str_lit(&plan.text)))
+    let args: Vec<String> = if ranges.len() == 2 {
+        let args_src = inner[ranges[1].0..ranges[1].1].trim();
+        // Only a literal ARGUMENT LIST decomposes. A word list handed to
+        // the site whole (`&__sh_cat(&[…])` — an unquoted `$words` that
+        // bash expands into several arguments) is a Vec, not one `%s`
+        // value: the interpreter flattens it and re-applies the format per
+        // element, which `format!` cannot express. Refuse; don't guess.
+        let list = args_src
+            .strip_prefix("&vec![")
+            .and_then(|r| r.strip_suffix(']'))
+            .or_else(|| {
+                args_src
+                    .strip_prefix('&')
+                    .and_then(|r| r.strip_prefix('['))
+                    .and_then(|r| r.strip_suffix(']'))
+            })?;
+        if list.trim().is_empty() {
+            Vec::new()
         } else {
-            None
+            top_comma_ranges(list)
+                .into_iter()
+                .map(|r| printf_arg_expr(&list[r.0..r.1]))
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    // A format with no conversion slot prints its text ONCE — bash ignores
+    // extra arguments there (`printf 'hi\n' a b` prints `hi`).
+    // Fully-literal arguments make the whole call a string constant; a
+    // format that consumes MORE than the call passes pads the last pass
+    // with empties, exactly like bash.
+    if let Some(text) = exact_printf_text(&plan, &args) {
+        return Some(format!("{}.to_string()", rust_str_lit(&text)));
+    }
+    printf_format_call(&plan, &args)
+}
+
+/// How many times bash applies the format for this argument list: once when
+/// there is nothing to consume, otherwise ceil(args / slots).
+fn printf_passes(plan: &PrintfPlan, nargs: usize) -> usize {
+    if plan.slots == 0 || nargs == 0 {
+        1
+    } else {
+        nargs.div_ceil(plan.slots)
+    }
+}
+
+/// The exact string a fully-literal call prints, or `None` when any argument
+/// is not a literal this renderer can evaluate without guessing.
+fn exact_printf_text(plan: &PrintfPlan, args: &[String]) -> Option<String> {
+    let passes = printf_passes(plan, args.len());
+    let mut out = String::new();
+    let mut ai = 0usize;
+    for _ in 0..passes {
+        for seg in &plan.segs {
+            match seg {
+                PrintfSeg::Lit(t) => out.push_str(t),
+                PrintfSeg::Str => {
+                    if let Some(a) = args.get(ai) {
+                        out.push_str(&printf_str_lit(a)?);
+                    }
+                    ai += 1;
+                }
+                PrintfSeg::Int => {
+                    let v = match args.get(ai) {
+                        Some(a) => printf_int_lit(a)?,
+                        None => 0,
+                    };
+                    out.push_str(&v.to_string());
+                    ai += 1;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The argument expression with the word-list coercions peeled off
+/// (`"x".to_string().into()` is the literal `"x"`) and one fully enclosing
+/// parenthesis pair removed. Both the literal check and the `format!`
+/// argument want the value, not the wrapper — and a surviving
+/// `"lit".to_string()` is exactly what clippy's `unnecessary_to_owned` fails
+/// on in the generated program.
+fn printf_arg_expr(a: &str) -> String {
+    let mut t = a.trim().to_string();
+    loop {
+        let mut changed = false;
+        // `.into()` is always the word-list coercion, so it always goes
+        // (it leaves the value's type alone). `.to_string()` goes only on a
+        // string literal: on a numeric local it IS the `&str` conversion
+        // `__sh_atoi` needs, and clippy only asked about the literal form.
+        let stripped = match t.strip_suffix(".into()") {
+            Some(r) => Some(r.trim().to_string()),
+            None => match t.strip_suffix(".to_string()") {
+                Some(r) if parse_rust_str_lit(r.trim()).is_some() => {
+                    Some(r.trim().to_string())
+                }
+                _ => None,
+            },
         };
+        if let Some(stripped) = stripped {
+            t = stripped;
+            changed = true;
+        }
+        if t.starts_with('(')
+            && t.ends_with(')')
+            && scan_matching(&t, 0) == Some(t.len() - 1)
+        {
+            t = t[1..t.len() - 1].trim().to_string();
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
     }
-    // `%s` with no argument: the interpreter pads with empties
-    if ranges.len() == 1 {
+    t
+}
+
+/// The text a literal argument prints for `%s` (its unescaped value), or
+/// `None` when the argument is not a plain string literal.
+fn printf_str_lit(arg: &str) -> Option<String> {
+    printf_unescape(&parse_rust_str_lit(arg.trim())?)
+}
+
+/// The integer `%d` prints for a literal argument, or `None` when the
+/// literal is not a canonical decimal (`42`, `-7`, `0`). bash's `%d` parses
+/// base 0 (`010` is 8, `0x10` is 16) and truncates floats, so those shapes
+/// stay on the interpreter rather than freeze a guess here.
+fn printf_int_lit(arg: &str) -> Option<i64> {
+    let t = printf_str_lit(arg)?;
+    let t = t.trim();
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let args_src = inner[ranges[1].0..ranges[1].1].trim();
-    let args = args_src
-        .strip_prefix("&vec![")
-        .and_then(|r| r.strip_suffix(']'))
-        .or_else(|| args_src.strip_prefix('&').and_then(|r| r.strip_prefix('[')).and_then(|r| r.strip_suffix(']')))?;
-    if args.trim().is_empty() {
+    // `010` is octal to bash's `%d`, and the interpreter's `__sh_atoi`
+    // reads it as decimal: neither is this pass's value to settle.
+    if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }
-    let arg_ranges = top_comma_ranges(args);
-    if arg_ranges.len() != plan.args {
-        return None;
+    t.parse().ok()
+}
+
+/// A raw format fragment written as a `format!` template (a literal brace is
+/// not a specifier, so it is doubled).
+fn printf_format_lit(raw: &str) -> String {
+    let mut s = String::new();
+    for c in raw.chars() {
+        match c {
+            '{' => s.push_str("{{"),
+            '}' => s.push_str("}}"),
+            _ => s.push(c),
+        }
     }
-    // the format template is the classified one (braces doubled, `%s` → `{}`)
-    let mut out = format!("format!({}", rust_str_lit(&plan.fmt_src));
-    for r in &arg_ranges {
+    s
+}
+
+/// The `format!` call for a literal format whose arguments are not all
+/// literals: the template is replayed once per bash pass, `%d` reads through
+/// the same `__sh_atoi` the interpreter uses, and a slot bash would pad
+/// (`printf '%d %d' 1`) is the empty string / zero.
+fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
+    let passes = printf_passes(plan, args.len());
+    let mut fmt_src = String::new();
+    let mut exprs: Vec<String> = Vec::new();
+    let mut ai = 0usize;
+    for _ in 0..passes {
+        for seg in &plan.segs {
+            match seg {
+                PrintfSeg::Lit(t) => fmt_src.push_str(&printf_format_lit(t)),
+                PrintfSeg::Str => {
+                    fmt_src.push_str("{}");
+                    match args.get(ai) {
+                        Some(a) => exprs.push(a.clone()),
+                        None => exprs.push("\"\"".to_string()),
+                    }
+                    ai += 1;
+                }
+                PrintfSeg::Int => {
+                    fmt_src.push_str("{}");
+                    match args.get(ai) {
+                        Some(a) => exprs.push(format!("__sh_atoi(&{a})")),
+                        None => exprs.push("0".to_string()),
+                    }
+                    ai += 1;
+                }
+            }
+        }
+    }
+    let mut out = format!("format!({}", rust_str_lit(&fmt_src));
+    for e in &exprs {
         out.push_str(", ");
-        out.push_str(strip_word_coercion(args[r.0..r.1].trim()));
+        out.push_str(e);
     }
     out.push(')');
     Some(out)
@@ -3317,6 +3483,83 @@ fn drop_esc_arg(t: &str) -> String {
     }
     out.push_str(&t[i..]);
     out
+}
+
+/// Drop the `nl: bool` parameter when every call site passes the same
+/// literal — a mode argument that is constant in the whole program belongs
+/// in the render-time decomposition, not in shipped code.
+///
+/// Conservative by construction: it needs the two-argument helper definition
+/// in the text (a program whose prints were all inlined has nothing to
+/// rewrite, and the `echo -e` variant carries `esc` after `nl`, so it is
+/// left alone), and it refuses as soon as one call site passes anything but
+/// `true`/`false` or two sites disagree.
+fn drop_constant_nl_arg(t: &str) -> String {
+    const DEF: &str = "fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {";
+    const BODY: &str = "    if nl { s.push('\\n'); }";
+    const NEEDLE: &str = "__sh_print_words";
+    if !t.contains(DEF) {
+        return t.to_string();
+    }
+    let mut values: Vec<bool> = Vec::new();
+    let mut calls: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while let Some(p) = t[i..].find(NEEDLE) {
+        let at = i + p;
+        i = at + NEEDLE.len();
+        // the definition itself, and any `fn`-prefixed mention
+        if t[..at].ends_with("fn ") {
+            continue;
+        }
+        let mut j = at + NEEDLE.len();
+        // `__sh_print_words::<Word>(` — the turbofish is optional
+        if t[j..].starts_with("::<") {
+            match t[j..].find('>') {
+                Some(k) => j += k + 1,
+                None => break,
+            }
+        }
+        if !t[j..].starts_with('(') {
+            continue;
+        }
+        let Some(close) = scan_matching(t, j) else {
+            break;
+        };
+        let inner = &t[j + 1..close];
+        let ranges = top_comma_ranges(inner);
+        let Some(last) = ranges.last() else {
+            return t.to_string();
+        };
+        let v = match inner[last.0..last.1].trim() {
+            "true" => true,
+            "false" => false,
+            _ => return t.to_string(),
+        };
+        values.push(v);
+        calls.push((j, close));
+        i = close + 1;
+    }
+    if calls.is_empty() || values.iter().any(|v| *v != values[0]) {
+        return t.to_string();
+    }
+    let on = values[0];
+    // call sites first, last to first: the spans are byte offsets into `t`
+    let mut out = t.to_string();
+    for (open, close) in calls.iter().rev() {
+        let inner = out[open + 1..*close].to_string();
+        let ranges = top_comma_ranges(&inner);
+        let Some(last) = ranges.last() else {
+            continue;
+        };
+        let kept = inner[..last.0].trim_end().trim_end_matches(',').to_string();
+        out.replace_range(open + 1..*close, &kept);
+    }
+    out = out.replace(DEF, "fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {");
+    if on {
+        out.replace(BODY, "    s.push('\\n');")
+    } else {
+        out.replace(&format!("{BODY}\n"), "")
+    }
 }
 
 fn idiom_peephole(text: &str, promoted_locals: &[String]) -> String {
@@ -4792,6 +5035,11 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     } else {
         text
     };
+    // Program-wide constant mode argument: when every `__sh_print_words`
+    // call passes the same literal `nl`, the newline is a render-time
+    // constant, not a runtime parameter — bake it and drop the argument. A
+    // program that mixes `echo` and `echo -n` keeps the parameter.
+    let text = drop_constant_nl_arg(&text);
     let text = prune_unused_helpers(text);
     let text = prune_unused_statics(text);
     // The statics/helpers above may have been the only `Ordering` users; an
@@ -22818,20 +23066,46 @@ mod tests {
             literal_printf_replacement("\"100%%\", &[]").as_deref(),
             Some("\"100%\".to_string()")
         );
+        // `%d` uses the interpreter's own parse, so a run-time argument
+        // reads through __sh_atoi and the site still needs no interpreter
+        assert_eq!(
+            literal_printf_replacement("\"%d\", &[vec![\"1\".into()]]").as_deref(),
+            Some("format!(\"{}\", __sh_atoi(&vec![\"1\".into()]))")
+        );
+        // a canonical decimal literal folds the whole call
+        assert_eq!(
+            literal_printf_replacement("\"n=%d\", &[\"42\".into()]").as_deref(),
+            Some("\"n=42\".to_string()")
+        );
+        // bash parses `%d` base 0: `010` is octal, so it is NOT folded to 10
+        let octal = literal_printf_replacement("\"%d\", &[\"010\".into()]").unwrap();
+        assert!(octal.contains("__sh_atoi(&\"010\")"), "{octal}");
+        // a format shorter than the arguments is re-applied per group
+        assert_eq!(
+            literal_printf_replacement("\"<%s>\", &[\"x\", \"y\", \"z\"]").as_deref(),
+            Some("\"<x><y><z>\".to_string()")
+        );
+        // a format longer than the arguments pads the last pass (bash: 0/"" )
+        assert_eq!(
+            literal_printf_replacement("\"%d/%d\", &[\"7\"]").as_deref(),
+            Some("\"7/0\".to_string()")
+        );
+        // the empty-argument cases are exact, not refusals
+        assert_eq!(
+            literal_printf_replacement("\"%s\", &[]").as_deref(),
+            Some("\"\".to_string()")
+        );
+        assert_eq!(
+            literal_printf_replacement("\"%s\", &[\"a\", \"b\"]").as_deref(),
+            Some("\"ab\".to_string()")
+        );
         // everything else keeps the interpreter
-        assert_eq!(literal_printf_replacement("\"%d\", &[vec![\"1\".into()]]"), None);
         assert_eq!(literal_printf_replacement("\"%b\", &[vec![\"x\".into()]]"), None);
         assert_eq!(literal_printf_replacement("\"%5s\", &[vec![\"x\".into()]]"), None);
-        // `%s` with no argument, or with the wrong number of arguments
-        assert_eq!(literal_printf_replacement("\"%s\", &[]"), None);
+        // a no-slot format prints once, extra arguments ignored
         assert_eq!(
-            literal_printf_replacement("\"%s\", &[vec![\"a\".into()], vec![\"b\".into()]]"),
-            None
-        );
-        // a no-slot format WITH arguments is re-applied per argument group
-        assert_eq!(
-            literal_printf_replacement("\"x\", &[vec![\"a\".into()]]"),
-            None
+            literal_printf_replacement("\"x\", &[\"a\".into()]").as_deref(),
+            Some("\"x\".to_string()")
         );
         // a computed format is never a literal
         assert_eq!(literal_printf_replacement("&fmt, &[]"), None);
@@ -22867,13 +23141,67 @@ mod tests {
     }
 
     #[test]
+    fn constant_nl_argument_is_dropped_or_kept() {
+        let def = "fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {\n    let mut s = String::new();\n    if nl { s.push('\\n'); }\n}\n";
+        // every call passes `true`: the parameter is a render-time constant
+        let t = format!(
+            "{def}fn main() {{\n    __sh_print_words(&[&[\"a\"]], true);\n    __sh_print_words::<Word>(&[&[w]], true);\n}}\n"
+        );
+        let out = drop_constant_nl_arg(&t);
+        assert!(out.contains("(ws: &[&[W]]) {"), "{out}");
+        assert!(out.contains("    s.push('\\n');"), "{out}");
+        assert!(!out.contains("if nl"), "{out}");
+        assert!(!out.contains(", true)"), "{out}");
+        // every call passes `false`: the branch is gone entirely
+        let t = format!("{def}fn main() {{\n    __sh_print_words(&[&[\"a\"]], false);\n}}\n");
+        let out = drop_constant_nl_arg(&t);
+        assert!(!out.contains("if nl") && !out.contains(", false)"), "{out}");
+        // a mixed program is genuinely per-call: nothing changes
+        let t = format!(
+            "{def}fn main() {{\n    __sh_print_words(&[&[\"a\"]], false);\n    __sh_print_words(&[&[\"b\"]], true);\n}}\n"
+        );
+        assert_eq!(drop_constant_nl_arg(&t), t);
+        // no helper in the text (all prints inlined): nothing to do
+        let t = "fn main() { println!(\"hi\"); }\n";
+        assert_eq!(drop_constant_nl_arg(t), t);
+    }
+
+    #[test]
     fn printf_classification_names_the_fallback() {
-        assert_eq!(classify_printf_format("a%s\n").unwrap().args, 1);
-        assert_eq!(classify_printf_format("100%%\n").unwrap().args, 0);
+        let plan = classify_printf_format("a%s\n").unwrap();
+        assert_eq!(plan.slots, 1);
+        assert_eq!(
+            plan.segs,
+            vec![
+                PrintfSeg::Lit("a".to_string()),
+                PrintfSeg::Str,
+                PrintfSeg::Lit("\n".to_string()),
+            ]
+        );
+        assert_eq!(classify_printf_format("100%%\n").unwrap().slots, 0);
         // a single `%` before a conversion is an invalid directive in bash
         assert_eq!(classify_printf_format("100%\n"), Err(PrintfFallback::Unsupported));
-        assert_eq!(classify_printf_format("{a}%s").unwrap().fmt_src, "{{a}}{}");
-        assert_eq!(classify_printf_format("%d"), Err(PrintfFallback::Unsupported));
+        // a literal brace is not a specifier — the template doubles it, the
+        // exact-output path does not
+        assert_eq!(printf_format_lit("{a}"), "{{a}}");
+        assert_eq!(
+            classify_printf_format("{a}%s").unwrap().segs[0],
+            PrintfSeg::Lit("{a}".to_string())
+        );
+        // `%d`/`%i` ARE modelled (through the interpreter's own __sh_atoi)
+        let d = classify_printf_format("n=%d/%i").unwrap();
+        assert_eq!(d.slots, 2);
+        assert_eq!(
+            d.segs,
+            vec![
+                PrintfSeg::Lit("n=".to_string()),
+                PrintfSeg::Int,
+                PrintfSeg::Lit("/".to_string()),
+                PrintfSeg::Int,
+            ]
+        );
+        assert_eq!(classify_printf_format("%u"), Err(PrintfFallback::Unsupported));
+        assert_eq!(classify_printf_format("%5d"), Err(PrintfFallback::Unsupported));
         assert_eq!(classify_printf_format("%b"), Err(PrintfFallback::BackslashB));
     }
 
@@ -23812,11 +24140,10 @@ mod tests {
         assert!(out.contains("__SH_OUTFILE_TL"), "{out}");
         assert!(out.contains("let mut used = false"), "{out}");
         // a literal word vector is a borrowed static slice: no `Vec`, no
-        // `String`, no `.into()` tag
-        assert!(
-            out.contains("__sh_print_words(&[&[\"hi\"]], true)"),
-            "{out}"
-        );
+        // `String`, no `.into()` tag. Every site in this program asks for a
+        // newline, so `nl` is a render-time constant — baked, not passed.
+        assert!(out.contains("__sh_print_words(&[&[\"hi\"]])"), "{out}");
+        assert!(!out.contains("nl: bool"), "{out}");
     }
 
     #[test]

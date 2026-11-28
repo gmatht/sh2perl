@@ -13,7 +13,7 @@ static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
-fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
@@ -31,7 +31,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
             s.push_str(x.as_ref());
         }
     }
-    if nl { s.push('\n'); }
+    s.push('\n');
     let mut used = false;
     __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
@@ -260,7 +260,7 @@ fn main() {
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
     let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     __sh_v_set_i("n", __sh_add(__sh_v_i("n"), 1));
-    __sh_print_words::<Word>(&[&[__sh_v_i("n").to_string().into()]], true);
+    __sh_print_words::<Word>(&[&[__sh_v_i("n").to_string().into()]]);
     __SH_RC.store(0, Ordering::SeqCst);
     *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
     let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
@@ -270,5 +270,5 @@ fn main() {
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
-    __sh_print_words::<Word>(&[&[format!("{out} 0").into()]], true);
+    __sh_print_words::<Word>(&[&[format!("{out} 0").into()]]);
 }

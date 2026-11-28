@@ -10,7 +10,7 @@ static __SH_PIPESTATUS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
@@ -28,7 +28,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
             s.push_str(x.as_ref());
         }
     }
-    if nl { s.push('\n'); }
+    s.push('\n');
     let mut used = false;
     __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
@@ -151,5 +151,5 @@ fn main() {
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
-    __sh_print_words::<Word>(&[&[format!("count={files}").into()]], true);
+    __sh_print_words::<Word>(&[&[format!("count={files}").into()]]);
 }

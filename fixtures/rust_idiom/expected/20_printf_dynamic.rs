@@ -98,7 +98,7 @@ fn __sh_atof(s: &str) -> f64 {
     s.trim().parse().unwrap_or(0.0)
 }
 
-fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
@@ -116,7 +116,6 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
             s.push_str(x.as_ref());
         }
     }
-    if nl { s.push('\n'); }
     let mut used = false;
     __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
@@ -240,5 +239,5 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
 
 fn main() {
     let fmt = format!("{}/{}\\n", "%s", "%s");
-    __sh_print_words::<Word>(&[&[__sh_printf(&fmt, &["a".into(), "b".into()]).into()]], false);
+    __sh_print_words::<Word>(&[&[__sh_printf(&fmt, &["a".into(), "b".into()]).into()]]);
 }

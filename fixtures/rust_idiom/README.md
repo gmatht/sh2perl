@@ -457,23 +457,36 @@ rustc flags as an unused assignment for the path that always writes first.
 ## printf: decomposing a literal format
 
 A `printf` call site is decided at **render** time. `classify_printf_format`
-(in `src/rust_backend.rs`) turns the format literal into
-`PrintfPlan { fmt_src, text, args }`, and `literal_printf_replacement`
-emits a `format!` at the call site only when the whole call is provably
-equivalent to the interpreter:
+(in `src/rust_backend.rs`) turns the format literal into a segment list —
+literal text, `%s` slots, `%d`/`%i` slots (`PrintfPlan { segs, slots }`) —
+and `literal_printf_replacement` emits a `format!` at the call site (or a
+plain string constant) only when the whole call is provably equivalent to
+the interpreter:
 
 - the format is a Rust string literal the renderer already produced (so the
   site's format is known statically, not built at run time);
 - its **escape conversions** happen at render time (`\n`, `\t`, `\\`,
   `\NNN` … — `printf_unescape`), `%%` becomes one literal `%`, and a literal
-  `{`/`}` is doubled in `fmt_src` — a brace is *not* a format specifier, and
-  an undoubled one would emit an invalid `format!` string;
-- every `%s` becomes one `{}`, and the number of `%s` slots equals the number
-  of arguments the site actually passes (bash pads, truncates and quotes
-  nothing for `%s`);
-- a format with no `%s` is only collapsed to a single string when the site
-  passes **no** arguments (`&[]` is an empty list, not an argument) — bash
-  re-applies a slotless format once per argument group.
+  `{`/`}` is doubled when the `format!` template is built — a brace is *not*
+  a format specifier, and an undoubled one would emit an invalid template;
+- every `%s` becomes one `{}` (bash pads, truncates and quotes nothing for
+  `%s`), and every `%d`/`%i` becomes `__sh_atoi(&arg)` — the parse the
+  interpreter itself runs, so the two agree by construction;
+- bash's **format re-application** is modelled, not refused: a format
+  shorter than the argument list is replayed once per argument group
+  (`printf '<%s>' x y z` prints `<x><y><z>`), and a format longer than it
+  pads the last pass (`%s` → `""`, `%d` → `0`), which is what bash prints; a
+  slotless format prints its text exactly once, extra arguments ignored;
+- the arguments arrive as a literal **list** (`&[…]`). A word list handed
+  to the site whole — an unquoted `$words`, which reaches the renderer as
+  `&__sh_cat(&[…])` — is a `Vec`, and bash expands it into several
+  arguments before re-applying the format; that shape keeps the interpreter
+  rather than pretending the vector is one `%s` value (`rust_fuzz` caught
+  exactly this as a compile failure on a generated program);
+- when **every argument is a literal** the whole call folds to one string
+  constant. A `%d` literal folds only when it is a canonical decimal: bash
+  parses base 0 (`010` is 8, `0x10` is 16) and truncates floats, so those
+  shapes stay on the interpreter rather than freeze a guess.
 
 Anything else FALLS BACK to `__sh_printf`, and the interpreter is then still
 emitted in that program. The reasons are named in `PrintfFallback`, so a
@@ -482,35 +495,52 @@ refusal is a decision the census can count, not a silent miss:
 | condition | `PrintfFallback` |
 |---|---|
 | the format is not a literal (a variable, an interpolation, a capture, anything computed) | `NotLiteral` |
-| a conversion or flag the specializer does not model exactly: `%d`/`%i`/`%u`/`%o`/`%x`/`%c`/`%q`, widths, precision, `*` (the argument's numeric/char conversion is the interpreter's job) | `Unsupported` |
+| a conversion or flag the specializer does not model exactly: `%u`/`%o`/`%x`/`%c`/`%q`, floats, widths, precision, `*` | `Unsupported` |
 | `%b` — backslash escapes come from the *argument* at run time, so they cannot be resolved at render time even for a literal format | `BackslashB` |
-| `\c` in the format — it truncates the output and drops everything after it | `StopOutput` |
-| arity mismatch: more/fewer arguments than `%s` slots (the interpreter pads with empties or repeats the format) | `Arity` |
 | an unparsable format (a lone `%` before a non-conversion) | `Unsupported` |
 
-When in doubt the site falls back; a wrong specialization is a semantic
-regression, so the accepted set stays narrow and the guard conservative.
-The fallback interpreter is kept whole (not deleted) precisely because these
-shapes still need it: `%d`/`%u`/`%c` conversions, `%b`'s run-time escape
-expansion, widths/precision/flags, `\c`, arity padding/repetition, and any
-format only known at run time. `__sh_printf`'s dependencies
+Arity is no longer a refusal: bash's repetition and padding are part of the
+model above. When in doubt the site still falls back — a wrong specialization
+is a semantic regression — so the accepted set stays narrow and the guard
+conservative. The fallback interpreter is kept whole (not deleted) precisely
+because these shapes still need it. `__sh_printf`'s dependencies
 (`__sh_atoi`, `__sh_atou`, `__sh_atof`, `__sh_printf_b`, `__sh_q_printf`)
-are pruned per program, so a program that never falls back carries none of
-them.
+are pruned per program: a program that never falls back carries none of them,
+and a `%d` site carries only `__sh_atoi`, which it calls directly.
+
+### Constant mode arguments, not runtime parameters
+
+The same render-time decomposition applies to a helper argument that is the
+same constant at **every** call site in the program:
+
+- `esc` — a program with no `echo -e` keeps no unescape arm: the third
+  argument and the `__sh_echo_esc` dependency are gone (`drop_esc_arg`).
+- `nl` — when every `__sh_print_words` call passes the same literal, the
+  newline is baked into the helper and the parameter dropped
+  (`drop_constant_nl_arg`): `19`, `03`, `14` and `22` ship
+  `fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]])` with `s.push('\n');` or
+  no newline at all. A program that mixes `echo` and `echo -n` (`07`) keeps
+  the parameter, because there the value is genuinely per-call. The pass
+  needs the helper definition (a program whose prints were all inlined has
+  nothing to rewrite) and refuses as soon as one call site disagrees or
+  passes something that is not a literal.
 
 ### Pinned by fixtures
 
-- `19_printf_literal.sh` — four literal sites (`'name=%s\n'`, `'%s-%s\t%s\n'`,
-  `'100%%\n'`, `'braces {a} and {b} stay literal\n'`). The emitted file has
-  **no** `__sh_printf` and no interpreter helper at all, and prints exactly
-  what bash prints.
+- `19_printf_literal.sh` — eight literal sites (`'name=%s\n'`,
+  `'%s-%s\t%s\n'`, `'100%%\n'`, literal braces, `'n=%d\n'` with a literal
+  and with a run-time argument, `'<%s>'` over three arguments, `'%d/%d\n'`
+  with one). The emitted file has **no** `__sh_printf`, no interpreter helper
+  and no `nl` parameter; the literal calls collapse to bare string constants
+  and the run-time `%d` reads `__sh_atoi(&i.to_string())`. It prints exactly
+  what bash prints, in a debug build and in `-O`.
 - `20_printf_dynamic.sh` — the format is assembled at run time
   (`fmt="$piece/$piece\n"`); the site must keep **and call** the
   interpreter, so an over-eager specialization fails the gate instead of
   silently changing output.
-- `07_redirect.sh` — one literal site inside a redirect. It no longer carries
-  the always-false `esc` bool: the helper is `fn __sh_print_words(ws, nl)`
-  and the call reads `__sh_print_words(&[…], false)`.
+- `07_redirect.sh` — a literal site inside a redirect, folded to the string
+  constant `"a b\n"`; because this program prints with and without a
+  newline, `nl` stays a real parameter there.
 
 ### Measured
 
@@ -520,25 +550,33 @@ the emitted file). From `cargo run --bin rust_fixtures`:
 
 | fixture | lines | pfx | pfi | pfl |
 |---|---|---|---|---|
-| 07_redirect | 46 | 1 | 0 | 0 |
-| 19_printf_literal | 43 | 4 | 0 | 0 |
-| 20_printf_dynamic | 244 | 0 | 1 | 110 |
-| 21_pipeline_interleave | 726 | 4 | 4 | 110 |
+| 07_redirect | 44 | 1 | 0 | 0 |
+| 19_printf_literal | 62 | 8 | 0 | 0 |
+| 20_printf_dynamic | 243 | 0 | 1 | 110 |
+| 21_pipeline_interleave | 523 | 8 | 0 | 0 |
 | the other 18 fixtures | — | 0 | 0 | 0 |
-| **TOTAL (22 fixtures)** | **3546** | **9** | **5** | **220** |
+| **TOTAL (22 fixtures)** | **3359** | **17** | **1** | **110** |
 
-Before/after, measured rather than remembered:
+Before/after over the same fixture sources (the previous renderer binary vs
+this one):
 
-| | before this pass (`e4fe8c187`) | after (fresh run) |
-|---|---|---|
-| census columns | none (the split was unmeasured) | `pfx` 5 / `pfi` 1 / `pfl` 114 |
-| fixtures calling `__sh_printf` | 0 of 18 (`git grep -c` over the expected files) | 1 of 20 (`20_printf_dynamic`) |
-| interpreter lines emitted, total | 0 measured — and reachable by any literal-format site that fell back, e.g. a slotless `printf '100%%\n'`, which used to keep the 114-line body | 114, all in `20` |
-| 07_redirect | 44 lines, `__sh_print_words(&[vec![…]], nl, esc)` called with `false, false` | 46 lines, `__sh_print_words(&[…], nl)` — a literal list is `&["…"]`, a runtime one borrows with `::<Word>(&[…])` |
-| 19_printf_literal | did not exist | 31 lines, 4 specialized, 0 interpreter lines |
+| fixture | lines | bytes | `__sh_printf(` |
+|---|---|---|---|
+| 19_printf_literal | 257 → 61 (−196) | 11,337 → 2,482 (−8,855) | 5 → 0 |
+| 21_pipeline_interleave | 725 → 522 (−203) | 33,750 → 24,782 (−8,968) | 5 → 0 |
+| 20_printf_dynamic | 243 → 242 (−1) | 10,515 → 10,470 (−45) | 2 → 2 |
+| 07_redirect | 45 → 43 (−2) | 2,013 → 1,938 (−75) | 0 → 0 |
+| 03_capture, 14_capture_pin | 154, 273 (unchanged) | −26, −32 | 0 → 0 |
+| 22_vars_store | 778 (unchanged) | 34,808 → 34,590 (−218) | 0 → 0 |
+| **all 22** | **3,739 → 3,337 (−402)** | — | — |
 
-The cost of keeping the interpreter is visible in the same table: `20` is
-235 lines to `19`'s 31, and 114 of those lines are the interpreter body.
+Census totals moved with it: `tos` (`.to_string()` calls) 85 → 83, `wvb`
+(borrowed word vectors) 62 → 66, and the clippy idiom count 5 → 4 (the
+`IDIOM_BASELINE` was lowered to 4 in the same change, so the ratchet holds
+the new number).
+
+The cost of keeping the interpreter is visible in the same table: `20` is 181
+lines longer than `19`, and 110 of those lines are the interpreter body.
 
 `rust_fuzz` renders literal formats of every class above (`%%`, a literal
 brace, `%d` with a numeric argument, and a format assembled at run time), so
@@ -766,7 +804,7 @@ same number.
 | `04_function` | user function with a parameter |
 | `05_array` | array in the ONE store (`Vec<Word>` payload; arrays are not promoted) |
 | `06_arith_i64` | integer arithmetic, pow helper |
-| `07_redirect` | redirect + a literal-`printf` site decomposed to `format!`: the emitted file calls no part of the 115-line `__sh_printf` interpreter |
+| `07_redirect` | redirect + a literal-`printf` site folded to the string constant `"a b\n"`: the emitted file calls no part of the 110-line `__sh_printf` interpreter, and keeps `nl` only because the program prints both ways |
 | `08_bigint` | `num_bigint` lowering for out-of-`i64` constants |
 | `09_regex_group`, `10_regex_alt` | best-effort `[[ =~ ]]` (see below) |
 | `11_promote` | promoted scalars: `let mut count = 0; count = __sh_add(count, 1);` (the compound operator would panic on overflow in a debug build) |
@@ -777,8 +815,8 @@ same number.
 | `16_while_loop` | a `while [ … ]` condition whose status write keeps a block expression |
 | `17_overflow` | **pins bash's 64-bit wrap**: add/multiply past the boundary, shifts masked to 63 bits, and a run-time-built `i64::MIN` negated, doubled, decremented, divided and moduloed by -1 — all through the wrapping helpers, so debug and `-O` both match bash (this was the `# debug-overflow:` divergence; it is a passing fixture now) |
 | `18_eval_poison` | **must stay in the store**: `eval` reaches `n` by text, so no promotion |
-| `19_printf_literal` | **pins the specialized path**: four literal formats (`%s`, `%%`, literal braces) render as `format!`, zero `__sh_printf` in the file |
-| `20_printf_dynamic` | **pins the fallback**: a format assembled at run time must keep *and call* the 115-line interpreter |
+| `19_printf_literal` | **pins the specialized path**: eight literal formats (`%s`, `%d`/`%i`, `%%`, literal braces, format repetition, last-pass padding) fold to string constants or `format!`; zero `__sh_printf` in the file and no `nl` parameter |
+| `20_printf_dynamic` | **pins the fallback**: a format assembled at run time must keep *and call* the 110-line interpreter |
 | `22_vars_store` | **pins the ONE store**: `export GREETING=…` then a later write, with the child (`bash -c`) seeing the new value; `readonly LIMIT=3` then `LIMIT=9` (refused with bash's `<prog>: line 15: LIMIT: readonly variable`, `$?`=1, value kept) and `unset LIMIT` (refused with `<prog>: line 17: unset: LIMIT: cannot unset: readonly variable`, `$?`=1) — this is the `# stderr-exact:` fixture, so stderr is diffed byte for byte too; `unset GREETING`; `n` written in `grow` and in main (dynamic scope) plus subshell isolation `( n=11; … )`; and the stored `n` read inside a pipeline `while` stage. Its second half pins the refusal *locations*: the same refused `LIMIT=…` inside a function body, an `if`, a `for`, a `while` and a subshell, and a refused `unset` inside each of those, each printing the OFFENDING statement's line and `$?`=1 after the compound — one refusal per body because bash aborts a body at a failed assignment |
 | `21_pipeline_interleave` | **pins the process/IO path**: pipelines spawned by the emitted program (`cat … \| tr … \| wc -l`, `printf … \| sort \| head`, a chain into `$()` and into a word), shell output interleaved with a child's inherited fd 1, and the one named `bash -c` fallback (a stage carrying a redirection) |
 

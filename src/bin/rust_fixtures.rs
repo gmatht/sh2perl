@@ -214,7 +214,7 @@ impl Idioms {
 /// `too_many_lines` stays because the length of an emitted FUNCTION is the
 /// length of the script it came from; the reason, and what it would take, is
 /// recorded once in `rust_backend::UNAVOIDABLE_PEDANTIC`.
-const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 5)];
+const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 4)];
 
 /// The PINNED census thresholds — the numbers the mission fixed, with the
 /// DIRECTION each one runs in. Checked here so prose cannot drift away from
