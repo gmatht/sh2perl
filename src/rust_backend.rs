@@ -4342,7 +4342,7 @@ fn collect_int_writes(
     assoc: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     /// The expression's value is a shell integer.
-    fn int_valued(e: &IrExpr) -> bool {
+    fn int_valued(e: &IrExpr, int_elems: &BTreeSet<String>) -> bool {
         match e {
             IrExpr::Arith(_) => true,
             // `cnt=$(( ${#a[@]} - 1 ))` arrives as SOURCE TEXT (the IR keeps
@@ -4359,6 +4359,12 @@ fn collect_int_writes(
                 // `$(( … ))` with an expansion inside arrives as the raw
                 // arithmetic text the renderer evaluates
                 "arith" => true,
+                // a read of an element of an INT array is an integer: the
+                // element home is `i64`, so `n=${a[i]}` belongs in one too
+                // (the set excludes any array with a text element write)
+                "arrayIndex" => {
+                    matches!(args.first(), Some(IrExpr::Str(n, _)) if int_elems.contains(n))
+                }
                 _ => false,
             },
             _ => false,
@@ -4369,6 +4375,13 @@ fn collect_int_writes(
         ints: BTreeMap<String, usize>,
         total: BTreeMap<String, usize>,
         bad: BTreeSet<String>,
+        /// arrays initialised by an all-integer literal list
+        elem_int: BTreeSet<String>,
+        /// arrays with a text element (a non-int init, an append, an
+        /// element write) — a read of THESE is not provably numeric
+        elem_text: BTreeSet<String>,
+        /// `elem_int - elem_text`, filled before the real walk
+        int_elems: BTreeSet<String>,
     }
     fn note(a: &mut Acc, name: &str, int: bool) {
         *a.total.entry(name.to_string()).or_insert(0) += 1;
@@ -4436,12 +4449,31 @@ fn collect_int_writes(
         for s in stmts {
             match s {
                 IrStmt::Assign { targets, expr, .. } => {
+                    if let IrExpr::Call { func, args } = expr {
+                        if func == "setArray" || func == "setArrayAppend" {
+                            if let Some(n) = str_arg(args, 0) {
+                                let all_int = func == "setArray"
+                                    && matches!(args.get(1), Some(IrExpr::Array(items))
+                                        if items.iter().all(|i| match i {
+                                            IrExpr::Int(_) => true,
+                                            IrExpr::Str(t, _) => t.trim().parse::<i64>().is_ok(),
+                                            _ => false,
+                                        }));
+                                if all_int {
+                                    a.elem_int.insert(n.to_string());
+                                } else {
+                                    a.elem_text.insert(n.to_string());
+                                }
+                            }
+                        }
+                    }
                     for t in targets {
                         if t.var.contains('[') || !t.indices.is_empty() {
                             let base = t.var.split('[').next().unwrap_or(&t.var);
                             a.bad.insert(base.to_string());
+                            a.elem_text.insert(base.to_string());
                         } else {
-                            note(a, &t.var, int_valued(expr));
+                            note(a, &t.var, int_valued(expr, &a.int_elems));
                         }
                     }
                     poison_expr(expr, a);
@@ -4493,7 +4525,16 @@ fn collect_int_writes(
             }
         }
     }
-    let mut acc = Acc::default();
+    // Phase 1: learn each array's ELEMENT home (no numeric verdicts yet).
+    let mut pre = Acc::default();
+    walk(&prog.stmts, &mut pre);
+    for sub in &prog.subs {
+        walk(&sub.body, &mut pre);
+    }
+    let int_elems: BTreeSet<String> =
+        pre.elem_int.difference(&pre.elem_text).cloned().collect();
+    // Phase 2: the real verdict, now able to type an element read.
+    let mut acc = Acc { int_elems, ..Acc::default() };
     walk(&prog.stmts, &mut acc);
     for sub in &prog.subs {
         walk(&sub.body, &mut acc);
@@ -7191,10 +7232,10 @@ impl Render {
                     );
                 }
                 return format!(
-                    "{{ let k = {key}; let n = {n}; \\
-                       let i = if k < 0 {{ n + k }} else {{ k }}; \\
-                       if i < 0 || i >= n {{ std::process::exit(1); }} \\
-                       {m}[i as usize].to_string() }}"
+                    "{{ let k = {key}; let n = {n}; \
+                       let i = if k < 0 {{ n + k }} else {{ k }}; \
+                       if i < 0 || i >= n {{ std::process::exit(1); }} \
+                       {m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}].to_string() }}"
                 );
             }
             // a compile-time key proven in range: Rust array indexing
@@ -7218,7 +7259,7 @@ impl Render {
                 "{{ let k = {key}; let n = {n}; \
                    let i = if k < 0 {{ n + k }} else {{ k }}; \
                    if i < 0 || i >= n {{ std::process::exit(1); }} \
-                   {m}[i as usize] }}"
+                   {m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}] }}"
             );
         }
         if self.is_int_array(var) {
@@ -7262,7 +7303,7 @@ impl Render {
                 "{{ let k = {key}; let n = {n}; \
                    let i = if k < 0 {{ n + k }} else {{ k }}; \
                    if i < 0 || i >= n {{ std::process::exit(1); }} \
-                   {m}[i as usize] }}"
+                   {m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}] }}"
             );
         }
         let m = self.tls(var);
@@ -7474,7 +7515,11 @@ impl Render {
             if self.is_num(name) {
                 self.read_num(name)
             } else if self.is_array(name) {
-                format!("{}.trim().parse::<i64>().unwrap_or(0)", self.array_elem(name, "0"))
+                if self.is_local_array(name) {
+                    self.local_array_elem_num(name, "0")
+                } else {
+                    format!("{}.trim().parse::<i64>().unwrap_or(0)", self.array_elem(name, "0"))
+                }
             } else {
                 self.read_num_of_str(name)
             }
@@ -7596,6 +7641,23 @@ impl Render {
                 // renders it as bare `a[1]`.
                 let k = self.expr_num(key);
                 self.array_index_num(var, &k)
+            }
+            // The same read through the CALL form (`n=${a[i]}`, whose key
+            // may be `$(( … ))` source text): an int-homed element must not
+            // be stringified just to be parsed back.
+            IrExpr::Call { func, args }
+                if func == "arrayIndex"
+                    && matches!(args.first(), Some(IrExpr::Str(n, _))
+                        if self.is_int_array(n) || self.is_local_array(n)) =>
+            {
+                let Some(name) = str_arg(args, 0) else { unreachable!() };
+                self.mark_written(name);
+                let key = match args.get(1) {
+                    Some(IrExpr::Str(k, _)) => self.key_num_expr(k),
+                    Some(k) => self.expr_num(k),
+                    None => "0".to_string(),
+                };
+                self.array_index_num(name, &key)
             }
             IrExpr::BinOp { lhs, op, rhs } => {
                 let (l, r) = (self.expr_num(lhs), self.expr_num(rhs));
@@ -10736,6 +10798,67 @@ impl Render {
         args.first().map(|a| self.expr_str(a)).unwrap_or_else(|| "String::new()".to_string())
     }
 
+    /// A LOCAL ARRAY element read as a String expression — IN PLACE.
+    ///
+    /// A const-length local array is a plain `let a = [..]`; the store never
+    /// holds its name, so the store accessor (`__sh_v_w_at`) reads an empty
+    /// element and leaves the binding unused (rustc: `unused_variables`).
+    /// This is the ONE place the accessor choice is made for a String
+    /// context; `array_index_strict` owns the `${name[key]}` form.
+    fn local_array_elem_str(&mut self, name: &str, key: &str) -> String {
+        let m = self.ident_base(name);
+        let n = self.const_len_arrays.get(name).copied().unwrap_or(0);
+        if let Some(k) = Self::const_int_of(key) {
+            let idx = if k < 0 { k + n as i64 } else { k };
+            if idx >= 0 && (idx as usize) < n {
+                return format!("{m}[{idx}].to_string()");
+            }
+        }
+        format!(
+            "{{ let k = {key}; let n = {n}; \
+               let i = if k < 0 {{ n + k }} else {{ k }}; \
+               if i < 0 || i >= n {{ std::process::exit(1); }} \
+               {m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}].to_string() }}"
+        )
+    }
+
+    /// The same read as an i64 — an int-homed local yields its element
+    /// directly (a `[i64; N]` element is `Copy`); a text local keeps the
+    /// parse of the element, which is user data, not a renderer round-trip.
+    fn local_array_elem_num(&mut self, name: &str, key: &str) -> String {
+        let m = self.ident_base(name);
+        let n = self.const_len_arrays.get(name).copied().unwrap_or(0);
+        let int_home = self.local_array_is_int(name);
+        let elem = |idx: &str, m: &str| {
+            if int_home {
+                format!("{m}[{idx}]")
+            } else {
+                format!("{m}[{idx}].trim().parse::<i64>().unwrap_or(0)")
+            }
+        };
+        if let Some(k) = Self::const_int_of(key) {
+            let idx = if k < 0 { k + n as i64 } else { k };
+            if idx >= 0 && (idx as usize) < n {
+                return elem(&idx.to_string(), &m);
+            }
+        }
+        if int_home {
+            format!(
+                "{{ let k = {key}; let n = {n}; \
+                   let i = if k < 0 {{ n + k }} else {{ k }}; \
+                   if i < 0 || i >= n {{ std::process::exit(1); }} \
+                   {m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}] }}"
+            )
+        } else {
+            format!(
+                "{{ let k = {key}; let n = {n}; \
+                   let i = if k < 0 {{ n + k }} else {{ k }}; \
+                   if i < 0 || i >= n {{ std::process::exit(1); }} \
+                   {m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}].trim().parse::<i64>().unwrap_or(0) }}"
+            )
+        }
+    }
+
     /// arrayIndex(var, key) — element read.
     fn array_index_str(&mut self, args: &[IrExpr]) -> String {
         let Some(name) = str_arg(args, 0) else {
@@ -10759,6 +10882,8 @@ impl Render {
             format!(
                 "__SH_PIPESTATUS.lock().unwrap().get({key} as usize).cloned().unwrap_or(0).to_string()"
             )
+        } else if self.is_local_array(name) {
+            self.local_array_elem_str(name, &key)
         } else {
             self.array_elem(name, &key)
         }
@@ -10847,6 +10972,11 @@ impl Render {
     fn slice_index_expr(&mut self, x: &IrExpr) -> String {
         if let Some(s) = str_arg(&[x.clone()], 0) {
             let k = s.trim();
+            // `${a[@]}` / `${a[*]}` — the whole array: the offset IS 0, not
+            // a number parsed back out of the sigil's own text.
+            if k == "@" || k == "*" {
+                return "0".to_string();
+            }
             if let Ok(n) = k.parse::<i64>() {
                 return n.to_string();
             }
@@ -12359,6 +12489,16 @@ impl Render {
                 let m = self.ident_base(name);
                 self.mark_written(name);
                 let mutkw = if self.local_array_mut.contains(name) { "let mut" } else { "let" };
+                if lits.is_empty() {
+                    // `a=()` — an EMPTY array has no element value to give
+                    // its element type, and `let a = [];` does not compile
+                    // (`type annotations needed`). A zero-length constant
+                    // array has no elements to observe, so it needs no
+                    // binding at all: `${#a[@]}` folds to 0 and `${a[@]}`
+                    // is empty. (An append leaves the const-length verdict,
+                    // so the store owns that case.)
+                    return;
+                }
                 self.emit(&format!("{mutkw} {m} = [{}];", lits.join(", ")));
                 return;
             }
@@ -12494,6 +12634,14 @@ impl Render {
             Some(IrExpr::Array(items)) => items.iter().map(|i| self.words_expr(i)).collect(),
             _ => vec![],
         };
+        if items.is_empty() {
+            // `a=()` — an empty word vector. `__sh_cat(&[])` returns
+            // `Vec<String>`, which does not fit the `Vec<Word>` store; an
+            // untyped `Vec::new()` adopts the sink's element type.
+            let stmt = self.write_arr(name, "Vec::new()");
+            self.emit(&stmt);
+            return;
+        }
         self.add_helper("cat");
         let stmt = self.write_arr(name, &format!("__sh_cat(&[{}])", items.join(", ")));
         self.emit(&stmt);
@@ -14132,6 +14280,16 @@ impl Render {
                                     self.mark_written(n);
                                     let m = self.ident_base(n);
                                     let mutkw = if self.local_array_mut.contains(n) { "let mut" } else { "let" };
+                                    // `a=()`: no element value to type the
+                                    // array from (`let a = [];` is E0282);
+                                    // the type is unobservable in a
+                                    // constant-length empty array.
+                                    if lits.is_empty() {
+                                        // a zero-length constant array has
+                                        // nothing to bind (see above)
+                                        self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+                                        return;
+                                    }
                                     self.emit(&format!("{mutkw} {m} = [{}];", lits.join(", ")));
                                     self.emit("__SH_RC.store(0, Ordering::SeqCst);");
                                     return;
@@ -14157,6 +14315,12 @@ impl Render {
                             .collect();
                         self.mark_written(&t.var);
                         let m = self.ident_base(&t.var);
+                        if lits.is_empty() {
+                            // a zero-length constant array has nothing to
+                            // bind (see array_call_stmt)
+                            self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+                            return;
+                        }
                         self.emit(&format!("let mut {m} = [{}];", lits.join(", ")));
                         self.emit("__SH_RC.store(0, Ordering::SeqCst);");
                         return;
@@ -20028,6 +20192,9 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                         self.pos += 1;
                     }
                     if self.render.declared(name) {
+                        if self.render.is_local_array(name) {
+                            return Some(self.render.local_array_elem_num(name, &k));
+                        }
                         let e = self.render.array_elem(name, &k);
                         return Some(format!("{e}.trim().parse::<i64>().unwrap_or(0)"));
                     }
@@ -25215,6 +25382,53 @@ mod tests {
         assert!(!out.contains("#[allow("), "{out}");
         assert!(out.contains("let plain = \"alpha\";"), "{out}");
         assert!(out.contains("__sh_v_set_s(\"t\""), "{out}");
+    }
+
+    #[test]
+    fn a_local_array_element_is_read_in_place_not_through_the_store() {
+        // A const-length local array is a plain `let a = [..]`; the store
+        // never holds the name. Reading it through `__sh_v_w_at` returned an
+        // empty element AND left the binding unused (rustc: unused_variables
+        // under -D warnings). ONE decision picks the accessor.
+        let out = render("a=(1 2 3)\ni=1\necho ${a[$i]}\n");
+        assert!(out.contains("a[{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }]"), "no in-place element read:\n{out}");
+        assert!(!out.contains("as usize"), "a local index cast clippy rejects:\n{out}");
+        assert!(!out.contains("__sh_v_w_at("), "store accessor for a local array:\n{out}");
+        assert!(!out.contains("__sh_env("), "index binding read from the environment:\n{out}");
+
+        // an index built from a length/arithmetic text is parsed at render
+        // time — never captured through a `bash -c`, never a text parse of
+        // the whole element
+        let out = render("a=(1 2 3)\ni=1\necho ${a[$(( $i + 1 ))]}\n");
+        assert!(out.contains("__sh_add(i.trim().parse::<i64>().unwrap_or(0), 1)"), "arith index:\n{out}");
+        assert!(!out.contains("__sh_capture_rc"), "runtime capture for an index:\n{out}");
+        assert!(!out.contains("__sh_v_w_at("), "store accessor for a local array:\n{out}");
+
+        // a runtime-key read keeps bash's negative-wrap/exit(1) guard, and
+        // the guard's line continuations are Rust continuations (a doubled
+        // backslash in the emitted text is a syntax error, not a subtlety)
+        let out = render("a=(1 2 3)\nfor k in 1 2; do echo ${a[$((k))]}; done\n");
+        assert!(out.contains("if i < 0 || i >= n { std::process::exit(1); }"), "guarded local read:\n{out}");
+        assert!(!out.contains("\\\n"), "literal backslash in the emitted code:\n{out}");
+
+        // an int-homed write of an element read is typed from the element,
+        // not stringified and parsed back
+        let out = render("a=(10 20 30)\ni=1\nn=${a[$(( $i + 1 ))]}\necho \"$n\"\n");
+        assert!(out.contains("let n: i64 = { let k = __sh_add(i.trim().parse::<i64>().unwrap_or(0), 1);"), "int home for an element read:\n{out}");
+        assert!(!out.contains("a[i as usize].to_string() }.trim()"), "element stringified for the parse:\n{out}");
+
+        // a zero-length constant array binds NOTHING (`let e = [];` is
+        // E0282 and a typed binding would be unused)
+        let out = render("e=()\necho \"${#e[@]}\"\n");
+        assert!(!out.contains("let e"), "binding for an empty array:\n{out}");
+        assert!(out.contains("0i64"), "empty length:\n{out}");
+
+        // `a=()` in a STORE program — an empty word vector typed by the
+        // sink, not the `Vec::<String>` that `__sh_cat(&[])` yields
+        let out = render("a=()\na+=(x)\necho ${a[0]}\n");
+        assert!(out.contains("__sh_v_set_w(\"a\", Vec::new())"), "untyped empty vec:\n{out}");
+        assert!(!out.contains("Vec::<String>::new()"), "String-typed empty word vec:\n{out}");
+        assert!(!out.contains("#[allow("), "the renderer may not silence a lint:\n{out}");
     }
 
     #[test]
