@@ -281,6 +281,20 @@ const LIT_TOS_MAX: usize = 7;
 /// `Vec<String>` per table where `&[&["done"]]` is the borrowed form the
 /// renderer emits. Must stay zero.
 const OWNED_TABLES_MAX: usize = 0;
+
+/// Emitted `fn __sh_printf` bodies and `__sh_printf(` call sites. A literal
+/// format is decomposed at render time, so a program whose every format is a
+/// literal ships neither; the interpreter survives only for a format that is
+/// genuinely computed at run time. Both counts are taken from emitted TEXT.
+const PRINTF_FN_MAX: usize = 1;
+const PRINTF_CALL_MAX: usize = 1;
+
+/// The ONLY fixture allowed to ship the interpreter, and it must: its format is
+/// assembled at run time (`piece='%s'; fmt="$piece/$piece\n"`). Every other
+/// fixture must have a zero emitted count, so a literal-format call routed back
+/// through the interpreter fails the run by name — and this fixture losing its
+/// interpreter fails too, which keeps the guard from going vacuous.
+const PRINTF_INTERPRETER_FIXTURES: &[&str] = &["20_printf_dynamic"];
 /// Re-pinned 66 -> 86 when the remaining poison fixtures landed
 /// (`30_promote_eval`, `31_promote_trap`, `32_promote_nameref`,
 /// `33_promote_read`). All four are ALL-STORE programs by construction — the
@@ -435,6 +449,13 @@ struct Census {
     /// `Vec<String>` per table instead of borrowing (`&[&["done"]]`). Must be
     /// zero: the borrowed form is what `borrow_word_vecs` emits.
     owned_tables: usize,
+    /// emitted `fn __sh_printf(` definitions — the format INTERPRETER body.
+    /// Counted from emitted TEXT, not from the renderer's own report, because
+    /// the claim being measured is "this program does not ship it".
+    printf_fn: usize,
+    /// emitted `__sh_printf(` CALL sites (the definition excluded): a program
+    /// with only literal formats must have none.
+    printf_call: usize,
 }
 
 impl Census {
@@ -451,6 +472,8 @@ impl Census {
             word_borrowed: count("&[&["),
             to_string: count(".to_string()"),
             lit_tos: count("\".to_string()"),
+            printf_fn: count("fn __sh_printf("),
+            printf_call: count("__sh_printf(") - count("fn __sh_printf("),
             owned_tables: code
                 .lines()
                 .filter(|l| l.contains("vec![") && l.contains("\".to_string()"))
@@ -477,6 +500,8 @@ impl Census {
         self.word_borrowed += o.word_borrowed;
         self.to_string += o.to_string;
         self.lit_tos += o.lit_tos;
+        self.printf_fn += o.printf_fn;
+        self.printf_call += o.printf_call;
         self.owned_tables += o.owned_tables;
         self.wrap += o.wrap;
     }
@@ -915,8 +940,8 @@ fn main() {
         std::process::exit(if failures == 0 { 0 } else { 1 });
     }
     println!(
-        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>6} {:>7}",
-        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
+        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
+        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "pfn", "pfc", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
     );
     let mut idiom_total = Idioms::default();
     let mut mirror_ok = 0usize;
@@ -977,6 +1002,25 @@ fn main() {
         // count — this is call traffic, not helper size).
         c.statics = code.matches("static __SHV_").count();
         c.stored = store_accesses(&code);
+        // The printf interpreter, asserted from emitted TEXT: a fixture whose
+        // formats are all literals must carry neither the definition nor a
+        // call, and the one fixture with a run-time format must still carry
+        // both (otherwise this guard proves nothing).
+        let ships_interpreter = c.printf_fn + c.printf_call > 0;
+        let may_ship = PRINTF_INTERPRETER_FIXTURES.contains(&name.as_str());
+        if ships_interpreter && !may_ship {
+            println!(
+                "{name:<20} PRINTF-INTERPRETER-SHIPPED: {} definition(s) / {} call(s) of __sh_printf in a program whose formats are literals",
+                c.printf_fn, c.printf_call
+            );
+            failures += 1;
+        }
+        if !ships_interpreter && may_ship {
+            println!(
+                "{name:<20} PRINTF-INTERPRETER-MISSING: this fixture's format is computed at run time, so the interpreter must still be emitted"
+            );
+            failures += 1;
+        }
         total.add(c);
         // A program that names an external crate never compiles, so clippy
         // cannot score it: that is the documented NEEDS-CRATE exception, not
@@ -1224,18 +1268,19 @@ fn main() {
             .filter(|s| s.fixture == name)
             .count();
         println!(
-            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>6}  {status}",
+            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
             c.lines, c.promoted, c.stored, c.printf_specialized, c.printf_interpreted,
-            c.printf_lines, c.word_borrowed, c.to_string, c.lit_tos, c.owned_tables, c.wrap,
-            own_idioms
+            c.printf_lines, c.printf_fn, c.printf_call, c.word_borrowed, c.to_string,
+            c.lit_tos, c.owned_tables, c.wrap, own_idioms
         );
     }
 
     println!(
-        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>6}",
+        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}",
         "TOTAL", total.lines, total.promoted, total.stored, total.printf_specialized,
-        total.printf_interpreted, total.printf_lines, total.word_borrowed, total.to_string,
-        total.lit_tos, total.owned_tables, total.wrap, idiom_total.total()
+        total.printf_interpreted, total.printf_lines, total.printf_fn, total.printf_call,
+        total.word_borrowed, total.to_string, total.lit_tos, total.owned_tables, total.wrap,
+        idiom_total.total()
     );
 
     // ── the metric: clippy's per-lint counts against the measured baseline ──
@@ -1294,6 +1339,8 @@ fn main() {
     for (label, pinned, got, dir, higher_better) in [
         ("wvb  word vectors borrowed", WBV_MIN, total.word_borrowed, ">=", true),
         ("ltos owned String of literal", LIT_TOS_MAX, total.lit_tos, "<=", false),
+        ("pfn  __sh_printf definitions", PRINTF_FN_MAX, total.printf_fn, "<=", false),
+        ("pfc  __sh_printf call sites", PRINTF_CALL_MAX, total.printf_call, "<=", false),
         ("vtbl owned word tables", OWNED_TABLES_MAX, total.owned_tables, "<=", false),
         ("tos  .to_string() calls", TOS_MAX, total.to_string, "<=", false),
     ] {

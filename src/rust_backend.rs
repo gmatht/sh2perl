@@ -2619,6 +2619,24 @@ enum PrintfSeg {
     Str,
     /// `%d` / `%i` — the argument through bash's integer parse
     Int,
+    /// A conversion that carries bash's own FIELD SPEC:
+    /// `%[flags][width][.precision]CONV`, CONV in `s d i c b`. Only a call
+    /// whose arguments are ALL literals can be folded to a constant, so
+    /// `exact_printf_text` evaluates it with bash's rules and
+    /// `printf_format_call` refuses — a run-time argument with a field spec
+    /// keeps the interpreter rather than guessing.
+    Padded(PrintfConv),
+}
+
+/// One bash conversion with a non-empty field spec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrintfConv {
+    /// `s`, `d`, `i`, `c` or `b`
+    conv: char,
+    /// `-`, `+`, space, `0` or `#`, in source order
+    flags: String,
+    width: Option<usize>,
+    prec: Option<usize>,
 }
 
 /// The decompose-at-render-time plan for one literal printf format.
@@ -2646,18 +2664,54 @@ fn classify_printf_format(fmt: &str) -> Result<PrintfPlan, PrintfFallback> {
             lit.push(c);
             continue;
         }
-        match it.next().ok_or(PrintfFallback::Unsupported)? {
-            '%' => lit.push('%'),
-            conv @ ('s' | 'd' | 'i') => {
-                if !lit.is_empty() {
-                    segs.push(PrintfSeg::Lit(std::mem::take(&mut lit)));
-                }
-                segs.push(if conv == 's' { PrintfSeg::Str } else { PrintfSeg::Int });
-                slots += 1;
-            }
-            'b' => return Err(PrintfFallback::BackslashB),
-            _ => return Err(PrintfFallback::Unsupported),
+        let mut conv = it.next().ok_or(PrintfFallback::Unsupported)?;
+        if conv == '%' {
+            lit.push('%');
+            continue;
         }
+        // `%[flags][width][.precision]CONV` — bash's own field spec
+        let mut flags = String::new();
+        while matches!(conv, '-' | '+' | ' ' | '0' | '#') {
+            flags.push(conv);
+            conv = it.next().ok_or(PrintfFallback::Unsupported)?;
+        }
+        let mut width: Option<usize> = None;
+        let mut digits = String::new();
+        while conv.is_ascii_digit() {
+            digits.push(conv);
+            conv = it.next().ok_or(PrintfFallback::Unsupported)?;
+        }
+        if !digits.is_empty() {
+            width = digits.parse::<usize>().ok();
+            if width.is_none() {
+                return Err(PrintfFallback::Unsupported);
+            }
+        }
+        let mut prec: Option<usize> = None;
+        if conv == '.' {
+            let mut pd = String::new();
+            conv = it.next().ok_or(PrintfFallback::Unsupported)?;
+            while conv.is_ascii_digit() {
+                pd.push(conv);
+                conv = it.next().ok_or(PrintfFallback::Unsupported)?;
+            }
+            // `.` with no digits is a precision of 0, exactly like bash
+            prec = Some(pd.parse::<usize>().unwrap_or(0));
+        }
+        if !matches!(conv, 's' | 'd' | 'i' | 'c' | 'b') {
+            return Err(PrintfFallback::Unsupported);
+        }
+        if !lit.is_empty() {
+            segs.push(PrintfSeg::Lit(std::mem::take(&mut lit)));
+        }
+        if flags.is_empty() && width.is_none() && prec.is_none() && matches!(conv, 's' | 'd' | 'i') {
+            // the bare forms keep their own arms so the emitted `format!` of
+            // 19/21/23 does not change shape
+            segs.push(if conv == 's' { PrintfSeg::Str } else { PrintfSeg::Int });
+        } else {
+            segs.push(PrintfSeg::Padded(PrintfConv { conv, flags, width, prec }));
+        }
+        slots += 1;
     }
     if !lit.is_empty() {
         segs.push(PrintfSeg::Lit(lit));
@@ -2822,10 +2876,98 @@ fn exact_printf_text(plan: &PrintfPlan, args: &[String]) -> Option<String> {
                     out.push_str(&v.to_string());
                     ai += 1;
                 }
+                PrintfSeg::Padded(c) => {
+                    // A literal argument (or bash's "no argument" padding)
+                    // formatted with bash's OWN field rules, at render time.
+                    let arg = match args.get(ai) {
+                        Some(a) => a.clone(),
+                        None => String::new(),
+                    };
+                    out.push_str(&bash_printf_field(c, &arg)?);
+                    ai += 1;
+                }
             }
         }
     }
     Some(out)
+}
+
+/// Format one LITERAL argument with bash's field rules for a `Padded`
+/// conversion: flags, minimum width, maximum width (strings) / minimum digit
+/// count (integers), `%c` and `%b`'s escape processing.
+///
+/// Refuses (keeping the interpreter) when the literal is not a canonical
+/// decimal for an integer conversion — `010` is 8 to bash's `%d` and `1.5` is a
+/// float, and neither is this pass's value to freeze.
+fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
+    // `arg` arrives as RUST SOURCE (`"ab".to_string()` peeled off, so `"ab"`).
+    // The field rules apply to the VALUE, so unescape it first — a `%c` over
+    // the source text would print a quote.
+    let value = printf_str_lit(arg)?;
+    let pad_to = |body: String, sign: &str| -> String {
+        let Some(w) = c.width else {
+            // no width: the sign still belongs to the value (`%.3d` of -7 is
+            // `-007`, not `007`)
+            return format!("{sign}{body}");
+        };
+        let len = body.chars().count() + sign.chars().count();
+        if len >= w {
+            return body;
+        }
+        let fill = w - len;
+        if c.flags.contains('-') {
+            format!("{sign}{body}{}", " ".repeat(fill))
+        } else if c.flags.contains('0') {
+            // zeros go AFTER the sign, exactly as bash pads `-42` to `-0042`
+            format!("{sign}{}{body}", "0".repeat(fill))
+        } else {
+            format!("{}{sign}{body}", " ".repeat(fill))
+        }
+    };
+    match c.conv {
+        's' => {
+            // a precision on `%s` is a MAXIMUM width: bash truncates
+            let s: String = match c.prec {
+                Some(p) => value.chars().take(p).collect(),
+                None => value.clone(),
+            };
+            Some(pad_to(s, ""))
+        }
+        'c' => Some(pad_to(
+            value.chars().next().map(String::from).unwrap_or_default(),
+            "",
+        )),
+        'b' => Some(pad_to(printf_unescape(&value)?, "")),
+        'd' | 'i' => {
+            let t = value.trim();
+            let digits = t.strip_prefix('-').unwrap_or(t);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            let v: i64 = t.parse().ok()?;
+            let neg = v < 0;
+            let mut body = (v as i128).unsigned_abs().to_string();
+            if let Some(p) = c.prec {
+                while body.len() < p {
+                    body.insert(0, '0');
+                }
+            }
+            let sign = if neg {
+                "-"
+            } else if c.flags.contains('+') {
+                "+"
+            } else if c.flags.contains(' ') {
+                " "
+            } else {
+                ""
+            };
+            Some(pad_to(body, sign))
+        }
+        _ => None,
+    }
 }
 
 /// The argument expression with the word-list coercions peeled off
@@ -2957,6 +3099,15 @@ fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
                         None => exprs.push("0".to_string()),
                     }
                     ai += 1;
+                }
+                PrintfSeg::Padded(_) => {
+                    // A field spec over a RUN-TIME argument: `format!` cannot
+                    // carry bash's `%.3d`/`%05d`/`%b` semantics for an
+                    // arbitrary value (precision is a minimum DIGIT count for
+                    // integers, `%b` re-processes escapes), so this site keeps
+                    // `__sh_printf`. Only an all-literal call folds — see
+                    // `exact_printf_text`.
+                    return None;
                 }
             }
         }
@@ -24517,8 +24668,62 @@ mod tests {
             ]
         );
         assert_eq!(classify_printf_format("%u"), Err(PrintfFallback::Unsupported));
-        assert_eq!(classify_printf_format("%5d"), Err(PrintfFallback::Unsupported));
-        assert_eq!(classify_printf_format("%b"), Err(PrintfFallback::BackslashB));
+        // conversions this pass does not model keep the interpreter
+        assert_eq!(classify_printf_format("%f"), Err(PrintfFallback::Unsupported));
+        assert_eq!(classify_printf_format("%q"), Err(PrintfFallback::Unsupported));
+        // A FIELD SPEC is modelled now: `%5d` classifies with its width, and
+        // the call folds when its argument is a literal
+        assert_eq!(
+            classify_printf_format("%5d").unwrap().segs,
+            vec![PrintfSeg::Padded(PrintfConv {
+                conv: 'd',
+                flags: String::new(),
+                width: Some(5),
+                prec: None,
+            })]
+        );
+        assert_eq!(
+            classify_printf_format("%-5s|%.3d\n").unwrap().slots,
+            2,
+            "flags, width and precision all classify"
+        );
+        // `%b` is no longer a blanket fallback: it is a conversion with escape
+        // processing, foldable for a literal argument and refused for a
+        // run-time one by `printf_format_call`
+        assert!(matches!(
+            classify_printf_format("%b").unwrap().segs[0],
+            PrintfSeg::Padded(PrintfConv { conv: 'b', .. })
+        ));
+        // ... and the exact-output path applies bash's own field rules
+        let b = PrintfConv {
+            conv: 'd',
+            flags: "0".to_string(),
+            width: Some(5),
+            prec: None,
+        };
+        assert_eq!(bash_printf_field(&b, "\"42\"").unwrap(), "00042");
+        let p = PrintfConv {
+            conv: 'd',
+            flags: String::new(),
+            width: None,
+            prec: Some(3),
+        };
+        assert_eq!(bash_printf_field(&p, "\"7\"").unwrap(), "007");
+        assert_eq!(bash_printf_field(&p, "\"-7\"").unwrap(), "-007");
+        let l = PrintfConv {
+            conv: 's',
+            flags: "-".to_string(),
+            width: Some(5),
+            prec: None,
+        };
+        assert_eq!(bash_printf_field(&l, "\"cd\"").unwrap(), "cd   ");
+        let c = PrintfConv {
+            conv: 'c',
+            flags: String::new(),
+            width: None,
+            prec: None,
+        };
+        assert_eq!(bash_printf_field(&c, "\"xy\"").unwrap(), "x");
     }
 
     #[test]
