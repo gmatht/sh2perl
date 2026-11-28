@@ -208,9 +208,9 @@ fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) ->
 }
 
 fn main() {
-    let plain = "alpha".to_string();
+    let plain = "alpha";
     let mut greeting = "hi".to_string();
     greeting = format!("{} there", greeting.clone());
     __sh_v_set_s("target", "beta");
-    println!("plain={} greeting={} target={}", plain.clone(), greeting.clone(), __sh_v_s("target"));
+    println!("plain={} greeting={} target={}", plain, greeting.clone(), __sh_v_s("target"));
 }

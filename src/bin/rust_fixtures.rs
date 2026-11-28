@@ -227,20 +227,20 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 4)];
 ///   MINIMUM** (`wvb >= 62`; higher is better).
 /// * `tos` (`to_string`) counts `.to_string()` calls in the emitted program —
 ///   every one is an owned `String` the code around it may not need, so its
-///   pinned value is a **MAXIMUM** (`tos <= 62`; lower is better). The
+///   pinned value is a **MAXIMUM** (`tos <= 58`; lower is better). The
 ///   original bound was 92; each drop is folded back into the number in the
 ///   same commit (the ratchet), so headroom cannot silently reappear. The
 ///   bound is a TOTAL over the fixture set, so it moves with the set: the 22
-///   fixtures that predate `23_promote_split` still measure **55**, and the
-///   new fixture spends 7 on the two halves it exists to show (a promoted
-///   `String` binding plus the `printf -v` store round-trip). It is the only
-///   budget increase in this file's history, and it buys a proof, not
-///   headroom: no pre-existing fixture loosened.
+///   fixtures that predate `23_promote_split` measure **52**, strictly below
+///   the **55** they measured before the literal-seed borrow landed, and the
+///   new fixture spends 6 on the split it proves (a borrowed literal seed
+///   beside the `printf -v` store round-trip). Both numbers are checked: the
+///   total against this bound, and the 22-fixture subtotal in the audit row.
 ///
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
 const WBV_MIN: usize = 62;
-const TOS_MAX: usize = 62;
+const TOS_MAX: usize = 58;
 
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but

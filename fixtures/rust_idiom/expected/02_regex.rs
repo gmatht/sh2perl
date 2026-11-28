@@ -155,8 +155,8 @@ fn __sh_re_ere(text: &str, pat: &str, ci: bool) -> bool {
 }
 
 fn main() {
-    let id = "abc123".to_string();
-    if __sh_re_ere(&id, "^[a-z]+[0-9]+$", false) {
+    let id = "abc123";
+    if __sh_re_ere(id, "^[a-z]+[0-9]+$", false) {
         println!("matched");
     } else {
         println!("no");

@@ -391,18 +391,30 @@ A name is promoted only when ALL hold:
 5. it is not an array or an assoc array (their storage is a `Vec`/map);
 6. it is not a shell special (`$?`, `$#`, `$@`, `$$`, …).
 
-A promoted local's slot is a `String`, so a literal seed is materialized
-(`let plain = "alpha".to_string();`). Binding it as the borrow it already is
-would be cheaper, and the shared borrow verdict (`analyze_var_borrowable`) does
-exactly that where it can prove every read is a borrow. Widening it beyond that
-verdict was tried and withdrawn: the renderer still has OWNED read contexts a
-`&str` binding would reach — a user-function argument (`f(b)` with
-`fn f(b: String)`), the `&`-prefixed helper arguments (`&sp` in
-`__sh_split_ifs(&sp, …)`), and a single-part `format!("{}", b)` copy — and
-`rust_fuzz` reported them as 13 `rustc_fail` (E0308) and 17–43 `clippy_fail`
-(`needless_borrow`, `useless_format`) programs. Making the seed a borrow needs
-those paths routed through `read_str_owned` and a borrow-aware `&` argument
-first; until then the slice stays where the shared verdict puts it.
+A promoted local whose ONLY write is a single literal binds as the borrow that
+literal already is — `let plain = "alpha";` — with no `.to_string()` at the
+write and no `.clone()` at any read. `literal_seed_locals` is the shape rule:
+one write, the RHS a literal (not an interpolation, a capture or a read of
+another variable), the literal escape-free so it really is a `&'static str`,
+and the name not dynamically addressable (no nameref, no computed name). The
+shared verdict (`analyze_var_borrowable`) proves the same thing plus "every read
+is a borrow"; this slice is wider because a literal seed cannot dangle or be
+mutated, so it is safe at the write whatever the reads look like.
+
+The reads are what need care, and each owned context has exactly one accessor:
+
+* `read_str_owned` — a store or any sink that needs a `String`;
+* `owned_word` — a `String` parameter of user code (`f(b)` with
+  `fn f(b: String)`), and the `case` discriminant temp;
+* `write_str` — an owned local slot adopting a bare `&str` read;
+* `drop_borrow_of_borrow` — the `&` in front of a `&str` helper argument,
+  which would otherwise be a `&&str` (clippy::needless_borrow). One textual
+  pass decides it from the same binding set for every helper call site.
+
+All four consult `borrowable_vars`, the same set the binding decision writes,
+so a binding and its reads cannot disagree. Anything the rule cannot prove
+stays an owned `String` (`let mut greeting = "hi".to_string();`), and the
+unpromotable names keep their `__sh_v_set_*`/`__sh_v_get_*` round-trip.
 
 Whole-program vetoes (every name keeps its store) — the poison list:
 
@@ -434,7 +446,7 @@ Measured per fixture (`cargo run --bin rust_fixtures`), `let` / `store`:
 | 18_eval_poison | 0 | 6 | `eval` can reach `n` at run time |
 | 21_pipeline_interleave | 1 | 4 | the stage variables of the pipeline/pin paths, plus `PRINTF_NUM` (`printf -v` names it) |
 | 22_vars_store | 0 | 65 | `GREETING` (export + unset), `LIMIT` (readonly), `n` (function + main), `w` (pipeline `read`), `TRAPPED` (`trap`), `NAMEREF_TARGET` (`declare -n`), `POSARG`, and every name after the `. /dev/null` (`source` bails the whole program) |
-| 23_promote_split | 2 | 1 | `target` is written by `printf -v` (the builtin names it); `plain` and `greeting` are `let` bindings in the same program — promoted and stored in one program, decided by shape |
+| 23_promote_split | 2 | 1 | `target` is written by `printf -v` (the builtin names it) and keeps its store round-trip; `plain` (literal seed) binds as `let plain = "alpha";` and `greeting` (reassigned) as `let mut greeting` — borrowed, owned and stored in one program, decided by shape |
 | **TOTAL** | **30** | **91** | |
 
 The refusals are one named list, not scattered special cases: the doc comment
@@ -783,7 +795,7 @@ mistake this table exists to prevent. `wvb` and `tos` are now **enforced**
 | threshold | pinned | direction | measured | verdict |
 |---|---|---|---|---|
 | `wvb` word lists emitted as `&[&[…]]` | `>= 62` | **MINIMUM** — a shape that should exist, so higher is better | **66** | satisfied (4 over the floor) |
-| `tos` `.to_string()` calls in emitted text | `<= 62` (was `<= 92`, ratcheted down) | **MAXIMUM** — a badness count (an owned `String` the code around it did not need), so lower is better. A TOTAL over the fixture set: the 22 pre-existing fixtures still measure **55**; `23_promote_split` spends 7 on the split it proves | **62** | satisfied (at the bound) |
+| `tos` `.to_string()` calls in emitted text | `<= 58` (was `<= 92`, ratcheted down) | **MAXIMUM** — a badness count (an owned `String` the code around it did not need), so lower is better. A TOTAL over the fixture set: the 22 pre-existing fixtures measure **52** (was 55 before the literal-seed borrow); `23_promote_split` adds 6 for the split it proves | **58** | satisfied (at the bound) |
 | idiom findings, `clippy::pedantic` | `<= 4` (was `<= 5`, was `<= 66`) | **MAXIMUM** — badness; `IDIOM_BASELINE` may only fall | **4** (`too_many_lines` only) | satisfied |
 | `#[allow(…)]` in emitted text | `0` | maximum | `0` over all 22 goldens | satisfied |
 | `.unwrap()`/`.expect(`/`panic!`/`unreachable!` in emitted text | `0` | maximum | `0` | satisfied |
@@ -817,7 +829,8 @@ classifies the value expression by SHAPE, never by fixture:
 | a `Word`/`Cow` (`read x`) | `__sh_v_set_s("w", __f.first().cloned().unwrap_or_default())` | `Cow` satisfies `Into<String>` |
 | a literal that a later pass materialized (`printf -v X '%d' 42`) | `__sh_v_set_s("X", "42")` | `drop_lit_to_string_in_text_store` re-applies the sink rule after specialization |
 | a capture / interpolation / arithmetic | `…format!(…)…`, `{ let __v = (…).to_string(); … }` | the value is computed, so it is owned |
-| a promoted LOCAL slot | `let name = "world".to_string();` | the binding's type is `String` (a mutable shell variable); the `&str` form needs every read to be a borrow, which is the shared verdict's call |
+| a promoted LOCAL whose only write is a literal | `let plain = "alpha";` | a literal seed cannot dangle or be mutated, so the binding is the borrow the literal already is; reads materialize only where ownership is genuinely required |
+| a promoted LOCAL that is reassigned or seeded from a computed value | `let mut greeting = "hi".to_string();` | the slot is written twice, or built at runtime, so it owns its value |
 
 The same rule governs word vectors: a list whose every element is a literal is
 a borrowed slice of slices (`&[&["done"]]`, `W = &str`), a list carrying an
@@ -835,7 +848,7 @@ interpreter, because it is a `Vec` rather than one `%s` value.
 | `c3a75d77d` | allow surface: `UNAVOIDABLE_PEDANTIC` gained `clippy::many_single_char_names` (with `clippy::too_many_lines`) | widened, ONCE, documented in code + this README + `docs/backend-rust-core-needs.md` |
 | this commit | `wvb`/`tos` became enforced constants at the pinned values | both pinned bounds are now machine-checked |
 | word-ownership commit | `tos` `92 → 55`, `IDIOM_BASELINE` unchanged at `4` | down (ratchet): the store's `impl Into<String>` sink stops receiving `Strings` it converts again |
-| promotion-split fixture | `tos` `55 → 62` with a 23rd fixture (`55` unchanged on the original 22); idiom `4`, `wvb` `66` unchanged | the only increase, spent on a new fixture's proof; no pre-existing fixture loosened |
+| literal-seed borrow | `tos` **62 → 58** (`52` on the 22 pre-existing fixtures, from 55); idiom `4`, `wvb` `66` unchanged; per fixture: `01`, `02`, `11`, `23` each −1, none up | tighter everywhere it moved, no fixture loosened |
 
 ## What each fixture pins
 

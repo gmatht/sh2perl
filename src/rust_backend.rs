@@ -3192,6 +3192,50 @@ fn unformat_single_slot(text: &str) -> String {
     }
 }
 
+/// `&x` → `x` when `x` is a `&str` BINDING (a literal seed `let plain =
+/// "alpha";`, or a proven-borrowable local). Every `&str` helper argument is
+/// emitted as `&<rendered>`, and a reference to a borrow is a `&&str` the
+/// callee immediately derefs — clippy's `needless_borrow`.
+///
+/// The set is the renderer's own binding verdict, so this consults the
+/// binding's TYPE instead of assuming every value needs a reference. Only a
+/// WHOLE `&ident` (followed by a delimiter, never `[`, `.` or `(`) is
+/// rewritten: a slice (`&x[1..]`), a field, a method call and the `&&`
+/// operators are all left exactly as emitted.
+fn drop_borrow_of_borrow(text: &str, borrowable: &[String]) -> String {
+    if borrowable.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '&'
+            && i + 1 < chars.len()
+            && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_')
+        {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            let ident: String = chars[start..j].iter().collect();
+            let delim = match chars.get(j).copied() {
+                Some(c) => matches!(c, ',' | ')' | ']' | ';' | '}' | ' ' | '\n' | '\t'),
+                None => true,
+            };
+            if delim && borrowable.iter().any(|b| *b == ident) {
+                // drop the `&`: the binding already IS the borrow
+                i = start;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Fold a CONSTANT argument into its format string: `println!("end {}", "0")`
 /// → `println!("end 0")` (clippy's "literal with an empty format string").
 ///
@@ -3323,7 +3367,14 @@ fn inline_format_args(text: &str) -> String {
     }
     /// Rewrite one `"…"` literal body: `{}` slots become `{ident}`, `{{`/`}}`
     /// stay escapes. `None` = a placeholder we do not handle.
-    fn fill(body: &str, idents: &[&str]) -> Option<String> {
+    fn fill(body: &str, idents: &[&str], is_format: bool) -> Option<String> {
+        // A lone slot in `format!` is `x.to_string()` — the shape
+        // `unformat_single_slot` owns. Inlining it first would hide it from
+        // that pass (clippy::useless_format). `println!`/`print!` have no
+        // such rewrite, so there the capture is exactly what clippy wants.
+        if is_format && body == "{}" {
+            return None;
+        }
         let mut out = String::with_capacity(body.len() + 8 * idents.len());
         let mut it = body.chars().peekable();
         let mut n = 0usize;
@@ -3447,7 +3498,9 @@ fn inline_format_args(text: &str) -> String {
                                     .map(|a| if is_ident(a) { Some(*a) } else { None })
                                     .collect();
                                 if let Some(ids) = idents {
-                                    if let Some(filled) = fill(&lit[1..lit.len() - 1], &ids) {
+                                    if let Some(filled) =
+                                        fill(&lit[1..lit.len() - 1], &ids, *m == "format!")
+                                    {
                                         done = Some(format!("{}(\"{filled}\")", m));
                                     }
                                 }
@@ -5131,6 +5184,18 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // A literal argument is text, not a slot (clippy's "literal with an empty
     // format string"). This runs BEFORE `inline_format_args`, so a slot that
     // survives can still have its bare identifier moved into it.
+    // `&x` where `x` binds as `&str` (clippy::needless_borrow): every `&str`
+    // helper argument is emitted as `&<rendered>`, and for a borrowed binding
+    // that reference is the redundant one. Runs on the whole text so the
+    // decision lives in one place instead of at ~40 emission sites, and BEFORE
+    // the format passes so a value this pass un-borrows can still be moved
+    // into its placeholder.
+    let borrowable_idents: Vec<String> = r
+        .borrowable_vars
+        .iter()
+        .map(|n| r.mangle.get(n).cloned().unwrap_or_else(|| n.clone()))
+        .collect();
+    let text = drop_borrow_of_borrow(&text, &borrowable_idents);
     let text = fold_literal_format_args(&text);
     let text = inline_format_args(&text);
     // `format!("{}", x)` → `(x).to_string()` (clippy::useless_format): one
@@ -6487,6 +6552,26 @@ impl Render {
         s
     }
 
+    /// Is this rendered text a bare `&str` READ — a string literal, or the
+    /// identifier of a `&str` binding — rather than an owned expression?
+    fn is_bare_read(&self, e: &str) -> bool {
+        let bare = Self::unparen(e);
+        string_literal_word(bare).is_some()
+            || (self.local_vars.contains_key(bare) && self.borrowable_vars.contains(bare))
+    }
+
+    /// A word handed to an OWNED `String` context (a `String` parameter of
+    /// user code): the rendered text already owns its value, except for a bare
+    /// `&str` read, which materializes here. This is the ONE place a borrowed
+    /// binding has to become owned, and it is decided by shape, not by name.
+    fn owned_word(&self, w: &str) -> String {
+        let bare = Self::unparen(w);
+        if self.is_bare_read(bare) && !bare.ends_with(".to_string()") {
+            return format!("{bare}.to_string()");
+        }
+        w.to_string()
+    }
+
     fn read_num_of_str(&mut self, name: &str) -> String {
         // A text home parsed to a number must not copy the text first:
         // `borrow().clone()).trim().parse()` copies a String only to throw
@@ -6606,7 +6691,18 @@ impl Render {
 
     fn write_str(&mut self, name: &str, e: &str) -> String {
         if self.local_vars.contains_key(name) {
-            return self.local_write_stmt(name, e);
+            // An OWNED slot adopts its value: a bare `&str` read would bind
+            // the slot as a SECOND borrow, so the ownership a `String` local
+            // promises is materialized at the write instead.
+            let e = if !self.borrowable_vars.contains(name)
+                && self.is_bare_read(e)
+                && !e.trim_end().ends_with(".to_string()")
+            {
+                format!("{e}.to_string()")
+            } else {
+                e.to_string()
+            };
+            return self.local_write_stmt(name, &e);
         }
         self.v_store(name, "s", e)
     }
@@ -11658,7 +11754,8 @@ impl Render {
                         }
                         match sig.tys[i] {
                             // the param is String: hand over the rendered word
-                            FnParamTy::Str => (*w).to_string(),
+                            // (a bare `&str` read materializes here)
+                            FnParamTy::Str => self.owned_word(w),
                             FnParamTy::StrRef => borrow_word(w),
                             // the param is i64: the word is a String expr — the
                             // callee's signature forces a parse at the boundary
@@ -11718,7 +11815,7 @@ impl Render {
                             return borrow_word(w);
                         }
                         match sig.tys[i] {
-                            FnParamTy::Str => (*w).to_string(),
+                            FnParamTy::Str => self.owned_word(w),
                             FnParamTy::StrRef => borrow_word(w),
                             FnParamTy::Num => {
                                 format!("({w}).trim().parse::<i64>().unwrap_or(0)")
@@ -14733,7 +14830,11 @@ impl Render {
             IrStmt::Subshell(b) => self.subshell_render(b),
             IrStmt::Background(b) => self.background_render(b),
             IrStmt::Case { discriminant, clauses } => {
+                // The discriminant temp is a NAME the arms share; a bare
+                // `&str` read would make it a second borrow, so ownership is
+                // materialized here (it is read through `&` below).
                 let d = self.expr_str(discriminant);
+                let d = self.owned_word(&d);
                 let dg = self.gensym("__sh_case");
                 self.emit(&format!("let {dg} = {d};"));
                 let mut first = true;
@@ -15143,6 +15244,21 @@ impl Render {
             compute_local_vars(prog, &self.arrays, &self.assoc, &self.functions, &written);
         self.local_vars = locals;
         self.local_mut = local_mut;
+        // LITERAL-SEED BORROW (the widening past the shared borrow verdict):
+        // a promoted local whose single write is a plain literal binds as the
+        // `&str` that literal already is. A second write, a computed RHS, a
+        // numeric home or an unpromoted name keeps the owned `String`.
+        {
+            let mut seeds = literal_seed_locals(prog);
+            seeds.retain(|n| {
+                self.local_vars.contains_key(n)
+                    && !self.local_mut.contains(n)
+                    && !self.is_num(n)
+                    && !self.arrays.contains(n)
+                    && !self.assoc.contains(n)
+            });
+            self.borrowable_vars.extend(seeds);
+        }
         // Deferred `let`s: pre-seed the statements that OWN each local's
         // declaration (its first write in render order, at any nesting
         // depth). Every other write of that name then renders as a plain
@@ -21758,6 +21874,109 @@ fn compute_local_vars(
     (out, need_mut)
 }
 
+/// LITERAL-SEED BORROW: names whose ONLY write in the whole program assigns
+/// a single string literal, and nothing in the program can address that name
+/// dynamically. This is the widening past `shir::analyze_var_borrowable`,
+/// which answers a stronger question (EVERY read of the name is a borrow) and
+/// therefore withholds many literal seeds that never needed an owned `String`.
+///
+/// Borrowing a literal seed is safe at the WRITE for every read shape, because
+/// the seed is `&'static str`: the borrow can never dangle, and it cannot be
+/// mutated (the name is never written again — that is the predicate). What the
+/// reads need is the opposite care: a context that genuinely needs an owned
+/// `String` must materialize one, which is why every owned read goes through
+/// `read_str_owned` and every `&str` helper argument through `amp`. Those two
+/// accessors consult `borrowable_vars`, the set this predicate feeds, so a
+/// binding and its reads cannot disagree.
+///
+/// Shape rule (never a fixture name):
+///   * exactly ONE write of the name in the whole program, and
+///   * that write's RHS is `IrExpr::Str` (a single literal — not an
+///     interpolation, not a capture, not a read of another variable), and
+///   * the literal renders as a quoted `&'static str` (escape-free, so the
+///     binding really can be a borrow), and
+///   * the name is not dynamically addressable: no nameref anywhere, no
+///     computed name, and every mention is in one scope (the caller still
+///     requires the name to be a promoted local).
+fn literal_seed_locals(prog: &IrProgram) -> BTreeSet<String> {
+    use crate::shir_passes::list_profile::use_scopes;
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    // Dynamic name resolution (`${!n}`, eval, a nameref) makes "one write" a
+    // claim about the text, not about the run: refuse the whole program.
+    if dynamic_var_names(prog).is_none() || program_binds_nameref(prog) {
+        return out;
+    }
+    let writes: HashMap<String, usize> = use_scopes(prog)
+        .into_iter()
+        .map(|(n, us)| (n, us.iter().filter(|u| u.write).count()))
+        .collect();
+    /// The text of a literal-only RHS: `IrExpr::Str`, or the all-`Lit`
+    /// interpolation the frontends produce for a quoted assignment. Anything
+    /// with a computed part (`$x`, a capture, a call) is not a seed.
+    fn seed_text(e: &IrExpr) -> Option<String> {
+        match e {
+            IrExpr::Str(s, _) => Some(s.clone()),
+            IrExpr::Interpolate(parts) => {
+                let mut text = String::new();
+                for p in parts {
+                    match p {
+                        InterpPart::Lit(l) => text.push_str(l),
+                        InterpPart::Expr(_) => return None,
+                    }
+                }
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+    fn walk(stmts: &[IrStmt], writes: &HashMap<String, usize>, out: &mut BTreeSet<String>) {
+        for st in stmts {
+            match st {
+                IrStmt::Assign { targets, expr, .. } if targets.len() == 1 => {
+                    if targets[0].indices.is_empty()
+                        && writes.get(&targets[0].var) == Some(&1)
+                        && seed_text(expr)
+                            .is_some_and(|t| string_literal_word(&rust_str_lit(&t)).is_some())
+                    {
+                        out.insert(targets[0].var.clone());
+                    }
+                }
+                IrStmt::Declare { vars, init: Some(init), .. } => {
+                    let ok = seed_text(init)
+                        .is_some_and(|t| string_literal_word(&rust_str_lit(&t)).is_some());
+                    if ok {
+                        for v in vars {
+                            if writes.get(&v.name) == Some(&1) {
+                                out.insert(v.name.clone());
+                            }
+                        }
+                    }
+                }
+                IrStmt::If { then, elsifs, else_, .. } => {
+                    walk(then, writes, out);
+                    for (_, b) in elsifs {
+                        walk(b, writes, out);
+                    }
+                    walk(else_, writes, out);
+                }
+                IrStmt::While { body, .. }
+                | IrStmt::For { body, .. }
+                | IrStmt::Block(body)
+                | IrStmt::DoWhile { body, .. } => walk(body, writes, out),
+                IrStmt::Function { body, named_blocks, .. } => {
+                    walk(body, writes, out);
+                    for (_, b) in named_blocks {
+                        walk(b, writes, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(&prog.stmts, &writes, &mut out);
+    out
+}
+
 /// Does the program declare a nameref (`declare -n` / `typeset -n` /
 /// `local -n`)? Detected on the IR word shapes both frontends produce: a
 /// `-n` flag word in a `Declare` or in an `Exec`/decl-family call.
@@ -23063,6 +23282,50 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_seed_binds_as_a_borrow_and_a_computed_seed_does_not() {
+        // ONE literal assignment, never reassigned: the binding IS the
+        // `&str` the literal already is, so there is no `.to_string()` at
+        // the write and no `.clone()` at any read.
+        let out = render("greeting=\"hi\"\necho \"$greeting\"\necho \"again $greeting\"\n");
+        assert!(
+            out.contains("let greeting = \"hi\";"),
+            "no `&str` seed binding:\n{out}"
+        );
+        assert!(
+            !out.contains("\"hi\".to_string()"),
+            "the literal seed was materialized:\n{out}"
+        );
+        assert!(
+            !out.contains("greeting.clone()"),
+            "a read cloned the borrow:\n{out}"
+        );
+
+        // REASSIGNED to a COMPUTED value: the slot is written twice and the
+        // second write builds a new value, so the binding owns.
+        let out = render("x=\"a\"\nx=\"$x b\"\necho \"$x\"\n");
+        assert!(
+            out.contains("let mut x = \"a\".to_string()"),
+            "a reassigned name borrowed:\n{out}"
+        );
+
+        // COMPUTED seed (an interpolation): the value is built at runtime, so
+        // there is nothing to borrow — it stays owned.
+        let out = render("who=$1\nn=\"hi $who\"\necho \"$n\"\n");
+        assert!(
+            !out.contains("let n = \"hi \""),
+            "a computed seed bound as a literal borrow:\n{out}"
+        );
+
+        // CAPTURED seed: a command substitution is a temporary, which would
+        // dangle as a borrow.
+        let out = render("o=$(echo hi)\necho \"$o\"\n");
+        assert!(
+            !out.contains("let o = \""),
+            "a captured seed bound as a literal borrow:\n{out}"
+        );
+    }
+
+    #[test]
     fn const_echo_prints_directly() {
         // a literal-only echo in a runtime-free program is folded to a
         // single precomputed string and emitted as a bare print!
@@ -23711,7 +23974,14 @@ mod tests {
             "printf -v target '%s' \"beta\"\n",
             "echo \"$plain $greeting $target\"\n",
         ));
-        assert!(out.contains("let plain = "), "no promoted binding:\n{out}");
+        assert!(
+            out.contains("let plain = \"alpha\";"),
+            "the literal seed is not a borrowed binding:\n{out}"
+        );
+        assert!(
+            !out.contains("\"alpha\".to_string()"),
+            "the literal seed materialized a String:\n{out}"
+        );
         assert!(out.contains("let mut greeting = "), "reassigned local lost its mut:\n{out}");
         assert!(
             !out.contains("let plain = __sh_v_"),
