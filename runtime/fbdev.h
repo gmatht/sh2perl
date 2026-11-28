@@ -64,6 +64,15 @@ void fb_frag_state(int *crt_on, int *corrupt_on, int *view_w, int *view_h);
 /* The live surface, for a GPU readback's comparison against the frame
  * the CPU would have produced. Read-only; `w`/`h` may be NULL. */
 const uint32_t *fb_surface(int *w, int *h);
+/* the same surface, writable: the GPU readback lands in it directly */
+uint32_t *fb_surface_rw(int *w, int *h);
+/* push the surface to an open device mapping in one pass; 1 = pushed */
+int fb_sync_device(void);
+/* one antialiased glyph cell (milli-pixel rect), blended in one call */
+void fb_cell_fill(int x0, int y0, int x1, int y1, int r, int g, int b);
+/* the static HUD layer as a recorded op list: capture once, replay a frame */
+void fb_hud_capture(int on);
+int fb_hud_replay(void);
 
 /* Store one 0xAARRGGBB pixel into the surface AND (when a device is
  * open) the real fb mapping — the same store the CPU rasterizer makes.
@@ -77,6 +86,49 @@ void fb_store_px(int x, int y, uint32_t argb);
  * r/g/b are 0..1; tx is the block-type (texture slot) and dam the
  * damage (the block shader's crack mix). */
 void fb_blocks(const char *payload);
+
+/* ── the 2D HUD without row strings ──────────────────────────────────
+ *
+ * A program that draws its world as one `fb_blocks` payload still has a
+ * HUD, and a HUD is 2D: fills, quads, glyph cells. The pixel-string
+ * renderer builds those by splicing hex runs into full-width row strings
+ * — 7.4 MB of text per 1280x720 frame, which is most of a frame's cost
+ * and has nothing to do with the picture. These two calls are the same
+ * operation without the text: one clipped run, and one source-over
+ * pixel with the SAME integer formula the row blender used
+ * ((src*a + dst*(255-a))/255), so the composite is unchanged.
+ *
+ * They draw into the surface `fb_blocks` draws into, which is what makes
+ * the order "world payload first, HUD spans after" correct.
+ */
+void fb_span(int y, int x0, int n, int r, int g, int b);
+
+/* Draw one frame's world payload and flush it NOW: the GPU path when
+ * SH2_FB_GPU=1 and the host is usable, the CPU rasterizer otherwise.
+ * Distinct from `fb_blocks` (always CPU) because a caller that draws its
+ * HUD after the world needs the world landed before those 2D spans, and
+ * because the compiler's own draw-site split defers to present time. */
+void fb_world(const char *payload);
+/* Wipe the frame to opaque black. The same call as fb_clear(0xFF000000),
+ * named so a fixed-point renderer never has to pass a 32-bit literal
+ * through a shell integer. */
+void fb_clear_black(void);
+/* Sleep `us` microseconds with nanosleep (no fork, no overshoot). */
+void fb_sleep_us(long long us);
+void fb_blend_px(int x, int y, int r, int g, int b, int a);
+/* Fill one convex quad (four pixel-space corners, colour 0..255, alpha
+ * 0..255) with the SAME integer coverage and blend the 2D HUD's
+ * per-pixel shell loop uses — one call instead of four shell calls per
+ * pixel. Opaque quads coalesce to fb_span runs. */
+void fb_quad_fill(int x0, int y0, int x1, int y1, int x2, int y2,
+                  int x3, int y3, int cr, int cg, int cb, int ca);
+
+/* The camera in the units a fixed-point shell renderer already has:
+ * x/y/z and shift in MICRO world units, yaw in MILLI-degrees. Same
+ * fields and same conversion as fb_set_camera, without the program
+ * having to format decimals it never needs. */
+void fb_set_camera_milli(long long x, long long y, long long z,
+                         long long yaw_milli, long long shift);
 
 /* ── the block textures, and the per-pixel fragment stage ────────────
  *

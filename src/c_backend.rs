@@ -26010,6 +26010,31 @@ fn param_copy_alias(
             "fb_clear" => Some(&['i']),                // packed ARGB
             "fb_set_camera" => Some(&['d'; 5]),        // x, y, z, yaw, shift
             "fb_blocks" => Some(&['s']),               // the batched payload
+            // the WORLD, drawn and flushed now (GPU when asked): the entry
+            // a frame-at-a-time renderer uses so its HUD spans land after
+            // the world instead of under the next flush.
+            "fb_world" => Some(&['s']),
+            // frame pacing: one microsecond count, nanosleep in the runtime
+            // (the shell's `sleep` forks /bin/sleep and overshoots the slot).
+            "fb_sleep_us" => Some(&['l']),
+            // the 2D HUD without row strings: one clipped run, one
+            // source-over pixel, the camera in the fixed-point units the
+            // renderer already has, and the frame wipe.
+            "fb_span" => Some(&['i', 'i', 'i', 'i', 'i', 'i']),
+            "fb_blend_px" => Some(&['i', 'i', 'i', 'i', 'i', 'i']),
+            // one convex quad, four pixel-space corners + a colour: the
+            // HUD's fill without the per-pixel shell loop (fb_quad_fill
+            // runs the same coverage/blend arithmetic in C).
+            "fb_quad_fill" => Some(&['i', 'i', 'i', 'i', 'i', 'i', 'i', 'i', 'i', 'i', 'i', 'i']),
+            // one antialiased glyph cell: its milli-pixel rectangle and a
+            // colour. The shell's coverage loop is ~70 iterations a cell
+            // and the static HUD is ~600 cells (measured 8-9 ms/frame).
+            "fb_cell_fill" => Some(&['i', 'i', 'i', 'i', 'i', 'i', 'i']),
+            // the static HUD layer: record its fills once, replay them a frame
+            "fb_hud_capture" => Some(&['i']),
+            "fb_hud_replay" => Some(&[]),
+            "fb_set_camera_milli" => Some(&['i', 'i', 'i', 'i', 'i']),
+            "fb_clear_black" => Some(&[]),
             "fb_present" => Some(&[]),                 // no args
             "fb_dump_ppm" => Some(&['s']),             // path
             // the WINDOW (runtime/fbwin.h): a game asks these three
@@ -26070,8 +26095,17 @@ fn param_copy_alias(
         matches!(
             call.split('(').next().unwrap_or(call),
             "fb_clear"
+                | "fb_clear_black"
                 | "fb_blocks"
+                | "fb_world"
+                | "fb_sleep_us"
+                | "fb_span"
+                | "fb_blend_px"
+                | "fb_quad_fill"
+                | "fb_cell_fill"
+                | "fb_hud_capture"
                 | "fb_set_camera"
+                | "fb_set_camera_milli"
                 | "fb_overlay"
                 | "fb_overlay_flash"
                 | "fb_frag_flags"
@@ -26334,6 +26368,20 @@ fn param_copy_alias(
                 // the window predicates are written as plain decimal
                 // words in the script.
                 ('i', _) => parts.push(self.value_num(w)),
+                // long long: fb_sleep_us's microseconds. It was
+                // REGISTERED with this signature since the device gained
+                // an in-process nanosleep and still never lowered, because
+                // this match had no 'l' arm and fell to `_ => return None`
+                // — so every paced frame ran the generic command path, i.e.
+                // `sh -c "bash -c 'fb_sleep_us 10000'"`. Two process
+                // spawns and a bash startup PER IDLE FRAME (measured: 229
+                // spawns in a 281-frame demo), worth 10-15ms a frame and
+                // the reason the same binary measured 14ms one minute and
+                // 31ms the next: the frame's time was the loop's fork/exec
+                // latency, which tracks machine load, not the renderer.
+                // The value is a shell word exactly like 'i'; the device
+                // prototype takes long long, so the coercion is implicit.
+                ('l', _) => parts.push(self.value_num(w)),
                 // doubles: the camera uniforms. atof-style coercion, so
                 // "0.5" and "$cy" both work.
                 ('d', _) => parts.push(format!("atof({})", self.value_c(w))),

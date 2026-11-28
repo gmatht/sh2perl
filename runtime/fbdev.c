@@ -27,8 +27,11 @@
 #define _GNU_SOURCE
 #include "fbdev.h"
 #include "fbwin.h"
+#include "fb_gpu.h"   /* fb_blocks routes the payload here when SH2_FB_GPU=1 */
 
 #include <stdio.h>
+#include <errno.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -44,7 +47,21 @@
 
 /* ── surface state ────────────────────────────────────────────────── */
 static int      S_w, S_h;
-static uint32_t *S_px;            /* 0xAARRGGBB, row-major, len w*h */
+static uint32_t *S_px;           /* 0xAARRGGBB, row-major, len w*h */
+/* PER-PIXEL DEPTH FOR THE BLOCK PATH. 1/w, larger = NEARER, 0 = empty
+ * (every visible point has w > 0, so 0 sorts behind all of them).
+ *
+ * The device resolves overlapping geometry with a depth buffer and
+ * VK_COMPARE_OP_LESS; a CPU reference that only sorts faces per cube
+ * (painter's algorithm across cubES) is a different rule, and the two
+ * disagree wherever payload order is not depth order — the game emits
+ * cubes far-to-near by BUCKET, so two cubes in one bucket are ordered
+ * by the grid sweep, not by distance. That was the 20-25% structural
+ * mismatch `SH2_FB_GPU_PROVE=compare` refused: not a tie, an outright
+ * different ordering rule. `tri_shaded` now applies the device's rule,
+ * strict, so an exactly-equal depth keeps the fragment drawn first —
+ * the same tie-break VK_COMPARE_OP_LESS gives. */
+static float *S_zb;
 static int      S_opened;
 
 /* real-device state (all zero on the RAM path) */
@@ -599,7 +616,6 @@ static void ov_image(uint8_t *layer, double cx, double cy,
 /* the overlay layer, composited over the RAM surface at present */
 static void ov_composite(void) {
     size_t i, n;
-    fprintf(stderr, "DBG COMPOSITE O_ov=%p S_w=%d\n", (void*)O_ov, S_w);
     if (!O_have) return;
     n = (size_t)S_w * (size_t)S_h;
     for (i = 0; i < n; i++) {
@@ -945,6 +961,8 @@ int fb_open(int w, int h) {
     if (S_px && (S_w != w || S_h != h)) {
         free(S_px);
         S_px = 0;
+        free(S_zb);
+        S_zb = 0;
         S_opened = 0;
     }
     /* A NEW SURFACE IS A NEW HUD. The overlay layer is dropped on every
@@ -968,11 +986,13 @@ int fb_open(int w, int h) {
          * and the device never disagree. */
         S_px = (uint32_t *)calloc((size_t)S_w * (size_t)S_h, sizeof(uint32_t));
         if (!S_px) { close(S_fb_fd); S_fb_fd = -1; return -1; }
+        S_zb = (float *)calloc((size_t)S_w * (size_t)S_h, sizeof(float));
         S_opened = 1;
         return 0;
     }
     S_px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
     if (!S_px) return -1;
+    S_zb = (float *)calloc((size_t)w * (size_t)h, sizeof(float));
     S_opened = 1;
     return 0;
 }
@@ -986,6 +1006,39 @@ const uint32_t *fb_surface(int *w, int *h) {
     return S_px;
 }
 
+/* WRITABLE view of the same surface. The GPU readback lands HERE, in the
+ * device surface itself, instead of in a temporary buffer that is then
+ * converted and re-stored pixel by pixel (fb_gpu.c: _sh_gpu_flush). The
+ * readback's own convert already produces the exact word this surface
+ * holds — 0xAARRGGBB with A forced to 0xFF, row-major — so the intermediate
+ * frame and its 921k-pixel store loop were pure overhead: measured at
+ * 1280x720, ~17 ms of a ~55 ms frame. */
+uint32_t *fb_surface_rw(int *w, int *h) {
+    if (w) *w = S_w;
+    if (h) *h = S_h;
+    return S_px;
+}
+
+/* Push the RAM surface into the open device mapping in one pass per row.
+ * Returns 1 when it pushed, 0 when there is nothing to push or the device's
+ * pixel layout is not this surface's BGRX32 (the caller then stores pixel by
+ * pixel, which handles every other layout). This is the same bytes put_px
+ * writes, without the per-pixel address arithmetic: only reachable when a
+ * real device node is open, and /dev/null never gets here because it has no
+ * FBIOGET mapping. */
+int fb_sync_device(void) {
+    int y;
+    if (!S_fb_map || S_fb_bpp != 32) return 0;
+    if (S_fb_roff != 0 || S_fb_goff != 8 || S_fb_boff != 16) return 0;
+    for (y = 0; y < S_h; y++) {
+        memcpy(S_fb_map + (size_t)(y + S_fb_yoff) * (size_t)S_fb_line
+                        + (size_t)S_fb_xoff * 4u,
+               S_px + (size_t)y * (size_t)S_w,
+               (size_t)S_w * 4u);
+    }
+    return 1;
+}
+
 void fb_clear(uint32_t argb) {
     size_t n;
     if (!S_px) return;
@@ -993,6 +1046,13 @@ void fb_clear(uint32_t argb) {
     {
         size_t i;
         for (i = 0; i < n; i++) S_px[i] = argb;
+    }
+    /* A clear starts a new frame: the depth buffer goes with the pixels,
+     * or every frame after the first is rejected against the previous
+     * frame's depth. */
+    if (S_zb) {
+        size_t i;
+        for (i = 0; i < n; i++) S_zb[i] = 0.0f;
     }
 }
 
@@ -1069,6 +1129,7 @@ static int tri_covers(double ax, double ay, double bx, double by,
 static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
                        double x1, double y1, double s1, double u1, double v1,
                        double x2, double y2, double s2, double u2, double v2,
+                       double i0, double i1, double i2,
                        uint32_t rgb, int damage, int face) {
     int x, y;
     double minx, maxx, miny, maxy, area;
@@ -1093,9 +1154,21 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
     if (area == 0.0) return;
     if (area < 0.0) {           /* normalise: swap v1 and v2 */
         double tx = x1, ty = y1, ts = s1;
-        double tu = u1, tv = v1;
-        x1 = x2; y1 = y2; s1 = s2; u1 = u2; v1 = v2;
-        x2 = tx; y2 = ty; s2 = ts; u2 = tu; v2 = tv;
+        double tu = u1, tv = v1, ti = i1;
+        x1 = x2; y1 = y2; s1 = s2; u1 = u2; v1 = v2; i1 = i2;
+        x2 = tx; y2 = ty; s2 = ts; u2 = tu; v2 = tv; i2 = ti;
+        /* THE AREA HAS TO FOLLOW THE SWAP. The barycentrics below are
+         * divided by it, and the numerators are signed the same way the
+         * pre-swap winding was — so leaving `area` negative divides by
+         * the wrong sign and every weight comes out NEGATIVE for pixels
+         * inside the triangle (0.2,0.2 in a unit triangle gave
+         * w = -0.6, -0.2, 1.8). The weights still sum to 1, so a face
+         * whose three shades are equal (every cube face except the
+         * sides) is unaffected and the bug hid; on a side face it
+         * EXTRAPOLATES the gradient instead of interpolating it, and on
+         * the depth key below it produced negative 1/w and a triangle
+         * that could never win a depth test. */
+        area = -area;
     }
 
     /* whole-triangle off-screen: skip (the near-plane clamp can push
@@ -1122,6 +1195,18 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
             w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) / area;
             w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) / area;
             w2 = 1.0 - w0 - w1;
+            /* DEPTH, the device's rule. 1/w is the one attribute that is
+             * LINEAR in screen space over a planar triangle, so mixing it
+             * with the same barycentrics the shade uses gives the depth of
+             * the surface under this pixel. Larger 1/w is nearer; STRICT,
+             * so a fragment at exactly the stored depth loses and the one
+             * drawn first survives — VK_COMPARE_OP_LESS's tie-break. */
+            if (S_zb) {
+                size_t zi = (size_t)y * (size_t)S_w + (size_t)x;
+                float iw = (float)(w0 * i0 + w1 * i1 + w2 * i2);
+                if (iw <= S_zb[zi]) continue;
+                S_zb[zi] = iw;
+            }
             sh = w0 * s0 + w1 * s1 + w2 * s2;
             if (sh < 0.0) sh = 0.0;
             if (sh > 1.0) sh = 1.0;
@@ -1262,7 +1347,16 @@ static void draw_cube(double ox, double oy, double oz,
     FB_TEX_IDX = texidx;
     FB_TEX_ACTIVE = (T_n > 0);
 
-    /* PAINTER'S ALGORITHM: draw far faces first.
+    /* ORDER, then DEPTH. The device is a depth buffer with
+     * VK_COMPARE_OP_LESS, so the pixels are decided per pixel there and
+     * the only thing order can do here is break an exact tie. Faces are
+     * therefore still emitted far-to-near (the sort below), which keeps
+     * a tie going the way the eye expects, and tri_shaded now refuses a
+     * fragment that is not nearer than what is already in S_zb — the
+     * same strict rule, so the two paths order overlapping geometry
+     * identically instead of one sorting and one testing.
+     *
+     * PAINTER'S ALGORITHM, historically: draw far faces first.
      *
      * The game's /dev/webgl/buffer/cube index order is a fixed
      * face list, NOT a depth order — with a real depth buffer the GPU
@@ -1312,6 +1406,7 @@ static void draw_cube(double ox, double oy, double oz,
             int fi = order[b];
             double px[8], py[8], sh[8];  /* the clipped screen-space polygon */
             double pu[8], pv[8];          /* ... and its texture-space corners */
+            double pi[8];                 /* ... and 1/w, its depth key */
             const double *fuv = CUBE_UV;  /* the cube's own aUv table */
             double gx0 = -1.0, gy0 = -1.0;
             double gx1 = (double)S_w + 1.0, gy1 = (double)S_h + 1.0;
@@ -1394,7 +1489,16 @@ static void draw_cube(double ox, double oy, double oz,
                     double fz = CUBE_P[vi*3+2] * sz / 1000000.0 + oz - C_z;
                     double dx = fx * C_cos + fz * C_sin;
                     double dz = -fx * C_sin + fz * C_cos;
-                    if (nvx * dx + n[1] * fy + nvz * dz >= 0.0) front = 1;
+                    /* N·P < 0 IS "visible": the normal points back at the
+                     * eye. The test used to read `>= 0`, which keeps the
+                     * faces pointing AWAY and culls the ones facing the
+                     * viewer — so every cube showed its far side. The
+                     * symptom that found it: a cube below the eye drew its
+                     * BOTTOM face (shade 500) where its top (1000) belongs,
+                     * measured against the game's own bash rasterizer on the
+                     * same first frame, and against the GPU path, which
+                     * depth-testes and therefore showed the top. */
+                    if (nvx * dx + n[1] * fy + nvz * dz < 0.0) front = 1;
                 }
                 if (!front) continue;
             }
@@ -1414,6 +1518,7 @@ static void draw_cube(double ox, double oy, double oz,
                     sh[np] = s0;
                     pu[np] = fuv[vi*2+0];
                     pv[np] = fuv[vi*2+1];
+                    pi[np] = 1.0 / a.w;
                     np++;
                 }
                 if ((a.w > W_NEAR) != (b2.w > W_NEAR) && np < 8) {
@@ -1423,6 +1528,9 @@ static void draw_cube(double ox, double oy, double oz,
                     sh[np] = s0 + (s1 - s0) * u;
                     pu[np] = fuv[vi*2+0] + (fuv[vj*2+0] - fuv[vi*2+0]) * u;
                     pv[np] = fuv[vi*2+1] + (fuv[vj*2+1] - fuv[vi*2+1]) * u;
+                    /* the crossing point is on the face, so its depth is
+                     * 1/(the lerped w), not the lerp of the 1/w's */
+                    pi[np] = 1.0 / iv.w;
                     np++;
                 }
             }
@@ -1450,7 +1558,7 @@ static void draw_cube(double ox, double oy, double oz,
              * that face's corner. Clipping into a scratch array and
              * copying back costs one 8-element struct copy per pass. */
             {
-                double qx[8], qy[8], qs[8], qu[8], qv[8];
+                double qx[8], qy[8], qs[8], qu[8], qv[8], qi[8];
                 for (k = 0; k < 4 && np >= 3; k++) {
                     double nx, ny, d;
                     int m = 0, e;
@@ -1466,7 +1574,7 @@ static void draw_cube(double ox, double oy, double oz,
                         double d1 = px[e2] * nx + py[e2] * ny + d;
                         if (d0 >= 0.0 && m < 8) {
                             qx[m] = px[e]; qy[m] = py[e]; qs[m] = sh[e];
-                            qu[m] = pu[e]; qv[m] = pv[e]; m++;
+                            qu[m] = pu[e]; qv[m] = pv[e]; qi[m] = pi[e]; m++;
                         }
                         if ((d0 >= 0.0) != (d1 >= 0.0) && m < 8) {
                             double u = d0 / (d0 - d1);
@@ -1475,13 +1583,16 @@ static void draw_cube(double ox, double oy, double oz,
                             qs[m] = sh[e] + (sh[e2] - sh[e]) * u;
                             qu[m] = pu[e] + (pu[e2] - pu[e]) * u;
                             qv[m] = pv[e] + (pv[e2] - pv[e]) * u;
+                            /* 1/w is affine in screen space over a plane,
+                             * so this lerp is exact for a clipped edge */
+                            qi[m] = pi[e] + (pi[e2] - pi[e]) * u;
                             m++;
                         }
                     }
                     np = m;
                     for (e = 0; e < np; e++) {
                         px[e] = qx[e]; py[e] = qy[e]; sh[e] = qs[e];
-                        pu[e] = qu[e]; pv[e] = qv[e];
+                        pu[e] = qu[e]; pv[e] = qv[e]; pi[e] = qi[e];
                     }
                 }
             }
@@ -1490,6 +1601,7 @@ static void draw_cube(double ox, double oy, double oz,
                 tri_shaded(px[0], py[0], sh[0], pu[0], pv[0],
                            px[k - 1], py[k - 1], sh[k - 1], pu[k - 1], pv[k - 1],
                            px[k], py[k], sh[k], pu[k], pv[k],
+                           pi[0], pi[k - 1], pi[k],
                            rgb, damage, fi / 2);
         }
     }
@@ -1582,6 +1694,388 @@ void fb_blocks(const char *payload) {
     }
 }
 
+/* FB_PROF=1: the device path's per-frame split — how much of the frame is
+ * RECORDING the payload into the device frame versus the submit + fence +
+ * readback that ends it. Printed every 100 dispatched frames; silent
+ * otherwise (no getenv, no clock calls). */
+static long P_rec_us, P_fl_us;
+static int P_n;
+static double prof_now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
+}
+
+void fb_world(const char *payload) {
+    if (!payload || !S_px) return;
+    /* ONE PAYLOAD, ONE FRAME, ON THE DEVICE.
+     *
+     * A program that renders its world as a batched payload used to need
+     * a compiler-emitted split to reach `_sh_gpu_blocks`, which only
+     * exists for programs the transform recognises as device writers.
+     * This is the same contract at runtime, so ANY program (a shell one
+     * included) puts its world on the GPU path without a transform: same
+     * parser, same records, same draw order, one submit per payload.
+     *
+     * It flushes NOW rather than at present time on purpose. The HUD is
+     * 2D and is drawn into the same surface afterwards, so a frame that
+     * arrived at `fb_present` would land on top of the HUD and erase it.
+     *
+     * The GPU's compare mode draws its CPU reference by calling
+     * fb_blocks, hence the replay guard: without it, pinning
+     * SH2_FB_GPU=1 would recurse until the stack ran out.
+     */
+    if (!fb_gpu_replaying()) {
+        if (fb_gpu_blocks_ready(S_w, S_h)) {
+            /* _sh_gpu_blocks returns NON-ZERO when it recorded the payload on
+             * the device and 0 when it refused. This test had it the other
+             * way round, so every successful frame fell through to the CPU
+             * rasterizer WITHOUT a flush and every refusal flushed a frame
+             * that did not exist: the queue then accumulated one payload per
+             * frame (measured: 32 of them, 6087 records replayed into a
+             * single reference frame) and the device never drew anything.
+             * That is what the parity gate was reporting all along. */
+            {
+            int prof = (getenv("FB_PROF") != NULL);
+            double p0 = prof ? prof_now_us() : 0.0, p1 = 0.0;
+            if (_sh_gpu_blocks(payload)) {
+                if (prof) p1 = prof_now_us();
+                _sh_gpu_flush();
+                if (prof) {
+                    P_rec_us += (long)(p1 - p0);
+                    P_fl_us += (long)(prof_now_us() - p1);
+                    if (++P_n % 100 == 0) {
+                        fprintf(stderr, "fb_prof n=%d rec=%.2fms flush=%.2fms\n",
+                                P_n, P_rec_us / 100 / 1000.0, P_fl_us / 100 / 1000.0);
+                        P_rec_us = 0; P_fl_us = 0;
+                    }
+                }
+                return;
+            }
+            }
+            /* Refused: release the abandoned frame now (its abort replays
+             * the queued ops on the CPU), then let the CPU own this payload.
+             * Drawing an opaque cube twice is a no-op, so this is safe even
+             * when the abort's replay already covered it. */
+            _sh_gpu_flush();
+        }
+    }
+    fb_blocks(payload);
+}
+
+void fb_clear_black(void) { fb_clear(0xFF000000u); }
+
+/* FRAME PACING WITHOUT A FORK. The loop used to pace itself with the
+ * shell's `sleep 0.013`, which fork+execs /bin/sleep: measured on this
+ * box that call costs 4-6ms MORE than the time asked for, so a frame
+ * that asked to wait 13ms pushed the frame to ~23ms -- over the 16.7ms
+ * refresh and half the target frame rate. nanosleep takes the time it is
+ * given. Returns immediately for a non-positive request so the caller
+ * can pass a computed remainder without testing it. */
+void fb_sleep_us(long long us) {
+    struct timespec ts;
+    if (us <= 0) return;
+    ts.tv_sec = (time_t)(us / 1000000LL);
+    ts.tv_nsec = (long)((us % 1000000LL) * 1000LL);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+}
+
+/* the static-layer recorder (defined below, with the cache it fills) */
+static void hud_rec_span(int y, int x0, int n, int r, int g, int b);
+static void hud_rec_blend(int x, int y, int r, int g, int b, int a);
+
+void fb_span(int y, int x0, int n, int r, int g, int b) {
+    int k;
+    uint32_t rgb;
+    hud_rec_span(y, x0, n, r, g, b);
+    if (!S_px || n <= 0 || y < 0 || y >= S_h) return;
+    if (x0 < 0) { n += x0; x0 = 0; }
+    if (x0 >= S_w) return;
+    if (x0 + n > S_w) n = S_w - x0;
+    if (n <= 0) return;
+    if (r < 0) r = 0; if (r > 255) r = 255;
+    if (g < 0) g = 0; if (g > 255) g = 255;
+    if (b < 0) b = 0; if (b > 255) b = 255;
+    rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    if (!S_fb_map) {
+        /* No device mapping: the run is a plain store into the RAM surface,
+         * with no per-pixel bounds check and no device branch. This is the
+         * HUD's opaque fill (the gun is ~400k pixels of it). */
+        uint32_t *dst = S_px + (size_t)y * (size_t)S_w + (size_t)x0;
+        for (k = 0; k < n; k++) dst[k] = rgb;
+        return;
+    }
+    for (k = 0; k < n; k++) put_px(x0 + k, y, rgb);
+}
+
+/* Source-over, integer, the row blender's own arithmetic and rounding. */
+/* THE STATIC HUD LAYER, CACHED AS ITS RESOLVED SPANS AND PIXELS. Every
+ * presented frame repaints the static HUD (labels, instructions, gun, radar
+ * base) because render_frame starts from a cleared surface, and the layer is
+ * pixel-identical to the previous frame until the level or a setting changes.
+ *
+ * Recording the two fill PRIMITIVES was not enough: replaying a convex
+ * quad re-runs its four half-plane tests per pixel and a glyph cell re-runs
+ * its coverage arithmetic, which measured 4.5 ms a frame at 1280x720 for 495
+ * ops — the geometry, not the shell, was the cost.
+ *
+ * So the capture records what the primitives RESOLVE TO: each opaque run
+ * fb_span writes and each source-over fb_blend_px applies, in order, with the
+ * arguments they were called with. Replay issues those same two primitives
+ * with those same arguments in that same order, so the pixels are identical
+ * by construction — not merely equivalent — while the coverage math happens
+ * once, on the capture frame. */
+typedef struct {
+    int kind;                 /* 0 = opaque run, 1 = source-over pixel */
+    int y, x0, n;             /* run: row, start column, length */
+    int r, g, b, a;           /* colour (a unused for a run) */
+    int x;                    /* pixel: column */
+} Fb_hud_item;
+static Fb_hud_item *S_hi;
+static int S_hin, S_hicap, S_hrec;
+static uint32_t *S_hv_world, *S_hv_built;
+static int S_hv_on;
+static int S_hwant_verify = -1;   /* -1 = not read yet */
+
+static Fb_hud_item *hud_item(void) {
+    if (S_hin >= S_hicap) {
+        int nc = S_hicap ? S_hicap * 2 : 1024;
+        Fb_hud_item *np = (Fb_hud_item *)realloc(S_hi, (size_t)nc * sizeof *np);
+        if (!np) return NULL;
+        S_hi = np;
+        S_hicap = nc;
+    }
+    return &S_hi[S_hin++];
+}
+
+static void hud_rec_span(int y, int x0, int n, int r, int g, int b) {
+    Fb_hud_item *it;
+    if (!S_hrec) return;
+    it = hud_item();
+    if (!it) return;
+    it->kind = 0; it->y = y; it->x0 = x0; it->n = n;
+    it->r = r; it->g = g; it->b = b; it->a = 0; it->x = 0;
+}
+
+static void hud_rec_blend(int x, int y, int r, int g, int b, int a) {
+    Fb_hud_item *it;
+    if (!S_hrec) return;
+    it = hud_item();
+    if (!it) return;
+    it->kind = 1; it->x = x; it->y = y; it->r = r; it->g = g; it->b = b; it->a = a;
+    it->x0 = 0; it->n = 0;
+}
+
+/* fb_hud_capture 1 starts a fresh recording, 0 ends it (and reports what the
+ * layer resolved to on FB_PROF, so the cache's size is visible).
+ *
+ * SH2_HUD_VERIFY=1 checks the cache instead of trusting it: the surface the
+ * capture starts from is saved, so when the capture ends the runtime can
+ * restore that surface, apply the REPLAY, and compare the result with the
+ * frame the REBUILD just produced. The replay is supposed to be identical by
+ * construction; this proves it on the real layer, once, without a second
+ * run — and prints the differing pixel count, so a report can say which it
+ * was. */
+void fb_hud_capture(int on) {
+    size_t n = (size_t)S_w * (size_t)S_h;
+    if (S_hwant_verify < 0) S_hwant_verify = getenv("SH2_HUD_VERIFY") != NULL;
+    if (on) {
+        S_hin = 0;
+        if (S_hwant_verify) {
+            free(S_hv_world);
+            free(S_hv_built);
+            S_hv_world = (uint32_t *)malloc(n * 4u);
+            S_hv_built = (uint32_t *)malloc(n * 4u);
+            if (S_hv_world && S_hv_built && S_px) {
+                memcpy(S_hv_world, S_px, n * 4u);
+                S_hv_on = 1;
+            } else {
+                S_hv_on = 0;
+            }
+        }
+    }
+    S_hrec = on ? 1 : 0;
+    if (!on && getenv("FB_PROF")) {
+        fprintf(stderr, "hud_cache items=%d\n", S_hin);
+    }
+    if (!on && S_hv_on) {
+        long diff = 0, i;
+        S_hv_on = 0;
+        S_hwant_verify = 0;
+        memcpy(S_hv_built, S_px, n * 4u);       /* world + rebuilt HUD */
+        memcpy(S_px, S_hv_world, n * 4u);       /* back to the bare world */
+        fb_hud_replay();                        /* what a later frame does */
+        for (i = 0; i < (long)n; i++) {
+            if ((S_px[i] & 0x00FFFFFFu) != (S_hv_built[i] & 0x00FFFFFFu)) diff++;
+        }
+        memcpy(S_px, S_hv_built, n * 4u);       /* keep the real frame */
+        fprintf(stderr, "hud_verify items=%d differing=%ld of %ld\n",
+                S_hin, diff, (long)n);
+    }
+}
+
+int fb_hud_replay(void) {
+    int i, n = S_hin;
+    struct timespec t0, t1;
+    int prof = getenv("FB_PROF") != NULL;
+    if (prof) clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (i = 0; i < n; i++) {
+        if (S_hi[i].kind == 0)
+            fb_span(S_hi[i].y, S_hi[i].x0, S_hi[i].n,
+                    S_hi[i].r, S_hi[i].g, S_hi[i].b);
+        else
+            fb_blend_px(S_hi[i].x, S_hi[i].y, S_hi[i].r, S_hi[i].g, S_hi[i].b,
+                        S_hi[i].a);
+    }
+    if (prof) {
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        fprintf(stderr, "hud_replay n=%d t=%.2fms\n", n,
+                (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+    }
+    return n;
+}
+
+void fb_blend_px(int x, int y, int r, int g, int b, int a) {
+    uint32_t dst, out;
+    int ia, dr, dg, db;
+    hud_rec_blend(x, y, r, g, b, a);
+    if (!S_px || x < 0 || y < 0 || x >= S_w || y >= S_h) return;
+    if (a <= 0) return;
+    if (a > 255) a = 255;
+    if (r < 0) r = 0; if (r > 255) r = 255;
+    if (g < 0) g = 0; if (g > 255) g = 255;
+    if (b < 0) b = 0; if (b > 255) b = 255;
+    if (a >= 255) {
+        /* Opaque is the common case inside a glyph cell and for every flat
+         * quad colour: source-over with a=255 is exactly the source pixel
+         * (r*255 + dr*0)/255 == r, so the blend arithmetic is skipped. */
+        put_px(x, y, ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
+        return;
+    }
+    dst = S_px[(size_t)y * (size_t)S_w + (size_t)x];
+    dr = (int)((dst >> 16) & 0xFF);
+    dg = (int)((dst >> 8) & 0xFF);
+    db = (int)(dst & 0xFF);
+    ia = 255 - a;
+    out = ((uint32_t)((r * a + dr * ia) / 255) << 16)
+        | ((uint32_t)((g * a + dg * ia) / 255) << 8)
+        |  (uint32_t)((b * a + db * ia) / 255);
+    put_px(x, y, out);
+}
+
+/* ONE GLYPH CELL, IN ONE CALL. Each cell is a milli-pixel rectangle whose
+ * antialiased edge coverage is the overlap area of every surface pixel with
+ * it; the shell ran that as a nested loop, ~70 shell iterations per cell
+ * with the coverage arithmetic in shell variables and one fb_blend_px call
+ * per covered pixel. The static HUD is ~600 cells, so a HUD that has not
+ * changed cost ~9 ms of every frame (measured: hudb=8-9 ms/f at 1280x720).
+ *
+ * This is the same arithmetic in C, with the same clamps, the same integer
+ * truncation (cov*255/1000000) and the same fb_blend_px target, so the
+ * pixels are byte-identical. */
+void fb_cell_fill(int x0, int y0, int x1, int y1, int r, int g, int b) {
+    int x, y, px0, px1, py0, py1;
+    if (!S_px) return;
+    px0 = x0 / 1000; px1 = x1 / 1000;
+    py0 = y0 / 1000; py1 = y1 / 1000;
+    for (y = py0; y <= py1; y++) {
+        int ylo, yhi, oy0, oy1, oy;
+        if (y < 0 || y >= S_h) continue;
+        ylo = y * 1000; yhi = ylo + 1000;
+        oy0 = ylo > y0 ? ylo : y0;
+        oy1 = yhi < y1 ? yhi : y1;
+        oy = oy1 - oy0;
+        if (oy < 0) oy = 0;
+        if (oy > 1000) oy = 1000;
+        for (x = px0; x <= px1; x++) {
+            int xlo, xhi, ox0, ox1, ox, cov, a;
+            if (x < 0 || x >= S_w) continue;
+            xlo = x * 1000; xhi = xlo + 1000;
+            ox0 = xlo > x0 ? xlo : x0;
+            ox1 = xhi < x1 ? xhi : x1;
+            ox = ox1 - ox0;
+            if (ox < 0) ox = 0;
+            if (ox > 1000) ox = 1000;
+            cov = ox * oy;
+            if (cov <= 0) continue;
+            if (ox == 1000 && oy == 1000) {
+                /* fully covered: no coverage arithmetic, no blend. Written
+                 * through fb_span's one-pixel run so the static-layer
+                 * capture sees the same primitive the replay re-issues. */
+                fb_span(y, x, 1, r, g, b);
+                continue;
+            }
+            a = cov * 255 / 1000000;
+            if (a > 0) fb_blend_px(x, y, r, g, b, a);
+        }
+    }
+}
+
+/* ONE QUAD, IN ONE CALL. The HUD is drawn as convex quads (panels, the
+ * gun, the radar base, glyph cells) and the shell's fill loops four edge
+ * tests PER PIXEL through the shell's variable store — measured at ~2 µs
+ * a pixel, which is milliseconds a frame for a HUD that has not changed.
+ *
+ * This is the same algorithm, not an approximation of it: the same
+ * integer half-plane test on the pixel's top-left corner (not its
+ * centre), the same inclusive bounding box clamped to the surface, the
+ * same run coalescing for an opaque quad (fb_span) and the same
+ * source-over (fb_blend_px) for a translucent one. A pixel is written at
+ * most once whichever path it takes, so the frame is byte-identical to
+ * the shell loop's.
+ *
+ * Corners are PIXEL coordinates (they may be off-surface; the box is
+ * clamped), colour channels 0..255, alpha 0..255. */
+static int q_cover(int ax, int ay, int bx, int by, int cx, int cy) {
+    long long e1 = (long long)(bx - ax) * (long long)(cy - ay);
+    long long e2 = (long long)(by - ay) * (long long)(cx - ax);
+    return (e1 - e2) >= 0;
+}
+
+void fb_quad_fill(int x0, int y0, int x1, int y1, int x2, int y2,
+                  int x3, int y3, int cr, int cg, int cb, int ca) {
+    int minx, maxx, miny, maxy, x, y;
+    if (!S_px || ca <= 0) return;
+    minx = x0; if (x1 < minx) minx = x1; if (x2 < minx) minx = x2; if (x3 < minx) minx = x3;
+    maxx = x0; if (x1 > maxx) maxx = x1; if (x2 > maxx) maxx = x2; if (x3 > maxx) maxx = x3;
+    miny = y0; if (y1 < miny) miny = y1; if (y2 < miny) miny = y2; if (y3 < miny) miny = y3;
+    maxy = y0; if (y1 > maxy) maxy = y1; if (y2 > maxy) maxy = y2; if (y3 > maxy) maxy = y3;
+    if (maxx < 0 || maxy < 0 || minx >= S_w || miny >= S_h) return;
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx > S_w - 1) maxx = S_w - 1;
+    if (maxy > S_h - 1) maxy = S_h - 1;
+    for (y = miny; y <= maxy; y++) {
+        int runx = -1, runlen = 0;
+        for (x = minx; x <= maxx; x++) {
+            int in = q_cover(x0, y0, x1, y1, x, y)
+                  && q_cover(x1, y1, x2, y2, x, y)
+                  && q_cover(x2, y2, x3, y3, x, y)
+                  && q_cover(x3, y3, x0, y0, x, y);
+            if (in) {
+                if (ca >= 255) {
+                    if (runx >= 0) runlen++;
+                    else { runx = x; runlen = 1; }
+                } else {
+                    if (runx >= 0) { fb_span(y, runx, runlen, cr, cg, cb); runx = -1; runlen = 0; }
+                    fb_blend_px(x, y, cr, cg, cb, ca);
+                }
+            } else if (runx >= 0) {
+                fb_span(y, runx, runlen, cr, cg, cb);
+                runx = -1; runlen = 0;
+            }
+        }
+        if (runx >= 0) fb_span(y, runx, runlen, cr, cg, cb);
+    }
+}
+
+void fb_set_camera_milli(long long x, long long y, long long z,
+                         long long yaw_milli, long long shift) {
+    fb_set_camera((double)x / 1000000.0, (double)y / 1000000.0,
+                  (double)z / 1000000.0, (double)yaw_milli / 1000.0,
+                  (double)shift / 1000000.0);
+}
+
 int fb_window_open(void) {
     /* LAZY, AND THE SIZE IS THE SURFACE'S OWN. A real /dev/fb0 is the
      * display already, so there is nothing to open and nothing to
@@ -1645,8 +2139,20 @@ int fb_present(void) {
          * over it once per presented frame. Compositing per draw call
          * would put the HUD under the next cube, which is behind it in
          * depth and in the payload's order. */
-        ov_composite();
-        fbwin_present(S_px, S_w, S_h);
+        {
+            /* FB_PROF: the two halves of a present. `comp` is the HUD
+             * overlay blend over 720p, `blit` is the window transfer. */
+            int prof = getenv("FB_PROF") != NULL;
+            double p0 = prof ? prof_now_us() : 0.0, p1 = 0.0, p2 = 0.0;
+            ov_composite();
+            if (prof) p1 = prof_now_us();
+            fbwin_present(S_px, S_w, S_h);
+            if (prof) {
+                p2 = prof_now_us();
+                fprintf(stderr, "present_prof comp=%.2fms blit=%.2fms\n",
+                        (p1 - p0) / 1000.0, (p2 - p1) / 1000.0);
+            }
+        }
     }
     return 0;
 }

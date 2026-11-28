@@ -716,6 +716,21 @@ int fbwin_present(const uint32_t *argb, int w, int h) {
     X_dirty = 0;
 
     bps = X_bpp / 8;
+    /* FAST PACK. On a little-endian 32-bit visual whose masks put R in bits
+     * 16-23 (mask 0xff0000), G in 8-15 and B in 0-7, the image word IS the
+     * surface word: 0x00RRGGBB in both, byte for byte. The per-pixel loop
+     * below then does 921k shift/test/store sequences at 720p to arrive at
+     * the byte it already had — measured as most of a ~12 ms present. In
+     * this one case the whole pack is a row memcpy. The padding byte differs
+     * (the surface carries 0xFF alpha, the loop wrote 0); a depth-24 visual
+     * ignores it. Every other layout still takes the exact original path. */
+    if (bps == 4 && !X_msb && X_rsh == 16 && X_gsh == 8 && X_bsh == 0) {
+        int fy;
+        for (fy = 0; fy < h; fy++)
+            memcpy(X_data + (size_t)fy * (size_t)X_stride,
+                   argb + (size_t)fy * (size_t)w, (size_t)w * 4u);
+        goto packed;
+    }
     for (y = 0; y < h; y++) {
         unsigned char *row = X_data + (size_t)y * (size_t)X_stride;
         for (x = 0; x < w; x++) {
@@ -774,6 +789,7 @@ int fbwin_present(const uint32_t *argb, int w, int h) {
             }
         }
     }
+packed:
     X.XPutImage(X_dpy, X_win, X_gc, X_img, 0, 0, 0, 0,
                 (unsigned int)w, (unsigned int)h);
     X.XFlush(X_dpy);
