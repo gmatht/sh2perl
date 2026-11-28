@@ -362,6 +362,10 @@ pub struct Render {
     /// `exec N>&M` fd dups (the emulated shell's fd table) — a later
     /// `>&N` redirect resolves through this map to the dup'd target
     fd_dups: HashMap<i64, i64>,
+    /// `exec N>file` / `exec N>>file`: the file a numbered fd was opened on
+    /// (fd → (rendered path expr, mode)). A later `>&N` writes there — the
+    /// dup table alone only knew `&M` targets.
+    fd_files: HashMap<i64, (String, String)>,
     /// runtime helper fns needed (dependency closure)
     helpers: BTreeSet<String>,
     /// Rust identifier per shell var name (sanitize + de-dup)
@@ -11550,30 +11554,56 @@ impl Render {
         let old_depth = self.depth;
         self.depth = 0;
         let cond_block = self.cond_block(&cond);
-        // bash: a while whose condition never tests true exits 0;
-        // otherwise the loop's rc = the last body command's rc (the cond
-        // eval clobbers __SH_RC, so the body's rc is captured + restored)
-        let ran = self.gensym("__sh_while_ran");
-        let last = self.gensym("__sh_while_last");
-        self.emit(&format!("let mut {ran} = false;"));
-        self.emit(&format!("let mut {last} = 0;"));
-        self.emit(&format!("while {cond_block} {{"));
-        self.loop_depth += 1;
-        self.depth += 1;
-        self.emit(&format!("{ran} = true;"));
-        self.loop_rc_last.push(last.clone());
-        for s in &body {
-            self.stmt(s);
+        // A `while` whose body always ends in `break` runs at most once. The
+        // emitted loop would be clippy's `never_loop` (and the gate builds
+        // the program under `-D warnings`), and the semantics ARE an `if`:
+        // break's status is 0 in this emulation, a false condition exits 0.
+        if matches!(body.last(), Some(IrStmt::Break)) {
+            let body = &body[..body.len() - 1];
+            // the condition is a block: bind it first (clippy's
+            // `blocks_in_conditions` rejects `if { … } {`)
+            let cnd = self.gensym("__sh_if_cond");
+            self.emit(&format!("let mut {cnd} = false;"));
+            self.emit(&format!("{cnd} = {cond_block};"));
+            self.emit(&format!("if {cnd} {{"));
+            self.depth += 1;
+            self.unwind_begin();
+            for s in body {
+                self.stmt(s);
+            }
+            self.unwind_end();
+            self.trim_trailing_blanks();
+            self.depth -= 1;
+            self.emit("}");
+            if !self.rc_disabled {
+                self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+            }
+        } else {
+            // bash: a while whose condition never tests true exits 0;
+            // otherwise the loop's rc = the last body command's rc (the cond
+            // eval clobbers __SH_RC, so the body's rc is captured + restored)
+            let ran = self.gensym("__sh_while_ran");
+            let last = self.gensym("__sh_while_last");
+            self.emit(&format!("let mut {ran} = false;"));
+            self.emit(&format!("let mut {last} = 0;"));
+            self.emit(&format!("while {cond_block} {{"));
+            self.loop_depth += 1;
+            self.depth += 1;
+            self.emit(&format!("{ran} = true;"));
+            self.loop_rc_last.push(last.clone());
+            for s in &body {
+                self.stmt(s);
+            }
+            self.loop_rc_last.pop();
+            self.emit(&format!("{last} = __SH_RC.load(Ordering::SeqCst);"));
+            self.unwind_loop_end();
+            self.depth -= 1;
+            self.loop_depth -= 1;
+            self.emit("}");
+            self.emit(&format!(
+                "if {ran} {{ __SH_RC.store({last}, Ordering::SeqCst); }} else {{ __SH_RC.store(0, Ordering::SeqCst); }}"
+            ));
         }
-        self.loop_rc_last.pop();
-        self.emit(&format!("{last} = __SH_RC.load(Ordering::SeqCst);"));
-        self.unwind_loop_end();
-        self.depth -= 1;
-        self.loop_depth -= 1;
-        self.emit("}");
-        self.emit(&format!(
-            "if {ran} {{ __SH_RC.store({last}, Ordering::SeqCst); }} else {{ __SH_RC.store(0, Ordering::SeqCst); }}"
-        ));
         let block = self.out.join("\n");
         self.out = saved;
         self.depth = old_depth;
@@ -11843,11 +11873,17 @@ impl Render {
                 if let Some(rest) = ts.strip_prefix('&') {
                     if rest == "-" {
                         self.fd_dups.remove(&r.fd);
+                        self.fd_files.remove(&r.fd);
                     } else if r.fd != 0 && r.fd != 1 && r.fd != 2 {
                         if let Ok(n) = rest.parse::<i64>() {
                             self.fd_dups.insert(r.fd, n);
                         }
                     }
+                } else if r.fd > 2 && matches!(r.mode.as_str(), "w" | "a") {
+                    // `exec 3>f` — a numbered fd bound to a FILE, not a dup:
+                    // remember the path so a later `>&3` writes there
+                    let te = self.expr_str(&r.target.clone().unwrap());
+                    self.fd_files.insert(r.fd, (te, r.mode.clone()));
                 }
             }
         }
@@ -12069,6 +12105,19 @@ impl Render {
         // stderr too — so capture the statement's stdout through the store's
         // capture sink and write it to the real stderr. A closed-fd dup
         // (`>&-`) or a dead fd still discards, via `null_dup` below.
+        // `exec 3>f` then `>&3`: route the statement's stdout to the file
+        // the numbered fd was opened on (append — the open happened at
+        // `exec` time), ahead of both the file-target and the null-dup path
+        let fd_file_out: Option<(String, String)> = out_redirs
+            .iter()
+            .filter(|r| r.fd == 1)
+            .find_map(|r| match r.target.as_ref() {
+                Some(IrExpr::Str(ts, _)) => ts
+                    .strip_prefix('&')
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .and_then(|n| self.fd_files.get(&self.fd_resolve(n)).cloned()),
+                _ => None,
+            });
         let stderr_dup = file_redirs.is_empty()
             && out_redirs.iter().any(|r| {
                 r.fd == 1
@@ -12084,6 +12133,13 @@ impl Render {
                     .to_string(),
             );
             post.push("*__SH_OUT.lock().unwrap() = __oldcap;".to_string());
+        } else if let Some((te, _mode)) = fd_file_out {
+            used_outfile = true;
+            pre.push("let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());".to_string());
+            pre.push(format!(
+                "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::OpenOptions::new().append(true).create(true).open(&{te}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok());"
+            ));
+            post.push("__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __oldout);".to_string());
         } else if let Some(r) = file_redirs.first().copied().or(null_dup) {
             let te = if null_dup.is_some() && file_redirs.is_empty() {
                 // the closed-fd dup / stderr dup: /dev/null (the
@@ -14893,38 +14949,67 @@ impl Render {
                 // `ran`/`last` temporaries and no trailing restore
                 // (which would otherwise decay into an empty
                 // `if !ran { } else { }` once the stores are stripped).
-                let track = !self.rc_disabled && !crate::shir::stmt_status_write_is_unread(s);
-                let ran = self.gensym("__sh_while_ran");
-                let last = self.gensym("__sh_while_last");
-                if track {
-                    self.emit(&format!("let mut {ran} = false;"));
-                    self.emit(&format!("let mut {last} = 0;"));
-                }
-                self.emit(&format!("while {} {{", Self::unparen(&c)));
-                self.loop_depth += 1;
-                self.depth += 1;
-                if track {
-                    self.emit(&format!("{ran} = true;"));
-                    self.loop_rc_last.push(last.clone());
-                }
-                self.unwind_begin();
-                for s in body {
-                    self.stmt(s);
-                }
-                self.unwind_end();
-                if track {
-                    self.loop_rc_last.pop();
-                    self.emit(&format!("{last} = __SH_RC.load(Ordering::SeqCst);"));
-                }
-                self.trim_trailing_blanks();
-                self.unwind_loop_end();
-                self.depth -= 1;
-                self.loop_depth -= 1;
-                self.emit("}");
-                if track {
-                    self.emit(&format!(
-                        "if {ran} {{ __SH_RC.store({last}, Ordering::SeqCst); }} else {{ __SH_RC.store(0, Ordering::SeqCst); }}"
-                    ));
+                // A `while` whose body always ends in `break` runs at most
+                // once. The emitted loop is clippy's `never_loop` (the gate
+                // builds the program under `-D warnings`), and the semantics
+                // ARE an `if`: break's status is 0 in this emulation and a
+                // false condition exits 0 too — so is the capture after it,
+                // which is why the body is emitted without the break.
+                if matches!(body.last(), Some(IrStmt::Break)) {
+                    let body = &body[..body.len() - 1];
+                    // the condition is a block (a native `read`, a redirect
+                    // scope…): bind it first — clippy's
+                    // `blocks_in_conditions` rejects `if { … } {`
+                    let cnd = self.gensym("__sh_if_cond");
+                    self.emit(&format!("let mut {cnd} = false;"));
+                    self.emit(&format!("{cnd} = {};", Self::unparen(&c)));
+                    self.emit(&format!("if {cnd} {{"));
+                    self.depth += 1;
+                    self.unwind_begin();
+                    for s in body {
+                        self.stmt(s);
+                    }
+                    self.unwind_end();
+                    self.trim_trailing_blanks();
+                    self.depth -= 1;
+                    self.emit("}");
+                    if !self.rc_disabled {
+                        self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+                    }
+                } else {
+                    let track = !self.rc_disabled && !crate::shir::stmt_status_write_is_unread(s);
+                    let ran = self.gensym("__sh_while_ran");
+                    let last = self.gensym("__sh_while_last");
+                    if track {
+                        self.emit(&format!("let mut {ran} = false;"));
+                        self.emit(&format!("let mut {last} = 0;"));
+                    }
+                    self.emit(&format!("while {} {{", Self::unparen(&c)));
+                    self.loop_depth += 1;
+                    self.depth += 1;
+                    if track {
+                        self.emit(&format!("{ran} = true;"));
+                        self.loop_rc_last.push(last.clone());
+                    }
+                    self.unwind_begin();
+                    for s in body {
+                        self.stmt(s);
+                    }
+                    self.unwind_end();
+                    if track {
+                        self.loop_rc_last.pop();
+                        self.emit(&format!("{last} = __SH_RC.load(Ordering::SeqCst);"));
+                    }
+                    self.trim_trailing_blanks();
+                    self.unwind_loop_end();
+                    self.depth -= 1;
+                    self.loop_depth -= 1;
+                    self.emit("}");
+                    if track {
+                        self.emit(&format!(
+                            "if {ran} {{ __SH_RC.store({last}, Ordering::SeqCst); }} else {{ __SH_RC.store(0, Ordering::SeqCst); }}"
+                        ));
+                    }
                 }
             }
             IrStmt::DoWhile { body, cond, until } => {
