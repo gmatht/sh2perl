@@ -1002,7 +1002,10 @@ fn cat_peephole(text: &str) -> String {
                 continue;
             }
             if s[i..].starts_with("__sh_cat(&[])") {
-                out.push_str("Vec::<String>::new()");
+                // No element type: the sink decides (`Vec<Word>`, `Vec<String>`, …).
+                // Annotating `String` broke `__sh_wq(&…)` (E0308) for an empty
+                // `exec N>file` command.
+                out.push_str("Vec::new()");
                 i += "__sh_cat(&[])".len();
                 changed = true;
                 continue;
@@ -1099,7 +1102,7 @@ fn cat_peephole(text: &str) -> String {
                 if ok && depth == 0 && s[j..].starts_with("])") {
                     let inner = &s[i + "__sh_cat(&[vec![".len()..j - 1];
                     if inner.trim().is_empty() {
-                        out.push_str("Vec::<String>::new()");
+                        out.push_str("Vec::new()");
                     } else {
                         emit_list(&mut out, inner);
                     }
@@ -11962,7 +11965,7 @@ impl Render {
                         pre.push("let __oldin = __SH_STDIN.lock().unwrap().take();".to_string());
                         pre.push("let __oldinp = __SH_STDIN_PATH.lock().unwrap().take();".to_string());
                         pre.push(format!(
-                            "*__SH_STDIN.lock().unwrap() = std::fs::File::open(&{te}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok().map(Box::new);"
+                            "*__SH_STDIN.lock().unwrap() = std::fs::File::open(&{te}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok().map(|f| Box::new(f) as Box<dyn std::io::Read + Send>);"
                         ));
                         // a shell-out inheriting this stdin must see the
                         // REAL device fd (`tty < /dev/pts/5` needs
@@ -25553,12 +25556,12 @@ mod tests {
     #[test]
     fn cat_peephole_shapes() {
         // empty and single-literal cats collapse; everything else stays
-        assert_eq!(super::cat_peephole("__sh_cat(&[])"), "Vec::<String>::new()");
+        assert_eq!(super::cat_peephole("__sh_cat(&[])"), "Vec::new()");
         assert_eq!(
             super::cat_peephole("__sh_cat(&[vec![10.to_string()]])"),
             "vec![10.to_string()]"
         );
-        assert_eq!(super::cat_peephole("__sh_cat(&[vec![]])"), "Vec::<String>::new()");
+        assert_eq!(super::cat_peephole("__sh_cat(&[vec![]])"), "Vec::new()");
         // sequential singles both fire in one pass
         assert_eq!(
             super::cat_peephole("f(__sh_cat(&[vec![x]]), __sh_cat(&[vec![y]]))"),
