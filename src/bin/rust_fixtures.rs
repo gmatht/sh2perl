@@ -255,7 +255,14 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 4)];
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
 const WBV_MIN: usize = 62;
-const TOS_MAX: usize = 58;
+/// Re-pinned 58 -> 66 when `28_promote_safe` and `29_promote_poison` landed
+/// (the promotion boundary's two fixtures). The eight extra calls are not new
+/// waste: seven are the `__SH_VARS` store's own string path for the four POISON
+/// names, which by definition cannot be promoted, and one is the seed of a
+/// binding that is mutated (`name = format!(…)`) and therefore genuinely needs
+/// an owned `String`. The idiom measurement is unchanged at 0 findings, which
+/// is the number that would catch a NEW unnecessary one.
+const TOS_MAX: usize = 66;
 
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
@@ -653,6 +660,26 @@ fn clippy_lints(code: &str, name: &str, dir: &Path, optimised: bool) -> Result<(
 
 // ── main ─────────────────────────────────────────────────────────────────
 
+/// Fixtures that PIN the promotion boundary, so the slice can neither widen
+/// nor narrow silently:
+///
+/// * a name in the first list must be promoted (`let`/`let mut`), so if the
+///   safe slice ever NARROWS the run fails naming the name;
+/// * a name in the second list must stay in the `__SH_VARS` store — it is
+///   reached by a construct that names it at RUNTIME (`${!ref}`, `export`,
+///   `printf -v`) — so if the slice ever WIDENS the run fails naming it too.
+///
+/// This is an assertion, not a baseline: there is no count to drift and no
+/// way to absorb a change, only the two name sets the boundary is made of.
+const PROMOTION_EXPECT: &[(&str, &[&str], &[&str])] = &[
+    ("28_promote_safe", &["n", "name"], &[]),
+    (
+        "29_promote_poison",
+        &[],
+        &["exported", "fixed", "gone", "made"],
+    ),
+];
+
 /// The strict idiom set: the idiomatic-vs-ugly idioms the generated Rust is
 /// expected to satisfy, named one by one so a reader can diff the measurement.
 /// This is a set of IDIOMS — ownership, borrowing and conversion waste — not a
@@ -852,6 +879,39 @@ fn main() {
         // carrying it is really in the emitted text.
         let promoted = debashl::rust_backend::promoted_names(&prepare(&src));
         c.promoted = promoted.len();
+        // The promotion boundary, asserted from the emitted text on both sides:
+        // a promoted name must be bound by a `let`, a poison name must still
+        // reach the store under its own literal key.
+        if let Some((_, want_let, want_store)) =
+            PROMOTION_EXPECT.iter().find(|(f, _, _)| *f == name)
+        {
+            for w in *want_let {
+                if !promoted.iter().any(|p| p == w) {
+                    println!(
+                        "{name:<20} PROMOTION-NARROWED: `{w}` is in the safe slice but is no longer promoted"
+                    );
+                    failures += 1;
+                }
+            }
+            for w in *want_store {
+                if promoted.iter().any(|p| p == w) {
+                    println!(
+                        "{name:<20} PROMOTION-WIDENED: `{w}` is a poison name but is promoted to a `let`"
+                    );
+                    failures += 1;
+                }
+                let key = format!("\"{w}\"");
+                let reaches_store = code.contains(&format!("__sh_v_s({key})"))
+                    || code.contains(&format!("__sh_v_set_s({key}"))
+                    || code.contains(&format!("__sh_v_set_i({key}"));
+                if !reaches_store {
+                    println!(
+                        "{name:<20} STORE-LOST: poison name `{w}` no longer reaches the store"
+                    );
+                    failures += 1;
+                }
+            }
+        }
         // The store: one `__SH_VARS` per program that needs it, no
         // per-variable static of any kind, and the number of accesses that
         // name a key (a helper BODY takes `name: &str`, so it does not
