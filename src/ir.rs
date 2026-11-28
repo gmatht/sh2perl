@@ -1175,7 +1175,7 @@ pub fn shir_to_perl_uncorrected(prog: &IrProgram) -> String {
 /// rendering. Render once with the mirror off and re-render when the body
 /// turns out to depend on it.
 pub fn shir_to_perl(prog: &IrProgram) -> String {
-    crate::render_ext::handlers::for_each_line::reset_render_counters();
+    reset_render_state();
     let corrected = corrected_program(prog);
     let read_carrier = crate::shir::ir_stmts_read_status(&corrected.stmts)
         || corrected
@@ -1186,6 +1186,13 @@ pub fn shir_to_perl(prog: &IrProgram) -> String {
     let src = shir_to_perl_raw(&corrected);
     let src = if src.contains("$CHILD_ERROR") || (src.contains("($? >> 8)") && !read_carrier) {
         set_childe_error_carrier(true);
+        // A second, complete render: it must not inherit the first pass's
+        // generated state. The heredoc stash is the one that BITES — the
+        // first pass leaves its stashed bodies behind (its text is thrown
+        // away), and the second pass then appends them on top of its own, so
+        // `x=$(sed … <<EOF)` emitted the heredoc body twice and the copy ran
+        // as commands.
+        reset_render_state();
         let again = shir_to_perl_raw(&corrected);
         set_childe_error_carrier(false);
         again
@@ -3263,14 +3270,26 @@ fn emit_stmt_owned(out: &mut String, stmt: &IrStmt, indent: usize) {
                                 // NOTHING (063_18 printed an empty line).
                                 // Route through `append_redirect_frag`, which
                                 // renders the real shell word.
-                                if !append_redirect_frag(&mut cmd, fd as i64, &r.mode, &r.target) {
+                                if !append_redirect_frag(
+                                    &mut cmd,
+                                    fd as i64,
+                                    &r.mode,
+                                    &r.target,
+                                    r as *const IrRedirect as usize,
+                                ) {
                                     ok = false;
                                     break;
                                 }
                             }
                             _ => match call_arg_str(&r.target) {
                                 Some(_) => {
-                                    if !append_redirect_frag(&mut cmd, fd as i64, &r.mode, &r.target) {
+                                    if !append_redirect_frag(
+                                        &mut cmd,
+                                        fd as i64,
+                                        &r.mode,
+                                        &r.target,
+                                        r as *const IrRedirect as usize,
+                                    ) {
                                         ok = false;
                                         break;
                                     }
@@ -9694,6 +9713,19 @@ fn var_ref_name(e: &IrExpr) -> Option<String> {
     }
 }
 
+/// Everything a render must not inherit from the previous render (or from the
+/// previous pass of the SAME render): the heredoc bodies collected for a
+/// command line that is still being assembled, and the generated-name
+/// counters.
+///
+/// THREAD-LOCAL by construction, and a render is supposed to be a pure
+/// function of its input; anything left behind is a leak, not a cache.
+pub(crate) fn reset_render_state() {
+    HEREDOC_BODIES.with(|b| b.borrow_mut().clear());
+    HEREDOC_KEYS.with(|k| k.borrow_mut().clear());
+    crate::render_ext::handlers::for_each_line::reset_render_counters();
+}
+
 thread_local! {
     /// Heredoc bodies collected by `append_redirect_frag` while a single
     /// shell command string is being rebuilt. They are appended AFTER the
@@ -9701,12 +9733,17 @@ thread_local! {
     /// follow every pipeline stage and redirect on that line.
     static HEREDOC_BODIES: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Redirect nodes whose body is already stashed for the line being built
+    /// (see `append_redirect_frag`'s heredoc arm). Cleared with the bodies.
+    static HEREDOC_KEYS: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Drain the heredoc bodies collected during one command rebuild and render
 /// the trailing `\n<body>\nDELIM` blocks. Empty string when there were none.
 fn take_heredoc_tail() -> String {
     let bodies = HEREDOC_BODIES.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    HEREDOC_KEYS.with(|k| k.borrow_mut().clear());
     let mut tail = String::new();
     for body in bodies {
         tail.push('\n');
@@ -9721,7 +9758,13 @@ fn take_heredoc_tail() -> String {
 
 /// Append one redirect's shell syntax (` > t`, ` 2>> t`, ` 2>&1`, ` <<< s`,
 /// ` <<DELIM\nbody\nDELIM`) to cmd. Returns false for unknown modes.
-fn append_redirect_frag(cmd: &mut String, fd: i64, mode: &str, target: &IrExpr) -> bool {
+fn append_redirect_frag(
+    cmd: &mut String,
+    fd: i64,
+    mode: &str,
+    target: &IrExpr,
+    key: usize,
+) -> bool {
     // A redirect target is frequently NOT a literal: `sort <<<"${cfg[*]}"`
     // carries a `param("slice", …)` expansion. `call_arg_str` yields None for
     // such a node and the old `.unwrap_or_default()` turned that into an EMPTY
@@ -9803,7 +9846,16 @@ fn append_redirect_frag(cmd: &mut String, fd: i64, mode: &str, target: &IrExpr) 
             // would double-apply on a body that legitimately keeps tabs).
             let op = if mode == "heredoc-tabs" { " <<-" } else { " <<" };
             cmd.push_str(&format!("{op}'_SH2DOC_'"));
-            HEREDOC_BODIES.with(|b| b.borrow_mut().push(tstr.clone()));
+            // ONE body per redirect NODE. A statement's shell text can be
+            // rebuilt more than once while it is being emitted (a probe that
+            // is then discarded, then the real build), and each rebuild
+            // reaches this arm for the SAME `IrRedirect`. Stashing twice made
+            // `x=$(sed … <<EOF)` emit the body twice — and the second copy ran
+            // as commands, because it sits after the terminator. The address
+            // of the redirect spec identifies the node for the whole render.
+            if HEREDOC_KEYS.with(|k| k.borrow_mut().insert(key)) {
+                HEREDOC_BODIES.with(|b| b.borrow_mut().push(tstr.clone()));
+            }
             return true;
         }
         // Process substitution (core-request perl-shir-20260806-1930):
@@ -10100,7 +10152,13 @@ fn redirect_call_to_cmd(call: &IrExpr) -> Option<String> {
                 };
                 for s in specs {
                     if let Some((fd, mode, target)) = redirect_spec_fields(s) {
-                        append_redirect_frag(&mut cmd, fd, &mode, &target);
+                        append_redirect_frag(
+                            &mut cmd,
+                            fd,
+                            &mode,
+                            &target,
+                            s as *const IrExpr as usize,
+                        );
                     }
                 }
             }
@@ -10298,7 +10356,13 @@ fn stmts_to_shell_cmd(stmts: &[IrStmt]) -> Option<String> {
             let mut cmd = stmts_to_shell_cmd(inner)?;
             for r in redirects {
                 let fd = r.fd.unwrap_or(1);
-                if !append_redirect_frag(&mut cmd, fd as i64, &r.mode, &r.target) {
+                if !append_redirect_frag(
+                    &mut cmd,
+                    fd as i64,
+                    &r.mode,
+                    &r.target,
+                    r as *const IrRedirect as usize,
+                ) {
                     return None;
                 }
             }

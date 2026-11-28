@@ -11,11 +11,13 @@
 # renderer's optional `sh2perl: uu-ffi ` notice is stripped.
 #
 # `bash tests/bash-parity.sh --all` (2026-11-29, shipped CLI, default stack)
-# sweeps every one of the 556 `examples/*.sh`: 538 match bash on stdout, stderr
+# sweeps every one of the 556 `examples/*.sh`: 539 match bash on stdout, stderr
 # and exit status (5 of them are parse-error fixtures, asserted to be REJECTED
-# rather than rendered); 18 are the known divergences listed below, each with
-# its reason (two of them are order-only, compared as a sorted multiset). Two
-# consecutive sweeps report the same verdict for every example. Total diff count: 0. No fixture is skipped: every entry below is
+# rather than rendered); 17 are the known divergences listed below, each with
+# its reason (two of them are order-only, compared as a sorted multiset).
+# EVERY remaining entry differs on STDERR TEXT ONLY — stdout and exit status are
+# identical — so none of them hides a wrong answer. Two consecutive sweeps
+# report the same verdict for every example. Total diff count: 0. No fixture is skipped: every entry below is
 # READ by the gate, reported as KNOWN with its reason, and shown in the
 # summary. The ledger is validated in the other direction too — an entry whose
 # fixture now matches bash, or that names a fixture which no longer exists,
@@ -44,10 +46,10 @@
 # `command not found` on a missing command: bash prints `<cmd>: command not
 # found`; the render reaches the command through the uu-ffi external seam,
 # which reports nothing for a missing name (or Perl's `Can't exec …`).
-examples/063_14_complex_redirects	nondeterministic: stderr order — `diff <(sort missing1) <(sort missing2) > f 2>&1` starts two subshells that write to the same descriptor, so bash itself prints the two `sort: cannot read` lines in either order (observed both ways); the gate compares this fixture's stderr as a sorted multiset, so a missing/extra/reworded line still fails
-examples/063_hard_to_parse	nondeterministic: stderr order — the script also runs `diff <(sort file1.txt) <(sort file2.txt)`, so the two `sort: cannot read` lines are emitted by concurrent subshells and bash itself prints them in either order; sorted multiset comparison, so a missing/extra/reworded line still fails
+examples/063_14_complex_redirects	nondeterministic: stderr order — `diff <(sort missing1) <(sort missing2) > f 2>&1` starts two subshells that write to the same descriptor, so bash itself prints the two `sort: cannot read` lines in either order (observed both ways); the gate compares this fixture's stderr as a sorted multiset, so a missing/extra/reworded line still fails — stdout and exit status identical
+examples/063_hard_to_parse	nondeterministic: stderr order — the script also runs `diff <(sort file1.txt) <(sort file2.txt)`, so the two `sort: cannot read` lines are emitted by concurrent subshells and bash itself prints them in either order; sorted multiset comparison, so a missing/extra/reworded line still fails — stdout and exit status identical
 examples/exitScript-after-test	missing-command diagnostic: bash prints `exitScript: command not found`, the uu-ffi seam reports nothing (stdout/exit match)
-examples/parse-case-dollarparen-pattern	missing-command diagnostic wording: bash `__docker_to_extglob: command not found` vs Perl `Can't exec "__docker_to_extglob": No such file or directory`
+examples/parse-case-dollarparen-pattern	missing-command diagnostic wording: bash `__docker_to_extglob: command not found` vs Perl `Can't exec "__docker_to_extglob": No such file or directory` — stdout and exit status identical
 #
 # A failed golden redirect: the status and stdout match; the message naming the
 # file is missing because the empty `$DEST` makes the target an empty path the
@@ -56,26 +58,24 @@ examples/lex-dot-in-var	failed redirection `<.new` (DEST unset): bash prints `.n
 examples/parse-dot-after-var	failed redirection `<.new` (DEST unset): bash prints `/path/to/file.new: No such file or directory`, the render prints nothing (stdout/exit match)
 #
 # Arithmetic syntax errors: both sides reject, with different text.
-examples/arithmetic-vs-command-subshell	arithmetic syntax error text: bash `echo test: arithmetic syntax error in expression (error token is "test")` vs Perl `<script>: syntax error in expression ("echo \"test\"")`
-examples/parse-dollar-in-arithmetic	arithmetic syntax error text: bash `* 100 + : arithmetic syntax error: operand expected (error token is "* 100 + ")`, the render prints nothing
+examples/arithmetic-vs-command-subshell	arithmetic syntax error text: bash `echo test: arithmetic syntax error in expression (error token is "test")` vs Perl `<script>: syntax error in expression ("echo \"test\"")` — stdout and exit status identical
+examples/parse-dollar-in-arithmetic	arithmetic syntax error text: bash `* 100 + : arithmetic syntax error: operand expected (error token is "* 100 + ")`, the render prints nothing — stdout and exit status identical
 #
 # `test`/`[` diagnostics and parser diagnostics.
-examples/parse-command-subst-in-test	`[` diagnostic: bash prints `[: foo: integer expected`, the render prints nothing
-examples/parse-unexpected-braceclose	bash prints the two-line `syntax error near unexpected token `}'` + `` `}'``; the render prints one line with `at <script> line 8.`
-examples/parse-unexpected-parenclose	bash prints the two-line `syntax error near unexpected token `)'` + `` `)'``; the render prints one line with `at <script> line 8.`
-examples/parse-unterminated-heredoc	bash warns `warning: here-document at line 4 delimited by end-of-file (wanted `EOF')`, the render accepts the input silently
+examples/parse-command-subst-in-test	`[` diagnostic: bash prints `[: foo: integer expected`, the render prints nothing — stdout and exit status identical
+examples/parse-unexpected-braceclose	bash prints the two-line `syntax error near unexpected token `}'` + `` `}'``; the render prints one line with `at <script> line 8.` — stdout and exit status identical
+examples/parse-unexpected-parenclose	bash prints the two-line `syntax error near unexpected token `)'` + `` `)'``; the render prints one line with `at <script> line 8.` — stdout and exit status identical
+examples/parse-unterminated-heredoc	bash warns `warning: here-document at line 4 delimited by end-of-file (wanted `EOF')`, the render accepts the input silently — stdout and exit status identical
 #
 # Undef reads: the `Use of uninitialized value …` class (see below).
-examples/parse-at-slice-param	undef positional read: Perl warns `Use of uninitialized value $__sh_args[0] in join or string`, bash expands it to empty
-examples/parse-heredoc-paren	undef `$1` read: Perl warns `Use of uninitialized value $1 in concatenation`, bash expands it to empty
-examples/parse-substring-expansion	undef positional read: Perl warns `Use of uninitialized value $__sh_args[2] in join or string`, bash expands it to empty
-examples/test-expression-backslash-continuation	undef `$FILE` read in file tests: Perl warns `Use of uninitialized value $argv[1] in open`, bash treats unset as empty
+examples/parse-at-slice-param	undef positional read: Perl warns `Use of uninitialized value $__sh_args[0] in join or string`, bash expands it to empty — stdout and exit status identical
+examples/parse-heredoc-paren	undef `$1` read: Perl warns `Use of uninitialized value $1 in concatenation`, bash expands it to empty — stdout and exit status identical
+examples/parse-substring-expansion	undef positional read: Perl warns `Use of uninitialized value $__sh_args[2] in join or string`, bash expands it to empty — stdout and exit status identical
+examples/test-expression-backslash-continuation	undef `$FILE` read in file tests: Perl warns `Use of uninitialized value $argv[1] in open`, bash treats unset as empty — stdout and exit status identical
 #
 # Escaping.
-examples/062_05_nested_command_substitution	the q{...} shell-text literal collapses the source's doubled backslash into one, so `tr -d '/\\'` reaches tr as a lone trailing backslash and GNU tr warns; stdout and exit match
+examples/062_05_nested_command_substitution	stderr only: the q<delim>-delimited shell text hands Perl one more unescape level than the word quoter assumed, so `tr -d '/\\'` gets a lone trailing backslash and GNU tr prints its portability warning; bash is silent. Stdout and exit are identical (the tr argument is text-only noise here) and the fix is the q-vs-word escaping unification, not a status bug — a local double-escape attempt broke backslash-dollar-brace, so it stays here — stdout and exit status identical
 #
-# A real defect, recorded rather than hidden (see below).
-examples/parse-heredoc-tab	`<<-` inside `$()`: the render emits the heredoc body twice, so the second copy runs as commands (`T1: command not found`); captured stdout still matches bash
 #
 # ── The undef-read warning class ─────────────────────────────────────────
 #
@@ -117,6 +117,25 @@ examples/parse-heredoc-tab	`<<-` inside `$()`: the render emits the heredoc body
 #   typeset-cmdsub                    unicode-in-string
 #   zsh-style-eval-redirect
 #
+# ── A heredoc inside a command substitution: FIXED (was double-emitted) ──
+#
+# `x=$(sed 's/a/A/' <<EOF …)` and the tab form `x=$(cat <<-END …)` emitted the
+# heredoc BODY TWICE: once inside the heredoc and once after its terminator,
+# where the copy ran as commands (`abc: command not found`). The cause was the
+# heredoc-body stash outliving the build that filled it: a statement's shell
+# text is rebuilt more than once while it is being emitted (a probe that is
+# thrown away, then the real build), so the same `IrRedirect` stashed the same
+# body twice, and the tail emitted both. Each redirect NODE now contributes one
+# body (identity-keyed), and the stash is cleared at the start of every render
+# and before the emitter's second pass, so nothing leaks between passes.
+#
+#   examples/parse-heredoc-tab.sh
+#     bash:  heredoc content=[indented content\nwith tabs]   stderr empty
+#     perl:  identical, stdout and stderr (was three `… : command not found`
+#            lines on stderr from the copied body)
+#
+# The fixture is compared for real now — it is not in the ledger.
+
 # ── Redirection shapes the emitter does not lower yet ────────────────────
 #
 # Found while writing tests/tier1/redirect_forms.sh and

@@ -100,8 +100,8 @@ sub __sh_pipe_run {
 
 __sh_pipe_run(q{echo 'alpha' > 'f1'}, "pipefail");
 $? = (__sh_pipe_run(q{echo 'beta' >> 'f1'}, "pipefail")) << 8; $CHILD_ERROR = $? >> 8;
-open my $_fl_fh3, '<', "f1"; unless (defined $_fl_fh3) { $! = 1; croak "open failed\n"; }
-while (my $__cat_line1 = <$_fl_fh3>) {
+open my $_fl_fh0, '<', "f1"; unless (defined $_fl_fh0) { $! = 1; croak "open failed\n"; }
+while (my $__cat_line1 = <$_fl_fh0>) {
     chomp $__cat_line1;
     say $__cat_line1;
     $? = 0 << 8; $CHILD_ERROR = $? >> 8;
@@ -110,8 +110,8 @@ print "out\n";
 $? = 0 << 8; $CHILD_ERROR = $? >> 8;
 system('bash', '-c', q{echo 'err' 1>&2});
 system('bash', '-c', q{echo 'both'; echo 'bad' 1>&2 > 'f2' 2>&1});$CHILD_ERROR = $? >> 8;
-open my $_fl_fh4, '<', "f2"; unless (defined $_fl_fh4) { $! = 1; croak "open failed\n"; }
-while (my $__cat_line2 = <$_fl_fh4>) {
+open my $_fl_fh1, '<', "f2"; unless (defined $_fl_fh1) { $! = 1; croak "open failed\n"; }
+while (my $__cat_line2 = <$_fl_fh1>) {
     chomp $__cat_line2;
     say $__cat_line2;
     $? = 0 << 8; $CHILD_ERROR = $? >> 8;
@@ -123,8 +123,8 @@ say "after=" . __sh_str(($CHILD_ERROR));
 $? = 0 << 8; $CHILD_ERROR = $? >> 8;
 $? = 0 << 8; $CHILD_ERROR = $? >> 8;
 open(my $__ofh0, '>', 'f3') or die "echo: 'f3': $ERRNO"; print $__ofh0 q{z
-}; close $__ofh0; $? = 0 << 8; $CHILD_ERROR = $? >> 8;open my $_fl_fh5, '<', "f3"; unless (defined $_fl_fh5) { $! = 1; croak "open failed\n"; }
-while (my $__cat_line3 = <$_fl_fh5>) {
+}; close $__ofh0; $? = 0 << 8; $CHILD_ERROR = $? >> 8;open my $_fl_fh2, '<', "f3"; unless (defined $_fl_fh2) { $! = 1; croak "open failed\n"; }
+while (my $__cat_line3 = <$_fl_fh2>) {
     chomp $__cat_line3;
     say $__cat_line3;
     $? = 0 << 8; $CHILD_ERROR = $? >> 8;
