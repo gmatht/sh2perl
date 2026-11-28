@@ -79,6 +79,7 @@ const EXAMPLES: &[&str] = &[
     "000__04a_basic_command_substitution",
     "000__04b_file_directory_operations",
     "000__04h_complex_examples",
+    "parse-heredoc-tab",          // heredoc body inside `$()` — emitted once, not twice
     "077_backslash_continuation",
     "021_ansi_quoting_escape",
     "unclosed-param-expansion",
