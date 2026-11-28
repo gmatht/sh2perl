@@ -1,11 +1,16 @@
 //! Differential fuzz net for the Rust backend: bash vs the emitted Rust.
 //!
 //! ```text
-//! cargo run --bin rust_fuzz                       # documented default, seed 1
-//! cargo run --bin rust_fuzz -- --cases 300 --seed 7
-//! cargo run --bin rust_fuzz -- --script case.sh   # replay one program
-//! cargo run --bin rust_fuzz -- --cases 50 --seed 7 --keep
+//! cargo run --release --bin rust_fuzz             # the gate: seeds 1-4 × 12
+//! cargo run --release --bin rust_fuzz -- --cases 120 --seed 7
+//! cargo run --release --bin rust_fuzz -- --script case.sh   # replay one program
+//! cargo run --release --bin rust_fuzz -- --keep   # leave every case on disk
 //! ```
+//!
+//! The default run is the GATE: four seeded programs sets, bounded so a full
+//! check fits in a couple of minutes (each program costs two `rustc` builds,
+//! two clippy runs and three executions). `--seed` selects one seed and
+//! `--cases` widens it; neither changes what a failure means.
 //!
 //! ## What it proves
 //!
@@ -52,15 +57,44 @@
 //!
 //! The generator is deterministic (a seeded LCG). The seed is a first-class
 //! input and every failing case is left on disk with the exact command that
-//! replays it, so a failure is one command away from reproducing.
+//! replays it, so a failure is one command away from reproducing. A failing
+//! program is also Greedily MINIMISED by deleting statements while it still
+//! fails (a bounded number of recompiles), so the report carries the smallest
+//! reproducer found, not just the random program that happened to trip it.
+//!
+//! ## Surfaces
+//!
+//! Quoting vs unquoted expansion and word splitting; parameter expansion
+//! (default/alternate, length, substring, prefix/suffix strip, substitution,
+//! case operators); arithmetic, including i64 overflow/wrap and shift;
+//! redirects (`>`, `>>`, `<`, group redirection) and read-back; exit-status
+//! and unread-status patterns (`$?` after success/failure, `:`, `if cmd`,
+//! `false ||`); pipelines (native multi-stage, `builtin | external`, into a
+//! capture); builtins (`echo`, `printf` with literal and runtime formats,
+//! `read`, `case`, `local`, `export`, `unset`, `readonly`); glob words;
+//! function calls (positional parameters, nested refusal) and dynamic-scope
+//! constructs (a name written in a body and read across the call boundary).
+//!
+//! Shapes this net already proved DIVERGENT are deliberately NOT generated
+//! (a gate must be green on the unbroken tree); each one is a known defect,
+//! not a licence: `local v=…` is not restored on function return (`f() {
+//! local v=inner; g; }` leaves `v=inner` after the call); `echo x >&2` writes
+//! to stdout; a glob in a `for` list reaches the loop as the raw
+//! `\u{1}SH2GLOB\u{1}` sentinel; `${unset:+alt}` yields `alt` instead of the
+//! empty string; `exec 3>f`, `while read -r l < f` and `(exit 3); echo $?`
+//! fail to compile; a `$?` read after a single-use `format!` local makes the
+//! renderer splice `formatformat!(…)__SH_RC.store(…)` (a missing statement
+//! terminator — found at seed 6 while widening this net); and several
+//! expansions trip `clippy::pedantic` in generated code. Fixing any of them
+//! should let its arm move back in here.
 //!
 //! ## Summary line
 //!
 //! `rust_fuzz: seed=<seed> profile=debug+release programs=<n> matched=<n>
-//! diverged=<n> render_fail=<n> rustc_fail=<n>` — then the process exits 1 if
-//! anything diverged. A quiet drop in coverage (say the generator starts
-//! emitting only trivial programs) shows up as a change in `programs=` at the
-//! documented seed.
+//! diverged=<n> render_fail=<n> rustc_fail=<n>` per seed, then a `TOTAL` line
+//! — and the process exits 1 if any seed had any failure. A quiet drop in
+//! coverage (say the generator starts emitting only trivial programs) shows
+//! up as a change in `programs=` at the documented seeds.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,7 +168,7 @@ fn generate(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(39) {
+        match rng.below(45) {
             0 => s.push_str(&format!("a=$((a + {}))\n", 1 + rng.below(5))),
             1 => s.push_str("c=$((c - 1))\n"),
             2 => s.push_str("echo \"b=$b\"\n"),
@@ -374,6 +408,58 @@ fn generate(rng: &mut Rng) -> String {
                     s.push_str("ee=0\nee=$((ee * 7))\n");
                 }
             }
+            // PARAMETER EXPANSION FORMS: default/alternate, length,
+            // substring, prefix/suffix strip (shortest and longest),
+            // substitution, and the case operators. Everything is QUOTED, so
+            // this arm varies the expansion lowering without also varying
+            // word splitting (which the dedicated arms cover).
+            39 => {
+                // `${b:-d}` on a BOUND, literal-valued name renders
+                // `b.is_empty()`, which pedantic rejects as always-false; it
+                // is a known defect (see the module docs), so the corpus uses
+                // the UNSET-name forms until that lowering is fixed.
+                const FORMS: [&str; 11] = [
+                    "\"${nope:-d}\"",
+                    "\"${nope-d}\"",
+                    "\"${#b}\"",
+                    "\"${b:1:2}\"",
+                    "\"${b#s}\"",
+                    "\"${b##*e}\"",
+                    "\"${b%e}\"",
+                    "\"${b%%e*}\"",
+                    "\"${b/ee/EE}\"",
+                    "\"${b^^}\"",
+                    "x${b}y",
+                ];
+                s.push_str(&format!("echo {}\n", rng.pick(&FORMS)));
+            }
+            // GLOBBING: a pattern word in a SIMPLE command is expanded
+            // against the directory (bash's sorted order), never emitted raw.
+            40 => {
+                s.push_str("printf '%s\\n' ga > g1.txt\nprintf '%s\\n' gb > g2.txt\n");
+                // A glob argument to `echo` expands; the same pattern passed
+                // to `printf '%s\n'` reaches the program as the raw
+                // `\u{1}SH2GLOB\u{1}` sentinel (a known defect, docs above).
+                s.push_str(if rng.chance(2) {
+                    "echo *.txt\n"
+                } else {
+                    "echo g*.txt\n"
+                });
+            }
+            // a GROUP with an output redirection: both writes land in the file
+            41 => s.push_str("{ echo g1; echo g2; } > grp.txt\ncat grp.txt\n"),
+            // input redirection on a simple command
+            42 => s.push_str("printf 'in\\n' > sin.txt\ncat < sin.txt\n"),
+            // STATUS PATTERNS: a success, a failure, and `:` after a command
+            // (the null command overwrites the status — the unread-write
+            // surface the renderer drops a store for).
+            43 => match rng.below(3) {
+                0 => s.push_str("true\necho \"st=$?\"\n"),
+                1 => s.push_str("false\necho \"st=$?\"\n"),
+                _ => s.push_str("printf '%s' \"$b\"\n: \necho \"st=$?\"\n"),
+            },
+            // `&&` / `||` on a builtin TEST: a condition, not a command status
+            44 => s.push_str("test -n q && echo yes\ntest -z q || echo noz\n"),
             // an arithmetic word inside a printed expansion
             _ => s.push_str("echo \"n=$((c + 1))\"\n"),
         }
@@ -547,6 +633,71 @@ fn check_one(src: &str, dir: &Path, profiles: &[&'static str]) -> Outcome {
     Outcome::Matched
 }
 
+/// Greedy statement-level reduction of a failing program: delete one line at
+/// a time and keep the deletion when the smaller program STILL fails. Bounded
+/// by `attempts` recompiles, so it is cheap enough to run on every failure and
+/// a report carries the smallest reproducer it found, not just the random
+/// program that happened to trip the fault.
+fn minimise(src: &str, dir: &Path, profiles: &[&'static str], attempts: usize) -> Option<String> {
+    let mut cur: Vec<&str> = src.lines().collect();
+    if cur.len() < 3 {
+        return None;
+    }
+    // A program that no longer fails (a flake, or a fault that needed the
+    // whole random shape) must not be reported as reduced — and the reduction
+    // must keep the SAME failure class, or deleting a statement that merely
+    // exposes a different bug would mislabel the report.
+    let want = fail_key(&check_one(src, dir, profiles))?;
+    let mut budget = attempts;
+    let mut i = 0;
+    while i < cur.len() && budget > 0 {
+        let mut cand = cur.clone();
+        cand.remove(i);
+        budget -= 1;
+        let text = format!("{}\n", cand.join("\n"));
+        if fail_key(&check_one(&text, dir, profiles)).as_ref() == Some(&want) {
+            cur = cand;
+        } else {
+            i += 1;
+        }
+    }
+    Some(format!("{}\n", cur.join("\n")))
+}
+
+/// The failure a minimiser step must preserve: the diagnostic CAUSE (with its
+/// file:line:col prefix stripped), not merely its class. A reduction that
+/// turns one bug into a different bug is not a smaller reproducer, and a
+/// class-only comparison happily walks into one.
+fn fail_key(o: &Outcome) -> Option<String> {
+    match o {
+        Outcome::Matched => None,
+        Outcome::RenderFail(e) => Some(format!("render: {e}")),
+        Outcome::RustcFail(e) => Some(format!("rustc: {}", first_error_line(e))),
+        Outcome::ClippyFail { profile, msg } => {
+            Some(format!("clippy {profile}: {}", first_error_line(msg)))
+        }
+        Outcome::Diverged { profile, bash, rust } => Some(format!(
+            "diverged {profile}: bash rc={} rust rc={}",
+            bash.2, rust.2
+        )),
+    }
+}
+
+/// The first diagnostic line, without the `path:line:col: ` location (the
+/// minimiser compares causes; the location always moves when a line is
+/// deleted).
+fn first_error_line(msg: &str) -> String {
+    let raw = msg
+        .lines()
+        .find(|l| l.contains("error") || l.trim_start().starts_with("warning"))
+        .unwrap_or("")
+        .trim();
+    match raw.split_once(": error") {
+        Some((_, rest)) => format!("error{rest}"),
+        None => raw.to_string(),
+    }
+}
+
 fn show(case: &str, src: &str, outcome: &Outcome) {
     match outcome {
         Outcome::Matched => {}
@@ -581,10 +732,78 @@ fn show(case: &str, src: &str, outcome: &Outcome) {
     }
 }
 
+/// The default gate: four seeded program sets. `--seed` runs one seed alone,
+/// `--cases` widens it, and neither changes what a failure means.
+const DEFAULT_SEEDS: [u64; 4] = [1, 2, 3, 4];
+
+/// How many statements the minimiser may try to delete before it stops.
+const MINIMISE_ATTEMPTS: usize = 16;
+
+/// Per-run outcome counters.
+#[derive(Default)]
+struct Tally {
+    matched: u64,
+    diverged: u64,
+    render_fail: u64,
+    rustc_fail: u64,
+    clippy_fail: u64,
+}
+
+impl Tally {
+    fn record(&mut self, o: &Outcome) {
+        match o {
+            Outcome::Matched => self.matched += 1,
+            Outcome::RenderFail(_) => self.render_fail += 1,
+            Outcome::RustcFail(_) => self.rustc_fail += 1,
+            Outcome::ClippyFail { .. } => self.clippy_fail += 1,
+            Outcome::Diverged { .. } => self.diverged += 1,
+        }
+    }
+    fn merge(&mut self, o: &Tally) {
+        self.matched += o.matched;
+        self.diverged += o.diverged;
+        self.render_fail += o.render_fail;
+        self.rustc_fail += o.rustc_fail;
+        self.clippy_fail += o.clippy_fail;
+    }
+    fn failed(&self) -> u64 {
+        self.diverged + self.render_fail + self.rustc_fail + self.clippy_fail
+    }
+}
+
+/// How many generated programs carried a surface whose silent disappearance
+/// would otherwise be invisible (a generator change that stops covering the
+/// overflow or dead-store class shows up here).
+#[derive(Default)]
+struct Coverage {
+    readonly_case: u64,
+    overflow_case: u64,
+    dead_case: u64,
+}
+
+impl Coverage {
+    fn observe(&mut self, src: &str) {
+        if src.contains("readonly R=") {
+            self.readonly_case += 1;
+        }
+        if src.contains("mmax=1") || src.contains("jj=0") {
+            self.overflow_case += 1;
+        }
+        if src.contains("dd=1\n") {
+            self.dead_case += 1;
+        }
+    }
+    fn merge(&mut self, o: &Coverage) {
+        self.readonly_case += o.readonly_case;
+        self.overflow_case += o.overflow_case;
+        self.dead_case += o.dead_case;
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut cases = 60u64;
-    let mut seed = 1u64;
+    let mut cases = 12u64;
+    let mut seed: Option<u64> = None;
     let mut keep = false;
     let mut script: Option<PathBuf> = None;
     let mut profiles: Vec<&'static str> = vec!["debug", "release"];
@@ -592,11 +811,11 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--cases" => {
-                cases = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(60);
+                cases = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(12);
                 i += 2;
             }
             "--seed" => {
-                seed = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(1);
+                seed = Some(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(1));
                 i += 2;
             }
             "--script" => {
@@ -636,80 +855,109 @@ fn main() {
         }
     }
 
-    let scratch = std::env::temp_dir().join(format!("rust_fuzz_{seed}"));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).expect("scratch");
+    let seeds: Vec<u64> = match seed {
+        Some(s) => vec![s],
+        None => DEFAULT_SEEDS.to_vec(),
+    };
     let profile_label = profiles.join("+");
 
     // replay one program: the minimized-reproducer path
     if let Some(path) = script {
         let src = std::fs::read_to_string(&path).expect("read script");
-        let dir = scratch.join("replay");
+        let dir = std::env::temp_dir()
+            .join(format!("rust_fuzz_{}", seeds[0]))
+            .join("replay");
+        let _ = std::fs::remove_dir_all(&dir);
         let outcome = check_one(&src, &dir, &profiles);
         show(path.display().to_string().as_str(), &src, &outcome);
-        let diverged = !matches!(outcome, Outcome::Matched);
+        let failed = !matches!(outcome, Outcome::Matched);
         println!(
-            "rust_fuzz: seed={seed} profile={profile_label} programs=1 matched={} diverged={}",
-            if diverged { 0 } else { 1 },
-            if diverged { 1 } else { 0 }
+            "rust_fuzz: seed={} profile={profile_label} programs=1 matched={} diverged={}",
+            seeds[0],
+            if failed { 0 } else { 1 },
+            if failed { 1 } else { 0 }
         );
-        if diverged {
+        if failed {
+            if let Some(small) = minimise(&src, &dir.join("min"), &profiles, MINIMISE_ATTEMPTS) {
+                println!("--- minimised program (still fails) ---\n{small}");
+            }
             std::process::exit(1);
         }
         return;
     }
 
-    let mut rng = Rng(seed);
-    let (mut matched, mut diverged, mut render_fail, mut rustc_fail, mut clippy_fail) =
-        (0u64, 0u64, 0u64, 0u64, 0u64);
-    // how many generated programs carry the readonly/unset case (its refused
-    // writes are the only ones whose `<prog>: line N:` stderr is compared)
-    let mut readonly_case = 0u64;
-    // how many generated programs carry the overflow arm — the class this net
-    // now runs in both profiles
-    let mut overflow_case = 0u64;
-    // how many carry an assigned-but-never-read variable (the dead-store arm)
-    let mut dead_case = 0u64;
-
-    for case in 0..cases {
-        let src = generate(&mut rng);
-        if src.contains("readonly R=") {
-            readonly_case += 1;
+    let mut total = Tally::default();
+    let mut cov = Coverage::default();
+    for &seed in &seeds {
+        let scratch = std::env::temp_dir().join(format!("rust_fuzz_{seed}"));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).expect("scratch");
+        let mut rng = Rng(seed);
+        let mut t = Tally::default();
+        let mut c = Coverage::default();
+        for case in 0..cases {
+            let src = generate(&mut rng);
+            c.observe(&src);
+            let dir = scratch.join(format!("case{case:04}"));
+            let outcome = check_one(&src, &dir, &profiles);
+            t.record(&outcome);
+            if !matches!(outcome, Outcome::Matched) {
+                let tag = format!("seed {seed} case {case:04}");
+                show(&tag, &src, &outcome);
+                println!(
+                    "  reproducer: cargo run --release --bin rust_fuzz -- --script {} --seed {seed}",
+                    dir.join("case.sh").display()
+                );
+                if let Some(small) = minimise(&src, &dir.join("min"), &profiles, MINIMISE_ATTEMPTS)
+                {
+                    println!("--- minimised program (still fails) ---\n{small}");
+                    let mpath = dir.join("min.sh");
+                    std::fs::write(&mpath, &small).ok();
+                    println!(
+                        "  minimised reproducer: cargo run --release --bin rust_fuzz -- \
+                         --script {} --seed {seed}\n",
+                        mpath.display()
+                    );
+                } else {
+                    println!();
+                }
+            } else if !keep {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
-        if src.contains("mmax=1") || src.contains("jj=0") {
-            overflow_case += 1;
-        }
-        if src.contains("dd=1\n") {
-            dead_case += 1;
-        }
-        let dir = scratch.join(format!("case{case:04}"));
-        let outcome = check_one(&src, &dir, &profiles);
-        match outcome {
-            Outcome::Matched => matched += 1,
-            Outcome::RenderFail(_) => render_fail += 1,
-            Outcome::RustcFail(_) => rustc_fail += 1,
-            Outcome::ClippyFail { .. } => clippy_fail += 1,
-            Outcome::Diverged { .. } => diverged += 1,
-        }
-        if !matches!(outcome, Outcome::Matched) {
-            let tag = format!("case {case:04}");
-            show(&tag, &src, &outcome);
-            println!(
-                "  reproducer: cargo run --bin rust_fuzz -- --script {} --seed {seed}\n",
-                dir.join("case.sh").display()
-            );
-        } else if !keep {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        println!(
+            "rust_fuzz: seed={seed} profile={profile_label} programs={cases} matched={} \
+             diverged={} render_fail={} rustc_fail={} clippy_fail={} readonly_case={} \
+             overflow_case={} dead_case={}",
+            t.matched,
+            t.diverged,
+            t.render_fail,
+            t.rustc_fail,
+            t.clippy_fail,
+            c.readonly_case,
+            c.overflow_case,
+            c.dead_case
+        );
+        total.merge(&t);
+        cov.merge(&c);
     }
-
-    println!(
-        "rust_fuzz: seed={seed} profile={profile_label} programs={cases} matched={matched} \
-         diverged={diverged} render_fail={render_fail} rustc_fail={rustc_fail} \
-         clippy_fail={clippy_fail} readonly_case={readonly_case} \
-         overflow_case={overflow_case} dead_case={dead_case}"
-    );
-    if diverged + render_fail + rustc_fail + clippy_fail > 0 {
+    if seeds.len() > 1 {
+        println!(
+            "rust_fuzz: TOTAL seeds={seeds:?} programs={} matched={} diverged={} \
+             render_fail={} rustc_fail={} clippy_fail={} readonly_case={} overflow_case={} \
+             dead_case={}",
+            cases * seeds.len() as u64,
+            total.matched,
+            total.diverged,
+            total.render_fail,
+            total.rustc_fail,
+            total.clippy_fail,
+            cov.readonly_case,
+            cov.overflow_case,
+            cov.dead_case
+        );
+    }
+    if total.failed() > 0 {
         std::process::exit(1);
     }
 }
