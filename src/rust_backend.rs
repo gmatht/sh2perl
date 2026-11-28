@@ -366,6 +366,13 @@ pub struct Render {
     /// (fd → (rendered path expr, mode)). A later `>&N` writes there — the
     /// dup table alone only knew `&M` targets.
     fd_files: HashMap<i64, (String, String)>,
+    /// Set by `subshell_render` for the subshell body's LAST statement only:
+    /// an `exit` there ends the subshell with that status (a store), not the
+    /// whole program.
+    subshell_tail: bool,
+    /// What `subshell_tail` was when the statement now being rendered began
+    /// (`stmt` takes it, so nesting never inherits it).
+    cur_is_subshell_tail: bool,
     /// runtime helper fns needed (dependency closure)
     helpers: BTreeSet<String>,
     /// Rust identifier per shell var name (sanitize + de-dup)
@@ -8874,7 +8881,18 @@ impl Render {
                 // EXIT traps fire before the process exits
                 self.add_helper("run_traps");
                 self.emit("__sh_run_traps();");
-                self.emit(&format!("std::process::exit(({code}) as i32);"));
+                if self.cur_is_subshell_tail {
+                    // `(exit N)` as the subshell's last statement: the
+                    // subshell ends with N as its status and the parent keeps
+                    // running (`(exit 3); echo $?` prints 3). `let rc: i32 =
+                    // 3;` types the literal, so no cast and no divergent
+                    // call — nothing here can trip `unreachable_code`.
+                    let rc = self.gensym("__sh_sub_rc");
+                    self.emit(&format!("let {rc}: i32 = {code};"));
+                    self.emit(&format!("__SH_RC.store({rc}, Ordering::SeqCst);"));
+                } else {
+                    self.emit(&format!("std::process::exit(({code}) as i32);"));
+                }
             }
             "trap" => {
                 // `trap 'handler' EXIT` — run the handler at exit (the
@@ -14084,6 +14102,7 @@ impl Render {
     /// names, not the top-level statement's. `cur_line` is saved/restored
     /// across the statement so a sibling without markup does not inherit it.
     fn stmt(&mut self, s: &IrStmt) {
+        self.cur_is_subshell_tail = std::mem::take(&mut self.subshell_tail);
         self.unwind_guard();
         if self.readonly_vars.is_empty() {
             self.stmt_body(s);
@@ -15773,16 +15792,45 @@ impl Render {
             pre.push(format!("let {sv} = __sh_v_save({m});"));
             post.push(format!("__sh_v_restore_one({m}, {sv});"));
         }
+        // `(exit N)` as the subshell's LAST statement: bash ends the
+        // subshell with that status and the parent keeps running. Nothing
+        // follows it, so no early-exit machinery is needed — it is a status
+        // store (the `process::exit` it used to render would kill the whole
+        // program), and `echo $?` then sees N.
+        let tail_exit: Option<String> = match body.last() {
+            Some(IrStmt::Expr(IrExpr::Call { func, args })) if func == "exit" => Some(
+                args.first()
+                    .map(|a| self.expr_num(a))
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            _ => None,
+        };
+        let body = if tail_exit.is_some() {
+            &body[..body.len() - 1]
+        } else {
+            body
+        };
         for p in pre {
             self.emit(&p);
         }
         self.unwind_begin();
-        for s in body {
+        for (i, s) in body.iter().enumerate() {
+            // an `exit` reaching the subshell's LAST statement ends the
+            // subshell (status N), not the program
+            self.subshell_tail = i + 1 == body.len();
             self.stmt(s);
         }
+        self.subshell_tail = false;
         self.unwind_end();
         for p in post {
             self.emit(&p);
+        }
+        if let Some(code) = tail_exit {
+            // `let rc: i32 = 3;` — inference types the literal, so no cast
+            // (clippy's `unnecessary_cast` would reject `(3) as i32`)
+            let rc = self.gensym("__sh_sub_rc");
+            self.emit(&format!("let {rc}: i32 = {code};"));
+            self.emit(&format!("__SH_RC.store({rc}, Ordering::SeqCst);"));
         }
         // A subshell is its own shell: bash unwinds its command list, keeps
         // the list's status (the refusal's 1) as the subshell's own, and the
