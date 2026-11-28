@@ -13372,9 +13372,11 @@ impl Render {
         match op {
             "" => var_expr,
             ":" | "+" | ":+" => {
-                // `:+` — the default when non-empty (`+` ≈ `:+` in the
-                // store model — empty-vs-unset is not distinguished)
-                format!("{{ let __v = {var_expr}; if __v.is_empty() {{ String::new() }} else {{ {val} }} }}")
+                // `${v:+alt}` — the ALTERNATE value, only when the parameter
+                // is set and non-empty (empty or unset yields ""). The test
+                // reads bytes, not `is_empty()`: clippy's `const_is_empty`
+                // rejects `is_empty()` on a literal-bound name.
+                format!("{{ let __v = {var_expr}; if __v.chars().next().is_none() {{ String::new() }} else {{ {val} }} }}")
             }
             "-" | ":-" => {
                 // The two arms must agree in TYPE: a borrowable local reads
@@ -26387,6 +26389,22 @@ mod text_pass_regression {
                 .any(|l| l.contains("let tmp = format!(") && l.trim_end().ends_with(';')),
             "the `tmp` binding is not a complete statement of its own:\n{out}"
         );
+    }
+
+    /// `${v:+alt}` is the ALTERNATE value, not a default: the parser collapsed
+    /// `:+` onto `DefaultValue`, so the renderer emitted `:-` semantics and an
+    /// empty parameter yielded the alternate instead of "".
+    #[test]
+    fn alternate_value_is_not_a_default() {
+        let src = "s=v\necho \"[${s:+alt}]\"\n";
+        let commands = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&commands);
+        let out = crate::rust_backend::shir_to_rust(&prog);
+        assert!(
+            out.contains("chars().next().is_none()"),
+            "the alternate did not render as a non-empty test:\n{out}"
+        );
+        assert!(out.contains("alt"), "the alternate vanished:\n{out}");
     }
 
     /// `printf '%s\n' *.txt` — a glob in a BUILTIN argument is many words,

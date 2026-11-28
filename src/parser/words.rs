@@ -2459,7 +2459,7 @@ pub fn parse_variable_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> 
                 return Ok(Word::ParameterExpansion(
                     ParameterExpansion {
                         variable: var_name.to_string(),
-                        operator: ParameterExpansionOperator::DefaultValue(alt_val.to_string()),
+                        operator: ParameterExpansionOperator::AlternateValue(alt_val.to_string()),
                         is_mutable: true,
                     },
                     None,
@@ -2805,7 +2805,7 @@ pub fn parse_variable_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> 
                     Ok(Word::ParameterExpansion(
                         ParameterExpansion {
                             variable: var_name.to_string(),
-                            operator: ParameterExpansionOperator::DefaultValue(alt_val.to_string()),
+                            operator: ParameterExpansionOperator::AlternateValue(alt_val.to_string()),
                             is_mutable: true,
                         },
                         None,
@@ -2964,7 +2964,7 @@ pub fn parse_variable_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> 
                     Ok(Word::ParameterExpansion(
                         ParameterExpansion {
                             variable: var_name.to_string(),
-                            operator: ParameterExpansionOperator::DefaultValue(alt_val.to_string()),
+                            operator: ParameterExpansionOperator::AlternateValue(alt_val.to_string()),
                             is_mutable: true,
                         },
                         None,
@@ -3132,7 +3132,7 @@ pub fn parse_variable_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> 
                     Ok(Word::ParameterExpansion(
                         ParameterExpansion {
                             variable: var_name.to_string(),
-                            operator: ParameterExpansionOperator::DefaultValue(alt_val.to_string()),
+                            operator: ParameterExpansionOperator::AlternateValue(alt_val.to_string()),
                             is_mutable: true,
                         },
                         None,
@@ -4148,7 +4148,9 @@ pub fn parse_parameter_expansion_content(content: &str) -> Result<ParameterExpan
         if parts.len() == 2 {
             return Ok(ParameterExpansion {
                 variable: parts[0].to_string(),
-                operator: ParameterExpansionOperator::DefaultValue(parts[1].to_string()),
+                // `${v:+alt}` — the ALTERNATE value, not a default: only a
+                // set-and-non-empty parameter yields it
+                operator: ParameterExpansionOperator::AlternateValue(parts[1].to_string()),
                 is_mutable: true,
             });
         }

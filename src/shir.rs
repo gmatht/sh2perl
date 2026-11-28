@@ -18320,6 +18320,9 @@ fn param_ir(pe: &ParameterExpansion) -> IrExpr {
         ParameterExpansionOperator::SubstituteFirst(p, r) => ("/".into(), vec![st(p), st(r)]),
         ParameterExpansionOperator::SubstituteAll(p, r) => ("//".into(), vec![st(p), st(r)]),
         ParameterExpansionOperator::DefaultValue(d) => (":-".into(), vec![st(d)]),
+        // `${v:+alt}` — the alternate value, only when set AND non-empty
+        // (its own operator: `:-` is the opposite direction)
+        ParameterExpansionOperator::AlternateValue(a) => (":+".into(), vec![st(a)]),
         ParameterExpansionOperator::AssignDefault(d) => (":=".into(), vec![st(d)]),
         ParameterExpansionOperator::ErrorIfUnset(e) => (":?".into(), vec![st(e)]),
         ParameterExpansionOperator::ZshFlags(flags, sep) => {

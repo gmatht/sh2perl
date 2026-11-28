@@ -31,6 +31,9 @@ impl std::fmt::Display for ParameterExpansion {
             ParameterExpansionOperator::DefaultValue(default) => {
                 write!(f, "${{{0}:-{1}}}", self.variable, default)
             }
+            ParameterExpansionOperator::AlternateValue(alt) => {
+                write!(f, "${{{0}:+{1}}}", self.variable, alt)
+            }
             ParameterExpansionOperator::AssignDefault(default) => {
                 write!(f, "${{{0}:={1}}}", self.variable, default)
             }
@@ -74,6 +77,7 @@ pub enum ParameterExpansionOperator {
 
     // Default values
     DefaultValue(String),  // :-default
+    AlternateValue(String), // :+alt
     AssignDefault(String), // :=default
     ErrorIfUnset(String),  // :?error / ?error
 
@@ -197,6 +201,9 @@ impl std::fmt::Display for Word {
                 ParameterExpansionOperator::DefaultValue(default) => {
                     write!(f, "${{{}}}:-{}", pe.variable, default)
                 }
+                ParameterExpansionOperator::AlternateValue(alt) => {
+                    write!(f, "${{{}}}:+{}", pe.variable, alt)
+                }
                 ParameterExpansionOperator::AssignDefault(default) => {
                     write!(f, "${{{}}}:={}", pe.variable, default)
                 }
@@ -295,6 +302,9 @@ impl std::fmt::Display for Word {
                             }
                             ParameterExpansionOperator::DefaultValue(default) => {
                                 result.push_str(&format!("${{{}}}:-{}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::AlternateValue(alt) => {
+                                result.push_str(&format!("${{{}}}:+{}", pe.variable, alt))
                             }
                             ParameterExpansionOperator::AssignDefault(default) => {
                                 result.push_str(&format!("${{{}}}:={}", pe.variable, default))
@@ -437,6 +447,9 @@ impl Word {
                 ParameterExpansionOperator::DefaultValue(default) => {
                     format!("${{{}}}:-{}", pe.variable, default)
                 }
+                ParameterExpansionOperator::AlternateValue(alt) => {
+                    format!("${{{}}}:+{}", pe.variable, alt)
+                }
                 ParameterExpansionOperator::AssignDefault(default) => {
                     format!("${{{}}}:={}", pe.variable, default)
                 }
@@ -535,6 +548,9 @@ impl Word {
                             }
                             ParameterExpansionOperator::DefaultValue(default) => {
                                 result.push_str(&format!("${{{}}}:-{}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::AlternateValue(alt) => {
+                                result.push_str(&format!("${{{}}}:+{}", pe.variable, alt))
                             }
                             ParameterExpansionOperator::AssignDefault(default) => {
                                 result.push_str(&format!("${{{}}}:={}", pe.variable, default))
