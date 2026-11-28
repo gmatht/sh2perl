@@ -5275,6 +5275,12 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
 }
 
 pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
+    // TEST BUILDS ONLY: a render must never observe a level another test is
+    // holding (see [`level_window`]). The gate is held for the whole render,
+    // so a window cannot open underneath it either. No effect — no code —
+    // outside tests.
+    #[cfg(test)]
+    let _level_gate = level_window::render_gate();
     let mut prog = prog.clone();
     prog.var_types = crate::shir::analyze_var_types(&prog);
     let mut r = Render::default();
@@ -26030,6 +26036,114 @@ mod tok2_tests {
     }
 }
 
+/// TEST-ONLY ISOLATION FOR THE PROCESS-WIDE `-Os` LEVEL.
+///
+/// `shir::size_opt_scope` makes a per-render override thread-local, which
+/// removed the common flake. It could not remove the last one: a test that
+/// exercises the PRODUCTION path must flip the PROCESS global
+/// (`shir::set_size_opt`), and for that window any sibling render with no
+/// scope of its own reads the transient value — the suite stayed
+/// non-deterministic by construction, only ever *observed* to pass.
+///
+/// So the level has an OWNER while it is taken process-wide: a test that
+/// flips the global asks for a [`LevelWindow`], and every other thread that
+/// enters a render waits for that window to close. The suite is isolated by
+/// construction rather than by luck of scheduling, and it costs one
+/// uncontended mutex acquire per render in a test build.
+///
+/// Nothing here exists outside `#[cfg(test)]`: a production build's
+/// `size_opt_enabled` and render path are byte-identical to before.
+#[cfg(test)]
+mod level_window {
+    use std::cell::Cell;
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    /// The render/window gate. A render holds it SHARED for its whole
+    /// duration (parallel renders stay parallel); a process-wide level holds
+    /// it EXCLUSIVE, so it cannot be open while any render is in flight.
+    static GATE: RwLock<()> = RwLock::new(());
+
+    thread_local! {
+        /// How many renders this thread is inside (the gate is taken once,
+        /// by the outermost).
+        static RENDER_DEPTH: Cell<usize> = const { Cell::new(0) };
+        /// How many level windows this thread holds (its own renders do not
+        /// take the gate — it already holds it exclusively).
+        static WINDOW_DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn read_gate() -> RwLockReadGuard<'static, ()> {
+        GATE.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_gate() -> RwLockWriteGuard<'static, ()> {
+        GATE.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Held for the duration of ONE render. Dropping it releases the gate.
+    pub struct RenderGate {
+        _read: Option<RwLockReadGuard<'static, ()>>,
+    }
+
+    /// Enter a render. If another thread holds the process-wide level, this
+    /// BLOCKS until that window closes; if this thread holds its own window
+    /// (or is already inside an outer render) it proceeds without the gate.
+    pub fn render_gate() -> RenderGate {
+        if WINDOW_DEPTH.with(Cell::get) > 0 {
+            return RenderGate { _read: None };
+        }
+        let outer = RENDER_DEPTH.with(|d| {
+            let n = d.get();
+            d.set(n + 1);
+            n == 0
+        });
+        RenderGate { _read: if outer { Some(read_gate()) } else { None } }
+    }
+
+    impl Drop for RenderGate {
+        fn drop(&mut self) {
+            self._read.take();
+            RENDER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+
+    /// A PROCESS-WIDE `-Os` level, exclusive to one thread. Drop restores the
+    /// level the process had before and lets blocked renders continue.
+    pub struct LevelWindow {
+        prev: bool,
+        _write: Option<RwLockWriteGuard<'static, ()>>,
+    }
+
+    /// Take the process-wide level for this thread: every other render waits
+    /// for the returned window to drop. This is the PRODUCTION path
+    /// (`shir::set_size_opt`) made exclusive for the test suite.
+    pub fn open(on: bool) -> LevelWindow {
+        // A window taken from inside a render on the same thread would
+        // self-deadlock; the suite has no such shape, and this is loud.
+        assert!(
+            RENDER_DEPTH.with(Cell::get) == 0,
+            "level window taken from inside a render on the same thread"
+        );
+        let nested = WINDOW_DEPTH.with(|d| {
+            let n = d.get();
+            d.set(n + 1);
+            n > 0
+        });
+        let write = if nested { None } else { Some(write_gate()) };
+        let prev = crate::shir::size_opt_enabled();
+        crate::shir::set_size_opt(on);
+        LevelWindow { prev, _write: write }
+    }
+
+    impl Drop for LevelWindow {
+        fn drop(&mut self) {
+            crate::shir::set_size_opt(self.prev);
+            self._write.take();
+            WINDOW_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod size_opt_scope_regression {
     /// The PRODUCTION path sets the process global (otranspilerl does it
@@ -26041,18 +26155,60 @@ mod size_opt_scope_regression {
         let commands = crate::Parser::new(src).parse().expect("parse");
         let prog = crate::shir::ast_to_ir(&commands);
 
-        crate::shir::set_size_opt(true);
-        let folded = crate::rust_backend::shir_to_rust(&prog);
-        assert!(folded.contains('3') && !folded.contains("1 + 2"),
-            "global -Os no longer folds:\n{folded}");
+        // The level is flipped PROCESS-WIDE (that IS the production path),
+        // so this test takes the exclusive window: no sibling render can see
+        // the transient value, and the suite is deterministic by
+        // construction rather than by scheduling.
+        {
+            let _level = super::level_window::open(true);
+            let folded = crate::rust_backend::shir_to_rust(&prog);
+            assert!(folded.contains('3') && !folded.contains("1 + 2"),
+                "global -Os no longer folds:\n{folded}");
+        }
 
-        crate::shir::set_size_opt(false);
+        let _level = super::level_window::open(false);
         let plain = crate::rust_backend::shir_to_rust(&prog);
         // -Og does not restore the literal SPELLING (`1 + 2`); it renders the
         // same sum in the widened, unfolded form. What matters is that the
         // fold did not happen — the operands are still there.
         assert!(plain.contains("__sh_add(1, 2)"),
             "global -Og no longer keeps the unfolded sum:\n{plain}");
+    }
+
+    /// The gate is BY CONSTRUCTION, not a lucky schedule: a thread that
+    /// renders while another holds the process-wide level must WAIT for the
+    /// window to close, so it can never observe the transient level.
+    ///
+    /// Without the gate this fails every time: the sibling's render is
+    /// microseconds, so it would finish inside the window and fold `1 + 2`.
+    #[test]
+    fn a_render_cannot_observe_another_threads_level_window() {
+        let src = "echo $((1 + 2))\n";
+        let commands = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&commands);
+
+        let level = super::level_window::open(true);
+        // the owner's own render still sees its window
+        let mine = crate::rust_backend::shir_to_rust(&prog);
+        assert!(mine.contains('3') && !mine.contains("1 + 2"),
+            "the owner's render lost its own -Os window:\n{mine}");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sibling = {
+            let prog = prog.clone();
+            std::thread::spawn(move || {
+                tx.send(()).expect("signal");
+                crate::rust_backend::shir_to_rust(&prog)
+            })
+        };
+        rx.recv().expect("sibling started");
+        // far longer than the sibling's render takes when it is not blocked
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        drop(level);
+
+        let out = sibling.join().expect("sibling render");
+        assert!(out.contains("__sh_add(1, 2)"),
+            "a render observed another thread's -Os window:\n{out}");
     }
 }
 
