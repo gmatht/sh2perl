@@ -473,7 +473,12 @@ The numbers are measured, not asserted: the harness asks the renderer for
 counts the store calls that name a key, and **fails the fixture** if a
 promoted name has no `let`/`let mut`/`for … in` binding in that text (skipped
 for fixtures that carry a `TODO(unsupported)` marker, where the construct was
-not lowered at all), or if a per-variable `static __SHV_…` reappears.
+not lowered at all), or if a per-variable `static __SHV_…` reappears. The
+same invariant is pinned from the other side by the `rust_backend` unit test
+`stored_names_share_one_variables_store`: a poisoned name emits
+`__sh_v_set_s("x")`/`__sh_v_s("x")` and the program declares exactly one
+`static __SH_VARS` however many stored names it has, with the literal-seed
+borrow still landing beside it.
 
 Still stored, and the next widening if it ever happens: a variable whose
 only write sits inside a branch (`if c; then x=1; fi; echo "$x"`) stays in

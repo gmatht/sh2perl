@@ -24688,6 +24688,58 @@ mod tests {
     }
 
     #[test]
+    fn stored_names_share_one_variables_store() {
+        // `eval` makes every name dynamically addressable, so nothing
+        // promotes: both the write and the read are calls on the ONE store,
+        // and the program declares exactly one variables store (no
+        // `thread_local!` per name).
+        let out = render("x=\"hi\"\neval \"y=1\"\necho \"$x\"\n");
+        assert_eq!(
+            out.matches("static __SH_VARS").count(),
+            1,
+            "no single variables store:\n{out}"
+        );
+        assert_eq!(
+            out.matches("static __SHV_").count(),
+            0,
+            "a per-name static came back:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_v_set_s(\"x\""),
+            "the poisoned write left the store:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_v_s(\"x\")"),
+            "the poisoned read left the store:\n{out}"
+        );
+
+        // A SECOND stored name joins the same store instead of adding a
+        // declaration: a `printf -v` name and a poisoned name both key into
+        // the one map by their shell name.
+        let out = render(
+            "x=\"hi\"\nprintf -v t '%s' \"there\"\neval \"y=1\"\necho \"$x $t $y\"\n",
+        );
+        assert_eq!(
+            out.matches("static __SH_VARS").count(),
+            1,
+            "each stored name got its own store:\n{out}"
+        );
+        assert_eq!(out.matches("static __SHV_").count(), 0, "{out}");
+        assert!(out.contains("__sh_v_set_s(\"t\""), "{out}");
+        assert!(out.contains("__sh_v_s(\"t\")"), "{out}");
+
+        // The store does not disturb the promotion slice: a literal seed is
+        // still the `&str` it already is, beside the stored name.
+        let out = render("plain=\"alpha\"\nprintf -v t '%s' \"there\"\necho \"$plain=$t\"\n");
+        assert!(
+            out.contains("let plain = \"alpha\";"),
+            "the literal seed stopped borrowing:\n{out}"
+        );
+        assert!(out.contains("__sh_v_set_s(\"t\""), "{out}");
+        assert!(out.contains("__sh_v_s(\"t\")"), "{out}");
+    }
+
+    #[test]
     fn cat_peephole_shapes() {
         // empty and single-literal cats collapse; everything else stays
         assert_eq!(super::cat_peephole("__sh_cat(&[])"), "Vec::<String>::new()");
