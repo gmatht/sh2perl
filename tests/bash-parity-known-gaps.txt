@@ -119,7 +119,7 @@ examples/test-expression-backslash-continuation	undef `$FILE` read in file tests
 # ── Backslashes through the two quoting layers: FIXED ───────────────────
 #
 # A capture body that nests `$()` and carries a backslash-bearing argument
-# (`echo "${PWD:-$(pwd)}" | tr -d '/\\'`, examples/062_05) lost one backslash:
+# (`echo "${PWD:-$(pwd)}" | tr -d '/\\'`, fixture 062_05) lost one backslash:
 # the WORD quoter writes the shell text bash must receive, and the `q<delim>`
 # literal re-quotes it for Perl, and the two layers disagreed by exactly one
 # level. The same disagreement in the OTHER direction was the reason a global
@@ -130,7 +130,7 @@ examples/test-expression-backslash-continuation	undef `$FILE` read in file tests
 # form doubles backslashes exactly as the `'…'` form always did. Both shapes
 # now match bash with stdout, stderr and exit:
 #
-#   examples/062_05_nested_command_substitution.sh    (was stderr: GNU tr
+#   the nested-`$()` capture fixture (062_05)        (was stderr: GNU tr
 #     warning from the lost backslash)  — out of this ledger, compared for real
 #   examples/backslash-dollar-brace.sh                (no `bad substitution`)
 #   tests/tier1/nested_backtick_backslash_arg.sh      (new pin: `$()` inside a

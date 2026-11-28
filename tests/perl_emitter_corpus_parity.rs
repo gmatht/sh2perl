@@ -1614,7 +1614,33 @@ fn observe_behaviour(script: &Path, bare: &str, fixed: &str) -> Result<&'static 
         // bash hung: it cannot be the oracle, but the two renders agree.
         return Ok(EV_RENDERS_EQUAL_BASH_DIFF);
     }
-    Ok(if bash_matches(&bash, &bo, allowance) {
+    // For a script whose OWN stderr races (see NONDETERMINISTIC_STDERR), one
+    // bash run is not necessarily usable as an oracle: two writers sharing fd 2
+    // interleave at WRITE granularity, so a run can capture a stream no byte
+    // multiset can rescue (`sortsort: : …cannot read…`, measured in 2 of 12
+    // runs of 063_14 — bytes are both reordered and repeated). Ask bash again:
+    // only a stream it reproduces on every run is evidence about the render.
+    // A varying stream is not compared (bash contradicts itself), while stdout
+    // and the exit status are always compared byte-exactly.
+    let mut stderr_usable = true;
+    if allowance.is_some() {
+        for _ in 0..2 {
+            let (b2base, b2work) = temp_base("sh2b");
+            stage_siblings(&source, &b2work);
+            freeze_mtime(&b2work);
+            freeze_mtime(&b2base);
+            let again = observe(
+                run_timed(&["bash", &script.to_string_lossy()], &b2work, 10),
+                &b2base,
+            );
+            let _ = std::fs::remove_dir_all(&b2base);
+            if again.rc != bash.rc || again.out != bash.out || again.err != bash.err {
+                stderr_usable = false;
+                break;
+            }
+        }
+    }
+    Ok(if bash_matches(&bash, &bo, allowance, stderr_usable) {
         EV_BOTH_MATCH_BASH
     } else {
         EV_RENDERS_EQUAL_BASH_DIFF
@@ -1643,11 +1669,11 @@ fn observe_behaviour(script: &Path, bare: &str, fixed: &str) -> Result<&'static 
 const NONDETERMINISTIC_STDERR: &[(&str, &str)] = &[
     (
         "examples/063_14_complex_redirects.sh",
-        "measured: bash produced 2 distinct stderr byte strings in 6 runs, the render 1",
+        "measured: bash produced 3 distinct stderr byte strings in 12 runs (2 of them write-interleaved on the shared descriptor), the render 1",
     ),
     (
         "examples/063_hard_to_parse.sh",
-        "measured: bash produced 2 distinct stderr byte strings in 6 runs, the render 1",
+        "measured: bash produced 2 distinct stderr byte strings in 6 runs, the render 1 (the second variant is write-interleaved, not merely reordered)",
     ),
 ];
 
@@ -1670,15 +1696,29 @@ fn renders_agree(a: &Observation, b: &Observation) -> bool {
 
 /// Does bash agree with a render? stdout and the exit status byte-exactly, and
 /// stderr byte-exactly too — unless bash itself was measured not to reproduce
-/// its own stderr for this script (`NONDETERMINISTIC_STDERR`), in which case the
-/// bytes are compared as a multiset so the order bash happened to pick cannot
-/// decide the verdict.
-fn bash_matches(bash: &Observation, render: &Observation, allowance: Option<&'static str>) -> bool {
+/// its own stderr for this script (`NONDETERMINISTIC_STDERR`). For those, a
+/// stream bash reproduces across repeated runs is still compared (first as a
+/// byte multiset, since bash's remaining freedom there is the ORDER of two
+/// complete diagnostics); a stream bash contradicts itself on is not evidence
+/// about the render at all, so it is not compared — stdout and the exit status
+/// still are, and a reproducible run still has to match.
+fn bash_matches(
+    bash: &Observation,
+    render: &Observation,
+    allowance: Option<&'static str>,
+    stderr_usable: bool,
+) -> bool {
     if bash.rc != render.rc || bash.out != render.out {
         return false;
     }
-    bash.err == render.err
-        || allowance.is_some_and(|_| same_bytes_in_any_order(&bash.err, &render.err))
+    if bash.err == render.err {
+        return true;
+    }
+    match allowance {
+        Some(_) if !stderr_usable => true,
+        Some(_) => same_bytes_in_any_order(&bash.err, &render.err),
+        None => false,
+    }
 }
 
 /// Do the two strings contain exactly the same bytes, ignoring their order?

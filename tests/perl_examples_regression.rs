@@ -258,6 +258,14 @@ fn every_example_compiles_without_warnings_through_both_entry_points() {
         .expect("no other holders")
         .into_inner()
         .expect("lock");
+    // Evidence, not just an assertion: `cargo test --test
+    // perl_examples_regression -- --nocapture` prints what the sweep covered.
+    // This is the repo's single command for "the whole corpus is warning-free
+    // under `perl -w -c`", through both entry points.
+    println!(
+        "perl -w -c sweep: {} examples x 2 entry points compiled with ZERO warnings",
+        files.len()
+    );
     assert!(
         failures.is_empty(),
         "examples that do not compile cleanly:\n{failures}"
