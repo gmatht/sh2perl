@@ -138,7 +138,7 @@ payload — and `__sh_cat(ws: &[Vec<Word>]) -> Vec<Word>`, which returns an
 owned, concatenated word. A `String`-typed variable binding is a scalar, not a
 word vector, and keeps its owned form.
 
-Measured over the 22 fixtures: `.to_string()` in the emitted files **110 → 92**
+Measured over the 22 fixtures: `.to_string()` in the emitted files **110 → 55**
 (the remainder is the store's own `String` payload and helpers that return
 `String`, not word lists), `vec![` word-group constructions **72 → 20** (all 20
 are the two owning helpers above), and **62** call sites now pass a borrowed
@@ -573,7 +573,8 @@ this one):
 Census totals moved with it: `tos` (`.to_string()` calls) 85 → 83, `wvb`
 (borrowed word vectors) 62 → 66, and the clippy idiom count 5 → 4 (the
 `IDIOM_BASELINE` was lowered to 4 in the same change, so the ratchet holds
-the new number).
+the new number). The word-ownership change below took `tos` on to **55**
+(83 → 55) with `TOS_MAX` lowered to 55 in the same commit.
 
 The cost of keeping the interpreter is visible in the same table: `20` is 181
 lines longer than `19`, and 110 of those lines are the interpreter body.
@@ -767,9 +768,9 @@ mistake this table exists to prevent. `wvb` and `tos` are now **enforced**
 
 | threshold | pinned | direction | measured | verdict |
 |---|---|---|---|---|
-| `wvb` word lists emitted as `&[&[…]]` | `>= 62` | **MINIMUM** — a shape that should exist, so higher is better | **62** | satisfied (at the floor) |
-| `tos` `.to_string()` calls in emitted text | `<= 92` | **MAXIMUM** — a badness count (an owned `String` a literal never needed), so lower is better | **85** | satisfied (7 under the bound) |
-| idiom findings, `clippy::pedantic` | `<= 5` (was `<= 66`, ratcheted down) | **MAXIMUM** — badness; `IDIOM_BASELINE` may only fall | **5** (`too_many_lines` only) | satisfied |
+| `wvb` word lists emitted as `&[&[…]]` | `>= 62` | **MINIMUM** — a shape that should exist, so higher is better | **66** | satisfied (4 over the floor) |
+| `tos` `.to_string()` calls in emitted text | `<= 55` (was `<= 92`, ratcheted down) | **MAXIMUM** — a badness count (an owned `String` the code around it did not need), so lower is better | **55** | satisfied (at the bound) |
+| idiom findings, `clippy::pedantic` | `<= 4` (was `<= 5`, was `<= 66`) | **MAXIMUM** — badness; `IDIOM_BASELINE` may only fall | **4** (`too_many_lines` only) | satisfied |
 | `#[allow(…)]` in emitted text | `0` | maximum | `0` over all 22 goldens | satisfied |
 | `.unwrap()`/`.expect(`/`panic!`/`unreachable!` in emitted text | `0` | maximum | `0` | satisfied |
 | per-variable store statics (`static __SHV_…`) | `0` | maximum | `0` | satisfied |
@@ -779,10 +780,36 @@ mistake this table exists to prevent. `wvb` and `tos` are now **enforced**
 | fuzz `diverged`/`render_fail`/`rustc_fail`/`clippy_fail` | `0` each | maximum | `0` each, seeds 1 (60 cases) and 7 (100 cases), `dead_case` 7 and 17 | satisfied |
 | NEEDS-CRATE fixtures | `1` (`08_bigint`, `num_bigint`) | equality | `1` | satisfied |
 
-The `tos` figure is the one to read twice: since it counts badness, `92` is an
-UPPER bound and the drop `92 → 85` is a tightening. It is never "re-floored" —
-`TOS_MAX` stays at the pinned 92, and a future drop is extra headroom under the
-same number.
+The `tos` figure is the one to read twice: it counts badness, so it has an
+UPPER bound, and the series 92 → 85 → 83 → 55 is a tightening at every step.
+The bound is not a floor that stays put: `TOS_MAX` follows the measurement down
+in the same commit, so a later regression has to fit under the number actually
+achieved rather than under the original allowance. The 55 that remain are
+owned on purpose — a `String` local slot, a callee whose parameter is `String`,
+a helper that returns `String`, and a `Vec<String>` element. Nothing is left
+that converts a *borrow* into an owned `String` for a sink that takes one.
+
+### What decides ownership
+
+The value parameter of the text store is `impl Into<String>`
+(`fn __sh_v_set_s(name: &str, v: impl Into<String>)`), so the sink performs the
+conversion once and the call site owes it nothing. The renderer therefore
+classifies the value expression by SHAPE, never by fixture:
+
+| value expression | emitted | why |
+|---|---|---|
+| a string literal (`X=hello`) | `__sh_v_set_s("X", "hello")` | `&'static str` already satisfies `Into<String>` |
+| a `&str` loop binding (`i=$w`) | `__sh_v_set_s("i", __sh_w5)` | the binding is a borrow; the sink owns once |
+| a `Word`/`Cow` (`read x`) | `__sh_v_set_s("w", __f.first().cloned().unwrap_or_default())` | `Cow` satisfies `Into<String>` |
+| a literal that a later pass materialized (`printf -v X '%d' 42`) | `__sh_v_set_s("X", "42")` | `drop_lit_to_string_in_text_store` re-applies the sink rule after specialization |
+| a capture / interpolation / arithmetic | `…format!(…)…`, `{ let __v = (…).to_string(); … }` | the value is computed, so it is owned |
+| a promoted LOCAL slot | `let name = "world".to_string();` | the binding's type is `String` (a mutable shell variable) |
+
+The same rule governs word vectors: a list whose every element is a literal is
+a borrowed slice of slices (`&[&["done"]]`, `W = &str`), a list carrying an
+expansion stays `Word` (`&[&["wc".into(), format!(…)]]`), and a word list handed
+to the site whole (`&__sh_cat(&[…])` from an unquoted `$words`) keeps the
+interpreter, because it is a `Vec` rather than one `%s` value.
 
 ### What moved, in which direction (audit)
 
@@ -793,6 +820,7 @@ same number.
 | `c3a75d77d` | the metric invocation is still plain `-W clippy::pedantic` (no `-A`) — `UNAVOIDABLE_PEDANTIC` is passed only to the *gate* run | measurement not narrowed |
 | `c3a75d77d` | allow surface: `UNAVOIDABLE_PEDANTIC` gained `clippy::many_single_char_names` (with `clippy::too_many_lines`) | widened, ONCE, documented in code + this README + `docs/backend-rust-core-needs.md` |
 | this commit | `wvb`/`tos` became enforced constants at the pinned values | both pinned bounds are now machine-checked |
+| word-ownership commit | `tos` `92 → 55`, `IDIOM_BASELINE` unchanged at `4` | down (ratchet): the store's `impl Into<String>` sink stops receiving `Strings` it converts again |
 
 ## What each fixture pins
 

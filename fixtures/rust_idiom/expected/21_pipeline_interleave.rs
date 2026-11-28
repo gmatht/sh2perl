@@ -443,24 +443,24 @@ fn main() {
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
     let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-    let mut __sh_pbuf4: Vec<u8> = Vec::new();
+    let mut __sh_pbuf6: Vec<u8> = Vec::new();
     {
-    let __sh_oldout5 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __sh_oldout7 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
     let __old = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
     __sh_print_words(&[&["a\nb\nc\n"]], false);
     __SH_RC.store(0, Ordering::SeqCst);
-    __sh_pbuf4 = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
+    __sh_pbuf6 = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout5);
+    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout7);
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sed".into(), "-n".into(), "2p".into()].as_slice()], Some(&__sh_pbuf4), None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sed".into(), "-n".into(), "2p".into()].as_slice()], Some(&__sh_pbuf6), None), Ordering::SeqCst);
     *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
     let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
-    let mut __s = String::from_utf8_lossy(&__cap).to_string();
+    let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }
     __s
 });
@@ -471,24 +471,24 @@ fn main() {
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
     let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-    let mut __sh_pbuf6: Vec<u8> = Vec::new();
+    let mut __sh_pbuf8: Vec<u8> = Vec::new();
     {
-    let __sh_oldout7 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __sh_oldout9 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
     let __old = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
     __sh_print_words(&[&["x\ny\nz\n"]], false);
     __SH_RC.store(0, Ordering::SeqCst);
-    __sh_pbuf6 = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
+    __sh_pbuf8 = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout7);
+    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout9);
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["tail".into(), "-1".into()].as_slice()], Some(&__sh_pbuf6), None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["tail".into(), "-1".into()].as_slice()], Some(&__sh_pbuf8), None), Ordering::SeqCst);
     *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
     let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
-    let mut __s = String::from_utf8_lossy(&__cap).to_string();
+    let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }
     __s
 }).into()]], true);
@@ -503,21 +503,21 @@ fn main() {
     let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
-    let mut __s = String::from_utf8_lossy(&__cap).to_string();
+    let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
     __sh_print_words::<Word>(&[&[format!("lines={lastcats}").into()]], true);
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-    let __sh_pbuf9: Vec<u8> = Vec::new();
-    let __sh_stg10: String = format!("{} > {}", __sh_wq(&["grep".into(), "-h".into(), ".".into(), "alpha.txt".into(), "beta.txt".into()]), __sh_q("joined.txt"));
-    let __sh_stg11: String = __sh_wq(&["wc".into(), "-c".into()]);
-    let __sh_stg12: String = format!("{__sh_stg10} | {__sh_stg11}");
-    __SH_RC.store(__sh_spawn(&__sh_stg12, Some(&__sh_pbuf9)), Ordering::SeqCst);
+    let __sh_pbuf11: Vec<u8> = Vec::new();
+    let __sh_stg12: String = format!("{} > {}", __sh_wq(&["grep".into(), "-h".into(), ".".into(), "alpha.txt".into(), "beta.txt".into()]), __sh_q("joined.txt"));
+    let __sh_stg13: String = __sh_wq(&["wc".into(), "-c".into()]);
+    let __sh_stg14: String = format!("{__sh_stg12} | {__sh_stg13}");
+    __SH_RC.store(__sh_spawn(&__sh_stg14, Some(&__sh_pbuf11)), Ordering::SeqCst);
     __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(__SH_RC.load(Ordering::SeqCst));
     __SH_RC.store(__sh_spawn(&format!("{} < {}", __sh_wq(&["wc".into(), "-l".into()]), __sh_q("joined.txt")), None), Ordering::SeqCst);
     __sh_print_words(&[&["end\n"]], false);
-    __sh_v_set_s("PRINTF_NUM", "42".to_string());
+    __sh_v_set_s("PRINTF_NUM", "42");
     __sh_print_words::<Word>(&[&[format!("pn={}", __sh_v_s("PRINTF_NUM")).into()]], true);
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }

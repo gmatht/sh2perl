@@ -2591,6 +2591,41 @@ fn specialize_literal_printf(t: &str) -> (String, usize) {
     (out, specialized)
 }
 
+/// `__sh_v_set_s(NAME, "lit".to_string())` → `__sh_v_set_s(NAME, "lit")`.
+/// The text store's value parameter is `impl Into<String>`, so a constant
+/// that a later pass materialized — the literal-printf specialization
+/// produces `"lit".to_string()` for a format with no conversion slot — must
+/// not carry the conversion into the call. Non-literal values are left
+/// alone: their ownership is whatever their type requires.
+fn drop_lit_to_string_in_text_store(t: &str) -> String {
+    const NEEDLE: &str = "__sh_v_set_s(";
+    let mut out = String::new();
+    let mut i = 0usize;
+    while let Some(p) = t[i..].find(NEEDLE) {
+        let at = i + p;
+        let open = at + NEEDLE.len() - 1;
+        let Some(close) = scan_matching(t, open) else {
+            break;
+        };
+        out.push_str(&t[i..at]);
+        let args = split_args(&t[open + 1..close]);
+        let rebuilt = match args.as_slice() {
+            [name, v] => v
+                .strip_suffix(".to_string()")
+                .filter(|c| is_str_lit(c))
+                .map(|c| format!("{NEEDLE}{name}, {c})")),
+            _ => None,
+        };
+        match rebuilt {
+            Some(call) => out.push_str(&call),
+            None => out.push_str(&t[at..=close]),
+        }
+        i = close + 1;
+    }
+    out.push_str(&t[i..]);
+    out
+}
+
 /// `"fmt", &args` → the `format!` that computes the same string, when the
 /// shape is fully static. See [`specialize_literal_printf`].
 fn literal_printf_replacement(inner: &str) -> Option<String> {
@@ -4997,6 +5032,9 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // lets the whole interpreter (and its `atoi`/`atof`/`printf_b` cluster)
     // fall out of the program in `prune_unused_helpers` below.
     let (text, printf_specialized) = specialize_literal_printf(&text);
+    // a constant the specialization just materialized still has to respect
+    // the sink it lands in (see `drop_lit_to_string_in_text_store`)
+    let text = drop_lit_to_string_in_text_store(&text);
     // (`unwrap_policy` runs at the END: `inline_simple_helpers` matches the
     // sink-check text `__SH_OUT.lock().unwrap()` exactly, and rewriting it
     // early made a capture look sink-dead — which turned a captured echo
@@ -6280,7 +6318,15 @@ impl Render {
     fn v_store(&mut self, name: &str, cls: &str, e: &str) -> String {
         self.add_helper(&format!("vars_{cls}"));
         let k = self.tls(name);
-        format!("__sh_v_set_{cls}({k}, {});", Self::unparen(e))
+        // The TEXT store's value parameter is `impl Into<String>`, so a
+        // literal that still carries `.to_string()` was converted into a
+        // String only to be converted again: hand over the borrow.
+        let e = if cls == "s" {
+            Self::strip_lit_to_string(Self::unparen(e))
+        } else {
+            Self::unparen(e)
+        };
+        format!("__sh_v_set_{cls}({k}, {});", e)
     }
 
     /// Pass-2: does this name render as a plain Rust local?
@@ -6298,6 +6344,17 @@ impl Render {
             self.ident_base(name)
         } else {
             self.rust_ident(name)
+        }
+    }
+
+    /// A literal that still carries `.to_string()` — the conversion is
+    /// redundant wherever the consumer takes the borrow (`impl Into<String>`,
+    /// a `&str` parameter, `Vec::from`). Anything else is returned unchanged:
+    /// a computed value keeps whatever ownership its type requires.
+    fn strip_lit_to_string(v: &str) -> &str {
+        match v.strip_suffix(".to_string()") {
+            Some(core) if is_str_lit(Self::unparen(core)) => Self::unparen(core),
+            _ => v,
         }
     }
 
@@ -6344,8 +6401,8 @@ impl Render {
         // binding IS the loop var's own name, hand it over bare: `{}`
         // formats `&str` directly, so `.to_string()` would be a
         // redundant clone.
-        if let Some((v, b, LoopBind::Str)) = self.active_loop.iter().rev().find(|(v, _, k)| *v == name && *k == LoopBind::Str).cloned() {
-            if v == b {
+        if let Some((b, same)) = self.loop_str_binding(name) {
+            if same {
                 return b;
             }
             return format!("{b}.to_string()");
@@ -6379,6 +6436,42 @@ impl Render {
             return format!("{}.clone()", self.var_ident(name));
         }
         self.v_s(name)
+    }
+
+    /// The `&str` loop binding behind `name`, when this build bound the loop
+    /// over borrowed items (`for __sh_wN in ["a", "b"]`): the binding and
+    /// whether it IS the variable's own name.
+    fn loop_str_binding(&self, name: &str) -> Option<(String, bool)> {
+        self.active_loop
+            .iter()
+            .rev()
+            .find(|(v, _, k)| *v == name && *k == LoopBind::Str)
+            .map(|(v, b, _)| (b.clone(), v == b))
+    }
+
+    /// The value handed to a TEXT store — `__sh_v_set_s(name, v: impl
+    /// Into<String>)`. Ownership belongs to the SINK (it converts once), so
+    /// the call site hands over what it already has: a literal stays the
+    /// `&'static str` it is, and a `&str` loop binding stays that borrow.
+    /// Everything else — an interpolation, a command substitution, a numeric
+    /// read — renders through the general path and keeps whatever ownership
+    /// it actually needs. The decision is by expression SHAPE, never by
+    /// fixture, and covers only the TOP level of the value: a nested
+    /// command's own arguments render normally, so a literal printf format
+    /// still specializes.
+    fn text_store_value(&mut self, e: &IrExpr) -> String {
+        match e {
+            IrExpr::Str(s, _) => rust_str_lit(s),
+            IrExpr::Var(name, _) | IrExpr::Ident(name)
+                if !self.declared(name) && !self.captured.contains_key(name) =>
+            {
+                if let Some((b, _)) = self.loop_str_binding(name) {
+                    return b;
+                }
+                self.expr_any(e)
+            }
+            _ => self.expr_any(e),
+        }
     }
 
     /// A string read where an OWNED `String` is required (a `Vec<String>`
@@ -6524,6 +6617,8 @@ impl Render {
     /// thread-local `String`), so the value is owned once — but nothing
     /// builds an intermediate `Vec<String>` for the list.
     fn bind_str_borrow(&mut self, name: &str, items_g: &str, idx_g: &str) -> String {
+        // an element of the list is a place, so it is materialized rather
+        // than handed over bare (a `Vec<Word>` element would be a move)
         self.write_str(name, &format!("{items_g}[{idx_g}].to_string()"))
     }
 
@@ -9063,8 +9158,13 @@ impl Render {
                             let v = if val.contains('$') {
                                 // `local file=$1` — the value is source text
                                 self.dollar_interp(val)
-                            } else {
+                            } else if self.is_local(&name) {
                                 Self::rust_str_expr(val)
+                            } else {
+                                // `export X=lit` / `readonly X=lit` write
+                                // through the TEXT store, which takes the
+                                // `&'static str` the literal already is
+                                rust_str_lit(val)
                             };
                             let cv = self.case_attr(&name, &v);
                             self.write_str(&name, &cv)
@@ -9231,6 +9331,9 @@ impl Render {
                     format!("__f.get({idx})")
                 };
                 let get = format!("{at}.cloned().unwrap_or_default().to_string()");
+                // the same value for the TEXT store: `__f` yields `Word`
+                // (a `Cow`), which `impl Into<String>` takes unconverted
+                let get_word = format!("{at}.cloned().unwrap_or_default()");
                 // A pure expression builder must not touch the output
                 // buffer: `write_str`/`write_num` call `emit`, which
                 // appends (depth-indented) to `self.out` AND can push a
@@ -9269,11 +9372,11 @@ impl Render {
                 } else if self.is_num(name) {
                     let m = self.tls(name);
                     lines.push(format!(
-                        "__sh_v_set_i({m}, {get}.trim().parse::<i64>().unwrap_or(0));"
+                        "__sh_v_set_i({m}, {get_word}.trim().parse::<i64>().unwrap_or(0));"
                     ));
                 } else {
                     let m = self.tls(name);
-                    lines.push(format!("__sh_v_set_s({m}, {get});"));
+                    lines.push(format!("__sh_v_set_s({m}, {get_word});"));
                 }
             }
         }
@@ -10544,7 +10647,7 @@ impl Render {
         self.emit("let __cap = __SH_OUT.lock().unwrap().take().unwrap();");
         self.emit("*__SH_OUT.lock().unwrap() = __old;");
         self.emit("__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);");
-        self.emit("let mut __s = String::from_utf8_lossy(&__cap).to_string();");
+        self.emit("let mut __s = String::from_utf8_lossy(&__cap).into_owned();");
         self.emit("while __s.ends_with('\\n') { __s.pop(); }");
         self.emit("__s");
         let block = self.out.join("\n");
@@ -11188,6 +11291,8 @@ impl Render {
                         "heredoc" | "heredoc-tabs" | "herestring" => {
                             if let Some(t) = &r.target {
                                 let mut te = self.redirect_target_text(t, r.interpolate);
+                        // a literal seed goes to `Vec::from` as the borrow it is
+                        te = Self::strip_lit_to_string(&te).to_string();
                                 if r.mode == "herestring" {
                                     te = format!("format!(\"{{}}\\n\", {te})");
                                 }
@@ -11245,12 +11350,17 @@ impl Render {
                 "heredoc" | "heredoc-tabs" | "herestring" => {
                     if let Some(t) = &r.target {
                         let mut te = self.redirect_target_text(t, r.interpolate);
+                        // a literal seed goes to `Vec::from` as the borrow it is
+                        te = Self::strip_lit_to_string(&te).to_string();
                         if r.mode == "herestring" {
                             te = format!("format!(\"{{}}\\n\", {te})");
                         }
                         pre.push("let __oldin = __SH_STDIN.lock().unwrap().take();".to_string());
+                        // `Vec::from` takes a `&str`/`String` directly: the
+                        // seed text is not turned into a String just to be
+                        // turned into bytes
                         pre.push(format!(
-                            "*__SH_STDIN.lock().unwrap() = Some(Box::new(std::io::Cursor::new({te}.into_bytes())));"
+                            "*__SH_STDIN.lock().unwrap() = Some(Box::new(std::io::Cursor::new(Vec::from({te}))));"
                         ));
                         post.push("*__SH_STDIN.lock().unwrap() = __oldin;".to_string());
                     }
@@ -13761,7 +13871,17 @@ impl Render {
                     let st = self.write_num(&t.var, &n);
                     self.emit(&st);
                 } else {
-                    let v = self.case_attr(&t.var, &rhs);
+                    // A STORE target writes through `__sh_v_set_s(…, impl
+                    // Into<String>)`: render the value as the borrow it may
+                    // already be (`text_sink`) instead of building a String
+                    // the sink converts anyway. A LOCAL is typed by its own
+                    // binding, so it keeps the owned form.
+                    let raw = if self.is_local(&t.var) {
+                        rhs.clone()
+                    } else {
+                        self.text_store_value(expr)
+                    };
+                    let v = self.case_attr(&t.var, &raw);
                     let st = self.write_str(&t.var, &v);
                     self.emit(&st);
                 }
@@ -13778,7 +13898,12 @@ impl Render {
                             let st = self.write_num(&d.name, &n);
                             self.emit(&st);
                         } else {
-                            let v = self.expr_any(e);
+                            // same TEXT-sink rule as a plain assignment
+                            let v = if self.is_local(&d.name) {
+                                self.expr_any(e)
+                            } else {
+                                self.text_store_value(e)
+                            };
                             let st = self.write_str(&d.name, &v);
                             self.emit(&st);
                         }
@@ -14458,8 +14583,12 @@ impl Render {
                                     // variable's storage
                                     let wb = if is_num {
                                         self.write_num(var, b)
-                                    } else {
+                                    } else if self.is_local(var) {
                                         self.write_str(var, &format!("{b}.to_string()"))
+                                    } else {
+                                        // the binding is a `&str`: a TEXT
+                                        // store takes that borrow
+                                        self.write_str(var, b)
                                     };
                                     self.emit(&wb);
                                 }
@@ -14509,9 +14638,10 @@ impl Render {
                             let st = self.write_num(var, &format!("{items_g}[{idx_g}].trim().parse::<i64>().unwrap_or(0)"));
                             self.emit(&st);
                         } else {
-                            // the item list is `Vec<Word>`; the loop variable is
-                            // a `String` slot (store or promoted local), so the
-                            // element is materialized, not merely cloned
+                            // the item list is `Vec<Word>`; indexing yields a
+                            // `Cow` PLACE, not a copy — materialize the value
+                            // (handing the element over bare was a move out of
+                            // the vector, which `rust_fuzz` caught as E0507)
                             let st = self.write_str(var, &format!("{items_g}[{idx_g}].to_string()"));
                             self.emit(&st);
                         }
@@ -15623,7 +15753,13 @@ impl Render {
             };
             self.write_num(name, &n)
         } else {
-            let v = self.expr_any(e);
+            // A STORE target writes through `__sh_v_set_s(…, impl
+            // Into<String>)`: hand over the borrow the value may already be.
+            let v = if self.is_local(name) {
+                self.expr_any(e)
+            } else {
+                self.text_store_value(e)
+            };
             let cv = self.case_attr(name, &v);
             self.write_str(name, &cv)
         }
@@ -16156,7 +16292,7 @@ fn __sh_nonempty(s: &str) -> bool { !s.is_empty() }
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
     let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
-    let mut s = String::from_utf8_lossy(&out).to_string();
+    let mut s = String::from_utf8_lossy(&out).into_owned();
     while s.ends_with('\n') { s.pop(); }
     (s, rc)
 }"#,
@@ -16663,7 +16799,7 @@ fn __sh_v_len(name: &str) -> i64 {
         }
     }
     *__SH_STDIN.lock().unwrap() = Some(r);
-    (String::from_utf8_lossy(&buf).to_string(), any)
+    (String::from_utf8_lossy(&buf).into_owned(), any)
 }"#,
         "read_fields" => r#"fn __sh_read_fields(line: &str, ifs: &str, n: usize) -> Vec<Word> {
     if n <= 1 || ifs.is_empty() { return vec![Word::Owned(line.to_string())]; }
@@ -17046,7 +17182,7 @@ fn __sh_v_len(name: &str) -> i64 {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
     let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
-    let mut s = String::from_utf8_lossy(&out).to_string();
+    let mut s = String::from_utf8_lossy(&out).into_owned();
     while s.ends_with('\n') { s.pop(); }
     (s, rc)
 }"#,
@@ -23567,8 +23703,10 @@ mod tests {
         // keep the per-iteration write-back — the shared escape verdict
         // vetoes the elision.
         let out = render("for n in a b c; do echo \"$n\"; done\necho \"last=$n\"\n");
+        // the write-back hands over the `&str` binding: the text store's
+        // `impl Into<String>` parameter owns the conversion
         assert!(
-            out.contains("__sh_v_set_s(\"n\", n.to_string())"),
+            out.contains("__sh_v_set_s(\"n\", n)"),
             "escaping var lost its write-back:\n{out}"
         );
     }

@@ -233,8 +233,8 @@ fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) ->
 }
 
 fn main() {
-    __sh_v_set_s("COUNT", "1".to_string());
+    __sh_v_set_s("COUNT", "1");
     __sh_v_export("COUNT");
-    __sh_v_set_s("COUNT", { let __v = (__sh_add(__sh_v_i("COUNT"), 1)).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); __SH_RC.store(i32::from(__e), Ordering::SeqCst); if __e { String::new() } else { __v } });
+    __sh_v_set_s("COUNT", { let __v = (__sh_add(__sh_v_i("COUNT"), 1)).to_string(); if __SH_ARITH_ERR.swap(false, Ordering::SeqCst) { String::new() } else { __v } });
     println!("count={}", __sh_v_s("COUNT"));
 }

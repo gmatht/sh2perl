@@ -226,14 +226,15 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 4)];
 ///   slices (`&[&[…]]`) — a shape that SHOULD exist, so its pinned **62 is a
 ///   MINIMUM** (`wvb >= 62`; higher is better).
 /// * `tos` (`to_string`) counts `.to_string()` calls in the emitted program —
-///   every one is an owned `String` a literal did not need, so its pinned
-///   **92 is a MAXIMUM** (`tos <= 92`; lower is better). The measured 85 is a
-///   TIGHTENING against that bound, not a lowered floor.
+///   every one is an owned `String` the code around it may not need, so its
+///   pinned value is a **MAXIMUM** (`tos <= 55`; lower is better). The
+///   original bound was 92; each drop is folded back into the number in the
+///   same commit (the ratchet), so headroom cannot silently reappear.
 ///
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
 const WBV_MIN: usize = 62;
-const TOS_MAX: usize = 92;
+const TOS_MAX: usize = 55;
 
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but

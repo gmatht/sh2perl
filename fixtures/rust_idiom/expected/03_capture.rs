@@ -147,7 +147,7 @@ fn main() {
     let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
     *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
-    let mut __s = String::from_utf8_lossy(&__cap).to_string();
+    let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
