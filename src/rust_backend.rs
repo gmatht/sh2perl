@@ -92,7 +92,15 @@ enum Part {
 /// read only numerically (then `i64`, parsed once at the call).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FnParamTy {
-    /// an owned `String` parameter (the body retains the value)
+    /// an owned `String` parameter (the body retains the value).
+    ///
+    /// A call passing a LITERAL therefore allocates
+    /// (`greet("there".to_string())` in fixtures 04 and 12). That is the
+    /// owned-parameter entry in the harness's `LIT_TOS_MAX` census, and it is
+    /// correct rather than lazy: `StrRef` is the borrowed form and is chosen
+    /// by `shir::analyze_param_use` ONLY when the body never retains the value
+    /// (fixtures 04/12 retain it in a shell variable), so a borrow here would
+    /// not compile.
     Str,
     /// a borrowed `&str` parameter (the body only ever borrows it —
     /// `FnSig::borrow`, from the shared `shir::analyze_param_use`)
@@ -8952,6 +8960,14 @@ impl Render {
                         if let Some(sig) = sig {
                             if sig == "EXIT" || sig == "0" {
                                 self.trap_exit.push(handler.to_string());
+                                // OWNED ON PURPOSE: `__SH_TRAPS` is one
+                                // `Vec<String>` per program because a trap body
+                                // may be COMPUTED (`trap "$cmd" EXIT`), so the
+                                // element type cannot be `&'static str`. A
+                                // literal body therefore allocates once at
+                                // registration — the trap entry in the
+                                // `LIT_TOS_MAX` census, and the only place a
+                                // literal still buys an owned `String` here.
                                 self.emit(&format!(
                                     "__SH_TRAPS.lock().unwrap().push({}.to_string());",
                                     Self::rust_str(&handler)
@@ -22777,7 +22793,13 @@ fn compute_local_vars(
 ///
 /// Borrowing a literal seed is safe at the WRITE for every read shape, because
 /// the seed is `&'static str`: the borrow can never dangle, and it cannot be
-/// mutated (the name is never written again — that is the predicate). What the
+/// mutated (the name is never written again — that is the predicate).
+///
+/// A name that IS written again is therefore the one seed shape that stays
+/// OWNED (`let mut name = "hello".to_string()` in 28_promote_safe, `greeting`
+/// in 23_promote_split): the binding is mutated, so a `&'static str` cannot
+/// hold it. That is the promoted-seed entry in the `LIT_TOS_MAX` census, not
+/// an oversight. What the
 /// reads need is the opposite care: a context that genuinely needs an owned
 /// `String` must materialize one, which is why every owned read goes through
 /// `read_str_owned` and every `&str` helper argument through `amp`. Those two

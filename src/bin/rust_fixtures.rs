@@ -255,6 +255,32 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 4)];
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
 const WBV_MIN: usize = 62;
+
+/// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
+///
+/// This is the literal-allocation census: a literal never needed ownership, so
+/// every site here is either a justified shape or a regression. Measured on
+/// this tree: **7**, and each survivor is one of three shapes that a borrow
+/// cannot serve —
+///   * a promoted seed that is MUTATED later (`let mut name = "hello".to_string()`
+///     in 28_promote_safe, `greeting` in 23_promote_split): the binding is
+///     written again, so it cannot stay `&'static str`;
+///   * an argument to an OWNED function parameter (`greet("there".to_string())`
+///     in 04_function and 12_local_fn) — the callee's parameter is `String`;
+///   * a literal body pushed into a homogeneous `Vec<String>`
+///     (`__SH_TRAPS.push("n=$n".to_string())` in 22/31, and the `"''"` return of
+///     `__sh_q_printf`): the container's element type is owned because the
+///     same table/helper also receives run-time values.
+///
+/// The pin is a CEILING with no slack: a new literal allocation anywhere fails
+/// the run. It was proven non-vacuous by lowering it to 6, which failed and
+/// named the fixture.
+const LIT_TOS_MAX: usize = 7;
+
+/// All-literal word TABLES emitted as `vec!["…".to_string()]` — a
+/// `Vec<String>` per table where `&[&["done"]]` is the borrowed form the
+/// renderer emits. Must stay zero.
+const OWNED_TABLES_MAX: usize = 0;
 /// Re-pinned 66 -> 86 when the remaining poison fixtures landed
 /// (`30_promote_eval`, `31_promote_trap`, `32_promote_nameref`,
 /// `33_promote_read`). All four are ALL-STORE programs by construction — the
@@ -400,6 +426,15 @@ struct Census {
     /// call sites only, not their definitions) — the footprint of bash's
     /// 64-bit wrap semantics, which used to be bare `+`/`*`
     wrap: usize,
+    /// `"…".to_string()` sites — an owned `String` built from a literal. The
+    /// literal-allocation census: this may only go DOWN, and each survivor is
+    /// one of the shapes a borrow genuinely cannot serve (a mutated seed, an
+    /// owned parameter, a `Vec<String>` trap body). Pinned by [`LIT_TOS_MAX`].
+    lit_tos: usize,
+    /// `vec![…"….to_string()…]` — an all-literal word TABLE that allocated a
+    /// `Vec<String>` per table instead of borrowing (`&[&["done"]]`). Must be
+    /// zero: the borrowed form is what `borrow_word_vecs` emits.
+    owned_tables: usize,
 }
 
 impl Census {
@@ -415,6 +450,11 @@ impl Census {
             printf_lines: 0,
             word_borrowed: count("&[&["),
             to_string: count(".to_string()"),
+            lit_tos: count("\".to_string()"),
+            owned_tables: code
+                .lines()
+                .filter(|l| l.contains("vec![") && l.contains("\".to_string()"))
+                .count(),
             wrap: WRAP_HELPERS
                 .iter()
                 .map(|h| {
@@ -436,6 +476,8 @@ impl Census {
         self.printf_lines += o.printf_lines;
         self.word_borrowed += o.word_borrowed;
         self.to_string += o.to_string;
+        self.lit_tos += o.lit_tos;
+        self.owned_tables += o.owned_tables;
         self.wrap += o.wrap;
     }
 }
@@ -873,8 +915,8 @@ fn main() {
         std::process::exit(if failures == 0 { 0 } else { 1 });
     }
     println!(
-        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
-        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "wvb", "tos", "wrap", "idiom", "status"
+        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>6} {:>7}",
+        "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
     );
     let mut idiom_total = Idioms::default();
     let mut mirror_ok = 0usize;
@@ -1182,17 +1224,18 @@ fn main() {
             .filter(|s| s.fixture == name)
             .count();
         println!(
-            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
+            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>6}  {status}",
             c.lines, c.promoted, c.stored, c.printf_specialized, c.printf_interpreted,
-            c.printf_lines, c.word_borrowed, c.to_string, c.wrap, own_idioms
+            c.printf_lines, c.word_borrowed, c.to_string, c.lit_tos, c.owned_tables, c.wrap,
+            own_idioms
         );
     }
 
     println!(
-        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}",
+        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>6}",
         "TOTAL", total.lines, total.promoted, total.stored, total.printf_specialized,
         total.printf_interpreted, total.printf_lines, total.word_borrowed, total.to_string,
-        total.wrap, idiom_total.total()
+        total.lit_tos, total.owned_tables, total.wrap, idiom_total.total()
     );
 
     // ── the metric: clippy's per-lint counts against the measured baseline ──
@@ -1250,6 +1293,8 @@ fn main() {
     let mut thr_ok = true;
     for (label, pinned, got, dir, higher_better) in [
         ("wvb  word vectors borrowed", WBV_MIN, total.word_borrowed, ">=", true),
+        ("ltos owned String of literal", LIT_TOS_MAX, total.lit_tos, "<=", false),
+        ("vtbl owned word tables", OWNED_TABLES_MAX, total.owned_tables, "<=", false),
         ("tos  .to_string() calls", TOS_MAX, total.to_string, "<=", false),
     ] {
         let ok = if higher_better { got >= pinned } else { got <= pinned };
