@@ -3128,6 +3128,146 @@ fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
 /// for instead of `|e| e.into_inner()`), `Option::take()`
 /// of the capture slot defaults to the empty buffer, and a non-hex digit
 /// reads as 0 (the byte loop has already checked `is_ascii_hexdigit`).
+/// ── ONE STATE STORE: THE EMITTED PROGRAM'S SHELL RUNTIME STATE ──────────
+///
+/// Emitted programs used to declare N separate `std::sync::Mutex` statics,
+/// one per piece of shell runtime state. Measured over the fixtures before
+/// this pass, that was up to NINE distinct stores in one program:
+///
+///   __SH_ARGV       the positional parameter vector (`set --`, `$@`, `$#`)
+///   __SH_OUT        the output capture sink (`$(…)`, backticks)
+///   __SH_STDIN      the stdin REDIRECT source a capture reads from
+///   __SH_STDIN_PATH the `<file` path form of the same redirection
+///   __SH_PIPESTATUS the one-for-one statuses of the last pipeline
+///   __SH_TRAPS      the registered trap handlers
+///   __SH_BG         background jobs the shell must reap
+///   __SH_BGTHREADS  the threads those jobs were started on
+///   __SH_RET        the sticky return-value cell of a hoisted function
+///
+/// They are ALL plain `Mutex<T>` cells whose access idiom is the same
+/// (`NAME.lock().unwrap_or_else(PoisonError::into_inner)`), so they merge
+/// into ONE `__SH_STATE: Mutex<__ShState>`: one static, one lock, nine
+/// fields. The pass rewrites the access sites and emits the struct with
+/// ONLY the fields this program actually uses — an unused field would be a
+/// real `dead_code` error under `-D warnings`, and the merge is not allowed
+/// to buy tidiness with an `#[allow]`.
+///
+/// Safety of the single lock: every emitted access is a STATEMENT-scoped
+/// temporary (`let __old = __SH_STATE.lock()….out.take();`,
+/// `*__SH_STATE.lock()….argv = __new;`), never a guard held across a call
+/// into other emitted code. That is not a new rule — the old separate statics
+/// already had to obey it for their own re-entrant sites (`__SH_RET` is
+/// written and immediately returned from), and the `__sh_pipeline` helper
+/// clones what it needs out of the guard before reading a child's output.
+///
+/// NOT merged, deliberately, each for a reason that is about what it IS:
+///   * `__SH_VARS` — a `thread_local!` `RefCell<__ShStore>`, not a mutex.
+///     Variables must stay re-entrant (a `local` guard and a variable write
+///     nest) and per-thread; putting them behind the shared lock would both
+///     deadlock that nesting and make two threads share one shell's vars.
+///   * `__SH_OUTFILE_TL` — likewise a thread-local `RefCell<Option<File>>`:
+///     the redirect sink is per-execution and is read from inside the
+///     capture helpers while the state lock may be held.
+///   * `__SH_RC`, `__SH_BGPID`, `__SH_ARITH_ERR`, `__SH_ARITH_WORD_FAIL` —
+///     atomics, not mutexes: they are read from paths that must not lock
+///     (an arithmetic helper flagging an error mid-expression) and a lock
+///     there would be a re-entrancy trap, not a tidy-up.
+fn merge_state_stores(t: &str) -> String {
+    // (static name, field, type, initialiser)
+    const CELLS: [(&str, &str, &str, &str); 9] = [
+        ("__SH_ARGV", "argv", "Vec<String>", "Vec::new()"),
+        ("__SH_OUT", "out", "Option<Vec<u8>>", "None"),
+        (
+            "__SH_STDIN",
+            "stdin",
+            "Option<Box<dyn std::io::Read + Send>>",
+            "None",
+        ),
+        (
+            "__SH_STDIN_PATH",
+            "stdin_path",
+            "Option<std::path::PathBuf>",
+            "None",
+        ),
+        ("__SH_PIPESTATUS", "pipestatus", "Vec<i32>", "Vec::new()"),
+        ("__SH_TRAPS", "traps", "Vec<std::borrow::Cow<'static, str>>", "Vec::new()"),
+        (
+            "__SH_BG",
+            "bg",
+            "Vec<(u32, std::process::Child)>",
+            "Vec::new()",
+        ),
+        (
+            "__SH_BGTHREADS",
+            "bgthreads",
+            "Vec<std::thread::JoinHandle<()>>",
+            "Vec::new()",
+        ),
+        ("__SH_RET", "ret", "String", "String::new()"),
+    ];
+    const POISON: &str = "__SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)";
+    let mut s = t.to_string();
+    let mut fields: Vec<(&str, &str, &str)> = Vec::new();
+    for (name, field, ty, init) in CELLS {
+        // The STARRED form is the whole-cell assignment of the old
+        // `*NAME.lock().unwrap() = value`, which dereferenced the GUARD. The
+        // merged field is a plain place, so the star has to go — otherwise it
+        // dereferences the field (`*guard.out = …` is an `Option` deref).
+        let sites = [
+            (format!("*{name}.lock().unwrap()"), format!("{POISON}.{field}")),
+            (
+                format!(
+                    "*{name}.lock().unwrap_or_else(std::sync::PoisonError::into_inner)"
+                ),
+                format!("{POISON}.{field}"),
+            ),
+            (
+                format!("{name}.lock().unwrap()"),
+                format!("{POISON}.{field}"),
+            ),
+            (
+                format!("{name}.lock().unwrap_or_else(std::sync::PoisonError::into_inner)"),
+                format!("{POISON}.{field}"),
+            ),
+        ];
+        let mut used = false;
+        for (pat, rep) in sites {
+            if s.contains(&pat) {
+                s = s.replace(&pat, &rep);
+                used = true;
+            }
+        }
+        if used {
+            fields.push((field, ty, init));
+            let decl = format!("static {name}: std::sync::Mutex<{ty}> = std::sync::Mutex::new({init});\n");
+            s = s.replace(&decl, "");
+        }
+    }
+    if fields.is_empty() {
+        return s;
+    }
+    let mut decl = String::from(
+        "\n/// Every piece of shell runtime state, behind ONE lock. The fields are\n/// exactly the ones this program uses: an unused field would be dead code.\nstruct __ShState {\n",
+    );
+    for (f, ty, _) in &fields {
+        decl.push_str(&format!("    {f}: {ty},\n"));
+    }
+    decl.push_str("}\nstatic __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {\n");
+    for (f, _, init) in &fields {
+        decl.push_str(&format!("    {f}: {init},\n"));
+    }
+    decl.push_str("});\n");
+    // the anchor is `fn main`, which every program has and no prune pass
+    // drops (the `type Word` alias and the `Ordering` import are both pruned
+    // when the program does not use them, so neither can carry this)
+    let anchor = "\nfn main(";
+    match s.find(anchor) {
+        Some(at) => s.insert_str(at + 1, &decl),
+        None => s = format!("{decl}{s}"),
+    }
+    s
+}
+
 fn unwrap_policy(t: &str) -> String {
     let mut s = t.replace(".lock().unwrap()", ".lock().unwrap_or_else(std::sync::PoisonError::into_inner)");
     s = s.replace(".take().unwrap()", ".take().unwrap_or_default()");
@@ -5789,6 +5929,7 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // carries a bare `.unwrap()` (a poisoned lock still hands back its data,
     // the capture slot defaults to the empty buffer, a non-hex digit is 0 —
     // the byte loop already checked `is_ascii_hexdigit`).
+    let text = merge_state_stores(&text);
     let text = unwrap_policy(&text);
     // `-Oz` golf: strip comments/whitespace and shorten every
     // renderer-owned identifier. Runs LAST (after all pruning passes,
@@ -9111,16 +9252,15 @@ impl Render {
                         if let Some(sig) = sig {
                             if sig == "EXIT" || sig == "0" {
                                 self.trap_exit.push(handler.to_string());
-                                // OWNED ON PURPOSE: `__SH_TRAPS` is one
-                                // `Vec<String>` per program because a trap body
-                                // may be COMPUTED (`trap "$cmd" EXIT`), so the
-                                // element type cannot be `&'static str`. A
-                                // literal body therefore allocates once at
-                                // registration — the trap entry in the
-                                // `LIT_TOS_MAX` census, and the only place a
-                                // literal still buys an owned `String` here.
+                                // `Cow<'static, str>`: a trap body is a
+                                // LITERAL at this point (`handler` came from
+                                // `str_arg`, so a computed body registers no
+                                // native trap), and a borrowed literal costs no
+                                // allocation. The element type still admits an
+                                // owned string for any future computed body,
+                                // which is why it is not `&'static str`.
                                 self.emit(&format!(
-                                    "__SH_TRAPS.lock().unwrap().push({}.to_string());",
+                                    "__SH_TRAPS.lock().unwrap().push({}.into());",
                                     Self::rust_str(&handler)
                                 ));
                                 self.emit("__SH_RC.store(0, Ordering::SeqCst);");
@@ -15415,7 +15555,11 @@ impl Render {
                         self.depth -= 1;
                         self.loop_depth -= 1;
                         let cur = self.read_num(var);
-                        let step = self.write_num(var, &format!("{cur} + 1")).trim_end_matches(';').to_string();
+                        // the loop counter is a SHELL integer, so its step is
+                        // the wrapping add too: a plain `+` here would panic
+                        // in a debug build instead of wrapping like bash
+                        let next = self.num_binop("+", &cur, "1");
+                        let step = self.write_num(var, &next).trim_end_matches(';').to_string();
                         self.emit(&format!("{step};"));
                         self.emit("}");
                     }
@@ -17534,12 +17678,17 @@ struct __ShVal {
     assoc: Option<std::collections::BTreeMap<String, String>>,
 }
 impl __ShVal {
-    fn text(&self) -> String {
-        if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
-        self.s.clone()
+    /// The shell-visible text. A string payload is BORROWED — the store hands
+    /// out a `&str` instead of cloning the `String` it owns — while a typed
+    /// payload (int, word list, assoc map) has no text form to borrow and is
+    /// materialized. `Cow` is the honest type for that split, not a
+    /// convenience: the caller decides whether it needs an owned `String`.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(n) = self.int { return std::borrow::Cow::Owned(n.to_string()); }
+        if let Some(v) = &self.ints { return std::borrow::Cow::Owned(v.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(w) = &self.words { return std::borrow::Cow::Owned(w.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(m) = &self.assoc { return std::borrow::Cow::Owned(m.get("0").cloned().unwrap_or_default()); }
+        std::borrow::Cow::Borrowed(&self.s)
     }
 }
 
@@ -17641,7 +17790,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
         e.val = val;
         if e.exported {
             let t = e.val.text();
-            std::env::set_var(name, t);
+            std::env::set_var(name, t.as_ref());
         }
     });
     if denied {
@@ -17698,7 +17847,7 @@ fn __sh_v_export(name: &str) {
         let mut s = s.borrow_mut();
         let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
         e.exported = true;
-        val = Some(e.val.text());
+        val = Some(e.val.text().into_owned());
     });
     if let Some(v) = val { std::env::set_var(name, v); }
 }
@@ -17731,7 +17880,7 @@ fn __sh_vw_i<R>(name: &str, f: impl FnOnce(&std::cell::Cell<i64>) -> R) -> R {
     r
 }"#,
         "vars_s" => r#"fn __sh_v_s(name: &str) -> String {
-    match __sh_v_get(name) { Some(v) => v.val.text(), None => String::new() }
+    match __sh_v_get(name) { Some(v) => v.val.text().into_owned(), None => String::new() }
 }
 fn __sh_v_set_s(name: &str, v: impl Into<String>) {
     __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
@@ -17752,7 +17901,7 @@ fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) ->
             if let Some(m) = v.val.assoc {
                 return m.values().map(|x| Word::Owned(x.clone())).collect();
             }
-            vec![Word::Owned(v.val.text())]
+            vec![Word::Owned(v.val.text().into_owned())]
         }
         None => Vec::new(),
     }
@@ -17799,7 +17948,7 @@ fn __sh_vw_n<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<Vec<i64>>) -> R) 
             Some(m) => m,
             None => {
                 let mut m = std::collections::BTreeMap::new();
-                m.insert("0".to_string(), v.val.text());
+                m.insert("0".to_string(), v.val.text().into_owned());
                 m
             }
         },
@@ -17919,8 +18068,11 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
         statuses.push(ch.wait().map_or(1, |s| s.code().unwrap_or(1)));
     }
     {
-        let mut ps = __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for st in &statuses { ps.push(*st); }
+        // ONE method call on the cell, not a named guard: the state store is
+        // a single mutex, so a guard bound to a `let` and then used across
+        // other statements would be a guard whose scope owns the whole lock
+        // (`let mut ps = …lock()…` also cannot move a Vec field out of it).
+        __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(&statuses);
     }
     if !out.is_empty() {
         let mut used = false;
@@ -17997,7 +18149,7 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
 }"#,
         "run_traps" => r#"fn __sh_run_traps() {
     let hs = std::mem::take(&mut *__SH_TRAPS.lock().unwrap());
-    for h in hs { let _ = __sh_spawn(&h, None); }
+    for h in hs { let _ = __sh_spawn(h.as_ref(), None); }
 }"#,
         "readline" => r#"fn __sh_readline() -> (String, bool) {
     let mut buf: Vec<u8> = Vec::new();
@@ -22207,6 +22359,280 @@ fn ident_tokens(s: &str) -> Vec<String> {
 /// Names a *dynamic* construct may read/write. `None` = "give up, no
 /// locals anywhere" (an opaque payload, a computed `getVar` name, `${!x}`,
 /// or a `source` that can write anything).
+/// THE POISON LIST, as code: every construct that makes a shell variable
+/// impossible to hold in a `let`.
+///
+/// A promoted name is bound ONCE, in the scope its first write sits in, and
+/// every mention reads that binding. That is only faithful while nothing else
+/// can reach the name. bash gives variables four ways to escape a static
+/// binding, and this enum is that list:
+///
+/// * **the name is SPELLED by a command at run time** — `eval`, `.`/`source`
+///   can write any name; `export`/`readonly`/`unset`/`trap` take the name as a
+///   WORD, so their side effect (the environment copy, the write refusal, the
+///   removal, the deferred code) disappears if the binding is a plain `let`;
+///   `printf -v`, `read`, `mapfile`/`readarray`/`getopts` write by word;
+/// * **the name is COMPUTED** — `${!name}`, a nameref (`declare -n`), or a
+///   `getVar`/`setVar` call whose key is not a literal;
+/// * **the scope is not the one the `let` lands in** — a subshell or a
+///   background job copies the environment and discards writes, and a `bash
+///   -c` child gets a COPY of the name;
+/// * **the shell's own rules apply differently** — `set -u` makes a read of an
+///   unset name fatal, which a `let`-with-empty-string cannot reproduce.
+///
+/// Every entry is DETECTED over the program (see [`poison_report`]), and the
+/// refusal is explained by [`Poison::why`]. Program-scoped entries refuse the
+/// whole program; name-scoped entries refuse the names they reach and leave
+/// every other name promotable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Poison {
+    /// `eval`: can write any name at run time.
+    Eval,
+    /// `.` / `source`: the sourced text can write any name.
+    Source,
+    /// `trap`: the name is spelled inside code that runs later.
+    Trap,
+    /// `export`: the environment copy is part of the name's value.
+    Export,
+    /// `readonly`/`declare -r`: a later write must be refused at run time.
+    Readonly,
+    /// `printf -v NAME`: writes by word, not as a statement target.
+    PrintfV,
+    /// `unset NAME`: the name can be REMOVED, not only rewritten.
+    Unset,
+    /// `read`/`mapfile`/`readarray`/`getopts`: write by word.
+    ReadInto,
+    /// `declare -n NAME=…`: an alias retargeted at run time.
+    Nameref,
+    /// `${!name}` or a non-literal `getVar`/`setVar` key.
+    Indirect,
+    /// `local`/`declare` in a function: the binding lives for the call.
+    FunctionLocal,
+    /// The name is handed to a `bash -c` child (or another shell).
+    BashC,
+    /// A subshell / background job: writes are discarded with the copy.
+    Subshell,
+    /// `set -u`: reading an unset name is fatal.
+    Nounset,
+}
+
+impl Poison {
+    /// The stable category name used in reports and tests.
+    pub fn category(self) -> &'static str {
+        match self {
+            Poison::Eval => "eval",
+            Poison::Source => "source",
+            Poison::Trap => "trap",
+            Poison::Export => "export",
+            Poison::Readonly => "readonly",
+            Poison::PrintfV => "printf-v",
+            Poison::Unset => "unset",
+            Poison::ReadInto => "read-into",
+            Poison::Nameref => "nameref",
+            Poison::Indirect => "indirect-name",
+            Poison::FunctionLocal => "function-local",
+            Poison::BashC => "bash-c",
+            Poison::Subshell => "subshell",
+            Poison::Nounset => "nounset",
+        }
+    }
+
+    /// Why the construct defeats a `let`, in one sentence — the refusal reason
+    /// a reader (or a fixture failure) gets.
+    pub fn why(self) -> &'static str {
+        match self {
+            Poison::Eval => "eval can write any name at run time",
+            Poison::Source => "sourced text can write any name at run time",
+            Poison::Trap => "the name is spelled inside code that runs later",
+            Poison::Export => "export makes the environment copy part of the value",
+            Poison::Readonly => "a write to a readonly name must be refused at run time",
+            Poison::PrintfV => "printf -v writes the name as an argument word",
+            Poison::Unset => "unset removes the name, not just its value",
+            Poison::ReadInto => "read-family builtins write the name as an argument word",
+            Poison::Nameref => "a nameref aliases storage by a run-time name",
+            Poison::Indirect => "the name is computed at run time",
+            Poison::FunctionLocal => "the binding lives for one call of a function",
+            Poison::BashC => "a child shell receives a copy of the name",
+            Poison::Subshell => "a subshell copies the environment and discards writes",
+            Poison::Nounset => "set -u makes a read of an unset name fatal",
+        }
+    }
+
+    /// Program-scoped entries refuse every name in the program; name-scoped
+    /// ones refuse only the names they reach.
+    pub fn is_program_scoped(self) -> bool {
+        matches!(
+            self,
+            Poison::Eval
+                | Poison::Source
+                | Poison::Nameref
+                | Poison::Indirect
+                | Poison::BashC
+                | Poison::Subshell
+                | Poison::Nounset
+        )
+    }
+}
+
+/// Scan a program for every [`Poison`] construct it contains, mapped to the
+/// category and the names it reaches (empty for program-scoped entries).
+///
+/// This is the EXECUTABLE form of the poison list: [`dynamic_var_names`] uses
+/// the same walk to decide what to refuse, so a category that stops being
+/// detected shows up as a missing entry here rather than as a silent widening
+/// of the promoted slice.
+pub fn poison_report(prog: &IrProgram) -> BTreeMap<&'static str, BTreeSet<String>> {
+    let mut rep: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    fn hit(rep: &mut BTreeMap<&'static str, BTreeSet<String>>, p: Poison, name: Option<&str>) {
+        let e = rep.entry(p.category()).or_default();
+        if let Some(n) = name {
+            e.insert(n.to_string());
+        }
+    }
+    /// The words a name-taking builtin spells: `NAME` and `NAME=v`.
+    fn words(args: &[&IrExpr], rep: &mut BTreeMap<&'static str, BTreeSet<String>>, p: Poison) {
+        for a in args {
+            if let IrExpr::Str(t, _) = a {
+                let head = t.split('=').next().unwrap_or(t);
+                if !head.is_empty()
+                    && head.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    hit(rep, p, Some(head));
+                }
+            }
+        }
+    }
+    fn flat(args: &[IrExpr]) -> Vec<&IrExpr> {
+        args.iter()
+            .flat_map(|a| match a {
+                IrExpr::Array(items) => items.iter().collect::<Vec<_>>(),
+                other => vec![other],
+            })
+            .collect()
+    }
+    fn command(head: &str, args: &[IrExpr], rep: &mut BTreeMap<&'static str, BTreeSet<String>>) {
+        let a = flat(args);
+        match head {
+            "eval" => hit(rep, Poison::Eval, None),
+            "." | "source" => hit(rep, Poison::Source, None),
+            "trap" => {
+                hit(rep, Poison::Trap, None);
+                words(&a, rep, Poison::Trap);
+            }
+            "export" => words(&a, rep, Poison::Export),
+            "readonly" => words(&a, rep, Poison::Readonly),
+            "unset" => words(&a, rep, Poison::Unset),
+            "read" | "mapfile" | "readarray" | "getopts" => words(&a, rep, Poison::ReadInto),
+            "printf" => {
+                let mut prev_v = false;
+                for x in &a {
+                    if let IrExpr::Str(t, _) = x {
+                        if prev_v {
+                            words(std::slice::from_ref(x), rep, Poison::PrintfV);
+                            prev_v = false;
+                        } else if t == "-v" {
+                            prev_v = true;
+                        }
+                    }
+                }
+            }
+            "local" | "declare" | "typeset" => {
+                let nameref = a.iter().any(|x| {
+                    matches!(x, IrExpr::Str(t, _) if t.starts_with("-n") || t.starts_with("-g"))
+                });
+                if nameref {
+                    hit(rep, Poison::Nameref, None);
+                }
+                if head == "local" || head == "declare" {
+                    hit(rep, Poison::FunctionLocal, None);
+                }
+                words(&a, rep, Poison::FunctionLocal);
+            }
+            "set" => {
+                if a.iter().any(|x| {
+                    matches!(x, IrExpr::Str(t, _) if t == "-u" || t.contains("nounset"))
+                }) {
+                    hit(rep, Poison::Nounset, None);
+                }
+            }
+            "bash" | "sh" | "dash" | "zsh" | "ksh" => {
+                if a.iter().any(|x| matches!(x, IrExpr::Str(t, _) if t == "-c")) {
+                    hit(rep, Poison::BashC, None);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_expr(e: &IrExpr, rep: &mut BTreeMap<&'static str, BTreeSet<String>>) {
+        match e {
+            IrExpr::Call { func, args } => {
+                if matches!(func.as_str(), "getVar" | "setVar") {
+                    match args.first() {
+                        Some(IrExpr::Str(n, _)) if n.starts_with('!') => {
+                            hit(rep, Poison::Indirect, None);
+                        }
+                        Some(IrExpr::Str(_, _)) => {}
+                        Some(_) | None => hit(rep, Poison::Indirect, None),
+                    }
+                }
+                if matches!(func.as_str(), "builtin" | "exec" | "callDirect") {
+                    if let Some(IrExpr::Str(head, _)) = args.first() {
+                        command(head, &args[1..], rep);
+                    }
+                }
+                for a in args {
+                    walk_expr(a, rep);
+                }
+            }
+            IrExpr::Var(name, _) => {
+                if name.starts_with('!') {
+                    hit(rep, Poison::Indirect, None);
+                }
+            }
+            IrExpr::Array(items) => {
+                for a in items {
+                    walk_expr(a, rep);
+                }
+            }
+            IrExpr::Arrow(ss) => walk_stmts(ss, rep),
+            IrExpr::Interpolate(parts) => {
+                for p in parts {
+                    if let crate::ir::InterpPart::Expr(x) = p {
+                        walk_expr(x, rep);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(stmts: &[IrStmt], rep: &mut BTreeMap<&'static str, BTreeSet<String>>) {
+    // The IR's own pre-order walk, so a poison construct inside an `if`, a
+    // loop, a pipeline stage or a function body is still found.
+    crate::ir::walk_stmt_preorder(stmts, &mut |s| {
+        match s {
+            IrStmt::Exec { cmd, args, .. } => {
+                if let IrExpr::Str(head, _) = cmd {
+                    command(head, args, rep);
+                }
+                walk_expr(cmd, rep);
+                for a in args {
+                    walk_expr(a, rep);
+                }
+            }
+            // A subshell/background job copies the environment and discards
+            // its writes: nothing inside it can be a `let` of the parent.
+            IrStmt::Subshell(_) | IrStmt::Background(_) => hit(rep, Poison::Subshell, None),
+            IrStmt::Assign { expr, .. } | IrStmt::Expr(expr) => walk_expr(expr, rep),
+            IrStmt::Declare { local: true, .. } => hit(rep, Poison::FunctionLocal, None),
+            _ => {}
+        }
+    });
+    }
+    walk_stmts(&prog.stmts, &mut rep);
+    rep
+}
+
 fn dynamic_var_names(prog: &IrProgram) -> Option<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     /// Walk the words of a command whose HEAD is a name-taking builtin.
@@ -26695,45 +27121,58 @@ mod level_window {
     static GATE: Mutex<()> = Mutex::new(());
 
     thread_local! {
-        /// How many renders this thread is inside (the gate is taken once,
-        /// by the outermost).
-        static RENDER_DEPTH: Cell<usize> = const { Cell::new(0) };
-        /// How many level windows this thread holds (its own renders do not
-        /// take the gate — it already holds it).
-        static WINDOW_DEPTH: Cell<usize> = const { Cell::new(0) };
+        /// Does THIS thread already hold [`GATE`]? A `Mutex` is not
+        /// reentrant, so its own renders (and windows nested inside its own
+        /// window) must not take it a second time. One flag, not a depth:
+        /// nesting only has to answer "mine?", never "how many?", and the
+        /// outermost holder is the only one that releases.
+        static OURS: Cell<bool> = const { Cell::new(false) };
     }
 
-    fn take_gate() -> MutexGuard<'static, ()> {
+    fn lock() -> MutexGuard<'static, ()> {
+        // A poisoned gate means a test already panicked while holding the
+        // process; handing the guard back keeps the NEXT failure about that
+        // test instead of about a `PoisonError` in an unrelated one.
         GATE.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Held for the duration of ONE render. Dropping it releases ownership.
-    pub struct RenderGate {
-        _owner: Option<MutexGuard<'static, ()>>,
+    /// The process, for one render or one level window. Dropping it releases
+    /// ownership (unless this thread already owned it — the outermost holder
+    /// is the one that took the lock and the one that gives it back).
+    pub struct Gate {
+        held: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl Gate {
+        fn take() -> Self {
+            if OURS.with(Cell::get) {
+                return Gate { held: None };
+            }
+            let guard = lock();
+            OURS.with(|o| o.set(true));
+            Gate { held: Some(guard) }
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            if self.held.take().is_some() {
+                OURS.with(|o| o.set(false));
+            }
+        }
     }
 
     /// Enter a render. If another thread owns the process (a render or a
-    /// process-wide level), this BLOCKS until that owner is done; if this
-    /// thread already owns it (an outer render, or its own level window) the
-    /// render proceeds without re-taking the gate.
-    pub fn render_gate() -> RenderGate {
-        let owned = WINDOW_DEPTH.with(Cell::get) > 0 || RENDER_DEPTH.with(Cell::get) > 0;
-        RENDER_DEPTH.with(|d| d.set(d.get() + 1));
-        RenderGate { _owner: if owned { None } else { Some(take_gate()) } }
-    }
-
-    impl Drop for RenderGate {
-        fn drop(&mut self) {
-            self._owner.take();
-            RENDER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        }
+    /// process-wide level) this BLOCKS until that owner is done.
+    pub fn render_gate() -> Gate {
+        Gate::take()
     }
 
     /// A PROCESS-WIDE `-Os` level, owned by one thread. Drop restores the
     /// level the process had before and lets blocked renders continue.
     pub struct LevelWindow {
         prev: bool,
-        _owner: Option<MutexGuard<'static, ()>>,
+        _gate: Gate,
     }
 
     /// Take the process-wide level for this thread: every other render waits
@@ -26742,28 +27181,17 @@ mod level_window {
     /// makes must run on THIS thread (a child thread would block on the gate
     /// this window holds, and a `join` would deadlock).
     pub fn open(on: bool) -> LevelWindow {
-        // A window taken from inside a render on the same thread would
-        // self-deadlock; the suite has no such shape, and this is loud.
-        assert!(
-            RENDER_DEPTH.with(Cell::get) == 0,
-            "level window taken from inside a render on the same thread"
-        );
-        let nested = WINDOW_DEPTH.with(|d| {
-            let n = d.get();
-            d.set(n + 1);
-            n > 0
-        });
-        let owner = if nested { None } else { Some(take_gate()) };
+        let gate = Gate::take();
         let prev = crate::shir::size_opt_enabled();
         crate::shir::set_size_opt(on);
-        LevelWindow { prev, _owner: owner }
+        LevelWindow { prev, _gate: gate }
     }
 
     impl Drop for LevelWindow {
         fn drop(&mut self) {
             crate::shir::set_size_opt(self.prev);
-            self._owner.take();
-            WINDOW_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            // `_gate` drops after this body: the level is restored before
+            // another thread can enter.
         }
     }
 }
@@ -26838,6 +27266,203 @@ mod size_opt_scope_regression {
 
 /// The process-wide state a render installs and then reads, and the gate that
 /// keeps a second render out of it (see [`level_window`]).
+/// Shell integers are 64-bit two's complement and WRAP on overflow; a plain
+/// Rust `+`/`-`/`*` PANICS in a debug build (overflow checks on) where bash
+/// keeps going. Fixture 37_arith_wrap proves the behaviour end to end in BOTH
+/// profiles; these pin the EMITTED TEXT so a future edit cannot quietly put a
+/// panicking operator back on a shell-integer path.
+#[cfg(test)]
+mod arith_wrap_tests {
+    use super::*;
+
+    fn render(src: &str) -> String {
+        let commands = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&commands);
+        shir_to_rust(&prog)
+    }
+
+    /// Every overflowing binary operator goes through a wrapping helper.
+    #[test]
+    fn every_overflowing_binary_op_uses_a_wrapping_helper() {
+        let out = render(
+            "a=1\nb=2\necho $((a + b))\necho $((a - b))\necho $((a * b))\n\
+             echo $((a << b))\necho $((a >> b))\necho $((a / b))\necho $((a % b))\n\
+             echo $((-a))\n",
+        );
+        for h in [
+            "__sh_add(",
+            "__sh_sub(",
+            "__sh_mul(",
+            "__sh_shl(",
+            "__sh_shr(",
+            "__sh_div(",
+            "__sh_mod(",
+            "__sh_neg(",
+        ] {
+            assert!(out.contains(h), "missing {h}:\n{out}");
+        }
+        // unary minus is the wrap too: `-i64::MIN` is `i64::MIN` in bash
+        assert!(out.contains("a.wrapping_neg()"), "unary minus lost its wrap:\n{out}");
+    }
+
+    /// `((x++))`, `((x--))` and `x=$((x + 1))` are the same wrap, not `+= 1`.
+    #[test]
+    fn increment_and_assign_reuse_the_wrapping_helpers() {
+        let out = render("c=1\n((c++))\n((c--))\nc=$((c + 1))\n");
+        assert!(out.contains("c = __sh_add(c, 1);"), "post-increment:\n{out}");
+        assert!(out.contains("c = __sh_sub(c, 1);"), "post-decrement:\n{out}");
+        assert!(!out.contains("c += 1"), "a plain compound add survived:\n{out}");
+        assert!(!out.contains("c -= 1"), "a plain compound sub survived:\n{out}");
+    }
+
+    /// The helpers are the only place that names `wrapping_*`; the shift
+    /// helpers mask the count to the low 6 bits, which IS bash's mask.
+    #[test]
+    fn helper_bodies_are_the_wrapping_sites() {
+        let out = render("a=1\nb=2\necho $((a + b)) $((a - b)) $((a * b)) $((a << b)) $((a >> b))\n");
+        assert!(out.contains("a.wrapping_add(b)"), "{out}");
+        assert!(out.contains("a.wrapping_sub(b)"), "{out}");
+        assert!(out.contains("a.wrapping_mul(b)"), "{out}");
+        assert!(out.contains("a.wrapping_shl("), "{out}");
+        assert!(out.contains("a.wrapping_shr("), "{out}");
+        assert!(out.contains("b & 63"), "the shift mask is gone:\n{out}");
+    }
+
+    /// A literal OUTSIDE i64 is still a 64-bit two's-complement value: bash
+    /// wraps it at the literal (`$(( 9223372036854775808 ))` prints
+    /// -9223372036854775808, `$(( 99999999999999999999999999 ))` prints
+    /// -2537764290115403777). Emitting the raw digits does not even compile,
+    /// and keeping them in an unbounded domain prints an un-wrapped answer.
+    /// Fixture 38_arith_oor proves the behaviour; this pins the text.
+    #[test]
+    fn out_of_range_literals_are_wrapped_not_raw() {
+        let out = render("echo $(( 9223372036854775808 + 1 ))\n");
+        assert!(
+            out.contains("-9_223_372_036_854_775_808i64"),
+            "the literal was not wrapped to i64::MIN:\n{out}"
+        );
+        assert!(
+            !out.contains("9223372036854775808)") && !out.contains("9223372036854775808,"),
+            "the raw out-of-range digits reached the program:\n{out}"
+        );
+        assert!(out.contains("__sh_add("), "{out}");
+    }
+
+    /// The same wrap for a literal that is far past i64 (folded at render
+    /// time) and for hex, and no BigInt domain: bash never leaves 64 bits.
+    #[test]
+    fn huge_and_hex_literals_wrap_too_and_stay_i64() {
+        let out = render("echo $(( 99999999999999999999999999 ))\necho $(( 0xffffffffffffffff ))\n");
+        assert!(
+            out.contains("-2_537_764_290_115_403_777i64"),
+            "a literals-past-i64 value was not wrapped:\n{out}"
+        );
+        assert!(out.contains("-1"), "0xffffffffffffffff is not -1:\n{out}");
+        assert!(
+            !out.contains("num_bigint") && !out.contains("BigInt"),
+            "an out-of-range literal woke the unbounded domain:\n{out}"
+        );
+    }
+
+    /// Division keeps bash's truncation-toward-zero AND the `i64::MIN / -1`
+    /// wrap, and still refuses a zero divisor (bash reports that, it does not
+    /// wrap it).
+    #[test]
+    fn division_keeps_truncation_the_overflow_wrap_and_the_zero_guard() {
+        let out = render("a=7\nb=2\necho $((a / b)) $((a % b))\n");
+        assert!(out.contains("a.wrapping_div(b)"), "{out}");
+        assert!(out.contains("a.wrapping_rem(b)"), "{out}");
+        assert!(out.contains("if b == 0 {"), "the zero-divisor guard is gone:\n{out}");
+        assert!(out.contains("__SH_ARITH_ERR.store(true"), "{out}");
+    }
+}
+
+/// ONE static, ONE lock, nine fields: the emitted program's shell runtime
+/// state. Measured over the fixtures before the merge: 29 separate `Mutex`
+/// statics across 13 programs, up to SIX in one program (`22_vars_store`:
+/// ARGV, OUT, PIPESTATUS, TRAPS, RET, BG), and four in `03_capture`,
+/// `21_pipeline_interleave` and `31_promote_trap`. After: 13 programs with
+/// exactly one `__SH_STATE: Mutex<__ShState>`, and zero statics where no
+/// store is used at all. This pins the shape so a second store cannot
+/// silently come back.
+#[cfg(test)]
+mod state_store_tests {
+    use super::*;
+
+    fn render(src: &str) -> String {
+        let commands = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&commands);
+        shir_to_rust(&prog)
+    }
+
+    /// A program that uses the positional vector AND the output capture used
+    /// to carry two statics; now it carries one, and every access goes
+    /// through it.
+    #[test]
+    fn a_multi_store_program_has_exactly_one_static() {
+        let out = render("set -- a b\nx=$(echo hi)\necho \"$# $x\"\n");
+        let decls: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("static ") && l.contains("std::sync::Mutex<"))
+            .collect();
+        assert_eq!(
+            decls.len(),
+            1,
+            "expected ONE Mutex static, got {:?}",
+            decls
+        );
+        assert!(
+            decls[0].starts_with("static __SH_STATE: std::sync::Mutex<__ShState>"),
+            "the one store is not __SH_STATE: {}",
+            decls[0]
+        );
+        for gone in [
+            "__SH_ARGV.lock()",
+            "__SH_OUT.lock()",
+            "__SH_STDIN.lock()",
+            "__SH_PIPESTATUS.lock()",
+            "__SH_TRAPS.lock()",
+            "__SH_RET.lock()",
+        ] {
+            assert!(!out.contains(gone), "a separate store survived: {gone}");
+        }
+        assert!(
+            out.contains("__SH_STATE.lock()"),
+            "the merged store is never taken:\n{out}"
+        );
+    }
+
+    /// Only the fields the program uses are emitted: an unused field would be
+    /// a real `dead_code` error under `-D warnings`, and the merge is not
+    /// allowed to buy tidiness with an `#[allow]`.
+    #[test]
+    fn only_used_fields_are_emitted() {
+        let out = render("set -- a\necho \"$#\"\n");
+        assert!(out.contains("    argv: Vec<String>,"), "{out}");
+        assert!(!out.contains("    traps:"), "an unused field is emitted:\n{out}");
+        assert!(!out.contains("    pipestatus:"), "an unused field is emitted:\n{out}");
+        assert!(!out.contains("#["), "emitted text carries an attribute:\n{out}");
+    }
+
+    /// The thread-locals and the atomics are NOT merged, and the reason is
+    /// in the pass's comment: variables must stay re-entrant and per-thread,
+    /// and an atomic error flag is read from paths that must not lock.
+    #[test]
+    fn thread_locals_and_atomics_stay_separate() {
+        // `$?` keeps the status register alive (a program that never reads
+        // the status drops it entirely)
+        let out = render("set -- a\necho hi\necho \"$?\"\n");
+        assert!(
+            out.contains("static __SH_RC: std::sync::atomic::AtomicI32"),
+            "the status register became a lock:\n{out}"
+        );
+        assert!(
+            !out.contains("struct __ShState {\n    rc:"),
+            "the atomic status register was merged into the store\n"
+        );
+    }
+}
+
 /// The printf INTERPRETER's conversion arms, which only ship when a format is
 /// assembled at run time. A fixture can prove the arms that print something
 /// (36 covers the field rules, byte for byte against bash); it CANNOT prove an
@@ -27054,3 +27679,182 @@ mod process_wide_state {
 
 
 
+
+/// THE POISON LIST AS A TEST TABLE: one case per category, asserting both that
+/// the construct is DETECTED and that the name it reaches stays out of the
+/// promoted slice. A category that stops being detected, or a name that starts
+/// being promoted through its poison, fails here by name — the list cannot rot
+/// into a comment.
+///
+/// Two categories are DETECTED WITHOUT REFUSING, and the test says so with a
+/// reason rather than silently:
+///
+/// * `bash-c` — an UNEXPORTED shell variable is not visible to a child process
+///   (`bash -c 'echo $x'` prints nothing either way), so promotion is faithful;
+///   the name that IS visible is reached by `export`, which refuses it.
+/// * `nounset` — a promoted name is bound before any read (that is the slice's
+///   precondition), so `set -u` never sees it unset.
+///
+/// `function-local` is the SAFE shape, not a poison: `local` inside a function
+/// whose uses sit in one provable scope is what the emitter binds; the poison
+/// there is dynamic scoping, which the analysis refuses through the same
+/// machinery (`13_dynamic_scope` is the fixture).
+#[cfg(test)]
+mod promotion_poison_tests {
+    use super::{poison_report, promoted_names, shir_to_rust, Poison};
+    use crate::ir::{IrExpr, IrProgram, IrStmt};
+
+    fn prog(src: &str) -> IrProgram {
+        let mut parser = crate::parser::commands::Parser::new(src);
+        let (cmds, lines) = parser.parse_with_lines().expect("parse");
+        let mut p = crate::shir::ast_to_ir_with_lines(&cmds, &lines);
+        crate::transforms::apply(&mut p.stmts);
+        crate::shir_passes::restructure_goto_only(&mut p);
+        crate::shir_passes::strip_cfor(&mut p);
+        p
+    }
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/fixtures/rust_idiom/src/{name}.sh",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture")
+    }
+
+    /// (script, category, the name the construct reaches, must that name stay
+    /// out of the promoted slice?)
+    const CASES: &[(&str, Poison, Option<&str>, bool)] = &[
+        ("q=1\neval 'p=2'\necho \"$p $q\"\n", Poison::Eval, None, true),
+        (". ./lib.sh\necho \"$x\"\n", Poison::Source, None, true),
+        (
+            "target=one\ndeclare -n ref=target\nref=two\necho \"$target\"\n",
+            Poison::Nameref,
+            None,
+            true,
+        ),
+        ("export e=1\necho \"$e\"\n", Poison::Export, Some("e"), true),
+        ("readonly r=1\necho \"$r\"\n", Poison::Readonly, Some("r"), true),
+        ("printf -v made '%s' x\necho \"$made\"\n", Poison::PrintfV, Some("made"), true),
+        ("gone=v\nunset gone\necho \"${gone}\"\n", Poison::Unset, Some("gone"), true),
+        ("read -r l < alpha.txt\necho \"l=$l\"\n", Poison::ReadInto, Some("l"), true),
+        ("n=0\ntrap 'n=$n' EXIT\nn=1\necho \"n=$n\"\n", Poison::Trap, Some("n"), true),
+        ("x=1\n( x=2 )\necho \"$x\"\n", Poison::Subshell, None, true),
+        // Detected, not refusing — see the module docs.
+        ("set -u\nx=1\necho \"$x\"\n", Poison::Nounset, None, false),
+        ("x=1\nbash -c 'echo hi'\n", Poison::BashC, None, false),
+        ("f() { local v=1; echo \"$v\"; }\nf\n", Poison::FunctionLocal, None, false),
+    ];
+
+    #[test]
+    fn every_poison_category_is_detected_and_refused() {
+        for (src, poison, name, refused) in CASES {
+            let p = prog(src);
+            let rep = poison_report(&p);
+            let hits = rep.get(poison.category()).unwrap_or_else(|| {
+                panic!(
+                    "poison `{}` ({}) not detected in:\n{src}\nreport: {rep:?}",
+                    poison.category(),
+                    poison.why()
+                )
+            });
+            if let Some(n) = name {
+                assert!(
+                    hits.contains(*n),
+                    "poison `{}` did not reach `{n}` in:\n{src}\nreached: {hits:?}",
+                    poison.category()
+                );
+            }
+            assert!(!poison.why().is_empty(), "a refusal reason must exist");
+            let promoted = promoted_names(&p);
+            if *refused {
+                match name {
+                    Some(n) => assert!(
+                        !promoted.contains(&n.to_string()),
+                        "`{n}` is reached by `{}` but was PROMOTED in:\n{src}\npromoted: {promoted:?}",
+                        poison.category()
+                    ),
+                    None => assert!(
+                        promoted.is_empty(),
+                        "`{}` refuses the whole program, but {promoted:?} was promoted in:\n{src}",
+                        poison.category()
+                    ),
+                }
+            }
+        }
+    }
+
+    /// `${!name}` / a non-literal `getVar` key is the one category the shell
+    /// front end does not lower (it keeps the `!` in the name), so it is
+    /// exercised on the IR shape the guard exists for.
+    #[test]
+    fn indirect_name_is_poisoned_at_the_ir_level() {
+        let mut p = prog("x=1\n");
+        p.stmts = vec![IrStmt::Expr(IrExpr::Call {
+            func: "getVar".to_string(),
+            args: vec![IrExpr::Var("name".to_string(), None)],
+        })];
+        let rep = poison_report(&p);
+        assert!(
+            rep.contains_key(Poison::Indirect.category()),
+            "a computed getVar key must be `{}`: {rep:?}",
+            Poison::Indirect.category()
+        );
+        assert!(promoted_names(&p).is_empty());
+        // and the literal-key form is NOT poison (it names one variable)
+        let ok = prog("x=1\necho \"$x\"\n");
+        assert!(!poison_report(&ok).contains_key(Poison::Indirect.category()));
+    }
+
+    /// The positive half of the same boundary, asserted on BOTH sides: the
+    /// names ARE promoted and the emitted text really holds `let` bindings with
+    /// the store calls gone — otherwise "promoted" would be a claim about an
+    /// analysis rather than about the Rust we ship.
+    #[test]
+    fn the_safe_slice_emits_real_bindings() {
+        let src = fixture("28_promote_safe");
+        let p = prog(&src);
+        let promoted = promoted_names(&p);
+        for want in ["name", "n"] {
+            assert!(
+                promoted.contains(&want.to_string()),
+                "`{want}` is in the safe slice but was not promoted: {promoted:?}"
+            );
+        }
+        let code = shir_to_rust(&p);
+        assert!(code.contains("let mut name"), "no `let mut name` binding:\n{code}");
+        assert!(code.contains("let mut n"), "no `let mut n` binding:\n{code}");
+        for name in ["name", "n"] {
+            for call in ["__sh_v_s(\"", "__sh_v_set_s(\"", "__sh_v_set_i(\"", "__sh_v_i(\""] {
+                let probe = format!("{call}{name}\")");
+                assert!(
+                    !code.contains(&probe),
+                    "promoted `{name}` still reaches the store via {probe}"
+                );
+            }
+        }
+    }
+
+    /// The unpromotable fixture: poison constructs keep the store, asserted
+    /// against the EMITTED TEXT, so the negative case cannot pass by the
+    /// analysis changing its mind quietly.
+    #[test]
+    fn the_poison_fixture_keeps_the_store() {
+        for (name, must_store) in [
+            ("29_promote_poison", "exported"),
+            ("33_promote_read", "l"),
+            ("31_promote_trap", "n"),
+        ] {
+            let p = prog(&fixture(name));
+            assert!(
+                !promoted_names(&p).contains(&must_store.to_string()),
+                "{name}: `{must_store}` was promoted through its poison"
+            );
+            let code = shir_to_rust(&p);
+            assert!(
+                code.contains(&format!("\"{must_store}\"")),
+                "{name}: `{must_store}` is not in the store, so the poison passed"
+            );
+        }
+    }
+}

@@ -11269,10 +11269,17 @@ fn fold_arith_const(expr: &str) -> Option<i64> {
         if *pos == start {
             return None;
         }
+        // bash accumulates a decimal literal in 64-bit two's complement and
+        // WRAPS when it does not fit (`$(( 9223372036854775808 ))` is
+        // -9223372036854775808, `$(( 99999999999999999999999999 ))` is
+        // -2537764290115403777). A plain `acc * 10 + d` here PANICS in a
+        // debug build of the transpiler — it never even reached the emitter.
         let v: i64 = b[start..*pos]
             .iter()
-            .fold(0i64, |acc, d| acc * 10 + (d - b'0') as i64);
-        Some(if neg { -v } else { v })
+            .fold(0i64, |acc, d| {
+                acc.wrapping_mul(10).wrapping_add(i64::from(d - b'0'))
+            });
+        Some(if neg { v.wrapping_neg() } else { v })
     }
     fn primary(b: &[u8], pos: &mut usize) -> Option<i64> {
         ws(b, pos);
@@ -11307,7 +11314,9 @@ fn fold_arith_const(expr: &str) -> Option<i64> {
                     if d == 0 {
                         return None;
                     }
-                    v /= d;
+                    // `wrapping_div`: `i64::MIN / -1` is an overflow, and bash
+                    // wraps it back to i64::MIN instead of trapping
+                    v = v.wrapping_div(d);
                 }
                 b'%' => {
                     *pos += 1;
@@ -11315,7 +11324,7 @@ fn fold_arith_const(expr: &str) -> Option<i64> {
                     if d == 0 {
                         return None;
                     }
-                    v %= d;
+                    v = v.wrapping_rem(d);
                 }
                 _ => return Some(v),
             }

@@ -57,6 +57,58 @@
 //! prints a HARD GAP line and exits non-zero, because a lint source that
 //! silently disappears turns "idiomatic" back into a prose claim.
 //!
+//! ## `--score`: the number, per family and in total
+//!
+//! ```text
+//! cargo run --bin rust_fixtures -- --score
+//! ```
+//!
+//! The idiomatic score, over EVERY fixture, in named families:
+//!
+//! * `clone-call`, `allow-non-upper-case-globals`, `literal-to-string` —
+//!   counted from the EMITTED TEXT, because clippy cannot see them (a clone
+//!   that was never needed still compiles; an owned literal is invisible to
+//!   every lint);
+//! * every `clippy::*` family the `pedantic` group raises, counted by clippy's
+//!   own name — so needless borrows, and any family nobody has thought of,
+//!   are measured by the same number as the three above.
+//!
+//! `TOTAL` is the sum. Each family is ratcheted against [`SCORE_BASELINE`]: a
+//! family that grows fails and NAMES ITS SITES (`fixture:line`); a family that
+//! is not in the baseline and appears at all fails the same way, so new noise
+//! cannot hide by being unnamed; a family that drops is reported so the
+//! baseline comes down with it in the same change.
+//!
+//! The same run is the DRIFT check: every fixture is rendered twice — through
+//! the harness's mirror of the render path, and through the real
+//! `shir_render --target rust` binary, built on demand — and a difference is
+//! printed as a `@@ line N @@` diff before the run fails.
+//!
+//! The surviving sites of the two text families, and why each is dynamic
+//! rather than constant (the rule: a constant-only site is removed, never
+//! explained away):
+//!
+//! * `clone-call` (6): five are `stdin_path.clone()` — the store's
+//!   `Option<PathBuf>` must outlive the mutex guard, and `std::sync::Mutex` is
+//!   not reentrant, so the borrow cannot cross the child spawn; one is
+//!   `Word::Owned(x.clone())` for an assoc-map element, where `Word::Owned`
+//!   needs an owned `String` out of a borrowed map.
+//! * `literal-to-string` (4): `greet("there".to_string())` in 04/12 (the callee
+//!   takes an owned `String` because it also receives computed values) and the
+//!   mutated promoted seeds in 23/28 (`let mut name = "hello".to_string()`).
+//!
+//! Everything else that used to be owned is a borrow now: `__ShVal::text()`
+//! returns `Cow<'_, str>` (a string payload is handed out borrowed, typed
+//! payloads are materialized) and `__SH_TRAPS` is `Vec<Cow<'static, str>>`, so
+//! a literal trap body is `.into()` = `Cow::Borrowed` with no allocation.
+//!
+//! Exit codes: **0** clean, **1** a score regression / a drift / a fixture
+//! that could not be checked, **3** a TOOLCHAIN gap (clippy or `shir_render`
+//! missing). Coverage is enforced, not asserted in prose: `files_checked`
+//! must equal `files_present`, and a fixture whose generated program names a
+//! crate the offline cache does not have is an UNCHECKED error rather than a
+//! quiet exclusion.
+//!
 //! ## Debug builds and overflow
 //!
 //! Both profiles must match bash, always. Generated arithmetic calls the
@@ -229,7 +281,7 @@ impl Idioms {
 /// `too_many_lines` stays because the length of an emitted FUNCTION is the
 /// length of the script it came from; the reason, and what it would take, is
 /// recorded once in `rust_backend::UNAVOIDABLE_PEDANTIC`.
-const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 4)];
+const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 3)];
 
 /// The PINNED census thresholds — the numbers the mission fixed, with the
 /// DIRECTION each one runs in. Checked here so prose cannot drift away from
@@ -254,7 +306,7 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 4)];
 ///
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
-const WBV_MIN: usize = 62;
+const WBV_MIN: usize = 83;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -276,12 +328,16 @@ const WBV_MIN: usize = 62;
 /// the run. It was proven non-vacuous by lowering it to 6, which failed and
 /// named the fixture.
 ///
-/// Raised 7 -> 8 when `35_printf_computed_fields` landed: the interpreter's
-/// `__sh_q_printf` dependency has one literal allocation (`"''".to_string()`)
-/// and helper text ships once PER PROGRAM, so a second program that carries
-/// the interpreter carries that line too. Per-program cost is unchanged; no
-/// generated site gained a literal allocation.
-const LIT_TOS_MAX: usize = 6;
+/// Lowered 8 -> 4 when the trap table became `Vec<Cow<'static, str>>` (a
+/// literal handler is `.into()` = `Cow::Borrowed`, no allocation) and the last
+/// `"…".to_string()` in `__sh_q_printf` went with it. The four survivors are
+/// DYNAMIC, not constant:
+///   * `greet("there".to_string())` in 04_function / 12_local_fn — the callee
+///     takes an owned `String` (it also receives computed values);
+///   * `let mut name = "hello".to_string()` in 28_promote_safe and
+///     `greeting` in 23_promote_split — a promoted seed that is MUTATED later,
+///     so a `&'static str` cannot hold it.
+const LIT_TOS_MAX: usize = 4;
 
 /// All-literal word TABLES emitted as `vec!["…".to_string()]` — a
 /// `Vec<String>` per table where `&[&["done"]]` is the borrowed form the
@@ -328,7 +384,11 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// `35_printf_computed_fields`), so its six helper-local `.to_string()` calls
 /// are counted twice in this cross-fixture total. The per-program number is
 /// unchanged and every program is byte-identical to bash.
-const TOS_MAX: usize = 88;
+/// 88 -> 89: fixture 38_arith_oor adds ONE `.to_string()` — the string
+/// boundary of `big=$(( 9223372036854775808 ))`, whose value came from an
+/// out-of-range literal. Nothing else gained an allocation; every other
+/// fixture's count is unchanged.
+const TOS_MAX: usize = 87;
 
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
@@ -337,9 +397,23 @@ fn clippy_idioms(code: &str, fixture: &str, dir: &Path, lints: &[&str]) -> Resul
     let src_dir = dir.join("src");
     std::fs::create_dir_all(&src_dir).map_err(|e| format!("idiom src dir: {e}"))?;
     let pkg = fixture.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    // A fixture whose emitted program names an external crate must still be
+    // CHECKED — otherwise the count improves by quietly dropping an input. The
+    // dependency comes from the same table the gate uses, and the crate is in
+    // the offline cargo cache (it is this crate's own dependency), so
+    // `--offline` resolves it without the network.
+    let dep = match needed_crate(code) {
+        Some("num_bigint") => "num-bigint = \"0.4\"\n",
+        Some(other) => {
+            return Err(format!(
+                "the emitted program needs `{other}`, which has no offline dependency here"
+            ))
+        }
+        None => "",
+    };
     let manifest = format!(
         "[package]\nname = \"fx_{pkg}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
-         [[bin]]\nname = \"fx\"\npath = \"src/main.rs\"\n"
+         [[bin]]\nname = \"fx\"\npath = \"src/main.rs\"\n\n[dependencies]\n{dep}"
     );
     std::fs::write(dir.join("Cargo.toml"), manifest).map_err(|e| format!("idiom manifest: {e}"))?;
     std::fs::write(src_dir.join("main.rs"), code).map_err(|e| format!("idiom main.rs: {e}"))?;
@@ -659,6 +733,18 @@ fn build(code: &str, dir: &Path, optimised: bool) -> Build {
     c.arg("--edition").arg("2021").arg("-D").arg("warnings");
     if optimised {
         c.arg("-O");
+        // state the release profile's semantics explicitly instead of
+        // inheriting them: overflow checks OFF, so a program that got its
+        // wrap from a compiler flag rather than from `wrapping_*` would
+        // diverge here from the debug row
+        c.arg("-C").arg("overflow-checks=off");
+    } else {
+        // ...and the debug profile's explicitly ON. A plain `rustc` implies
+        // this, but "implied" is not proven: this is the flag that turns a
+        // bare `+` on a shell integer into a PANIC where bash wraps
+        // (fixture 37_arith_wrap), so the harness names it.
+        c.arg("-C").arg("overflow-checks=on");
+        c.arg("-C").arg("debug-assertions=on");
     }
     let res = c
         .arg("-o")
@@ -903,6 +989,232 @@ fn idiom_gate(files: &[PathBuf], scratch: &Path, shir: &Path) -> usize {
     failures
 }
 
+// ── `--score`: the idiomatic number, per family and in total ─────────────
+
+/// The families the mission calls noise, counted from the EMITTED TEXT because
+/// clippy cannot see them: a clone that was never needed still compiles, and a
+/// literal allocation is invisible to every lint.
+const SCORE_TEXT_FAMILIES: [(&str, &str); 3] = [
+    ("clone-call", ".clone() in emitted text"),
+    (
+        "allow-non-upper-case-globals",
+        "#[allow(non_upper_case_globals)] in emitted text",
+    ),
+    ("literal-to-string", "\"…\".to_string() in emitted text"),
+];
+
+/// Every line number a family occurs on, as `fixture:line`, so a regression
+/// names the place to look instead of only the number.
+fn text_sites(code: &str, needle: &str, fixture: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, _) in code.match_indices(needle) {
+        let line = code[..i].bytes().filter(|b| *b == b'\n').count() + 1;
+        out.push(format!("{fixture}:{line}: {needle}"));
+    }
+    out
+}
+
+/// `.to_string()` applied to a bare string literal — an owned `String` where a
+/// `&'static str` would do. The token immediately before the call is what
+/// decides: `"…".to_string()` counts, `name.to_string()` does not.
+fn lit_to_string_sites(code: &str, fixture: &str) -> Vec<String> {
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    for (i, _) in code.match_indices(".to_string()") {
+        let mut j = i;
+        while j > 0 && b[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        if j > 0 && b[j - 1] == b'"' {
+            let line = code[..i].bytes().filter(|c| *c == b'\n').count() + 1;
+            out.push(format!("{fixture}:{line}: literal .to_string()"));
+        }
+    }
+    out
+}
+
+/// Print the difference between the harness's render and `shir_render`'s, with
+/// three lines of context: a drift report has to BE the diff, not a claim that
+/// one exists.
+fn print_drift(name: &str, harness: &str, real: &str) {
+    let a: Vec<&str> = harness.lines().collect();
+    let b: Vec<&str> = real.lines().collect();
+    let first = a
+        .iter()
+        .zip(&b)
+        .position(|(x, y)| x != y)
+        .unwrap_or(a.len().min(b.len()));
+    println!("{name}: DRIFT — harness render vs `shir_render --target rust`");
+    println!("  @@ line {} @@", first + 1);
+    for i in first.saturating_sub(3)..first {
+        println!("   {}", a.get(i).copied().unwrap_or(""));
+    }
+    println!("  -{}", a.get(first).copied().unwrap_or("<end of file>"));
+    println!("  +{}", b.get(first).copied().unwrap_or("<end of file>"));
+    for i in first + 1..(first + 4).min(a.len().max(b.len())) {
+        println!("   {}", a.get(i).copied().unwrap_or(""));
+    }
+}
+
+/// The measured idiomatic score for this tree, per family. A family may only
+/// go DOWN; a family that is not listed here and appears at all is a failure,
+/// so a new kind of noise cannot hide by being unnamed. Measured with
+/// `cargo run --bin rust_fixtures -- --score` on the current corpus.
+/// Measured on the 38-fixture corpus: **28 total** — 19 `.clone()` calls, 6
+/// literal `.to_string()`s, 0 `#[allow(non_upper_case_globals)]`, and 3
+/// `clippy::too_many_lines` (the length of an emitted FUNCTION is the length
+/// of the script it came from; see `rust_backend::UNAVOIDABLE_PEDANTIC`).
+/// Every other clippy family is at 0, which is what makes this a ratchet: a
+/// family that appears at all is not in this table and therefore FAILS.
+///
+/// Folding a lower number into this table is part of the change that lowers
+/// it, so headroom cannot silently reappear.
+const SCORE_BASELINE: &[(&str, usize)] = &[
+    ("clone-call", 6),
+    ("allow-non-upper-case-globals", 0),
+    ("literal-to-string", 4),
+    ("clippy::too_many_lines", 3),
+];
+
+/// `--score`: the whole corpus, every fixture checked, per-family and total
+/// counts, and a drift diff against the real renderer. Exit 3 is a TOOLCHAIN
+/// gap (clippy or shir_render missing) — distinct from the 1 a score regression
+/// or a drift returns, because "cannot measure" is not "measured clean".
+fn score_gate(files: &[PathBuf], scratch: &Path, shir: &Path) -> usize {
+    println!(
+        "idiomatic score: {} fixtures, families from emitted text + clippy's own catalog",
+        files.len()
+    );
+    let mut fam: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sites: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut lints = Idioms::default();
+    let mut checked = 0usize;
+    let mut drift_bad = 0usize;
+    let mut unchecked = 0usize;
+    for f in files {
+        let name = f.file_stem().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(f).expect("read fixture");
+        let code = debashl::rust_backend::shir_to_rust(&prepare(&src));
+        // (1) the harness's mirror must BE the renderer's output.
+        match mirror_render(shir, &src, &scratch.join(&name).join("mirror")) {
+            Ok(real) if real == code => {}
+            Ok(real) => {
+                print_drift(&name, &code, &real);
+                drift_bad += 1;
+            }
+            Err(e) => {
+                println!("{name}: DRIFT-UNAVAILABLE — {e}");
+                drift_bad += 1;
+            }
+        }
+        // (2) the named text families.
+        let mut bump = |family: &str, found: Vec<String>| {
+            if !found.is_empty() {
+                *fam.entry(family.to_string()).or_insert(0) += found.len();
+                sites.entry(family.to_string()).or_default().extend(found);
+            }
+        };
+        bump(
+            "clone-call",
+            text_sites(&code, ".clone()", &name),
+        );
+        bump(
+            "allow-non-upper-case-globals",
+            text_sites(&code, "#[allow(non_upper_case_globals)]", &name),
+        );
+        bump("literal-to-string", lit_to_string_sites(&code, &name));
+        // (3) clippy's own catalog, the full pedantic group: a family nobody
+        // has named is measured by the same number as the named ones.
+        match clippy_idioms(
+            &code,
+            &name,
+            &scratch.join(&name).join("score"),
+            &["clippy::pedantic"],
+        ) {
+            Ok(i) => {
+                checked += 1;
+                lints.add(i);
+            }
+            Err(e) => {
+                println!("{name}: UNCHECKED — clippy could not analyse it: {e}");
+                unchecked += 1;
+            }
+        }
+    }
+    // One table: text families first (in their declared order), then clippy's.
+    for (family, _) in SCORE_TEXT_FAMILIES {
+        println!("  {family:<40} {:>5}", fam.get(family).copied().unwrap_or(0));
+    }
+    let mut lint_fams: Vec<(&String, &usize)> = lints.by_lint.iter().collect();
+    lint_fams.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    for (lint, n) in &lint_fams {
+        println!("  {lint:<40} {n:>5}");
+    }
+    let text_total: usize = fam.values().sum();
+    let total = text_total + lints.total();
+    println!("  {:<40} {:>5}", "TOTAL", total);
+    println!(
+        "score: files_present={} files_checked={} unchecked={} drift_mismatches={} text={} clippy={}",
+        files.len(),
+        checked,
+        unchecked,
+        drift_bad,
+        text_total,
+        lints.total()
+    );
+    let mut failures = drift_bad + unchecked;
+    // The ratchet: nothing may exceed the committed baseline, and a family the
+    // baseline does not know about cannot appear at all.
+    let mut measured: BTreeMap<String, usize> = fam.clone();
+    for (lint, n) in &lints.by_lint {
+        measured.insert(lint.clone(), *n);
+    }
+    for (family, now) in &measured {
+        let base = SCORE_BASELINE
+            .iter()
+            .find(|(f, _)| f == family)
+            .map(|(_, n)| *n);
+        match base {
+            None => {
+                println!("SCORE-REGRESSION {family}: {now} (not in SCORE_BASELINE — a new family)");
+                for s in sites.get(family).into_iter().flatten() {
+                    println!("    {s}");
+                }
+                failures += *now;
+            }
+            Some(base) if *now > base => {
+                println!("SCORE-REGRESSION {family}: baseline {base}, now {now}");
+                for s in sites.get(family).into_iter().flatten() {
+                    println!("    {s}");
+                }
+                for s in lints.sites.iter().filter(|s| &s.lint == family) {
+                    println!("    {}:{}: {}", s.fixture, s.line, s.message);
+                }
+                failures += now - base;
+            }
+            Some(base) if *now < base => {
+                println!("note  {family} improved: {base} -> {now} (fold it into SCORE_BASELINE)");
+            }
+            Some(_) => {}
+        }
+    }
+    // Every fixture must be measured: presence and coverage must agree.
+    if checked != files.len() {
+        println!(
+            "SCORE-INCOMPLETE files_present={} files_checked={checked} — an unchecked fixture is a hard error",
+            files.len()
+        );
+        failures += files.len() - checked;
+    }
+    println!(
+        "score: {} (total={total}, files_checked={}/{})",
+        if failures == 0 { "PASS" } else { "FAIL" },
+        checked,
+        files.len()
+    );
+    failures
+}
+
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/rust_idiom");
     let src_dir = root.join("src");
@@ -948,6 +1260,28 @@ fn main() {
     // `--idiom` is the measured idiom gate: it renders, checks parity, forbids
     // `#[allow]` and counts the strict lint set. Nothing else in this harness
     // can quietly stand in for it.
+    // `--score`: the idiomatic number over the whole corpus, per family and in
+    // total, plus the mirror-vs-`shir_render` drift diff. Toolchain absence is
+    // exit 3; a regression or drift is exit 1.
+    if std::env::args().any(|a| a == "--score") {
+        if let Some(e) = &clippy_err {
+            println!("score: TOOLCHAIN MISSING — cargo clippy is unavailable: {e}");
+            std::process::exit(3);
+        }
+        let shir = match &shir_bin {
+            Ok(b) => b.clone(),
+            Err(e) => {
+                println!("score: TOOLCHAIN MISSING — shir_render is unavailable: {e}");
+                std::process::exit(3);
+            }
+        };
+        if files.is_empty() {
+            println!("score: NO FIXTURES — an empty corpus cannot score clean");
+            std::process::exit(1);
+        }
+        let failures = score_gate(&files, &scratch, &shir);
+        std::process::exit(if failures == 0 { 0 } else { 1 });
+    }
     if std::env::args().any(|a| a == "--idiom") {
         let shir = match &shir_bin {
             Ok(b) => b.clone(),

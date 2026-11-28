@@ -18907,6 +18907,29 @@ fn for_item_ir(w: &Word) -> IrExpr {
 /// `parse_arith_native`'s job; the IR-shape transform
 /// (`src/transforms/arith_forms.rs`) consumes the Assign/IncDec nodes
 /// directly.
+/// bash's integer-literal parse: accumulate the digits in 64-bit two's
+/// complement and WRAP on overflow (`$(( 9223372036854775808 ))` is
+/// `i64::MIN`, `$(( 18446744073709551616 ))` is 0, `$(( 2**70 ))` is 0).
+/// `wrapping_mul`/`wrapping_add` on `i64` ARE that reduction mod 2^64. A
+/// non-digit (or an empty literal) is still `None`: that is a parse the
+/// shell rejects, not a value to wrap.
+fn parse_int_wrapping(s: &str, radix: u32) -> Option<i64> {
+    let mut v: i64 = 0;
+    let mut any = false;
+    for c in s.chars() {
+        let d = c.to_digit(radix)?;
+        v = v
+            .wrapping_mul(i64::from(radix))
+            .wrapping_add(i64::from(d));
+        any = true;
+    }
+    if any {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 pub fn parse_arith(src: &str) -> Option<ArithAst> {
     let chars: Vec<char> = src.chars().collect();
     let mut pos = 0usize;
@@ -18951,10 +18974,17 @@ pub fn parse_arith(src: &str) -> Option<ArithAst> {
                 s.push(chars[*pos]);
                 *pos += 1;
             }
+            // bash parses a decimal/hex literal into 64-bit two's
+            // complement and WRAPS when it does not fit: `$((
+            // 9223372036854775808 ))` is -9223372036854775808 and
+            // `$(( 99999999999999999999999999 ))` is -2537764290115403777.
+            // `parse::<i64>()` refused those (`None`), which dropped the whole
+            // expression out of the native arith path and emitted the raw
+            // digits — text that does not even compile.
             let v = if s.starts_with("0x") || s.starts_with("0X") {
-                i64::from_str_radix(&s[2..], 16).ok()?
+                parse_int_wrapping(&s[2..], 16)?
             } else {
-                s.parse::<i64>().ok()?
+                parse_int_wrapping(&s, 10)?
             };
             return Some(ArithAst::Num(v));
         }

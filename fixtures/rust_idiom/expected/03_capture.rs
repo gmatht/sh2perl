@@ -1,12 +1,8 @@
 use std::sync::atomic::Ordering;
 static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-static __SH_OUT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
-static __SH_STDIN: std::sync::Mutex<Option<Box<dyn std::io::Read + Send>>> = std::sync::Mutex::new(None);
-static __SH_STDIN_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
-static __SH_PIPESTATUS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -32,7 +28,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     let mut used = false;
     __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
-    if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+    if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
         return;
     }
@@ -47,9 +43,9 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     // deadlock `yes | head`.
     if stages.is_empty() { return 0; }
     let mut input = input.map(<[u8]>::to_vec);
-    let stdin_path = __SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let stdin_path = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.clone();
     if input.is_none() && stdin_path.is_none() {
-        if let Some(mut r) = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        if let Some(mut r) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
             let mut d = Vec::new();
             let _ = std::io::Read::read_to_end(&mut r, &mut d);
             input = Some(d);
@@ -57,7 +53,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     }
     let mut sink = sink;
     let want_out = sink.is_some()
-        || __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+        || __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some()
         || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
     let last = stages.len() - 1;
     if sink.is_none() && !want_out {
@@ -112,8 +108,11 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
         statuses.push(ch.wait().map_or(1, |s| s.code().unwrap_or(1)));
     }
     {
-        let mut ps = __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for st in &statuses { ps.push(*st); }
+        // ONE method call on the cell, not a named guard: the state store is
+        // a single mutex, so a guard bound to a `let` and then used across
+        // other statements would be a guard whose scope owns the whole lock
+        // (`let mut ps = â¦lock()â¦` also cannot move a Vec field out of it).
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.extend_from_slice(&statuses);
     }
     if !out.is_empty() {
         let mut used = false;
@@ -122,7 +121,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
             __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
         }
         if !used {
-            if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
                 b.extend_from_slice(&out);
             } else {
                 let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
@@ -133,19 +132,34 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     statuses.last().copied().unwrap_or(0)
 }
 
+
+/// Every piece of shell runtime state, behind ONE lock. The fields are
+/// exactly the ones this program uses: an unused field would be dead code.
+struct __ShState {
+    out: Option<Vec<u8>>,
+    stdin: Option<Box<dyn std::io::Read + Send>>,
+    stdin_path: Option<std::path::PathBuf>,
+    pipestatus: Vec<i32>,
+}
+static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
+    out: None,
+    stdin: None,
+    stdin_path: None,
+    pipestatus: Vec::new(),
+});
 type Word = std::borrow::Cow<'static, str>;
 
 fn main() {
     let files = {
     let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
-    let __old = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
-    let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
+    let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     __SH_RC.store(__sh_pipe::<Word>(&[vec!["ls".into(), "-1".into()].as_slice(), vec!["wc".into(), "-l".into()].as_slice()], None, None), Ordering::SeqCst);
-    *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
-    let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
-    *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
+    let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
     let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }

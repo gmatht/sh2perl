@@ -86,7 +86,10 @@ fn expr_is_i32(e: &IrExpr) -> bool {
 
 fn arith_is_i32(a: &ArithAst) -> bool {
     match a {
-        ArithAst::Num(n) => n.abs() < (1 << 30),
+        // `unsigned_abs`, not `abs()`: `i64::MIN.abs()` PANICS on overflow,
+        // and i64::MIN is exactly what bash produces for the literal
+        // `9223372036854775808` (it wraps). A wrap is still a value to bound.
+        ArithAst::Num(n) => n.unsigned_abs() < (1u64 << 30),
         ArithAst::Var(_) => false, // untyped var — refuse (escape-classes may sharpen)
         ArithAst::Index { .. } => false,
         ArithAst::Bin { op, lhs, rhs } => {

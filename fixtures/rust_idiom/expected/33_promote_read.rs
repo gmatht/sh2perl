@@ -3,8 +3,6 @@ type Word = std::borrow::Cow<'static, str>;
 
 static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-static __SH_STDIN: std::sync::Mutex<Option<Box<dyn std::io::Read + Send>>> = std::sync::Mutex::new(None);
-static __SH_STDIN_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
 
@@ -12,7 +10,7 @@ fn __sh_readline() -> (String, bool) {
     let mut buf: Vec<u8> = Vec::new();
     let mut one = [0u8; 1];
     let mut any = false;
-    let src: Box<dyn std::io::Read + Send> = match __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+    let src: Box<dyn std::io::Read + Send> = match __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
         Some(r) => r,
         None => Box::new(std::io::stdin()),
     };
@@ -27,7 +25,7 @@ fn __sh_readline() -> (String, bool) {
             }
         }
     }
-    *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = Some(r);
     (String::from_utf8_lossy(&buf).into_owned(), any)
 }
 
@@ -64,12 +62,17 @@ struct __ShVal {
     assoc: Option<std::collections::BTreeMap<String, String>>,
 }
 impl __ShVal {
-    fn text(&self) -> String {
-        if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
-        self.s.clone()
+    /// The shell-visible text. A string payload is BORROWED â the store hands
+    /// out a `&str` instead of cloning the `String` it owns â while a typed
+    /// payload (int, word list, assoc map) has no text form to borrow and is
+    /// materialized. `Cow` is the honest type for that split, not a
+    /// convenience: the caller decides whether it needs an owned `String`.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(n) = self.int { return std::borrow::Cow::Owned(n.to_string()); }
+        if let Some(v) = &self.ints { return std::borrow::Cow::Owned(v.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(w) = &self.words { return std::borrow::Cow::Owned(w.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(m) = &self.assoc { return std::borrow::Cow::Owned(m.get("0").cloned().unwrap_or_default()); }
+        std::borrow::Cow::Borrowed(&self.s)
     }
 }
 
@@ -171,7 +174,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
         e.val = val;
         if e.exported {
             let t = e.val.text();
-            std::env::set_var(name, t);
+            std::env::set_var(name, t.as_ref());
         }
     });
     if denied {
@@ -228,7 +231,7 @@ fn __sh_v_export(name: &str) {
         let mut s = s.borrow_mut();
         let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
         e.exported = true;
-        val = Some(e.val.text());
+        val = Some(e.val.text().into_owned());
     });
     if let Some(v) = val { std::env::set_var(name, v); }
 }
@@ -242,7 +245,7 @@ fn __sh_v_mark_readonly(name: &str) {
 }
 
 fn __sh_v_s(name: &str) -> String {
-    match __sh_v_get(name) { Some(v) => v.val.text(), None => String::new() }
+    match __sh_v_get(name) { Some(v) => v.val.text().into_owned(), None => String::new() }
 }
 fn __sh_v_set_s(name: &str, v: impl Into<String>) {
     __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
@@ -254,12 +257,23 @@ fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) ->
     r
 }
 
+
+/// Every piece of shell runtime state, behind ONE lock. The fields are
+/// exactly the ones this program uses: an unused field would be dead code.
+struct __ShState {
+    stdin: Option<Box<dyn std::io::Read + Send>>,
+    stdin_path: Option<std::path::PathBuf>,
+}
+static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
+    stdin: None,
+    stdin_path: None,
+});
 fn main() {
     {
-        let __oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        let __oldinp = __SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = std::fs::File::open("alpha.txt").or_else(|_| std::fs::File::open("/dev/null")).ok().map(|f| Box::new(f) as Box<dyn std::io::Read + Send>);
-        *__SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::path::PathBuf::from("alpha.txt"));
+        let __oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
+        let __oldinp = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.take();
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = std::fs::File::open("alpha.txt").or_else(|_| std::fs::File::open("/dev/null")).ok().map(|f| Box::new(f) as Box<dyn std::io::Read + Send>);
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path = Some(std::path::PathBuf::from("alpha.txt"));
         let _ = {
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
@@ -267,8 +281,8 @@ __sh_v_set_s("l", __f.first().cloned().unwrap_or_default());
 __SH_RC.store(i32::from(!__any), Ordering::SeqCst);
 __any
 };
-        *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __oldin;
-        *__SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __oldinp;
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path = __oldinp;
     }
     println!("l={}", __sh_v_s("l"));
 }

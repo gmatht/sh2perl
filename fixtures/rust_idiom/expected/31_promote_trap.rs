@@ -3,10 +3,7 @@ type Word = std::borrow::Cow<'static, str>;
 
 static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-static __SH_OUT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
-static __SH_STDIN: std::sync::Mutex<Option<Box<dyn std::io::Read + Send>>> = std::sync::Mutex::new(None);
-static __SH_STDIN_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
 static __SH_TRAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -15,15 +12,15 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin
     // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
     let mut input = input.map(<[u8]>::to_vec);
-    let stdin_path = __SH_STDIN_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let stdin_path = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.clone();
     if input.is_none() && stdin_path.is_none() {
-        if let Some(mut r) = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        if let Some(mut r) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
             let mut d = Vec::new();
             let _ = std::io::Read::read_to_end(&mut r, &mut d);
             input = Some(d);
         }
     }
-    let want_out = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+    let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
     if !want_out {
@@ -55,7 +52,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
         let mut used = false;
         __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
         if !used {
-            if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
                 b.extend_from_slice(&out);
             } else {
                 let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
@@ -66,8 +63,8 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
 }
 
 fn __sh_run_traps() {
-    let hs = std::mem::take(&mut *__SH_TRAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    for h in hs { let _ = __sh_spawn(&h, None); }
+    let hs = std::mem::take(&mut __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps);
+    for h in hs { let _ = __sh_spawn(h.as_ref(), None); }
 }
 
 /// One stored value: the shell-visible text plus whichever typed payload
@@ -82,12 +79,17 @@ struct __ShVal {
     assoc: Option<std::collections::BTreeMap<String, String>>,
 }
 impl __ShVal {
-    fn text(&self) -> String {
-        if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
-        self.s.clone()
+    /// The shell-visible text. A string payload is BORROWED â the store hands
+    /// out a `&str` instead of cloning the `String` it owns â while a typed
+    /// payload (int, word list, assoc map) has no text form to borrow and is
+    /// materialized. `Cow` is the honest type for that split, not a
+    /// convenience: the caller decides whether it needs an owned `String`.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(n) = self.int { return std::borrow::Cow::Owned(n.to_string()); }
+        if let Some(v) = &self.ints { return std::borrow::Cow::Owned(v.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(w) = &self.words { return std::borrow::Cow::Owned(w.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(m) = &self.assoc { return std::borrow::Cow::Owned(m.get("0").cloned().unwrap_or_default()); }
+        std::borrow::Cow::Borrowed(&self.s)
     }
 }
 
@@ -189,7 +191,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
         e.val = val;
         if e.exported {
             let t = e.val.text();
-            std::env::set_var(name, t);
+            std::env::set_var(name, t.as_ref());
         }
     });
     if denied {
@@ -246,7 +248,7 @@ fn __sh_v_export(name: &str) {
         let mut s = s.borrow_mut();
         let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
         e.exported = true;
-        val = Some(e.val.text());
+        val = Some(e.val.text().into_owned());
     });
     if let Some(v) = val { std::env::set_var(name, v); }
 }
@@ -260,7 +262,7 @@ fn __sh_v_mark_readonly(name: &str) {
 }
 
 fn __sh_v_s(name: &str) -> String {
-    match __sh_v_get(name) { Some(v) => v.val.text(), None => String::new() }
+    match __sh_v_get(name) { Some(v) => v.val.text().into_owned(), None => String::new() }
 }
 fn __sh_v_set_s(name: &str, v: impl Into<String>) {
     __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
@@ -272,9 +274,24 @@ fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) ->
     r
 }
 
+
+/// Every piece of shell runtime state, behind ONE lock. The fields are
+/// exactly the ones this program uses: an unused field would be dead code.
+struct __ShState {
+    out: Option<Vec<u8>>,
+    stdin: Option<Box<dyn std::io::Read + Send>>,
+    stdin_path: Option<std::path::PathBuf>,
+    traps: Vec<std::borrow::Cow<'static, str>>,
+}
+static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
+    out: None,
+    stdin: None,
+    stdin_path: None,
+    traps: Vec::new(),
+});
 fn main() {
     __sh_v_set_s("n", "0");
-    __SH_TRAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("n=$n".to_string());
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps.push("n=$n".into());
     __sh_v_set_s("n", "1");
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     println!("n={}", __sh_v_s("n"));

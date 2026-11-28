@@ -17,12 +17,17 @@ struct __ShVal {
     assoc: Option<std::collections::BTreeMap<String, String>>,
 }
 impl __ShVal {
-    fn text(&self) -> String {
-        if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
-        self.s.clone()
+    /// The shell-visible text. A string payload is BORROWED â the store hands
+    /// out a `&str` instead of cloning the `String` it owns â while a typed
+    /// payload (int, word list, assoc map) has no text form to borrow and is
+    /// materialized. `Cow` is the honest type for that split, not a
+    /// convenience: the caller decides whether it needs an owned `String`.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(n) = self.int { return std::borrow::Cow::Owned(n.to_string()); }
+        if let Some(v) = &self.ints { return std::borrow::Cow::Owned(v.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(w) = &self.words { return std::borrow::Cow::Owned(w.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(m) = &self.assoc { return std::borrow::Cow::Owned(m.get("0").cloned().unwrap_or_default()); }
+        std::borrow::Cow::Borrowed(&self.s)
     }
 }
 
@@ -124,7 +129,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
         e.val = val;
         if e.exported {
             let t = e.val.text();
-            std::env::set_var(name, t);
+            std::env::set_var(name, t.as_ref());
         }
     });
     if denied {
@@ -181,7 +186,7 @@ fn __sh_v_export(name: &str) {
         let mut s = s.borrow_mut();
         let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
         e.exported = true;
-        val = Some(e.val.text());
+        val = Some(e.val.text().into_owned());
     });
     if let Some(v) = val { std::env::set_var(name, v); }
 }

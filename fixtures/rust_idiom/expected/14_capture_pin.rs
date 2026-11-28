@@ -3,9 +3,7 @@ type Word = std::borrow::Cow<'static, str>;
 
 static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-static __SH_OUT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
-static __SH_STDIN: std::sync::Mutex<Option<Box<dyn std::io::Read + Send>>> = std::sync::Mutex::new(None);
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
 
@@ -35,7 +33,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     let mut used = false;
     __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
-    if let Some(b) = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+    if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
         return;
     }
@@ -54,12 +52,17 @@ struct __ShVal {
     assoc: Option<std::collections::BTreeMap<String, String>>,
 }
 impl __ShVal {
-    fn text(&self) -> String {
-        if let Some(n) = self.int { return n.to_string(); }
-        if let Some(v) = &self.ints { return v.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(w) = &self.words { return w.first().map(ToString::to_string).unwrap_or_default(); }
-        if let Some(m) = &self.assoc { return m.get("0").cloned().unwrap_or_default(); }
-        self.s.clone()
+    /// The shell-visible text. A string payload is BORROWED â the store hands
+    /// out a `&str` instead of cloning the `String` it owns â while a typed
+    /// payload (int, word list, assoc map) has no text form to borrow and is
+    /// materialized. `Cow` is the honest type for that split, not a
+    /// convenience: the caller decides whether it needs an owned `String`.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(n) = self.int { return std::borrow::Cow::Owned(n.to_string()); }
+        if let Some(v) = &self.ints { return std::borrow::Cow::Owned(v.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(w) = &self.words { return std::borrow::Cow::Owned(w.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(m) = &self.assoc { return std::borrow::Cow::Owned(m.get("0").cloned().unwrap_or_default()); }
+        std::borrow::Cow::Borrowed(&self.s)
     }
 }
 
@@ -161,7 +164,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
         e.val = val;
         if e.exported {
             let t = e.val.text();
-            std::env::set_var(name, t);
+            std::env::set_var(name, t.as_ref());
         }
     });
     if denied {
@@ -218,7 +221,7 @@ fn __sh_v_export(name: &str) {
         let mut s = s.borrow_mut();
         let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
         e.exported = true;
-        val = Some(e.val.text());
+        val = Some(e.val.text().into_owned());
     });
     if let Some(v) = val { std::env::set_var(name, v); }
 }
@@ -252,19 +255,30 @@ fn __sh_vw_i<R>(name: &str, f: impl FnOnce(&std::cell::Cell<i64>) -> R) -> R {
     r
 }
 
+
+/// Every piece of shell runtime state, behind ONE lock. The fields are
+/// exactly the ones this program uses: an unused field would be dead code.
+struct __ShState {
+    out: Option<Vec<u8>>,
+    stdin: Option<Box<dyn std::io::Read + Send>>,
+}
+static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
+    out: None,
+    stdin: None,
+});
 fn main() {
     __sh_v_set_i("n", 0);
     let out = {
     let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
-    let __old = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
-    let __cap_oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
+    let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
     __sh_v_set_i("n", __sh_add(__sh_v_i("n"), 1));
     __sh_print_words::<Word>(&[&[__sh_v_i("n").to_string().into()]]);
     __SH_RC.store(0, Ordering::SeqCst);
-    *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __cap_oldin;
-    let __cap = __SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
-    *__SH_OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = __old;
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
+    let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
     let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }

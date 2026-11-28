@@ -63,6 +63,7 @@ pub mod vulkan_backend;
 pub mod cuda_backend; // compute-shader emitter for bash-O4 autoshaderise (docs/BASH-O4.md §4.4)
 pub mod shared_utils;
 pub mod shir_passes;
+pub mod fuzz_net; // differential net: bash vs the freshly rendered + compiled Rust
 pub mod variable_analysis;
 pub mod zig_backend;
 pub mod lint_backend; // lint/diagnostic backend (renders analysis verdicts, not code)
