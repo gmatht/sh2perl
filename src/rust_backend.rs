@@ -50,7 +50,7 @@
 //! (`__sh_q`/`__sh_wq`). The runtime helper namespace is `__sh_*` /
 //! `__SH_*` — deliberately NOT `sh2.*`, which the stub gate greps for.
 
-use crate::ir::{ArithAst, BinOpKind, InterpPart, IrExpr, IrProgram, IrStmt, IrType};
+use crate::ir::{ArithAst, BinOpKind, InterpPart, IrExpr, IrProgram, IrStmt, IrType, StrStyle};
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1271,8 +1271,11 @@ fn inline_simple_helpers(
                     out.replace_range(at..full_end, &replacement);
                     continue;
                 }
+                // `u32::try_from`'s trait is not in the 2015/2018 prelude, so
+                // the conversion carries its own import — a generated program
+                // must not depend on the edition it is compiled with.
                 let replacement = format!(
-                    "i64::try_from({}.chars().count()).unwrap_or(i64::MAX)",
+                    "{{ use std::convert::TryFrom as _; i64::try_from({}.chars().count()).unwrap_or(i64::MAX) }}",
                     var_expr
                 );
                 out.replace_range(at..end, &replacement);
@@ -2883,6 +2886,27 @@ fn printf_format_lit(raw: &str) -> String {
     s
 }
 
+/// A `%d` slot's argument. When the argument is ALREADY an `i64` — a numeric
+/// home renders as `<ident>.to_string()`, and that is the only shape that
+/// produces a bare identifier with a `.to_string()` — hand the integer to
+/// `format!` directly: `format!("{}", i)` IS bash's `%d` of its decimal text,
+/// so `__sh_atoi(&i.to_string())` parses a string the renderer itself built
+/// from the number. Everything else (a text value, a computed expression)
+/// keeps the interpreter's own parse.
+fn printf_int_arg(a: &str) -> String {
+    let a = a.trim();
+    if let Some(base) = a.strip_suffix(".to_string()") {
+        let base = base.trim();
+        if !base.is_empty()
+            && !base.starts_with(|c: char| c.is_ascii_digit())
+            && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return base.to_string();
+        }
+    }
+    format!("__sh_atoi(&{a})")
+}
+
 /// The `format!` call for a literal format whose arguments are not all
 /// literals: the template is replayed once per bash pass, `%d` reads through
 /// the same `__sh_atoi` the interpreter uses, and a slot bash would pad
@@ -2907,7 +2931,7 @@ fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
                 PrintfSeg::Int => {
                     fmt_src.push_str("{}");
                     match args.get(ai) {
-                        Some(a) => exprs.push(format!("__sh_atoi(&{a})")),
+                        Some(a) => exprs.push(printf_int_arg(a)),
                         None => exprs.push("0".to_string()),
                     }
                     ai += 1;
@@ -4261,6 +4285,12 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
         if name.as_bytes()[0].is_ascii_digit() {
             continue;
         }
+        // `self.s.clone()` is a FIELD read, not a promoted local named `s`:
+        // dropping the clone there moves out of a shared borrow (E0507). A
+        // local is never reached through a `.`.
+        if ls > 0 && b[ls - 1] == b'.' {
+            continue;
+        }
         // Only a real single-use BINDING qualifies: a promoted local, or a
         // positional parameter (`p0`, `p1`, …) of the enclosing function —
         // both are bound exactly once. A store accessor's parameter, a helper
@@ -4289,6 +4319,197 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
         s.replace_range(a..e, "");
     }
     s
+}
+
+/// NUMERIC TYPE INFERENCE — the ONE place a shell-integer home is decided
+/// for a variable the IR's `var_types` calls text.
+///
+/// A name whose EVERY write is an integer-VALUED expression (`$((…))`,
+/// `${#a[@]}`, `${#s}`, an integer literal) gets `i64` storage, so the value
+/// is bound and consumed as a number instead of being stringified at the
+/// write and parsed back at every numeric read:
+///
+///   `n=${#s}`  →  `let mut n: i64 = __sh_len(&s);`         (was: `let n =
+///                  s.chars().count().to_string();` + `n.trim().parse()`)
+///
+/// REFUSE over guess, in both directions: ONE write the renderer cannot
+/// prove numeric (a `read`, `printf -v`, a decl word `name=`, a capture, an
+/// array element, a `for` loop var, an `unset`) disqualifies the name and it
+/// stays text — exactly what bash stores.
+fn collect_int_writes(
+    prog: &IrProgram,
+    arrays: &BTreeSet<String>,
+    assoc: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    /// The expression's value is a shell integer.
+    fn int_valued(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Arith(_) => true,
+            // `cnt=$(( ${#a[@]} - 1 ))` arrives as SOURCE TEXT (the IR keeps
+            // an expansion that mentions another expansion unparsed, and the
+            // renderer parses it when it renders the value): the expansion
+            // itself is an integer, so the home is one too.
+            IrExpr::Str(t, _) => {
+                let t = t.trim();
+                t.starts_with("$((") && t.ends_with("))")
+            }
+            IrExpr::Call { func, args } => match func.as_str() {
+                "arrayLen" => matches!(args.first(), Some(IrExpr::Str(..))),
+                "param" => matches!(str_arg(args, 0), Some("len")),
+                // `$(( … ))` with an expansion inside arrives as the raw
+                // arithmetic text the renderer evaluates
+                "arith" => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    #[derive(Default)]
+    struct Acc {
+        ints: BTreeMap<String, usize>,
+        total: BTreeMap<String, usize>,
+        bad: BTreeSet<String>,
+    }
+    fn note(a: &mut Acc, name: &str, int: bool) {
+        *a.total.entry(name.to_string()).or_insert(0) += 1;
+        if int {
+            *a.ints.entry(name.to_string()).or_insert(0) += 1;
+        }
+    }
+    /// Writes the renderer cannot prove numeric — a command that names its
+    /// target (`read n`, `printf -v n`, `local n=…`, `unset n`) disqualifies
+    /// the name.
+    fn poison_expr(e: &IrExpr, a: &mut Acc) {
+        match e {
+            IrExpr::Array(items) => {
+                for i in items {
+                    poison_expr(i, a);
+                }
+            }
+            IrExpr::Call { func, args } => {
+                if func == "exec" || func == "builtin" {
+                    if let (Some(cmd), Some(IrExpr::Array(items))) =
+                        (str_arg(args, 0).map(str::to_string), args.get(1))
+                    {
+                        let named = matches!(
+                            cmd.as_str(),
+                            "read" | "mapfile" | "readarray" | "getopts" | "unset"
+                                | "export" | "declare" | "typeset" | "local" | "readonly"
+                                | "printf"
+                        );
+                        let mut after_v = false;
+                        for w in items {
+                            let IrExpr::Str(t, _) = w else { continue };
+                            if after_v {
+                                a.bad.insert(t.clone());
+                                after_v = false;
+                                continue;
+                            }
+                            if t == "-v" {
+                                after_v = true;
+                                continue;
+                            }
+                            if let Some((name, _)) = t.split_once('=') {
+                                if !name.is_empty()
+                                    && name
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                {
+                                    a.bad.insert(name.to_string());
+                                }
+                                continue;
+                            }
+                            if named && !t.starts_with('-') && !t.contains('%') {
+                                a.bad.insert(t.clone());
+                            }
+                        }
+                    }
+                }
+                for x in args {
+                    poison_expr(x, a);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk(stmts: &[IrStmt], a: &mut Acc) {
+        for s in stmts {
+            match s {
+                IrStmt::Assign { targets, expr, .. } => {
+                    for t in targets {
+                        if t.var.contains('[') || !t.indices.is_empty() {
+                            let base = t.var.split('[').next().unwrap_or(&t.var);
+                            a.bad.insert(base.to_string());
+                        } else {
+                            note(a, &t.var, int_valued(expr));
+                        }
+                    }
+                    poison_expr(expr, a);
+                }
+                IrStmt::Declare { vars, .. } => {
+                    for d in vars {
+                        a.bad.insert(d.name.clone());
+                    }
+                }
+                IrStmt::DeclareArray { var, .. } => {
+                    a.bad.insert(var.clone());
+                }
+                IrStmt::For { var, body, .. } => {
+                    a.bad.insert(var.clone());
+                    walk(body, a);
+                }
+                IrStmt::Expr(e) => poison_expr(e, a),
+                IrStmt::Output { value, .. } => poison_expr(value, a),
+                IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => walk(b, a),
+                IrStmt::If {
+                    then, elsifs, else_, ..
+                } => {
+                    walk(then, a);
+                    for (_, b) in elsifs {
+                        walk(b, a);
+                    }
+                    walk(else_, a);
+                }
+                IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } => walk(body, a),
+                IrStmt::ForInit {
+                    init, step, body, ..
+                } => {
+                    walk(init, a);
+                    walk(step, a);
+                    walk(body, a);
+                }
+                IrStmt::Case { clauses, .. } => {
+                    for c in clauses {
+                        walk(&c.body, a);
+                    }
+                }
+                IrStmt::Redirect { inner, .. } => walk(inner, a),
+                IrStmt::Pipeline { stages, .. } => {
+                    for st in stages {
+                        walk(st, a);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut acc = Acc::default();
+    walk(&prog.stmts, &mut acc);
+    for sub in &prog.subs {
+        walk(&sub.body, &mut acc);
+    }
+    acc.ints
+        .into_iter()
+        .filter(|(n, k)| {
+            acc.total.get(n) == Some(k)
+                && !acc.bad.contains(n)
+                && !arrays.contains(n)
+                && !assoc.contains(n)
+                && !n.is_empty()
+                && !n.chars().all(|c| c.is_ascii_digit())
+        })
+        .map(|(n, _)| n)
+        .collect()
 }
 
 /// Does this line ASSIGN `name` anywhere — not only as its own statement?
@@ -8136,7 +8357,10 @@ impl Render {
                 "StrLen" => {
                     let x = n.as_any().downcast_ref::<crate::shir_nodes::StrLen>()
                         .expect("tag/type agree");
-                    format!("i64::try_from({}.len()).unwrap_or(i64::MAX)", self.expr_str(&x.text))
+                    format!(
+                        "{{ use std::convert::TryFrom as _; i64::try_from({}.len()).unwrap_or(i64::MAX) }}",
+                        self.expr_str(&x.text)
+                    )
                 }
                 "CaseTransform" => {
                     let x = n.as_any().downcast_ref::<crate::shir_nodes::CaseTransform>()
@@ -10587,7 +10811,19 @@ impl Render {
         let k = key.trim();
         if let Ok(n) = k.parse::<i64>() {
             return n.to_string();
-        }        if k.contains('$') || k.contains('*') || k.contains('+') || k.contains('-')
+        }        // `$(( … ))` — the index arrives as SOURCE TEXT (the IR keeps the
+        // expansion unparsed), so unwrap it and parse the ARITHMETIC. Left
+        // unhandled it fell through to a run-time `bash -c` capture of the
+        // literal text `((i-1))`, which computed in the wrong scope.
+        if let Some(inner) = k
+            .strip_prefix("$((")
+            .and_then(|r| r.strip_suffix("))"))
+        {
+            if let Some(e) = self.arith_text(inner) {
+                return e;
+            }
+        }
+        if k.contains('$') || k.contains('*') || k.contains('+') || k.contains('-')
             || k.contains('/') || k.contains('%') || k.starts_with('(')
         {
             // an arithmetic index expression
@@ -15388,6 +15624,23 @@ impl Render {
         for a in &self.assoc {
             written.insert(a.clone());
         }
+        // NUMERIC TYPE INFERENCE: the names whose every write is an
+        // integer-VALUED expression get an `i64` home, so a length or an
+        // arith result is never stringified at the write and parsed back at
+        // the read. A poisoned (text-writing) name never reaches here, and
+        // `is_num` also refuses `str_forced`/`bigint` names.
+        for n in collect_int_writes(&prog, &self.arrays, &self.assoc) {
+            // The verdict is stricter than `str_forced` (which only says "a
+            // text value can reach this name"): every write is an integer
+            // VALUE — an arith expansion, a length — so a `$(( … ))` text is
+            // the decimal spelling of a number, not arbitrary text. Bigint
+            // names keep their decimal-string home.
+            if self.bigint_vars.contains(&n) {
+                continue;
+            }
+            self.var_types.insert(n.clone(), IrType::Int);
+            self.int_vars.insert(n);
+        }
         // Pass 2: pick the pass-2 locals (scalar vars confined to one
         // non-risky scope) and the assigned set (drives `let`/`let mut`).
         let (locals, local_mut) =
@@ -16881,7 +17134,7 @@ fn __sh_vw_m<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<std::collections:
     r
 }"#,
         "vars_len" => r#"/// `${#name}`: text length for a scalar, element count for an array or map.
-fn __sh_v_len(name: &str) -> i64 {
+fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
     match __sh_v_get(name) {
         Some(v) => {
             if let Some(w) = &v.val.words { return i64::try_from(w.len()).unwrap_or(i64::MAX); }
@@ -18622,6 +18875,33 @@ impl<'a, 'r> TestParser<'a, 'r> {
         } else {
             t
         };
+        // `${#name}` / `${#name[@]}` — a length IS a shell integer. Read it
+        // as the i64 it already is instead of rendering the text and letting
+        // `binary_test` parse it back (and instead of the word-expansion
+        // parser mistaking `#` for a prefix strip here).
+        if let Some(l) = inner.strip_prefix("${#").and_then(|r| r.strip_suffix('}')) {
+            let name = l
+                .strip_suffix("[@]")
+                .or_else(|| l.strip_suffix("[*]"))
+                .unwrap_or(l);
+            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                let call = if self.render.is_array(name) || self.render.is_assoc(name) {
+                    IrExpr::Call {
+                        func: "arrayLen".to_string(),
+                        args: vec![IrExpr::Str(name.to_string(), StrStyle::DoubleQuoted)],
+                    }
+                } else {
+                    IrExpr::Call {
+                        func: "param".to_string(),
+                        args: vec![
+                            IrExpr::Str("len".to_string(), StrStyle::DoubleQuoted),
+                            IrExpr::Str(name.to_string(), StrStyle::DoubleQuoted),
+                        ],
+                    }
+                };
+                return (self.render.expr_num(&call), true);
+            }
+        }
         let Some(rest) = inner.strip_prefix('$') else {
             return (e, num);
         };
@@ -24935,6 +25215,42 @@ mod tests {
         assert!(!out.contains("#[allow("), "{out}");
         assert!(out.contains("let plain = \"alpha\";"), "{out}");
         assert!(out.contains("__sh_v_set_s(\"t\""), "{out}");
+    }
+
+    #[test]
+    fn a_shell_integer_is_never_round_tripped_through_text() {
+        // A LENGTH is an integer. It binds to an `i64` home and is consumed
+        // as a number: no `.to_string()` at the write, no
+        // `.trim().parse::<i64>()` at the read.
+        let out = render("s=hello\nn=${#s}\necho $((n + 1))\n");
+        assert!(out.contains("let n: i64 ="), "{out}");
+        assert!(!out.contains("parse::<i64>()"), "{out}");
+        assert!(!out.contains(".to_string()"), "{out}");
+
+        // An ARRAY length, the same rule (the store's own i64 accessor).
+        let out = render("a=(x)\na+=(y z)\ncnt=${#a[@]}\necho $((cnt + 1))\n");
+        assert!(out.contains("let cnt: i64 = __sh_v_len(\"a\")"), "{out}");
+        assert!(!out.contains("parse::<i64>()"), "{out}");
+
+        // A length in a NUMERIC TEST is read as the i64 it already is (the
+        // word-expansion parser used to read `${#a[@]}` as a prefix strip of
+        // the empty string).
+        let out = render("a=(x)\na+=(y z)\nm=0\nwhile [ \"$m\" -lt ${#a[@]} ]; do m=$((m + 1)); done\n");
+        assert!(out.contains("m < __sh_v_len(\"a\")"), "{out}");
+        assert!(!out.contains("strippre"), "{out}");
+        assert!(!out.contains("parse::<i64>()"), "{out}");
+
+        // An ARITH index is parsed at render time, not captured from bash.
+        let out = render("a=(x)\na+=(y z)\ncnt=${#a[@]}\necho ${a[$((cnt - 2))]}\n");
+        assert!(!out.contains("__sh_capture_rc"), "{out}");
+        assert!(out.contains("__sh_sub("), "{out}");
+
+        // `printf '%d'` over an `i64` formats it directly: the emitted
+        // `__sh_atoi(&n.to_string())` re-parsed a string the renderer itself
+        // had just built.
+        let out = render("n=0\nwhile [ \"$n\" -lt 2 ]; do n=$((n + 1)); done\nprintf 'n=%d\\n' \"$n\"\n");
+        assert!(!out.contains("__sh_atoi("), "{out}");
+        assert!(!out.contains("to_string()"), "{out}");
     }
 
     #[test]

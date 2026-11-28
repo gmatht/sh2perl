@@ -227,7 +227,7 @@ fn __sh_vw_w<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<Vec<Word>>) -> R)
 }
 
 /// `${#name}`: text length for a scalar, element count for an array or map.
-fn __sh_v_len(name: &str) -> i64 {
+fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
     match __sh_v_get(name) {
         Some(v) => {
             if let Some(w) = &v.val.words { return i64::try_from(w.len()).unwrap_or(i64::MAX); }
