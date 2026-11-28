@@ -647,11 +647,20 @@ The rules behind the zeros:
 - **Unpromoted names are store keys, not statics.** `__sh_v_s("COUNT")` is a
   string literal, so there is no `static` whose identifier could need a
   `non_upper_case_globals` allow, and no per-name declaration at all. A
-  promoted local still keeps the shell spelling for the whole program (one
-  name → one storage class, which the leak guard and `-Oz` golf rely on), and
-  that is the only place a lint can appear. The stray
+  promoted local keeps one deterministic identifier for the whole program
+  (one name → one identifier, which the leak guard, `drop_single_use_clones`
+  and `-Oz` golf rely on), and `ident_base` chooses that identifier so that no
+  lint can apply to it: a spelling that is already snake_case keeps it
+  exactly (`plain`, `count`), while one Rust would flag maps to `sh_` plus its
+  lowercased sanitizer form — `COUNT` → `sh_count`, `MIXED_str` →
+  `sh_mixed_str`, `ITEM` → `sh_item` in a `for` binding — and a Rust keyword
+  takes the existing `_` suffix (`fn` → `fn_`). The de-dup loop keeps the map
+  collision-free, so `count` and `COUNT` coexist as `count` and `sh_count`.
+  Because the identifier is right, the three `#[allow(non_snake_case)]`
+  emission sites (promoted scalar binding, owned binding, loop binding) are
+  deleted rather than left as dead code — as is the stray
   `#[allow(non_upper_case_globals)]` that used to sit in front of `fn main()`
-  (where the lint cannot even apply) is gone with the `attrs_ok` flag.
+  (where the lint cannot even apply), gone with the `attrs_ok` flag.
 - **A lone string literal is its own format string.** `__sh_print_words`
   folded to a print call on a constant word emits `println!("done")`, not
   `println!("{}", "done")` (`clippy::print_literal`); a trailing `\n` in the
@@ -802,7 +811,7 @@ mistake this table exists to prevent. `wvb` and `tos` are now **enforced**
 | `wvb` word lists emitted as `&[&[…]]` | `>= 62` | **MINIMUM** — a shape that should exist, so higher is better | **66** | satisfied (4 over the floor) |
 | `tos` `.to_string()` calls in emitted text | `<= 58` (was `<= 92`, ratcheted down) | **MAXIMUM** — a badness count (an owned `String` the code around it did not need), so lower is better. A TOTAL over the fixture set: the 22 pre-existing fixtures measure **52** (was 55 before the literal-seed borrow); `23_promote_split` adds 6 for the split it proves | **58** | satisfied (at the bound) |
 | idiom findings, `clippy::pedantic` | `<= 4` (was `<= 5`, was `<= 66`) | **MAXIMUM** — badness; `IDIOM_BASELINE` may only fall | **4** (`too_many_lines` only) | satisfied |
-| `#[allow(…)]` in emitted text | `0` | maximum | `0` over all 22 goldens | satisfied |
+| `#[allow(…)]` in emitted text | `0` | maximum | `0` over all 23 goldens (no emitter left: `ident_base` maps a non-snake spelling to `sh_<lower>`, so there is nothing to silence) | satisfied |
 | `.unwrap()`/`.expect(`/`panic!`/`unreachable!` in emitted text | `0` | maximum | `0` | satisfied |
 | per-variable store statics (`static __SHV_…`) | `0` | maximum | `0` | satisfied |
 | render mirror vs `shir_render --target rust` | `22/22` | equality | `22/22` | satisfied |

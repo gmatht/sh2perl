@@ -6007,6 +6007,24 @@ impl Render {
         if m.is_empty() || m.chars().next().unwrap().is_ascii_digit() {
             m.insert_str(0, "v_");
         }
+        // A shell name that is NOT already snake_case (`COUNT`, `MIXED_str`)
+        // would need `#[allow(non_snake_case)]` on every binding, so the
+        // identifier is chosen correctly instead: `sh_` plus the lowercased
+        // spelling — deterministic, still readable, and distinct from a plain
+        // `count` (that name keeps its own spelling; a collision between the
+        // two is resolved by the suffix loop below). Nothing here is
+        // per-fixture, and a name that is already snake_case keeps its exact
+        // spelling, so ordinary scripts emit exactly what they always did.
+        let snake = m
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && m
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !snake {
+            m = format!("sh_{}", m.to_ascii_lowercase());
+        }
         if RUST_RESERVED.contains(&m.as_str())
             || m.starts_with("sh2_")
             || m.starts_with("_sh2")
@@ -6511,7 +6529,13 @@ impl Render {
             .iter()
             .rev()
             .find(|(v, _, k)| *v == name && *k == LoopBind::Str)
-            .map(|(v, b, _)| (b.clone(), v == b))
+            .map(|(v, b, _)| {
+                // `b` IS this variable's own identifier when it is the shell
+                // name itself or the identifier `ident_base` mapped it to
+                // (`ITEM` -> `sh_item`), so the read can be handed over bare.
+                let same = v == b || self.mangle.get(v).is_some_and(|m| m == b);
+                (b.clone(), same)
+            })
     }
 
     /// The value handed to a TEXT store — `__sh_v_set_s(name, v: impl
@@ -6627,17 +6651,11 @@ impl Render {
             let raw = Self::unparen(e);
             if let Some(rhs) = borrowable_binding_rhs(raw) {
                 let kw = if self.local_mut.contains(name) { "let mut" } else { "let" };
-                let mut attr = String::new();
-                // The ONE remaining allow shape: a promoted local keeps the
-                // shell spelling, so an uppercase name (`COUNT`) needs
-                // `non_snake_case`. Renaming it to `count` would break the
-                // 1:1 name map the store/leak guard and the golf renamer
-                // rely on. No journal fixture triggers it (census 0).
-                if m.chars().any(|c| c.is_ascii_uppercase()) {
-                    attr.push_str("#[allow(non_snake_case)] ");
-                }
+                // No attribute: `ident_base` maps a shell spelling that is
+                // not snake_case (`COUNT`) to a snake_case identifier, so the
+                // lint has nothing to fire on.
                 if self.local_init.remove(name) {
-                    return format!("{attr}{kw} {m} = {rhs};");
+                    return format!("{kw} {m} = {rhs};");
                 }
                 return format!("{m} = {rhs};");
             }
@@ -6655,15 +6673,10 @@ impl Render {
         // and both must consume the slot.
         if self.local_init.remove(name) {
             let kw = if self.local_mut.contains(name) { "let mut" } else { "let" };
-            let mut attr = String::new();
-            // A binding whose initializer is dead (`x=1; x=2`) needs NO
-            // allow here: `drop_dead_local_stores` merges the two writes
-            // (and drops a store nobody reads), so the lint has nothing to
-            // fire on. The only attribute the emitter can still put on a
-            // binding is `non_snake_case`, below.
-            if m.chars().any(|c| c.is_ascii_uppercase()) {
-                attr.push_str("#[allow(non_snake_case)] ");
-            }
+            // The binding carries NO attributes at all: a dead initializer is
+            // merged away by `drop_dead_local_stores` (so `unused_assignments`
+            // never fires), and the identifier itself is snake_case (see
+            // `ident_base`, so `non_snake_case` cannot fire).
             // An Int-homed local carries an explicit `: i64`. Without it
             // the binding is INFERRED, and an unsuffixed literal `let x = 1;`
             // would make every later `x + 1` i32-ambiguous — which is why
@@ -6677,7 +6690,7 @@ impl Render {
             } else {
                 ""
             };
-            return format!("{attr}{kw} {m}{ty} = {e};");
+            return format!("{kw} {m}{ty} = {e};");
         }
         format!("{m} = {e};")
     }
@@ -14610,45 +14623,43 @@ impl Render {
                             // instead of `__sh_lv0`).
                             let num_own = is_num
                                 && native
-                                && self.ident_base(var) == *var
                                 && self.active_fn.is_none()
                                 && !self.loop_var_escapes
                                     .as_ref()
                                     .and_then(|m| m.get(&for_id).copied())
                                     .unwrap_or(true);
+                            // The loop may bind the shell var's OWN identifier
+                            // (whatever `ident_base` maps it to, so an
+                            // uppercase `ITEM` binds as `sh_item` rather than
+                            // needing `#[allow(non_snake_case)]`).
+                            let own_ident = self.ident_base(var);
                             let own_name = num_own
                                 || (!is_num
                                     && native
-                                    && self.ident_base(var) == *var
                                     && !self.local_vars.contains_key(var)
                                     && self.active_fn.is_none());
                             let binding = if native {
                                 Some(if own_name {
-                                    var.clone()
+                                    own_ident
                                 } else {
                                     self.gensym("__sh_lv")
                                 })
                             } else {
                                 None
                             };
-                            let mut attr = String::new();
-                            // same spelling rule as `local_write_stmt`
-                            // (uppercase promoted local, census 0)
-                            if binding.as_ref().is_some_and(|b| b == var)
-                                && var.chars().any(|c| c.is_ascii_uppercase())
-                            {
-                                attr.push_str("#[allow(non_snake_case)] ");
-                            }
+                            // No attribute: a loop var that is not
+                            // snake_case in the shell (`ITEM`) is bound under
+                            // its snake_case identifier (see `ident_base`).
                             match (&binding, is_num) {
                                 // an int-list iterable already yields i64
                                 (Some(b), true) if int_list => {
-                                    self.emit(&format!("{attr}for {b} in {iter} {{"))
+                                    self.emit(&format!("for {b} in {iter} {{"))
                                 }
                                 (Some(b), true) => self.emit(&format!(
                                     "for {b} in {iter}.iter().map(|__s| __s.trim().parse::<i64>().unwrap_or(0)) {{"
                                 )),
                                 (Some(b), false) => {
-                                    self.emit(&format!("{attr}for {b} in {iter} {{"))
+                                    self.emit(&format!("for {b} in {iter} {{"))
                                 }
                                 (None, _) => self.emit(&format!("for {elem_g} in {iter} {{")),
                             }
@@ -24737,6 +24748,54 @@ mod tests {
         );
         assert!(out.contains("__sh_v_set_s(\"t\""), "{out}");
         assert!(out.contains("__sh_v_s(\"t\")"), "{out}");
+    }
+
+    #[test]
+    fn awkward_shell_names_map_to_snake_case_without_an_allow() {
+        // The identifier is chosen correctly instead of silenced: an
+        // uppercase shell name binds under a snake_case identifier, so no
+        // `#[allow(non_snake_case)]` is emitted anywhere.
+        let out = render("COUNT=\"1\"\necho \"$COUNT\"\n");
+        assert!(
+            !out.contains("#[allow("),
+            "an allow attribute came back:\n{out}"
+        );
+        assert!(
+            out.contains("let sh_count = \"1\";"),
+            "no mapped identifier:\n{out}"
+        );
+        assert!(
+            out.contains("{sh_count}"),
+            "the read did not follow the mapping:\n{out}"
+        );
+
+        // A loop variable gets the same treatment: the binding IS the mapped
+        // identifier (not a gensym needing an attribute).
+        let out = render("for ITEM in a b; do echo \"$ITEM\"; done\n");
+        assert!(!out.contains("#[allow("), "{out}");
+        assert!(out.contains("for sh_item in"), "{out}");
+        assert!(out.contains("{sh_item}"), "{out}");
+
+        // COLLISION-FREE: `count` keeps its own spelling while `COUNT` maps
+        // beside it, so neither the mapping nor the de-dup renames the other.
+        let out = render("count=\"a\"\nCOUNT=\"b\"\necho \"$count $COUNT\"\n");
+        assert!(!out.contains("#[allow("), "{out}");
+        assert!(out.contains("let count = \"a\";"), "{out}");
+        assert!(out.contains("let sh_count = \"b\";"), "{out}");
+        assert!(out.contains("{count}"), "{out}");
+        assert!(out.contains("{sh_count}"), "{out}");
+
+        // A Rust keyword is never emitted as a binding name.
+        let out = render("fn=\"x\"\necho \"$fn\"\n");
+        assert!(!out.contains("#[allow("), "{out}");
+        assert!(!out.contains("let fn ="), "a keyword bound:\n{out}");
+
+        // The promotion slice is untouched: a lowercase literal seed is still
+        // the `&str` it is, and the stored name still round-trips.
+        let out = render("plain=\"alpha\"\nprintf -v t '%s' \"there\"\necho \"$plain=$t\"\n");
+        assert!(!out.contains("#[allow("), "{out}");
+        assert!(out.contains("let plain = \"alpha\";"), "{out}");
+        assert!(out.contains("__sh_v_set_s(\"t\""), "{out}");
     }
 
     #[test]
