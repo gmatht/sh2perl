@@ -6,40 +6,6 @@ thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn __sh_q_printf(s: &str) -> String {
-    if s.is_empty() { return "''".to_string(); }
-    let mut ansi = false;
-    for c in s.chars() {
-        if (c as u32) < 32 || c as u32 == 127 { ansi = true; }
-    }
-    if ansi {
-        // control chars â bash switches to $'...' ANSI-C quoting
-        use std::fmt::Write as _;
-        let mut body = String::new();
-        for c in s.chars() {
-            match c {
-                '\n' => body.push_str("\\n"),
-                '\t' => body.push_str("\\t"),
-                '\r' => body.push_str("\\r"),
-                '\'' => body.push_str("\\'"),
-                '\\' => body.push_str("\\\\"),
-                c if (c as u32) < 32 || c as u32 == 127 => { let _ = write!(body, "\\x{:02x}", c as u32); }
-                _ => body.push(c),
-            }
-        }
-        return format!("$'{body}'");
-    }
-    // plain word â backslash-escape the shell metachars bash %q escapes
-    let mut o = String::new();
-    for c in s.chars() {
-        match c {
-            ' ' | '\'' | '\\' | '"' | '$' | '`' => { o.push('\\'); o.push(c); }
-            _ => o.push(c),
-        }
-    }
-    o
-}
-
 fn __sh_echo_esc(text: &str) -> String {
     let mut out = String::new();
     let chars: Vec<char> = text.chars().collect();
@@ -78,6 +44,110 @@ fn __sh_echo_esc(text: &str) -> String {
 
 fn __sh_printf_b(s: &str) -> String { __sh_echo_esc(s) }
 
+fn __sh_printf_conv(conv: char, flags: &str, want: usize, p: i64, arg: &str) -> Option<String> {
+    let pu = usize::try_from(p).unwrap_or(0);
+    let left = flags.contains('-');
+    let zero = flags.contains('0');
+    // PREFIX is the sign or the `x`/`X` base marker: bash puts it BEFORE the
+    // zero fill, so `%#08x` of 255 is `0x0000ff` and `%+05d` of 42 is
+    // `+0042`, never `0000ff0x`. The `0` of `%#o` is NOT a prefix â C counts
+    // it as a digit, and `%#.3o` of 8 is `010`, so it stays in the body.
+    let mut prefix = String::new();
+    let numeric = matches!(conv, 'd' | 'i' | 'u' | 'o' | 'x' | 'X');
+    let mut body = match conv {
+        's' => {
+            // `%s` precision is a MAXIMUM width (bash truncates), and the `0`
+            // flag is IGNORED for it: `%05s` of `ab` is `   ab`.
+            let mut s = String::from(arg);
+            if p >= 0 { s = s.chars().take(pu).collect(); }
+            s
+        }
+        'b' => {
+            // `%b` expands the VALUE's backslashes first, then precision
+            // truncates the EXPANDED text (`%.3b` of `abcdef` is `abc`); the
+            // `0` flag is ignored here too (`%010b` of `ab` is spaces).
+            let mut s = __sh_printf_b(arg);
+            if p >= 0 { s = s.chars().take(pu).collect(); }
+            s
+        }
+        'c' => arg.chars().next().map(String::from).unwrap_or_default(),
+        'd' | 'i' => {
+            // INTEGER precision is a MINIMUM DIGIT COUNT (`%.3d` of -7 is
+            // `-007`); the sign lives in the prefix so zeros fill after it.
+            let v = __sh_atoi(arg);
+            if v < 0 { prefix.push('-'); }
+            else if flags.contains('+') { prefix.push('+'); }
+            else if flags.contains(' ') { prefix.push(' '); }
+            // `i128::from`, not `as i128`: the widening is infallible and
+            // clippy's `cast_lossless` is part of the -D warnings gate.
+            i128::from(v).unsigned_abs().to_string()
+        }
+        'u' => (__sh_atou(arg)).to_string(),
+        'o' => {
+            let mut s = format!("{:o}", __sh_atou(arg));
+            // `%#o` adds one leading 0, except for the value 0 (`%#o` of 0
+            // is `0`, not `00`)
+            if flags.contains('#') && s != "0" { s.insert(0, '0'); }
+            s
+        }
+        'x' | 'X' => {
+            let s = if conv == 'x' { format!("{:x}", __sh_atou(arg)) }
+                    else { format!("{:X}", __sh_atou(arg)) };
+            if flags.contains('#') && s != "0" {
+                if conv == 'x' { prefix.push_str("0x"); } else { prefix.push_str("0X"); }
+            }
+            s
+        }
+        // `%f %F %g %G %e %E` are valid bash conversions this backend CANNOT
+        // reproduce, so it REFUSES them instead of printing an approximation.
+        // Measured against this machine's bash: Rust's `format!` agrees on 48
+        // of 98 probed `%f` cases, 4 of 70 `%e` and 3 of 70 `%g` â `%.2f` of
+        // 1e300 differs in the digit string itself (glibc prints
+        // â¦086â¦6144, Rust â¦0525â¦0160), and `%#.0f` of 1.5 is `2.` in bash but
+        // `2` in Rust. Reproducing glibc's shortest-form and tie rules would
+        // be a second dtoa implementation, so the honest answer is to warn and
+        // stop, exactly like bash's bad-directive path.
+        'f' | 'F' | 'g' | 'G' | 'e' | 'E' => {
+            eprintln!("sh2: printf: `%{conv}': floating-point conversions are not supported by this backend");
+            return None;
+        }
+        // `%q` is REFUSED for the same reason, one step short of matching:
+        // `__sh_q_printf` escapes for OUR replay (space, quote, backslash,
+        // dollar, backtick) while bash's `%q` has its own rule set â it also
+        // escapes `*`, `?`, `[`, `~`, `!`, `#`, `` ` ``, and switches to
+        // `$'…'` for control characters by its own rules (`printf '%q' '*'`
+        // is `\*`; ours would print `*`). Reusing it would print a quote bash
+        // never produces, so it is refused rather than approximated.
+        'q' => {
+            eprintln!("sh2: printf: `%q': shell-quoting conversion is not supported by this backend");
+            return None;
+        }
+        // bash: `printf '[%y]' a` prints `[`, warns ``invalid format
+        // character`` and stops. Same shape, so no silent pass-through.
+        _ => {
+            eprintln!("sh2: printf: `{conv}': invalid format character");
+            return None;
+        }
+    };
+    // integer precision pads the DIGITS, after any sign/`0x` prefix
+    if numeric && p >= 0 { while body.len() < pu { body.insert(0, '0'); } }
+    let mut piece = format!("{prefix}{body}");
+    let plen = piece.chars().count();
+    if want > plen {
+        let pad = want - plen;
+        piece = if left {
+            format!("{piece}{}", " ".repeat(pad))
+        } else if zero && numeric && p < 0 {
+            // the `0` flag is IGNORED once a precision is given, for integer
+            // conversions: `%08.3d` of 7 is `     007`, not `00000007`
+            format!("{prefix}{}{body}", "0".repeat(pad))
+        } else {
+            format!("{}{piece}", " ".repeat(pad))
+        };
+    }
+    Some(piece)
+}
+
 fn __sh_atoi(s: &str) -> i64 {
     let t = s.trim();
     if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -92,10 +162,6 @@ fn __sh_atou(s: &str) -> u64 {
         return u64::from_str_radix(h, 16).unwrap_or(0);
     }
     t.parse::<u64>().unwrap_or(0)
-}
-
-fn __sh_atof(s: &str) -> f64 {
-    s.trim().parse().unwrap_or(0.0)
 }
 
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
@@ -186,46 +252,16 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 let arg = args.get(ai).map(ToString::to_string).unwrap_or_default();
                 ai += 1;
                 let want: usize = width.parse().unwrap_or(0);
-                let left = flags.contains('-');
-                let zero = flags.contains('0');
                 let p = prec.as_ref().map_or(-1, |s| s.parse().unwrap_or(0));
-                let pu = usize::try_from(p).unwrap_or(0);
-                let mut piece;
-                match conv {
-                    's' => {
-                        piece = arg.clone();
-                        if p >= 0 { piece = piece.chars().take(pu).collect(); }
-                    }
-                    'b' => {
-                        piece = __sh_printf_b(&arg);
-                        if p >= 0 { piece = piece.chars().take(pu).collect(); }
-                    }
-                    'q' => { piece = __sh_q_printf(&arg); }
-                    'c' => { piece = arg.chars().next().map(|c| c.to_string()).unwrap_or_default(); }
-                    'd' | 'i' => { piece = (__sh_atoi(&arg)).to_string(); }
-                    'u' => { piece = (__sh_atou(&arg)).to_string(); }
-                    'o' => { piece = format!("{:o}", __sh_atou(&arg)); }
-                    'x' => { piece = format!("{:x}", __sh_atou(&arg)); }
-                    'X' => { piece = format!("{:X}", __sh_atou(&arg)); }
-                    'f' | 'F' | 'g' | 'G' => {
-                        let fv = __sh_atof(&arg);
-                        let p2 = if p < 0 { 6 } else { pu };
-                        piece = format!("{fv:.p2$}");
-                    }
-                    'e' | 'E' => {
-                        let fv = __sh_atof(&arg);
-                        let p2 = if p < 0 { 6 } else { pu };
-                        piece = format!("{fv:.p2$e}");
-                        if conv == 'E' { piece = piece.to_uppercase(); }
-                    }
-                    _ => { piece = arg.clone(); }
-                }
-                if want > piece.chars().count() {
-                    let pad = want - piece.chars().count();
-                    if left { piece = format!("{piece}{}", " ".repeat(pad)); }
-                    else if zero { piece = format!("{}{piece}", "0".repeat(pad)); }
-                    else { piece = format!("{}{piece}", " ".repeat(pad)); }
-                }
+                let Some(piece) = __sh_printf_conv(conv, &flags, want, p, &arg) else {
+                    // Already documented where it is decided, inside
+                    // __sh_printf_conv: bash rejects an unknown directive, and
+                    // a valid one this backend cannot render faithfully
+                    // (`%f %F %g %G %e %E`, `%q`) is refused the same way.
+                    // Both STOP the output here, as a bad directive does â no
+                    // approximate value is ever printed.
+                    return out;
+                };
                 out.push_str(&piece);
                 continue;
             }

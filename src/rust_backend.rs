@@ -9602,6 +9602,7 @@ impl Render {
                 self.add_helper("printf");
                 // see printf_stmt: __sh_printf always references __sh_printf_b
                 self.add_helper("printf_b");
+                self.add_helper("printf_conv");
                 format!("__sh_printf(&{fmt}, &[{}])", arg_exprs.join(", "))
             }
             _ => {
@@ -13432,6 +13433,7 @@ impl Render {
             })
             .collect();
         self.add_helper("printf");
+        self.add_helper("printf_conv");
         // `__sh_printf`'s body calls __sh_printf_b unconditionally (the
         // `%b` arm is a runtime branch), so it must be emitted whenever
         // printf is; when no printf survives, the helper prune drops it.
@@ -16880,7 +16882,7 @@ const HELPER_ORDER: &[&str] = &[
     // the wrapping arithmetic helpers `Render::num_binop` emits (bash's
     // 64-bit wrap; a plain operator panics in a debug build)
     "add", "sub", "mul", "neg", "shl", "shr",
-    "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
+    "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
     "cap_bytes", "capture_rc", "spawn", "pipe", "run", "readline", "read_fields", "split_ifs",
     "fnmatch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
@@ -17283,6 +17285,117 @@ impl Drop for __ShLocalGuard {
     }
     print!("{s}");
 }"#,
+        // ONE conversion of the printf interpreter, with bash's own rules for
+        // the conversion itself (padding is the caller's job). `None` means
+        // "bash rejects this directive", which makes the caller stop.
+        //
+        // The split is not cosmetic: the interpreter used to be a single
+        // ~140-line function, and every generated program that ships it took
+        // a `clippy::too_many_lines` hit. Two honest functions keep both under
+        // the threshold, so the interpreter's presence is never a lint finding.
+        "printf_conv" => r#"fn __sh_printf_conv(conv: char, flags: &str, want: usize, p: i64, arg: &str) -> Option<String> {
+    let pu = usize::try_from(p).unwrap_or(0);
+    let left = flags.contains('-');
+    let zero = flags.contains('0');
+    // PREFIX is the sign or the `x`/`X` base marker: bash puts it BEFORE the
+    // zero fill, so `%#08x` of 255 is `0x0000ff` and `%+05d` of 42 is
+    // `+0042`, never `0000ff0x`. The `0` of `%#o` is NOT a prefix — C counts
+    // it as a digit, and `%#.3o` of 8 is `010`, so it stays in the body.
+    let mut prefix = String::new();
+    let numeric = matches!(conv, 'd' | 'i' | 'u' | 'o' | 'x' | 'X');
+    let mut body = match conv {
+        's' => {
+            // `%s` precision is a MAXIMUM width (bash truncates), and the `0`
+            // flag is IGNORED for it: `%05s` of `ab` is `   ab`.
+            let mut s = String::from(arg);
+            if p >= 0 { s = s.chars().take(pu).collect(); }
+            s
+        }
+        'b' => {
+            // `%b` expands the VALUE's backslashes first, then precision
+            // truncates the EXPANDED text (`%.3b` of `abcdef` is `abc`); the
+            // `0` flag is ignored here too (`%010b` of `ab` is spaces).
+            let mut s = __sh_printf_b(arg);
+            if p >= 0 { s = s.chars().take(pu).collect(); }
+            s
+        }
+        'c' => arg.chars().next().map(String::from).unwrap_or_default(),
+        'd' | 'i' => {
+            // INTEGER precision is a MINIMUM DIGIT COUNT (`%.3d` of -7 is
+            // `-007`); the sign lives in the prefix so zeros fill after it.
+            let v = __sh_atoi(arg);
+            if v < 0 { prefix.push('-'); }
+            else if flags.contains('+') { prefix.push('+'); }
+            else if flags.contains(' ') { prefix.push(' '); }
+            // `i128::from`, not `as i128`: the widening is infallible and
+            // clippy's `cast_lossless` is part of the -D warnings gate.
+            i128::from(v).unsigned_abs().to_string()
+        }
+        'u' => format!("{}", __sh_atou(arg)),
+        'o' => {
+            let mut s = format!("{:o}", __sh_atou(arg));
+            // `%#o` adds one leading 0, except for the value 0 (`%#o` of 0
+            // is `0`, not `00`)
+            if flags.contains('#') && s != "0" { s.insert(0, '0'); }
+            s
+        }
+        'x' | 'X' => {
+            let s = if conv == 'x' { format!("{:x}", __sh_atou(arg)) }
+                    else { format!("{:X}", __sh_atou(arg)) };
+            if flags.contains('#') && s != "0" {
+                if conv == 'x' { prefix.push_str("0x"); } else { prefix.push_str("0X"); }
+            }
+            s
+        }
+        // `%f %F %g %G %e %E` are valid bash conversions this backend CANNOT
+        // reproduce, so it REFUSES them instead of printing an approximation.
+        // Measured against this machine's bash: Rust's `format!` agrees on 48
+        // of 98 probed `%f` cases, 4 of 70 `%e` and 3 of 70 `%g` — `%.2f` of
+        // 1e300 differs in the digit string itself (glibc prints
+        // …086…6144, Rust …0525…0160), and `%#.0f` of 1.5 is `2.` in bash but
+        // `2` in Rust. Reproducing glibc's shortest-form and tie rules would
+        // be a second dtoa implementation, so the honest answer is to warn and
+        // stop, exactly like bash's bad-directive path.
+        'f' | 'F' | 'g' | 'G' | 'e' | 'E' => {
+            eprintln!("sh2: printf: `%{conv}': floating-point conversions are not supported by this backend");
+            return None;
+        }
+        // `%q` is REFUSED for the same reason, one step short of matching:
+        // `__sh_q_printf` escapes for OUR replay (space, quote, backslash,
+        // dollar, backtick) while bash's `%q` has its own rule set — it also
+        // escapes `*`, `?`, `[`, `~`, `!`, `#`, `` ` ``, and switches to
+        // `$'…'` for control characters by its own rules (`printf '%q' '*'`
+        // is `\*`; ours would print `*`). Reusing it would print a quote bash
+        // never produces, so it is refused rather than approximated.
+        'q' => {
+            eprintln!("sh2: printf: `%q': shell-quoting conversion is not supported by this backend");
+            return None;
+        }
+        // bash: `printf '[%y]' a` prints `[`, warns ``invalid format
+        // character`` and stops. Same shape, so no silent pass-through.
+        _ => {
+            eprintln!("sh2: printf: `{conv}': invalid format character");
+            return None;
+        }
+    };
+    // integer precision pads the DIGITS, after any sign/`0x` prefix
+    if numeric && p >= 0 { while body.len() < pu { body.insert(0, '0'); } }
+    let mut piece = format!("{prefix}{body}");
+    let plen = piece.chars().count();
+    if want > plen {
+        let pad = want - plen;
+        piece = if left {
+            format!("{piece}{}", " ".repeat(pad))
+        } else if zero && numeric && p < 0 {
+            // the `0` flag is IGNORED once a precision is given, for integer
+            // conversions: `%08.3d` of 7 is `     007`, not `00000007`
+            format!("{prefix}{}{body}", "0".repeat(pad))
+        } else {
+            format!("{}{piece}", " ".repeat(pad))
+        };
+    }
+    Some(piece)
+}"#,
         "printf" => r#"fn __sh_printf(fmt: &str, args: &[Word]) -> String {
     let mut out = String::new();
     let mut ai = 0usize;
@@ -17343,46 +17456,16 @@ impl Drop for __ShLocalGuard {
                 let arg = args.get(ai).map(ToString::to_string).unwrap_or_default();
                 ai += 1;
                 let want: usize = width.parse().unwrap_or(0);
-                let left = flags.contains('-');
-                let zero = flags.contains('0');
                 let p = prec.as_ref().map_or(-1, |s| s.parse().unwrap_or(0));
-                let pu = usize::try_from(p).unwrap_or(0);
-                let mut piece;
-                match conv {
-                    's' => {
-                        piece = arg.clone();
-                        if p >= 0 { piece = piece.chars().take(pu).collect(); }
-                    }
-                    'b' => {
-                        piece = __sh_printf_b(&arg);
-                        if p >= 0 { piece = piece.chars().take(pu).collect(); }
-                    }
-                    'q' => { piece = __sh_q_printf(&arg); }
-                    'c' => { piece = arg.chars().next().map(|c| c.to_string()).unwrap_or_default(); }
-                    'd' | 'i' => { piece = format!("{}", __sh_atoi(&arg)); }
-                    'u' => { piece = format!("{}", __sh_atou(&arg)); }
-                    'o' => { piece = format!("{:o}", __sh_atou(&arg)); }
-                    'x' => { piece = format!("{:x}", __sh_atou(&arg)); }
-                    'X' => { piece = format!("{:X}", __sh_atou(&arg)); }
-                    'f' | 'F' | 'g' | 'G' => {
-                        let fv = __sh_atof(&arg);
-                        let p2 = if p < 0 { 6 } else { pu };
-                        piece = format!("{fv:.p2$}");
-                    }
-                    'e' | 'E' => {
-                        let fv = __sh_atof(&arg);
-                        let p2 = if p < 0 { 6 } else { pu };
-                        piece = format!("{fv:.p2$e}");
-                        if conv == 'E' { piece = piece.to_uppercase(); }
-                    }
-                    _ => { piece = arg.clone(); }
-                }
-                if want > piece.chars().count() {
-                    let pad = want - piece.chars().count();
-                    if left { piece = format!("{piece}{}", " ".repeat(pad)); }
-                    else if zero { piece = format!("{}{piece}", "0".repeat(pad)); }
-                    else { piece = format!("{}{piece}", " ".repeat(pad)); }
-                }
+                let Some(piece) = __sh_printf_conv(conv, &flags, want, p, &arg) else {
+                    // Already documented where it is decided, inside
+                    // __sh_printf_conv: bash rejects an unknown directive, and
+                    // a valid one this backend cannot render faithfully
+                    // (`%f %F %g %G %e %E`, `%q`) is refused the same way.
+                    // Both STOP the output here, as a bad directive does — no
+                    // approximate value is ever printed.
+                    return out;
+                };
                 out.push_str(&piece);
                 continue;
             }
@@ -26755,6 +26838,88 @@ mod size_opt_scope_regression {
 
 /// The process-wide state a render installs and then reads, and the gate that
 /// keeps a second render out of it (see [`level_window`]).
+/// The printf INTERPRETER's conversion arms, which only ship when a format is
+/// assembled at run time. A fixture can prove the arms that print something
+/// (36 covers the field rules, byte for byte against bash); it CANNOT prove an
+/// arm that refuses, because a refusing program necessarily disagrees with
+/// bash on stdout. Those are pinned here, on the emitted text.
+#[cfg(test)]
+mod printf_interpreter_tests {
+    use super::*;
+
+    fn render(src: &str) -> String {
+        let commands = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&commands);
+        shir_to_rust(&prog)
+    }
+
+    /// The float conversions are REFUSED. `%.2f` of 1e300 differs between
+    /// glibc and Rust's `format!` in the digit string itself, so no arm may
+    /// print a value for them.
+    #[test]
+    fn floats_are_refused_not_approximated() {
+        let out = render("f='%.2f'; printf \"$f\\n\" 1.5\n");
+        assert!(
+            out.contains("floating-point conversions are not supported"),
+            "the float refusal comment/message is gone:\n{out}"
+        );
+        // the approximation is GONE: no f64 formatting of the argument
+        assert!(!out.contains("fv:.p2$"), "the approximate float arm is back");
+        assert!(!out.contains("__sh_atof"), "the float arm still parses an f64");
+    }
+
+    /// `%q` is refused as well: bash's rule set is not `__sh_q_printf`'s.
+    #[test]
+    fn percent_q_is_refused_not_reused() {
+        let out = render("q='%q'; printf \"$q\\n\" 'a b'\n");
+        assert!(
+            out.contains("shell-quoting conversion is not supported"),
+            "the %q refusal is gone:\n{out}"
+        );
+    }
+
+    /// Every arm that DOES print carries bash's field rules. These strings are
+    /// the deciding lines, each verified against the local bash by fixture 36.
+    #[test]
+    fn field_rules_are_bash_rules() {
+        let out = render("f='%d'; printf \"$f\\n\" 7\n");
+        // `0` flag is ignored once a precision is given: `%08.3d` of 7 pads
+        assert!(
+            out.contains("zero && numeric && p < 0"),
+            "the precision-vs-zero rule is gone:\n{out}"
+        );
+        // the `#`/sign prefix goes BEFORE the zero fill: `%#08x`, `%+05d`
+        assert!(
+            out.contains("format!(\"{prefix}{}{body}\", \"0\".repeat(pad))"),
+            "the prefix-first zero fill is gone:\n{out}"
+        );
+        // integer precision is a minimum digit count: `%.3d` of -7 is -007
+        assert!(
+            out.contains("while body.len() < pu { body.insert(0, '0'); }"),
+            "the minimum-digit precision is gone:\n{out}"
+        );
+        // `%s` precision is a maximum width, and `%b` truncates AFTER escapes
+        assert!(out.contains("s.chars().take(pu).collect()"), "{out}");
+        // an unknown directive still stops the output
+        assert!(
+            out.contains("invalid format character"),
+            "the unknown-directive refusal is gone:\n{out}"
+        );
+    }
+
+    /// `%u`/`%o`/`%x`/`%X` are `numeric` (so they take the precision and the
+    /// zero-flag rules) while `%s`/`%b`/`%c` are not. A new conversion must be
+    /// classified deliberately rather than silently inheriting one side.
+    #[test]
+    fn only_integer_conversions_are_numeric() {
+        let out = render("f='%d'; printf \"$f\\n\" 7\n");
+        assert!(
+            out.contains("matches!(conv, 'd' | 'i' | 'u' | 'o' | 'x' | 'X')"),
+            "the numeric classification changed:\n{out}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod text_pass_regression {
     /// Regression for the `formatformat!` splice the differential fuzz net
