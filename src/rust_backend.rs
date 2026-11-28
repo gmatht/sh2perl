@@ -2291,6 +2291,93 @@ fn prune_unused_statics(text: String) -> String {
     out
 }
 
+/// The store preamble — the `__ShVal`/`__ShVar`/`__ShStore` types, the ONE
+/// `__SH_VARS` thread_local and every `__sh_v_*` accessor — is emitted as a
+/// unit whenever a `vars*` helper id is registered. Those accessors are not
+/// entries of `HELPER_ORDER`, so [`prune_unused_helpers`] cannot see them, and
+/// the later passes can rewrite every store call away (`((i++))` on a promoted
+/// local ends up a plain assignment). What stayed behind was dead types and
+/// uncalled methods — `dead_code` errors in the `-D warnings` build that used
+/// to be masked by a blanket allow.
+///
+/// All-or-nothing: the block is dropped only when NOTHING outside it still
+/// names it (`__sh_v`, `__Sh`, `__SH_VARS`, `Word`), so no reference can
+/// dangle; otherwise the text is returned untouched.
+fn prune_store_block(text: String) -> String {
+    let mut cur = text.clone();
+    let mut any = false;
+    loop {
+        // the first store item, in text order
+        let mut best: Option<(usize, bool)> = None;
+        for key in [
+            "fn __sh_v_",
+            "fn __sh_vw_",
+            "struct __Sh",
+            "impl __Sh",
+            "thread_local! { static __SH_VARS",
+            "type Word = ",
+        ] {
+            let mut from = 0;
+            while let Some(p) = cur[from..].find(key) {
+                let at = from + p;
+                if at == 0 || cur.as_bytes()[at - 1] == b'\n' {
+                    if best.map(|(b, _)| at < b).unwrap_or(true) {
+                        best = Some((at, key != "type Word = "));
+                    }
+                    break;
+                }
+                from = at + key.len();
+            }
+        }
+        let Some((mut at, braced)) = best else { break };
+        // the item's own doc comments and attributes belong to it: leaving
+        // them behind would re-attach them to the next item
+        while at > 0 {
+            let prev_start = cur[..at - 1].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let prev = cur[prev_start..at - 1].trim_start();
+            if prev.starts_with("///") || prev.starts_with("#[") || prev.starts_with("//") {
+                at = prev_start;
+            } else {
+                break;
+            }
+        }
+        let end = if braced {
+            match cur[at..].find('{').map(|o| at + o).and_then(|o| scan_matching(&cur, o)) {
+                Some(close) => close + 1,
+                None => return text,
+            }
+        } else {
+            match cur[at..].find(';') {
+                Some(semi) => at + semi + 1,
+                None => return text,
+            }
+        };
+        let rest = &cur[end..];
+        let rest = rest.strip_prefix('\n').unwrap_or(rest);
+        let mut next = String::with_capacity(cur.len());
+        next.push_str(&cur[..at]);
+        next.push_str(rest);
+        cur = next;
+        any = true;
+    }
+    // a surviving reference anywhere means the block is (partly) live
+    if !any
+        || cur.lines().any(|l| {
+            let t = l.trim_start();
+            !t.starts_with("//")
+                && ["__sh_v", "__Sh", "__SH_VARS", "Word"]
+                    .iter()
+                    .any(|n| t.contains(n))
+        })
+    {
+        return text;
+    }
+    while cur.contains("\n\n\n") {
+        cur = cur.replace("\n\n\n", "\n\n");
+    }
+    cur
+}
+
 // ── idiom pass ───────────────────────────────────────────────────────
 //
 // Everything above this line is about *semantics*: which Rust statements
@@ -4204,6 +4291,41 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
     s
 }
 
+/// Does this line ASSIGN `name` anywhere — not only as its own statement?
+/// The `mut`-requiring shapes are a plain/compound assignment (`name = …`,
+/// `name += …`, `name[0] = …`) or a `&mut name` borrow; a READ through an
+/// index (`v[0]`) does not need `mut`. This is the narrow version of
+/// [`ident_is_mutated`] used where keeping `mut` unnecessarily would become a
+/// clippy `unused_mut`.
+fn line_assigns_ident(t: &str, name: &str) -> bool {
+    if t.contains(&format!("&mut {name}")) {
+        return true;
+    }
+    let b = t.as_bytes();
+    for (i, _) in t.match_indices(name) {
+        if i != 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+            continue;
+        }
+        let after = &t[i + name.len()..];
+        if let Some(r) = after.strip_prefix(" =") {
+            if !r.starts_with("==") {
+                return true;
+            }
+        }
+        for op in [
+            " +=", " -=", " *=", " /=", " %=", " |=", " &=", " ^=", " <<=", " >>=",
+        ] {
+            if after.starts_with(op) {
+                return true;
+            }
+        }
+        if after.starts_with('[') && after.contains("] =") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Is `name` ever mutated after its `let`? Conservative: any assignment,
 /// compound assignment, `&mut` borrow, index or known mutating method
 /// counts as mutation, so a false answer can only be a missed `mut`.
@@ -4468,8 +4590,16 @@ fn drop_dead_local_stores(t: &str, promoted: &BTreeMap<String, String>) -> Strin
                 i += 1;
                 continue;
             }
+            // A later write may be INLINE rather than a statement of its own
+            // (a post-increment renders as
+            // `let __sh_arith_v0 = { let __o = i; i = __sh_add(i, 1); __o };`),
+            // so the line-level check is not enough: dropping `mut` there is
+            // a hard rustc E0384 in the generated program.
             let still_written = lines.iter().enumerate().any(|(k, l)| {
-                k != i && k <= unit_end && assign_of(l).map(|(n, _)| n == decl.name).unwrap_or(false)
+                k != i
+                    && k <= unit_end
+                    && (assign_of(l).map(|(n, _)| n == decl.name).unwrap_or(false)
+                        || line_assigns_ident(l, &decl.name))
             });
             if decl.mutable && !still_written {
                 changed = true;
@@ -5164,6 +5294,7 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     let text = prune_unused_helpers(text);
     let text = prune_unused_statics(text);
     let text = prune_unused_ordering_import(text);
+    let text = prune_store_block(text);
     // Cosmetic, so it runs after every structural pass: generated code never
     // carries a bare `.unwrap()` (a poisoned lock still hands back its data,
     // the capture slot defaults to the empty buffer, a non-hex digit is 0 —
@@ -8260,8 +8391,11 @@ impl Render {
             ArithAst::IncDec { var, delta, prefix } => {
                 // `x += 1` / `x -= 1` spelled as the wrapping helper: the
                 // compound-assignment operator carries the same debug-build
-                // panic a plain `+`/`-` does
-                let d = delta.to_string();
+                // panic a plain `+`/`-` does. The magnitude goes with the
+                // operator (`delta` is ±1): passing the SIGNED delta to
+                // `__sh_sub` made `((x--))` compute `x - (-1)` — bash's
+                // post-decrement ran as an increment.
+                let d = delta.abs().to_string();
                 let dop = if *delta >= 0 { "+" } else { "-" };
                 let cur = self.getvar_num(var);
                 let _m = self.tls(var);
@@ -8334,6 +8468,11 @@ impl Render {
     }
 
     // ── integer arithmetic: THE decision point ────────────────────────
+    /// The shift helpers are the only emitted code that needs a trait import:
+    /// `u32::try_from` is in the 2021 prelude only, so each one carries its
+    /// own `use std::convert::TryFrom as _;` (never `unused_imports`, and
+    /// REQUIRED under 2015/2018 — a generated file must not depend on the
+    /// edition it is compiled with).
     /// Every emitted integer operation whose result can overflow goes
     /// through here, and here only: `+ - * << >> / %` (and unary `-`, in
     /// [`Self::arith`]) become calls to a `wrapping_*` runtime helper.
@@ -16117,8 +16256,8 @@ fn helper_source(h: &str) -> &'static str {
         // `b & 63` first: that IS bash's mask, and it keeps the `u32`
         // conversion total (no `as` cast for clippy to flag, no truncating
         // conversion to get wrong)
-        "shl" => r#"fn __sh_shl(a: i64, b: i64) -> i64 { a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)) }"#,
-        "shr" => r#"fn __sh_shr(a: i64, b: i64) -> i64 { a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }"#,
+        "shl" => r#"fn __sh_shl(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)) }"#,
+        "shr" => r#"fn __sh_shr(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }"#,
         "div" => r#"fn __sh_div(a: i64, b: i64) -> i64 {
     if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
 }"#,
@@ -24796,6 +24935,52 @@ mod tests {
         assert!(!out.contains("#[allow("), "{out}");
         assert!(out.contains("let plain = \"alpha\";"), "{out}");
         assert!(out.contains("__sh_v_set_s(\"t\""), "{out}");
+    }
+
+    #[test]
+    fn integer_arithmetic_wraps_in_every_profile() {
+        // `+` goes through the ONE decision point (`num_binop`), never a
+        // plain operator: a debug build has overflow checks on and would
+        // PANIC where bash wraps.
+        let out = render("echo $((9223372036854775807 + 1))\n");
+        assert!(out.contains("__sh_add("), "no wrapping helper:\n{out}");
+        assert!(out.contains("wrapping_add"), "{out}");
+        assert!(
+            !out.contains("9_223_372_036_854_775_807i64 + "),
+            "a plain operator on shell arithmetic:\n{out}"
+        );
+
+        // The post-increment SHAPE: the value expression renders inside a
+        // block whose write is inline, so the binding must stay `mut` (a
+        // line-level dead-store scan dropped it and made E0384).
+        let out = render("i=9223372036854775807\n((i++))\necho \"$i\"\n");
+        assert!(out.contains("let mut i: i64"), "the binding lost `mut`:\n{out}");
+        assert!(out.contains("i = __sh_add(i, 1)"), "{out}");
+
+        // `((x--))` SUBTRACTS one: handing the signed delta to `__sh_sub`
+        // made bash's decrement compute `x - (-1)`.
+        let out = render("x=1\n((x--))\n((x++))\n");
+        assert!(out.contains("x = __sh_sub(x, 1)"), "{out}");
+        assert!(!out.contains("__sh_sub(x, -1)"), "{out}");
+        assert!(out.contains("x = __sh_add(x, 1)"), "{out}");
+
+        // Shift helpers mask the count and take it as `u32` by cast, so the
+        // program compiles under ANY edition (no `TryFrom` import) and any
+        // profile.
+        let out = render("echo $((1 << 70))\n");
+        assert!(out.contains("wrapping_shl(u32::try_from(b & 63)"), "{out}");
+        assert!(
+            out.contains("use std::convert::TryFrom as _;"),
+            "`u32::try_from` needs the trait imported in editions < 2021:\n{out}"
+        );
+        let out = render("echo $((-1 >> 70))\n");
+        assert!(out.contains("wrapping_shr(u32::try_from(b & 63)"), "{out}");
+        assert!(out.contains("use std::convert::TryFrom as _;"), "{out}");
+
+        // Unary minus wraps `-i64::MIN` instead of panicking.
+        let out = render("x=1\nx=$((x << 63))\necho $((-x))\n");
+        assert!(out.contains("__sh_neg("), "{out}");
+        assert!(out.contains("wrapping_neg"), "{out}");
     }
 
     #[test]

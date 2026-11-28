@@ -11,9 +11,9 @@ fn __sh_mul(a: i64, b: i64) -> i64 { a.wrapping_mul(b) }
 
 fn __sh_neg(a: i64) -> i64 { a.wrapping_neg() }
 
-fn __sh_shl(a: i64, b: i64) -> i64 { a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)) }
+fn __sh_shl(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)) }
 
-fn __sh_shr(a: i64, b: i64) -> i64 { a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }
+fn __sh_shr(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }
 
 fn __sh_div(a: i64, b: i64) -> i64 {
     if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
