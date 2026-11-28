@@ -2600,10 +2600,11 @@ fn printf_unescape(fmt: &str) -> Option<String> {
 enum PrintfFallback {
     /// not a Rust string literal — the format is built at run time
     NotLiteral,
-    /// a conversion or flag the specializer does not model exactly
-    /// (`%u`, `%o`, `%x`, `%c`, `%q`, floats, widths, precision, `*`).
-    /// `%s`, `%d`/`%i` and `%%` ARE modelled; arity is not a refusal (bash
-    /// repeats the format for extra arguments and pads the last pass).
+    /// a conversion the specializer does not model exactly (`%u`, `%o`,
+    /// `%x`/`%X`, `%q`, the float conversions, `*` width, an unknown
+    /// directive). `%s`, `%d`/`%i`, `%c`, `%b` and bash's whole field spec
+    /// (`%[flags][width][.precision]`) ARE modelled; arity is not a refusal
+    /// (bash repeats the format for extra arguments and pads the last pass).
     Unsupported,
     /// `%b` re-expands backslash escapes from the ARGUMENT at run time
     BackslashB,
@@ -2620,11 +2621,11 @@ enum PrintfSeg {
     /// `%d` / `%i` — the argument through bash's integer parse
     Int,
     /// A conversion that carries bash's own FIELD SPEC:
-    /// `%[flags][width][.precision]CONV`, CONV in `s d i c b`. Only a call
-    /// whose arguments are ALL literals can be folded to a constant, so
-    /// `exact_printf_text` evaluates it with bash's rules and
-    /// `printf_format_call` refuses — a run-time argument with a field spec
-    /// keeps the interpreter rather than guessing.
+    /// `%[flags][width][.precision]CONV`, CONV in `s d i c b`. The spec is a
+    /// render-time constant, so an ALL-literal call folds to a constant
+    /// (`exact_printf_text`) and a run-time argument goes through
+    /// `__sh_printf_conv` with the spec BAKED into the call — the value is
+    /// dynamic, the format is not, so the interpreter is never reached.
     Padded(PrintfConv),
 }
 
@@ -2729,8 +2730,16 @@ fn classify_printf_format(fmt: &str) -> Result<PrintfPlan, PrintfFallback> {
 /// needs the interpreter, and `prune_unused_helpers` then drops it together
 /// with its `atou`/`atof`/`printf_b`/`q_printf` dependencies (a `%d` keeps
 /// only `__sh_atoi`, the same parse the interpreter does). The interpreter
-/// stays for formats that are genuinely computed at run time, and for the
-/// conversions this does not model (widths/flags, `%b`, `%q`, `%c`, floats).
+/// stays ONLY for a format that is genuinely computed at run time.
+///
+/// A field spec over a dynamic VALUE (`printf '%5s|%05d\n' "$a" "$n"`) is
+/// still a literal format, so it resolves here too: the spec's conv, flags,
+/// width and precision are baked into a `__sh_printf_conv` call (the
+/// interpreter's own per-conversion function, split out precisely so this
+/// path can reach the field rules without the format scanner). A conversion
+/// this backend refuses to approximate (`%q`, floats, bad directives) is
+/// caught at render time and keeps the interpreter, which then refuses it at
+/// run time exactly as before.
 /// Returns the rewritten text and how many call sites it specialized.
 fn specialize_literal_printf(t: &str) -> (String, usize) {
     let mut out = String::new();
@@ -2912,7 +2921,9 @@ fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
         };
         let len = body.chars().count() + sign.chars().count();
         if len >= w {
-            return body;
+            // the sign is NOT filler: `%3d` of -42 is `-42`, not `42` (the
+            // width is already satisfied, but the value keeps its sign)
+            return format!("{sign}{body}");
         }
         let fill = w - len;
         if c.flags.contains('-') {
@@ -2937,7 +2948,22 @@ fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
             value.chars().next().map(String::from).unwrap_or_default(),
             "",
         )),
-        'b' => Some(pad_to(printf_unescape(&value)?, "")),
+        'b' => {
+            // `%b` re-processes the VALUE's backslashes, then precision
+            // truncates the EXPANDED text (`%.3b` of `abcdef` is `abc`), just
+            // like the run-time helper. `\c` (stop output) and `\0NNN`
+            // (octal without a leading digit) are bash's `%b`-only forms that
+            // the format-text unescaper does not model, so a value carrying
+            // one keeps the interpreter instead of freezing a wrong byte.
+            if value.contains("\\c") || value.contains("\\0") {
+                return None;
+            }
+            let mut s = printf_unescape(&value)?;
+            if let Some(p) = c.prec {
+                s = s.chars().take(p).collect();
+            }
+            Some(pad_to(s, ""))
+        }
         'd' | 'i' => {
             let t = value.trim();
             let digits = t.strip_prefix('-').unwrap_or(t);
@@ -3100,14 +3126,40 @@ fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
                     }
                     ai += 1;
                 }
-                PrintfSeg::Padded(_) => {
-                    // A field spec over a RUN-TIME argument: `format!` cannot
-                    // carry bash's `%.3d`/`%05d`/`%b` semantics for an
-                    // arbitrary value (precision is a minimum DIGIT count for
-                    // integers, `%b` re-processes escapes), so this site keeps
-                    // `__sh_printf`. Only an all-literal call folds — see
-                    // `exact_printf_text`.
-                    return None;
+                PrintfSeg::Padded(c) => {
+                    // A field spec over a RUN-TIME argument: the SPEC is known
+                    // here (conv, flags, width, precision are all render-time
+                    // constants), only the value is dynamic. Hand the baked
+                    // spec to the interpreter's own per-conversion function —
+                    // no format string is scanned at run time and the ~260-line
+                    // interpreter body is not reached at all. `unwrap_or_default`
+                    // cannot fire: every conv this plan accepted is one
+                    // `__sh_printf_conv` returns `Some` for (the float/`%q`/
+                    // bad-directive refusals happen in `classify_printf_format`,
+                    // at render time).
+                    if args.get(ai).is_some_and(|a| a.contains("vec![")) {
+                        // an UNQUOTED `$words` arrives as ONE list argument
+                        // that bash flattens into several: the interpreter
+                        // re-applies the format per element, which a single
+                        // field cannot express. Refuse; don't guess.
+                        return None;
+                    }
+                    fmt_src.push_str("{}");
+                    // a string LITERAL is already `&str`: borrowing it again
+                    // is `clippy::needless_borrow` in the emitted program
+                    let arg = match args.get(ai) {
+                        Some(a) if is_str_lit(a) => a.clone(),
+                        Some(a) => format!("&({a})"),
+                        None => "\"\"".to_string(),
+                    };
+                    exprs.push(format!(
+                        "__sh_printf_conv('{}', {}, {}, {}, {arg}).unwrap_or_default()",
+                        c.conv,
+                        rust_str_lit(&c.flags),
+                        c.width.unwrap_or(0),
+                        c.prec.map(|p| p as i64).unwrap_or(-1),
+                    ));
+                    ai += 1;
                 }
             }
         }
@@ -17136,6 +17188,11 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         // drag in __sh_echo_esc (the printf body then references only
         // __sh_printf_b, which the helper prune can drop)
         "printf_b" => &["echo_esc"],
+        // the per-conversion function is also called DIRECTLY by a
+        // render-time-resolved literal field spec (`printf '%5s' "$x"`), a
+        // path that does not ship `__sh_printf` at all — so its own
+        // dependencies have to be declarable without the interpreter
+        "printf_conv" => &["printf_b", "atoi", "atou"],
         "capture_rc" => &["cap_bytes"],
         "run" => &["spawn"],
         "run_traps" => &["spawn"],
@@ -27530,6 +27587,63 @@ mod printf_interpreter_tests {
             out.contains("invalid format character"),
             "the unknown-directive refusal is gone:\n{out}"
         );
+    }
+
+    /// A LITERAL format with a field spec over a DYNAMIC value is still a
+    /// constant format: the spec is baked into a `__sh_printf_conv` call and
+    /// the interpreter is not emitted at all. Fixture 39 proves the output.
+    #[test]
+    fn literal_field_spec_over_dynamic_value_bakes_the_spec() {
+        let out = render("x=$(printf %s ab)\nprintf '[%5s|%05d|%.2s]\\n' \"$x\" 7 ab\n");
+        assert!(
+            !out.contains("fn __sh_printf("),
+            "the interpreter body is still emitted for a literal format:\n{out}"
+        );
+        assert!(
+            !out.contains("__sh_printf(&"),
+            "a literal-format site still calls the interpreter:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_printf_conv('s', \"\", 5, -1, &(x)).unwrap_or_default()"),
+            "the width did not reach the baked call:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_printf_conv('d', \"0\", 5, -1, \"7\")"),
+            "the zero flag / width / literal argument did not bake:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_printf_conv('s', \"\", 0, 2"),
+            "the precision did not bake:\n{out}"
+        );
+    }
+
+    /// A format computed at RUN time is the one case that keeps the
+    /// interpreter, and it must keep the whole of it.
+    #[test]
+    fn computed_format_keeps_the_interpreter() {
+        let out = render("f='%5s'\nprintf \"$f\\n\" \"$x\"\n");
+        assert!(
+            out.contains("fn __sh_printf(fmt: &str"),
+            "a computed format lost the interpreter:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_printf(&f"),
+            "a computed format no longer calls the interpreter:\n{out}"
+        );
+    }
+
+    /// The render-time fold of a field spec is bash's own answer: the sign
+    /// survives a width that is already satisfied (`%3d` of -42 is `-42`, and
+    /// of -7 is ` -7` with the PAD before the sign), integer precision pads
+    /// digits, and `%b` truncates AFTER the escapes are expanded.
+    #[test]
+    fn folded_field_keeps_sign_and_truncates_b_after_escapes() {
+        let out = render("printf '[%3d][%3d][%.3d]\\n' -42 -7 7\nprintf '[%.3b]\\n' abcdef\n");
+        assert!(
+            out.contains("[-42][ -7][007]"),
+            "the folded field is not bash's:\n{out}"
+        );
+        assert!(out.contains("[abc]"), "the %b precision is not applied:\n{out}");
     }
 
     /// `%u`/`%o`/`%x`/`%X` are `numeric` (so they take the precision and the

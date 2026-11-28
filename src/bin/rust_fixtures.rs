@@ -102,6 +102,46 @@
 //! payloads are materialized) and `__SH_TRAPS` is `Vec<Cow<'static, str>>`, so
 //! a literal trap body is `.into()` = `Cow::Borrowed` with no allocation.
 //!
+//! ## Constant-argument specialization: a literal format is not a program
+//!
+//! `printf` used to ship the ~260-line `__sh_printf` interpreter to every
+//! program that called it, and hand it a format string to scan at run time —
+//! even when the format was a literal written in the source. The format is
+//! RENDER-TIME knowledge, so it is resolved here:
+//!
+//! * text and `%%` become the literal's own bytes;
+//! * `%s`, `%d`/`%i` over a literal argument fold to a constant, through the
+//!   same `__sh_atoi` the interpreter parses with;
+//! * a field spec (`%[flags][width][.precision]` for `s d i c b`) over a
+//!   literal argument folds with bash's rules — the sign survives a satisfied
+//!   width (`%3d` of -42 is `-42`), precision is a MAXIMUM width for `%s`/`%b`
+//!   and a MINIMUM digit count for integers, and `%b` truncates AFTER its
+//!   escapes are expanded;
+//! * a field spec over a DYNAMIC value bakes the spec — conv, flags, width,
+//!   precision — into a `__sh_printf_conv` call, the interpreter's own
+//!   per-conversion function. No format string is scanned, and the
+//!   interpreter body is not emitted; fixture `39_printf_field_dynamic` is the
+//!   proof (`pfn` 0, `pfi` 0, `__sh_printf_conv` calls only);
+//! * `printf '%s…' "$x"` with no spec becomes a single `format!` with a
+//!   compile-time template.
+//!
+//! The census families measure how much of that is left: `pfn` counts emitted
+//! `fn __sh_printf` bodies, `pfc` its call sites, `pfi` the interpreter's call
+//! sites and `pfl` its body lines. All four are pinned at their measured value,
+//! and `pfn`/`pfi` are the direct measure of this slice.
+//!
+//! What STAYS dynamic, and why: a format that is genuinely computed at run
+//! time (`printf "$fmt" …`, fixtures `20_printf_dynamic`,
+//! `35_printf_computed_fields`, `36_printf_fields`). There the bytes to scan
+//! do not exist at render time, so those programs keep the interpreter — and
+//! they pay `pfn`/`pfc` for it, which is exactly the census's job.
+//!
+//! The always-false flags are gone with it. A program with no `echo -e` emits
+//! the `esc`-less `__sh_print_words` and passes no flag (`07_redirect` is the
+//! pinned example), and a literal format that needs no escaping never passes
+//! an `esc: bool` at all — the choice is a different helper, made at render
+//! time.
+//!
 //! Exit codes: **0** clean, **1** a score regression / a drift / a fixture
 //! that could not be checked, **3** a TOOLCHAIN gap (clippy or `shir_render`
 //! missing). Coverage is enforced, not asserted in prose: `files_checked`
@@ -306,7 +346,12 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 3)];
 ///
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
-const WBV_MIN: usize = 83;
+///
+/// 83 -> 94: `39_printf_field_dynamic` borrows its format text as word
+/// vectors at each `printf` site (`&["name={}|"]`-style literal tables) — it
+/// spends 11 borrowed tables and adds no owned one, which is why the
+/// `vtbl` pin stays at 0.
+const WBV_MIN: usize = 94;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -388,7 +433,12 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// boundary of `big=$(( 9223372036854775808 ))`, whose value came from an
 /// out-of-range literal. Nothing else gained an allocation; every other
 /// fixture's count is unchanged.
-const TOS_MAX: usize = 87;
+/// 89 -> 91: fixture 39_printf_field_dynamic is the first program that ships
+/// `__sh_printf_conv` WITHOUT the interpreter, so the conversion helper's own
+/// two `to_string()` calls (its `%d` digit string and its `%u` arm) are now
+/// counted in a third program. They are the conversion, not coercion noise:
+/// nothing at a call site gained an allocation.
+const TOS_MAX: usize = 89;
 
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
