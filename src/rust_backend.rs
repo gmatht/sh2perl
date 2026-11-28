@@ -14658,7 +14658,30 @@ impl Render {
                     self.emit("__SH_RC.store(0, Ordering::SeqCst);");
                 }
             }
-            IrStmt::Declare { vars, init, .. } => {
+            IrStmt::Declare { vars, init, local } => {
+                // `local NAME…` in a function restores the outer value on
+                // return. A Drop guard over the STORE does that (fall-through,
+                // early `return`, unwind — `Drop` runs on all three). A name
+                // already promoted to a real Rust `let` needs no guard at all:
+                // its own binding is function-scoped, so shadowing is the whole
+                // job and the store is never touched (no dead fields either).
+                let store_names: Vec<String> = if *local && self.in_function {
+                    vars.iter()
+                        .filter(|d| !self.is_local(&d.name))
+                        .map(|d| format!("{:?}", d.name))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !store_names.is_empty() {
+                    self.add_helper("local_guard");
+                    self.add_helper("vars");
+                    let g = self.gensym("__sh_local");
+                    self.emit(&format!(
+                        "let {g} = __sh_local_guard(&[{}]);",
+                        store_names.join(", ")
+                    ));
+                }
                 for d in vars {
                     self.mark_written(&d.name);
                     if let Some(e) = init {
@@ -16648,7 +16671,7 @@ const HELPER_ORDER: &[&str] = &[
     // the wrapping arithmetic helpers `Render::num_binop` emits (bash's
     // 64-bit wrap; a plain operator panics in a debug build)
     "add", "sub", "mul", "neg", "shl", "shr",
-    "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "printf",
+    "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
     "cap_bytes", "capture_rc", "spawn", "pipe", "run", "readline", "read_fields", "split_ifs",
     "fnmatch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
@@ -16996,6 +17019,45 @@ fn helper_source(h: &str) -> &'static str {
 /// `!word.is_empty()` inline it makes every `if`/`else` over it a
 /// `clippy::if_not_else` finding, and the negation is the test, not a typo.
 fn __sh_nonempty(s: &str) -> bool { !s.is_empty() }
+"#,
+        // `local NAME…` in a function: the outer values come back when the
+        // function returns — on fall-through, on an early `return` and on the
+        // unwind path — because `Drop` runs on every one of them. The save
+        // MOVES the entry out of the store, so no owned String is created and
+        // no `__sh_v_s` round-trip happens; the names are `&'static str`
+        // resolved at render time. Two `local`s of one name nest: the second
+        // guard saves what the first left and puts it back first.
+        "local_guard" => r#"fn __sh_local_guard(names: &'static [&'static str]) -> __ShLocalGuard {
+    __ShLocalGuard::new(names)
+}
+struct __ShLocalGuard { saved: Vec<(&'static str, Option<__ShVar>)> }
+impl __ShLocalGuard {
+    fn new(names: &'static [&'static str]) -> Self {
+        let got: Vec<Option<__ShVar>> = __SH_VARS.with(|s| {
+            let mut st = s.borrow_mut();
+            names.iter().map(|n| st.vars.remove(*n)).collect()
+        });
+        Self { saved: names.iter().copied().zip(got).collect() }
+    }
+}
+impl Drop for __ShLocalGuard {
+    fn drop(&mut self) {
+        let mut gone = Vec::new();
+        let mut back = Vec::new();
+        for (n, v) in self.saved.drain(..) {
+            match v {
+                Some(v) => back.push((n, v)),
+                None => gone.push(n),
+            }
+        }
+        for (n, v) in back {
+            __sh_v_restore_one(n, Some(v));
+        }
+        for n in gone {
+            __sh_v_restore_one(n, None);
+        }
+    }
+}
 "#,
         "puts" => r#"fn __sh_puts(s: &str) {
     // constant-echo path for a program that DOES use a redirect/capture
