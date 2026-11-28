@@ -487,7 +487,7 @@ fn main() {
 }
     {
     let __oldin = __SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(std::io::Cursor::new(__sh_pbuf1.clone())));
+    *__SH_STDIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(std::io::Cursor::new(__sh_pbuf1)));
     'unwind: {
         if __sh_v_unwind_pending() { break 'unwind; }
         let mut __sh_while_ran3 = false;

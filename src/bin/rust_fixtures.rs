@@ -36,6 +36,21 @@
 //! `--idiom-only` runs the render + census + idiom metric + mirror check
 //! without the rustc/behaviour passes — the ratchet's own fast loop.
 //!
+//! ## `--idiom`: idiom as a measured number
+//!
+//! `--idiom` is the standalone measurement, and the only gate with NO
+//! baseline: for every fixture it renders through the real renderer, proves
+//! the harness's render is byte-identical to `shir_render --target rust` at
+//! RUN TIME (so the mirror cannot rot into agreement with a divergent
+//! harness), refuses any `#[allow]` in the emitted text, and counts the
+//! [`IDIOM_LINTS`] findings — ownership, borrowing and conversion waste —
+//! with zero tolerance. It prints `fixture  lint  count` rows plus a total,
+//! and one finding, one mirror mismatch, one `#[allow]` or one fixture that
+//! fails to render exits non-zero naming the fixture and the lint. There is
+//! no skip list and no baseline: an idiom nobody has named yet is caught by
+//! the lint catalog, and a shape that stops being generated is caught by the
+//! parity check.
+//!
 //! Clippy is a REQUIRED check: every built fixture is linted in both the
 //! debug and the `-O` profile with `-D warnings`, and a single finding fails
 //! the fixture. If the component is missing the gate does not pass — it
@@ -245,7 +260,7 @@ const TOS_MAX: usize = 58;
 /// Run clippy over one generated program with clippy's `pedantic` group and
 /// collect its diagnostics. Nothing is suppressed and nothing is filtered but
 /// the diagnostic envelope: every lint clippy names is a data point.
-fn clippy_idioms(code: &str, fixture: &str, dir: &Path) -> Result<Idioms, String> {
+fn clippy_idioms(code: &str, fixture: &str, dir: &Path, lints: &[&str]) -> Result<Idioms, String> {
     let src_dir = dir.join("src");
     std::fs::create_dir_all(&src_dir).map_err(|e| format!("idiom src dir: {e}"))?;
     let pkg = fixture.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
@@ -263,7 +278,10 @@ fn clippy_idioms(code: &str, fixture: &str, dir: &Path) -> Result<Idioms, String
         .arg(dir.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(dir.join("target"))
-        .args(["--", "-W", "clippy::pedantic"]);
+        .arg("--");
+    for lint in lints {
+        c.arg("-W").arg(lint);
+    }
     let res = c.output().map_err(|e| format!("run cargo clippy: {e}"))?;
     let text = String::from_utf8_lossy(&res.stdout);
     let mut out = Idioms::default();
@@ -635,6 +653,125 @@ fn clippy_lints(code: &str, name: &str, dir: &Path, optimised: bool) -> Result<(
 
 // ── main ─────────────────────────────────────────────────────────────────
 
+/// The strict idiom set: the idiomatic-vs-ugly idioms the generated Rust is
+/// expected to satisfy, named one by one so a reader can diff the measurement.
+/// This is a set of IDIOMS — ownership, borrowing and conversion waste — not a
+/// size or complexity budget (so no `too_many_lines`, which measures length,
+/// not idiom).
+const IDIOM_LINTS: &[&str] = &[
+    "clippy::redundant_clone",
+    "clippy::unnecessary_to_owned",
+    "clippy::needless_borrow",
+    "clippy::needless_borrows_for_generic_args",
+    "clippy::ptr_arg",
+    "clippy::useless_vec",
+    "clippy::redundant_closure",
+    "clippy::redundant_closure_for_method_calls",
+    "clippy::to_string_in_format_args",
+    "clippy::unnecessary_cast",
+    "clippy::borrow_deref_ref",
+    "clippy::useless_format",
+    "clippy::needless_return",
+    "clippy::single_char_pattern",
+    "clippy::redundant_field_names",
+    "clippy::useless_conversion",
+];
+
+/// The measured idiom gate (`--idiom`). For EVERY fixture: render it through
+/// the real renderer, prove the harness's render is byte-identical to
+/// `shir_render --target rust`, forbid any `#[allow]` in the emitted text, and
+/// count the [`IDIOM_LINTS`] findings clippy reports. Zero tolerance: there is
+/// no baseline, no skip list and no bypass flag — one finding fails the run
+/// and names the fixture and the lint.
+fn idiom_gate(files: &[PathBuf], scratch: &Path, shir: &Path) -> usize {
+    println!(
+        "idiom gate: {} fixtures x {} lints, zero findings required",
+        files.len(),
+        IDIOM_LINTS.len()
+    );
+    println!("{:<20} {:<46} {:>5}", "fixture", "lint", "count");
+    let mut grand: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total = 0usize;
+    let mut failures = 0usize;
+    let mut mirror_bad = 0usize;
+    let mut needs_crate = 0usize;
+    for f in files {
+        let name = f.file_stem().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(f).expect("read fixture");
+        let code = debashl::rust_backend::shir_to_rust(&prepare(&src));
+        // (a) parity, checked against the renderer at RUN TIME — a golden
+        // cannot rot silently into agreeing with a divergent harness.
+        match mirror_render(shir, &src, &scratch.join(&name).join("mirror")) {
+            Ok(m) if m == code => {}
+            Ok(_) => {
+                println!(
+                    "{name:<20} MIRROR-DIFF — the harness render and `shir_render --target rust` disagree"
+                );
+                mirror_bad += 1;
+                failures += 1;
+            }
+            Err(e) => {
+                println!("{name:<20} MIRROR-UNAVAILABLE: {e}");
+                mirror_bad += 1;
+                failures += 1;
+            }
+        }
+        // (b) no suppression in the emitted text
+        if code.contains("#[allow") || code.contains("#![allow") {
+            println!(
+                "{name:<20} ALLOW-IN-EMITTED-TEXT — the generated program suppresses a lint"
+            );
+            failures += 1;
+        }
+        // (c) the strict pass. A program that names an external crate cannot
+        // compile in an offline one-file package, so it has no lint count: it
+        // is NAMED here every run (never silently absorbed) and the parity and
+        // `#[allow]` checks above still cover it.
+        if let Some(krate) = needed_crate(&code) {
+            println!(
+                "{name:<20} NEEDS-CRATE({krate}) — no lint count: clippy cannot compile it offline"
+            );
+            needs_crate += 1;
+            continue;
+        }
+        match clippy_idioms(&code, &name, &scratch.join(&name).join("idiom"), IDIOM_LINTS) {
+            Ok(i) => {
+                for (lint, n) in &i.by_lint {
+                    println!("{name:<20} {lint:<46} {n:>5}");
+                    *grand.entry(lint.clone()).or_insert(0) += n;
+                    total += n;
+                }
+                // name the SITE too: a finding a reader cannot locate is not a
+                // measurement they can act on
+                for s in &i.sites {
+                    println!("    {}:{}: {}", s.fixture, s.line, s.message);
+                }
+            }
+            Err(e) => {
+                println!("{name:<20} IDIOM-UNAVAILABLE (clippy could not analyse it): {e}");
+                failures += 1;
+            }
+        }
+    }
+    println!("{:<20} {:<46} {:>5}", "", "TOTAL", total);
+    for (lint, n) in &grand {
+        println!("  {lint:<46} {n:>5}");
+    }
+    if total > 0 {
+        failures += total;
+    }
+    println!(
+        "idiom: fixtures={} lints={} findings={} mirror_mismatches={} needs_crate={} -> {}",
+        files.len(),
+        IDIOM_LINTS.len(),
+        total,
+        mirror_bad,
+        needs_crate,
+        if failures == 0 { "PASS" } else { "FAIL" }
+    );
+    failures
+}
+
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/rust_idiom");
     let src_dir = root.join("src");
@@ -677,6 +814,20 @@ fn main() {
             Err(e)
         }
     };
+    // `--idiom` is the measured idiom gate: it renders, checks parity, forbids
+    // `#[allow]` and counts the strict lint set. Nothing else in this harness
+    // can quietly stand in for it.
+    if std::env::args().any(|a| a == "--idiom") {
+        let shir = match &shir_bin {
+            Ok(b) => b.clone(),
+            Err(e) => {
+                println!("idiom gate: HARD GAP — shir_render unavailable: {e}");
+                std::process::exit(1);
+            }
+        };
+        let failures = idiom_gate(&files, &scratch, &shir);
+        std::process::exit(if failures == 0 { 0 } else { 1 });
+    }
     println!(
         "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
         "fixture", "lines", "let", "store", "pfx", "pfi", "pfl", "wvb", "tos", "wrap", "idiom", "status"
@@ -715,7 +866,7 @@ fn main() {
         // ── 5. the idiomatic metric: clippy's own catalog over the emitted
         // program. The count IS the score — no hand-written pattern list.
         if needed.is_none() {
-            match clippy_idioms(&code, &name, &scratch.join(&name).join("idiom")) {
+            match clippy_idioms(&code, &name, &scratch.join(&name).join("idiom"), &["clippy::pedantic"]) {
                 Ok(i) => idiom_total.add(i),
                 Err(m) => {
                     println!("{name:<20} IDIOM-UNAVAILABLE: {m}");

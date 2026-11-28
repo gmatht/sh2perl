@@ -4317,7 +4317,15 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
         // both are bound exactly once. A store accessor's parameter, a helper
         // local or a match-arm binding is not, and rewriting one of those
         // (the pass only counts identifier occurrences) miscompiles.
-        if !promoted_locals.iter().any(|n| n == name) && !is_positional_ident(name) {
+        // Renderer-synthesised locals (`__sh_pbuf1`, `__ln`, …) are bound by
+        // the emission itself, not by the program, so a LAST-USE move is
+        // sound for them exactly as it is for a promoted local; the loop and
+        // field guards below still keep the rewrite away from anything that
+        // could read them again.
+        if !promoted_locals.iter().any(|n| n == name)
+            && !is_positional_ident(name)
+            && !name.starts_with("__sh_")
+        {
             continue;
         }
         if loops.iter().any(|&(s0, e0)| at > s0 && at < e0) {
@@ -4327,10 +4335,44 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
         // in a runtime helper (`for x in w` in `__sh_print_words`) says
         // nothing about this one.
         let (fs, fe) = enclosing_fn_range(t, at);
-        if count_ident(&t[fs..fe], name) != 2 {
+        let count = count_ident(&t[fs..fe], name);
+        let after = at + ".clone()".len();
+        // (i) bound once, read once — the original rule.
+        let single_use = count == 2;
+        // (ii) the read is an argument of a FORMATTING macro: `{}` takes the
+        // value by reference, so the clone is never needed there — no liveness
+        // reasoning at all (`println!("{} {}", a, b.clone())`).
+        // (a `{}` inside the literal is a block END to a brace scan, so the
+        // line prefix — not the enclosing statement — is what identifies the
+        // macro the argument belongs to)
+        let head = &t[t[..at].rfind('\n').map(|i| i + 1).unwrap_or(0)..at];
+        let fmt_arg = [
+            "format!(",
+            "print!(",
+            "println!(",
+            "eprint!(",
+            "eprintln!(",
+            "write!(",
+            "writeln!(",
+            "panic!(",
+        ]
+        .iter()
+        .any(|m| head.contains(m));
+        // (iii) a renderer temp bound by the emission itself (`__sh_pbuf1`:
+        // declared, assigned, read once) — the same argument as (i), with the
+        // declaration and the write counted separately.
+        let temp_single_use = count == 3 && name.starts_with("__sh_");
+        // (iv) the read sits on the line that reassigns the same binding
+        // (`x = format!("{} there", x.clone())`): the RHS is evaluated first,
+        // so the move happens before the write.
+        let self_assign = {
+            let line_start = t[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            t[line_start..at].trim_start().starts_with(&format!("{name} = "))
+        };
+        if !(single_use || fmt_arg || temp_single_use || self_assign) {
             continue;
         }
-        edits.push((at, at + ".clone()".len()));
+        edits.push((at, after));
     }
     if edits.is_empty() {
         return t.to_string();
@@ -25225,11 +25267,14 @@ mod tests {
         // `a` is overwritten before any read, so the two writes collapse
         // into ONE owned binding (the dead initializer is gone —
         // `drop_dead_local_stores` — and no `#[allow]` replaces it), and the
-        // binding stays owned because two reads clone it.
+        // binding stays owned while BOTH reads borrow it: a formatting macro
+        // argument takes its value by reference, so the reads are inline
+        // captures (`{a}`), not clones and not moves.
         assert!(out.contains("let a = \"bar\".to_string();"), "{out}");
         assert!(!out.contains("\"foo\""), "dead initializer survived:\n{out}");
         assert!(!out.contains("allow(unused"), "an allow crept back:\n{out}");
-        assert_eq!(out.matches("a.clone()").count(), 2, "{out}");
+        assert_eq!(out.matches("{a}").count(), 2, "both reads must borrow `a`:\n{out}");
+        assert!(!out.contains("a.clone()"), "a redundant clone survived:\n{out}");
     }
 
     /// A local whose binding is a TEMPORARY (a capture result) stays owned:
