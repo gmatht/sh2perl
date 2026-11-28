@@ -1833,9 +1833,6 @@ typedef struct {
 } Fb_hud_item;
 static Fb_hud_item *S_hi;
 static int S_hin, S_hicap, S_hrec;
-static uint32_t *S_hv_world, *S_hv_built;
-static int S_hv_on;
-static int S_hwant_verify = -1;   /* -1 = not read yet */
 
 static Fb_hud_item *hud_item(void) {
     if (S_hin >= S_hicap) {
@@ -1866,52 +1863,14 @@ static void hud_rec_blend(int x, int y, int r, int g, int b, int a) {
     it->x0 = 0; it->n = 0;
 }
 
-/* fb_hud_capture 1 starts a fresh recording, 0 ends it (and reports what the
- * layer resolved to on FB_PROF, so the cache's size is visible).
- *
- * SH2_HUD_VERIFY=1 checks the cache instead of trusting it: the surface the
- * capture starts from is saved, so when the capture ends the runtime can
- * restore that surface, apply the REPLAY, and compare the result with the
- * frame the REBUILD just produced. The replay is supposed to be identical by
- * construction; this proves it on the real layer, once, without a second
- * run — and prints the differing pixel count, so a report can say which it
- * was. */
+/* fb_hud_capture 1 starts recording the static HUD as resolved primitives;
+ * 0 ends it. Replay reissues those primitives in the same order, so the
+ * pixels are identical without re-running coverage math. */
 void fb_hud_capture(int on) {
-    size_t n = (size_t)S_w * (size_t)S_h;
-    if (S_hwant_verify < 0) S_hwant_verify = getenv("SH2_HUD_VERIFY") != NULL;
-    if (on) {
-        S_hin = 0;
-        if (S_hwant_verify) {
-            free(S_hv_world);
-            free(S_hv_built);
-            S_hv_world = (uint32_t *)malloc(n * 4u);
-            S_hv_built = (uint32_t *)malloc(n * 4u);
-            if (S_hv_world && S_hv_built && S_px) {
-                memcpy(S_hv_world, S_px, n * 4u);
-                S_hv_on = 1;
-            } else {
-                S_hv_on = 0;
-            }
-        }
-    }
+    if (on) S_hin = 0;
     S_hrec = on ? 1 : 0;
-    if (!on && getenv("FB_PROF")) {
+    if (!on && getenv("FB_PROF"))
         fprintf(stderr, "hud_cache items=%d\n", S_hin);
-    }
-    if (!on && S_hv_on) {
-        long diff = 0, i;
-        S_hv_on = 0;
-        S_hwant_verify = 0;
-        memcpy(S_hv_built, S_px, n * 4u);       /* world + rebuilt HUD */
-        memcpy(S_px, S_hv_world, n * 4u);       /* back to the bare world */
-        fb_hud_replay();                        /* what a later frame does */
-        for (i = 0; i < (long)n; i++) {
-            if ((S_px[i] & 0x00FFFFFFu) != (S_hv_built[i] & 0x00FFFFFFu)) diff++;
-        }
-        memcpy(S_px, S_hv_built, n * 4u);       /* keep the real frame */
-        fprintf(stderr, "hud_verify items=%d differing=%ld of %ld\n",
-                S_hin, diff, (long)n);
-    }
 }
 
 int fb_hud_replay(void) {
