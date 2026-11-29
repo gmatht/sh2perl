@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: status_reads
-# source sha: status_reads=7319a9ef6136  proof sha: 467f5b75b0c5
+# source sha: status_reads=d65cc9103c39  proof sha: 467f5b75b0c5
 #   RE-AUDITED 2026-11-28 (the recorded value names 3d0b3256d "python: drop
 #   status stores no reader can observe"): 3d0b3256d and HEAD are
 #   byte-identical for src/shir_passes/status_reads.rs. The only changes since
@@ -7,6 +7,18 @@
 #   EOF -- `pin_tests` (status_reads_pin_tests.rs) and `pin_tests_liveness`
 #   (status_reads_liveness_pin_tests.rs) -- six lines each, after the test
 #   module and outside every function this proof models.
+
+#   RE-PINNED 2026-11-29 (source moved by fd9e0015 "Carry arithmetic source
+#   spelling so the division-by-zero diagnostic is bash's"). Audited, not
+#   bumped: `git diff 3e2b5c76 fd9e0015 -- src/shir_passes/status_reads.rs` is
+#   ONE hunk, one line each way — `IrExpr::Arith(_) => true` became
+#   `IrExpr::Arith(_, _) => true` in `expr_definitely_stores_status`, the enum
+#   having gained a field. Same arm, same verdict: an arithmetic
+#   statement-position expression still stores a boolean rc, so the model this
+#   proof carries (`Arith` => stores) still describes the shipped function.
+#   `expr_reads_status`, `stmts_read_status_in`, `stmt_definitely_stores_status`,
+#   `expr_has_capture`, `list_reads_before_store` and
+#   `stmt_nested_reads_before_store` are byte-identical between the two commits.
 
 [pins]
 pin pin_bare_exit_reads_the_status -> test pin_bare_exit_reads_the_status: MAPPED

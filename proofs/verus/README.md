@@ -8895,6 +8895,17 @@ this section called the literal-text mutant a simplification rejection; the
 measurement above is the correct one.) Restored byte-identically after each
 run (sha256 in `status_reads_traversal_sync.txt`).
 
+Re-measured 2026-11-29 on the new HEAD, after `fd9e0015` moved the source
+by one token of pattern arity (`IrExpr::Arith(_)` -> `IrExpr::Arith(_, _)`
+in `expr_definitely_stores_status`, same verdict; see the manifest's
+re-pin note), source sha `d65cc9103c39`, proof sha unchanged
+`ad95c02d8d5a`: (a) 69 verified, 1 error in `reads_exact_x`; (b) 69
+verified, 1 error in `reads_exact_x`; (c') 69 verified, 1 error in
+`stores_is_must`; (d') 69 verified, 1 error in `nested_complete`; and (c)
+and (d) again rejected at simplification by `pin_control_flow_stores` and
+`pin_nested_redirect_reads_before_store`. Proof and source restored
+byte-identically (`ad95c02d8d5a` / `d65cc9103c39`).
+
 Re-measured 2026-11-28 against the committed bytes (proof sha
 `ad95c02d8d5a`, source sha `7319a9ef6136`): the same verdicts, re-confirmed
 after every restore. The two named mutants a pin refutes at simplification
