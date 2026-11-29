@@ -109,6 +109,9 @@ void fb_span(int y, int x0, int n, int r, int g, int b);
  * HUD after the world needs the world landed before those 2D spans, and
  * because the compiler's own draw-site split defers to present time. */
 void fb_world(const char *payload);
+/* Collect a world frame submitted by fb_world when async GPU overlap is
+ * active. No-op when no frame is pending. Call before HUD draws/present. */
+void fb_world_collect(void);
 /* Wipe the frame to opaque black. The same call as fb_clear(0xFF000000),
  * named so a fixed-point renderer never has to pass a 32-bit literal
  * through a shell integer. */
@@ -160,6 +163,13 @@ void fb_set_camera_milli(long long x, long long y, long long z,
  * interleaved planes. */
 int  fb_texture(int idx, const char *r, const char *g, const char *b,
                 int n, int size, int rgba);
+
+/* A four-plane texture: R, G, B and A each read from their own stream,
+ * so the blue survives AND the alpha is per-texel. fb_texture's rgba
+ * form cannot do both (its plane 3 is the alpha and it zeroes B); the
+ * label textures need both, so they upload through here. */
+int  fb_texture_rgba4(int idx, const char *r, const char *g, const char *b,
+                      const char *a, int n, int size);
 
 /* Non-zero once fb_texture has been called at all, so a caller can
  * tell "no textures loaded" from "textures loaded, all zero". */
@@ -267,6 +277,30 @@ int  fb_present(void);
 int  fb_window_open(void);
 const char *fb_window_key(void);
 int  fb_window_closed(void);
+
+/* THE HUD LAYER, DRAWN WITHOUT WAITING FOR THE WORLD.
+ *
+ * fb_hud_layer(1) switches fb_span/fb_blend_px (and therefore every quad,
+ * glyph cell and label, which all funnel through them) into a clean overlay
+ * layer instead of the surface; fb_hud_layer(0) switches back. fb_present
+ * composites the layer over the world, so the game can draw its HUD while
+ * the GPU is still rendering the world it will sit on — the read-back that
+ * costs the frame is waited on AFTER the HUD is ready, not before.
+ *
+ * The layer is erased on activation, so a caller draws the WHOLE HUD each
+ * presented frame; there is no persistence to reason about and nothing to
+ * erase by hand. Skipping any element leaves a hole, which is the one
+ * failure mode worth stating: a partial HUD is never a partial layer.
+ *
+ * THE RETURN VALUE IS THE CONTRACT, because a refusal is silent otherwise.
+ * 1 means the layer is ACTIVE and the caller may draw its HUD before the
+ * world lands; 0 means it is NOT (no overlay memory, or a real /dev/fb0
+ * whose device mapping this layer never reaches) and the caller must
+ * collect the world FIRST and draw the HUD onto the surface instead. A
+ * caller that assumed activation would paint the HUD into a layer nothing
+ * composites, or paint it under the read-back — a missing HUD with no
+ * error anywhere. fb_hud_layer(0) always returns 0. */
+int  fb_hud_layer(int on);
 
 /* Dump the RAM surface as a binary P6 PPM (no-op when a real /dev/fb0
  * is open — that surface is the display, not a file). */

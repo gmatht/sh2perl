@@ -26014,6 +26014,7 @@ fn param_copy_alias(
             // a frame-at-a-time renderer uses so its HUD spans land after
             // the world instead of under the next flush.
             "fb_world" => Some(&['s']),
+            "fb_world_collect" => Some(&[]),
             // frame pacing: one microsecond count, nanosleep in the runtime
             // (the shell's `sleep` forks /bin/sleep and overshoots the slot).
             "fb_sleep_us" => Some(&['l']),
@@ -26033,6 +26034,9 @@ fn param_copy_alias(
             // the static HUD layer: record its fills once, replay them a frame
             "fb_hud_capture" => Some(&['i']),
             "fb_hud_replay" => Some(&[]),
+            // the HUD's own layer: build it before the world read-back, and
+            // fb_present composites it over the world (runtime/fbdev.h)
+            "fb_hud_layer" => Some(&['i']),
             "fb_set_camera_milli" => Some(&['i', 'i', 'i', 'i', 'i']),
             "fb_clear_black" => Some(&[]),
             "fb_present" => Some(&[]),                 // no args
@@ -26053,6 +26057,7 @@ fn param_copy_alias(
             // switches. fx is called with the game's own colours and
             // the aShade the face carries, all as the header declares.
             "fb_texture" => Some(&['i', 's', 's', 's', 'i', 'i', 'i']),
+            "fb_texture_rgba4" => Some(&['i', 's', 's', 's', 's', 'i', 'i']),
             "fb_frag_flags" => Some(&['i', 'i']),      // crt, corrupt
             "fb_frag_view" => Some(&['i', 'i']),       // the canvas the
                                                       // vignette centres on
@@ -26098,6 +26103,7 @@ fn param_copy_alias(
                 | "fb_clear_black"
                 | "fb_blocks"
                 | "fb_world"
+                | "fb_world_collect"
                 | "fb_sleep_us"
                 | "fb_span"
                 | "fb_blend_px"
@@ -26183,6 +26189,11 @@ fn param_copy_alias(
         match name {
             // nonzero = the answer is "yes" -> a yes is a failure
             "fb_window_open" | "fb_window_closed" => format!("(({call}) == 0)"),
+            // 1 = the HUD layer is ACTIVE, 0 = refused. A caller tests
+            // `if fb_hud_layer 1` to learn which, so activation is the
+            // success status and a refusal the failure one — the same
+            // sense as fb_window_open, not the fb_present one.
+            "fb_hud_layer" => format!("(({call}) == 0)"),
             // nonzero = it worked -> status 1 means failure
             "fb_present" => format!("(({call}) - 1)"),
             // 0-on-success primitives: pass the value through

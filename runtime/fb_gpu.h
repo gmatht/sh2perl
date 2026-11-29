@@ -28,6 +28,16 @@ int fb_gpu_try_init(int w, int h);
 /* 1 when the live GPU swapchain path is active and will present without readback. */
 int fb_gpu_active(void);
 
+/* 1 once the host is open for a payload handed over through fb_blocks. This
+ * is the runtime-side equivalent of the compiler's device-site split: a
+ * program that renders its world as an `fb_blocks` payload reaches the GPU
+ * without a transform. Initialises on first use; a refusal stays a refusal. */
+int fb_gpu_blocks_ready(int w, int h);
+
+/* 1 while fb_gpu is building its CPU reference frame by calling fb_blocks,
+ * so fb_blocks' own GPU routing does not recurse. */
+int fb_gpu_replaying(void);
+
 /* Human-readable refusal/fallback reason (stable string), or "" if none. */
 const char *fb_gpu_reason(void);
 
@@ -53,6 +63,22 @@ int fb_gpu_compare(const uint32_t *ref_rgba, int w, int h,
 int fb_gpu_upload_textures(const void *r, const void *g, const void *b,
                            const void *a, const int *off, const int *sz,
                            int slot_count, int total_texels);
+
+/* THE ATLAS THE BLOCKS STAGE SAMPLES. The GPU's fragment stage reads a
+ * sampler2DArray whose LAYER is the cube record's texture slot, and that
+ * image is written only by the host's upload_atlas — never by a draw.
+ * `rgba` is nlayers*size*size*4 RGBA8 bytes, layer == slot, one size for
+ * all layers. Returns 1 when the host took it; 0 means the GPU keeps its
+ * default atlas, which is a 4x4 grey stub (so the GPU path must then be
+ * left off: it would draw flat against a textured CPU frame). */
+int fb_gpu_upload_atlas(const void *rgba, int nlayers, int size);
+
+/* Hand the packed atlas over BEFORE the device exists. The texture table is
+ * filled at load time, while the host only opens on the first blocks draw,
+ * so an upload at pack time would land on G_active == 0 and be lost (it was:
+ * the stage then drew its 4x4 grey default and the gate refused the frame).
+ * Staging keeps the copy; the first submit after host_open uploads it. */
+void fb_gpu_stage_atlas(const void *rgba, int nlayers, int size);
 int fb_gpu_set_uniforms(int crt_on, int corrupt_on, int view_w, int view_h);
 
 /* Log present/readback/compare/fallback counters to SH2_FB_GPU_LOG (file). */
@@ -76,9 +102,38 @@ void fb_gpu_shutdown(void);
  * Both return 1 only when the GPU really did the work. 0 means "the
  * CPU owns this", never a silent success — a dispatch that did not
  * happen is never counted as one.
+ *
+ * ── ONE SUBMIT PER FRAME (the batch) ───────────────────────────────
+ *
+ * The emitted sites are per draw, but the RUNTIME batches them. The
+ * first accepted site in a frame opens it (`bash_o4_fb_gpu_begin_frame`,
+ * resolved by dlsym with the other host symbols); every later site — a
+ * `blocks` draw or a generated stage pair — RECORDS into that frame's
+ * one command buffer, and `_sh_gpu_flush` closes it with exactly one
+ * submit, one fence wait and one readback
+ * (`bash_o4_fb_gpu_end_frame_bgrx`), whatever the number of passes
+ * inside. Before this, each pass submitted and waited on its own fence
+ * and the readback submitted a transient buffer too: three round trips
+ * for a two-pass frame.
+ *
+ * Degrading never changes pixels. A host library without the batch
+ * symbols (all four are required together) takes the per-draw path, and
+ * a frame that cannot be recorded at all is abandoned whole: nothing is
+ * submitted and the queued payloads are replayed through `fb_blocks`,
+ * so the CPU frame is the frame. `SH2_FB_GPU_PROFILE=1` logs the counts
+ * per frame — `profile: frame-batch ops=N submits=1 readbacks=1` on the
+ * batched path, `ops=N submits=N+1` on the per-draw one — which is what
+ * makes the claim above measurable instead of asserted.
  */
 int _sh_gpu_blocks(const char *payload);
 int _sh_gpu_flush(void);
+/* Split flush: submit the GPU frame, do CPU prep, then collect. collect is
+ * a no-op when no frame is pending. This is the overlap point. */
+int _sh_gpu_flush_submit(void);
+int _sh_gpu_flush_collect(void);
+int fb_gpu_frame_pending(void);
+/* fbdev.c: a device frame landed on the surface (satisfies its clear) */
+void fb_world_landed(void);
 
 /* The generated-stage split (C2+C3): the compiler embedded the pair's
  * SPIR-V at build time and emits this call before the flush. The pair

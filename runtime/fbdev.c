@@ -62,6 +62,18 @@ static uint32_t *S_px;           /* 0xAARRGGBB, row-major, len w*h */
  * strict, so an exactly-equal depth keeps the fragment drawn first —
  * the same tie-break VK_COMPARE_OP_LESS gives. */
 static float *S_zb;
+/* set by fb_clear_black when the device owns the frame's pixels: the clear
+ * is skipped and performed later only if the CPU has to rasterize (see
+ * fb_clear_black / fb_blocks / fb_present) */
+static int S_clear_deferred = 0;
+/* A device frame that has LANDED on the surface this frame wrote every pixel,
+ * so the frame's opening clear is redundant: the read-back IS the frame. See
+ * fb_present. Reset when the clear is recorded (the frame's start). */
+static int S_landed = 0;
+void fb_world_landed(void) { S_landed = 1; }
+/* set when S_px IS the window's own image (fbwin_surface): it is not
+ * malloc'd, so it must never be free()d */
+static int S_px_alias = 0;
 static int      S_opened;
 
 /* real-device state (all zero on the RAM path) */
@@ -122,6 +134,9 @@ typedef struct {
 
 static Tex      T_tex[FB_TEX_MAX];
 static int      T_n = 0;
+/* a texture changed since the last atlas upload (see T_atlas_sync) */
+static int      T_dirty = 0;
+static int      T_atlas_failed = 0;
 static int      T_crt = 0, T_corrupt = 0;
 
 /* The texture slot and damage of the cube being drawn RIGHT NOW.
@@ -187,7 +202,127 @@ int fb_texture(int idx, const char *r, const char *g, const char *b,
     t->rgba = rgba;
     t->used = 1;
     if (idx + 1 > T_n) T_n = idx + 1;
+    T_dirty = 1;
     return 0;
+}
+
+/* A FOUR-PLANE UPLOAD: R, G, B and A, each from its own stream.
+ *
+ * fb_texture's rgba form cannot describe this. There the payload is an
+ * RGB image plus a separate coverage stream, so it reads plane 3 as the
+ * texture's alpha and ZEROES the blue — right for the crack overlay,
+ * whose "blue" is coverage, and wrong for anything with a real blue
+ * channel. A label texture is exactly that: an authored blue and a
+ * per-texel alpha. Handing one to fb_texture's rgba form gave ink of
+ * (248,244,255) where (248,244,214) was authored and a plate of
+ * (14,12,120) where (14,12,18) was, i.e. blue replaced by the alpha —
+ * measured off a captured window, one wrong channel per texel. So the
+ * label upload gets its own entry point instead of a reinterpretation
+ * of the other one; fb_texture keeps its chan=4 meaning untouched.
+ */
+int fb_texture_rgba4(int idx, const char *r, const char *g, const char *b,
+                     const char *a, int n, int size) {
+    const char *src[4];
+    int i, c, total;
+    Tex *t;
+    if (idx < 0 || idx >= FB_TEX_MAX || size <= 0 || size > FB_TEX_MAXSZ)
+        return -1;
+    if (n <= 0) return -1;
+    src[0] = r; src[1] = g; src[2] = b; src[3] = a;
+    t = &T_tex[idx];
+    total = n * n;
+    free(t->px);
+    t->px = (uint8_t *)malloc((size_t)total * 4);
+    if (!t->px) { t->used = 0; return -1; }
+    for (i = 0; i < total; i++) {
+        for (c = 0; c < 4; c++) {
+            char *end;
+            long d;
+            const char *q = src[c] ? src[c] : "";
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+            d = strtol(q, &end, 10);
+            if (end == q) d = 0;
+            src[c] = end;              /* this plane's cursor MOVES ON */
+            if (d < 0) d = 0;
+            if (d > 255) d = 255;
+            t->px[i*4 + c] = (uint8_t)d;
+        }
+    }
+    t->size = size;
+    t->rgba = 1;
+    t->used = 1;
+    if (idx + 1 > T_n) T_n = idx + 1;
+    T_dirty = 1;
+    return 0;
+}
+
+/* THE GPU'S ATLAS, packed from the same table the CPU samples.
+ *
+ * fb_blocks reads T_tex directly, but the Vulkan stage samples a
+ * sampler2DArray whose LAYER is the cube record's texture slot, and that
+ * image is written only by the host's upload_atlas. Nothing ever called
+ * it, so the GPU drew every face through its 4x4 grey default while the
+ * CPU had the real texels: the flat world in the native window was the
+ * GPU-authoritative frame, and the block textures loaded, cached and
+ * shaded nothing anyone could see. Feeding the atlas is what makes the
+ * fast path textured.
+ *
+ * Layer == slot, ONE size for all layers. The block textures are 32
+ * texels and the MIME icons 64, so the atlas is 64 and a 32 is upscaled
+ * by an exact nearest multiple — texel (X,Y) of the doubled copy is
+ * texel (X/2,Y/2) of the original, which is the texel NEAREST picks for
+ * any (u,v) anyway, so the upscale cannot change a sampled colour.
+ * Unused layers are left transparent black and never referenced. */
+static void T_atlas_sync(void) {
+    int i, L, S = 0, maxidx = -1, f, x, y;
+    unsigned char *atlas;
+    size_t layer_bytes;
+    if (T_atlas_failed) return;
+    for (i = 0; i < T_n; i++) {
+        if (!T_tex[i].used) continue;
+        if (i > maxidx) maxidx = i;
+        if (T_tex[i].size > S) S = T_tex[i].size;
+    }
+    if (maxidx < 0 || S <= 0) { T_atlas_failed = 1; return; }
+    L = maxidx + 1;
+    layer_bytes = (size_t)S * (size_t)S * 4u;
+    atlas = (unsigned char *)calloc((size_t)L, layer_bytes);
+    if (!atlas) { T_atlas_failed = 1; return; }
+    /* A LAYER WITH NO TEXTURE IS NEUTRAL 128, NOT BLACK. On this side a
+     * face whose slot has no texture is drawn flat (`if (blk)` below: the
+     * tint, no texel), and the stage reaches the same pixel through
+     * `tint * texel / 128` — so 128 is the texel that cancels, exactly as
+     * the host's own default atlas does. Leaving these layers zeroed
+     * turned every untextured block black on the GPU (slot 0 is the
+     * commonest one in the payload) while the CPU drew it in its tint. */
+    for (i = 0; i < L; i++) {
+        unsigned char *d = atlas + (size_t)i * layer_bytes;
+        size_t k;
+        for (k = 0; k < (size_t)S * (size_t)S; k++) {
+            d[k * 4u] = 128; d[k * 4u + 1u] = 128; d[k * 4u + 2u] = 128; d[k * 4u + 3u] = 255;
+        }
+    }
+    for (i = 0; i < L; i++) {
+        const Tex *t = &T_tex[i];
+        unsigned char *dst = atlas + (size_t)i * layer_bytes;
+        if (!t->used || !t->px || t->size <= 0) continue;
+        f = S / t->size;
+        if (f < 1) f = 1;
+        for (y = 0; y < S; y++) {
+            int sy = y / f;
+            if (sy >= t->size) sy = t->size - 1;
+            for (x = 0; x < S; x++) {
+                int sx = x / f;
+                const uint8_t *src;
+                unsigned char *o = dst + ((size_t)y * S + x) * 4u;
+                if (sx >= t->size) sx = t->size - 1;
+                src = t->px + ((size_t)sy * (size_t)t->size + (size_t)sx) * 4u;
+                o[0] = src[0]; o[1] = src[1]; o[2] = src[2]; o[3] = src[3];
+            }
+        }
+    }
+    fb_gpu_stage_atlas(atlas, L, S);
+    free(atlas);
 }
 
 void fb_frag_flags(int crt_on, int corrupt_on) {
@@ -384,18 +519,37 @@ static uint8_t *O_ov;            /* w*h*4, RGBA, alpha meaningful */
 static uint8_t *O_flash;         /* transient overlay, cleared at present */
 static int      O_w, O_h;        /* the layer's size, the surface's */
 static int      O_have;
+static int      O_hud;           /* HUD primitives target O_ov (fb_hud_layer) */
+static int      O_flash_dirty;   /* O_flash was written since the last composite */
+/* THE DIRTY EXTENT IS PER ROW, not one box for the layer. The HUD is a
+ * top strip plus a radar and a gun at the bottom, so its bounding BOX is
+ * almost the whole screen and a box-only composite would read back the
+ * cost this exists to remove (measured: a full 1920x1080 scan is ~1 ms a
+ * present, the actual HUD pixels are ~0.3). A row with no writes has
+ * O_rx1 < O_rx0 and is skipped without touching the layer. */
+static int     *O_rx0;           /* first dirty column per row, S_w = none */
+static int     *O_rx1;           /* last dirty column per row, -1 = none */
 
 static void ov_alloc(int w, int h) {
     size_t n;
+    int y;
     if (O_have && O_w == w && O_h == h) return;
     free(O_ov);
     free(O_flash);
+    free(O_rx0);
+    free(O_rx1);
     n = (size_t)w * (size_t)h;
     O_ov    = (uint8_t *)calloc(n, 4);
     O_flash = (uint8_t *)calloc(n, 4);
+    O_rx0   = (int *)malloc((size_t)h * sizeof *O_rx0);
+    O_rx1   = (int *)malloc((size_t)h * sizeof *O_rx1);
     O_w = w;
     O_h = h;
-    O_have = (O_ov && O_flash);
+    O_have = (O_ov && O_flash && O_rx0 && O_rx1);
+    O_flash_dirty = 0;
+    if (O_have) {
+        for (y = 0; y < h; y++) { O_rx0[y] = w; O_rx1[y] = -1; }
+    }
     /* fb_open RESET THE SURFACE and every overlay went with it. The
      * layer is sized on first use, so a re-open at a different size
      * freed it — which is right — but the suite's re-opens at the SAME
@@ -614,28 +768,53 @@ static void ov_image(uint8_t *layer, double cx, double cy,
 }
 
 /* the overlay layer, composited over the RAM surface at present */
+static int O_payload_dirty;      /* O_ov written by fb_overlay, not the HUD */
+
+/* the window alias's lifetime (defined beside fb_hud_layer, used by the
+ * clear/collect paths above it): wait for the server, then re-read the
+ * buffer, because a present can replace it */
+static void fb_rebind_window(void);
+static void fb_wait_window(void);
+
 static void ov_composite(void) {
     size_t i, n;
+    int x, y;
     if (!O_have) return;
     n = (size_t)S_w * (size_t)S_h;
-    for (i = 0; i < n; i++) {
-        int a = O_ov[i*4+3];
-        if (a == 0) continue;
-        if (a == 255) {
-            S_px[i] = 0xFF000000u | ((uint32_t)O_ov[i*4] << 16)
-                   | ((uint32_t)O_ov[i*4+1] << 8) | (uint32_t)O_ov[i*4+2];
-        } else {
-            uint32_t d = S_px[i] & 0x00FFFFFFu;
-            int ia = 255 - a;
-            int r = (O_ov[i*4]   * a + (int)((d >> 16) & 0xFF) * ia) / 255;
-            int g = (O_ov[i*4+1] * a + (int)((d >>  8) & 0xFF) * ia) / 255;
-            int b = (O_ov[i*4+2] * a + (int)( d        & 0xFF) * ia) / 255;
-            S_px[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    /* Per-row dirty extents (see O_rx0): a row nobody wrote is skipped
+     * entirely, so the composite costs the HUD's own pixels rather than
+     * the surface. The payload API (fb_overlay) does not track extents,
+     * so once it has been used the whole layer is scanned instead —
+     * correctness first, and nothing in this game takes that path. */
+    for (y = 0; y < S_h; y++) {
+        int xlo = O_payload_dirty ? 0 : O_rx0[y];
+        int xhi = O_payload_dirty ? S_w - 1 : O_rx1[y];
+        size_t row = (size_t)y * (size_t)S_w;
+        for (x = xlo; x <= xhi; x++) {
+            int a;
+            i = row + (size_t)x;
+            a = O_ov[i*4+3];
+            if (a == 0) continue;
+            if (a == 255) {
+                S_px[i] = 0xFF000000u | ((uint32_t)O_ov[i*4] << 16)
+                       | ((uint32_t)O_ov[i*4+1] << 8) | (uint32_t)O_ov[i*4+2];
+            } else {
+                uint32_t d = S_px[i] & 0x00FFFFFFu;
+                int ia = 255 - a;
+                int r = (O_ov[i*4]   * a + (int)((d >> 16) & 0xFF) * ia) / 255;
+                int g = (O_ov[i*4+1] * a + (int)((d >>  8) & 0xFF) * ia) / 255;
+                int b = (O_ov[i*4+2] * a + (int)( d        & 0xFF) * ia) / 255;
+                S_px[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            }
         }
+        O_rx0[y] = S_w;
+        O_rx1[y] = -1;
     }
+    O_payload_dirty = 0;
     /* the flash layer goes over the persistent one and is GONE after
      * this: the game writes it only while the muzzle is lit and simply
      * stops, so a stale flash would hang on a static scene. */
+    if (!O_flash_dirty) return;
     for (i = 0; i < n; i++) {
         int a = O_flash[i*4+3];
         if (a == 0) continue;
@@ -652,6 +831,7 @@ static void ov_composite(void) {
         }
         O_flash[i*4+3] = 0;
     }
+    O_flash_dirty = 0;
 }
 
 /* ── the payload parsers ─────────────────────────────────────────── */
@@ -675,6 +855,7 @@ static void ov_apply(int which, const char *payload) {
     if (!O_have) return;
     layer = which ? O_flash : O_ov;
     if (!layer) return;
+    if (which) O_flash_dirty = 1; else O_payload_dirty = 1;
     for (;;) {
         double v[10];
         int n = 0;
@@ -959,8 +1140,9 @@ int fb_open(int w, int h) {
      * bounds. (A one-frame-per-process renderer never hits this; a
      * test suite that opens 64x48 then 320x240 hits it immediately.) */
     if (S_px && (S_w != w || S_h != h)) {
-        free(S_px);
+        if (!S_px_alias) free(S_px);   /* an aliased surface is the window's */
         S_px = 0;
+        S_px_alias = 0;
         free(S_zb);
         S_zb = 0;
         S_opened = 0;
@@ -1610,6 +1792,13 @@ static void draw_cube(double ox, double oy, double oz,
 void fb_blocks(const char *payload) {
     const char *p = payload;
     if (!p || !S_px) return;
+    /* The CPU is about to own the surface: honour a clear the device path
+     * deferred (see fb_clear_black). Both the refusal fallback and the
+     * reference replay land here, so this is the one place that needs it. */
+    if (S_clear_deferred) {
+        S_clear_deferred = 0;
+        fb_clear(0xFF000000u);
+    }
     for (;;) {
         double v[11];
         int n = 0;
@@ -1725,6 +1914,10 @@ void fb_world(const char *payload) {
      * fb_blocks, hence the replay guard: without it, pinning
      * SH2_FB_GPU=1 would recurse until the stack ran out.
      */
+    if (T_dirty) {
+        T_dirty = 0;
+        T_atlas_sync();     /* before the first textured submit */
+    }
     if (!fb_gpu_replaying()) {
         if (fb_gpu_blocks_ready(S_w, S_h)) {
             /* _sh_gpu_blocks returns NON-ZERO when it recorded the payload on
@@ -1740,12 +1933,14 @@ void fb_world(const char *payload) {
             double p0 = prof ? prof_now_us() : 0.0, p1 = 0.0;
             if (_sh_gpu_blocks(payload)) {
                 if (prof) p1 = prof_now_us();
-                _sh_gpu_flush();
+                /* Submit only: CPU prep for the next frame can overlap with GPU
+                 * execution. fb_world_collect() (or fb_present) completes it. */
+                _sh_gpu_flush_submit();
                 if (prof) {
                     P_rec_us += (long)(p1 - p0);
                     P_fl_us += (long)(prof_now_us() - p1);
                     if (++P_n % 100 == 0) {
-                        fprintf(stderr, "fb_prof n=%d rec=%.2fms flush=%.2fms\n",
+                        fprintf(stderr, "fb_prof n=%d rec=%.2fms submit=%.2fms\n",
                                 P_n, P_rec_us / 100 / 1000.0, P_fl_us / 100 / 1000.0);
                         P_rec_us = 0; P_fl_us = 0;
                     }
@@ -1763,7 +1958,52 @@ void fb_world(const char *payload) {
     fb_blocks(payload);
 }
 
-void fb_clear_black(void) { fb_clear(0xFF000000u); }
+void fb_world_collect(void) {
+    fb_wait_window();
+    if (!fb_gpu_frame_pending()) return;
+    _sh_gpu_flush_collect();
+    /* THE DEFERRED CLEAR IS SATISFIED BY A LANDED FRAME. fb_clear_black
+     * records the frame's opening clear instead of performing it, because
+     * the device's read-back writes every pixel and would overwrite it
+     * anyway. But the flag was only ever retired by a present that found
+     * NO pending frame, and a present with a pending frame leaves it set —
+     * so the NEXT present of the same frame (the one after the HUD) saw
+     * "no pending frame + clear deferred" and cleared the surface the
+     * read-back had just written. Measured at 320x240 and 1920x1080 on the
+     * GPU path: frame 1 showed the world, frames 2.. showed HUD and gun
+     * over black (composed dump mean 9.0 vs the CPU arm's 40.0 at the same
+     * frame). The device frame — or the CPU replay that stands in for a
+     * refused one — has already written the surface, so the pending clear
+     * is done with. */
+    S_clear_deferred = 0;
+}
+
+/* THE BLOCKS-MODE CLEAR IS DEAD WORK, and at 1920x1080 it is the single
+ * biggest item in the frame (measured: 8.97ms of 21ms — 8.3MB of pixels
+ * plus the 33MB CPU depth buffer, every frame). render_frame starts with
+ * rb_clear, which lands here. When the device owns the payload its
+ * read-back writes EVERY pixel (the colour attachment is cleared to black
+ * and copied whole), so both writes are overwritten before anything reads
+ * them. The depth buffer is only ever read by the CPU rasterizer
+ * (fb_blocks), which is the refusal fallback.
+ *
+ * So in that case the clear is recorded, not performed: fb_blocks does a
+ * real one if the CPU ever has to rasterize a frame, and fb_present does
+ * one for a frame that never reached the device (an empty payload). Any
+ * other caller (pixels mode, a resize, a replay already in progress) gets
+ * the immediate clear it has always had. */
+void fb_clear_black(void) {
+    /* A real clear writes the surface, so the segment has to be free
+     * BEFORE the decision below, not only before the present. */
+    fb_wait_window();
+    if (!fb_gpu_replaying() && fb_gpu_blocks_ready(S_w, S_h)) {
+        S_clear_deferred = 1;
+        S_landed = 0;
+        return;
+    }
+    S_clear_deferred = 0;
+    fb_clear(0xFF000000u);
+}
 
 /* FRAME PACING WITHOUT A FORK. The loop used to pace itself with the
  * shell's `sleep 0.013`, which fork+execs /bin/sleep: measured on this
@@ -1797,6 +2037,21 @@ void fb_span(int y, int x0, int n, int r, int g, int b) {
     if (g < 0) g = 0; if (g > 255) g = 255;
     if (b < 0) b = 0; if (b > 255) b = 255;
     rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    if (O_hud && O_ov) {
+        /* The HUD layer (fb_hud_layer): an opaque run stores colour and
+         * alpha 255, to be composited over the world at present. Drawing
+         * into the LAYER instead of the surface is what lets the HUD be
+         * built before the world read-back lands — the two then share one
+         * frame budget instead of adding up. */
+        uint8_t *row = O_ov + (size_t)y * (size_t)S_w * 4u;
+        for (k = 0; k < n; k++) {
+            uint8_t *p = row + (size_t)(x0 + k) * 4u;
+            p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b; p[3] = 255;
+        }
+        if (x0 < O_rx0[y]) O_rx0[y] = x0;
+        if (x0 + n - 1 > O_rx1[y]) O_rx1[y] = x0 + n - 1;
+        return;
+    }
     if (!S_fb_map) {
         /* No device mapping: the run is a plain store into the RAM surface,
          * with no per-pixel bounds check and no device branch. This is the
@@ -1904,6 +2159,22 @@ void fb_blend_px(int x, int y, int r, int g, int b, int a) {
     if (r < 0) r = 0; if (r > 255) r = 255;
     if (g < 0) g = 0; if (g > 255) g = 255;
     if (b < 0) b = 0; if (b > 255) b = 255;
+    if (O_hud && O_ov) {
+        /* And into the HUD layer: the SAME source-over arithmetic, against
+         * the layer rather than the surface, so whatever the HUD blends
+         * into itself accumulates exactly as it would have on the surface
+         * and lands over the world at present (see fb_hud_layer). */
+        uint8_t *p = O_ov + ((size_t)y * (size_t)S_w + (size_t)x) * 4u;
+        int la = (int)p[3];
+        int lia = 255 - a;
+        p[0] = (uint8_t)((r * a + (int)p[0] * lia) / 255);
+        p[1] = (uint8_t)((g * a + (int)p[1] * lia) / 255);
+        p[2] = (uint8_t)((b * a + (int)p[2] * lia) / 255);
+        p[3] = (uint8_t)(a + la * lia / 255);
+        if (x < O_rx0[y]) O_rx0[y] = x;
+        if (x > O_rx1[y]) O_rx1[y] = x;
+        return;
+    }
     if (a >= 255) {
         /* Opaque is the common case inside a glyph cell and for every flat
          * quad colour: source-over with a=255 is exactly the source pixel
@@ -2073,6 +2344,107 @@ int fb_window_closed(void) {
     return fbwin_quit_p();
 }
 
+/* WHERE THE SURFACE IS NOW — and the alias is re-checked, never assumed.
+ *
+ * fbwin_surface() is the buffer the server reads, and the alias makes it
+ * the game's own surface. That buffer can be REPLACED under us: fbwin's
+ * MIT-SHM fallback (x_shm_settle) detaches and shmdt's the segment and
+ * allocates a plain XImage, and a closing window drops it altogether. A
+ * stale alias is then a write into unmapped memory, so the compare runs
+ * after every present and before every frame that draws into it, not once
+ * at open. When the window's buffer is gone, the surface is taken back
+ * into RAM: losing the frame is the honest outcome, faulting is not. */
+static void fb_rebind_window(void) {
+    int ww = 0, hh = 0;
+    const uint32_t *win_px;
+    if (S_fb_map || !S_px) return;
+    win_px = fbwin_surface(&ww, &hh);
+    if (win_px && ww == S_w && hh == S_h) {
+        if ((const uint32_t *)S_px != win_px) {
+            if (!S_px_alias) free(S_px);   /* an aliased surface is the window's */
+            S_px = (uint32_t *)win_px;
+            S_px_alias = 1;
+        }
+        return;
+    }
+    if (!S_px_alias) return;
+    {
+        uint32_t *ram = (uint32_t *)calloc((size_t)S_w * (size_t)S_h, sizeof(uint32_t));
+        if (ram) {
+            S_px = ram;
+            S_px_alias = 0;
+        } else {
+            fprintf(stderr, "fbdev: window surface lost and no RAM buffer; the alias is stale\n");
+        }
+    }
+}
+
+/* THE START-OF-FRAME HALF OF THE PRESENT.
+ *
+ * fbwin_present waits for the server to finish with the segment before IT
+ * packs. With the alias the pack no longer exists — the game writes the
+ * segment during its own frame — so that wait would run AFTER the overwrite
+ * it exists to prevent, and a busy server would hand back a torn picture.
+ * The wait therefore moves to wherever a frame first touches the surface. */
+static void fb_wait_window(void) {
+    if (S_fb_map || !S_px || !S_px_alias) return;
+    fbwin_wait_idle();
+    fb_rebind_window();
+}
+
+int fb_hud_layer(int on) {
+    int y;
+    if (!on) { O_hud = 0; return 0; }
+    /* A REAL DEVICE ADOPTS THE SURFACE: its HUD must reach the mapped
+     * device, and a layer composites only into the RAM mirror that nothing
+     * syncs after the fact (fb_sync_device runs at read-back time, before
+     * this layer is composited). Refusing here is what makes the caller
+     * collect the world FIRST and draw the HUD straight onto the surface —
+     * the same rule the pixels path has always followed. */
+    if (S_fb_map) { O_hud = 0; return 0; }
+    ov_alloc(S_w, S_h);
+    if (!O_have) { O_hud = 0; return 0; }
+    /* A CLEAN LAYER EVERY FRAME, deliberately: the HUD is drawn in full
+     * each presented frame anyway, so erasing the previous one is the only
+     * way a moving label or a shrinking bar cannot leave its old pixels
+     * behind. It is also the flag's whole purpose — the draw lands here
+     * BEFORE the world read-back (which is where the frame time is spent
+     * waiting), so the HUD costs the frame's slack rather than its
+     * critical path, and fb_present composes the two. */
+    /* ...but only the pixels the previous frame actually wrote. A full
+     * 8.3MB memset at 1920x1080 measured 3ms/frame (hudb) and most of it
+     * erased bytes that were already zero: the extent list IS the set of
+     * dirty pixels, so clearing those spans is the same layer for a
+     * fraction of the traffic. A row nobody drew on has O_rx1 < O_rx0 and
+     * is skipped. O_payload_dirty means fb_overlay filled whole rows
+     * without recording extents, and only that rare path still clears the
+     * whole layer. */
+    {
+        static int span_clear = -1;
+        if (span_clear < 0) {
+            const char *e = getenv("SH2_FB_HUD_FULLCLEAR");
+            span_clear = (e && *e && *e != '0') ? 0 : 1;
+        }
+        if (!span_clear) O_payload_dirty = 1;
+    }
+    if (O_payload_dirty) {
+        memset(O_ov, 0, (size_t)S_w * (size_t)S_h * 4u);
+        for (y = 0; y < S_h; y++) { O_rx0[y] = S_w; O_rx1[y] = -1; }
+    } else {
+        for (y = 0; y < S_h; y++) {
+            int x0 = O_rx0[y], x1 = O_rx1[y];
+            if (x1 >= x0)
+                memset(O_ov + ((size_t)y * (size_t)S_w + (size_t)x0) * 4u, 0,
+                       (size_t)(x1 - x0 + 1) * 4u);
+            O_rx0[y] = S_w;
+            O_rx1[y] = -1;
+        }
+    }
+    O_payload_dirty = 0;
+    O_hud = 1;
+    return 1;
+}
+
 int fb_present(void) {
     /* THE FRAME LEAVES THE DEVICE HERE, or nowhere at all.
      *
@@ -2091,6 +2463,21 @@ int fb_present(void) {
      *
      * Returns 1 when a blit happened, so a caller can tell a drawn
      * frame from an undrawn one without keeping its own state. */
+    /* A frame that never reached the device (no world payload this turn)
+     * never overwrote the surface, so the deferred clear has to happen
+     * here — before the HUD composites over it. */
+    /* THE FRAME WRITES THE SEGMENT NOW, not the present (see
+     * fb_wait_window): wait for the server to finish with it first, and
+     * re-read the alias, which fbwin may have replaced at the last
+     * present. A real /dev/fb0 mapping is left alone: there the RAM
+     * mirror is what the device is synced from. */
+    fb_wait_window();
+    if (!fb_gpu_frame_pending() && S_clear_deferred && !S_landed) {
+        S_clear_deferred = 0;
+        fb_clear(0xFF000000u);
+    }
+    /* Collect any async GPU world frame before compositing HUD/presenting. */
+    fb_world_collect();
     if (S_px) {
         /* THE OVERLAY IS COMPOSITED HERE, and here rather than at the
          * end of every draw call because it is a SEPARATE surface: the
@@ -2106,6 +2493,11 @@ int fb_present(void) {
             ov_composite();
             if (prof) p1 = prof_now_us();
             fbwin_present(S_px, S_w, S_h);
+            /* A present can replace the buffer under the alias (its shm
+             * fallback) or lose the window: follow it NOW, so the next
+             * frame draws where the server reads instead of into the
+             * segment this present just detached. */
+            fb_rebind_window();
             if (prof) {
                 p2 = prof_now_us();
                 fprintf(stderr, "present_prof comp=%.2fms blit=%.2fms\n",

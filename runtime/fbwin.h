@@ -80,6 +80,21 @@ int  fbwin_open(int w, int h);
  * is the thing that sizes the window. */
 int  fbwin_present(const uint32_t *argb, int w, int h);
 
+/* The window's own pixel buffer (SHM or the XImage's), so a caller can
+ * draw the frame where the server will read it and skip the present copy.
+ * NULL before the window exists, and a NEW pointer after a present that
+ * had to abandon the shm fast path — a caller aliasing its surface onto
+ * this must re-read it after every present. */
+const uint32_t *fbwin_surface(int *w, int *h);
+
+/* Wait until the server is done reading the buffer this window last
+ * presented, so a caller that draws straight into fbwin_surface() may
+ * overwrite it. Idempotent (one XPending when nothing is in flight) and a
+ * no-op without X or without the shm fast path. fbwin_present() still waits
+ * for its own pack; this is for the aliased case, where the overwrite
+ * happens during the frame instead of inside the present. */
+void fbwin_wait_idle(void);
+
 /* One non-blocking X event, translated to the game's own key name
  * (w/a/s/d/q/e/r/./...) through the SERVER's own keycode->character
  * table, so the keys follow the keyboard's layout. Returns 1 when a key

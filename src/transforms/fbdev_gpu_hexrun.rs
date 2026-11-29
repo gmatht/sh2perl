@@ -65,7 +65,7 @@
 //! `SH2_NO_GPU_ROWS=1` disables the lift without a rebuild (the A/B switch,
 //! the `SH2_NO_SPLICE` precedent); off, the call site is untouched.
 
-use crate::ir::{ArithAst, AssignTarget, InterpPart, IrExpr, IrStmt, StrStyle};
+use crate::ir::{ArithAst, AssignTarget, InterpPart, IrExpr, IrStmt};
 use crate::shir_nodes::RepeatStr;
 
 /// The one A/B kill switch (transform + cache key read the same predicate).

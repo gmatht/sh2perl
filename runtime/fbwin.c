@@ -13,6 +13,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <unistd.h>   /* getpid, for _NET_WM_PID */
+
+/* MIT-SHM is the FAST PATH for a local display: the frame is handed to the
+ * server as a shared-memory segment instead of being copied through the X
+ * connection, which at 720p is 3.7 MB of memcpy per frame. It is optional
+ * all the way down — no libXext, no SHM IPC, a remote display, a refused
+ * attach and FBWIN_SHM=0 all fall back to XPutImage — so the IPC headers
+ * are only required where they exist. */
+#if defined(__unix__) || defined(__APPLE__)
+#  include <sys/ipc.h>
+#  include <sys/shm.h>
+#  define FBWIN_HAVE_SHM 1
+#endif
 
 /* ── the Xlib entry points, declared not included ───────────────────
  *
@@ -142,6 +155,7 @@ typedef char FbwinEventSizeCheck[(sizeof(FbwinEvent) >= 192) ? 1 : -1];
 #define FBWIN_FOCUS_OUT   10
 #define FBWIN_CONFIGURE   22
 #define FBWIN_CLIENT_MSG  33
+#define FBWIN_DESTROY     17
 
 /* The XImage struct's PUBLIC HEAD — the ABI-frozen prefix every Xlib
  * program reads. Only these fields are touched. The image returned by
@@ -198,6 +212,21 @@ struct XSetWindowAttributesPublic {
     XID           cursor;
 };
 
+/* XShmSegmentInfo, declared not included — the same rule as the two
+ * structs above, and with the same failure mode if it is wrong: the field
+ * the server reads the segment from would sit at the wrong offset, the
+ * attach would "succeed", and every frame would be garbage or a BadAccess.
+ * (A wrong offset cannot hide: the server reads the segment address out of
+ * this struct, so a mis-laid-out one either errors at attach or blits from
+ * the wrong memory, and /tmp's fbwin-shmcheck compares the window's pixels
+ * against the frame the device was handed, at 720p, through the server.) */
+struct XShmSegmentInfoPublic {
+    unsigned long shmseg;    /* ShmSeg: the SERVER's handle, filled by XShmAttach */
+    int           shmid;     /* the client's IPC id */
+    char         *shmaddr;   /* the mapping, in this process */
+    int           readOnly;  /* Bool */
+};
+
 struct XImagePublic {
     int           width, height;
     int           xoffset;
@@ -229,7 +258,19 @@ struct FbwinApi {
                               unsigned int, unsigned int, int, unsigned int,
                               XVisual, unsigned long, void *);
     int      (*XStoreName)(XDisplay, XID, const char *);
+    /* properties, for the ones a window manager reads before it will
+     * treat a window as a normal, decorated, focusable application:
+     * WM_CLASS, WM_NORMAL_HINTS, WM_HINTS, _NET_WM_WINDOW_TYPE and
+     * _NET_WM_PID. Set with XChangeProperty rather than XSetClassHint /
+     * XSetWMNormalHints / XSetWMHints so the struct layouts Xlib would
+     * need stay out of this build entirely — the same rule as the two
+     * declared structs below. */
+    int      (*XChangeProperty)(XDisplay, XID, unsigned long, unsigned long,
+                                int, int, const unsigned char *, int);
     int      (*XMapWindow)(XDisplay, XID);
+    int      (*XMoveWindow)(XDisplay, XID, int, int);
+    int      (*XDisplayWidth)(XDisplay, int);
+    int      (*XDisplayHeight)(XDisplay, int);
     int      (*XUnmapWindow)(XDisplay, XID);
     int      (*XDestroyWindow)(XDisplay, XID);
     int      (*XSelectInput)(XDisplay, XID, long);
@@ -263,6 +304,24 @@ struct FbwinApi {
     KeySym  (*XLookupKeysym)(XKeyEvent *, int);
 };
 
+/* The MIT-SHM entry points live in libXext, NOT libX11, so they are a
+ * SECOND optional dlopen: a box can have a working X display and no
+ * libXext at all, and that is a fallback to XPutImage, not a failure.
+ * Every one of these is nullable and the group is used only when all six
+ * resolved — a half-resolved set is how a "fast path" turns into a null
+ * call at the first present. */
+struct FbwinShmApi {
+    int    (*XShmQueryExtension)(XDisplay);
+    XImage (*XShmCreateImage)(XDisplay, XVisual, unsigned int, int, char *,
+                              struct XShmSegmentInfoPublic *, unsigned int,
+                              unsigned int);
+    int    (*XShmAttach)(XDisplay, struct XShmSegmentInfoPublic *);
+    int    (*XShmDetach)(XDisplay, struct XShmSegmentInfoPublic *);
+    int    (*XShmPutImage)(XDisplay, XID, XGC, XImage, int, int, int, int,
+                           unsigned int, unsigned int, int);
+    int    (*XShmGetEventBase)(XDisplay);
+};
+
 /* ── state ────────────────────────────────────────────────────────── */
 static struct FbwinApi X;
 static void          *X_lib;
@@ -285,6 +344,21 @@ static int            X_stride;
 static int            X_bpp;           /* bits per pixel: 32 or 16 */
 static int            X_msb;           /* MSBFirst data byte order */
 static int            X_rsh, X_gsh, X_bsh;
+
+/* MIT-SHM state. X_shm_on says THIS image's pixels are the shared segment
+ * (so X_data is shmaddr, and X_data_owned is 0). X_shm_inflight says the
+ * server may still be reading that segment, which is the one thing that
+ * makes a single-buffer SHM present unsafe without bookkeeping: the next
+ * frame's pack would overwrite pixels the server has not finished
+ * blitting, and the symptom is a torn frame, not an error. */
+static struct FbwinShmApi            S;
+static void                         *Xext_lib;
+static int                           S_tried;
+static int                           S_ok;
+static int                           X_shm_on;
+static int                           X_shm_ev;       /* ShmCompletion base */
+static int                           X_shm_inflight;
+static struct XShmSegmentInfoPublic  X_shm;
 
 /* ── dlopen ─────────────────────────────────────────────────────────
  *
@@ -334,7 +408,11 @@ static int x_resolve(void) {
     XGET(XCreateSimpleWindow, "XCreateSimpleWindow");
     XGET(XCreateWindow,       "XCreateWindow");
     XGET(XStoreName,          "XStoreName");
+    XGET(XChangeProperty,     "XChangeProperty");
     XGET(XMapWindow,          "XMapWindow");
+    XGET(XMoveWindow,         "XMoveWindow");
+    XGET(XDisplayWidth,       "XDisplayWidth");
+    XGET(XDisplayHeight,      "XDisplayHeight");
     XGET(XUnmapWindow,        "XUnmapWindow");
     XGET(XDestroyWindow,      "XDestroyWindow");
     XGET(XSelectInput,        "XSelectInput");
@@ -354,6 +432,36 @@ static int x_resolve(void) {
     return 1;
 }
 #undef XGET
+
+/* libXext, resolved once and all-or-nothing. FBWIN_SHM=0 turns the fast
+ * path off outright, which is how the fallback is exercised on a box that
+ * HAS the extension: same binary, same scene, one variable. */
+static int shm_resolve(void) {
+    const char *off;
+    if (S_tried) return S_ok;
+    S_tried = 1;
+    off = getenv("FBWIN_SHM");
+    if (off && off[0] == '0') return 0;
+#ifdef FBWIN_HAVE_SHM
+    {
+        const char *ov = getenv("FBWIN_XEXT");
+        if (ov && *ov) Xext_lib = dlopen(ov, RTLD_LAZY | RTLD_LOCAL);
+        else           Xext_lib = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (!Xext_lib && !(ov && *ov))
+            Xext_lib = dlopen("libXext.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!Xext_lib) return 0;
+    }
+    *(void **)(&S.XShmQueryExtension) = dlsym(Xext_lib, "XShmQueryExtension");
+    *(void **)(&S.XShmCreateImage)    = dlsym(Xext_lib, "XShmCreateImage");
+    *(void **)(&S.XShmAttach)         = dlsym(Xext_lib, "XShmAttach");
+    *(void **)(&S.XShmDetach)         = dlsym(Xext_lib, "XShmDetach");
+    *(void **)(&S.XShmPutImage)       = dlsym(Xext_lib, "XShmPutImage");
+    *(void **)(&S.XShmGetEventBase)   = dlsym(Xext_lib, "XShmGetEventBase");
+    S_ok = S.XShmQueryExtension && S.XShmCreateImage && S.XShmAttach &&
+           S.XShmDetach && S.XShmPutImage && S.XShmGetEventBase;
+#endif
+    return S_ok;
+}
 
 /* ── X error handling ───────────────────────────────────────────────
  *
@@ -392,15 +500,12 @@ static int mask_shift(unsigned long m) {
 
 /* ── the image ────────────────────────────────────────────────────── */
 
-static int x_make_image(int w, int h) {
-    int depth = X.XDefaultDepth(X_dpy, X_screen);
-    struct XImagePublic *im;
-    X_img = X.XCreateImage(X_dpy, X.XDefaultVisual(X_dpy, X_screen),
-                           (unsigned int)depth, 2 /* XYBitmap */, 0,
-                           (char *)0, (unsigned int)w, (unsigned int)h,
-                           32, 0);
-    if (!X_img) return 0;
-    im = (struct XImagePublic *)X_img;
+/* The layout is the IMAGE's answer, never an assumption about w*4: the
+ * stride, the pixel width, the byte order and the three channel masks all
+ * come out of the XImage, and the pack in fbwin_present is written against
+ * them. Shared by the plain and the shm image so the two cannot drift. */
+static void x_image_layout(void) {
+    struct XImagePublic *im = (struct XImagePublic *)X_img;
     X_data   = (unsigned char *)im->data;
     X_stride = im->bytes_per_line;
     X_bpp    = im->bits_per_pixel;
@@ -408,6 +513,18 @@ static int x_make_image(int w, int h) {
     X_rsh    = mask_shift(im->red_mask);
     X_gsh    = mask_shift(im->green_mask);
     X_bsh    = mask_shift(im->blue_mask);
+}
+
+static int x_make_image(int w, int h) {
+    int depth = X.XDefaultDepth(X_dpy, X_screen);
+    struct XImagePublic *im;
+    X_img = X.XCreateImage(X_dpy, X.XDefaultVisual(X_dpy, X_screen),
+                           (unsigned int)depth, 2 /* ZPixmap */, 0,
+                           (char *)0, (unsigned int)w, (unsigned int)h,
+                           32, 0);
+    if (!X_img) return 0;
+    x_image_layout();
+    im = (struct XImagePublic *)X_img;
 
     /* THE DATA BUFFER IS OURS TO ALLOCATE, and this is the one Xlib
      * behaviour that costs an afternoon if it is assumed rather than
@@ -457,6 +574,128 @@ static int x_make_image(int w, int h) {
     return 1;
 }
 
+/* ── MIT-SHM: the local fast path ───────────────────────────────────
+ *
+ * XPutImage is a REQUEST THAT CARRIES THE PIXELS: 1280x720 of them is 3.7 MB
+ * copied into the connection on every present, which is measured as ~2.2 ms
+ * of the frame at that size. XShmPutImage sends fifty-odd bytes and lets
+ * the server read the same memory the client just packed into — the copy
+ * disappears, and what is left is Xlib's pack (a row memcpy when the visual
+ * matches the surface) plus the flush.
+ *
+ * TWO THINGS MAKE IT CORRECT RATHER THAN MERELY FAST, and both are about
+ * the segment being shared:
+ *
+ *   1. The ATTACH is a request. The server has not mapped the segment when
+ *      the following PutImage arrives unless the client waits for it to be
+ *      processed, so the attach is XSync'd and a refusal (remote server,
+ *      SELinux, an XShm-less build) is caught as an X error and falls back
+ *      to XPutImage instead of drawing garbage for the rest of the run.
+ *
+ *   2. The PUTIMAGE is asynchronous, so the NEXT frame's pack would overwrite
+ *      pixels the server is still blitting — a torn frame, which no error
+ *      reports. Each put asks for a ShmCompletion event, and the next pack
+ *      waits for it (normally already delivered: a frame of drawing happens
+ *      between two presents). If the completion never arrives — the window
+ *      died under the blit — the fast path is abandoned for XPutImage, so
+ *      the failure mode is a slower frame, never a wrong one.
+ *
+ * THE SEGMENT IS MARKED FOR DELETION IMMEDIATELY after both ends attach, so
+ * it lives exactly as long as they do and a crash leaves nothing behind.
+ * ------------------------------------------------------------------ */
+
+/* Drop the shm image and give X_data back to nobody: the caller either
+ * makes a plain image next (the fallback) or is closing. */
+static void x_shm_release(void) {
+    if (X_shm_on && X_dpy) {
+        S.XShmDetach(X_dpy, &X_shm);
+        X.XSync(X_dpy, 0);
+        if (X_shm.shmaddr) { shmdt(X_shm.shmaddr); X_shm.shmaddr = 0; }
+        X_shm_on = 0;
+    } else if (X_shm.shmaddr) {
+        /* attach failed after the mapping: the mapping is still ours */
+        shmdt(X_shm.shmaddr);
+        X_shm.shmaddr = 0;
+    }
+    X_shm_inflight = 0;
+    X_shm_ev = 0;
+    if (X_img) { X.XFree(X_img); X_img = 0; }
+    X_data = 0;
+    X_data_owned = 0;
+}
+
+static int x_make_shm_image(int w, int h) {
+#ifdef FBWIN_HAVE_SHM
+    int depth;
+    size_t need;
+    struct XImagePublic *im;
+    int err0;
+
+    if (!shm_resolve()) return 0;
+    if (!S.XShmQueryExtension(X_dpy)) return 0;   /* remote or XShm-less */
+    depth = X.XDefaultDepth(X_dpy, X_screen);
+
+    /* The stride is Xlib's to choose, so the segment is sized for the widest
+     * packed 32-bit row and the REAL stride is checked before anything is
+     * sent: a 16-bit visual fits with room to spare, and a layout that did
+     * not fit would be abandoned here rather than presenting sheared. */
+    need = (size_t)w * 4u * (size_t)h;
+    if (need == 0) return 0;
+    memset(&X_shm, 0, sizeof X_shm);
+    X_shm.shmid = shmget(IPC_PRIVATE, need, IPC_CREAT | 0600);
+    if (X_shm.shmid < 0) return 0;
+    X_shm.shmaddr = (char *)shmat(X_shm.shmid, 0, 0);
+    if (!X_shm.shmaddr || X_shm.shmaddr == (char *)-1) {
+        X_shm.shmaddr = 0;
+        shmctl(X_shm.shmid, IPC_RMID, 0);
+        return 0;
+    }
+
+    X_img = S.XShmCreateImage(X_dpy, X.XDefaultVisual(X_dpy, X_screen),
+                              (unsigned int)depth, 2 /* ZPixmap */,
+                              X_shm.shmaddr, &X_shm,
+                              (unsigned int)w, (unsigned int)h);
+    if (!X_img) { x_shm_release(); shmctl(X_shm.shmid, IPC_RMID, 0); return 0; }
+    im = (struct XImagePublic *)X_img;
+    if (im->bytes_per_line <= 0 ||
+        (size_t)im->bytes_per_line * (size_t)h > need) {
+        fprintf(stderr, "fbwin: shm image stride %d does not fit %zu bytes\n",
+                im->bytes_per_line, need);
+        x_shm_release();
+        shmctl(X_shm.shmid, IPC_RMID, 0);
+        return 0;
+    }
+
+    err0 = X_err_count;
+    if (!S.XShmAttach(X_dpy, &X_shm)) {
+        x_shm_release();
+        shmctl(X_shm.shmid, IPC_RMID, 0);
+        return 0;
+    }
+    X.XSync(X_dpy, 0);
+    if (X_err_count != err0) {
+        /* the server refused the segment (BadAccess on a remote display is
+         * the common one): detach, drop it, and blit with XPutImage */
+        S.XShmDetach(X_dpy, &X_shm);
+        X.XSync(X_dpy, 0);
+        x_shm_release();
+        shmctl(X_shm.shmid, IPC_RMID, 0);
+        return 0;
+    }
+    shmctl(X_shm.shmid, IPC_RMID, 0);
+
+    X_shm_ev = S.XShmGetEventBase(X_dpy);
+    X_shm_on = 1;
+    X_shm_inflight = 0;
+    X_data_owned = 0;    /* shmaddr is unmapped by shmdt, not free() */
+    x_image_layout();
+    return 1;
+#else
+    (void)w; (void)h;
+    return 0;
+#endif
+}
+
 /* ── event draining ───────────────────────────────────────────────── */
 
 /* Consume every pending event. Returns a game key name if one arrived
@@ -469,65 +708,263 @@ static int x_make_image(int w, int h) {
  * carries the character. Reading one event and returning would hand the
  * game half a keystroke and desynchronise the stream, which is how
  * input "sometimes" does nothing. */
+/* ── the key queue ─────────────────────────────────────────────────────
+ *
+ * KEYSPRESSES ARE QUEUED, NOT KEPT-OR-DROPPED. Presenting drains the
+ * event queue (Expose, Configure, ShmCompletion and keys all arrive
+ * interleaved), and the old dispatcher kept the FIRST key of a drain and
+ * silently lost every later one — so a key that arrived during a present
+ * or between two polls disappeared, and a fast typist lost all but one
+ * key per frame. The queue is the fix: every KeyPress is pushed here, and
+ * fbwin_key pops one. A present that drains the queue therefore moves
+ * keys into this queue instead of onto the floor.
+ *
+ * 64 entries of 8 bytes: the longest name the game's vocabulary uses is
+ * "space" (5) plus NUL, and 64 keys is far more than one frame's worth of
+ * typing. A full queue drops the NEWEST key and counts it, because
+ * replaying a stale key after the user stopped typing is worse than a
+ * keystroke the human can repeat. */
+#define XKQ_DEPTH 64
+#define XKQ_LEN   8
+static char          X_kq[XKQ_DEPTH][XKQ_LEN];
+static int           X_kq_head, X_kq_tail;
+static unsigned long X_kq_dropped;
+
+static void x_kq_push(const char *s) {
+    if (X_kq_head - X_kq_tail >= XKQ_DEPTH) { X_kq_dropped++; return; }
+    strncpy(X_kq[X_kq_head % XKQ_DEPTH], s, XKQ_LEN - 1);
+    X_kq[X_kq_head % XKQ_DEPTH][XKQ_LEN - 1] = 0;
+    X_kq_head++;
+}
+
+static int x_kq_pop(char *out, int cap) {
+    if (X_kq_head == X_kq_tail || cap < 2) return 0;
+    strncpy(out, X_kq[X_kq_tail % XKQ_DEPTH], (size_t)(cap - 1));
+    out[cap - 1] = 0;
+    X_kq_tail++;
+    return 1;
+}
+
+/* ── ONE KEY, NAMED THE WAY THE KEY FILE NAMES IT ─────────────────────
+ *
+ * The game's vocabulary is the one MIMEcroft_fb.sh already spells out:
+ *
+ *     w a s d q e r f 1..5   h=LEFT l=RIGHT i=UP k=DOWN
+ *     " "=SPACE   "\n"=ENTER   . = ESCAPE
+ *
+ * The old whitelist here admitted only '.' and a-z, which silently threw
+ * away every digit 1..5 and every other printable key the script's
+ * key_name() already handles — a window that could walk and shoot but
+ * whose number keys never arrived. This maps the whole printable ASCII
+ * range, the keypad digits, the arrows and Return, and normalises the two
+ * names a shell capture cannot carry as themselves: space (a lone ' ' is
+ * indistinguishable from "no key" once it has been through `$(...)`) and
+ * Enter (the key file spells it as a blank line, which is also "none").
+ * Both come back as the names key_name() maps them to, so a window key
+ * lands in exactly the name the file path produces. */
+static int x_key_name(KeySym ks, char *out) {
+    if (!ks) return 0;
+    if (ks == ' ') { strcpy(out, "space"); return 1; }
+    if (ks == 0xFF1B) { strcpy(out, "."); return 1; }         /* Escape */
+    if (ks == 0xFF0D || ks == 0xFF8D) { strcpy(out, "Enter"); return 1; }
+    if (ks == 0xFF51) { strcpy(out, "h"); return 1; }         /* Left  */
+    if (ks == 0xFF53) { strcpy(out, "l"); return 1; }         /* Right */
+    if (ks == 0xFF52) { strcpy(out, "i"); return 1; }         /* Up    */
+    if (ks == 0xFF54) { strcpy(out, "k"); return 1; }         /* Down  */
+    if (ks >= 0xFFB0 && ks <= 0xFFB9) {                       /* keypad 0-9 */
+        out[0] = (char)('0' + (int)(ks - 0xFFB0));
+        out[1] = 0;
+        return 1;
+    }
+    if (ks >= 0x20 && ks < 0x7F) {                            /* printable ASCII */
+        unsigned char c = (unsigned char)ks;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        out[0] = (char)c;
+        out[1] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* One event, dispatched. Split out of x_drain so the shm completion wait
+ * consumes events through the SAME path: a wait that had its own reader
+ * would be a second place for a keypress to be dropped, and dropping a
+ * keypress is precisely the bug this device has already had. */
+static void x_event(FbwinEvent *ev) {
+    if (X_shm_ev && ev->type == X_shm_ev) {
+        /* ShmCompletion: the server is done reading the segment, so the
+         * next frame may be packed into it. */
+        X_shm_inflight = 0;
+        return;
+    }
+    if (ev->type == FBWIN_EXPOSE) {
+        X_dirty = 1;
+        return;
+    }
+    if (ev->type == FBWIN_CONFIGURE) {
+        /* A resize is a redraw request, and a resize the server made
+         * (maximise, move between monitors) leaves this window's
+         * requested size intact — the game keeps drawing at its own
+         * resolution and the WM scales. That is deliberate: a game
+         * that re-opens the surface on every CONFIGURE would
+         * thrash, and MIMEcroft's 320x240 is its own contract. */
+        X_dirty = 1;
+        return;
+    }
+    if (ev->type == FBWIN_CLIENT_MSG && X_del &&
+        ev->xclient.data.l[0] == (long)X_del) {
+        X_quit = 1;
+        return;
+    }
+    if (ev->type == FBWIN_DESTROY) {
+        /* The WM DESTROYED the window instead of politely asking (some
+         * do, and so does `xdotool windowclose` on a WM that honours it).
+         * Nothing can be presented after this, and with MIT-SHM the
+         * server has detached the segment: its mapping is no longer ours
+         * to write, and packing one more frame into X_data faults inside
+         * memcpy (measured: SIGSEGV in fbwin_present on a WM close, and
+         * exit 0 with FBWIN_SHM=0). Mark the window closed so present
+         * stops and fb_window_closed ends the run. */
+        X_quit = 1;
+        return;
+    }
+    if (ev->type == FBWIN_KEYPRESS) {
+        KeySym ks = X.XLookupKeysym(&ev->xkey, 0);
+        char name[XKQ_LEN];
+        if (x_key_name(ks, name)) x_kq_push(name);
+    }
+}
+
+/* Drain the X queue into the window's own state (expose/configure/close)
+ * and, when a key is wanted, pop one key. Keys are NEVER discarded here:
+ * a drain with out == NULL (a present) still queues them, so a key that
+ * arrives mid-frame is delivered on the next poll. */
 static int x_drain(char *out, int cap) {
-    int got = 0;
     if (out && cap > 0) out[0] = 0;
     if (!X_open) return 0;
     for (;;) {
         FbwinEvent ev;
         if (!X.XPending(X_dpy)) break;
         X.XNextEvent(X_dpy, &ev);
-        if (ev.type == FBWIN_EXPOSE) {
-            X_dirty = 1;
-            continue;
-        }
-        if (ev.type == FBWIN_CONFIGURE) {
-            /* A resize is a redraw request, and a resize the server made
-             * (maximise, move between monitors) leaves this window's
-             * requested size intact — the game keeps drawing at its own
-             * resolution and the WM scales. That is deliberate: a game
-             * that re-opens the surface on every CONFIGURE would
-             * thrash, and MIMEcroft's 320x240 is its own contract. */
-            X_dirty = 1;
-            continue;
-        }
-        if (ev.type == FBWIN_CLIENT_MSG && X_del &&
-            ev.xclient.data.l[0] == (long)X_del) {
-            X_quit = 1;
-            continue;
-        }
-        if (ev.type == FBWIN_KEYPRESS && !got && out && cap > 1) {
-            KeySym ks = X.XLookupKeysym(&ev.xkey, 0);
-            char c = 0;
-            /* A keysym BELOW 0x100 is the character itself (Latin-1
-             * range), which is every key this game binds. Anything
-             * above is a special key, and the two it has names for are
-             * Escape (the game's quit) and the arrow keys (reported
-             * with the same names as the key file uses, so a scripted
-             * walk and a live one agree). */
-            if (ks && ks < 0x100) {
-                c = (char)ks;
-            } else if (ks == 0xFF1B) {
-                /* ESC IS THE GAME'S QUIT KEY, `.`. The game is written
-                 * around `.` and has no ESC binding, and Escape is what
-                 * a person presses to quit — mapping it here is the
-                 * difference between a window that can be closed from
-                 * the keyboard and one that cannot. */
-                c = '.';
-            } else if (ks == 0xFF51) c = 'h';   /* Left  */
-            else if (ks == 0xFF53) c = 'l';      /* Right */
-            else if (ks == 0xFF52) c = 'i';      /* Up    */
-            else if (ks == 0xFF54) c = 'k';      /* Down  */
-            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-            if (c == '.' || (c >= 'a' && c <= 'z')) {
-                out[0] = c;
-                out[1] = 0;
-                got = 1;
-            }
-            continue;
-        }
+        x_event(&ev);
     }
-    return got;
+    if (!out || cap < 2) return 0;
+    return x_kq_pop(out, cap);
+}
+
+/* Wait until the server is finished with the shared segment.
+ *
+ * Normally this finds the completion event already queued — a frame of game
+ * work happens between two presents — so the loop costs one XPending. If the
+ * queue is empty, ONE XSync is the barrier: when it returns the server has
+ * processed the put, so the completion is already on the wire and the next
+ * XPending sees it. If it still does not arrive (a blit the server errored
+ * out or a window that is gone), the fast path is dropped so that the next
+ * frame uses XPutImage — the buffer would otherwise be packed while the
+ * server was reading it, which is a torn picture and not an error. */
+static int x_shm_settle(void) {
+    int syncs = 0;
+    while (X_shm_inflight) {
+        FbwinEvent ev;
+        if (X.XPending(X_dpy)) {
+            X.XNextEvent(X_dpy, &ev);
+            x_event(&ev);
+            continue;
+        }
+        if (syncs++) break;
+        X.XSync(X_dpy, 0);
+    }
+    if (!X_shm_inflight) return 1;
+    fprintf(stderr, "fbwin: mit-shm completion missing; falling back to XPutImage\n");
+    x_shm_release();
+    if (!x_make_image(X_w, X_h)) { X_open = 0; return 0; }
+    return 1;
+}
+
+/* THE CALLER'S OWN COPY OF THE WAIT.
+ *
+ * fbwin_present's settle runs before ITS pack, and that was enough while
+ * the pack was the overwrite. It is not enough once fbdev aliases its
+ * surface onto fbwin_surface(): then the frame is drawn into the segment
+ * during the game's own work, long before present is called, so the wait
+ * has to be available at the START of the frame instead. This is that
+ * entry point. It is idempotent — a wait with nothing in flight costs one
+ * XPending — and it leaves X_data valid (or X_open clear) for the caller
+ * to re-read with fbwin_surface. */
+void fbwin_wait_idle(void) {
+    if (!X_open) return;
+    if (X_shm_on) (void)x_shm_settle();
+}
+
+/* ── the properties a window manager reads ────────────────────────────
+ *
+ * A MANAGED window is only "a normal application" to KWin/mutter/openbox
+ * if it says what it is and how big it may be. Every property here is set
+ * through XChangeProperty with the protocol's own type atoms, so no Xlib
+ * struct declaration is needed (XSetClassHint / XSetWMNormalHints /
+ * XSetWMHints each take a struct this build deliberately does not have):
+ *
+ *   WM_CLASS            instance "mimecroft", class "MIMEcroft"
+ *   WM_NORMAL_HINTS     PMinSize|PMaxSize = w x h, so no frame, no
+ *                       corner drag and no "maximise" can ask for a size
+ *                       this client has no scaler for — the picture stays
+ *                       w x h inside whatever frame the WM builds
+ *   WM_HINTS            InputHint + input=True: this window takes the
+ *                       keyboard, which is what a WM reads to decide a
+ *                       click should move focus here
+ *   _NET_WM_WINDOW_TYPE _NET_WM_WINDOW_TYPE_NORMAL: a normal app window,
+ *                       not a splash/dock/override surface — decorated,
+ *                       in the taskbar, focusable
+ *   _NET_WM_PID         identity, for the WM's grouping bookkeeping
+ *
+ * The atom NUMBERS are the protocol's XA_ constants (ATOM 4, CARDINAL 6,
+ * STRING 31, WM_HINTS 35, WM_SIZE_HINTS 41); they are fixed values in the
+ * X protocol, not per-server allocations. */
+static void x_set_wm_props(int w, int h) {
+    static const char wm_class[] = "mimecroft\0MIMEcroft\0";
+    unsigned long a;
+
+    X.XChangeProperty(X_dpy, X_win, X.XInternAtom(X_dpy, "WM_CLASS", 0),
+                      31u /* STRING */, 8, 0,
+                      (const unsigned char *)wm_class,
+                      (int)sizeof wm_class - 1);
+
+    {
+        long sh[18];
+        memset(sh, 0, sizeof sh);
+        sh[0] = 16L | 32L;          /* PMinSize | PMaxSize */
+        sh[5] = w; sh[6] = h;       /* min_width, min_height */
+        sh[7] = w; sh[8] = h;       /* max_width, max_height */
+        X.XChangeProperty(X_dpy, X_win,
+                          X.XInternAtom(X_dpy, "WM_NORMAL_HINTS", 0),
+                          41u /* WM_SIZE_HINTS */, 32, 0,
+                          (const unsigned char *)sh, 18);
+    }
+
+    {
+        long wh[9];
+        memset(wh, 0, sizeof wh);
+        wh[0] = 1L;                 /* InputHint */
+        wh[1] = 1L;                 /* input = True */
+        X.XChangeProperty(X_dpy, X_win, X.XInternAtom(X_dpy, "WM_HINTS", 0),
+                          35u /* WM_HINTS */, 32, 0,
+                          (const unsigned char *)wh, 9);
+    }
+
+    a = X.XInternAtom(X_dpy, "_NET_WM_WINDOW_TYPE_NORMAL", 0);
+    if (a) {
+        long v = (long)a;
+        X.XChangeProperty(X_dpy, X_win,
+                          X.XInternAtom(X_dpy, "_NET_WM_WINDOW_TYPE", 0),
+                          4u /* ATOM */, 32, 0, (const unsigned char *)&v, 1);
+    }
+
+    {
+        long pid = (long)getpid();
+        X.XChangeProperty(X_dpy, X_win, X.XInternAtom(X_dpy, "_NET_WM_PID", 0),
+                          6u /* CARDINAL */, 32, 0,
+                          (const unsigned char *)&pid, 1);
+    }
 }
 
 /* ── public ───────────────────────────────────────────────────────── */
@@ -601,14 +1038,44 @@ int fbwin_open(int w, int h) {
          * compositor then painted, which is the shape a screenshot of
          * "the window is there and it shows nothing" has.
          *
-         * Mask order for CWBackPixel (1<<1) and CWOverrideRedirect
-         * (1<<8): the LOWER bit comes first. With a struct that is not
-         * a layout question at all — every field is named — which is
-         * the other reason this is the right shape. */
+         * Mask bits: CWBackPixel is 1<<1 (1<<8 is CWBackingPixel and
+         * 1<<9 is CWOverrideRedirect).
+         *
+         * ── WHY THIS WINDOW IS MANAGED AND NOT OVERRIDE-REDIRECT ──
+         * It was override_redirect for one reason: on this display a
+         * managed window never became IsViewable, so the frames had
+         * nowhere to land. That was measured again, and the cause is
+         * not this client. While the Wayland session is locked, KWin
+         * keeps EVERY X11 client unmapped:
+         *
+         *   - a stock `xmessage` on the same :0, used as the control:
+         *     KWin reparents it into a frame (88x52 at +915+1028),
+         *     sets _NET_WM_STATE = {_NET_WM_STATE_HIDDEN,
+         *     _NET_WM_STATE_DEMANDS_ATTENTION}, and leaves the client
+         *     IsUnMapped;
+         *   - every other client on the display (Steam, this desktop
+         *     itself) is IsUnMapped too;
+         *   - `loginctl show-session 3 -p LockedHint` says yes.
+         *
+         * A probe of the same window with WM_CLASS, WM_NORMAL_HINTS and
+         * WM_PROTOCOLS made no difference, and neither did
+         * _NET_ACTIVE_WINDOW, a second XMapWindow, XMapRaised or a
+         * configure: the WM, not the request, is the gate, and the gate
+         * is the lock. (On a nested Xwayland with a WM that maps, the
+         * same code path is IsViewable and focusable — see the managed
+         * run in /tmp/hudchk/managed.)
+         *
+         * So override_redirect bought a window that no window manager
+         * could focus, decorate or close, to work around a property of
+         * the session's lock state. It is gone. This is a normal managed
+         * InputOutput window: KWin reparents it, decorates it, gives it
+         * the keyboard and closes it through WM_DELETE_WINDOW like any
+         * other application, and on a locked session it is unmapped for
+         * the same reason every other window is. */
         struct XSetWindowAttributesPublic at;
         memset(&at, 0, sizeof at);
         at.background_pixel = 0;   /* CWBackPixel: black */
-        at.override_redirect = 1;  /* CWOverrideRedirect: True */
+        at.override_redirect = 0;  /* a MANAGED window, deliberately */
         X_win = X.XCreateWindow(
             X_dpy, X.XRootWindow(X_dpy, X_screen),
             0, 0, (unsigned int)w, (unsigned int)h,
@@ -616,24 +1083,15 @@ int fbwin_open(int w, int h) {
             (unsigned int)X.XDefaultDepth(X_dpy, X_screen),  /* depth */
             1,                    /* InputOutput */
             X.XDefaultVisual(X_dpy, X_screen),
-            (1L << 8) | (1L << 1),   /* CWOverrideRedirect | CWBackPixel */
+            (1L << 1),               /* CWBackPixel */
             &at);
-        if (!X_win) {
-            /* an ancient X server without CWOverrideRedirect: fall back
-             * to the managed window, which at least EXISTS — a
-             * framebuffer with a title bar beats no framebuffer, and
-             * fbwin_errors() will say why the frames are not landing */
-            X_err_count = 0;
-            X_win = X.XCreateSimpleWindow(
-                X_dpy, X.XRootWindow(X_dpy, X_screen),
-                0, 0, (unsigned int)w, (unsigned int)h, 0, 0, 0);
-            fprintf(stderr, "fbwin: override_redirect refused; the window"
-                            " is window-manager managed and frames may not"
-                            " reach it\n");
-        }
     }
     if (!X_win) { X.XCloseDisplay(X_dpy); X_dpy = 0; return 0; }
     X.XStoreName(X_dpy, X_win, "MIMEcroft (fb0)");
+    /* WM_CLASS / WM_NORMAL_HINTS / WM_HINTS / _NET_WM_WINDOW_TYPE /
+     * _NET_WM_PID, so the manager treats this as a normal application
+     * window and never resizes the picture (see x_set_wm_props). */
+    x_set_wm_props(w, h);
 
     /* ASK to be told about a close, so the window manager's close
      * button becomes an EVENT the game sees (x_drain sets X_quit)
@@ -646,17 +1104,92 @@ int fbwin_open(int w, int h) {
      * StructureNotifyMask (1<<17) | FocusChangeMask (1<<21) */
     X.XSelectInput(X_dpy, X_win, 1L | (1L << 15) | (1L << 17) | (1L << 21));
 
-    if (!x_make_image(w, h)) { fbwin_close(); return 0; }
+    /* the pixels: shared memory when this display supports it, a private
+     * buffer copied per frame otherwise. The pack and the blit are the
+     * same code either way — only where X_data lives and how it is sent
+     * differ — so a fallback changes the cost of a present, never the
+     * picture. */
+    if (!x_make_shm_image(w, h) && !x_make_image(w, h)) {
+        fbwin_close();
+        return 0;
+    }
     X_gc = X.XCreateGC(X_dpy, X_win, 0, 0);
     if (!X_gc) { fbwin_close(); return 0; }
 
+    /* UNDECORATED, STILL MANAGED (_MOTIF_WM_HINTS decorations=0). The client
+     * must sit at absolute 0,0 with a 1920x1080 client area, and a DECORATED
+     * managed toplevel cannot: kwin reserves 28px for the title bar and keeps
+     * the frame on screen, so a 1920x1080 client lands at 0,28 and both
+     * XMoveWindow and an external move request are refused (measured). With
+     * no decorations there is no frame to keep on screen, so the client is
+     * placed at 0,0. This is the WM-side mechanism, not override-redirect:
+     * the window stays MANAGED, so WM_DELETE_WINDOW still arrives on a close
+     * and fb_window_closed() ends the run. The surface is untouched — same
+     * 1920x1080 pixels, presented 1:1, 28px higher. */
+    {
+        unsigned long ma = X.XInternAtom(X_dpy, "_MOTIF_WM_HINTS", 0);
+        unsigned long mv[5];
+        mv[0] = 2; /* MWM_HINTS_DECORATIONS */
+        mv[1] = mv[2] = mv[3] = mv[4] = 0; /* no functions, no decorations */
+        if (ma)
+            X.XChangeProperty(X_dpy, X_win, ma, ma, 32, 0,
+                              (const unsigned char *)mv, 5);
+    }
     X.XMapWindow(X_dpy, X_win);
+    X.XFlush(X_dpy);
+    /* PIN THE CLIENT AT ABSOLUTE 0,0. A managed toplevel is placed by the
+     * window manager, and kwin puts a decorated 1920x1080 client at 0,28:
+     * 28px of the monitor go to the title bar, so the game does not get
+     * the whole 1920x1080 it is rendering for. Asking for 0,0 moves the
+     * CLIENT (the WM slides the frame up so the client lands where asked),
+     * which is exactly the geometry xwininfo reports, and the window stays
+     * a MANAGED toplevel — a close still arrives as Unmap/WM_DELETE, so
+     * fb_window_closed() and the quit path are untouched. If a WM insists
+     * on its own placement this call is simply ignored. */
+    if (X.XMoveWindow) {
+        X.XMoveWindow(X_dpy, X_win, 0, 0);
+        X.XFlush(X_dpy);
+    }
+    /* AND AGAIN AS A MAPPED-WINDOW PROPERTY. Set before the map request
+     * kwin ignores it (measured: still 0,28); EWMH fullscreen is a state
+     * CHANGE the WM handles once the client is managed, which is what
+     * this second set is, followed by the move request above so a WM
+     * that honours moves instead still lands at 0,0. */
+    /* (state as a mapped-window change, see above) when the
+     * window is the size of the screen. The client must occupy absolute
+     * 0,0 with a full 1920x1080 client area, and a decorated managed
+     * toplevel cannot: kwin puts a 1920x1080 client at 0,28 (the title bar
+     * is 28px of screen the game does not get) and ignores BOTH
+     * XMoveWindow and an external move request for a managed window — it
+     * keeps the frame's decoration on screen, so the client cannot reach
+     * y=0. _NET_WM_STATE_FULLSCREEN is the mechanism the WM honours: the
+     * client is placed at 0,0 with no decoration. It changes no pixels:
+     * the surface stays 1920x1080 and is presented 1:1, the window just
+     * sits 28px higher. The window stays MANAGED, so a close still arrives
+     * as Unmap/WM_DELETE and fb_window_closed() ends the run as before.
+     * A WM without EWMH ignores the property and the move below applies. */
+    if (X.XDisplayWidth && X.XDisplayHeight &&
+        w == X.XDisplayWidth(X_dpy, X_screen) &&
+        h == X.XDisplayHeight(X_dpy, X_screen)) {
+        unsigned long st = X.XInternAtom(X_dpy, "_NET_WM_STATE", 0);
+        unsigned long fs = X.XInternAtom(X_dpy, "_NET_WM_STATE_FULLSCREEN", 0);
+        if (st && fs)
+            X.XChangeProperty(X_dpy, X_win, st, 4 /* XA_ATOM */, 32,
+                              0 /* PropModeReplace */,
+                              (const unsigned char *)&fs, 1);
+    }
     X.XFlush(X_dpy);
     X_open = 1;
     X_dirty = 1;
     if (getenv("FBWIN_TRACE"))
         fprintf(stderr, "fbwin: stride=%d bpp=%d msb=%d shifts r=%d g=%d b=%d\n",
                 X_stride, X_bpp, X_msb, X_rsh, X_gsh, X_bsh);
+    /* One line, once per window: which of the two blits this run is using.
+     * A "did the fast path actually engage" question that can only be
+     * answered by reading the pixels is the kind of thing that gets
+     * answered by assuming it did. */
+    fprintf(stderr, "fbwin: present %dx%d via %s\n", w, h,
+            X_shm_on ? "MIT-SHM" : "XPutImage");
     return 1;
 }
 
@@ -672,15 +1205,61 @@ int fbwin_errors(void) { return X_err_count; }
 
 int fbwin_last_error(void) { return X_last_error; }
 
+/* The pixel buffer this window presents from (the MIT-SHM segment when
+ * shared memory is on, the XImage's own malloc otherwise), or NULL before
+ * the window exists. fbdev aliases its surface onto it so a frame is drawn
+ * once: the read-back and the HUD composite land in the very bytes the
+ * server is about to read, instead of being copied there afterwards. */
+const uint32_t *fbwin_surface(int *w, int *h) {
+    if (!X_open || !X_data) return 0;
+    if (w) *w = X_w;
+    if (h) *h = X_h;
+    return (const uint32_t *)X_data;
+}
+
 int fbwin_present(const uint32_t *argb, int w, int h) {
     int x, y, bps;
+    const char *argb_buf;
     if (!X_open || !argb) return 0;
     /* A surface whose size differs from the window is NOT blitted.
      * Re-mapping here would steal focus mid-run, and dropping is the
      * honest answer: the game's next fb_open sizes the window. */
     if (w != X_w || h != X_h) return 0;
 
-    x_drain(NULL, 0);   /* clear EXPOSE/CONFIGURE/keys we are about to ignore */
+    /* Pump EXPOSE/CONFIGURE/close AND QUEUE any keys that arrived since
+     * the last poll — a present must never be the place a keystroke
+     * dies (see the key queue above). */
+    x_drain(NULL, 0);
+    /* The drain above may have just seen the window go away. Presenting
+     * into a destroyed window is the SIGSEGV this guard exists for (see
+     * FBWIN_DESTROY in x_event). */
+    if (X_quit) return 0;
+    /* THE SERVER MAY STILL BE READING THE SHARED SEGMENT from the last
+     * present, so this frame's pack waits for it to say otherwise. Before
+     * the pack, not after: the pack IS the overwrite. (A caller that aliases
+     * its surface onto fbwin_surface() has already overwritten the segment
+     * during its own frame; that caller waits at frame start with
+     * fbwin_wait_idle() instead, and this wait is then a no-op.) */
+    argb_buf = X_data;
+    if (X_shm_on && !x_shm_settle()) return 0;
+    /* THE SEGMENT UNDER argb MAY BE GONE. The settle above abandons the shm
+     * fast path when the server never completed the put (x_shm_release
+     * detaches and shmdt's the segment, then a plain image is allocated),
+     * so a caller that drew into the segment now holds a pointer into
+     * UNMAPPED memory. Packing from it is a read from freed pages, not a
+     * slow frame — the old comment's "the failure mode is a slower frame,
+     * never a wrong one" only held while present owned the copy. Lose the
+     * frame instead: the caller re-binds from fbwin_surface(). */
+    if ((const void *)argb_buf != (const void *)X_data &&
+        (const void *)argb == (const void *)argb_buf) {
+        fprintf(stderr, "fbwin: surface replaced under the caller; frame dropped\n");
+        return 0;
+    }
+    /* THE SURFACE IS ALREADY THE IMAGE. fbwin_surface() hands the frame
+     * buffer to fbdev, which draws the world read-back and the HUD
+     * composite straight into it; copying it onto itself would be an
+     * 8.3MB pass at 1920x1080 (measured ~1ms) that changes nothing. */
+    if ((const void *)argb == (const void *)X_data) goto packed;
     /* THE DIRTY FLAG DOES NOT GATE THE BLIT, and this line is the second
      * of the three bugs that made this window not work. It used to read
      *
@@ -790,8 +1369,16 @@ int fbwin_present(const uint32_t *argb, int w, int h) {
         }
     }
 packed:
-    X.XPutImage(X_dpy, X_win, X_gc, X_img, 0, 0, 0, 0,
-                (unsigned int)w, (unsigned int)h);
+    if (X_shm_on) {
+        /* send_event = True: the completion event is what makes the NEXT
+         * frame's pack safe (see x_shm_settle). */
+        S.XShmPutImage(X_dpy, X_win, X_gc, X_img, 0, 0, 0, 0,
+                       (unsigned int)w, (unsigned int)h, 1);
+        X_shm_inflight = 1;
+    } else {
+        X.XPutImage(X_dpy, X_win, X_gc, X_img, 0, 0, 0, 0,
+                    (unsigned int)w, (unsigned int)h);
+    }
     X.XFlush(X_dpy);
     return 1;
 }
@@ -816,6 +1403,15 @@ void fbwin_close(void) {
     if (X_dpy) {
         if (X_open) X.XUnmapWindow(X_dpy, X_win);
         if (X_gc) { X.XFreeGC(X_dpy, X_gc); X_gc = 0; }
+        /* The segment must be DETACHED, not just freed: it is shared with
+         * the server, and an attached segment outlives this process. */
+        if (X_shm_on) {
+            S.XShmDetach(X_dpy, &X_shm);
+            X.XSync(X_dpy, 0);
+            if (X_shm.shmaddr) { shmdt(X_shm.shmaddr); X_shm.shmaddr = 0; }
+            X_shm_on = 0;
+        }
+        X_shm_inflight = 0;
         if (X_img) { X.XFree(X_img); X_img = 0; }
         /* XFree only returns the STRUCTURE. The pixels are ours when we
          * allocated them (the normal case, see x_make_image), so the

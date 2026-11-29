@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <unistd.h>
+#include <math.h>
 
 static int   G_inited = 0;
 static int   G_active = 0;      /* live swapchain path ready */
@@ -174,6 +175,7 @@ typedef void *(*gpu_open_fn)(int, int);
 typedef int   (*gpu_draw_fn)(void *, const char *, float, float, float,
                              float, float, float, float, float, unsigned);
 typedef int   (*gpu_read_fn)(void *, unsigned char *, size_t);
+typedef int   (*gpu_atlas_fn)(void *, const unsigned char *, size_t, unsigned, unsigned);
 typedef int   (*gpu_stages_fn)(void *, const unsigned char *, unsigned long,
                                const unsigned char *, unsigned long);
 typedef void  (*gpu_err_fn)(char *, size_t);
@@ -181,6 +183,8 @@ typedef void  (*gpu_err_fn)(char *, size_t);
  * submit path, so an older libbash_o4.so still works unchanged). */
 typedef int   (*gpu_begin_fn)(void *);
 typedef int   (*gpu_endframe_fn)(void *, unsigned char *, size_t);
+typedef int   (*gpu_endframe_submit_fn)(void *);
+typedef int   (*gpu_endframe_collect_fn)(void *, unsigned char *, size_t);
 typedef int   (*gpu_cancel_fn)(void *);
 typedef int   (*gpu_stats_fn)(void *, unsigned *, unsigned long long *,
                               unsigned long long *);
@@ -189,15 +193,26 @@ static void       *G_lib = NULL;
 static void       *G_dev = NULL;
 static gpu_draw_fn G_draw = NULL;
 static gpu_read_fn G_read = NULL;
+static gpu_atlas_fn G_atlas = NULL;
 static gpu_stages_fn G_stages = NULL;
 static gpu_err_fn  G_err = NULL;
 static gpu_begin_fn    G_begin = NULL;
 static gpu_endframe_fn G_endframe = NULL;
+static gpu_endframe_submit_fn  G_endframe_submit = NULL;
+static gpu_endframe_collect_fn G_endframe_collect = NULL;
 static gpu_cancel_fn   G_cancel = NULL;
 static gpu_stats_fn    G_stats = NULL;
 /* Is a batched frame open on the device? One frame = one recording, one
  * submit, one fence wait, one readback. */
 static int G_frame_open = 0;
+/* A frame has been submitted to the GPU but not yet collected. CPU prep for
+ * the next frame may run while the GPU executes. */
+static int G_frame_pending = 0;
+static int G_pending_abandoned = 0;
+static unsigned char *G_pending_buf = NULL;
+static uint32_t *G_pending_surf_rw = NULL;
+static int G_pending_gprof = 0;
+static struct timespec G_pending_gt0 = {0, 0};
 static unsigned long long C_submit = 0;
 /* Per-frame evidence, reset by the flush: the batching contract is stated
  * in these numbers (ops recorded -> submits -> readbacks for ONE frame). */
@@ -226,14 +241,24 @@ static int host_open(int w, int h) {
     op     = (gpu_open_fn)dlsym(G_lib, "bash_o4_fb_gpu_open");
     G_draw = (gpu_draw_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_blocks_text");
     G_read = (gpu_read_fn)dlsym(G_lib, "bash_o4_fb_gpu_readback_bgrx");
+    /* Optional, like the async pair: a host without upload_atlas keeps its
+     * default atlas and the blocks path must stay on the CPU. */
+    G_atlas = (gpu_atlas_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_atlas");
     G_err  = (gpu_err_fn)dlsym(G_lib, "bash_o4_fb_gpu_last_error");
     G_begin    = (gpu_begin_fn)dlsym(G_lib, "bash_o4_fb_gpu_begin_frame");
     G_endframe = (gpu_endframe_fn)dlsym(G_lib, "bash_o4_fb_gpu_end_frame_bgrx");
+    G_endframe_submit  = (gpu_endframe_submit_fn)dlsym(G_lib, "bash_o4_fb_gpu_end_frame_submit");
+    G_endframe_collect = (gpu_endframe_collect_fn)dlsym(G_lib, "bash_o4_fb_gpu_end_frame_collect_bgrx");
     G_cancel   = (gpu_cancel_fn)dlsym(G_lib, "bash_o4_fb_gpu_cancel_frame");
     G_stats    = (gpu_stats_fn)dlsym(G_lib, "bash_o4_fb_gpu_frame_stats");
     /* All four or none: half a batch API is not a batch. */
     if (!G_begin || !G_endframe || !G_cancel || !G_stats) {
         G_begin = NULL; G_endframe = NULL; G_cancel = NULL; G_stats = NULL;
+    }
+    /* Async submit/collect is optional: if either is missing, keep blocking. */
+    if (!G_endframe_submit || !G_endframe_collect) {
+        G_endframe_submit = NULL;
+        G_endframe_collect = NULL;
     }
     if (!avail || !op || !G_draw || !G_read) {
         set_reason("GPU host library is missing the bash_o4_fb_gpu_* symbols [step:host_symbols]");
@@ -325,6 +350,7 @@ int fb_gpu_try_init(int w, int h)
 }
 
 int fb_gpu_active(void) { return G_active; }
+int fb_gpu_frame_pending(void) { return G_frame_pending; }
 
 int fb_gpu_replaying(void) { return G_replaying; }
 
@@ -414,6 +440,55 @@ int fb_gpu_upload_textures(const void *r, const void *g, const void *b,
     if (!G_active) return 0;
     /* Upload RBTEX_R/G/B/A (+OFF/SZ/RGBA, slot 9 crack) to GPU texture/atlas. */
     return 0;
+}
+
+static unsigned char *G_atlas_pending = NULL;
+static int G_atlas_n = 0, G_atlas_size = 0, G_atlas_dirty = 0;
+
+void fb_gpu_stage_atlas(const void *rgba, int nlayers, int size) {
+    size_t len;
+    if (!rgba || nlayers <= 0 || size <= 0) return;
+    len = (size_t)nlayers * (size_t)size * (size_t)size * 4u;
+    free(G_atlas_pending);
+    G_atlas_pending = (unsigned char *)malloc(len);
+    if (!G_atlas_pending) { G_atlas_n = G_atlas_size = 0; G_atlas_dirty = 0; return; }
+    memcpy(G_atlas_pending, rgba, len);
+    G_atlas_n = nlayers;
+    G_atlas_size = size;
+    G_atlas_dirty = 1;
+}
+
+int fb_gpu_upload_atlas(const void *rgba, int nlayers, int size) {
+    size_t len;
+    char buf[256];
+    if (!G_active || !rgba || nlayers <= 0 || size <= 0) return 0;
+    if (!G_atlas) {
+        /* THE HONEST REFUSAL. Without the upload the stage keeps its 4x4
+         * grey default, so every face it draws is flat and the parity
+         * gate refuses every frame — the GPU would cost a submit, a fence
+         * wait and a full readback per frame to produce a picture nobody
+         * sees. Turn the path off instead of paying that. */
+        set_reason("GPU host has no bash_o4_fb_gpu_upload_atlas: the blocks stage "
+                   "could only sample its default (flat) atlas [step:upload_atlas] -> CPU path");
+        G_active = 0;
+        C_fallback++;
+        return 0;
+    }
+    len = (size_t)nlayers * (size_t)size * (size_t)size * 4u;
+    if (G_atlas(G_dev, (const unsigned char *)rgba, len, (unsigned)nlayers, (unsigned)size) != 0) {
+        char err[512];
+        host_error(err, sizeof err);
+        snprintf(buf, sizeof buf, "atlas upload refused by GPU host [step:upload_atlas]: %s", err);
+        set_reason(buf);
+        G_active = 0;
+        C_fallback++;
+        return 0;
+    }
+    if (G_logging) {
+        snprintf(buf, sizeof buf, "atlas %d layers of %dx%d RGBA uploaded", nlayers, size, size);
+        log_step("upload_atlas", buf);
+    }
+    return 1;
 }
 
 int fb_gpu_set_uniforms(int crt_on, int corrupt_on, int view_w, int view_h) {
@@ -539,6 +614,13 @@ int _sh_gpu_blocks(const char *payload) {
     }
     if (G_frame_bad) { C_refusals++; return 0; }
     if (!G_dev && !host_open(G_w, G_h)) { G_frame_bad = 1; return 0; }
+    if (G_atlas_dirty) {
+        /* Now that there IS a device: the staged block textures go in before
+         * the submit that would sample them. */
+        G_atlas_dirty = 0;
+        fb_gpu_upload_atlas(G_atlas_pending, G_atlas_n, G_atlas_size);
+        if (!G_active) { C_refusals++; return 0; }
+    }
     if (G_qn < GPU_QUEUE_MAX) {
         G_queue[G_qn] = strdup(payload);
         if (G_queue[G_qn]) G_qn++;
@@ -570,10 +652,102 @@ int _sh_gpu_blocks(const char *payload) {
         fb_frag_state(&crt, &cor, &vw, &vh);
         if (vw <= 0) vw = G_w;
         if (vh <= 0) vh = G_h;
-        rc = G_draw(G_dev, payload,
-                    (float)cx, (float)cy, (float)cz, (float)cc, (float)cs,
-                    (float)sh, (float)vw, (float)vh,
-                    (unsigned)((crt ? 1u : 0u) | (cor ? 2u : 0u)));
+        /* EARLY-Z: THE DEVICE GETS THE SAME RECORDS NEAREST FIRST.
+         *
+         * Opaque cubes submitted nearest-first put their fragments on the
+         * depth buffer first, so the far side of the world fails the test
+         * before it is shaded. The picture must not change: the records are
+         * identical, only their order is, and the depth test resolves them the
+         * same way.
+         *
+         * The sort is STABLE and keyed on distance from the eye, so records
+         * exactly as far as each other keep the painter order the program
+         * emitted. That matters because the depth compare lets the LATER
+         * record win a tie, and a blunt reversal resolved ties the other way
+         * (measured at 1920x1080: 3 isolated pixels differed from the
+         * painter-order dump). Stable-on-distance keeps every tie identical to
+         * painter order while still running front to back.
+         *
+         * Only the DRAW sees the reordered copy. G_queue keeps the payload in
+         * painter order, so the CPU reference replay (fb_blocks) — and with it
+         * the parity gate — still replays exactly what the program emitted. */
+        {
+            static char *G_ord_buf = NULL;
+            static size_t G_ord_cap = 0;
+            static size_t G_ord_off[768];
+            static size_t G_ord_len[768];
+            static double G_ord_key[768];
+            const char *dev_payload = payload;
+            size_t plen = strlen(payload);
+            if (plen) {
+                if (G_ord_cap < plen + 1) {
+                    char *nb = (char *)realloc(G_ord_buf, plen + 1);
+                    if (nb) { G_ord_buf = nb; G_ord_cap = plen + 1; }
+                }
+                if (G_ord_buf && G_ord_cap >= plen + 1) {
+                    size_t pos = 0, nrec = 0;
+                    while (pos < plen && nrec < 768) {
+                        size_t eol = pos;
+                        double x, y, z, dx, dy, dz;
+                        char *q;
+                        while (eol < plen && payload[eol] != '\n') eol++;
+                        if (eol > pos) {
+                            x = strtod(payload + pos, &q);
+                            y = (*q) ? strtod(q, &q) : 0.0;
+                            z = (*q) ? strtod(q, &q) : 0.0;
+                            dx = x - cx; dy = y - cy; dz = z - cz;
+                            G_ord_off[nrec] = pos;
+                            G_ord_len[nrec] = eol - pos;
+                            /* Bucketed distance: records whose distance falls
+                             * in the same half-unit band keep the painter
+                             * order they were emitted in, so coplanar
+                             * neighbours — the ones that can share a pixel at
+                             * exactly equal depth — resolve exactly as they do
+                             * under painter order. Bands cross front to back.
+                             */
+                            {
+                                double d2 = dx * dx + dy * dy + dz * dz;
+                                double d = sqrt(d2);
+                                G_ord_key[nrec] = (double)(long)(d * 2.0);
+                            }
+                            nrec++;
+                        }
+                        pos = (eol < plen) ? eol + 1 : plen;
+                    }
+                    if (nrec > 0) {
+                        size_t ia, ib;
+                        for (ia = 1; ia < nrec; ia++) {
+                            double kk = G_ord_key[ia];
+                            size_t oo = G_ord_off[ia], ll = G_ord_len[ia];
+                            ib = ia;
+                            while (ib > 0 && G_ord_key[ib - 1] > kk) {
+                                G_ord_key[ib] = G_ord_key[ib - 1];
+                                G_ord_off[ib] = G_ord_off[ib - 1];
+                                G_ord_len[ib] = G_ord_len[ib - 1];
+                                ib--;
+                            }
+                            G_ord_key[ib] = kk;
+                            G_ord_off[ib] = oo;
+                            G_ord_len[ib] = ll;
+                        }
+                        {
+                            size_t w = 0;
+                            for (ia = 0; ia < nrec; ia++) {
+                                memcpy(G_ord_buf + w, payload + G_ord_off[ia], G_ord_len[ia]);
+                                w += G_ord_len[ia];
+                                G_ord_buf[w++] = '\n';
+                            }
+                            G_ord_buf[w] = '\0';
+                            dev_payload = G_ord_buf;
+                        }
+                    }
+                }
+            }
+            rc = G_draw(G_dev, dev_payload,
+                        (float)cx, (float)cy, (float)cz, (float)cc, (float)cs,
+                        (float)sh, (float)vw, (float)vh,
+                        (unsigned)((crt ? 1u : 0u) | (cor ? 2u : 0u)));
+        }
     }
     if (rc != 0) {
         char err[512], buf[768];
@@ -692,29 +866,34 @@ static void store_bgrx_frame(const unsigned char *buf, int w, int h) {
     }
 }
 
-int _sh_gpu_flush(void) {
-    size_t need, k;
-    unsigned char *buf = NULL;
-    uint32_t *surf_rw = NULL;
-    int ok = 0, replayed = 0, i, abandoned = 0, read_ok = 0;
-    int gprof = getenv("FB_PROF") != NULL;
-    struct timespec gt0, gt1, gt2;
-    unsigned batch_ops = 0;
-    unsigned long long rsubmits = 0, rreads = 0;
-    char bufmsg[768];
+/* Submit the batched frame to the GPU without waiting. Pixels are not yet
+ * in S_px; call _sh_gpu_flush_collect() before HUD/present. This is the
+ * overlap point: CPU prep for the next frame runs while the GPU executes. */
+int _sh_gpu_flush_submit(void) {
+    size_t need;
+
+    /* If a previous frame is still pending, collect it now - the caller
+     * is about to overwrite world state. */
+    if (G_frame_pending) _sh_gpu_flush_collect();
 
     /* A pass that refused while the frame was being RECORDED abandoned it:
      * nothing was submitted, so the CPU owns every op of the frame. */
+    G_pending_abandoned = 0;
+    G_pending_buf = NULL;
+    G_pending_surf_rw = NULL;
+    G_pending_gprof = (getenv("FB_PROF") != NULL);
+    G_pending_gt0.tv_sec = 0;
+    G_pending_gt0.tv_nsec = 0;
+    G_frame_pending = 0;
+
     if (G_frame_open && G_frame_bad) {
         if (G_cancel) G_cancel(G_dev);
         G_frame_open = 0;
-        abandoned = 1;
+        G_pending_abandoned = 1;
+        G_frame_pending = 1;
+        return 0;
     }
-    if (!G_drew && !abandoned) {
-        /* EVERY frame ends in exactly one distinguishable line: `dispatch`
-         * only when a GPU frame was verified, `refused` with the stable
-         * reason otherwise. A refused frame that logged nothing would be
-         * the silent-CPU-copy failure this lift exists to prevent. */
+    if (!G_drew) {
         if (G_reason[0]) {
             char b[768];
             snprintf(b, sizeof b, "no GPU frame: %s", G_reason);
@@ -726,22 +905,98 @@ int _sh_gpu_flush(void) {
     need = (size_t)G_w * (size_t)G_h;
     /* ZERO-COPY LANDING. The batched readback converts RGBA to BGRX in fb0's
      * orientation, which is byte for byte what the device surface holds, so
-     * it writes STRAIGHT INTO S_px when the sizes agree. Without this the
-     * frame went: GPU staging -> convert into a fresh 3.7 MB malloc -> 921k
-     * put_px calls into S_px, and only then the present. The convert is the
-     * only pass that is still done. The compare policy keeps the buffered
-     * path (it needs the readback alongside the CPU frame), so
-     * SH2_FB_GPU_PROVE=compare still allocates and compares exactly as
-     * before. */
-    if (!abandoned && G_frame_open && G_endframe && !G_prove_compare && !G_prove_every) {
+     * it writes STRAIGHT INTO S_px when the sizes agree. */
+    if (G_frame_open && G_endframe && !G_prove_compare && !G_prove_every) {
         int sw = 0, shh = 0;
         uint32_t *sp = fb_surface_rw(&sw, &shh);
-        if (sp && sw == G_w && shh == G_h) surf_rw = sp;
+        if (sp && sw == G_w && shh == G_h) G_pending_surf_rw = sp;
     }
-    if (!abandoned && !surf_rw) buf = (unsigned char *)malloc(need * 4u);
+    if (!G_pending_surf_rw) G_pending_buf = (unsigned char *)malloc(need * 4u);
+    if (!G_pending_buf && !G_pending_surf_rw) {
+        set_reason("readback buffer allocation failed [step:readback]");
+        G_pending_abandoned = 0;
+        G_frame_pending = 1; /* collect will replay on CPU */
+        return 0;
+    }
+    if (G_frame_open && G_endframe) {
+        if (G_pending_gprof) clock_gettime(CLOCK_MONOTONIC, &G_pending_gt0);
+        if (G_endframe_submit && G_endframe_collect) {
+            if (G_endframe_submit(G_dev) != 0) {
+                char err[512];
+                host_error(err, sizeof err);
+                {
+                    char bufmsg[768];
+                    snprintf(bufmsg, sizeof bufmsg,
+                             "GPU frame submit refused [step:submit]: %s", err);
+                    set_reason(bufmsg);
+                }
+                G_frame_open = 0;
+                free(G_pending_buf); G_pending_buf = NULL; G_pending_surf_rw = NULL;
+                G_frame_pending = 1;
+                G_pending_abandoned = 0;
+                return 0;
+            }
+            G_frame_open = 0;
+            C_submit++;
+            C_frame_submit++;
+            G_frame_pending = 1;
+            return 1;
+        }
+        /* Host lacks async submit/collect: fall back to blocking endframe. */
+        if (G_endframe(G_dev, G_pending_surf_rw ? (unsigned char *)G_pending_surf_rw
+                                                : G_pending_buf, need * 4u) != 0) {
+            char err[512];
+            host_error(err, sizeof err);
+            {
+                char bufmsg[768];
+                snprintf(bufmsg, sizeof bufmsg,
+                         "GPU frame readback refused [step:readback]: %s", err);
+                set_reason(bufmsg);
+            }
+            G_frame_open = 0;
+        } else {
+            G_frame_open = 0;
+            C_submit++;
+            C_readback++;
+            C_frame_submit++;
+            C_frame_readback++;
+        }
+        G_frame_pending = 1; /* blocking path: already done, collect will land */
+        return 1;
+    } else if (!G_frame_open) {
+        /* No batched frame, but drew via per-draw path. */
+        G_frame_pending = 1;
+        return 1;
+    }
+    G_frame_pending = 1;
+    return 0;
+}
+
+int _sh_gpu_flush_collect(void) {
+    size_t need, k;
+    unsigned char *buf;
+    uint32_t *surf_rw;
+    int ok = 0, replayed = 0, i, abandoned, read_ok = 0;
+    int gprof;
+    struct timespec gt0, gt1, gt2;
+    unsigned batch_ops = 0;
+    unsigned long long rsubmits = 0, rreads = 0;
+    char bufmsg[768];
+
+    if (!G_frame_pending) return 0;
+    buf = G_pending_buf;
+    surf_rw = G_pending_surf_rw;
+    abandoned = G_pending_abandoned;
+    gprof = G_pending_gprof;
+    gt0 = G_pending_gt0;
+
+    G_frame_pending = 0;
+    G_pending_buf = NULL;
+    G_pending_surf_rw = NULL;
+
+    need = (size_t)G_w * (size_t)G_h;
+
     if (abandoned) {
-        /* The recorded ops were discarded with the frame; replay them so
-         * the CPU frame exists exactly as it would without the GPU. */
         G_replaying = 1;
         for (i = 0; i < G_qn; i++) fb_blocks(G_queue[i]);
         G_replaying = 0;
@@ -750,64 +1005,52 @@ int _sh_gpu_flush(void) {
         C_fallback++;
         batch_ops = 0;
     } else if (!buf && !surf_rw) {
-        set_reason("readback buffer allocation failed [step:readback]");
-    } else if (G_frame_open && G_endframe) {
-        /* THE BATCHING CONTRACT: the whole frame was recorded into one
-         * command buffer, so closing it costs exactly one submit, one fence
-         * wait and one readback — whatever the number of passes inside.
-         * The readback converts directly into the surface (surf_rw) unless
-         * the compare policy needs the buffered copy. */
-        if (gprof) clock_gettime(CLOCK_MONOTONIC, &gt0);
-        if (G_endframe(G_dev, surf_rw ? (unsigned char *)surf_rw : buf, need * 4u) != 0) {
+        /* Allocation or submit failed; replay on CPU. */
+    } else if (G_endframe_submit && G_endframe_collect && !G_frame_open) {
+        /* Async path: wait and read back. */
+        if (G_endframe_collect(G_dev, surf_rw ? (unsigned char *)surf_rw : buf, need * 4u) != 0) {
             char err[512];
             host_error(err, sizeof err);
             snprintf(bufmsg, sizeof bufmsg,
-                     "GPU frame readback refused [step:readback]: %s", err);
+                     "GPU frame collect refused [step:collect]: %s", err);
             set_reason(bufmsg);
-            G_frame_open = 0;
         } else {
-            G_frame_open = 0;
-            C_submit++;
             C_readback++;
-            C_frame_submit++;
             C_frame_readback++;
             read_ok = 1;
         }
-    } else if (G_read(G_dev, buf, need * 4u) != 0) {
+    } else if (G_endframe && !G_frame_open && (buf || surf_rw)) {
+        /* Blocking endframe already ran in submit, or per-draw batch-less: if
+         * counters say readback done, treat as ok. */
+        if (C_frame_readback > 0) read_ok = 1;
+        else if (G_read && buf && G_read(G_dev, buf, need * 4u) == 0) {
+            C_readback++; C_frame_readback++; C_frame_submit += C_frame_ops + 1u; read_ok = 1;
+        } else if (G_read && buf) {
+            char err[512];
+            host_error(err, sizeof err);
+            snprintf(bufmsg, sizeof bufmsg, "GPU readback refused [step:readback]: %s", err);
+            set_reason(bufmsg);
+        }
+    } else if (G_read && buf && G_read(G_dev, buf, need * 4u) == 0) {
+        C_readback++; C_frame_readback++; C_frame_submit += C_frame_ops + 1u; read_ok = 1;
+    } else if (buf) {
         char err[512];
         host_error(err, sizeof err);
-        snprintf(bufmsg, sizeof bufmsg,
-                 "GPU readback refused [step:readback]: %s", err);
+        snprintf(bufmsg, sizeof bufmsg, "GPU readback refused [step:readback]: %s", err);
         set_reason(bufmsg);
-    } else {
-        /* Per-draw path (host without the batch symbols): each pass already
-         * submitted its own command buffer, and this readback submits its
-         * own transient one, so the frame cost ops+1 submits — counted, not
-         * assumed, because the profile line is the evidence for the claim. */
-        C_readback++;
-        C_frame_readback++;
-        C_frame_submit += C_frame_ops + 1u;
-        read_ok = 1;
     }
+
     if (read_ok && G_prove_compare) {
         int w = 0, h = 0;
         const uint32_t *surf;
         long mism = 0, structural = 0, soft = 0;
         int mx = 0, bad = 0;
-        /* The CPU frame for exactly these payloads, in order: the oracle.
-         * The stage reference is painted AFTER the replay (it is the last
-         * draw in the frame, as it is on the GPU). */
         G_replaying = 1;
         for (i = 0; i < G_qn; i++) fb_blocks(G_queue[i]);
         G_replaying = 0;
         stage_ref_paint();
         surf = fb_surface(&w, &h);
         if (G_stage_drew && !G_ref_ok) {
-            /* Defensive: the compiler never emits a split it cannot
-             * derive a reference for, so this arm means a generated C
-             * called the runtime directly. Refuse rather than compare a
-             * stage frame against the bare world (which would count a
-             * match the CPU never made). */
             set_reason("stage-reference-uncovered: a stage pair dispatched without a "
                        "compiler-derived CPU reference [step:verify]");
         } else if (surf && w == G_w && h == G_h) {
@@ -823,37 +1066,6 @@ int _sh_gpu_flush(void) {
                 int ad = (dr < 0 ? -dr : dr) + (dg < 0 ? -dg : dg) + (db < 0 ? -db : db);
                 if (!ad) continue;
                 if (ad > mx) mx = ad;
-                /* TWO CLASSES OF DIFFERENCE BETWEEN THE TWO RASTERIZERS.
-                 *
-                 * (1) TINT ROUNDING, at most 1 per channel. fbdev shades
-                 *     with integer arithmetic (r*shade+500)/1000; the
-                 *     fragment stage multiplies r/255 by shade/1000 in
-                 *     float and converts to UNORM8. Any colour whose
-                 *     product lands within half an LSB of a boundary
-                 *     rounds one way on one path and the other way on the
-                 *     other, so a frame with a few shades in it is ~50%
-                 *     pixels different by exactly 1. Invisible, and it is
-                 *     the float transcription point the plan named.
-                 *
-                 * (2) EDGE COVERAGE AND COPLANAR DEPTH, larger than 1.
-                 *     fbdev fills integer scanline spans with an integer
-                 *     depth buffer; the GPU rasterizes float triangles with
-                 *     a float depth buffer. Along a shared edge the two
-                 *     disagree by a pixel (fbdev leaves the hairline seams
-                 *     the GPU does not draw), and where two faces are
-                 *     exactly coplanar -- the game's ceiling sits at the
-                 *     top of its wall cubes -- the two depth buffers pick
-                 *     different winners along the seam. Measured on the
-                 *     game's own first frame at 1280x720: 460,744 px at
-                 *     +-1, 78,896 px structural (8.6%), 381,960 identical.
-                 *
-                 * So: a block-payload frame is accepted when every pixel is
-                 * within FB_BLK_TOL_CH per channel except a bounded
-                 * fraction of structural pixels, and refused (CPU frame
-                 * kept, device off) otherwise -- a blank, culled, wrongly
-                 * shaded or wrongly framed image differs on ~100% of
-                 * pixels and is still refused. Frames that are not block
-                 * payloads (the stage split, --fb-proof) stay exact. */
                 if (dr > FB_BLK_TOL_CH || dr < -FB_BLK_TOL_CH ||
                     dg > FB_BLK_TOL_CH || dg < -FB_BLK_TOL_CH ||
                     db > FB_BLK_TOL_CH || db < -FB_BLK_TOL_CH)
@@ -867,11 +1079,6 @@ int _sh_gpu_flush(void) {
                 int strict = (G_stage_drew != 0) || G_qn == 0;
                 bad = strict ? (mism != 0) : (structural > budget);
                 if (!strict) {
-                    /* NON-DEGENERACY AS WELL AS SIMILARITY. A tolerance on
-                     * its own would accept a frame that dropped the world
-                     * and kept the sky; count lit (non-black) pixels on both
-                     * sides and require the GPU frame to show the same
-                     * amount of drawn scene as the CPU reference. */
                     long litg = 0, litc = 0;
                     for (k = 0; k < need; k++) {
                         const unsigned char *p = buf + k * 4u;
@@ -890,9 +1097,6 @@ int _sh_gpu_flush(void) {
             }
             if (bad) {
                 C_mismatch++;
-                /* SH2_FB_GPU_DUMP=<prefix>: write the two frames a refusal
-                 * is about (prefix-gpu.ppm / prefix-cpu.ppm) so the
-                 * difference can be LOOKED AT instead of inferred. */
                 {
                     const char *dp = getenv("SH2_FB_GPU_DUMP");
                     if (dp && dp[0]) {
@@ -910,23 +1114,14 @@ int _sh_gpu_flush(void) {
                                 }
                             fclose(f);
                         }
-                        /* The payload and the camera it was drawn under,
-                         * so gpu_flush_bench can replay this exact frame
-                         * (SH2_FB_PAYLOAD_FILE + SH2_FB_CAM). */
                         snprintf(path, sizeof path, "%s-payload.txt", dp);
                         f = fopen(path, "wb");
-                        if (f) {
-                            int q;
-                            for (q = 0; q < G_qn; q++)
-                                if (G_queue[q]) fputs(G_queue[q], f);
-                            fclose(f);
-                        }
+                        if (f) { int q; for (q = 0; q < G_qn; q++) if (G_queue[q]) fputs(G_queue[q], f); fclose(f); }
                         snprintf(path, sizeof path, "%s-cam.txt", dp);
                         f = fopen(path, "wb");
                         if (f) {
                             double cx = 0, cy = 0, cz = 0, cc = 1, cs = 0, sh = 0;
                             fb_camera(&cx, &cy, &cz, &cc, &cs, &sh);
-                            /* cos/sin, not degrees: no libm here. */
                             fprintf(f, "%.6f %.6f %.6f %.6f shift=%.6f cos=%.9f sin=%.9f\n",
                                     cx, cy, cz, 0.0, sh, cc, cs);
                             fclose(f);
@@ -952,10 +1147,8 @@ int _sh_gpu_flush(void) {
                          mism, structural, FB_BLK_TOL_PCT, soft, mx);
                 set_reason(bufmsg);
             } else {
-                /* The GPU frame IS the frame: the compare just proved it
-                 * equals the CPU firewall pixel for pixel, so present the
-                 * readback rather than the replay that proved it. */
                 store_bgrx_frame(buf, G_w, G_h);
+                fb_world_landed();
                 C_dispatch++;
                 ok = 1;
                 {
@@ -966,13 +1159,6 @@ int _sh_gpu_flush(void) {
                     log_step("verify", vbuf);
                 }
                 if (!G_prove_every) {
-                    /* PROVEN ONCE, TRUSTED FOR THE PROCESS. The evidence is
-                     * the same (a frame compared pixel for pixel against the
-                     * CPU firewall); the difference is that paying for a
-                     * second full CPU rasterization every frame would put the
-                     * floor above the frame budget it is meant to protect.
-                     * A mismatch still restores the CPU frame and disables the
-                     * device for the rest of the run, unchanged. */
                     G_prove_compare = 0;
                     gpu_log("verify", "first GPU frame verified; GPU frames are authoritative for the rest of this process (SH2_FB_GPU_PROVE=compare verifies every frame)");
                 }
@@ -986,13 +1172,11 @@ int _sh_gpu_flush(void) {
         if (gprof) clock_gettime(CLOCK_MONOTONIC, &gt1);
         if (surf && w == G_w && h == G_h) {
             if (surf_rw) {
-                /* The readback already IS the surface. A real device mapping
-                 * (a temp file or an fb node) still needs the pixels pushed
-                 * to it; /dev/null has no mapping, so this is a no-op there. */
                 fb_sync_device();
             } else {
                 store_bgrx_frame(buf, G_w, G_h);
             }
+            fb_world_landed();
             if (gprof) {
                 clock_gettime(CLOCK_MONOTONIC, &gt2);
                 fprintf(stderr, "gflush direct=%d endframe=%.2fms land=%.2fms\n",
@@ -1008,17 +1192,12 @@ int _sh_gpu_flush(void) {
     }
     free(buf);
     if (!ok && !replayed) {
-        /* The draws were skipped in the CPU branch because the GPU took
-         * them; if the GPU did not produce a frame, the CPU must. */
         G_replaying = 1;
         for (i = 0; i < G_qn; i++) fb_blocks(G_queue[i]);
         G_replaying = 0;
         stage_ref_paint();
         C_fallback++;
     }
-    /* What the frame actually cost, in the terms the batching contract is
-     * stated in. `G_draw` sites are the ops; the batched path pays ONE
-     * submit and ONE readback for all of them. */
     batch_ops = (unsigned)C_frame_ops;
     if (G_stats && G_dev) {
         unsigned sops = 0;
@@ -1042,9 +1221,6 @@ int _sh_gpu_flush(void) {
                  G_w, G_h, C_draw, C_dispatch, C_mismatch, C_refusals, C_fallback,
                  C_frame_submit, C_frame_readback, G_qn,
                  ok ? "(none)" : (G_reason[0] ? G_reason : "(no reason)"));
-        /* THE TAG IS THE VERDICT. `dispatch` means a verified GPU frame;
-         * `refused` means the CPU frame is being kept. Never both, never
-         * an ambiguous "dispatch ... dispatch=0". */
         if (ok) {
             gpu_log("dispatch", b);
         } else {
@@ -1061,4 +1237,11 @@ int _sh_gpu_flush(void) {
     C_frame_readback = 0;
     queue_reset();
     return ok;
+}
+
+int _sh_gpu_flush(void) {
+    if (!_sh_gpu_flush_submit()) {
+        if (!G_frame_pending) return 0;
+    }
+    return _sh_gpu_flush_collect();
 }
