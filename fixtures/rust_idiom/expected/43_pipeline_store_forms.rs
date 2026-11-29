@@ -5,7 +5,7 @@ static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
-thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -117,11 +117,10 @@ impl __ShVal {
 struct __ShVar {
     val: __ShVal,
     exported: bool,
-    readonly: bool,
 }
 impl __ShVar {
     fn empty() -> __ShVar {
-        __ShVar { val: __ShVal::default(), exported: false, readonly: false }
+        __ShVar { val: __ShVal::default(), exported: false }
     }
 }
 
@@ -133,59 +132,7 @@ impl __ShVar {
 struct __ShStore {
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,
-    /// set by a REFUSED ASSIGNMENT: bash answers one by unwinding every
-    /// enclosing compound command back to the top level (the shell keeps
-    /// running, the statement's status is 1). Cleared at the top level, so a
-    /// refused `unset` â which bash fails without unwinding â never sets it.
-    unwind: bool,
-    /// source line of the statement being executed (`__sh_v_at`), which is
-    /// what bash prefixes a refused write's diagnostic with
-    at_line: u32,
 }
-fn __sh_v_rc_trip() -> bool {
-    __SH_VARS.with(|s| std::mem::replace(&mut s.borrow_mut().ro_trip, false))
-}
-
-/// A refused assignment unwinds the enclosing compound commands: the body it
-/// happened in, then every body around it, up to the top-level statement list.
-/// Each emitted body asks this at the end of every statement and leaves itself
-/// when it is set; the top level clears it, so the shell carries on with the
-/// refused assignment's status â exactly what bash does.
-fn __sh_v_unwind_pending() -> bool {
-    __SH_VARS.with(|s| s.borrow().unwind)
-}
-fn __sh_v_unwind_clear() {
-    __SH_VARS.with(|s| s.borrow_mut().unwind = false);
-}
-/// Re-arm the status trip as the function returns to its caller: bash's
-/// function ended on the refused assignment, so the CALL's status is 1 and
-/// the caller's own status write reads it from here.
-fn __sh_v_unwind_trip() {
-    __SH_VARS.with(|s| s.borrow_mut().ro_trip = true);
-}
-
-/// The diagnostic prefix a shell diagnostic carries: bash prints `$0`, and
-/// the emitted program's `$0` is its own argv[0].
-fn __sh_prog() -> String {
-    std::env::args().next().unwrap_or_default()
-}
-/// Record the source line of the statement whose store write can be refused
-/// (`readonly`). Bash's message is `<prog>: line N: <name>: â¦`; the renderer
-/// knows N and hands it here, so no accessor formats a location itself.
-fn __sh_v_at(line: u32) {
-    __SH_VARS.with(|s| s.borrow_mut().at_line = line);
-}
-fn __sh_v_where() -> String {
-    let line = __SH_VARS.with(|s| s.borrow().at_line);
-    if line == 0 {
-        // no source line in the IR for this statement: print the bare prefix
-        // rather than a wrong one (a nested statement in the current markup)
-        __sh_prog()
-    } else {
-        format!("{}: line {}", __sh_prog(), line)
-    }
-}
-
 fn __sh_v_get(name: &str) -> Option<__ShVar> {
     __SH_VARS.with(|s| s.borrow().vars.get(name).cloned())
 }
@@ -194,32 +141,6 @@ fn __sh_v_get(name: &str) -> Option<__ShVar> {
 /// fails the way bash fails (`<name>: readonly variable`, status 1); an
 /// exported name re-syncs the process environment so children inherit the
 /// new value.
-fn __sh_v_put(name: &str, val: __ShVal) {
-    let mut denied = false;
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = &mut *s;
-        let e = st.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
-        if e.readonly {
-            st.ro_trip = true;
-            st.unwind = true;
-            denied = true;
-            return;
-        }
-        e.val = val;
-        if e.exported {
-            let t = e.val.text();
-            std::env::set_var(name, t.as_ref());
-        }
-    });
-    if denied {
-        eprintln!("{}: {}: readonly variable", __sh_v_where(), name);
-        __SH_RC.store(1, Ordering::SeqCst);
-    }
-}
-
-/// Save one name's whole entry (value plus flags) for a scope that must put
-/// it back afterwards â a subshell, a background capture, a dynamic scope.
 fn __sh_v_save(name: &str) -> Option<__ShVar> {
     __sh_v_get(name)
 }
@@ -233,50 +154,20 @@ fn __sh_v_restore_one(name: &str, saved: Option<__ShVar>) {
     });
 }
 
-/// `unset NAME` â a readonly name keeps its entry and fails like bash.
-fn __sh_v_unset(name: &str) {
-    let mut denied = false;
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = &mut *s;
-        match st.vars.get(name) {
-            Some(e) if e.readonly => {
-                st.ro_trip = true;
-                denied = true;
-            }
-            Some(_) => { st.vars.remove(name); }
-            None => {}
-        }
-    });
-    if denied {
-        eprintln!(
-            "{}: unset: {}: cannot unset: readonly variable",
-            __sh_v_where(),
-            name
-        );
-        __SH_RC.store(1, Ordering::SeqCst);
-    }
-}
-
-/// `export NAME` â the flag lives in the store, so every later write keeps
-/// the child environment in sync.
-fn __sh_v_export(name: &str) {
-    let mut val = None;
+fn __sh_v_put(name: &str, val: __ShVal) {
     __SH_VARS.with(|s| {
         let mut s = s.borrow_mut();
         let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
-        e.exported = true;
-        val = Some(e.val.text().into_owned());
+        e.val = val;
+        if e.exported {
+            let t = e.val.text();
+            std::env::set_var(name, t.as_ref());
+        }
     });
-    if let Some(v) = val { std::env::set_var(name, v); }
 }
 
-/// `readonly NAME` / `declare -r` â refusal happens on every later write.
-fn __sh_v_mark_readonly(name: &str) {
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty).readonly = true;
-    });
+fn __sh_v_rc_trip() -> bool {
+    __SH_VARS.with(|s| std::mem::replace(&mut s.borrow_mut().ro_trip, false))
 }
 
 fn __sh_v_fork() -> __ShStore {
@@ -298,26 +189,12 @@ fn __sh_v_i(name: &str) -> i64 {
 fn __sh_v_set_i(name: &str, v: i64) {
     __sh_v_put(name, __ShVal { int: Some(v), ..__ShVal::default() });
 }
-/// In-place mutation of an int home: the store materializes the value, runs
-/// the body, and writes it back through `__sh_v_put` (readonly/export apply).
-fn __sh_vw_i<R>(name: &str, f: impl FnOnce(&std::cell::Cell<i64>) -> R) -> R {
-    let tmp = std::cell::Cell::new(__sh_v_i(name));
-    let r = f(&tmp);
-    __sh_v_set_i(name, tmp.get());
-    r
-}
 
 fn __sh_v_s(name: &str) -> String {
     match __sh_v_get(name) { Some(v) => v.val.text().into_owned(), None => String::new() }
 }
 fn __sh_v_set_s(name: &str, v: impl Into<String>) {
     __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
-}
-fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) -> R {
-    let tmp = std::cell::RefCell::new(__sh_v_s(name));
-    let r = f(&tmp);
-    __sh_v_set_s(name, tmp.into_inner());
-    r
 }
 
 

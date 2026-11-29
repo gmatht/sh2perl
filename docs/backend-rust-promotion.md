@@ -87,6 +87,41 @@ Declaration shapes (`declare`, `declare -i`, `typeset`, `readonly`, `local`,
 statics) was satisfied by absent coverage. `42_declare_store_routing` declares
 all of them, so `pvar = 0` is now a measured zero.
 
+## The write path is split by shape
+
+`declare -x`, `declare -a` and `declare -A` routed their writes through
+`__SH_VARS` correctly but did not COMPILE: the store carried the refusal state
+(`readonly` per entry, `ro_trip`/`unwind`/`at_line` per store) and a plain
+declaration never reads any of it, so `-D warnings` failed them as `dead_code`
+— the one fix (`#[allow]`) the pins forbid.
+
+The store is now emitted in pieces, each defining a disjoint set of names and
+each prunable on its own:
+
+| piece | defines | emitted when |
+|---|---|---|
+| `vars` | the types, `__sh_v_get`/`_s`/`_set_s`, `save`/`restore_one`/`export` | any store use |
+| `vars_put` | `__sh_v_put`: the plain write | a program that cannot refuse |
+| `vars_put_ro` | `__sh_v_put`: the write that refuses (keeps the value, status 1) | a program with `readonly`/`declare -r` |
+| `vars_unset` / `vars_unset_ro` | `__sh_v_unset`, plain vs refusing | same split |
+| `vars_ro` | `__sh_v_rc_trip`, `__sh_v_unwind_*`, `__sh_prog`, `__sh_v_at`/`_where`, `__sh_v_mark_readonly` | any refusal path |
+
+Selection happens at emit time (`program_readonly`, from
+`program_declares_readonly`), the same way `print_words` picks its variant, so
+a shape only touches the state it needs. What is left over after the
+per-function prune is then removed field by field: `prune_store_fields` drops
+a field whose name appears nowhere outside the struct declaration and the
+struct literals (comments do not count as reads — the docs above a field were
+themselves keeping `ro_trip` alive), and rewrites every `__ShStore { … }`
+literal to match. So `declare -x` ships a store with `vars` and `exported`
+only, and `readonly` still ships the full refusal state.
+
+Two shapes reached new emit paths and needed fixing on the way: an int-homed
+`declare -a arr=(1 2 3)` writes `Vec<i64>` through the numeric setter (it used
+to write `Vec<Word>` and fail E0308), and `${arr[@]}` now folds its constant
+offset/length at render time instead of emitting `0 < 0` and five `as` casts
+that clippy rejects.
+
 ## Fixtures
 
 | fixture | proves |
@@ -95,6 +130,11 @@ all of them, so `pvar = 0` is now a measured zero.
 | `41_capture_store_isolation` | the same for `$( … )` and a backtick body, exported and not, plain and arithmetic |
 | `42_declare_store_routing` | every declaration shape binds through the store or a `let`; zero per-variable statics |
 | `43_pipeline_store_forms` | a `printf`-fed stage is isolated; a heredoc loop is NOT (it writes the parent); a `( … )` stays isolated |
+| `44_declare_export` | `declare -x` writes and reads through the store (no `__SHV_` static), `${ex-none}` on an unset name, `unset` |
+| `45_declare_indexed` | `declare -a`: indexed read, negative index, `${#arr[@]}`, `"${arr[@]}"` iteration, element write |
+| `46_declare_assoc` | `declare -A`: key/value read, `${#map[@]}`, `${!map[@]}` (order-independent — see gaps) |
+| `47_readonly_refuse` | `readonly`: the write is REFUSED (status 1, value survives), both `readonly r=1` and the mark-then-assign form |
+| `48_echo_mixed` | plain `echo`, `echo -n` and captures in ONE program: every `__sh_print_words` call site agrees on arity |
 | `28_promote_safe` | `name`, `n` are `let mut` bindings; no store call for either |
 | `23_promote_split` | `plain` (borrow) and `greeting` promote in the same program where `printf -v target` stays stored |
 | `29_promote_poison` | `export`/`readonly`/`unset`/`printf -v` names keep the store |
@@ -118,20 +158,16 @@ by a committed fixture, which is why they are written down here instead.
    the consumer prints nothing. The backend's `__ps_tmp` / FIFO path only
    handles producers the core already lowered; nothing does today. Fixing it
    is a front-end + IR slice, not an emitter one.
-2. **`__sh_print_words` arity can disagree between call sites.** A capture
-   body printing a stored word emitted `(…, true)` while the one-argument
-   helper was the definition → E0061. `drop_true_nl_arg` now bakes the
-   constant `nl` when no call passes `false`, which closes the shape seen
-   here; the underlying inconsistency (one emission path omits the argument,
-   another passes it) is still there for a program that mixes `echo` and
-   `echo -n` with captures.
-3. **`declare -x/-a/-A` do not compile.** They route through the store (so no
-   static appears) but leave store fields no live accessor reads
-   (`readonly`, `ro_trip`, `unwind`, `at_line`), which `-D warnings` rejects as
-   `dead_code`. The write path reads `readonly` unconditionally, so pruning the
-   field is not enough — the write path needs to be split before those shapes
-   can be fixtures. `declare -r`, `readonly`, `typeset`, `declare -i`,
-   `declare plain` and `local*` do compile and are covered.
+2. **`${!map[@]}` / `${!arr[@]}` iterate in a different ORDER than bash.** The
+   rendered map is a `BTreeMap` (sorted) and bash walks an associative array in
+   hash order, so a fixture cannot assert the sequence. `46_declare_assoc`
+   sums key lengths instead; giving the store an insertion-ordered map is the
+   fix, and it is a store-shape change, not an emitter one.
+3. **`__sh_print_words` arity** is now uniform: `drop_true_nl_arg` only fires
+   when EVERY call site has the two-argument shape with a literal `true`, and
+   `48_echo_mixed` exercises plain `echo`, `echo -n` and captures in the same
+   program, so a disagreement fails `--check` instead of hiding behind the
+   constant the old corpus happened to bake.
 
 ## Checks
 

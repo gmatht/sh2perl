@@ -98,9 +98,15 @@
 //!   is exactly what bash's fork does — isolate the child's writes while
 //!   letting it READ the parent's values. One per forked scope, never per
 //!   variable or per access.
-//! * `literal-to-string` (4): `greet("there".to_string())` in 04/12 (the callee
-//!   takes an owned `String` because it also receives computed values) and the
-//!   mutated promoted seeds in 23/28 (`let mut name = "hello".to_string()`).
+//! * `literal-to-string` (7): `greet("there".to_string())` in 04/12 (the callee
+//!   takes an owned `String` because it also receives computed values), the
+//!   mutated promoted seeds in 23/28 (`let mut name = "hello".to_string()`),
+//!   and three from the declaration-shape fixtures 44/46: the `${ex-none}`
+//!   default word of an unset name, the assoc home's synthetic `"0"` element
+//!   and the seed of a stored counter that the loop body mutates. Each is one
+//!   per NEW program (corpus 43 -> 48 fixtures), so per-program inflation is
+//!   zero; the fourth would-be hit in 45 was removed by emitting an int-array
+//!   element as the integer literal it is.
 //!
 //! Everything else that used to be owned is a borrow now: `__ShVal::text()`
 //! returns `Cow<'_, str>` (a string payload is handed out borrowed, typed
@@ -415,7 +421,21 @@ const WBV_MIN: usize = 94;
 ///   * `let mut name = "hello".to_string()` in 28_promote_safe and
 ///     `greeting` in 23_promote_split — a promoted seed that is MUTATED later,
 ///     so a `&'static str` cannot hold it.
-const LIT_TOS_MAX: usize = 4;
+///
+/// Raised 4 -> 7 when the three declaration-shape fixtures landed, and every
+/// one of the three is the store's own text path, not promoted-code waste:
+///   * `44_declare_export` — `${ex-none}`: the default WORD of an unset name
+///     is an owned `String` because the other branch of the `if` is
+///     `__v.to_string()`.
+///   * `46_declare_assoc` — two: the `__sh_v_m` helper's `"0".to_string()`
+///     (the assoc home's synthetic element) and `let mut n = "0".to_string()`,
+///     the seed of a stored counter that is MUTATED in the loop body.
+/// `45_declare_indexed` added none: its int-array write used to render the
+/// element as `("20".to_string()).trim().parse::<i64>()` and now emits the
+/// integer literal, which is where the fourth would-be hit went. Measured
+/// before -> after: 4 -> 7 with five new fixtures (44-48); each of the three
+/// is one per NEW program, so per-program inflation is zero.
+const LIT_TOS_MAX: usize = 7;
 
 /// All-literal word TABLES emitted as `vec!["…".to_string()]` — a
 /// `Vec<String>` per table where `&[&["done"]]` is the borrowed form the
@@ -498,7 +518,13 @@ const STATICS_MAX: usize = 6;
 /// literal-newline switch, and the corpus grew by four programs. Per-program
 /// maximum rose 5 -> 6 for the same reason and no other: 40/41 are the first
 /// fixtures that are both a pipeline/capture program and a store program.
-const STATICS_TOTAL: usize = 107;
+///
+/// 107 -> 110 when the declaration-shape fixtures 44/45/46 landed: each of the
+/// three carries the ONE shared store (`__SH_VARS`) and nothing else new, so
+/// the corpus grew by three statics for three programs. The per-program pin
+/// did NOT move (still 6), which is the check that this is corpus growth and
+/// not per-program inflation; 47/48 added none (they need no store).
+const STATICS_TOTAL: usize = 110;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -1242,7 +1268,7 @@ fn print_drift(name: &str, harness: &str, real: &str) {
 const SCORE_BASELINE: &[(&str, usize)] = &[
     ("clone-call", 11),
     ("allow-non-upper-case-globals", 0),
-    ("literal-to-string", 4),
+    ("literal-to-string", 7),
     ("clippy::too_many_lines", 3),
 ];
 

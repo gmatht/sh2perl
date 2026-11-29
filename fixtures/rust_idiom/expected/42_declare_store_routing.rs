@@ -130,6 +130,44 @@ struct __ShStore {
     /// what bash prefixes a refused write's diagnostic with
     at_line: u32,
 }
+fn __sh_v_get(name: &str) -> Option<__ShVar> {
+    __SH_VARS.with(|s| s.borrow().vars.get(name).cloned())
+}
+
+fn __sh_v_restore_one(name: &str, saved: Option<__ShVar>) {
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        match saved {
+            Some(v) => { s.vars.insert(name.to_string(), v); }
+            None => { s.vars.remove(name); }
+        }
+    });
+}
+
+fn __sh_v_put(name: &str, val: __ShVal) {
+    let mut denied = false;
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        let st = &mut *s;
+        let e = st.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
+        if e.readonly {
+            st.ro_trip = true;
+            st.unwind = true;
+            denied = true;
+            return;
+        }
+        e.val = val;
+        if e.exported {
+            let t = e.val.text();
+            std::env::set_var(name, t.as_ref());
+        }
+    });
+    if denied {
+        eprintln!("{}: {}: readonly variable", __sh_v_where(), name);
+        __SH_RC.store(1, Ordering::SeqCst);
+    }
+}
+
 fn __sh_v_rc_trip() -> bool {
     __SH_VARS.with(|s| std::mem::replace(&mut s.borrow_mut().ro_trip, false))
 }
@@ -174,92 +212,6 @@ fn __sh_v_where() -> String {
     }
 }
 
-fn __sh_v_get(name: &str) -> Option<__ShVar> {
-    __SH_VARS.with(|s| s.borrow().vars.get(name).cloned())
-}
-
-/// Write one value through the store. A readonly name keeps its value and
-/// fails the way bash fails (`<name>: readonly variable`, status 1); an
-/// exported name re-syncs the process environment so children inherit the
-/// new value.
-fn __sh_v_put(name: &str, val: __ShVal) {
-    let mut denied = false;
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = &mut *s;
-        let e = st.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
-        if e.readonly {
-            st.ro_trip = true;
-            st.unwind = true;
-            denied = true;
-            return;
-        }
-        e.val = val;
-        if e.exported {
-            let t = e.val.text();
-            std::env::set_var(name, t.as_ref());
-        }
-    });
-    if denied {
-        eprintln!("{}: {}: readonly variable", __sh_v_where(), name);
-        __SH_RC.store(1, Ordering::SeqCst);
-    }
-}
-
-/// Save one name's whole entry (value plus flags) for a scope that must put
-/// it back afterwards â a subshell, a background capture, a dynamic scope.
-fn __sh_v_save(name: &str) -> Option<__ShVar> {
-    __sh_v_get(name)
-}
-fn __sh_v_restore_one(name: &str, saved: Option<__ShVar>) {
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        match saved {
-            Some(v) => { s.vars.insert(name.to_string(), v); }
-            None => { s.vars.remove(name); }
-        }
-    });
-}
-
-/// `unset NAME` â a readonly name keeps its entry and fails like bash.
-fn __sh_v_unset(name: &str) {
-    let mut denied = false;
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = &mut *s;
-        match st.vars.get(name) {
-            Some(e) if e.readonly => {
-                st.ro_trip = true;
-                denied = true;
-            }
-            Some(_) => { st.vars.remove(name); }
-            None => {}
-        }
-    });
-    if denied {
-        eprintln!(
-            "{}: unset: {}: cannot unset: readonly variable",
-            __sh_v_where(),
-            name
-        );
-        __SH_RC.store(1, Ordering::SeqCst);
-    }
-}
-
-/// `export NAME` â the flag lives in the store, so every later write keeps
-/// the child environment in sync.
-fn __sh_v_export(name: &str) {
-    let mut val = None;
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
-        e.exported = true;
-        val = Some(e.val.text().into_owned());
-    });
-    if let Some(v) = val { std::env::set_var(name, v); }
-}
-
-/// `readonly NAME` / `declare -r` â refusal happens on every later write.
 fn __sh_v_mark_readonly(name: &str) {
     __SH_VARS.with(|s| {
         let mut s = s.borrow_mut();
@@ -279,26 +231,12 @@ fn __sh_v_i(name: &str) -> i64 {
 fn __sh_v_set_i(name: &str, v: i64) {
     __sh_v_put(name, __ShVal { int: Some(v), ..__ShVal::default() });
 }
-/// In-place mutation of an int home: the store materializes the value, runs
-/// the body, and writes it back through `__sh_v_put` (readonly/export apply).
-fn __sh_vw_i<R>(name: &str, f: impl FnOnce(&std::cell::Cell<i64>) -> R) -> R {
-    let tmp = std::cell::Cell::new(__sh_v_i(name));
-    let r = f(&tmp);
-    __sh_v_set_i(name, tmp.get());
-    r
-}
 
 fn __sh_v_s(name: &str) -> String {
     match __sh_v_get(name) { Some(v) => v.val.text().into_owned(), None => String::new() }
 }
 fn __sh_v_set_s(name: &str, v: impl Into<String>) {
     __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
-}
-fn __sh_vw_s<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<String>) -> R) -> R {
-    let tmp = std::cell::RefCell::new(__sh_v_s(name));
-    let r = f(&tmp);
-    __sh_v_set_s(name, tmp.into_inner());
-    r
 }
 
 

@@ -2131,18 +2131,24 @@ fn prune_unused_helpers(text: String) -> String {
     // `helper_source` is empty (or whose name has no `fn __sh_` prefix)
     // is skipped; the two-word `print_words` variants both render
     // `__sh_print_words`, which the duplicate-tolerant scan handles.
-    let helper_names: Vec<String> = HELPER_ORDER
-        .iter()
-        .filter_map(|h| {
-            let src = helper_source(h);
-            let name: String = src
-                .strip_prefix("fn ")?
+    // EVERY top-level `fn` in every helper text — a helper group can hold
+    // several functions (the store does), and each is an item the compiler
+    // checks on its own: an unreachable one is `dead_code` under -D warnings.
+    let mut helper_names: Vec<String> = Vec::new();
+    for h in HELPER_ORDER {
+        for line in helper_source(h).lines() {
+            let Some(rest) = line.strip_prefix("fn ") else {
+                continue;
+            };
+            let name: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
-            (!name.is_empty()).then_some(name)
-        })
-        .collect();
+            if !name.is_empty() && !helper_names.contains(&name) {
+                helper_names.push(name);
+            }
+        }
+    }
     let helpers: Vec<&str> = helper_names.iter().map(|s| s.as_str()).collect();
     // multi-pass: a helper pruned in pass N may orphan another helper
     // whose only caller was the pruned one — pass N+1 picks it up.
@@ -2151,10 +2157,16 @@ fn prune_unused_helpers(text: String) -> String {
         let lines: Vec<&str> = current.lines().collect();
         let mut drop: Vec<usize> = Vec::new();
         for (i, line) in lines.iter().enumerate() {
-            let t = line.trim_start();
-            // a definition is `fn NAME(` or `fn NAME<…>(`: a generic helper
-            // (`__sh_print_words<W: AsRef<str>>`) must still be recognised,
-            // or it can never be pruned
+            // a definition is a TOP-LEVEL `fn NAME(` or `fn NAME<…>(`: a
+            // generic helper (`__sh_print_words<W: AsRef<str>>`) must still
+            // be recognised, or it can never be pruned, and an indented
+            // `fn` (a method in `impl __ShVal`) must never be a candidate —
+            // its closing brace is indented too, so the body scan below
+            // would swallow the rest of the impl
+            if !line.starts_with("fn ") {
+                continue;
+            }
+            let t = line;
             let Some(name) = helpers
                 .iter()
                 .find(|n| t.starts_with(&format!("fn {n}(")) || t.starts_with(&format!("fn {n}<")))
@@ -2191,7 +2203,17 @@ fn prune_unused_helpers(text: String) -> String {
                         j += 1;
                     }
                 }
-                for k in i..=j.min(lines.len().saturating_sub(1)) {
+                // the definition's own doc block goes with it: a `///` line
+                // with nothing under it is clippy's "empty line after doc
+                // comment", and the store's pieces each carry docs
+                let mut first = i;
+                while first > 0
+                    && lines[first - 1].trim_start().starts_with("//")
+                    && !lines[first - 1].starts_with(' ')
+                {
+                    first -= 1;
+                }
+                for k in first..=j.min(lines.len().saturating_sub(1)) {
                     drop.push(k);
                 }
             }
@@ -2399,6 +2421,257 @@ fn prune_store_block(text: String) -> String {
     }
     while cur.contains("\n\n\n") {
         cur = cur.replace("\n\n\n", "\n\n");
+    }
+    cur
+}
+
+/// The prologue `${a[@]:off:len}` shares between its copy (`to_vec`) and
+/// join (`join(" ")`) forms: it defines `__s`/`__e` over `__v` with bash's
+/// semantics — a negative offset counts back from the end, a missing or
+/// negative length runs to the end.
+///
+/// The constant cases are folded at render time: `${a[@]}` (offset 0, no
+/// length) is the common shape, and emitting the general form for it
+/// produced `0 < 0`, `-1 < 0` and a pile of `as usize`/`as i64` casts that
+/// clippy refuses. The general form keeps the same semantics with
+/// `TryFrom` casts, so a debug build cannot wrap.
+fn array_slice_prologue(off: &str, len: &str) -> String {
+    let off_n = off.trim().parse::<i64>().ok();
+    let len_n = len.trim().parse::<i64>().ok();
+    match (off_n, len_n) {
+        // `${a[@]}` / `${a[@]:0}` — the whole array
+        (Some(o), Some(l)) if o == 0 && l < 0 => {
+            "let __s = 0usize; let __e = __v.len(); ".to_string()
+        }
+        (Some(o), Some(l)) if o > 0 && l < 0 => format!(
+            "let __s = {o}usize.min(__v.len()); let __e = __v.len(); "
+        ),
+        (Some(o), Some(l)) if o >= 0 => format!(
+            "let __s = {o}usize.min(__v.len()); let __e = (__s + {l}usize).min(__v.len()); "
+        ),
+        (Some(o), Some(l)) if l < 0 => format!(
+            "let __s = __v.len().saturating_sub({k}usize); let __e = __v.len(); ",
+            k = -o
+        ),
+        (Some(o), Some(l)) => format!(
+            "let __s = __v.len().saturating_sub({k}usize); let __e = (__s + {l}usize).min(__v.len()); ",
+            k = -o
+        ),
+        _ => "let __n = __v.len(); \
+              let __o = { use std::convert::TryFrom as _; \
+                  let k = {off}; let n = i64::try_from(__n).unwrap_or(i64::MAX); \
+                  let i = if k < 0 { n + k } else { k }; \
+                  usize::try_from(i.max(0)).unwrap_or(0) }; \
+              let __o = __o.min(__n); \
+              let __l = { use std::convert::TryFrom as _; \
+                  let k = {len}; \
+                  if k < 0 { i64::try_from(__n).unwrap_or(i64::MAX) - i64::try_from(__o).unwrap_or(0) } else { k } }; \
+              let __s = __o; \
+              let __e = { use std::convert::TryFrom as _; \
+                  let e = i64::try_from(__s).unwrap_or(i64::MAX) + __l; \
+                  usize::try_from(e.max(i64::try_from(__s).unwrap_or(0))).unwrap_or(__n) }.min(__n); "
+            .replace("{off}", off)
+            .replace("{len}", len),
+    }
+}
+
+/// True when a brace body is a struct LITERAL: every top-level entry is
+/// `field: value`. `struct Ty { … }`, `impl Ty { … }` and a function's
+/// `-> Ty { … }` body all name a type without being a literal.
+fn is_field_literal(inner: &str) -> bool {
+    let entries = split_args(inner);
+    entries.iter().any(|e| !e.trim().is_empty())
+        && entries.iter().all(|e| {
+            let t = e.trim();
+            if t.is_empty() || t.starts_with("..") {
+                return true;
+            }
+            let key: String = t
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            !key.is_empty() && t[key.len()..].trim_start().starts_with(':')
+        })
+}
+
+/// Drop the store fields NOTHING reads, from the struct and from every
+/// initializer of it.
+///
+/// Which state the store carries depends on which helpers survived: the
+/// refusal state (`readonly` on an entry, `ro_trip`/`unwind`/`at_line` on the
+/// store) is read only by the refusing write path, the unset path and the
+/// diagnostic prefix, so a program whose shapes never refuse
+/// (`declare -x`, `declare -a`, `declare -A`) must not carry those fields at
+/// all — an unused field is a `dead_code` error under `-D warnings`, and the
+/// option of an `#[allow]` is not open. A field is dropped only when its name
+/// appears NOWHERE outside the struct declaration and the `__ShStore { … }`
+/// initializers, so no reference can dangle.
+fn prune_store_fields(t: &str) -> String {
+    let mut cur = t.to_string();
+    for name in ["__ShVar", "__ShStore"] {
+        let decl = format!("struct {name} {{");
+        let Some(sp) = cur.find(&decl) else { continue };
+        let Some(ob) = cur[sp..].find('{').map(|o| sp + o) else {
+            continue;
+        };
+        let Some(cb) = scan_matching(&cur, ob) else {
+            continue;
+        };
+        // the struct's own field lines: `    <ident>: …` with the `///`
+        // block directly above each field
+        let body = cur[ob + 1..cb].to_string();
+        let mut fields: Vec<String> = Vec::new();
+        for line in body.lines() {
+            let t = line.trim_start();
+            if !line.starts_with("    ") || t.starts_with("//") || t.starts_with('#') {
+                continue;
+            }
+            let Some(colon) = t.find(':') else { continue };
+            let f: String = t[..colon]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !f.is_empty() && f != "pub" {
+                fields.push(f);
+            }
+        }
+        if fields.is_empty() {
+            continue;
+        }
+        // every span that mentions a field name for a reason OTHER than being
+        // a field of this struct: the declaration and each `NAME { … }` literal
+        let mut spans: Vec<(usize, usize)> = vec![(ob, cb)];
+        let mut from = 0usize;
+        while let Some(p) = cur[from..].find(&format!("{name} {{")) {
+            let at = from + p;
+            // the DECLARATION is not an initializer: `struct __ShStore {`,
+            // `impl __ShVar {` and `-> __ShVar {` all name the type too, and
+            // rebuilding one as a literal would rewrite code that is not a
+            // literal. A literal's every top-level entry is `field: value`.
+            if at == sp {
+                from = at + 1;
+                continue;
+            }
+            let Some(o) = cur[at..].find('{').map(|x| at + x) else {
+                break;
+            };
+            let Some(c) = scan_matching(&cur, o) else { break };
+            if is_field_literal(&cur[o + 1..c]) {
+                spans.push((o, c));
+            }
+            // advance by ONE byte: `impl __ShVar {` (not a literal) encloses
+            // the real literal, and jumping past its brace would hide it
+            from = at + 1;
+        }
+        spans.sort_unstable();
+        let mut outside = String::with_capacity(cur.len());
+        let mut last = 0usize;
+        for (a, b) in &spans {
+            if *a < last || *b < *a {
+                continue;
+            }
+            outside.push_str(&cur[last..*a]);
+            last = *b + 1;
+        }
+        if last <= cur.len() {
+            outside.push_str(&cur[last..]);
+        }
+        // a comment does not READ a field: the docs explain the state the
+        // store carries, and keeping a field alive for its prose would defeat
+        // the whole point
+        let outside: String = outside
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dead: Vec<&String> = fields
+            .iter()
+            .filter(|f| word_count(&outside, f) == 0)
+            .collect();
+        if dead.is_empty() {
+            continue;
+        }
+        // 1. the initializers: keep the entries whose key is live. Line-wise:
+        // every store literal the emitter writes is one line, and a line-based
+        // rewrite cannot be confused by a `struct`/`impl`/`-> Ty {` occurrence
+        // that merely NAMES the type.
+        let mut rebuilt_lines: Vec<String> = Vec::new();
+        for line in cur.lines() {
+            let mut out_line = line.to_string();
+            let prefix = line
+                .find(&format!("{name} {{"))
+                .map(|at| line[..at].trim_end().to_string());
+            if let Some(prefix) = prefix {
+                let named_type = prefix.ends_with("struct")
+                    || prefix.ends_with("impl")
+                    || prefix.ends_with("->");
+                if !named_type {
+                    let at = line.find(&format!("{name} {{")).unwrap_or(0);
+                    if let Some(o) = line[at..].find('{').map(|x| at + x) {
+                        if let Some(c) = scan_matching(line, o) {
+                            let inner = &line[o + 1..c];
+                            if is_field_literal(inner) {
+                                let mut kept: Vec<String> = Vec::new();
+                                for e in split_args(inner) {
+                                    let key: String = e
+                                        .trim()
+                                        .chars()
+                                        .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                                        .collect();
+                                    if key.is_empty()
+                                        || !dead.iter().any(|d| d.as_str() == key)
+                                    {
+                                        kept.push(e.trim().to_string());
+                                    }
+                                }
+                                out_line = format!(
+                                    "{}{name} {{ {} }}{}",
+                                    &line[..at],
+                                    kept.join(", "),
+                                    &line[c + 1..]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            rebuilt_lines.push(out_line);
+        }
+        cur = rebuilt_lines.join("\n");
+        // 2. the declaration: drop the dead field lines (with their docs)
+        let Some(ob2) = cur.find(&decl).map(|sp| sp + decl.len() - 1) else {
+            continue;
+        };
+        let Some(cb2) = scan_matching(&cur, ob2) else {
+            continue;
+        };
+        let body2 = cur[ob2 + 1..cb2].to_string();
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut pending_docs: Vec<String> = Vec::new();
+        for line in body2.lines() {
+            let t = line.trim_start();
+            if t.starts_with("///") || t.starts_with("//") {
+                pending_docs.push(line.to_string());
+                continue;
+            }
+            if line.starts_with("    ") {
+                let key: String = t
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if dead.iter().any(|d| d.as_str() == key) {
+                    pending_docs.clear();
+                    continue;
+                }
+            }
+            out_lines.extend(pending_docs.drain(..));
+            out_lines.push(line.to_string());
+        }
+        let mut rebuilt_body = out_lines.join("\n");
+        if cur[ob2 + 1..cb2].ends_with('\n') && !rebuilt_body.ends_with('\n') {
+            rebuilt_body.push('\n');
+        }
+        cur = format!("{}{}{}", &cur[..ob2 + 1], rebuilt_body, &cur[cb2..]);
     }
     cur
 }
@@ -6193,6 +6466,7 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     let text = prune_unused_statics(text);
     let text = prune_unused_ordering_import(text);
     let text = prune_store_block(text);
+    let text = prune_store_fields(&text);
     // The store's field set has to match the helpers that SURVIVED the prune:
     // a declaration shape that only writes (`declare -x x`) leaves `ro_trip`/
     // `unwind`/`at_line`/`readonly` unread, and an unread field is `dead_code`
@@ -7442,6 +7716,9 @@ impl Render {
     /// Store a whole value of the given class.
     fn v_store(&mut self, name: &str, cls: &str, e: &str) -> String {
         self.add_helper(&format!("vars_{cls}"));
+        // the ONE write path (`__sh_v_put`), in the plain or the refusing
+        // variant — chosen at emit time from `program_readonly`
+        self.add_helper("vars_put");
         let k = self.tls(name);
         // The TEXT store's value parameter is `impl Into<String>`, so a
         // literal that still carries `.to_string()` was converted into a
@@ -7779,7 +8056,12 @@ impl Render {
             let m = self.ident_base(name);
             return format!("{m} = {};", Self::unparen(e));
         }
-        self.v_store(name, "w", e)
+        // The STORE class must be the one every read of this name uses: an
+        // int-homed array (`declare -a a=(1 2 3)` with all-int elements) is
+        // `Vec<i64>` in the store, so a `Vec<Word>` write would not compile
+        // against its `__sh_v_n_at`/`__sh_v_n` readers.
+        let cls = if self.is_int_array(name) { "n" } else { "w" };
+        self.v_store(name, cls, e)
     }
 
     fn push_arr(&mut self, name: &str, e: &str) -> String {
@@ -7919,17 +8201,20 @@ impl Render {
             // key proven non-negative: render with usize — no i64 temp,
             // no negative-wrap, no `as usize` cast at the index site.
             format!(
-                "{{ let __k = {key} as usize; let __n = __sh_v_len({m}) as usize; \
+                "{{ use std::convert::TryFrom as _; \
+                   let __k = usize::try_from({key}).unwrap_or(0); \
+                   let __n = usize::try_from(__sh_v_len({m})).unwrap_or(0); \
                    if __k >= __n {{ std::process::exit(1); }} \
                    __sh_v_w_at({m}, __k) }}"
             )
         } else {
             // key is i64 expr (may be negative); len from Vec.
             format!(
-                "{{ let __k = {key}; let __n = __sh_v_len({m}) as i64; \
+                "{{ let __k = {key}; let __n = __sh_v_len({m}); \
                    let __idx = if __k < 0 {{ __n + __k }} else {{ __k }}; \
                    if __idx < 0 || __idx >= __n {{ std::process::exit(1); }} \
-                   __sh_v_w_at({m}, __idx as usize) }}"
+                   let __i = {{ use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }}; \
+                   __sh_v_w_at({m}, __i) }}"
             )
         }
     }
@@ -7957,10 +8242,11 @@ impl Render {
         }
         let m = self.tls(var);
         format!(
-            "{{ let __k = {key}; let __n = __sh_v_len({m}) as i64; \
+            "{{ let __k = {key}; let __n = __sh_v_len({m}); \
                let __idx = if __k < 0 {{ __n + __k }} else {{ __k }}; \
                if __idx < 0 || __idx >= __n {{ std::process::exit(1); }} \
-               __sh_v_n_at({m}, __idx as usize) }}"
+               let __i = {{ use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }}; \
+               __sh_v_n_at({m}, __i) }}"
         )
     }
 
@@ -8005,24 +8291,66 @@ impl Render {
                     return format!("{m}[{idx}] = ({val}).into();");
                 }
             }
+            let idx = Self::index_usize(key);
             if self.local_array_is_int(name) {
                 return format!(
-                    "{{ let v = ({val}).trim().parse::<i64>().unwrap_or(0); let i: usize = {key} as usize; {m}[i] = v; }}"
+                    "{{ let v = ({val}).trim().parse::<i64>().unwrap_or(0); let i: usize = {idx}; {m}[i] = v; }}"
                 );
             }
-            return format!("{{ let i: usize = {key} as usize; {m}[i] = ({val}).into(); }}");
+            return format!("{{ let i: usize = {idx}; {m}[i] = ({val}).into(); }}");
         }
         let m = self.tls(name);
+        let idx = Self::index_usize(key);
         if self.is_int_array(name) {
+            // an integer literal is already an i64: no parse, no owned String.
+            // The word arrives as `("20".to_string())`, so the literal is
+            // unwrapped from its quoting AND its `to_string()` before the test.
+            let num = Self::int_literal_of(val)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| format!("({val}).trim().parse::<i64>().unwrap_or(0)"));
             return format!(
-                "{{ let __val = ({val}).trim().parse::<i64>().unwrap_or(0); __sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); let i = {key} as usize; \
+                "{{ let __val = {num}; __sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); let i: usize = {idx}; \
                  if b.len() <= i {{ b.resize(i + 1, 0); }} b[i] = __val; }}); }}"
             );
         }
         format!(
-            "{{ let __val = {val}; __sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); let i = {key} as usize; \
+            "{{ let __val = {val}; __sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); let i: usize = {idx}; \
              if b.len() <= i {{ b.resize(i + 1, Word::Borrowed(\"\")); }} b[i] = __val.into(); }}); }}"
         )
+    }
+
+    /// The integer a rendered word stands for, when that word is nothing but
+    /// a decimal literal — `7`, `("7")`, `("7".to_string())`, `("7").to_string()`.
+    /// Anything else (a variable, an arithmetic expression) yields None and
+    /// keeps the parse-at-runtime form.
+    fn int_literal_of(word: &str) -> Option<i64> {
+        let digits: String = word
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        let noise: String = word
+            .chars()
+            .filter(|c| !c.is_ascii_digit() && *c != '-')
+            .collect();
+        let noise = noise.replace("to_string", "").replace(['"', '(', ')', '.'], "");
+        if noise.trim().is_empty() && !digits.is_empty() && digits.matches('-').count() <= 1 {
+            digits.parse::<i64>().ok()
+        } else {
+            None
+        }
+    }
+
+    /// A store index as a `usize`: a constant needs no cast at all, and a
+    /// runtime one converts instead of `as usize` (a truncating `as` is a
+    /// clippy error at `-D warnings`, and wraps in debug).
+    fn index_usize(key: &str) -> String {
+        let k = key.trim();
+        if let Ok(n) = k.parse::<i64>() {
+            if n >= 0 {
+                return n.to_string();
+            }
+        }
+        format!("{{ use std::convert::TryFrom as _; usize::try_from({k}).unwrap_or(0) }}")
     }
 
     /// Assoc-map read.
@@ -10452,6 +10780,7 @@ impl Render {
                 } else {
                     // the store's own unset: a readonly name refuses
                     let m = self.tls(name);
+                    self.add_helper("vars_unset");
                     self.emit(&format!("__sh_v_unset({m});"));
                 }
                 std::env::remove_var(name);
@@ -11376,7 +11705,7 @@ impl Render {
                     };
                     let arr = self.read_arr(var);
                     return format!(
-                        "{{ let __v = {arr}; let __o = if {off} < 0 {{ (__v.len() as i64 + {off}).max(0) }} else {{ {off} }} as usize; let __o = __o.min(__v.len()); let __l = if {len} < 0 {{ __v.len() as i64 - __o as i64 }} else {{ {len} }};                          let __s = __o.max(0) as usize; let __e = ((__s as i64 + __l).max(__s as i64)).min(__v.len() as i64) as usize; let __e = __e.max(__s);                          __v[__s..__e].to_vec() }}"
+                        "{{ let __v = {arr}; {}__v[__s..__e].to_vec() }}", array_slice_prologue(&off, &len)
                     );
                 }
                 return self.read_arr(var);
@@ -13342,7 +13671,7 @@ impl Render {
             self.add_helper("cat");
             let m = self.tls(name);
             self.emit(&format!(
-                "{{ let __words = __sh_cat(&[{}]); __sh_vw_m({m}, |v| {{ let mut __m = v.borrow_mut(); __m.clear(); \
+                "{{ let __words: Vec<Word> = __sh_cat(&[{}] as &[Vec<Word>]); __sh_vw_m({m}, |v| {{ let mut __m = v.borrow_mut(); __m.clear(); \
                  for __w in __words {{ if let Some(rest) = __w.strip_prefix('[') {{ \
                  if let Some(eq) = rest.find(']') {{ let __k = rest[..eq].to_string(); \
                  let __v = rest[eq + 2..].to_string(); __m.insert(__k, __v); }} }} }} }}); }}",
@@ -14058,8 +14387,12 @@ impl Render {
                 // The two arms must agree in TYPE: a borrowable local reads
                 // as `&str` while `{val}` (a literal default) renders as an
                 // owned `String`, so stringify whichever arm wins.
+                // bind as `&str` (an identity for a borrowed read, a borrow
+                // for a store read) so the arms agree on the owned `String`
+                // `{val}` renders as — `__v.to_string()` on an already-owned
+                // `__v` is clippy's redundant_clone
                 format!(
-                    "{{ let __v = {var_expr}; if __v.is_empty() {{ {val} }} else {{ __v.to_string() }} }}"
+                    "{{ let __t = {var_expr}; let __v: &str = __t.as_ref(); if __v.is_empty() {{ {val} }} else {{ __v.to_string() }} }}"
                 )
             }
             "=" | ":=" => {
@@ -14137,7 +14470,7 @@ impl Render {
                 {
                     let arr = self.read_arr(&name.to_string());
                     return format!(
-                        "{{ let __v = {arr}; let __o = if {off} < 0 {{ (__v.len() as i64 + {off}).max(0) }} else {{ {off} }} as usize; let __o = __o.min(__v.len()); let __l = if {len} < 0 {{ __v.len() as i64 - __o as i64 }} else {{ {len} }};                          let __s = __o.max(0) as usize; let __e = ((__s as i64 + __l).max(__s as i64)).min(__v.len() as i64) as usize; let __e = __e.max(__s);                          __v[__s..__e].join(\" \") }}"
+                        "{{ let __v = {arr}; {}__v[__s..__e].join(\" \") }}", array_slice_prologue(&off, &len)
                     );
                 }
                 self.add_helper("substr");
@@ -15364,9 +15697,28 @@ impl Render {
             IrStmt::DeclareArray { var, elements, .. } => {
                 self.mark_written(var);
                 self.arrays.insert(var.clone());
-                let items: Vec<String> = elements.iter().map(|i| self.words_expr(i)).collect();
-                self.add_helper("cat");
-                let st = self.write_arr(var, &format!("__sh_cat(&[{}])", items.join(", ")));
+                let st = if self.is_int_array(var) {
+                    // the int home holds `Vec<i64>`: parse each literal once
+                    // at render time (the verdict proved every element is an
+                    // integer), the same shape the `setArray` path emits
+                    let lits: Vec<String> = elements
+                        .iter()
+                        .map(|e| match e {
+                            IrExpr::Int(n) => n.to_string(),
+                            IrExpr::Str(t, _) => t
+                                .trim()
+                                .parse::<i64>()
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|_| "0".to_string()),
+                            _ => "0".to_string(),
+                        })
+                        .collect();
+                    self.write_arr(var, &format!("vec![{}]", lits.join(", ")))
+                } else {
+                    let items: Vec<String> = elements.iter().map(|i| self.words_expr(i)).collect();
+                    self.add_helper("cat");
+                    self.write_arr(var, &format!("__sh_cat(&[{}])", items.join(", ")))
+                };
                 self.emit(&st);
                 self.emit("__SH_RC.store(0, Ordering::SeqCst);");
             }
@@ -17167,6 +17519,17 @@ impl Render {
         // carries `__ShVar`/`__ShVal`, and a program with no unpromoted
         // variable must not carry a dead static)
         if self.helpers.contains("vars") {
+            // The refusal state (`readonly` refusal, its status trip and the
+            // source line a diagnostic carries) is only reachable in a
+            // program that can refuse a write at all: `declare -x`/`-a`/`-A`
+            // carry the plain store, and no dead field can appear because
+            // none was emitted.
+            // the refusal half is ALWAYS offered: whether a program refuses a
+            // write is not known here (`rc_trip_reword` can turn a status
+            // write into `__sh_v_rc_trip()` afterwards), and the per-function
+            // prune below removes every piece this program never calls —
+            // along with the store fields that piece alone reads.
+            self.helpers.insert("vars_ro".to_string());
             self.emit("thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }");
         }
         // the SAME element type the merged `__ShState::traps` field has: the
@@ -17227,6 +17590,28 @@ impl Render {
             if *h == "print_words_noesc" {
                 continue;
             }
+            // The write path comes in two texts that define the SAME
+            // function: the plain one (value + export sync) and the refusing
+            // one (readonly, its status trip, its diagnostic line). Only the
+            // shape the program can reach is emitted, so a program without a
+            // readonly name never carries the refusal state.
+            if *h == "vars_put" || *h == "vars_unset" {
+                let variant = if self.program_readonly {
+                    format!("{h}_ro")
+                } else {
+                    (*h).to_string()
+                };
+                let src = helper_source(&variant);
+                if !src.is_empty() {
+                    self.emit(src);
+                    self.emit("");
+                }
+                continue;
+            }
+            if *h == "vars_put_ro" || *h == "vars_unset_ro" {
+                continue;
+            }
+
             if self.helpers.contains(*h) {
                 let src = helper_source(h);
                 self.emit(src);
@@ -17344,7 +17729,8 @@ const HELPER_ORDER: &[&str] = &[
     "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
     "div", "mod", "capture", "run_traps", "lines",
-    "vars", "vars_fork", "vars_i", "vars_s", "vars_w", "vars_n", "vars_m", "vars_len",
+    "vars", "vars_put", "vars_put_ro", "vars_unset", "vars_unset_ro", "vars_ro", "vars_fork",
+    "vars_i", "vars_s", "vars_w", "vars_n", "vars_m", "vars_len",
 ];
 
 /// `__sh_*` names that are NOT in `HELPER_ORDER` but still own an
@@ -17460,6 +17846,8 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "rand" => &["cap_bytes"],
         "capture" => &[],
         "vars" => &[],
+        "vars_put" | "vars_unset" | "vars_ro" => &["vars"],
+        "vars_put_ro" | "vars_unset_ro" => &["vars"],
         "vars_i" | "vars_s" | "vars_w" | "vars_m" | "vars_len" => &["vars"],
         "vars_n" => &["vars", "vars_w"],
         "vars_fork" => &["vars"],
@@ -18056,7 +18444,103 @@ struct __ShStore {
     /// what bash prefixes a refused write's diagnostic with
     at_line: u32,
 }
-fn __sh_v_rc_trip() -> bool {
+fn __sh_v_get(name: &str) -> Option<__ShVar> {
+    __SH_VARS.with(|s| s.borrow().vars.get(name).cloned())
+}
+
+/// Write one value through the store. A readonly name keeps its value and
+/// fails the way bash fails (`<name>: readonly variable`, status 1); an
+/// exported name re-syncs the process environment so children inherit the
+/// new value.
+fn __sh_v_save(name: &str) -> Option<__ShVar> {
+    __sh_v_get(name)
+}
+fn __sh_v_restore_one(name: &str, saved: Option<__ShVar>) {
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        match saved {
+            Some(v) => { s.vars.insert(name.to_string(), v); }
+            None => { s.vars.remove(name); }
+        }
+    });
+}
+
+/// `export NAME` — the flag lives in the store, so every later write keeps
+/// the child environment in sync.
+fn __sh_v_export(name: &str) {
+    let mut val = None;
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
+        e.exported = true;
+        val = Some(e.val.text().into_owned());
+    });
+    if let Some(v) = val { std::env::set_var(name, v); }
+}"#,
+        "vars_put" => r#"fn __sh_v_put(name: &str, val: __ShVal) {
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
+        e.val = val;
+        if e.exported {
+            let t = e.val.text();
+            std::env::set_var(name, t.as_ref());
+        }
+    });
+}"#,
+        "vars_put_ro" => r#"fn __sh_v_put(name: &str, val: __ShVal) {
+    let mut denied = false;
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        let st = &mut *s;
+        let e = st.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
+        if e.readonly {
+            st.ro_trip = true;
+            st.unwind = true;
+            denied = true;
+            return;
+        }
+        e.val = val;
+        if e.exported {
+            let t = e.val.text();
+            std::env::set_var(name, t.as_ref());
+        }
+    });
+    if denied {
+        eprintln!("{}: {}: readonly variable", __sh_v_where(), name);
+        __SH_RC.store(1, Ordering::SeqCst);
+    }
+}"#,
+        "vars_unset" => r#"fn __sh_v_unset(name: &str) {
+    __SH_VARS.with(|s| {
+        s.borrow_mut().vars.remove(name);
+    });
+}"#,
+        "vars_unset_ro" => r#"/// `unset NAME` — a readonly name keeps its entry and fails like bash.
+fn __sh_v_unset(name: &str) {
+    let mut denied = false;
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        let st = &mut *s;
+        match st.vars.get(name) {
+            Some(e) if e.readonly => {
+                st.ro_trip = true;
+                denied = true;
+            }
+            Some(_) => { st.vars.remove(name); }
+            None => {}
+        }
+    });
+    if denied {
+        eprintln!(
+            "{}: unset: {}: cannot unset: readonly variable",
+            __sh_v_where(),
+            name
+        );
+        __SH_RC.store(1, Ordering::SeqCst);
+    }
+}"#,
+        "vars_ro" => r#"fn __sh_v_rc_trip() -> bool {
     __SH_VARS.with(|s| std::mem::replace(&mut s.borrow_mut().ro_trip, false))
 }
 
@@ -18100,92 +18584,6 @@ fn __sh_v_where() -> String {
     }
 }
 
-fn __sh_v_get(name: &str) -> Option<__ShVar> {
-    __SH_VARS.with(|s| s.borrow().vars.get(name).cloned())
-}
-
-/// Write one value through the store. A readonly name keeps its value and
-/// fails the way bash fails (`<name>: readonly variable`, status 1); an
-/// exported name re-syncs the process environment so children inherit the
-/// new value.
-fn __sh_v_put(name: &str, val: __ShVal) {
-    let mut denied = false;
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = &mut *s;
-        let e = st.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
-        if e.readonly {
-            st.ro_trip = true;
-            st.unwind = true;
-            denied = true;
-            return;
-        }
-        e.val = val;
-        if e.exported {
-            let t = e.val.text();
-            std::env::set_var(name, t.as_ref());
-        }
-    });
-    if denied {
-        eprintln!("{}: {}: readonly variable", __sh_v_where(), name);
-        __SH_RC.store(1, Ordering::SeqCst);
-    }
-}
-
-/// Save one name's whole entry (value plus flags) for a scope that must put
-/// it back afterwards — a subshell, a background capture, a dynamic scope.
-fn __sh_v_save(name: &str) -> Option<__ShVar> {
-    __sh_v_get(name)
-}
-fn __sh_v_restore_one(name: &str, saved: Option<__ShVar>) {
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        match saved {
-            Some(v) => { s.vars.insert(name.to_string(), v); }
-            None => { s.vars.remove(name); }
-        }
-    });
-}
-
-/// `unset NAME` — a readonly name keeps its entry and fails like bash.
-fn __sh_v_unset(name: &str) {
-    let mut denied = false;
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = &mut *s;
-        match st.vars.get(name) {
-            Some(e) if e.readonly => {
-                st.ro_trip = true;
-                denied = true;
-            }
-            Some(_) => { st.vars.remove(name); }
-            None => {}
-        }
-    });
-    if denied {
-        eprintln!(
-            "{}: unset: {}: cannot unset: readonly variable",
-            __sh_v_where(),
-            name
-        );
-        __SH_RC.store(1, Ordering::SeqCst);
-    }
-}
-
-/// `export NAME` — the flag lives in the store, so every later write keeps
-/// the child environment in sync.
-fn __sh_v_export(name: &str) {
-    let mut val = None;
-    __SH_VARS.with(|s| {
-        let mut s = s.borrow_mut();
-        let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
-        e.exported = true;
-        val = Some(e.val.text().into_owned());
-    });
-    if let Some(v) = val { std::env::set_var(name, v); }
-}
-
-/// `readonly NAME` / `declare -r` — refusal happens on every later write.
 fn __sh_v_mark_readonly(name: &str) {
     __SH_VARS.with(|s| {
         let mut s = s.borrow_mut();
@@ -18277,14 +18675,15 @@ fn __sh_vw_n<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<Vec<i64>>) -> R) 
 }"#,
         "vars_m" => r#"fn __sh_v_m(name: &str) -> std::collections::BTreeMap<String, String> {
     match __sh_v_get(name) {
-        Some(v) => match v.val.assoc {
-            Some(m) => m,
-            None => {
+        Some(v) => {
+            if let Some(m) = v.val.assoc {
+                m
+            } else {
                 let mut m = std::collections::BTreeMap::new();
                 m.insert("0".to_string(), v.val.text().into_owned());
                 m
             }
-        },
+        }
         None => std::collections::BTreeMap::new(),
     }
 }
@@ -18304,11 +18703,11 @@ fn __sh_v_m_remove(name: &str, key: &str) {
     m.remove(key);
     __sh_v_set_m(name, m);
 }
-fn __sh_v_m_keys(name: &str) -> Vec<String> {
-    __sh_v_m(name).keys().cloned().collect()
+fn __sh_v_m_keys(name: &str) -> Vec<Word> {
+    __sh_v_m(name).keys().cloned().map(Word::from).collect()
 }
-fn __sh_v_m_values(name: &str) -> Vec<String> {
-    __sh_v_m(name).values().cloned().collect()
+fn __sh_v_m_values(name: &str) -> Vec<Word> {
+    __sh_v_m(name).values().cloned().map(Word::from).collect()
 }
 fn __sh_vw_m<R>(name: &str, f: impl FnOnce(&std::cell::RefCell<std::collections::BTreeMap<String, String>>) -> R) -> R {
     let tmp = std::cell::RefCell::new(__sh_v_m(name));
@@ -25659,6 +26058,14 @@ mod tests {
     /// only writes (`declare -x`) leaves `ro_trip`/`unwind`/`at_line`/
     /// `readonly` unread, and an unread field is `dead_code` under `-D
     /// warnings` — the backend strips it instead of adding an `#[allow]`.
+    #[test]
+    fn field_literal_shape() {
+        assert!(super::is_field_literal(" val: __ShVal::default(), exported: false, readonly: false "));
+        assert!(super::is_field_literal(" vars: std::collections::BTreeMap::new(), ro_trip: false "));
+        assert!(!super::is_field_literal(" fn empty() -> __ShVar { __ShVar::empty() } "));
+        assert!(!super::is_field_literal(""));
+    }
+
     #[test]
     fn capture_echo_does_not_pass_a_dropped_nl_argument() {
         let out = render("c=1\nexport c\nq=$( echo \"$c\" )\necho \"see=$q\"\n");

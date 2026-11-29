@@ -22,12 +22,6 @@ fn __sh_mod(a: i64, b: i64) -> i64 {
     if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
 }
 
-/// The diagnostic prefix a shell diagnostic carries: bash prints `$0`, and
-/// the emitted program's `$0` is its own argv[0].
-fn __sh_prog() -> String {
-    std::env::args().next().unwrap_or_default()
-}
-
 fn main() {
     let mut mmax: i64 = 1;
     mmax = __sh_shl(mmax, 63);
