@@ -104,17 +104,19 @@ each prunable on its own:
 | `vars_put` | `__sh_v_put`: the plain write | a program that cannot refuse |
 | `vars_put_ro` | `__sh_v_put`: the write that refuses (keeps the value, status 1) | a program with `readonly`/`declare -r` |
 | `vars_unset` / `vars_unset_ro` | `__sh_v_unset`, plain vs refusing | same split |
-| `vars_ro` | `__sh_v_rc_trip`, `__sh_v_unwind_*`, `__sh_prog`, `__sh_v_at`/`_where`, `__sh_v_mark_readonly` | any refusal path |
+| `vars_ro` | `__sh_v_rc_trip`, `__sh_v_unwind_*`, `__sh_prog`, `__sh_v_at`/`_where`, `__sh_v_mark_readonly` | offered with the store, kept only while a refusal path references it |
 
 Selection happens at emit time (`program_readonly`, from
 `program_declares_readonly`), the same way `print_words` picks its variant, so
 a shape only touches the state it needs. What is left over after the
 per-function prune is then removed field by field: `prune_store_fields` drops
-a field whose name appears nowhere outside the struct declaration and the
-struct literals (comments do not count as reads — the docs above a field were
-themselves keeping `ro_trip` alive), and rewrites every `__ShStore { … }`
-literal to match. So `declare -x` ships a store with `vars` and `exported`
-only, and `readonly` still ships the full refusal state.
+the four conditional fields (`readonly`, `ro_trip`, `unwind`, `at_line`) when
+no surviving code READS them — a read is a `.field` access, so comments and
+the `readonly: false` in an initializer do not keep one alive. The removal
+edits only the two literals the emitter writes (the `__SH_VARS` initializer
+and `__ShVar::empty()`), matched by line shape rather than by parsing every
+struct literal in the program. So `declare -x` ships a store with `vars` and
+`exported` only, and `readonly` still ships the full refusal state.
 
 Two shapes reached new emit paths and needed fixing on the way: an int-homed
 `declare -a arr=(1 2 3)` writes `Vec<i64>` through the numeric setter (it used

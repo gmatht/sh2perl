@@ -2477,180 +2477,116 @@ fn array_slice_prologue(off: &str, len: &str) -> String {
     }
 }
 
-/// True when a brace body is a struct LITERAL: every top-level entry is
-/// `field: value`. `struct Ty { … }`, `impl Ty { … }` and a function's
-/// `-> Ty { … }` body all name a type without being a literal.
-fn is_field_literal(inner: &str) -> bool {
-    let entries = split_args(inner);
-    entries.iter().any(|e| !e.trim().is_empty())
-        && entries.iter().all(|e| {
-            let t = e.trim();
-            if t.is_empty() || t.starts_with("..") {
-                return true;
-            }
-            let key: String = t
+/// The store fields, and the struct that declares each. Only these four are
+/// conditional: `vars` is the store itself and is always read.
+const STORE_FIELDS: &[(&str, &str)] = &[
+    ("readonly", "__ShVar"),
+    ("ro_trip", "__ShStore"),
+    ("unwind", "__ShStore"),
+    ("at_line", "__ShStore"),
+];
+
+/// Drop `dead` keys from a struct literal's `inner` text.
+fn strip_store_field_entries(inner: &str, dead: &[&str]) -> String {
+    split_args(inner)
+        .into_iter()
+        .filter(|e| {
+            let key: String = e
+                .trim()
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
-            !key.is_empty() && t[key.len()..].trim_start().starts_with(':')
+            !dead.iter().any(|d| *d == key)
         })
+        .map(|e| e.trim().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-/// Drop the store fields NOTHING reads, from the struct and from every
-/// initializer of it.
+/// Drop the store fields NOTHING reads, from the struct and from the literal
+/// that initializes it.
 ///
 /// Which state the store carries depends on which helpers survived: the
 /// refusal state (`readonly` on an entry, `ro_trip`/`unwind`/`at_line` on the
 /// store) is read only by the refusing write path, the unset path and the
-/// diagnostic prefix, so a program whose shapes never refuse
-/// (`declare -x`, `declare -a`, `declare -A`) must not carry those fields at
-/// all — an unused field is a `dead_code` error under `-D warnings`, and the
-/// option of an `#[allow]` is not open. A field is dropped only when its name
-/// appears NOWHERE outside the struct declaration and the `__ShStore { … }`
-/// initializers, so no reference can dangle.
+/// diagnostic prefix. A program whose shapes never refuse (`declare -x`,
+/// `declare -a`, `declare -A`) must not carry those fields at all — a field
+/// that is only initialized is `dead_code` under `-D warnings`, and an
+/// `#[allow]` is not open.
+///
+/// Liveness is exactly "generated code reads it": every read is a `.field`
+/// access, while the struct declaration and the literal's keys never carry a
+/// dot. Comments are ignored (a field's docs are prose, not a read), and
+/// initializing a field is not a read, so `readonly: false` alone cannot keep
+/// it alive. The only literals are the two the emitter writes — the
+/// `__SH_VARS` initializer and `__ShVar::empty()` — matched by their line
+/// shape, not by generic struct-literal parsing.
 fn prune_store_fields(t: &str) -> String {
+    let code: String = t
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dead: Vec<&str> = STORE_FIELDS
+        .iter()
+        .filter(|(f, _)| !code.contains(&format!(".{f}")))
+        .map(|(f, _)| *f)
+        .collect();
+    if dead.is_empty() {
+        return t.to_string();
+    }
+    let dead_in = |name: &str| -> Vec<&str> {
+        dead.iter()
+            .filter(|f| STORE_FIELDS.iter().any(|(ff, ss)| ff == *f && *ss == name))
+            .copied()
+            .collect()
+    };
     let mut cur = t.to_string();
+    // 1. the two initializer lines: the store's `thread_local!` line and the
+    // empty-entry literal in `__ShVar::empty()`.
+    let mut lines: Vec<String> = Vec::new();
+    for line in cur.lines() {
+        let mut out = line.to_string();
+        for name in ["__ShVar", "__ShStore"] {
+            let keys = dead_in(name);
+            if keys.is_empty() {
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if !(trimmed.starts_with("thread_local!") && line.contains("__ShStore {")
+                || trimmed.starts_with("__ShVar {"))
+            {
+                continue;
+            }
+            if let Some(at) = line.find(&format!("{name} {{")) {
+                if let Some(o) = line[at..].find('{').map(|x| at + x) {
+                    if let Some(c) = scan_matching(line, o) {
+                        let kept = strip_store_field_entries(&line[o + 1..c], &keys);
+                        out = format!("{}{name} {{ {kept} }}{}", &line[..at], &line[c + 1..]);
+                    }
+                }
+            }
+        }
+        lines.push(out);
+    }
+    cur = lines.join("\n");
+    // 2. the declarations: drop each dead field's line and the docs above it.
     for name in ["__ShVar", "__ShStore"] {
+        let keys = dead_in(name);
+        if keys.is_empty() {
+            continue;
+        }
         let decl = format!("struct {name} {{");
-        let Some(sp) = cur.find(&decl) else { continue };
-        let Some(ob) = cur[sp..].find('{').map(|o| sp + o) else {
+        let Some(ob) = cur.find(&decl).map(|sp| sp + decl.len() - 1) else {
             continue;
         };
         let Some(cb) = scan_matching(&cur, ob) else {
             continue;
         };
-        // the struct's own field lines: `    <ident>: …` with the `///`
-        // block directly above each field
         let body = cur[ob + 1..cb].to_string();
-        let mut fields: Vec<String> = Vec::new();
-        for line in body.lines() {
-            let t = line.trim_start();
-            if !line.starts_with("    ") || t.starts_with("//") || t.starts_with('#') {
-                continue;
-            }
-            let Some(colon) = t.find(':') else { continue };
-            let f: String = t[..colon]
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !f.is_empty() && f != "pub" {
-                fields.push(f);
-            }
-        }
-        if fields.is_empty() {
-            continue;
-        }
-        // every span that mentions a field name for a reason OTHER than being
-        // a field of this struct: the declaration and each `NAME { … }` literal
-        let mut spans: Vec<(usize, usize)> = vec![(ob, cb)];
-        let mut from = 0usize;
-        while let Some(p) = cur[from..].find(&format!("{name} {{")) {
-            let at = from + p;
-            // the DECLARATION is not an initializer: `struct __ShStore {`,
-            // `impl __ShVar {` and `-> __ShVar {` all name the type too, and
-            // rebuilding one as a literal would rewrite code that is not a
-            // literal. A literal's every top-level entry is `field: value`.
-            if at == sp {
-                from = at + 1;
-                continue;
-            }
-            let Some(o) = cur[at..].find('{').map(|x| at + x) else {
-                break;
-            };
-            let Some(c) = scan_matching(&cur, o) else { break };
-            if is_field_literal(&cur[o + 1..c]) {
-                spans.push((o, c));
-            }
-            // advance by ONE byte: `impl __ShVar {` (not a literal) encloses
-            // the real literal, and jumping past its brace would hide it
-            from = at + 1;
-        }
-        spans.sort_unstable();
-        let mut outside = String::with_capacity(cur.len());
-        let mut last = 0usize;
-        for (a, b) in &spans {
-            if *a < last || *b < *a {
-                continue;
-            }
-            outside.push_str(&cur[last..*a]);
-            last = *b + 1;
-        }
-        if last <= cur.len() {
-            outside.push_str(&cur[last..]);
-        }
-        // a comment does not READ a field: the docs explain the state the
-        // store carries, and keeping a field alive for its prose would defeat
-        // the whole point
-        let outside: String = outside
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let dead: Vec<&String> = fields
-            .iter()
-            .filter(|f| word_count(&outside, f) == 0)
-            .collect();
-        if dead.is_empty() {
-            continue;
-        }
-        // 1. the initializers: keep the entries whose key is live. Line-wise:
-        // every store literal the emitter writes is one line, and a line-based
-        // rewrite cannot be confused by a `struct`/`impl`/`-> Ty {` occurrence
-        // that merely NAMES the type.
-        let mut rebuilt_lines: Vec<String> = Vec::new();
-        for line in cur.lines() {
-            let mut out_line = line.to_string();
-            let prefix = line
-                .find(&format!("{name} {{"))
-                .map(|at| line[..at].trim_end().to_string());
-            if let Some(prefix) = prefix {
-                let named_type = prefix.ends_with("struct")
-                    || prefix.ends_with("impl")
-                    || prefix.ends_with("->");
-                if !named_type {
-                    let at = line.find(&format!("{name} {{")).unwrap_or(0);
-                    if let Some(o) = line[at..].find('{').map(|x| at + x) {
-                        if let Some(c) = scan_matching(line, o) {
-                            let inner = &line[o + 1..c];
-                            if is_field_literal(inner) {
-                                let mut kept: Vec<String> = Vec::new();
-                                for e in split_args(inner) {
-                                    let key: String = e
-                                        .trim()
-                                        .chars()
-                                        .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
-                                        .collect();
-                                    if key.is_empty()
-                                        || !dead.iter().any(|d| d.as_str() == key)
-                                    {
-                                        kept.push(e.trim().to_string());
-                                    }
-                                }
-                                out_line = format!(
-                                    "{}{name} {{ {} }}{}",
-                                    &line[..at],
-                                    kept.join(", "),
-                                    &line[c + 1..]
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            rebuilt_lines.push(out_line);
-        }
-        cur = rebuilt_lines.join("\n");
-        // 2. the declaration: drop the dead field lines (with their docs)
-        let Some(ob2) = cur.find(&decl).map(|sp| sp + decl.len() - 1) else {
-            continue;
-        };
-        let Some(cb2) = scan_matching(&cur, ob2) else {
-            continue;
-        };
-        let body2 = cur[ob2 + 1..cb2].to_string();
-        let mut out_lines: Vec<String> = Vec::new();
+        let mut out: Vec<String> = Vec::new();
         let mut pending_docs: Vec<String> = Vec::new();
-        for line in body2.lines() {
+        for line in body.lines() {
             let t = line.trim_start();
             if t.starts_with("///") || t.starts_with("//") {
                 pending_docs.push(line.to_string());
@@ -2661,19 +2597,19 @@ fn prune_store_fields(t: &str) -> String {
                     .chars()
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect();
-                if dead.iter().any(|d| d.as_str() == key) {
+                if keys.iter().any(|d| *d == key) {
                     pending_docs.clear();
                     continue;
                 }
             }
-            out_lines.extend(pending_docs.drain(..));
-            out_lines.push(line.to_string());
+            out.extend(pending_docs.drain(..));
+            out.push(line.to_string());
         }
-        let mut rebuilt_body = out_lines.join("\n");
-        if cur[ob2 + 1..cb2].ends_with('\n') && !rebuilt_body.ends_with('\n') {
-            rebuilt_body.push('\n');
+        let mut rebuilt = out.join("\n");
+        if body.ends_with('\n') && !rebuilt.ends_with('\n') {
+            rebuilt.push('\n');
         }
-        cur = format!("{}{}{}", &cur[..ob2 + 1], rebuilt_body, &cur[cb2..]);
+        cur = format!("{}{}{}", &cur[..ob + 1], rebuilt, &cur[cb..]);
     }
     cur
 }
@@ -2707,23 +2643,6 @@ fn collapse_empty_format(t: &str) -> String {
     }
     out.push_str(&t[i..]);
     out
-}
-
-/// Count `ident` as a whole word in `hay`.
-fn word_count(hay: &str, ident: &str) -> usize {
-    let mut n = 0usize;
-    let mut from = 0usize;
-    while let Some(p) = hay[from..].find(ident) {
-        let at = from + p;
-        let before = hay[..at].chars().next_back();
-        let after = hay[at + ident.len()..].chars().next();
-        let boundary = |c: Option<char>| !c.map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
-        if boundary(before) && boundary(after) {
-            n += 1;
-        }
-        from = at + ident.len();
-    }
-    n
 }
 
 
@@ -26630,11 +26549,22 @@ mod tests {
     /// `readonly` unread, and an unread field is `dead_code` under `-D
     /// warnings` — the backend strips it instead of adding an `#[allow]`.
     #[test]
-    fn field_literal_shape() {
-        assert!(super::is_field_literal(" val: __ShVal::default(), exported: false, readonly: false "));
-        assert!(super::is_field_literal(" vars: std::collections::BTreeMap::new(), ro_trip: false "));
-        assert!(!super::is_field_literal(" fn empty() -> __ShVar { __ShVar::empty() } "));
-        assert!(!super::is_field_literal(""));
+    fn store_fields_are_pruned_only_without_a_read() {
+        let text = "struct __ShVar {\n    val: __ShVal,\n    exported: bool,\n    readonly: bool,\n}\n\
+            struct __ShStore {\n    vars: BTreeMap<String, __ShVar>,\n    ro_trip: bool,\n    /// docs\n    unwind: bool,\n    at_line: u32,\n}\n\
+            thread_local! { static __SH_VARS: RefCell<__ShStore> = const { RefCell::new(__ShStore { vars: BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }\n\
+            fn empty() -> __ShVar {\n    __ShVar { val: __ShVal::default(), exported: false, readonly: false }\n}";
+        let out = super::prune_store_fields(text);
+        assert!(!out.contains("readonly"), "unread readonly kept:\n{out}");
+        assert!(!out.contains("ro_trip"), "unread ro_trip kept:\n{out}");
+        assert!(!out.contains("unwind"), "unread unwind kept:\n{out}");
+        assert!(!out.contains("at_line"), "unread at_line kept:\n{out}");
+        assert!(out.contains("vars: BTreeMap::new()"), "live field dropped:\n{out}");
+
+        let read = format!("\n{text}\nfn read() -> bool {{ __SH_VARS.with(|s| s.borrow().ro_trip) }}");
+        let kept = super::prune_store_fields(&read);
+        assert!(kept.contains("ro_trip: bool"), "read field dropped:\n{kept}");
+        assert!(kept.contains("ro_trip: false"), "read initializer dropped:\n{kept}");
     }
 
     #[test]
