@@ -9847,20 +9847,49 @@ but not GNU's (`0a1 >b / 2d2 <b` where `diff` prints `1,2c1,2`); and the `ls`
 fold reports status 2 for a missing operand where bash's `|| echo` reports 0
 (the model's `ls_rc` is the `ls` status, the shell's `||` swallows it).
 
+**§10: the `sort FILE` fold's `__sh_num` key (d-F4-3c, the last NOT PROVED row).**
+`native_sort_file_stmt` is the shell-out fold: it reads the file, splits on
+`\n`, pops one trailing empty line, sorts with the comparator it emits —
+`{ our ($a, $b); __sh_num($a) <=> __sh_num($b) }` for `-n`, `$a cmp $b`
+otherwise — and optionally reverses. `__sh_num` is `0 + $v` with numeric
+warnings off, i.e. **Perl's leading-number read**: leading blanks, an optional
+sign, digits, an optional fraction, an optional exponent, and 0 when no digit
+follows. `sh_num_key` models exactly that prefix, and because §9's insertion
+sort is parameterised by its key, the fold's order is `sort_s(lines, 2)`:
+`file_sort_is_ordered_and_a_permutation` (ordered by `__sh_num`, a permutation
+of the lines, same length) and `file_sort_reversed_descends` (the `-r` arm
+descends, multiset kept) are the two laws. Three things make the key
+load-bearing rather than a rename: `1K` is 1 to `__sh_num` but 0 to §9's
+whole-word `dec_key` and 1000 to `human_key` (pinned by
+`pin_file_sort_reads_the_leading_number`, so the fold cannot be modelled by
+either existing key); the gate's per-byte `n`/`r` grammar refuses `-h` and
+needs exactly one operand (`pin_file_sort_refuses_human`,
+`pin_file_sort_needs_one_operand`); and `-nr` decodes as `-n` then `-r`
+(`pin_file_sort_nr_is_n_then_r`). Mutants, measured: the whole-word key, a gate
+that takes any byte after `-`, a gate that lets a second operand overwrite the
+first, and an insertion that never goes before the head are each rejected at
+simplification by the pin that states the same shape (0 obligations reached —
+that pin is the specification statement); the same defect class on shapes no
+pin fixes is counted: a strict `asc_s` (`< 0`) gives **210 verified, 1 error**
+(`lemma_asc_s_cons`) and a strict `desc_s` (`> 0`) **210 verified, 1 error**
+(`lemma_rev_desc_s`), against the 211/0 baseline. Every mutant run on a copy,
+the proof restored byte-identically (`ece535daf78d`).
+
 **What is NOT mirrored or NOT proved** — said plainly:
-- `sort`'s key **fidelity**, not its ordering (d-F4-3c, narrowed by d-F4-7):
-  every accepted flag now carries an ordering law (§9), so what remains is
-  faithfulness for spellings outside the modelled grammar. `num_key` is still
-  the integer fragment of `parse::<f64>`, and `dec_key`/`human_key` read
-  `inf`/`NaN`/`1_0`/`0x10` as key 0 where `parse::<f64>` reads infinity, NaN and
-  two accepted-but-different values (`pin_dec_key_falls_back_to_zero` pins that
-  choice), while `human_size` trims Unicode whitespace where
-  `trim_start`/`trim_end` model ASCII blanks. `-u`, `-k`, `-t`, long flags, a
-  lone `-` and operands are proved refused. `native_sort_file_stmt`'s numeric key
-  (`__sh_num($a) <=> __sh_num($b)`) is a different fold (the `sort FILE`
-  shell-out) and is not covered, though its *gate* is proved. The byte-level join
-  of the sorted lines is the §1 `join_sep`/`echo_bytes` model, not restated for
-  sort.
+- `sort`'s key **fidelity**, not its ordering (d-F4-3c, narrowed by d-F4-7 and
+  now closed for the ordering): every accepted flag carries an ordering law
+  (§9), including the fractional/exponent spellings and `-h`'s `human_size`
+  key, and the `sort FILE` fold's `__sh_num` key is §10. What remains is
+  faithfulness for spellings outside the modelled grammar: `dec_key`/
+  `human_key` read `inf`/`NaN`/`1_0`/`0x10` as key 0 where `parse::<f64>`
+  reads infinity, NaN and two accepted-but-different values
+  (`pin_dec_key_falls_back_to_zero` pins that choice), and `human_size` trims
+  Unicode whitespace where `trim_start`/`trim_end` model ASCII blanks. `-u`,
+  `-k`, `-t`, long flags, a lone `-` and operands are proved refused. The
+  byte-order arm of the file fold (`$a cmp $b`) is §5's lex model, not
+  restated; the byte-level join of the sorted lines is the §1
+  `join_sep`/`echo_bytes` model.
+
 - `comm -12`'s general law IS proved (d-F4-4): `comm_12_is_the_intersection`
   says a line is printed **iff** both sorted files hold it, with
   `comm_12_only_common` as the soundness half (no sortedness hypothesis at all:

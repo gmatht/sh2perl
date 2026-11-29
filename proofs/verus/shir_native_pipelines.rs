@@ -3071,7 +3071,7 @@ pub proof fn pin_sort_gate_human_is_covered_by_the_key_model()
         decode_flags(seq![fw_rh()], 0, false, false, false) == Some((false, true, true)),
         sort_branch(false, true) == 1int,
         sort_branch(false, true) != 2int,
-        asc_s(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true), true),
+        asc_s(sort_s(seq![wd_1k(), wd_1000(), wd_500()], 1), 1),
 {
     assert(decode_flags(seq![fw_h()], 0, false, false, false) == Some((false, true, false)))
         by (compute);
@@ -3080,7 +3080,7 @@ pub proof fn pin_sort_gate_human_is_covered_by_the_key_model()
     assert(decode_flags(seq![fw_rh()], 0, false, false, false) == Some((false, true, true)))
         by (compute);
     reveal(sort_branch);
-    sort_s_is_ordered_and_a_permutation(seq![wd_1k(), wd_1000(), wd_500()], true);
+    sort_s_is_ordered_and_a_permutation(seq![wd_1k(), wd_1000(), wd_500()], 1);
 }
 
 /// The gate and the law compose: because `-n` is accepted, the `-n` law is the
@@ -3662,59 +3662,65 @@ pub open spec fn sort_branch(numeric: bool, human: bool) -> int {
 // `sel_key(w, true)` is `human_size`'s. The law is proved once with the key as
 // a parameter, so `-n`, `-nr`, `-h` and `-hr` all get the same result.
 
-pub open spec fn sel_key(w: Word, human: bool) -> NumKey {
-    if human { human_key(w) } else { dec_key(w) }
+pub open spec fn sel_key(w: Word, mode: int) -> NumKey {
+    if mode == 1int {
+        human_key(w)
+    } else if mode == 2int {
+        sh_num_key(w)
+    } else {
+        dec_key(w)
+    }
 }
 
 /// Insert before the first line whose key is at least the new line's — `>=`,
 /// not `>`, which is what keeps equal keys in input order (the emitted
 /// `sort_by` is stable).
-pub open spec fn ins_s(x: Word, ys: Seq<Word>, human: bool) -> Seq<Word>
+pub open spec fn ins_s(x: Word, ys: Seq<Word>, mode: int) -> Seq<Word>
     decreases ys.len(),
 {
     if ys.len() == 0 {
         seq![x]
-    } else if nk_cmp(sel_key(ys[0], human), sel_key(x, human)) >= 0 {
+    } else if nk_cmp(sel_key(ys[0], mode), sel_key(x, mode)) >= 0 {
         seq![x] + ys
     } else {
-        seq![ys[0]] + ins_s(x, ys.skip(1), human)
+        seq![ys[0]] + ins_s(x, ys.skip(1), mode)
     }
 }
 
-pub open spec fn sort_s(xs: Seq<Word>, human: bool) -> Seq<Word>
+pub open spec fn sort_s(xs: Seq<Word>, mode: int) -> Seq<Word>
     decreases xs.len(),
 {
     if xs.len() == 0 {
         Seq::<Word>::empty()
     } else {
-        ins_s(xs[0], sort_s(xs.skip(1), human), human)
+        ins_s(xs[0], sort_s(xs.skip(1), mode), mode)
     }
 }
 
 /// Ascending by the selected key (adjacent pairs, the shape §5/§7 use).
-pub open spec fn asc_s(ys: Seq<Word>, human: bool) -> bool {
+pub open spec fn asc_s(ys: Seq<Word>, mode: int) -> bool {
     forall|k: int|
-        0 <= k < ys.len() - 1 ==> #[trigger] nk_cmp(sel_key(ys[k], human), sel_key(ys[k + 1], human))
+        0 <= k < ys.len() - 1 ==> #[trigger] nk_cmp(sel_key(ys[k], mode), sel_key(ys[k + 1], mode))
             <= 0
 }
 
-pub open spec fn desc_s(ys: Seq<Word>, human: bool) -> bool {
+pub open spec fn desc_s(ys: Seq<Word>, mode: int) -> bool {
     forall|k: int|
-        0 <= k < ys.len() - 1 ==> #[trigger] nk_cmp(sel_key(ys[k], human), sel_key(ys[k + 1], human))
+        0 <= k < ys.len() - 1 ==> #[trigger] nk_cmp(sel_key(ys[k], mode), sel_key(ys[k + 1], mode))
             >= 0
 }
 
-proof fn lemma_asc_s_tail(ys: Seq<Word>, human: bool)
+proof fn lemma_asc_s_tail(ys: Seq<Word>, mode: int)
     requires
-        asc_s(ys, human),
+        asc_s(ys, mode),
         ys.len() >= 1,
     ensures
-        asc_s(ys.skip(1), human),
+        asc_s(ys.skip(1), mode),
 {
     lemma_skip_len(ys);
     assert forall|k: int|
         0 <= k < ys.skip(1).len() - 1
-        implies #[trigger] nk_cmp(sel_key(ys.skip(1)[k], human), sel_key(ys.skip(1)[k + 1], human))
+        implies #[trigger] nk_cmp(sel_key(ys.skip(1)[k], mode), sel_key(ys.skip(1)[k + 1], mode))
             <= 0 by {
         if 0 <= k < ys.skip(1).len() - 1 {
             lemma_skip_index(ys, k);
@@ -3723,19 +3729,19 @@ proof fn lemma_asc_s_tail(ys: Seq<Word>, human: bool)
     }
 }
 
-proof fn lemma_asc_s_cons(x: Word, ys: Seq<Word>, human: bool)
+proof fn lemma_asc_s_cons(x: Word, ys: Seq<Word>, mode: int)
     requires
         ys.len() >= 1,
-        nk_cmp(sel_key(x, human), sel_key(ys[0], human)) <= 0,
-        asc_s(ys, human),
+        nk_cmp(sel_key(x, mode), sel_key(ys[0], mode)) <= 0,
+        asc_s(ys, mode),
     ensures
-        asc_s(seq![x] + ys, human),
+        asc_s(seq![x] + ys, mode),
 {
     assert forall|k: int|
         0 <= k < (seq![x] + ys).len() - 1
         implies #[trigger] nk_cmp(
-            sel_key((seq![x] + ys)[k], human),
-            sel_key((seq![x] + ys)[k + 1], human),
+            sel_key((seq![x] + ys)[k], mode),
+            sel_key((seq![x] + ys)[k + 1], mode),
         ) <= 0 by {
         if 0 <= k < (seq![x] + ys).len() - 1 {
             if k == 0 {
@@ -3753,130 +3759,130 @@ proof fn lemma_asc_s_cons(x: Word, ys: Seq<Word>, human: bool)
 
 /// The insertion step keeps the order: the pair at the insertion point is
 /// ordered because the search stopped there, and the rest is the tail's order.
-proof fn lemma_ins_s_sorted(x: Word, ys: Seq<Word>, human: bool)
+proof fn lemma_ins_s_sorted(x: Word, ys: Seq<Word>, mode: int)
     requires
-        asc_s(ys, human),
+        asc_s(ys, mode),
     ensures
-        asc_s(ins_s(x, ys, human), human),
+        asc_s(ins_s(x, ys, mode), mode),
     decreases ys.len(),
 {
     reveal(ins_s);
     if ys.len() == 0 {
-        assert(asc_s(seq![x], human));
-    } else if nk_cmp(sel_key(ys[0], human), sel_key(x, human)) >= 0 {
-        assert(ins_s(x, ys, human) == seq![x] + ys);
-        lemma_nk_cmp_antisym(sel_key(x, human), sel_key(ys[0], human));
-        lemma_asc_s_cons(x, ys, human);
+        assert(asc_s(seq![x], mode));
+    } else if nk_cmp(sel_key(ys[0], mode), sel_key(x, mode)) >= 0 {
+        assert(ins_s(x, ys, mode) == seq![x] + ys);
+        lemma_nk_cmp_antisym(sel_key(x, mode), sel_key(ys[0], mode));
+        lemma_asc_s_cons(x, ys, mode);
     } else {
-        assert(ins_s(x, ys, human) == seq![ys[0]] + ins_s(x, ys.skip(1), human));
-        lemma_asc_s_tail(ys, human);
-        lemma_ins_s_sorted(x, ys.skip(1), human);
+        assert(ins_s(x, ys, mode) == seq![ys[0]] + ins_s(x, ys.skip(1), mode));
+        lemma_asc_s_tail(ys, mode);
+        lemma_ins_s_sorted(x, ys.skip(1), mode);
         lemma_skip_len(ys);
-        assert(nk_cmp(sel_key(ys[0], human), sel_key(x, human)) < 0);
-        let r = ins_s(x, ys.skip(1), human);
+        assert(nk_cmp(sel_key(ys[0], mode), sel_key(x, mode)) < 0);
+        let r = ins_s(x, ys.skip(1), mode);
         assert(r.len() >= 1);
-        assert(nk_cmp(sel_key(ys[0], human), sel_key(r[0], human)) <= 0);
-        lemma_asc_s_cons(ys[0], r, human);
+        assert(nk_cmp(sel_key(ys[0], mode), sel_key(r[0], mode)) <= 0);
+        lemma_asc_s_cons(ys[0], r, mode);
     }
 }
 
-proof fn lemma_ins_s_len(x: Word, ys: Seq<Word>, human: bool)
+proof fn lemma_ins_s_len(x: Word, ys: Seq<Word>, mode: int)
     ensures
-        ins_s(x, ys, human).len() == ys.len() + 1,
+        ins_s(x, ys, mode).len() == ys.len() + 1,
     decreases ys.len(),
 {
     reveal(ins_s);
     if ys.len() == 0 {
-    } else if nk_cmp(sel_key(ys[0], human), sel_key(x, human)) >= 0 {
-        assert(ins_s(x, ys, human) == seq![x] + ys);
+    } else if nk_cmp(sel_key(ys[0], mode), sel_key(x, mode)) >= 0 {
+        assert(ins_s(x, ys, mode) == seq![x] + ys);
     } else {
-        assert(ins_s(x, ys, human) == seq![ys[0]] + ins_s(x, ys.skip(1), human));
-        lemma_ins_s_len(x, ys.skip(1), human);
+        assert(ins_s(x, ys, mode) == seq![ys[0]] + ins_s(x, ys.skip(1), mode));
+        lemma_ins_s_len(x, ys.skip(1), mode);
         lemma_skip_len(ys);
     }
 }
 
-proof fn lemma_ins_s_cnt(x: Word, y: Word, ys: Seq<Word>, human: bool)
+proof fn lemma_ins_s_cnt(x: Word, y: Word, ys: Seq<Word>, mode: int)
     ensures
-        cnt(x, ins_s(y, ys, human)) == cnt(x, ys) + (if x == y { 1int } else { 0int }),
+        cnt(x, ins_s(y, ys, mode)) == cnt(x, ys) + (if x == y { 1int } else { 0int }),
     decreases ys.len(),
 {
     reveal(ins_s);
     reveal(cnt);
     if ys.len() == 0 {
         lemma_cnt_cons(x, y, Seq::<Word>::empty());
-    } else if nk_cmp(sel_key(ys[0], human), sel_key(y, human)) >= 0 {
-        assert(ins_s(y, ys, human) == seq![y] + ys);
+    } else if nk_cmp(sel_key(ys[0], mode), sel_key(y, mode)) >= 0 {
+        assert(ins_s(y, ys, mode) == seq![y] + ys);
         lemma_cnt_cons(x, y, ys);
     } else {
-        assert(ins_s(y, ys, human) == seq![ys[0]] + ins_s(y, ys.skip(1), human));
-        lemma_cnt_cons(x, ys[0], ins_s(y, ys.skip(1), human));
-        lemma_ins_s_cnt(x, y, ys.skip(1), human);
+        assert(ins_s(y, ys, mode) == seq![ys[0]] + ins_s(y, ys.skip(1), mode));
+        lemma_cnt_cons(x, ys[0], ins_s(y, ys.skip(1), mode));
+        lemma_ins_s_cnt(x, y, ys.skip(1), mode);
         lemma_cnt_peel(x, ys);
     }
 }
 
 /// **The ordering law.** The output is ordered by the selected key and is a
 /// permutation of the input — for either key, so `-n` and `-h` share it.
-pub proof fn sort_s_is_ordered_and_a_permutation(xs: Seq<Word>, human: bool)
+pub proof fn sort_s_is_ordered_and_a_permutation(xs: Seq<Word>, mode: int)
     ensures
-        asc_s(sort_s(xs, human), human),
-        forall|x: Word| #[trigger] cnt(x, sort_s(xs, human)) == cnt(x, xs),
-        sort_s(xs, human).len() == xs.len(),
+        asc_s(sort_s(xs, mode), mode),
+        forall|x: Word| #[trigger] cnt(x, sort_s(xs, mode)) == cnt(x, xs),
+        sort_s(xs, mode).len() == xs.len(),
     decreases xs.len(),
 {
     reveal(sort_s);
     if xs.len() == 0 {
-        assert(asc_s(sort_s(xs, human), human));
+        assert(asc_s(sort_s(xs, mode), mode));
     } else {
-        sort_s_is_ordered_and_a_permutation(xs.skip(1), human);
-        lemma_ins_s_sorted(xs[0], sort_s(xs.skip(1), human), human);
-        lemma_ins_s_len(xs[0], sort_s(xs.skip(1), human), human);
+        sort_s_is_ordered_and_a_permutation(xs.skip(1), mode);
+        lemma_ins_s_sorted(xs[0], sort_s(xs.skip(1), mode), mode);
+        lemma_ins_s_len(xs[0], sort_s(xs.skip(1), mode), mode);
         lemma_skip_len(xs);
-        assert forall|x: Word| #[trigger] cnt(x, sort_s(xs, human)) == cnt(x, xs) by {
-            lemma_ins_s_cnt(x, xs[0], sort_s(xs.skip(1), human), human);
+        assert forall|x: Word| #[trigger] cnt(x, sort_s(xs, mode)) == cnt(x, xs) by {
+            lemma_ins_s_cnt(x, xs[0], sort_s(xs.skip(1), mode), mode);
             lemma_cnt_peel(x, xs);
         }
     }
 }
 
-proof fn lemma_rev_desc_s(ys: Seq<Word>, human: bool)
+proof fn lemma_rev_desc_s(ys: Seq<Word>, mode: int)
     requires
-        asc_s(ys, human),
+        asc_s(ys, mode),
     ensures
-        desc_s(rev(ys), human),
+        desc_s(rev(ys), mode),
 {
     lemma_rev_len(ys);
     assert forall|k: int|
         0 <= k < rev(ys).len() - 1
-        implies #[trigger] nk_cmp(sel_key(rev(ys)[k], human), sel_key(rev(ys)[k + 1], human))
+        implies #[trigger] nk_cmp(sel_key(rev(ys)[k], mode), sel_key(rev(ys)[k + 1], mode))
             >= 0 by {
         if 0 <= k < rev(ys).len() - 1 {
             lemma_rev_index(ys, k);
             lemma_rev_index(ys, k + 1);
             let d = ys.len() - 2 - k;
             assert(0 <= d < ys.len() - 1);
-            assert(nk_cmp(sel_key(ys[d], human), sel_key(ys[d + 1], human)) <= 0);
+            assert(nk_cmp(sel_key(ys[d], mode), sel_key(ys[d + 1], mode)) <= 0);
             assert(rev(ys)[k] == ys[d + 1]);
             assert(rev(ys)[k + 1] == ys[d]);
-            lemma_nk_cmp_antisym(sel_key(ys[d], human), sel_key(ys[d + 1], human));
+            lemma_nk_cmp_antisym(sel_key(ys[d], mode), sel_key(ys[d + 1], mode));
         }
     }
 }
 
 /// **The `-r` half.** Sorting by the selected key and then reversing descends
 /// by that key, and the reverse keeps the multiset.
-pub proof fn sort_s_reversed_is_descending(xs: Seq<Word>, human: bool)
+pub proof fn sort_s_reversed_is_descending(xs: Seq<Word>, mode: int)
     ensures
-        desc_s(rev(sort_s(xs, human)), human),
-        forall|x: Word| #[trigger] cnt(x, rev(sort_s(xs, human))) == cnt(x, xs),
-        rev(sort_s(xs, human)).len() == xs.len(),
+        desc_s(rev(sort_s(xs, mode)), mode),
+        forall|x: Word| #[trigger] cnt(x, rev(sort_s(xs, mode))) == cnt(x, xs),
+        rev(sort_s(xs, mode)).len() == xs.len(),
 {
-    sort_s_is_ordered_and_a_permutation(xs, human);
-    lemma_rev_desc_s(sort_s(xs, human), human);
-    lemma_rev_len(sort_s(xs, human));
-    assert forall|x: Word| #[trigger] cnt(x, rev(sort_s(xs, human))) == cnt(x, xs) by {
-        lemma_rev_cnt(x, sort_s(xs, human));
+    sort_s_is_ordered_and_a_permutation(xs, mode);
+    lemma_rev_desc_s(sort_s(xs, mode), mode);
+    lemma_rev_len(sort_s(xs, mode));
+    assert forall|x: Word| #[trigger] cnt(x, rev(sort_s(xs, mode))) == cnt(x, xs) by {
+        lemma_rev_cnt(x, sort_s(xs, mode));
     }
 }
 
@@ -3983,37 +3989,37 @@ pub proof fn pin_key_order_on_the_spellings()
 /// order (the emitted `sort_by` is stable).
 pub proof fn pin_sort_s_numeric_orders_floats()
     ensures
-        sort_s(seq![wd_15(), wd_10(), wd_2()], false) == seq![wd_15(), wd_2(), wd_10()],
-        sort_s(seq![wd_15(), wd_150()], false) == seq![wd_15(), wd_150()],
-        asc_s(sort_s(seq![wd_15(), wd_10(), wd_2()], false), false),
+        sort_s(seq![wd_15(), wd_10(), wd_2()], 0) == seq![wd_15(), wd_2(), wd_10()],
+        sort_s(seq![wd_15(), wd_150()], 0) == seq![wd_15(), wd_150()],
+        asc_s(sort_s(seq![wd_15(), wd_10(), wd_2()], 0), 0),
 {
-    sort_s_is_ordered_and_a_permutation(seq![wd_15(), wd_10(), wd_2()], false);
-    assert(sort_s(seq![wd_15(), wd_10(), wd_2()], false) == seq![wd_15(), wd_2(), wd_10()])
+    sort_s_is_ordered_and_a_permutation(seq![wd_15(), wd_10(), wd_2()], 0);
+    assert(sort_s(seq![wd_15(), wd_10(), wd_2()], 0) == seq![wd_15(), wd_2(), wd_10()])
         by (compute);
-    assert(sort_s(seq![wd_15(), wd_150()], false) == seq![wd_15(), wd_150()]) by (compute);
+    assert(sort_s(seq![wd_15(), wd_150()], 0) == seq![wd_15(), wd_150()]) by (compute);
 }
 
 /// The `-h` output on a mixed file: `500, 1K, 1000` — `1K` ties with `1000`
 /// and stability keeps the input order.
 pub proof fn pin_sort_s_human_orders_sizes()
     ensures
-        sort_s(seq![wd_1k(), wd_1000(), wd_500()], true) == seq![wd_500(), wd_1k(), wd_1000()],
-        asc_s(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true), true),
+        sort_s(seq![wd_1k(), wd_1000(), wd_500()], 1) == seq![wd_500(), wd_1k(), wd_1000()],
+        asc_s(sort_s(seq![wd_1k(), wd_1000(), wd_500()], 1), 1),
 {
-    sort_s_is_ordered_and_a_permutation(seq![wd_1k(), wd_1000(), wd_500()], true);
-    assert(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true)
+    sort_s_is_ordered_and_a_permutation(seq![wd_1k(), wd_1000(), wd_500()], 1);
+    assert(sort_s(seq![wd_1k(), wd_1000(), wd_500()], 1)
         == seq![wd_500(), wd_1k(), wd_1000()]) by (compute);
 }
 
 /// The `-r` half on the same file: the reverse descends and keeps the multiset.
 pub proof fn pin_sort_s_reversed_descends()
     ensures
-        rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true))
+        rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], 1))
             == seq![wd_1000(), wd_1k(), wd_500()],
-        desc_s(rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true)), true),
+        desc_s(rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], 1)), 1),
 {
-    sort_s_reversed_is_descending(seq![wd_1k(), wd_1000(), wd_500()], true);
-    assert(rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true))
+    sort_s_reversed_is_descending(seq![wd_1k(), wd_1000(), wd_500()], 1);
+    assert(rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], 1))
         == seq![wd_1000(), wd_1k(), wd_500()]) by (compute);
 }
 
@@ -4085,13 +4091,13 @@ pub proof fn pin_human_key_disagrees_with_the_shell_on_mixed_units()
         gnu_human_val(wd_1k()) == 1024int,
         gnu_human_val(wd_1000()) == 1000int,
         gnu_human_val(wd_1k()) > gnu_human_val(wd_1000()),
-        sort_s(seq![wd_1k(), wd_1000()], true) == seq![wd_1k(), wd_1000()],
+        sort_s(seq![wd_1k(), wd_1000()], 1) == seq![wd_1k(), wd_1000()],
 {
     assert(nk_cmp(human_key(wd_1k()), human_key(wd_1000())) == 0) by (compute);
     assert(gnu_human_val(wd_1k()) == 1024int) by (compute);
     assert(gnu_human_val(wd_1000()) == 1000int) by (compute);
     assert(gnu_human_val(wd_1k()) > gnu_human_val(wd_1000())) by (compute);
-    assert(sort_s(seq![wd_1k(), wd_1000()], true) == seq![wd_1k(), wd_1000()]) by (compute);
+    assert(sort_s(seq![wd_1k(), wd_1000()], 1) == seq![wd_1k(), wd_1000()]) by (compute);
 }
 
 /// **Finding (pinned).**  The fold's `-n` key is `parse::<f64>`, which accepts
@@ -4102,14 +4108,14 @@ pub proof fn pin_numeric_key_accepts_exponents_where_the_shell_does_not()
         dec_key(wd_1e3()) == (NumKey { neg: false, mant: seq![1int], exp10: 3int }),
         shell_num_val(wd_1e3()) == 1int,
         shell_num_val(wd_999()) == 999int,
-        sort_s(seq![wd_1e3(), wd_999()], false) == seq![wd_999(), wd_1e3()],
+        sort_s(seq![wd_1e3(), wd_999()], 0) == seq![wd_999(), wd_1e3()],
         nk_cmp(dec_key(wd_1e3()), dec_key(wd_999())) > 0,
 {
     assert(dec_key(wd_1e3()) == (NumKey { neg: false, mant: seq![1int], exp10: 3int }))
         by (compute);
     assert(shell_num_val(wd_1e3()) == 1int) by (compute);
     assert(shell_num_val(wd_999()) == 999int) by (compute);
-    assert(sort_s(seq![wd_1e3(), wd_999()], false) == seq![wd_999(), wd_1e3()]) by (compute);
+    assert(sort_s(seq![wd_1e3(), wd_999()], 0) == seq![wd_999(), wd_1e3()]) by (compute);
     assert(nk_cmp(dec_key(wd_1e3()), dec_key(wd_999())) > 0) by (compute);
 }
 
@@ -4152,21 +4158,324 @@ pub proof fn every_accepted_flag_selects_a_proved_comparator(
         decode_flags(ws, 0, false, false, false) == Some((n, h, r)),
     ensures
         0int <= sort_branch(n, h) <= 2int,
-        sort_branch(n, h) == 0int ==> asc_s(sort_s(lines, false), false),
-        sort_branch(n, h) == 1int ==> asc_s(sort_s(lines, true), true),
-        sort_branch(n, h) == 0int ==> desc_s(rev(sort_s(lines, false)), false),
-        sort_branch(n, h) == 1int ==> desc_s(rev(sort_s(lines, true)), true),
+        sort_branch(n, h) == 0int ==> asc_s(sort_s(lines, 0), 0),
+        sort_branch(n, h) == 1int ==> asc_s(sort_s(lines, 1), 1),
+        sort_branch(n, h) == 0int ==> desc_s(rev(sort_s(lines, 0)), 0),
+        sort_branch(n, h) == 1int ==> desc_s(rev(sort_s(lines, 1)), 1),
         sort_branch(n, h) == 0int
-            ==> (forall|x: Word| #[trigger] cnt(x, sort_s(lines, false)) == cnt(x, lines)),
+            ==> (forall|x: Word| #[trigger] cnt(x, sort_s(lines, 0)) == cnt(x, lines)),
         sort_branch(n, h) == 1int
-            ==> (forall|x: Word| #[trigger] cnt(x, sort_s(lines, true)) == cnt(x, lines)),
+            ==> (forall|x: Word| #[trigger] cnt(x, sort_s(lines, 1)) == cnt(x, lines)),
 {
     reveal(sort_branch);
-    sort_s_is_ordered_and_a_permutation(lines, false);
-    sort_s_is_ordered_and_a_permutation(lines, true);
-    sort_s_reversed_is_descending(lines, false);
-    sort_s_reversed_is_descending(lines, true);
+    sort_s_is_ordered_and_a_permutation(lines, 0);
+    sort_s_is_ordered_and_a_permutation(lines, 1);
+    sort_s_reversed_is_descending(lines, 0);
+    sort_s_reversed_is_descending(lines, 1);
 }
+// ──────── §10  `native_sort_file_stmt`: `__sh_num`'s leading-number key ─────
+//
+// The last NOT PROVED row of this cluster, closed. The `sort FILE` fold is a
+// DIFFERENT command from §7's literal-pipeline fold: it reads the file itself,
+// splits on '\n', pops one trailing empty line, sorts with the comparator the
+// fold emits
+//     `{ our ($a, $b); __sh_num($a) <=> __sh_num($b) }`   (`-n`)
+//     `{ our ($a, $b); $a cmp $b }`                       (no `-n`: byte order)
+// and then optionally reverses (`@__sl = reverse @__sl`).
+//
+// `__sh_num` is `0 + $v` with numeric warnings off, i.e. Perl's LEADING-number
+// read: leading blanks, an optional sign, digits, an optional fraction, an
+// optional exponent, and the value 0 when no digits follow. `sh_num_key` models
+// exactly that prefix over a line, and because §9's sort is parameterised by
+// its key, the fold's order is `sort_s(lines, 2)` — the ordering, permutation
+// and reverse laws below rain down from the §9 statements instead of being
+// restated. What §9's whole-word `dec_key` does NOT describe is this key's
+// TRAILING-junk tolerance: `1K` is 1 to `__sh_num` and 0 to `parse::<f64>`,
+// which is pinned below.
+//
+// Scope, stated: the key is a decimal key — `inf`/`NaN`/hex and float overflow
+// are outside it, and the byte-order arm (`$a cmp $b`) is left to §5's lex
+// model rather than re-proved here (the fold's `-n` key is what this row
+// claimed). The gate's own cross product with the pipeline fold is §8's
+// `file_sort_gate_refuses_the_human_key`.
+
+pub open spec fn num_beg(w: Seq<int>) -> int {
+    trim_start(w, 0)
+}
+
+pub open spec fn num_after_sign(w: Seq<int>, i: int) -> int {
+    if i < w.len() && is_sign(w[i]) { i + 1 } else { i }
+}
+
+pub open spec fn num_after_int(w: Seq<int>, i: int) -> int {
+    digits_end(w, i)
+}
+
+pub open spec fn num_after_frac(w: Seq<int>, i: int) -> int {
+    if i < w.len() && is_dot(w[i]) { digits_end(w, i + 1) } else { i }
+}
+
+/// An exponent is part of the number only when a digit follows it (an `e` with
+/// no digits is trailing junk, like any other suffix).
+pub open spec fn num_after_exp(w: Seq<int>, i: int) -> int {
+    if i < w.len() && is_exp_mark(w[i]) {
+        let j = if i + 1 < w.len() && is_sign(w[i + 1]) { i + 2 } else { i + 1 };
+        let k = digits_end(w, j);
+        if k > j { k } else { i }
+    } else {
+        i
+    }
+}
+
+pub open spec fn num_prefix_end(w: Seq<int>, i: int) -> int {
+    num_after_exp(w, num_after_frac(w, num_after_int(w, num_after_sign(w, i))))
+}
+
+/// `__sh_num(line)`: the leading number's key, zero when no digit follows the
+/// optional sign. The prefix is handed to §9's `dec_key`, which parses exactly
+/// this grammar on a clean substring.
+pub open spec fn sh_num_key(w: Seq<int>) -> NumKey {
+    let b = num_beg(w);
+    let e = num_prefix_end(w, b);
+    if e <= b {
+        key_zero()
+    } else {
+        dec_key(sub(w, b, e))
+    }
+}
+
+// ── the fold's flags: per byte after `-`, `n` and `r` only ──
+
+pub open spec fn is_n_byte(b: int) -> bool {
+    b == 110int
+}
+pub open spec fn is_r_byte(b: int) -> bool {
+    b == 114int
+}
+
+pub open spec fn flag_bytes_ok(w: Word, i: int) -> bool
+    decreases w.len() - i,
+{
+    if i >= w.len() {
+        true
+    } else if is_n_byte(w[i]) || is_r_byte(w[i]) {
+        flag_bytes_ok(w, i + 1)
+    } else {
+        false
+    }
+}
+
+pub open spec fn flag_sets_n(w: Word, i: int) -> bool
+    decreases w.len() - i,
+{
+    if i >= w.len() {
+        false
+    } else if is_n_byte(w[i]) {
+        true
+    } else {
+        flag_sets_n(w, i + 1)
+    }
+}
+
+pub open spec fn flag_sets_r(w: Word, i: int) -> bool
+    decreases w.len() - i,
+{
+    if i >= w.len() {
+        false
+    } else if is_r_byte(w[i]) {
+        true
+    } else {
+        flag_sets_r(w, i + 1)
+    }
+}
+
+/// A dash word is a flag; a lone `-` is an OPERAND (bash's stdin).
+pub open spec fn dash_word(w: Word) -> bool {
+    w.len() > 1 && w[0] == 45int
+}
+
+/// The fold's decode, arm for arm: a dash word may only spell `n`/`r`, and a
+/// non-dash word is THE operand — a second one refuses the fold.
+pub open spec fn file_sort_gate_at(
+    words: Seq<Word>,
+    i: int,
+    numeric: bool,
+    reverse: bool,
+    file: Option<Word>,
+) -> Option<(bool, bool, Word)>
+    decreases words.len() - i,
+{
+    if i >= words.len() {
+        match file {
+            Some(f) => Some((numeric, reverse, f)),
+            None => None,
+        }
+    } else if dash_word(words[i]) {
+        if !flag_bytes_ok(words[i], 1) {
+            None
+        } else {
+            file_sort_gate_at(
+                words,
+                i + 1,
+                numeric || flag_sets_n(words[i], 1),
+                reverse || flag_sets_r(words[i], 1),
+                file,
+            )
+        }
+    } else {
+        match file {
+            Some(_) => None,
+            None => file_sort_gate_at(words, i + 1, numeric, reverse, Some(words[i])),
+        }
+    }
+}
+
+pub open spec fn file_sort_gate(words: Seq<Word>) -> Option<(bool, bool, Word)> {
+    file_sort_gate_at(words, 0, false, false, None)
+}
+
+// ── the fold's two laws: order by `__sh_num`, and reverse it ──
+
+/// **The ordering law for the `sort FILE` fold.** Sorted by `__sh_num` and a
+/// permutation of the lines read, for the whole model.
+pub proof fn file_sort_is_ordered_and_a_permutation(lines: Seq<Word>)
+    ensures
+        asc_s(sort_s(lines, 2), 2),
+        forall|x: Word| #[trigger] cnt(x, sort_s(lines, 2)) == cnt(x, lines),
+        sort_s(lines, 2).len() == lines.len(),
+{
+    sort_s_is_ordered_and_a_permutation(lines, 2);
+}
+
+/// **The `-r` law for the fold**: the reversed output descends by `__sh_num`.
+pub proof fn file_sort_reversed_descends(lines: Seq<Word>)
+    ensures
+        desc_s(rev(sort_s(lines, 2)), 2),
+        forall|x: Word| #[trigger] cnt(x, rev(sort_s(lines, 2))) == cnt(x, lines),
+        rev(sort_s(lines, 2)).len() == lines.len(),
+{
+    sort_s_reversed_is_descending(lines, 2);
+}
+
+// ── pins: the gate and the key on concrete spellings ──
+
+pub open spec fn fl_n() -> Word {
+    seq![45int, 110int]
+}
+pub open spec fn fl_r() -> Word {
+    seq![45int, 114int]
+}
+pub open spec fn fl_nr() -> Word {
+    seq![45int, 110int, 114int]
+}
+pub open spec fn fl_h() -> Word {
+    seq![45int, 104int]
+}
+pub open spec fn fl_dash() -> Word {
+    seq![45int]
+}
+pub open spec fn ln_ten() -> Word {
+    seq![49int, 48int]
+}
+pub open spec fn ln_nine() -> Word {
+    seq![57int]
+}
+pub open spec fn ln_one_k() -> Word {
+    seq![49int, 75int]
+}
+pub open spec fn ln_one() -> Word {
+    seq![49int]
+}
+pub open spec fn ln_thousand() -> Word {
+    seq![49int, 48int, 48int, 48int]
+}
+pub open spec fn ln_abc() -> Word {
+    seq![97int, 98int, 99int]
+}
+pub open spec fn ln_padded() -> Word {
+    seq![32int, 57int]
+}
+
+/// `sort -h F` is refused by THIS fold (its grammar is per-byte `n`/`r`), and
+/// `-nr` is accepted with both bits set.
+pub proof fn pin_file_sort_refuses_human()
+    ensures
+        file_sort_gate(seq![fl_h(), ln_ten()]) is None,
+        file_sort_gate(seq![fl_n(), fl_h(), ln_ten()]) is None,
+        file_sort_gate(seq![fl_nr(), ln_ten()]) == Some((true, true, ln_ten())),
+{
+    assert(file_sort_gate(seq![fl_h(), ln_ten()]) is None) by (compute);
+    assert(file_sort_gate(seq![fl_n(), fl_h(), ln_ten()]) is None) by (compute);
+    assert(file_sort_gate(seq![fl_nr(), ln_ten()]) == Some((true, true, ln_ten()))) by (compute);
+}
+
+/// Exactly one operand: none, or two, refuses; and a lone `-` IS an operand.
+pub proof fn pin_file_sort_needs_one_operand()
+    ensures
+        file_sort_gate(seq![fl_n()]) is None,
+        file_sort_gate(seq![ln_ten(), ln_nine()]) is None,
+        file_sort_gate(seq![fl_dash()]) == Some((false, false, fl_dash())),
+        file_sort_gate(seq![ln_ten(), fl_n()]) == Some((true, false, ln_ten())),
+{
+    assert(file_sort_gate(seq![fl_n()]) is None) by (compute);
+    assert(file_sort_gate(seq![ln_ten(), ln_nine()]) is None) by (compute);
+    assert(file_sort_gate(seq![fl_dash()]) == Some((false, false, fl_dash()))) by (compute);
+    assert(file_sort_gate(seq![ln_ten(), fl_n()]) == Some((true, false, ln_ten()))) by (compute);
+}
+
+/// `-nr` decodes exactly like `-n` followed by `-r`, and `-r` alone keeps the
+/// byte-order key.
+pub proof fn pin_file_sort_nr_is_n_then_r()
+    ensures
+        file_sort_gate(seq![fl_nr(), ln_ten()]) == file_sort_gate(seq![fl_n(), ln_ten(), fl_r()]),
+        file_sort_gate(seq![fl_r(), ln_ten()]) == Some((false, true, ln_ten())),
+        nk_cmp(sh_num_key(ln_ten()), sh_num_key(ln_nine())) > 0,
+{
+    assert(file_sort_gate(seq![fl_nr(), ln_ten()]) == file_sort_gate(seq![fl_n(), ln_ten(), fl_r()]))
+        by (compute);
+    assert(file_sort_gate(seq![fl_r(), ln_ten()]) == Some((false, true, ln_ten()))) by (compute);
+    assert(nk_cmp(sh_num_key(ln_ten()), sh_num_key(ln_nine())) > 0) by (compute);
+}
+
+/// **The key is the leading number, not the whole word.** `1K` is 1 (like `1`),
+/// and a line with no number is 0 — exactly `__sh_num`, and exactly what GNU
+/// `sort -n` reads. §9's whole-word `dec_key` makes `1K` zero and §9's
+/// `human_key` makes it 1000, so the three keys are genuinely distinct: this
+/// pin is what keeps the file fold from being modelled by either of them.
+pub proof fn pin_file_sort_reads_the_leading_number()
+    ensures
+        sh_num_key(ln_one_k()) == sh_num_key(ln_one()),
+        nk_cmp(sh_num_key(ln_one_k()), sh_num_key(ln_thousand())) < 0,
+        key_is_zero(sh_num_key(ln_abc())),
+        key_is_zero(dec_key(ln_one_k())),
+        nk_cmp(sh_num_key(ln_one_k()), human_key(ln_one_k())) < 0,
+        sh_num_key(ln_padded()) == sh_num_key(ln_nine()),
+{
+    assert(sh_num_key(ln_one_k()) == sh_num_key(ln_one())) by (compute);
+    assert(nk_cmp(sh_num_key(ln_one_k()), sh_num_key(ln_thousand())) < 0) by (compute);
+    assert(key_is_zero(sh_num_key(ln_abc()))) by (compute);
+    assert(key_is_zero(dec_key(ln_one_k()))) by (compute);
+    assert(nk_cmp(sh_num_key(ln_one_k()), human_key(ln_one_k())) < 0) by (compute);
+    assert(sh_num_key(ln_padded()) == sh_num_key(ln_nine())) by (compute);
+}
+
+/// The two laws on the concrete pair `10` / `9`: `sort -n` puts 9 first, and
+/// `-r` puts it back last.
+pub proof fn pin_file_sort_orders_like_the_shell()
+    ensures
+        asc_s(sort_s(seq![ln_ten(), ln_nine()], 2), 2),
+        sort_s(seq![ln_ten(), ln_nine()], 2)[0] == ln_nine(),
+        sort_s(seq![ln_ten(), ln_nine()], 2)[1] == ln_ten(),
+        desc_s(rev(sort_s(seq![ln_ten(), ln_nine()], 2)), 2),
+{
+    file_sort_is_ordered_and_a_permutation(seq![ln_ten(), ln_nine()]);
+    file_sort_reversed_descends(seq![ln_ten(), ln_nine()]);
+    assert(asc_s(sort_s(seq![ln_ten(), ln_nine()], 2), 2));
+    assert(sort_s(seq![ln_ten(), ln_nine()], 2)[0] == ln_nine()) by (compute);
+    assert(sort_s(seq![ln_ten(), ln_nine()], 2)[1] == ln_ten()) by (compute);
+    assert(desc_s(rev(sort_s(seq![ln_ten(), ln_nine()], 2)), 2));
+}
+
 
 } // verus!
 

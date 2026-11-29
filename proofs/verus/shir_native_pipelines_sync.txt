@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_pipelines
-# source sha: shir_native_stmt=3b243603f88f  proof sha: 1f8a503784aa
+# source sha: shir_native_stmt=3b243603f88f  proof sha: ece535daf78d
 # source: src/transforms/shir_native_stmt.rs — cluster F4, `xargs` / `comm` /
 #   `diff` / `sort` / `ls`
 #   surface: native_echo_xargs_stmt (5290), native_comm_stmt (6756),
@@ -73,22 +73,24 @@
 #     `decode_comm_args_accepts_iff` with `comm_gate_refuses_a_foreign_flag`
 #     (`-12` only, exactly two operands).
 #
-# NOT proved in this stage, stated plainly:
-#   * `sort`'s FLOAT spellings and `-h` (d-F4-3c): `num_key` covers the integer
-#     fragment of `parse::<f64>` (`-12`, `007`), not `1.5`/`1e3`, and nothing is
-#     claimed for `-h`'s `human_size` key although the fold accepts `-h`. `-u`,
-#     `-k` and `-t` are refused by the fold itself, so they are outside every law
-#     by construction. The byte-level join of the sorted lines is the §1
-#     `join_sep`/`echo_bytes` model, not restated here.
-#   * `native_sort_file_stmt`'s numeric key (`__sh_num($a) <=> __sh_num($b)`) is
-#     a different fold (the `sort FILE` shell-out, not the literal-pipeline fold
-#     §7 models) and is not covered here.
-#   * diff's byte-level hunk TEXT (`@@` headers, `-`/`+` prefixes, the context
-#     window): that is the renderer's output, not the walk's decision, and is
-#     out of model. The walk's decision itself is now proved both ways
-#     (d-F4-5b below); the general `comm -12` intersection law closed with
-#     d-F4-4.
-#
+# CLOSED 2026-11-29 (d-F4-3c): the two rows this list used to carry are laws now.
+#   * §9 proves `sort`'s FLOAT spellings' order (`dec_key` parses sign, digits,
+#     fraction and exponent, and is a total order) and `-h`'s `human_size` key,
+#     over ONE shared ordered-permutation law, so every accepted flag (`-n`,
+#     `-nr`, `-h`, `-hr`) has a proved comparator.
+#   * §10 proves `native_sort_file_stmt`'s numeric key. The fold emits
+#     `__sh_num($a) <=> __sh_num($b)`; `sh_num_key` models `__sh_num` (Perl's
+#     LEADING-number read: leading blanks, optional sign, digits, optional
+#     fraction, optional exponent, zero when no digit follows), the fold's order
+#     is `sort_s(lines, 2)`, and `file_sort_is_ordered_and_a_permutation` /
+#     `file_sort_reversed_descends` state the ordering, the multiset and the
+#     reverse. `-u`, `-k` and `-t` are refused by the fold itself, so they are
+#     outside every law by construction.
+# Fidelity only, still NOT proved (stated, not smoothed over): `inf`/`NaN`/`1_0`/
+# `0x10` read as key 0 where `parse::<f64>` reads infinity, NaN and two accepted-
+# but-different values, and `human_size` trims Unicode whitespace where
+# `trim_start`/`trim_end` model ASCII blanks. The byte-level join of the sorted
+# lines is the §1 `join_sep`/`echo_bytes` model, not restated here.
 # Supporting lemmas and who consumes them:
 #   lemma_concat_assoc → xargs_appends_the_input_word
 #   lemma_lex_not_lt → comm_12_one_common_line
@@ -182,6 +184,11 @@ pin pin_sort_s_reversed_descends -> test pin_sort_s_reversed_descends: MAPPED
 pin pin_human_key_disagrees_with_the_shell_on_mixed_units -> test pin_human_key_disagrees_with_the_shell_on_mixed_units: MAPPED
 pin pin_numeric_key_accepts_exponents_where_the_shell_does_not -> test pin_numeric_key_accepts_exponents_where_the_shell_does_not: MAPPED
 pin pin_both_numeric_flags_are_accepted_where_the_shell_refuses -> test pin_both_numeric_flags_are_accepted_where_the_shell_refuses: MAPPED
+pin pin_file_sort_refuses_human -> test pin_file_sort_gate_refuses_what_the_pipeline_accepts: MAPPED
+pin pin_file_sort_needs_one_operand -> test pin_file_sort_gate_needs_exactly_one_operand: MAPPED
+pin pin_file_sort_nr_is_n_then_r -> test pin_file_sort_gate_takes_flags_around_the_operand: MAPPED
+pin pin_file_sort_reads_the_leading_number -> UNMIRRORED (proof-side pin: `__sh_num`'s leading-number key has no generated test; `pin_numeric_key_is_the_line_value` drives §7's whole-word key, which is a different function)
+pin pin_file_sort_orders_like_the_shell -> UNMIRRORED (proof-side: the emitted bytes on 10/9 are checked by `pin_file_sort_gate_takes_flags_around_the_operand`, this pin states the MODEL's order)
 
 [guards]
 guard law xargs_appends_the_input_word (the general agreement): PRESENT
@@ -225,14 +232,17 @@ guard law sort_gate_flags_are_the_words_flags (d-F4-6, widened: n/h/r each equal
 guard lemma_nk_cmp_trans / lemma_nk_cmp_antisym / lemma_nk_cmp_decisive (d-F4-7: nk_cmp is a linear order): PRESENT
 guard lemma_cmp_digits_self / _antisym / _decisive / _le_zero / _le_trans / _pad, lemma_cmp_mag_antisym / _le_trans: PRESENT
 guard lemma_asc_s_tail / lemma_asc_s_cons / lemma_ins_s_sorted / lemma_ins_s_len / lemma_ins_s_cnt / lemma_rev_desc_s: PRESENT
-guard sort's key FIDELITY outside the modelled grammar: NOT PROVED (d-F4-3c, narrowed by d-F4-7: the ORDERING is proved for every accepted flag and both keys; what is not modelled is `inf`/`NaN`/`1_0`/`0x10` (key 0 here, infinity/NaN/two values in `parse::<f64>`) and Unicode whitespace in `human_size`'s trim (ASCII blanks here))
-guard native_sort_file_stmt's numeric key: NOT PROVED (a different fold, outside this cluster; its GATE is now proved by d-F4-6 — per-byte n/r flags, one operand, -h refused)
+guard sort's key FIDELITY outside the modelled grammar: NOT PROVED (d-F4-3c, narrowed by d-F4-7 and CLOSED for the ORDERING: §9 proves sign/fraction/exponent spellings and `-h`'s human key over one law; what is not modelled is `inf`/`NaN`/`1_0`/`0x10` (key 0 here, infinity/NaN/two values in `parse::<f64>`) and Unicode whitespace in `human_size`'s trim (ASCII blanks here))
+guard law file_sort_is_ordered_and_a_permutation (§10, d-F4-3c: the sort FILE fold's output is ordered by `__sh_num` and a permutation of the lines read): PRESENT
+guard law file_sort_reversed_descends (§10: the `-r` arm descends by `__sh_num`, multiset kept): PRESENT
+guard pin_file_sort_refuses_human / pin_file_sort_needs_one_operand / pin_file_sort_nr_is_n_then_r / pin_file_sort_reads_the_leading_number / pin_file_sort_orders_like_the_shell (§10: the fold's per-byte `n`/`r` grammar, one operand, and `__sh_num`'s leading-number key vs §9's whole-word and human keys): PRESENT
 guard law diff_prints_iff_the_files_differ (d-F4-5b, both directions): PRESENT
 guard lemma_silent_walk_matches (silence ⇒ equal cursors and prefixes): PRESENT
 guard printf/echo escape decoding: DELEGATED to cluster E (shir_native_echo.rs)
 
 [counts]
-200 verified, 0 errors (verus --triggers-mode silent --rlimit 40 shir_native_pipelines.rs)
+211 verified, 0 errors (verus --triggers-mode silent --rlimit 40 shir_native_pipelines.rs)
+   (200 before §10; §10 adds 11: two laws, five pins/spec-fn families and the key)
 48 pins, all MAPPED: `pin_specs/shir_native_pipelines.json` generates one test per
 row into `src/transforms/native_pin_tests.rs` (shared with F1's 11 — the generator
 merges every spec naming the same `rust_file` into one module), and each test
@@ -357,6 +367,9 @@ exec pin_diff_truncated_file_prints (pin_diff_truncated_file_prints): PASS
 exec pin_file_sort_gate_needs_exactly_one_operand (pin_file_sort_gate_needs_exactly_one_operand): PASS
 exec pin_file_sort_gate_refuses_what_the_pipeline_accepts (pin_file_sort_gate_refuses_what_the_pipeline_accepts): PASS
 exec pin_file_sort_gate_takes_flags_around_the_operand (pin_file_sort_gate_takes_flags_around_the_operand): PASS
+exec pin_file_sort_needs_one_operand (pin_file_sort_gate_needs_exactly_one_operand): PASS
+exec pin_file_sort_nr_is_n_then_r (pin_file_sort_gate_takes_flags_around_the_operand): PASS
+exec pin_file_sort_refuses_human (pin_file_sort_gate_refuses_what_the_pipeline_accepts): PASS
 exec pin_flag_spelling_nr_matches_n_then_r (pin_flag_spelling_nr_matches_n_then_r): PASS
 exec pin_float_spelling_is_outside_the_numeric_key (pin_float_spelling_is_outside_the_numeric_key): PASS
 exec pin_human_key_disagrees_with_the_shell_on_mixed_units (pin_human_key_disagrees_with_the_shell_on_mixed_units): PASS
@@ -524,3 +537,24 @@ baseline is 152v/0e — that is how blind the law alone is):
   caught by the ORDERING LAW alone, M1/M3/M4/M6 only by the pins — each of those four
   leaves a total order in place while changing WHICH total order or which key value, so
   the law's shape survives and the pinned values are what hold the model to the source.
+
+d-F4-3c §10 mutants (measured 2026-11-29 against proof sha ece535daf78d, baseline 211
+verified, 0 errors; each applied alone to a /tmp copy and the file restored
+byte-identically, sha re-checked as ece535daf78d):
+  (a) `sh_num_key` = §9's whole-word `dec_key` (trailing junk dropped)
+        -> rejected at simplification by pin_file_sort_reads_the_leading_number
+           (`1K` reads 0 instead of 1; 0 obligations reached)
+  (b) the gate takes any byte after `-` (so `-h` fires)
+        -> rejected at simplification by pin_file_sort_refuses_human
+  (c) a second operand overwrites the first instead of refusing
+        -> rejected at simplification by pin_file_sort_needs_one_operand
+  (d) the insertion never goes before the head (output is input order)
+        -> rejected at simplification by §9's pin_sort_sorted_permutation
+  counted law-level twins (same defect class, on shapes no pin fixes):
+  (e) `asc_s` strict (`< 0` instead of `<= 0`)      -> 210 verified, 1 error
+        (`lemma_asc_s_cons` postcondition)
+  (f) `desc_s` strict (`> 0` instead of `>= 0`)      -> 210 verified, 1 error
+        (`lemma_rev_desc_s` postcondition)
+  So: the key and gate are held by their pins (each pin IS the specification
+  statement, as in the d-F4-6 battery above), the ordering and reverse
+  predicates by the laws with a real count.
