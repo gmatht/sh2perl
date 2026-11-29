@@ -8789,33 +8789,45 @@ own nested read can observe (`pin_nested_after_write_keeps_the_store`).
 
 ### Mutants, measured
 
-The four mutants the plan names are all red, and each is measured in both
-spellings — the verdict side (`stmt_terminates`/`esc_one` answering wrongly) and
-the transform side (`trunc` pruning where it must not) — because the verdict-side
-spelling is caught by a pin's own assertion at elaboration, which would not by
-itself show that the *laws* are load-bearing. Transform side: pruning after an
-`if`-nested terminator **30 verified, 1 error** (`trunc_sound`), pruning after a
-`case` whose body ends in a terminator **30v/1e** (`trunc_sound`), and treating a
-top-level `Return` as a terminator **29v/2e** (`trunc_sound` and
-`return_truncates_only_a_function_body`). Verdict side: the `if`, `case` and
-nested-break spellings are each refuted at elaboration by their own pin
-(`pin_conditional_exit_does_not_deaden`, `pin_case_exit_may_not_fire`,
-`pin_nested_break_does_not_escape`). The `case` verdict-side mutant needed
-`decreases` clauses added to elaborate at all — the version without them is a
-syntactic rejection, not evidence. Restored byte-identically after every run;
-counts and shas are in `uae_terminators_sync.txt`. No mutant stayed green, so no
-vacuity was found here (unlike `affix_strip_fold`'s rule relabel, which was green
-until `fold_rule_classifies` was added).
+The four mutants the header names are all red. (a) and (d) compile and fail
+verification; (b) and (c) are refused one stage earlier, at simplification, by
+the concrete pins — which is the point: a refusal shows the premise is
+load-bearing, not merely that a pin was asserted.
+
+Counted:
+(a) `dead_store_law`'s premise `!live(list)[i]` deleted … **27 verified,
+1 error** — the law's postcondition fails; the liveness premise is
+load-bearing, not decorative.
+(d) `observed_after`: the read anchor `else if rds(list, i + 1) { true }`
+deleted … **25 verified, 3 errors**; the read-anchoring premise is
+load-bearing.
+
+Refuted at simplification:
+(b) `live_step`: a definite store no longer resets `need`
+(`if need && st.stores { false } else { need }` → `need`) — caught by
+`pin_stores_before_the_nearest_read_are_dropped`, which computes
+`[true, true, true] == [false, true, true]`.
+(c) `live_step`: the `!st.stores && st.nested` self-observation term deleted
+(`(need || (!st.stores && st.nested), true)` → `(need, true)`) — caught by
+`pin_nested_after_write_keeps_the_store`
+(`[true, false, true] == [true, true, true]`): a nested read that can follow
+the statement's own store would see a dropped store.
+
+Restored byte-identically after every run; counts are in
+`status_reads_sync.txt`. No mutant stayed green, so no vacuity was found.
 
 ### Source drift
 
-`src/shir.rs` has moved on since this proof was written (brace expansion,
-74463779b and 4106ff5f6), so the recorded digest was re-pinned after an audit:
-`stmt_terminates`, `list_terminates`, `is_true_cond`, `loop_escapes` (with its
-nested `has_break`) and `program_observes_pipestatus` are byte-identical between
-the previously recorded revision (7d1c08df8) and HEAD, and the concatenation of
-those bodies digests `0559d98e0e41` at both. The manifest now records HEAD's file
-digest (`86b738598fb8`) with that audit rather than a silent bump.
+`src/shir_passes/status_reads.rs` moved with `fd9e0015` (Carry arithmetic
+source spelling so the division-by-zero diagnostic is bash's): `IrExpr::Arith(_)`
+became `IrExpr::Arith(_, _)` in `expr_definitely_stores_status` — one hunk,
+one line each way, the enum having gained a field, same verdict. The model this
+proof carries (`Arith` => stores) still describes the shipped function, and
+`expr_reads_status`, `stmts_read_status_in`, `stmt_definitely_stores_status`,
+`expr_has_capture`, `list_reads_before_store` and
+`stmt_nested_reads_before_store` are byte-identical between revision
+`3e2b5c76` and HEAD. The manifest was re-pinned after that audit
+(source `d65cc9103c39`, proof `467f5b75b0c5`) rather than silently bumped.
 
 ### Scope (read this before quoting it)
 
