@@ -8531,6 +8531,10 @@ fn var_exports_str(cmd: &str) -> String {
                                 .map(|c| c.is_ascii_uppercase())
                                 .unwrap_or(false)
                                 || scalar_phase_var(&name))
+                            // In an eval word a name the script never assigns
+                            // is UNSET in bash, not empty: seeding it would
+                            // make `${name+word}` fire in the child.
+                            && (!eval_source || assigned_var(&name) || array_var(&name))
                             && seen.insert(name.clone())
                         {
                             // An ARRAY name exports its elements joined by IFS
@@ -8565,6 +8569,9 @@ fn var_exports_str(cmd: &str) -> String {
                             .map(|c| c.is_ascii_uppercase())
                             .unwrap_or(false)
                             || scalar_phase_var(&name))
+                        // See the braced arm: an unassigned name is unset in
+                        // bash's eval, so it must not be seeded empty.
+                        && (!eval_source || assigned_var(&name) || array_var(&name))
                         && seen.insert(name.clone())
                     {
                         // An ARRAY name exports its elements joined by IFS
@@ -16769,6 +16776,15 @@ thread_local! {
     /// (`declare -A`, `h[k]=v`). `${h[@]}` is the hash's VALUES.
     static HASH_VARS: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Scalar names the PROGRAM assigns (assignment targets, `declare`,
+    /// capture vars, loop vars, function parameters). `var_exports_str`'s
+    /// eval exemption consults it: bash's `eval` sees a shell variable as
+    /// UNSET unless the script set it (or it was exported by the caller),
+    /// so a name that is only MENTIONED inside an eval string must not be
+    /// seeded into the child's environment as the empty string — that made
+    /// `${nope+set}` fire in the child where bash expands it to nothing.
+    static ASSIGNED_VARS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 fn array_var(name: &str) -> bool {
@@ -16785,6 +16801,87 @@ fn hash_var(name: &str) -> bool {
 /// Names the program binds as associative arrays: `declare -A X`,
 /// `X[k]=v` writes (an `Assign` whose var carries a subscript), and an
 /// explicit Hash sigil on a declaration.
+/// Whether the PROGRAM assigns `name` somewhere. A name that is only
+/// mentioned inside rebuilt shell text (an eval string) is not assigned, so
+/// bash's eval sees it unset; see [`ASSIGNED_VARS`].
+fn assigned_var(name: &str) -> bool {
+    ASSIGNED_VARS.with(|s| s.borrow().contains(name))
+}
+
+/// Names the program can have SET at runtime: assignment targets, `declare`d
+/// names, capture variables, loop variables and function parameters. The
+/// census is deliberately generous (an assignment anywhere counts) — it only
+/// gates the eval export path, where a missed name would be exported as
+/// empty and turn bash's UNSET into set-but-empty.
+fn collect_assigned_scalar_names(stmts: &[IrStmt], out: &mut std::collections::HashSet<String>) {
+    fn one(s: &IrStmt, out: &mut std::collections::HashSet<String>) {
+        match s {
+            IrStmt::Assign { targets, .. } => {
+                for t in targets {
+                    let (base, _) = split_indexed_var(&t.var);
+                    out.insert(base.to_string());
+                }
+            }
+            IrStmt::Declare { vars, .. } => {
+                for d in vars {
+                    out.insert(d.name.clone());
+                }
+            }
+            IrStmt::DeclareArray { var, .. } => {
+                out.insert(var.clone());
+            }
+            IrStmt::For { var, .. } => {
+                out.insert(var.clone());
+            }
+            IrStmt::Exec { capture, .. } | IrStmt::Pipeline { capture, .. } => {
+                if let Some(v) = capture {
+                    out.insert(v.clone());
+                }
+            }
+            IrStmt::Function { params, body, named_blocks, .. } => {
+                for p in params {
+                    out.insert(p.clone());
+                }
+                collect_assigned_scalar_names(body, out);
+                for (_, b) in named_blocks {
+                    collect_assigned_scalar_names(b, out);
+                }
+            }
+            IrStmt::If { then, elsifs, else_, .. } => {
+                collect_assigned_scalar_names(then, out);
+                for (_, b) in elsifs {
+                    collect_assigned_scalar_names(b, out);
+                }
+                collect_assigned_scalar_names(else_, out);
+            }
+            IrStmt::While { body, .. }
+            | IrStmt::DoWhile { body, .. }
+            | IrStmt::Block(body)
+            | IrStmt::Subshell(body)
+            | IrStmt::Background(body) => collect_assigned_scalar_names(body, out),
+            IrStmt::ForInit { init, step, body, .. } => {
+                collect_assigned_scalar_names(init, out);
+                collect_assigned_scalar_names(step, out);
+                collect_assigned_scalar_names(body, out);
+            }
+            IrStmt::Redirect { inner, .. } => collect_assigned_scalar_names(inner, out),
+            // `setVar("x", …)` / `assign("x", …)` in expression form.
+            IrStmt::Expr(IrExpr::Call { func, args, .. })
+                if matches!(func.as_str(), "setVar" | "assign") =>
+            {
+                if let Some(name) = args.first().and_then(call_arg_str) {
+                    let (base, _) = split_indexed_var(&name);
+                    out.insert(base.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        one(s, out);
+    }
+}
+
 fn collect_hash_vars(stmts: &[IrStmt], out: &mut std::collections::HashSet<String>) {
     fn one(s: &IrStmt, out: &mut std::collections::HashSet<String>) {
         match s {
@@ -16928,6 +17025,12 @@ pub(crate) fn populate_var_census(prog: &IrProgram) {
         collect_all_subscript_reads(&sub.body, &mut arrays);
     }
     ARRAY_VARS.with(|s| *s.borrow_mut() = arrays);
+    let mut assigned = std::collections::HashSet::new();
+    collect_assigned_scalar_names(&prog.stmts, &mut assigned);
+    for sub in &prog.subs {
+        collect_assigned_scalar_names(&sub.body, &mut assigned);
+    }
+    ASSIGNED_VARS.with(|s| *s.borrow_mut() = assigned);
     let mut hashes = std::collections::HashSet::new();
     collect_hash_vars(&prog.stmts, &mut hashes);
     for sub in &prog.subs {

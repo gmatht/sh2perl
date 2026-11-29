@@ -16,6 +16,16 @@ eval test \${v+set} && echo eval-joined
 # single-quoted word too — otherwise the child sees `w` unset.
 w=$1
 eval test \${w+set} && echo eval-exported || echo eval-not-exported
+# Set-ness must match bash in BOTH directions: `nope` is never assigned, so
+# bash's eval sees it UNSET (`${nope+set}` expands to nothing and the
+# `${nope-or-default}` default fires). The child must NOT receive `nope` as
+# an empty value — that would make `+` fire and `-` yield the empty string.
+eval test \${nope+set} && echo nope-plus-set || echo nope-unset
+eval test \${nope-or-default} && echo nope-default-fired || echo nope-default-missing
+# An ASSIGNED name keeps its value, so `-` sees set (even when empty) and
+# does not substitute the default.
+v=
+eval test \${v-or-default} && echo v-empty-set || echo v-empty-unset
 # rebuilt shell text (a shell-out): `v` is referenced here only as `${v+set}`
 printf '%s\n' ok | sed "s/ok/${v+set}/"
 echo "value=${v+set}"
@@ -23,5 +33,8 @@ echo "value=${v+set}"
 # expected (bash):
 # eval-joined
 # eval-exported
+# nope-unset
+# nope-default-fired
+# v-empty-unset
 # set
 # value=set

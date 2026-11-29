@@ -158,14 +158,24 @@ examples/test-expression-backslash-continuation	undef `$FILE` read in file tests
 #   v=set; … | sed "s/ok/${v+set}/"                 → set
 #   tests/tier1/braced_only_export.sh (new pin)
 #
-# Residual limit (separate class, not this fix): a name the script NEVER
-# assigns but reads inside an eval string is exported as the empty string, so
-# the child sees it SET and `${name+word}` fires. bash's shell variable is
-# unset there:
+# Set-ness in the eval child: FIXED in the same commit. Exporting every name
+# the eval text mentions seeded NEVER-ASSIGNED names into the child as the
+# empty string, so the child saw them SET and `${name+word}` fired where bash
+# expands it to nothing:
 #   eval test \${nope+set} && echo y || echo n
-#     bash: n        perl: y
-# It needs runtime set-ness tracking (Perl undef vs bash unset) rather than an
-# export scan, and no corpus fixture exercises it.
+#     bash: n        (was) perl: y
+# The renderer now censuses the names the PROGRAM assigns (assignment
+# targets, `declare`, capture and loop variables, function parameters) and the
+# eval export prelude only seeds those; a never-assigned name is simply
+# ABSENT from the child, exactly as in bash, while a name inherited from the
+# caller's exported environment stays inherited (so both directions match).
+# Assigned names keep their value, including the set-but-empty case.
+#   eval test \${nope+set} …          → n in both (absent, so `+` is empty)
+#   eval test \${nope-or-default} …   → default fires in both
+#   v=; eval test \${v-or-default} …  → empty in both (assigned ⇒ set)
+#   FROMENV=1 eval test \${FROMENV+set} → inherited, set in both
+# Pinned by tests/tier1/braced_only_export.sh; no entry in THIS ledger (it
+# matches bash).
 
 # ── A heredoc inside a command substitution: FIXED (was double-emitted) ──
 #
