@@ -1,0 +1,286 @@
+use std::sync::atomic::Ordering;
+type Word = std::borrow::Cow<'static, str>;
+
+static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
+
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
+
+static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn __sh_wq(ws: &[Word]) -> String {
+    let mut o = String::new();
+    for (i, w) in ws.iter().enumerate() {
+        if i > 0 { o.push(' '); }
+        o.push('\'');
+        for c in w.chars() {
+            if c == '\'' { o.push_str("'\\''"); } else { o.push(c); }
+        }
+        o.push('\'');
+    }
+    o
+}
+
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
+    // no echo in this program used -e: there is no unescape arm and no
+    // `__sh_echo_esc` dependency, and no argument to pass for one.
+    // a word's `$((â¦))` arith expansion FAILED (an empty positional
+    // makes the expanded text a syntax error) â bash suppresses the
+    // WHOLE simple command, not just the word
+    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
+    let mut s = String::new();
+    let mut first = true;
+    for w in ws {
+        // `w: &&[W]`: iterate the slice itself (not `.iter()`, which is the
+        // same thing written louder)
+        for x in *w {
+            if !first { s.push(' '); }
+            first = false;
+            s.push_str(x.as_ref());
+        }
+    }
+    if nl { s.push('\n'); }
+    let mut used = false;
+    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    if used { return; }
+    if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
+        b.extend_from_slice(s.as_bytes());
+        return;
+    }
+    print!("{s}");
+}
+
+fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
+    // a shell-out inside a native stage inherits the stage's stdin
+    // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
+    let mut input = input.map(<[u8]>::to_vec);
+    let stdin_path = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.clone();
+    if input.is_none() && stdin_path.is_none() {
+        if let Some(mut r) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
+            let mut d = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut d);
+            input = Some(d);
+        }
+    }
+    let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+    let mut c = std::process::Command::new("bash");
+    c.arg("-c").arg(cmd);
+    if !want_out {
+        // the child inherits fd 1 raw â flush Rust's buffered stdout
+        // first so prints BEFORE the child hit the pipe first
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    if want_out { c.stdout(std::process::Stdio::piped()); }
+    if input.is_none() {
+        if let Some(p) = &stdin_path {
+            // the child must see the REAL device fd (`tty < /dev/pts/5`
+            // needs isatty, which a byte pipe lacks)
+            if let Ok(f) = std::fs::File::open(p) {
+                c.stdin(std::process::Stdio::from(f));
+            }
+        }
+    }
+    if input.is_some() { c.stdin(std::process::Stdio::piped()); }
+    let Ok(mut ch) = c.spawn() else { return 1 };
+    if let Some(data) = input {
+        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
+    }
+    let mut out = Vec::new();
+    if let Some(mut so) = ch.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut so, &mut out);
+    }
+    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
+    if !out.is_empty() {
+        let mut used = false;
+        __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
+        if !used {
+            if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
+                b.extend_from_slice(&out);
+            } else {
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
+            }
+        }
+    }
+    rc
+}
+
+fn __sh_run(cmd: &str) -> i32 {
+    __sh_spawn(cmd, None)
+}
+
+fn __sh_readline() -> (String, bool) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut one = [0u8; 1];
+    let mut any = false;
+    let src: Box<dyn std::io::Read + Send> = match __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
+        Some(r) => r,
+        None => Box::new(std::io::stdin()),
+    };
+    let mut r = src;
+    loop {
+        match r.read(&mut one) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if one[0] == b'\n' { any = true; break; }
+                buf.push(one[0]);
+                any = true;
+            }
+        }
+    }
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = Some(r);
+    (String::from_utf8_lossy(&buf).into_owned(), any)
+}
+
+fn __sh_read_fields(line: &str, ifs: &str, n: usize) -> Vec<Word> {
+    if n <= 1 || ifs.is_empty() { return vec![Word::Owned(line.to_string())]; }
+    let ws = ifs.chars().all(|c| c == ' ' || c == '\t' || c == '\n');
+    let ch: Vec<char> = line.chars().collect();
+    let is_sep = |c: char| ifs.contains(c);
+    let mut fields: Vec<Word> = Vec::new();
+    let mut i = 0;
+    while i < ch.len() && is_sep(ch[i]) { i += 1; }
+    while fields.len() < n - 1 && i < ch.len() {
+        let start = i;
+        while i < ch.len() && !is_sep(ch[i]) { i += 1; }
+        fields.push(Word::Owned(ch[start..i].iter().collect()));
+        if i >= ch.len() { break; }
+        i += 1;
+        if ws { while i < ch.len() && is_sep(ch[i]) { i += 1; } }
+    }
+    let rest: String = ch[i.min(ch.len())..].iter().collect();
+    fields.push(Word::Owned(rest));
+    fields
+}
+
+/// One stored value: the shell-visible text plus whichever typed payload
+/// the renderer chose for the name. `text` reads every payload, so the value
+/// type is complete in every program without a dead field.
+#[derive(Clone, Default)]
+struct __ShVal {
+    s: String,
+    int: Option<i64>,
+    words: Option<Vec<Word>>,
+    ints: Option<Vec<i64>>,
+    assoc: Option<std::collections::BTreeMap<String, String>>,
+}
+impl __ShVal {
+    /// The shell-visible text. A string payload is BORROWED â the store hands
+    /// out a `&str` instead of cloning the `String` it owns â while a typed
+    /// payload (int, word list, assoc map) has no text form to borrow and is
+    /// materialized. `Cow` is the honest type for that split, not a
+    /// convenience: the caller decides whether it needs an owned `String`.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(n) = self.int { return std::borrow::Cow::Owned(n.to_string()); }
+        if let Some(v) = &self.ints { return std::borrow::Cow::Owned(v.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(w) = &self.words { return std::borrow::Cow::Owned(w.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(m) = &self.assoc { return std::borrow::Cow::Owned(m.get("0").cloned().unwrap_or_default()); }
+        std::borrow::Cow::Borrowed(&self.s)
+    }
+}
+
+/// One store entry: the value plus the two attributes a shell keeps per
+/// name (exported, readonly). The store is the ONE home of every variable
+/// the promotion slice could not turn into a `let`.
+#[derive(Clone)]
+struct __ShVar {
+    val: __ShVal,
+    exported: bool,
+}
+impl __ShVar {
+    fn empty() -> __ShVar {
+        __ShVar { val: __ShVal::default(), exported: false }
+    }
+}
+
+/// The store itself: every unpromoted name plus the one piece of `$?`-adjacent
+/// state a refused write leaves behind. `ro_trip` is consumed by the next
+/// status write, so `$?` is 1 exactly until the next command runs â what bash
+/// reports for a failed assignment (`x=1` on a readonly name).
+#[derive(Clone)]
+struct __ShStore {
+    vars: std::collections::BTreeMap<String, __ShVar>,
+    ro_trip: bool,
+}
+fn __sh_v_get(name: &str) -> Option<__ShVar> {
+    __SH_VARS.with(|s| s.borrow().vars.get(name).cloned())
+}
+
+fn __sh_v_put(name: &str, val: __ShVal) {
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
+        e.val = val;
+        if e.exported {
+            let t = e.val.text();
+            std::env::set_var(name, t.as_ref());
+        }
+    });
+}
+
+fn __sh_v_rc_trip() -> bool {
+    __SH_VARS.with(|s| std::mem::replace(&mut s.borrow_mut().ro_trip, false))
+}
+
+fn __sh_v_s(name: &str) -> String {
+    match __sh_v_get(name) { Some(v) => v.val.text().into_owned(), None => String::new() }
+}
+fn __sh_v_set_s(name: &str, v: impl Into<String>) {
+    __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
+}
+
+
+/// Every piece of shell runtime state, behind ONE lock. The fields are
+/// exactly the ones this program uses: an unused field would be dead code.
+struct __ShState {
+    out: Option<Vec<u8>>,
+    stdin: Option<Box<dyn std::io::Read + Send>>,
+    stdin_path: Option<std::path::PathBuf>,
+}
+static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
+    out: None,
+    stdin: None,
+    stdin_path: None,
+});
+fn main() {
+    __sh_v_set_s("__ps_tmp0", {
+    let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
+    let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
+    __SH_RC.store(__sh_run(&__sh_wq(&["mktemp".into()])), Ordering::SeqCst);
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
+    let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
+    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
+    let mut __s = String::from_utf8_lossy(&__cap).into_owned();
+    while __s.ends_with('\n') { __s.pop(); }
+    __s
+});
+    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    {
+        let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+        __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File::create(__sh_v_s("__ps_tmp0").as_str()).or_else(|_| std::fs::File::open("/dev/null")).ok());
+        __sh_print_words(&[&["one\n"]], false);
+        __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __oldout);
+    }
+    {
+        let __oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
+        let __oldinp = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.take();
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = std::fs::File::open(__sh_v_s("__ps_tmp0").as_str()).or_else(|_| std::fs::File::open("/dev/null")).ok().map(|f| Box::new(f) as Box<dyn std::io::Read + Send>);
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path = Some(std::path::PathBuf::from(__sh_v_s("__ps_tmp0").as_str()));
+        while {
+let (__ln, __any) = __sh_readline();
+let __f = __sh_read_fields(&__ln, " \t\n", 1);
+__sh_v_set_s("line", __f.first().cloned().unwrap_or_default());
+__SH_RC.store(i32::from(!__any), Ordering::SeqCst);
+__any
+} {
+        }
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
+        __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path = __oldinp;
+    }
+    __SH_RC.store(__sh_run(&__sh_wq(&["rm".into(), "-f".into(), __sh_v_s("__ps_tmp0").into()])), Ordering::SeqCst);
+    __sh_print_words::<Word>(&[&[format!("rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+}

@@ -157,15 +157,19 @@ replaces the whole materialization with a FIFO:
 
 The shell fallback is now counted, not described: `BASH_FALLBACK_MAX` in
 `src/bin/rust_fixtures.rs` pins `Command::new("bash")` sites in emitted code
-at **2** (before the native pass it was 5), and `BASH_FALLBACK_FIXTURES`
-allows them only in `22_vars_store` (the source literally writes `bash -c`) and
-`31_promote_trap` (a trap body is shell text evaluated later). Any other
-fixture that ships a shell fails the run by name.
+at **3** (before the native pass it was 5; 2 after it, 3 once
+`52_procsub_compound` exercised the documented compound-consumer route), and
+`BASH_FALLBACK_FIXTURES` allows them only in `22_vars_store` (the source
+literally writes `bash -c`), `31_promote_trap` (a trap body is shell text
+evaluated later) and `52_procsub_compound` (a `while` consumer is not one
+spawnable argv). Any other fixture that ships a shell fails the run by name.
 
 What still uses the temp-file form: a process substitution whose consumer is
 not a single spawnable external command (a compound body, for example). That
 is the transform's documented fallback, and it cannot hide — it shows up as a
-`Command::new("bash")` site under a fixture outside the allowlist. `pipefail`
+`Command::new("bash")` site under a fixture outside the allowlist, and
+`52_procsub_compound` exercises it deliberately (one counted site) so the
+route is covered by behaviour as well as by prose. `pipefail`
 is not modelled by this backend, so no fixture asserts it.
 
 ## Fixtures
@@ -184,6 +188,7 @@ is not modelled by this backend, so no fixture asserts it.
 | `49_pipeline_native` | plain, multi-stage and failing pipelines, a redirected stage, and an input-redirected command — all spawned with real pipes/files, no shell |
 | `50_procsub_read` | `cat <(…)`, two process substitutions in one `diff`, `cat < <(…)`: consumer status, not producer status |
 | `51_procsub_write` | `printf > >(cat)` and `printf > >(grep zzz)`: bytes reach the consumer, `$?` stays the producer's |
+| `52_procsub_compound` | `printf > >(while read …; done)`: the consumer is compound, so this is the DOCUMENTED temp-file fallback with one counted `bash -c` site; stdout/status still match bash |
 | `28_promote_safe` | `name`, `n` are `let mut` bindings; no store call for either |
 | `23_promote_split` | `plain` (borrow) and `greeting` promote in the same program where `printf -v target` stays stored |
 | `29_promote_poison` | `export`/`readonly`/`unset`/`printf -v` names keep the store |
@@ -211,7 +216,7 @@ by a committed fixture, which is why they are written down here instead.
    a subshell body) is not a single spawnable argv, so `ps_block` refuses it
    and the transform's temp-file materialization renders as before. It is a
    counted fallback (the fixture fails by name if it ships a shell), not a
-   silent route.
+   silent route; `52_procsub_compound` exercises it and pins the count at 3.
 3. **`__sh_print_words` arity** is now uniform: `drop_true_nl_arg` only fires
    when EVERY call site has the two-argument shape with a literal `true`, and
    `48_echo_mixed` exercises plain `echo`, `echo -n` and captures in the same

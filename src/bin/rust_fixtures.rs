@@ -395,12 +395,18 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 3)];
 /// helper's comment (counted because it spelled the invocation), the
 /// redirected-stage and input-redirect fallbacks in `21_pipeline_interleave`,
 /// the trap dispatcher in `31_promote_trap`, and the explicit user-written
-/// `bash -c` in `22_vars_store`. After it, only the two fixtures whose SOURCE
-/// cannot be lowered remain: **2**. Every other fixture must measure zero, so
-/// a pipeline or process substitution routed back through a shell fails the
-/// run by name.
-const BASH_FALLBACK_MAX: usize = 2;
-const BASH_FALLBACK_FIXTURES: &[&str] = &["22_vars_store", "31_promote_trap"];
+/// `bash -c` in `22_vars_store`. After it, only the fixtures whose SOURCE
+/// cannot be lowered remain: **3**. 2 -> 3 when `52_procsub_compound` joined:
+/// its consumer is a `while` loop, which is not one spawnable argv, so the
+/// documented temp-file route is exercised ON PURPOSE rather than only
+/// described. Every other fixture must measure zero, so a pipeline or process
+/// substitution routed back through a shell fails the run by name.
+const BASH_FALLBACK_MAX: usize = 3;
+const BASH_FALLBACK_FIXTURES: &[&str] = &[
+    "22_vars_store",
+    "31_promote_trap",
+    "52_procsub_compound",
+];
 
 const WBV_MIN: usize = 94;
 
@@ -542,7 +548,11 @@ const STATICS_MAX: usize = 6;
 /// one borrowed word table), 50 and 51 carry 5 each (the shared store adds
 /// `__SH_VARS`). 14 for three programs, and the per-program maximum is still
 /// 6, so this is corpus growth, not a fan-out.
-const STATICS_TOTAL: usize = 124;
+///
+/// 124 -> 129 when `52_procsub_compound` joined: its temp-file fallback keeps
+/// the shared store and adds no new static shape (5, the same as 50/51).
+/// Per-program maximum unchanged at 6.
+const STATICS_TOTAL: usize = 129;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -1295,10 +1305,13 @@ fn print_drift(name: &str, harness: &str, real: &str) {
 /// The native-pipeline work left this at 11: `49_pipeline_native` counts one
 /// `stdin_path` snapshot in `__sh_pipe`, exactly offset by `21` no longer
 /// shipping the shell-spawn helper's clone. The process-substitution fixtures
-/// contribute ZERO `.clone()` sites — FIFO paths move into their threads and
-/// the store is snapshotted only when the producer actually reads a variable.
+/// contribute ZERO `.clone()` sites in their own code — FIFO paths move into
+/// their threads and the store is snapshotted only when the producer actually
+/// reads a variable. 11 -> 12 when `52_procsub_compound` joined: its temp-file
+/// fallback ships `__sh_capture`, whose `stdin_path` snapshot counts once per
+/// program, so this is one more program carrying the same helper clone.
 const SCORE_BASELINE: &[(&str, usize)] = &[
-    ("clone-call", 11),
+    ("clone-call", 12),
     ("allow-non-upper-case-globals", 0),
     ("literal-to-string", 7),
     ("clippy::too_many_lines", 3),

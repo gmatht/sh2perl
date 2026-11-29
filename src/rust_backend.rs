@@ -13305,16 +13305,17 @@ impl Render {
                 "r" => {
                     if let Some(t) = &r.target {
                         let te = self.expr_str(t);
+                        let targ = file_path_arg(&te);
                         pre.push("let __oldin = __SH_STDIN.lock().unwrap().take();".to_string());
                         pre.push("let __oldinp = __SH_STDIN_PATH.lock().unwrap().take();".to_string());
                         pre.push(format!(
-                            "*__SH_STDIN.lock().unwrap() = std::fs::File::open(&{te}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok().map(|f| Box::new(f) as Box<dyn std::io::Read + Send>);"
+                            "*__SH_STDIN.lock().unwrap() = std::fs::File::open({targ}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok().map(|f| Box::new(f) as Box<dyn std::io::Read + Send>);"
                         ));
                         // a shell-out inheriting this stdin must see the
                         // REAL device fd (`tty < /dev/pts/5` needs
                         // isatty), not the byte stream
                         pre.push(format!(
-                            "*__SH_STDIN_PATH.lock().unwrap() = Some(std::path::PathBuf::from(&{te}));"
+                            "*__SH_STDIN_PATH.lock().unwrap() = Some(std::path::PathBuf::from({targ}));"
                         ));
                         post.push("*__SH_STDIN.lock().unwrap() = __oldin;".to_string());
                         post.push("*__SH_STDIN_PATH.lock().unwrap() = __oldinp;".to_string());
@@ -13456,15 +13457,16 @@ impl Render {
             } else {
                 self.expr_str(r.target.as_ref().unwrap())
             };
+            let targ = file_path_arg(&te);
             used_outfile = true;
             pre.push("let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());".to_string());
             if r.mode == "w" {
                 pre.push(format!(
-                    "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File::create(&{te}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok());"
+                    "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File::create({targ}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok());"
                 ));
             } else {
                 pre.push(format!(
-                    "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::OpenOptions::new().append(true).create(true).open(&{te}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok());"
+                    "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::OpenOptions::new().append(true).create(true).open({targ}).or_else(|_| std::fs::File::open(\"/dev/null\")).ok());"
                 ));
             }
             post.push("__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __oldout);".to_string());
@@ -13493,6 +13495,12 @@ impl Render {
             // a local FIRST and the block's reads are rewritten to it.
             let tmp = ps_tmp.unwrap();
             let te = self.expr_str(&IrExpr::Var(tmp.clone(), None));
+            let targ = file_path_arg(&te);
+            let loc_arg = if targ.ends_with(".as_str()") {
+                "__ps_tmp_loc.as_str()"
+            } else {
+                "&__ps_tmp_loc"
+            };
             self.emit(&format!(
                 "{{ let __p = {te}; let _ = std::fs::remove_file(&__p); let _ = std::process::Command::new(\"mkfifo\").arg(&__p).status(); }}"
             ));
@@ -13501,7 +13509,7 @@ impl Render {
             let old_depth = self.depth;
             self.depth = 1;
             for p in &pre {
-                self.emit(&p.replace(&format!("&{te}"), "&__ps_tmp_loc"));
+                self.emit(&p.replace(&targ, loc_arg));
             }
             self.in_closure += 1;
             self.unwind_begin();
@@ -13511,7 +13519,7 @@ impl Render {
             self.unwind_end();
             self.in_closure -= 1;
             for p in &post {
-                self.emit(&p.replace(&format!("&{te}"), "&__ps_tmp_loc"));
+                self.emit(&p.replace(&targ, loc_arg));
             }
             let block = self.out.join("\n");
             self.out = saved;
@@ -20137,6 +20145,18 @@ fn stmt_mentions_ps_tmp(s: &IrStmt) -> bool {
     }
     matches!(exec_cmd_args(s), Some((_, args))
         if args.iter().any(|a| matches!(a, IrExpr::Var(n, _) if n.starts_with("__ps_tmp"))))
+}
+
+/// A redirect target as a path argument. A store read is a fresh `String`
+/// temporary, so `&__sh_v_s(..)` is a needless borrow clippy rejects;
+/// `.as_str()` keeps the same borrow without it. A local name stays `&name`
+/// (moving it would break later reads).
+fn file_path_arg(te: &str) -> String {
+    if te.starts_with("__sh_v_s(") {
+        format!("{te}.as_str()")
+    } else {
+        format!("&{te}")
+    }
 }
 
 /// `$(mktemp)` in the shape the process-substitution transform emits.
