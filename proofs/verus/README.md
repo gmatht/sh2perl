@@ -9537,7 +9537,7 @@ the REDIRECT, since `command` with no arguments would itself succeed.
   requires at least one spec, since a zero-spec `redirect` Call is not a parse
   product.
 
-### Cluster G (part 4) — the status-only and identity folds (71 obligations, 23 model-level pins)
+### Cluster G (part 4) — the status-only and identity folds (71 obligations, 23 executed pins)
 
     verus --triggers-mode silent --rlimit 40 proofs/verus/shir_native_status_folds.rs
     -> verification results:: 71 verified, 0 errors
@@ -9577,10 +9577,21 @@ through a function neither side implements by calling the other.
 - **Honest limits.** `sort`'s general law is the permutation one; its ORDERING
   is pinned on concrete inputs (`3 1 2` → `1 2 3`, `-r` → `3 2 1`), not proved
   for arbitrary lines. `normalize`'s single-word identity is pinned rather than
-  proved symbolically over characters. All ten folds are testless in the source
-  (its 8 tests cover other clusters), so **all 23 pins are UNMIRRORED by
-  design** and no `[exec]` row exists; the evidence is the proof, the mutants,
-  and the bash runs recorded in d-G1…d-G5.
+  proved symbolically over characters. The ten folds are testless in the source
+  (its 8 tests cover other clusters), so these 23 rows had no existing test to
+  mirror — `pin_specs/shir_native_status_folds.json` now generates one per row
+  into `src/transforms/native_pin_tests.rs` (shared with the f1 and pipelines
+  clusters: the generator merges every spec naming the same `rust_file`). Each
+  pin drives the REAL fold, renders what it emits through the real Perl renderer
+  (`shir_to_perl`) and RUNS it under `perl`, with bash as the independent side
+  wherever the law claims agreement: 23 MAPPED rows, 23 `[exec]` PASS rows. The
+  PROOF still does not model the renderer; the pins run it as the witness.
+  Running them confirmed the recorded divergences as measured facts (d-G1 bash 1
+  / fold 0, d-G2 bash `abc` / fold `ABC`, d-G4 bash 1 / fold 0, d-G5 bash 1 /
+  fold 0, and d-G3's no-op text) and pinned two shapes the folds require to fire
+  at all: `rm` only folds the `2>/dev/null` or `|| true` forms, and the
+  `sort`/`perl -ne` folds emit `StrStyle::Raw` output whose quoting is the legacy
+  generator's (the pin runs the same bytes through the renderer's quoting arm).
 
 ### Cluster G* — the Perl-emission quoting law (16 obligations, 2 model-level pins)
 

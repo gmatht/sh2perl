@@ -1945,6 +1945,420 @@ def emit_pipelines_pin(pin: dict) -> list[str]:
     out.append("}")
     return out
 
+STATUS_FOLDS_HELPERS = r'''use super::*;
+
+fn sf_s(x: &str) -> IrExpr {
+    IrExpr::Str(x.to_string(), StrStyle::DoubleQuoted)
+}
+
+/// `cmd words...` as an exec call expression.
+fn sf_call(cmd: &str, words: &[&str]) -> IrExpr {
+    IrExpr::Call {
+        func: "exec".to_string(),
+        args: vec![
+            sf_s(cmd),
+            IrExpr::Array(words.iter().map(|w| sf_s(w)).collect()),
+        ],
+    }
+}
+
+/// `cmd words...` as a statement.
+fn sf_exec(cmd: &str, words: &[&str]) -> IrStmt {
+    IrStmt::Expr(sf_call(cmd, words))
+}
+
+/// `cmd words... 2>/dev/null` — the shape `native_rm_rf_stmt` accepts.
+fn sf_stderr_null(cmd: &str, words: &[&str]) -> IrStmt {
+    IrStmt::Redirect {
+        inner: vec![sf_exec(cmd, words)],
+        redirects: vec![crate::ir::IrRedirect {
+            fd: Some(2),
+            mode: "w".to_string(),
+            target: sf_s("/dev/null"),
+            interpolate: false,
+        }],
+    }
+}
+
+/// `cmd words... || true` — the other shape `native_rm_rf_stmt` accepts.
+fn sf_or_true(cmd: &str, words: &[&str]) -> IrStmt {
+    IrStmt::Expr(IrExpr::BinOp {
+        lhs: Box::new(sf_call(cmd, words)),
+        op: BinOpKind::Or,
+        rhs: Box::new(sf_call("true", &[])),
+    })
+}
+
+/// `printf TEXT | cmd words...` — TEXT carries the two-character `\\n` the
+/// printf builtin expands.
+fn sf_pipe(text: &str, cmd: &str, words: &[&str]) -> IrStmt {
+    let stage = |c: &str, ws: &[&str]| {
+        IrExpr::Arrow(vec![IrStmt::Expr(IrExpr::Call {
+            func: "exec".to_string(),
+            args: vec![
+                sf_s(c),
+                IrExpr::Array(ws.iter().map(|w| sf_s(w)).collect()),
+            ],
+        })])
+    };
+    IrStmt::Expr(IrExpr::Call {
+        func: "pipeline".to_string(),
+        args: vec![IrExpr::Array(vec![stage("printf", &[text]), stage(cmd, words)])],
+    })
+}
+
+fn sf_assign(name: &str, expr: IrExpr) -> IrStmt {
+    IrStmt::Assign {
+        targets: vec![AssignTarget { var: name.to_string(), sigil: None, indices: vec![] }],
+        expr,
+        asm: None,
+    }
+}
+
+/// Append `print $NAME, "\\n"` INSIDE the fold's own Block when it has one, so
+/// the witness reads the value the fold wrote (the block's `my` scope).
+fn sf_observe(st: &mut IrStmt, name: &str) {
+    let out = IrStmt::Output {
+        value: IrExpr::Var(name.to_string(), None),
+        newline: true,
+        target: None,
+    };
+    match st {
+        IrStmt::Block(items) => items.push(out),
+        other => {
+            let first = std::mem::replace(other, IrStmt::Block(vec![]));
+            *other = IrStmt::Block(vec![first, out]);
+        }
+    }
+}
+
+/// The program the REAL Perl renderer writes: the folds emit statements, not
+/// test-only text, so the renderer (not this test) supplies the runtime.
+fn sf_prog(stmts: Vec<IrStmt>) -> crate::ir::IrProgram {
+    crate::ir::IrProgram {
+        imports: vec![],
+        requires: vec![],
+        stmts,
+        subs: vec![],
+        var_types: vec![],
+        stmt_lines: vec![],
+        var_lengths: vec![],
+        var_const: vec![],
+        var_lifetimes: vec![],
+        var_nospace: vec![],
+        var_storage: vec![],
+        var_bash_env: vec![],
+    }
+}
+
+fn sf_run(stmts: Vec<IrStmt>) -> (String, i32) {
+    let text = crate::ir::shir_to_perl(&sf_prog(stmts));
+    if std::env::var("PIN_DEBUG").is_ok() {
+        eprintln!("{text}");
+    }
+    sf_run_cmd("perl", &["-e", &text])
+}
+
+fn sf_run_cmd(cmd: &str, args: &[&str]) -> (String, i32) {
+    let out = std::process::Command::new(cmd)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {cmd}: {e}"));
+    if std::env::var("PIN_DEBUG").is_ok() {
+        eprintln!(
+            "{cmd}: status={:?} stdout={:?} stderr={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+fn sf_sh(script: &str) -> (String, i32) {
+    sf_run_cmd("bash", &["-c", script])
+}
+
+/// A unique witness path; two tests never share one.
+fn sf_tmp(tag: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir()
+        .join(format!("sh2sf_{}_{}_{}", tag, std::process::id(), n))
+        .to_string_lossy()
+        .to_string()
+}
+
+/// The text an `Output` fold wrote. The fold marks the value
+/// `StrStyle::Raw` (the legacy generator supplies the quoting); the IR
+/// renderer's Output arm quotes a `DoubleQuoted` Str, so this pin runs the
+/// SAME BYTES through that arm — the fold's VALUE is what is under test.
+fn sf_text(st: &IrStmt) -> String {
+    match st {
+        IrStmt::Block(items) => match items.first() {
+            Some(IrStmt::Output { value: IrExpr::Str(s, _), .. }) => s.clone(),
+            _ => panic!("the fold must emit an Output"),
+        },
+        _ => panic!("the fold must emit a Block"),
+    }
+}
+
+fn sf_print(text: &str) -> (String, i32) {
+    sf_run(vec![IrStmt::Output {
+        value: IrExpr::Str(text.to_string(), StrStyle::DoubleQuoted),
+        newline: false,
+        target: None,
+    }])
+}
+
+fn sf_mkdir(path: &str) {
+    std::fs::create_dir_all(path).expect("create the witness dir");
+}
+
+fn sf_clean(path: &str) {
+    let _ = std::fs::remove_dir_all(path);
+    let _ = std::fs::remove_file(path);
+}
+
+'''
+
+def emit_sf_pin(pin: dict) -> list[str]:
+    """One cluster-G pin as a test that drives the real fold(s) and RUNS them.
+
+    The fold writes IR statements, so the witness is the Perl the renderer
+    emits for them (`shir_to_perl`) run by `perl`, with bash as the
+    independent side wherever the law states agreement.
+    """
+    name = pin["pin"]
+    k = pin["kind"]
+    out = ["#[test]", "fn %s() {" % name]
+    clean: list[str] = []
+
+    def expect_block(indent: str, run: str):
+        """stdout/status assertions for the `run` binding pair."""
+        if pin.get("expect") is not None:
+            out.append("%sassert_eq!(%s, %s);" % (indent, run, lit(pin["expect"])))
+        if "expect_status" in pin:
+            out.append(
+                "%sassert_eq!(status, %d);" % (indent, pin["expect_status"])
+            )
+
+    if k in ("let", "declare"):
+        out.append("    let mut pre: Vec<IrStmt> = Vec::new();")
+        for var, val in pin.get("setup", []):
+            out.append(
+                "    pre.push(sf_assign(%s, IrExpr::Int(%d)));" % (lit(var), int(val))
+            )
+        fold = "native_literal_let_stmt" if k == "let" else "native_declare_typeset_stmt"
+        words = [pin["word"]] if k == "let" else [pin.get("flag", ""), pin["word"]]
+        words = [w for w in words if w]
+        out.append(
+            "    let mut st = sf_exec(%s, &[%s]);"
+            % (lit("let" if k == "let" else "declare"), ", ".join(lit(w) for w in words))
+        )
+        out.append('    assert!(%s(&mut st), "the fold must fire");' % fold)
+        out.append("    sf_observe(&mut st, %s);" % lit(pin["observe"]))
+        out.append("    pre.push(st);")
+        out.append("    let (got, status) = sf_run(pre);")
+    elif k == "typeset_join":
+        out.append(
+            "    let mut st = sf_exec(\"typeset\", &[%s]);"
+            % ", ".join(lit(w) for w in pin["words"])
+        )
+        out.append(
+            '    assert!(normalize_literal_exec_words(&mut st), "the split assignment words join");'
+        )
+        out.append(
+            '    assert!(native_declare_typeset_stmt(&mut st), "the typeset fold fires");'
+        )
+        out.append("    sf_observe(&mut st, %s);" % lit(pin["observe"]))
+        out.append("    let (got, status) = sf_run(vec![st]);")
+    elif k == "normalize":
+        out.append(
+            "    let mut st = sf_exec(%s, &[%s]);"
+            % (lit(pin["cmd"]), ", ".join(lit(w) for w in pin["words"]))
+        )
+        out.append(
+            '    assert!(!normalize_literal_exec_words(&mut st), '
+            '"a non-assignment builtin keeps its words");'
+        )
+        out.append("    let (got, status) = sf_run(vec![st]);")
+    elif k in ("trap", "trap_refuse"):
+        out.append(
+            "    let mut st = sf_exec(\"trap\", &[%s, %s]);"
+            % (lit(pin["handler"]), lit(pin["signal"]))
+        )
+        if k == "trap_refuse":
+            out.append(
+                '    assert!(!native_trap_stmt(&mut st), '
+                '"an unmodelled handler part refuses the fold");'
+            )
+            out.append('    assert!(matches!(st, IrStmt::Expr(_)), "the shell keeps the command");')
+            out.append("}")
+            return out
+        out.append('    assert!(native_trap_stmt(&mut st), "the fold must fire");')
+        out.append("    assert!(matches!(st, IrStmt::RawText(_)));")
+        if "expect_text" in pin:
+            out.append("    match &st {")
+            out.append(
+                '        IrStmt::RawText(t) => assert_eq!(t.as_str(), %s),' % lit(pin["expect_text"])
+            )
+            out.append('        _ => panic!("the trap fold emits raw Perl"),')
+            out.append("    }")
+        out.append("    let (got, status) = sf_run(vec![st]);")
+    elif k in ("rm", "rm_refuse"):
+        out.append("    let dir = sf_tmp(%s);" % lit(pin.get("tag", "rm")))
+        if not pin.get("missing"):
+            out.append("    sf_mkdir(&dir);")
+        clean.append("dir.clone()")
+        words = [w for w in pin["words"]]
+        args = ", ".join(
+            ("dir.as_str()" if w == "@DIR" else lit(w)) for w in words
+        )
+        shape = pin.get("shape", "or_true")
+        out.append(
+            '    let mut st = sf_%s("rm", &[%s]);'
+            % ("stderr_null" if shape == "redirect2" else "or_true", args)
+        )
+        if k == "rm":
+            out.append('    assert!(native_rm_rf_stmt(&mut st), "the fold must fire");')
+            out.append("    assert!(matches!(st, IrStmt::RawText(_)));")
+        else:
+            out.append(
+                '    assert!(!native_rm_rf_stmt(&mut st), "no -r, no fold (the shell keeps it)");'
+            )
+            out.append("    assert!(matches!(st, IrStmt::Expr(_)));")
+        out.append("    let (got, status) = sf_run(vec![st]);")
+        if pin.get("missing"):
+            out.append(
+                '    assert!(!std::path::Path::new(&dir).exists(), "the operand really is missing");'
+            )
+        else:
+            out.append(
+                '    assert!(std::path::Path::new(&dir).is_dir() == %s, "the directory witness");'
+                % ("false" if pin.get("gone") else "true")
+            )
+        if pin.get("bash_dir"):
+            out.append("    let d2 = sf_tmp(\"rmbash\");")
+            out.append("    sf_mkdir(&d2);")
+            clean.append("d2.clone()")
+            out.append(
+                '    let (bsh, bst) = sf_run_cmd("bash", &["-c", &format!("rm -rf {}", d2)]);'
+            )
+            out.append('    assert_eq!(bsh, got, "bash agrees with the fold");')
+            out.append("    assert_eq!(bst, status);")
+            out.append('    assert!(!std::path::Path::new(&d2).is_dir(), "bash removed its witness");')
+    elif k == "subshell":
+        out.append("    let mut st = IrStmt::Redirect {")
+        out.append("        inner: vec![IrStmt::Subshell(vec![IrStmt::Expr(IrExpr::Call {")
+        out.append('            func: "exec".to_string(),')
+        out.append('            args: vec![')
+        out.append('                sf_s("eval"),')
+        out.append('                IrExpr::Array(vec![IrExpr::Call {')
+        out.append('                    func: "getVar".to_string(),')
+        out.append("                    args: vec![sf_s(%s)]," % lit(pin["var"]))
+        out.append("                }]),")
+        out.append("            ],")
+        out.append("        })])],")
+        out.append("        redirects: vec![crate::ir::IrRedirect {")
+        out.append("            fd: Some(1),")
+        out.append('            mode: "w".to_string(),')
+        out.append('            target: sf_s("/dev/null"),')
+        out.append("            interpolate: false,")
+        out.append("        }],")
+        out.append("    };")
+        out.append(
+            '    assert!(native_subshell_eval_noop_stmt(&mut st), "the fold must fire");'
+        )
+        out.append("    assert!(matches!(st, IrStmt::RawText(_)));")
+        out.append("    let (got, status) = sf_run(vec![st]);")
+    elif k == "perl_e":
+        out.append(
+            "    let mut st = sf_exec(\"perl\", &[%s]);"
+            % ", ".join(lit(w) for w in ["-e"] + [pin["code"]] + pin.get("args", []))
+        )
+        out.append('    assert!(native_perl_e_stmt(&mut st), "the fold must fire");')
+        out.append("    let (got, status) = sf_run(vec![st]);")
+    elif k == "bash_script":
+        out.append("    let script = sf_tmp(%s);" % lit(pin.get("tag", "script")))
+        clean.append("script.clone()")
+        out.append("    std::fs::write(&script, %s).expect(\"write the script\");" % lit(pin["script"]))
+        args = ", ".join(
+            ("script.as_str()" if w == "@SCRIPT" else lit(w)) for w in pin["argv"]
+        )
+        out.append('    let mut st = sf_exec("bash", &[%s]);' % args)
+        out.append('    assert!(native_bash_script(&mut st), "the fold must fire");')
+        out.append("    let (got, status) = sf_run(vec![st]);")
+    elif k in ("sort", "perl_ne"):
+        fold = "native_sort_stmt" if k == "sort" else "native_perl_ne_stmt"
+        out.append(
+            "    let mut st = sf_pipe(%s, %s, &[%s]);"
+            % (
+                lit(pin["input"]),
+                lit("sort" if k == "sort" else "perl"),
+                ", ".join(lit(w) for w in pin["words"]),
+            )
+        )
+        out.append('    assert!(%s(&mut st), "the fold must fire");' % fold)
+        out.append("    let text = sf_text(&st);")
+        out.append("    let (got, status) = sf_print(&text);")
+        out.append("    assert_eq!(text, %s);" % lit(pin["expect"]))
+    else:
+        raise SystemExit("unknown status_folds kind %s" % k)
+
+    expect_block("    ", "got")
+    if "bash_argv" in pin:
+        av = pin["bash_argv"]
+        out.append(
+            "    let (bsh, bst) = sf_run_cmd(%s, &[%s]);"
+            % (
+                lit(av[0]),
+                ", ".join(
+                    (
+                        "script.as_str()"
+                        if a == "@SCRIPT"
+                        else ("dir.as_str()" if a == "@DIR" else lit(a))
+                    )
+                    for a in av[1:]
+                ),
+            )
+        )
+        if pin.get("bash_differs"):
+            out.append(
+                '    assert_eq!(bsh, %s, "the shell diverges (pinned as a finding)");'
+                % lit(pin.get("bash_expect", ""))
+            )
+            if "bash_status" in pin:
+                out.append("    assert_eq!(bst, %d);" % pin["bash_status"])
+        else:
+            out.append('    assert_eq!(bsh, got, "bash agrees with the fold");')
+            if pin.get("bash_status", True):
+                out.append("    assert_eq!(bst, status);")
+    if "bash" in pin:
+        out.append("    let (bsh, bst) = sf_sh(%s);" % lit(pin["bash"]))
+        if pin.get("bash_differs"):
+            out.append(
+                '    assert_eq!(bsh, %s, "the shell diverges (pinned as a finding)");'
+                % lit(pin.get("bash_expect", ""))
+            )
+            if "bash_status" in pin:
+                out.append("    assert_eq!(bst, %d);" % pin["bash_status"])
+        else:
+            out.append('    assert_eq!(bsh, got, "bash agrees with the fold");')
+            if pin.get("bash_status", True):
+                out.append("    assert_eq!(bst, status);")
+    if clean:
+        for c in clean:
+            out.append("    sf_clean(&%s);" % c)
+    out.append("}")
+    return out
+
+
+
 FAMILIES = {
     "f1": (RUST_HELPERS, emit_pin),
     "status_reads": (STATUS_HELPERS, emit_status_pin),
@@ -1957,6 +2371,7 @@ FAMILIES = {
     "text_capture": (TCF_HELPERS, emit_tcf_pin),
     "bc_float": (BCF_HELPERS, emit_bcf_pin),
     "pipelines": (PIPELINES_HELPERS, emit_pipelines_pin),
+    "status_folds": (STATUS_FOLDS_HELPERS, emit_sf_pin),
 }
 
 

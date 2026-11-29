@@ -69,29 +69,29 @@
 # makes it report `DEFINED-BUT-UNDISPATCHED native_trap_stmt` and exit 1.
 
 [pins]
-pin pin_bash_script_args -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_declare_lower -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_declare_upper -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_declare_upper_then_lower_diverges -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_echo_words_untouched -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_let_const -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_let_from_var_mul -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_let_plus_eq -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_let_zero_status_is_one_in_bash -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_other_signals_are_a_noop -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_perl_e_argv -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_perl_ne_prefix -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_rm_f_without_r_refused -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_rm_r_missing_diverges -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_rm_rf_directory -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_sort_ascending_and_reverse -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_sort_drops_nothing -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_subshell_false_diverges -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_subshell_true -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_trap_echo_handler -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_trap_exit_is_dropped -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_trap_unknown_part_refused -> UNMIRRORED (by design — model-level: the source has no test for this fold)
-pin pin_typeset_join -> UNMIRRORED (by design — model-level: the source has no test for this fold)
+pin pin_bash_script_args -> test pin_bash_script_args: MAPPED
+pin pin_declare_lower -> test pin_declare_lower: MAPPED
+pin pin_declare_upper -> test pin_declare_upper: MAPPED
+pin pin_declare_upper_then_lower_diverges -> test pin_declare_upper_then_lower_diverges: MAPPED
+pin pin_echo_words_untouched -> test pin_echo_words_untouched: MAPPED
+pin pin_let_const -> test pin_let_const: MAPPED
+pin pin_let_from_var_mul -> test pin_let_from_var_mul: MAPPED
+pin pin_let_plus_eq -> test pin_let_plus_eq: MAPPED
+pin pin_let_zero_status_is_one_in_bash -> test pin_let_zero_status_is_one_in_bash: MAPPED
+pin pin_other_signals_are_a_noop -> test pin_other_signals_are_a_noop: MAPPED
+pin pin_perl_e_argv -> test pin_perl_e_argv: MAPPED
+pin pin_perl_ne_prefix -> test pin_perl_ne_prefix: MAPPED
+pin pin_rm_f_without_r_refused -> test pin_rm_f_without_r_refused: MAPPED
+pin pin_rm_r_missing_diverges -> test pin_rm_r_missing_diverges: MAPPED
+pin pin_rm_rf_directory -> test pin_rm_rf_directory: MAPPED
+pin pin_sort_ascending_and_reverse -> test pin_sort_ascending_and_reverse: MAPPED
+pin pin_sort_drops_nothing -> test pin_sort_drops_nothing: MAPPED
+pin pin_subshell_false_diverges -> test pin_subshell_false_diverges: MAPPED
+pin pin_subshell_true -> test pin_subshell_true: MAPPED
+pin pin_trap_echo_handler -> test pin_trap_echo_handler: MAPPED
+pin pin_trap_exit_is_dropped -> test pin_trap_exit_is_dropped: MAPPED
+pin pin_trap_unknown_part_refused -> test pin_trap_unknown_part_refused: MAPPED
+pin pin_typeset_join -> test pin_typeset_join: MAPPED
 
 [guards]
 guard law let_value_law (the emitted expression's value == bash `let`'s): PRESENT
@@ -114,9 +114,18 @@ guard clusters A, F3, F4 and the perl QUOTING sub-forms of G: NOT THIS PROOF
 
 [counts]
 71 verified, 0 errors (verus --triggers-mode silent --rlimit 40 shir_native_status_folds.rs)
-23 pins, all UNMIRRORED BY DESIGN: the module's eight tests cover other
-  clusters, so none of these ten folds has a source test to mirror. The
-  divergences were measured against real bash instead (see d-G1..d-G5 above).
+23 pins, all MAPPED: the module's eight hand-written tests cover other clusters,
+  so none of these ten folds had a source test to mirror; `pin_specs/
+  shir_native_status_folds.json` now generates one per row into
+  src/transforms/native_pin_tests.rs (shared with the f1 and pipelines clusters —
+  the generator merges every spec naming the same rust_file), and each test
+  drives the REAL fold, renders what it emits through the real Perl renderer and
+  RUNS it under `perl`, with bash as the independent side wherever the law claims
+  agreement (see `[exec]`). The PROOF still does not model the renderer; the pins
+  run it as the witness. Running them confirmed d-G1..d-G5 as measured facts and
+  pinned two shape requirements: `rm` only folds the `2>/dev/null` / `|| true`
+  forms, and the sort/perl -ne folds emit `StrStyle::Raw` output whose quoting is
+  the legacy generator's.
 
 mutants measured 2026-11-28 against proof sha aca094fcdc97, each on a /tmp copy
 (the source untouched) with the proof sha re-checked afterwards:
@@ -153,6 +162,29 @@ HONEST LIMITS, stated not claimed:
     prints); the renderer is out of model throughout.
 
 [exec]
+exec pin_bash_script_args (pin_bash_script_args): PASS
+exec pin_declare_lower (pin_declare_lower): PASS
+exec pin_declare_upper (pin_declare_upper): PASS
+exec pin_declare_upper_then_lower_diverges (pin_declare_upper_then_lower_diverges): PASS
+exec pin_echo_words_untouched (pin_echo_words_untouched): PASS
+exec pin_let_const (pin_let_const): PASS
+exec pin_let_from_var_mul (pin_let_from_var_mul): PASS
+exec pin_let_plus_eq (pin_let_plus_eq): PASS
+exec pin_let_zero_status_is_one_in_bash (pin_let_zero_status_is_one_in_bash): PASS
+exec pin_other_signals_are_a_noop (pin_other_signals_are_a_noop): PASS
+exec pin_perl_e_argv (pin_perl_e_argv): PASS
+exec pin_perl_ne_prefix (pin_perl_ne_prefix): PASS
+exec pin_rm_f_without_r_refused (pin_rm_f_without_r_refused): PASS
+exec pin_rm_r_missing_diverges (pin_rm_r_missing_diverges): PASS
+exec pin_rm_rf_directory (pin_rm_rf_directory): PASS
+exec pin_sort_ascending_and_reverse (pin_sort_ascending_and_reverse): PASS
+exec pin_sort_drops_nothing (pin_sort_drops_nothing): PASS
+exec pin_subshell_false_diverges (pin_subshell_false_diverges): PASS
+exec pin_subshell_true (pin_subshell_true): PASS
+exec pin_trap_echo_handler (pin_trap_echo_handler): PASS
+exec pin_trap_exit_is_dropped (pin_trap_exit_is_dropped): PASS
+exec pin_trap_unknown_part_refused (pin_trap_unknown_part_refused): PASS
+exec pin_typeset_join (pin_typeset_join): PASS
 # NONE, by design. These ten folds have no source test in
 # src/transforms/shir_native_stmt.rs (its eight tests cover other clusters), so
 # there is no test to mirror and no `[exec]` row may be claimed. The evidence
