@@ -38,7 +38,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
 fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
-    // handed back to `bash -c`. SIGPIPE works because the kernel closes the
+    // handed back to a shell. SIGPIPE works because the kernel closes the
     // read end â buffering a stage's bytes in a Vec between stages would
     // deadlock `yes | head`.
     if stages.is_empty() { return 0; }

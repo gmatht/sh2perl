@@ -406,6 +406,7 @@ fn materialize_redirect(
     let mut post: Vec<IrStmt> = Vec::new();
     let mut arg_paths: Vec<IrExpr> = Vec::new();
     let mut in_redirects: Vec<IrRedirect> = Vec::new();
+    let mut out_redirects: Vec<IrRedirect> = Vec::new();
     let mut cleanup: Vec<IrExpr> = Vec::new();
     for r in redirects.iter() {
         if r.mode != "process-in" && r.mode != "process-out" {
@@ -439,16 +440,27 @@ fn materialize_redirect(
                 arg_paths.push(tmp_v);
             }
         } else {
-            // process-out: the exec writes the temp file; the producer
-            // consumes it afterwards
-            arg_paths.push(tmp_v.clone());
+            // process-out: the CONSUMER is the parsed `>(…)` body, so the
+            // exec's stdout is redirected to the temp file (bash's
+            // `/dev/fd/N` is on the consumer's stdin, not an argument to
+            // the producing command) and the consumer reads it afterwards.
+            // `interpolate` carries the direction: a renderer that can wire
+            // the two sides with a real pipe needs to know which end is a
+            // subshell (process-in) and which is the current shell
+            // (process-out); it is otherwise unused for a `w` redirect.
+            out_redirects.push(IrRedirect {
+                fd: Some(1),
+                mode: "w".to_string(),
+                target: tmp_v.clone(),
+                interpolate: true,
+            });
             post.push(producer_redirect(producer, &tmp_v, "r", Some(0)));
         }
     }
-    if arg_paths.is_empty() && in_redirects.is_empty() {
+    if arg_paths.is_empty() && in_redirects.is_empty() && out_redirects.is_empty() {
         return None;
     }
-    if !append_exec_args(inner, &arg_paths) {
+    if !arg_paths.is_empty() && !append_exec_args(inner, &arg_paths) {
         return None;
     }
 
@@ -458,6 +470,7 @@ fn materialize_redirect(
             exec_redirects.push(r);
         }
     }
+    exec_redirects.extend(out_redirects);
     exec_redirects.extend(in_redirects);
     let exec_stmt = if exec_redirects.is_empty() {
         let mut i = Vec::new();
@@ -595,8 +608,15 @@ fn materialize_redirect_call(call_args: &mut [IrExpr], n: &mut usize) -> bool {
                 arg_paths.push(tmp_v);
             }
         } else {
-            // process-out: the exec writes tmp; the producer reads it after
-            arg_paths.push(tmp_v.clone());
+            // process-out: redirect the exec's stdout to tmp (see the
+            // statement-form arm for why `interpolate` marks the direction)
+            let pairs2: Vec<(String, IrExpr)> = vec![
+                ("fd".to_string(), IrExpr::Int(1)),
+                ("mode".to_string(), st("w")),
+                ("target".to_string(), tmp_v.clone()),
+                ("interpolate".to_string(), IrExpr::Bool(true)),
+            ];
+            kept_specs.push(IrExpr::Object(pairs2));
             post.push(producer_redirect(producer, &tmp_v, "r", Some(0)));
         }
     }

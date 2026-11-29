@@ -9,29 +9,6 @@ thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::c
 
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn __sh_q(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 8);
-    o.push('\'');
-    for c in s.chars() {
-        if c == '\'' { o.push_str("'\\''"); } else { o.push(c); }
-    }
-    o.push('\'');
-    o
-}
-
-fn __sh_wq(ws: &[Word]) -> String {
-    let mut o = String::new();
-    for (i, w) in ws.iter().enumerate() {
-        if i > 0 { o.push(' '); }
-        o.push('\'');
-        for c in w.chars() {
-            if c == '\'' { o.push_str("'\\''"); } else { o.push(c); }
-        }
-        o.push('\'');
-    }
-    o
-}
-
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
@@ -61,64 +38,10 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     print!("{s}");
 }
 
-fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
-    // a shell-out inside a native stage inherits the stage's stdin
-    // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
-    let mut input = input.map(<[u8]>::to_vec);
-    let stdin_path = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.clone();
-    if input.is_none() && stdin_path.is_none() {
-        if let Some(mut r) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
-            let mut d = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut r, &mut d);
-            input = Some(d);
-        }
-    }
-    let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
-    let mut c = std::process::Command::new("bash");
-    c.arg("-c").arg(cmd);
-    if !want_out {
-        // the child inherits fd 1 raw â flush Rust's buffered stdout
-        // first so prints BEFORE the child hit the pipe first
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-    }
-    if want_out { c.stdout(std::process::Stdio::piped()); }
-    if input.is_none() {
-        if let Some(p) = &stdin_path {
-            // the child must see the REAL device fd (`tty < /dev/pts/5`
-            // needs isatty, which a byte pipe lacks)
-            if let Ok(f) = std::fs::File::open(p) {
-                c.stdin(std::process::Stdio::from(f));
-            }
-        }
-    }
-    if input.is_some() { c.stdin(std::process::Stdio::piped()); }
-    let Ok(mut ch) = c.spawn() else { return 1 };
-    if let Some(data) = input {
-        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
-    }
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut so, &mut out);
-    }
-    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
-    if !out.is_empty() {
-        let mut used = false;
-        __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
-        if !used {
-            if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
-                b.extend_from_slice(&out);
-            } else {
-                let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
-            }
-        }
-    }
-    rc
-}
-
 fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
-    // handed back to `bash -c`. SIGPIPE works because the kernel closes the
+    // handed back to a shell. SIGPIPE works because the kernel closes the
     // read end â buffering a stage's bytes in a Vec between stages would
     // deadlock `yes | head`.
     if stages.is_empty() { return 0; }
@@ -210,6 +133,34 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     }
     if spawn_err { return 1; }
     statuses.last().copied().unwrap_or(0)
+}
+
+fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool) -> i32 {
+    let Some(prog) = argv.first() else { return 1; };
+    let mut c = std::process::Command::new(prog.as_ref());
+    for a in &argv[1..] { c.arg(a.as_ref()); }
+    if let Some(p) = in_path {
+        if let Ok(f) = std::fs::File::open(p) { c.stdin(std::process::Stdio::from(f)); }
+    } else if input.is_some() {
+        c.stdin(std::process::Stdio::piped());
+    }
+    if let Some(p) = out_path {
+        let f = if append {
+            std::fs::OpenOptions::new().append(true).create(true).open(p)
+        } else {
+            std::fs::File::create(p)
+        };
+        if let Ok(f) = f { c.stdout(std::process::Stdio::from(f)); }
+    } else {
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    let Ok(mut ch) = c.spawn() else { return 1; };
+    if in_path.is_none() {
+        if let Some(d) = input {
+            if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, d); }
+        }
+    }
+    ch.wait().map_or(1, |s| s.code().unwrap_or(1))
 }
 
 /// One stored value: the shell-visible text plus whichever typed payload
@@ -397,13 +348,12 @@ fn main() {
 };
     __sh_print_words::<Word>(&[&[format!("lines={lastcats}").into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    let __sh_pbuf11: Vec<u8> = Vec::new();
-    let __sh_stg12: String = format!("{} > {}", __sh_wq(&["grep".into(), "-h".into(), ".".into(), "alpha.txt".into(), "beta.txt".into()]), __sh_q("joined.txt"));
-    let __sh_stg13: String = __sh_wq(&["wc".into(), "-c".into()]);
-    let __sh_stg14: String = format!("{__sh_stg12} | {__sh_stg13}");
-    __SH_RC.store(__sh_spawn(&__sh_stg14, Some(&__sh_pbuf11)), Ordering::SeqCst);
+    let mut __sh_pbuf11: Vec<u8> = Vec::new();
+    __SH_RC.store(__sh_stage(&["grep".into(), "-h".into(), ".".into(), "alpha.txt".into(), "beta.txt".into()], None, None, Some("joined.txt"), false), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
-    __SH_RC.store(__sh_spawn(&format!("{} < {}", __sh_wq(&["wc".into(), "-l".into()]), __sh_q("joined.txt")), None), Ordering::SeqCst);
+    __sh_pbuf11.clear();
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["wc".into(), "-c".into()].as_slice()], Some(&__sh_pbuf11), None), Ordering::SeqCst);
+    __SH_RC.store(__sh_stage(&["wc".into(), "-l".into()], None, Some("joined.txt"), None, false), Ordering::SeqCst);
     __sh_print_words(&[&["end\n"]], false);
     __sh_v_set_s("PRINTF_NUM", "42");
     __sh_print_words::<Word>(&[&[format!("pn={}", __sh_v_s("PRINTF_NUM")).into()]], true);

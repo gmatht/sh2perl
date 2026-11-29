@@ -50,7 +50,9 @@
 //! (`__sh_q`/`__sh_wq`). The runtime helper namespace is `__sh_*` /
 //! `__SH_*` — deliberately NOT `sh2.*`, which the stub gate greps for.
 
-use crate::ir::{ArithAst, BinOpKind, InterpPart, IrExpr, IrProgram, IrStmt, IrType, StrStyle};
+use crate::ir::{
+    ArithAst, BinOpKind, InterpPart, IrExpr, IrProgram, IrRedirect, IrStmt, IrType, StrStyle,
+};
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -12382,8 +12384,48 @@ impl Render {
                 idx = j;
                 continue;
             }
+            // A native stage whose stdout/stdin is a FILE: spawn it with the
+            // fd wired and let the pipe to the next stage close (bash gives
+            // the next stage EOF when a stage redirects its output away).
+            let st0 = &stages[idx];
+            let redirect_stage = match st0.as_slice() {
+                [IrStmt::Redirect { inner, redirects }] => {
+                    self.native_stage_redirect(inner, redirects)
+                }
+                [IrStmt::Expr(e)] => self.native_stage_redirect_call(e),
+                _ => None,
+            };
+            if let Some((argv, in_path, out_path, append)) = redirect_stage {
+                {
+                    self.add_helper("stage");
+                    let last = idx + 1 == n;
+                    if !last {
+                        self.decl_pbuf(&buf, &mut buf_declared);
+                    }
+                    let input = if idx > 0 {
+                        format!("Some(&{buf})")
+                    } else {
+                        "None".to_string()
+                    };
+                    let inp = in_path
+                        .map(|p| format!("Some(&{p})"))
+                        .unwrap_or_else(|| "None".to_string());
+                    let outp = out_path
+                        .map(|p| format!("Some(&{p})"))
+                        .unwrap_or_else(|| "None".to_string());
+                    self.emit(&format!(
+                        "__SH_RC.store(__sh_stage(&{argv}, {input}, {inp}, {outp}, {append}), Ordering::SeqCst);"
+                    ));
+                    self.emit("__SH_PIPESTATUS.lock().unwrap().push(__SH_RC.load(Ordering::SeqCst));");
+                    if !last {
+                        self.emit(&format!("{buf}.clear();"));
+                    }
+                    idx += 1;
+                    continue;
+                }
+            }
             // FALLBACK: consecutive `stage_text` stages are joined into ONE
-            // `bash -c` pipeline. Only shapes the renderer cannot spell as an
+            // shell pipeline. Only shapes the renderer cannot spell as an
             // argv reach this: a stage with a redirection/heredoc, a subshell
             // or `&&`/`||` stage, an exec whose command word is not a plain
             // literal (`"$cmd" …`), or one carrying env assignments — there the
@@ -12509,6 +12551,238 @@ impl Render {
             // bash: the pipeline rc is the LAST stage's — already stored
             // by the final stage
         }
+    }
+
+    /// Consume a process-substitution materialization from the FRONT of a
+    /// statement list (the flattening passes splice the transform's Block
+    /// into its surrounding list). Returns the number of statements consumed,
+    /// 0 when this prefix is not such a group.
+    fn ps_sequence(&mut self, stmts: &[IrStmt]) -> usize {
+        for k in 0..stmts.len().min(9) {
+            if rm_tmp_names(&stmts[k]).is_some() {
+                if k + 1 >= 4 && self.ps_block(&stmts[..=k]) {
+                    return k + 1;
+                }
+                return 0;
+            }
+        }
+        0
+    }
+
+    /// Process substitution, lowered from the core transform's temp-file
+    /// materialization into a FIFO-wired pair of REAL processes: the
+    /// producing side writes the kernel pipe while the consumer reads it, and
+    /// neither side is handed to a shell. Returns false for a shape this
+    /// slice cannot spell (the transform's temp-file form then renders as
+    /// before, and the fallback census counts it).
+    fn ps_block(&mut self, stmts: &[IrStmt]) -> bool {
+        if stmts.len() < 4 {
+            return false;
+        }
+        let Some(rm_tmps) = rm_tmp_names(stmts.last().unwrap()) else {
+            return false;
+        };
+        let body = &stmts[..stmts.len() - 1];
+        let mut tmps: Vec<String> = Vec::new();
+        for s in body {
+            if let IrStmt::Assign { targets, expr, .. } = s {
+                if targets.len() == 1 && is_mktemp_capture(expr) {
+                    let n = &targets[0].var;
+                    if n.starts_with("__ps_tmp") && !tmps.contains(n) {
+                        tmps.push(n.clone());
+                    }
+                }
+            }
+        }
+        if tmps.is_empty() || rm_tmps.len() != tmps.len() {
+            return false;
+        }
+        if !tmps.iter().all(|t| rm_tmps.contains(t)) {
+            return false;
+        }
+        struct Prod<'a> {
+            inner: &'a [IrStmt],
+            tmp: String,
+            out: bool,
+        }
+        let mut prods: Vec<Prod> = Vec::new();
+        let mut consumer: Option<(&IrStmt, &[IrStmt])> = None;
+        for s in body {
+            match s {
+                IrStmt::Assign { .. } => {}
+                IrStmt::Redirect { inner, redirects } if redirects.len() == 1 => {
+                    let r = &redirects[0];
+                    if let IrExpr::Var(n, _) = &r.target {
+                        if tmps.contains(n) && r.fd.unwrap_or(1) == 1 && r.mode == "w" {
+                            prods.push(Prod {
+                                inner,
+                                tmp: n.clone(),
+                                out: r.interpolate,
+                            });
+                            continue;
+                        }
+                    }
+                    if consumer.is_some() {
+                        return false;
+                    }
+                    consumer = Some((s, inner.as_slice()));
+                }
+                IrStmt::Expr(IrExpr::Call { func, .. }) if func == "exec" || func == "builtin" => {
+                    if consumer.is_some() {
+                        return false;
+                    }
+                    consumer = Some((s, std::slice::from_ref(s)));
+                }
+                IrStmt::Exec { .. } => {
+                    if consumer.is_some() {
+                        return false;
+                    }
+                    consumer = Some((s, std::slice::from_ref(s)));
+                }
+                _ => return false,
+            }
+        }
+        let Some((consumer_stmt, consumer_inner)) = consumer else {
+            return false;
+        };
+        if prods.is_empty() {
+            return false;
+        }
+        let out_dir = prods[0].out;
+        if prods.iter().any(|p| p.out != out_dir) || (out_dir && prods.len() != 1) {
+            return false;
+        }
+        let Some(argv) = self.native_stage_argv(consumer_inner) else {
+            return false;
+        };
+        // a consumer that reads the temp on fd 0 (`cat < <(cmd)`, or the
+        // process-out consumer) gets the FIFO as stdin instead of an argv word
+        let consumer_reads_tmp = match consumer_stmt {
+            IrStmt::Redirect { redirects, .. } if redirects.len() == 1 => {
+                let r = &redirects[0];
+                r.fd == Some(0)
+                    && r.mode == "r"
+                    && matches!(&r.target, IrExpr::Var(n, _) if tmps.contains(n))
+            }
+            _ => false,
+        };
+        self.add_helper("ps");
+        self.add_helper("vars_s");
+        let paths: Vec<String> = tmps.iter().map(|_| self.gensym("__sh_ps_path")).collect();
+        for (tmp, path) in tmps.iter().zip(&paths) {
+            self.emit(&format!("let {path} = __sh_ps_fifo();"));
+            // the store owns the consumer-visible spelling; the local is
+            // re-read so a clone-elision pass can never leave a moved value
+            self.emit(&format!("__sh_v_set_s({}, {path});", Self::rust_str(tmp)));
+            self.emit(&format!("let {path} = __sh_v_s({});", Self::rust_str(tmp)));
+        }
+        if out_dir {
+            // The FIFO path MOVES into the consumer thread; the producer and
+            // the cleanup read it back from the store, so no clone is needed.
+            let path = paths.into_iter().next().unwrap();
+            let store = self.gensym("__sh_ps_store");
+            let needs_store = argv.contains("__sh_v_");
+            if needs_store {
+                self.emit(&format!(
+                    "let {store} = __SH_VARS.with(|v| v.borrow().clone());"
+                ));
+            }
+            self.emit("let __sh_ps_join = std::thread::spawn(move || {");
+            self.depth += 1;
+            if needs_store {
+                self.emit(&format!(
+                    "__SH_VARS.with(|v| *v.borrow_mut() = {store});"
+                ));
+            }
+            self.emit(&format!(
+                "__sh_ps_wait(__sh_ps_spawn(&{argv}, Some(&{path})))"
+            ));
+            self.depth -= 1;
+            self.emit("});");
+            let prod_path = format!("__sh_v_s({})", Self::rust_str(&prods[0].tmp));
+            self.ps_producer(prods[0].inner, &prod_path);
+            self.emit("let _ = __sh_ps_join.join();");
+        } else {
+            let stdin = if consumer_reads_tmp && paths.len() == 1 {
+                format!("Some(&{})", paths[0])
+            } else {
+                "None".to_string()
+            };
+            self.emit(&format!("let __sh_ps_child = __sh_ps_spawn(&{argv}, {stdin});"));
+            // ONE THREAD PER PRODUCER. A consumer with several process
+            // substitutions (`diff <(a) <(b)`) may open its inputs in any
+            // order; producing them sequentially would deadlock on the FIFO
+            // the consumer has not opened yet. Threads also give each
+            // producer its own (cloned) store, which is the subshell the
+            // shell semantics require.
+            let joins = self.gensym("__sh_ps_joins");
+            self.emit(&format!("let mut {joins} = Vec::new();"));
+            self.emit("if __sh_ps_child.is_some() {");
+            self.depth += 1;
+            for (p, path) in prods.iter().zip(paths.into_iter()) {
+                // the path MOVES into the producer thread; the cleanup reads
+                // it back from the store, so there is no clone
+                let saved = std::mem::take(&mut self.out);
+                let old_depth = self.depth;
+                self.depth = 1;
+                self.ps_producer(p.inner, &path);
+                let block = self.out.join("\n");
+                self.out = saved;
+                self.depth = old_depth;
+                let store = self.gensym("__sh_ps_store");
+                let needs_store = block.contains("__sh_v_");
+                if needs_store {
+                    self.emit(&format!(
+                        "let {store} = __SH_VARS.with(|v| v.borrow().clone());"
+                    ));
+                }
+                let install = if needs_store {
+                    format!("__SH_VARS.with(|v| *v.borrow_mut() = {store});\n")
+                } else {
+                    String::new()
+                };
+                self.emit(&format!(
+                    "{joins}.push(std::thread::spawn(move || {{ {install}{block}\n }}));"
+                ));
+            }
+            self.depth -= 1;
+            self.emit("}");
+            self.emit(&format!("for __sh_ps_join in {joins} {{ let _ = __sh_ps_join.join(); }}"));
+            self.emit(
+                "__SH_RC.store(__sh_ps_wait(__sh_ps_child), Ordering::SeqCst);",
+            );
+        }
+        for tmp in &tmps {
+            self.emit(&format!(
+                "let _ = std::fs::remove_file(__sh_v_s({}));",
+                Self::rust_str(tmp)
+            ));
+        }
+        true
+    }
+
+    /// Run a process-substitution producer in the CURRENT thread with its
+    /// stdout wired to the FIFO. The FIFO is opened WRITE-ONLY on purpose:
+    /// that open blocks until the consumer has opened the read end, which is
+    /// the rendezvous point. An `O_RDWR` open would return immediately and
+    /// the producer could write and close before the consumer even started,
+    /// leaving the consumer blocked on a FIFO with no writer forever.
+    fn ps_producer(&mut self, inner: &[IrStmt], path: &str) {
+        let old = self.gensym("__sh_ps_oldout");
+        self.emit(&format!(
+            "let {old} = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());"
+        ));
+        self.emit(&format!(
+            "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::OpenOptions::new().write(true).open({path}.as_str()).ok());"
+        ));
+        self.unwind_begin();
+        for s in inner {
+            self.stmt(s);
+        }
+        self.unwind_end();
+        self.emit(&format!(
+            "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = {old});"
+        ));
     }
 
     /// pipeline Call as a bool block (used in conditions).
@@ -12910,6 +13184,35 @@ impl Render {
                 }
                 1 | 2 => out_redirs.push(r),
                 _ => {}
+            }
+        }
+        // A single external stage with plain file redirections is spawned by
+        // the emitted program with the fds wired: reconstructing `cmd < in >
+        // out` as shell text would put a shell in the middle for no reason.
+        let ir_redirs: Option<Vec<IrRedirect>> = redirs
+            .iter()
+            .map(|r| {
+                r.target.as_ref().map(|t| IrRedirect {
+                    fd: Some(r.fd as i32),
+                    mode: r.mode.clone(),
+                    target: t.clone(),
+                    interpolate: r.interpolate,
+                })
+            })
+            .collect();
+        if let Some(ir) = ir_redirs {
+            if let Some((argv, in_path, out_path, append)) = self.native_stage_redirect(inner, &ir) {
+                self.add_helper("stage");
+                let inp = in_path
+                    .map(|p| format!("Some(&{p})"))
+                    .unwrap_or_else(|| "None".to_string());
+                let outp = out_path
+                    .map(|p| format!("Some(&{p})"))
+                    .unwrap_or_else(|| "None".to_string());
+                self.emit(&format!(
+                    "__SH_RC.store(__sh_stage(&{argv}, None, {inp}, {outp}, {append}), Ordering::SeqCst);"
+                ));
+                return;
             }
         }
         // shell-out the whole thing when the inner is text-reconstructable;
@@ -16562,6 +16865,9 @@ impl Render {
                 }
             }
             IrStmt::Block(b) => {
+                if b.iter().any(stmt_mentions_ps_tmp) && self.ps_block(b) {
+                    return;
+                }
                 self.unwind_begin();
                 for s in b {
                     self.stmt(s);
@@ -17224,14 +17530,24 @@ impl Render {
         // depth. The map is rebuilt here for main's own body (the pass-3a
         // clones are gone by now).
         self.stmt_lines_by_addr = Self::stmt_line_map(prog);
-        for s in prog.stmts.iter() {
+        let mut si = 0usize;
+        while si < prog.stmts.len() {
             // A refused assignment unwound every compound up to here; bash
             // keeps running, so the top-level list clears the flag and the
             // next statement executes with the refusal's status (1) intact.
             if self.unwind_active() {
                 self.emit("__sh_v_unwind_clear();");
             }
-            self.stmt(s);
+            // A process-substitution materialization spans several IR
+            // statements (the flattening passes splice it into the surrounding
+            // list); lower it as ONE FIFO-wired group.
+            let used = self.ps_sequence(&prog.stmts[si..]);
+            if used > 0 {
+                si += used;
+                continue;
+            }
+            self.stmt(&prog.stmts[si]);
+            si += 1;
         }
         self.cur_line = None;
         // the script's exit code is the LAST statement's rc (bash's final
@@ -17723,7 +18039,7 @@ const HELPER_ORDER: &[&str] = &[
     // 64-bit wrap; a plain operator panics in a debug build)
     "add", "sub", "mul", "neg", "shl", "shr",
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
-    "cap_bytes", "capture_rc", "spawn", "pipe", "run", "readline", "read_fields", "split_ifs",
+    "cap_bytes", "capture_rc", "spawn", "pipe", "stage", "ps", "run", "readline", "read_fields", "split_ifs",
     "fnmatch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
     "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
@@ -17840,6 +18156,8 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "printf_conv" => &["printf_b", "atoi", "atou"],
         "capture_rc" => &["cap_bytes"],
         "run" => &["spawn"],
+        "stage" => &[],
+        "ps" => &[],
         "run_traps" => &["spawn"],
         "strippre" | "stripsuf" | "replace" => &["fnmatch"],
         "glob" => &["cap_bytes"],
@@ -18730,7 +19048,7 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
         "pipe" => r#"fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
-    // handed back to `bash -c`. SIGPIPE works because the kernel closes the
+    // handed back to a shell. SIGPIPE works because the kernel closes the
     // read end — buffering a stage's bytes in a Vec between stages would
     // deadlock `yes | head`.
     if stages.is_empty() { return 0; }
@@ -18822,6 +19140,97 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
     }
     if spawn_err { return 1; }
     statuses.last().copied().unwrap_or(0)
+}"#,
+        // One external stage with REAL file redirections: the emitted program
+        // spawns it itself (no shell in between), wires stdin from a pipe
+        // buffer or a file, and stdout to a file when the stage redirects it.
+        // Used by the pipeline emitter for a redirected stage and by
+        // `redirect_render` for the same shape in statement position.
+        "stage" => r#"fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool) -> i32 {
+    let Some(prog) = argv.first() else { return 1; };
+    let mut c = std::process::Command::new(prog.as_ref());
+    for a in &argv[1..] { c.arg(a.as_ref()); }
+    if let Some(p) = in_path {
+        if let Ok(f) = std::fs::File::open(p) { c.stdin(std::process::Stdio::from(f)); }
+    } else if input.is_some() {
+        c.stdin(std::process::Stdio::piped());
+    }
+    if let Some(p) = out_path {
+        let f = if append {
+            std::fs::OpenOptions::new().append(true).create(true).open(p)
+        } else {
+            std::fs::File::create(p)
+        };
+        if let Ok(f) = f { c.stdout(std::process::Stdio::from(f)); }
+    } else {
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    let Ok(mut ch) = c.spawn() else { return 1; };
+    if in_path.is_none() {
+        if let Some(d) = input {
+            if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, d); }
+        }
+    }
+    ch.wait().map_or(1, |s| s.code().unwrap_or(1))
+}"#,
+        // Process substitution, wired with a REAL FIFO: the two sides are
+        // separate processes (or an in-process builtin on the producing
+        // side), connected by the kernel, so a consumer sees bytes as they
+        // are written and `head`-style early exits raise SIGPIPE. No shell
+        // is involved on either side.
+        "ps" => r#"fn __sh_ps_fifo() -> String {
+    // UNIQUE per call: two process substitutions in one program must never
+    // share a path (the second would unlink the first), and two programs
+    // running at once must not collide either.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir();
+    let mut n: u32 = 0;
+    loop {
+        let p = base.join(format!("sh2_ps_{}_{}_{}", std::process::id(), stamp, n));
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok { return p.to_string_lossy().into_owned(); }
+        n += 1;
+        if n > 100 { return p.to_string_lossy().into_owned(); }
+    }
+}
+fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Option<std::process::Child> {
+    let prog = argv.first()?;
+    let mut c = std::process::Command::new(prog.as_ref());
+    for a in &argv[1..] { c.arg(a.as_ref()); }
+    let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some()
+        || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+    if !want_out { let _ = std::io::Write::flush(&mut std::io::stdout()); }
+    if want_out { c.stdout(std::process::Stdio::piped()); }
+    if let Some(p) = stdin_path {
+        let f = std::fs::File::open(p).ok()?;
+        c.stdin(std::process::Stdio::from(f));
+    }
+    c.spawn().ok()
+}
+fn __sh_ps_wait(ch: Option<std::process::Child>) -> i32 {
+    let Some(mut ch) = ch else { return 1; };
+    let mut out = Vec::new();
+    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
+    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
+    if !out.is_empty() {
+        let mut used = false;
+        __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
+        if !used {
+            if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
+                b.extend_from_slice(&out);
+            } else {
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
+            }
+        }
+    }
+    rc
 }"#,
         "spawn" => r#"fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin
@@ -19669,6 +20078,78 @@ fn env_ifs(env: &Option<Vec<(String, IrExpr)>>) -> Option<&str> {
     None
 }
 
+/// The command name and argument words of an exec-shaped statement (both
+/// IR spellings the frontends produce).
+fn exec_cmd_args<'a>(s: &'a IrStmt) -> Option<(&'a str, Vec<&'a IrExpr>)> {
+    match s {
+        IrStmt::Exec { cmd, args, .. } => match cmd {
+            IrExpr::Str(n, _) => Some((n.as_str(), args.iter().collect())),
+            _ => None,
+        },
+        IrStmt::Expr(IrExpr::Call { func, args }) if func == "exec" || func == "builtin" => {
+            let n = str_arg(args, 0)?;
+            let mut v: Vec<&IrExpr> = Vec::new();
+            if let Some(IrExpr::Array(items)) = args.get(1) {
+                v.extend(items.iter());
+            }
+            Some((n, v))
+        }
+        _ => None,
+    }
+}
+
+/// The temp names of the transform's trailing `rm -f __ps_tmp…` cleanup.
+fn rm_tmp_names(s: &IrStmt) -> Option<Vec<String>> {
+    let (cmd, args) = exec_cmd_args(s)?;
+    if cmd != "rm" {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for a in args {
+        match a {
+            IrExpr::Str(x, _) if x == "-f" => {}
+            IrExpr::Var(n, _) | IrExpr::Ident(n) | IrExpr::Str(n, _) => out.push(n.clone()),
+            _ => return None,
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Cheap pre-check: does this block carry a process-substitution temp at
+/// all? Keeps the FIFO lowering off every ordinary block.
+fn stmt_mentions_ps_tmp(s: &IrStmt) -> bool {
+    if let IrStmt::Assign { targets, .. } = s {
+        if targets.iter().any(|t| t.var.starts_with("__ps_tmp")) {
+            return true;
+        }
+    }
+    if let IrStmt::Redirect { redirects, .. } = s {
+        if redirects
+            .iter()
+            .any(|r| matches!(&r.target, IrExpr::Var(n, _) if n.starts_with("__ps_tmp")))
+        {
+            return true;
+        }
+    }
+    matches!(exec_cmd_args(s), Some((_, args))
+        if args.iter().any(|a| matches!(a, IrExpr::Var(n, _) if n.starts_with("__ps_tmp"))))
+}
+
+/// `$(mktemp)` in the shape the process-substitution transform emits.
+fn is_mktemp_capture(e: &IrExpr) -> bool {
+    let arrow = match e {
+        IrExpr::Call { func, args } if func == "capture" => args.first(),
+        IrExpr::Capture { expr, .. } => Some(expr.as_ref()),
+        _ => None,
+    };
+    matches!(arrow, Some(IrExpr::Arrow(stmts))
+        if stmts.iter().any(|s| matches!(exec_cmd_args(s), Some(("mktemp", _)))))
+}
+
 /// The pipeline stages of a pipeline Call.
 fn pipeline_stages(args: &[IrExpr]) -> Vec<Vec<IrStmt>> {
     let mut stages = Vec::new();
@@ -19754,31 +20235,101 @@ impl Render {
     ///   - anything that is not a bare exec: a redirection / heredoc stage, a
     ///     subshell, an `&&`/`||` stage, a loop.
     fn native_stage_argv(&mut self, stmts: &[IrStmt]) -> Option<String> {
-        let [IrStmt::Expr(IrExpr::Call { func, args })] = stmts else {
-            return None;
-        };
-        if func != "exec" && func != "builtin" {
+        match stmts {
+            [IrStmt::Expr(IrExpr::Call { func, args })] if func == "exec" || func == "builtin" => {
+                if args.len() > 2 || exec_env(args).is_some() {
+                    return None;
+                }
+                let cmd = str_arg(args, 0)?;
+                let arg_items: &[IrExpr] = match args.get(1) {
+                    None => &[],
+                    Some(IrExpr::Array(items)) => items,
+                    Some(_) => return None,
+                };
+                self.native_argv(&args[0], cmd, arg_items)
+            }
+            [IrStmt::Exec {
+                cmd, args, redirects, env, ..
+            }] if redirects.is_empty() && env.is_empty() => {
+                let IrExpr::Str(name, _) = cmd else { return None };
+                self.native_argv(cmd, name, args)
+            }
+            _ => None,
+        }
+    }
+
+    /// The shared argv construction of [`Self::native_stage_argv`].
+    fn native_argv(&mut self, cmd: &IrExpr, name: &str, args: &[IrExpr]) -> Option<String> {
+        if name.is_empty() || is_native_cmd(name) {
             return None;
         }
-        if args.len() > 2 || exec_env(args).is_some() {
-            return None;
-        }
-        let cmd = str_arg(args, 0)?;
-        if cmd.is_empty() || is_native_cmd(cmd) {
-            return None;
-        }
-        let arg_items: &[IrExpr] = match args.get(1) {
-            None => &[],
-            Some(IrExpr::Array(items)) => items,
-            Some(_) => return None,
-        };
         self.add_helper("cat");
         let mut words: Vec<String> = Vec::new();
-        words.push(self.words_expr(&args[0]));
-        for it in arg_items {
+        words.push(self.words_expr(cmd));
+        for it in args {
             words.push(self.words_expr(it));
         }
         Some(format!("__sh_cat(&[{}])", words.join(", ")))
+    }
+
+    /// The call-form spelling of a redirected stage
+    /// (`redirect(Arrow([exec …]), [spec …])`) in the same shape.
+    fn native_stage_redirect_call(
+        &mut self,
+        e: &IrExpr,
+    ) -> Option<(String, Option<String>, Option<String>, bool)> {
+        let IrExpr::Call { func, args } = e else {
+            return None;
+        };
+        if func != "redirect" {
+            return None;
+        }
+        let IrExpr::Arrow(inner) = args.first()? else {
+            return None;
+        };
+        let IrExpr::Array(specs) = args.get(1)? else {
+            return None;
+        };
+        let mut ir: Vec<IrRedirect> = Vec::new();
+        for it in specs {
+            let r = self.redirect_info(it)?;
+            ir.push(IrRedirect {
+                fd: Some(r.fd as i32),
+                mode: r.mode.clone(),
+                target: r.target.clone()?,
+                interpolate: r.interpolate,
+            });
+        }
+        self.native_stage_redirect(inner, &ir)
+    }
+
+    /// A native stage whose INNER command is an external argv but whose
+    /// redirections are real files: the stage is spawned by the emitted
+    /// program with the file fds wired, instead of being handed to a shell
+    /// as reconstructed text. Returns `(argv, in_path, out_path, append)`.
+    fn native_stage_redirect(
+        &mut self,
+        inner: &[IrStmt],
+        redirects: &[IrRedirect],
+    ) -> Option<(String, Option<String>, Option<String>, bool)> {
+        let argv = self.native_stage_argv(inner)?;
+        let mut in_path: Option<String> = None;
+        let mut out_path: Option<String> = None;
+        let mut append = false;
+        for r in redirects {
+            match (r.fd.unwrap_or(1), r.mode.as_str()) {
+                (0, "r") => in_path = Some(self.expr_str(&r.target)),
+                (1, "w") | (1, "a") | (0, "w") | (0, "a") => {
+                    out_path = Some(self.expr_str(&r.target));
+                    append = r.mode == "a";
+                }
+                _ => return None,
+            }
+        }
+        if in_path.is_none() && out_path.is_none() {
+            return None;
+        }
+        Some((argv, in_path, out_path, append))
     }
 
     /// Reconstruct a stage (or whole statement list) as bash command text.

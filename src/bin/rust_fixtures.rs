@@ -390,6 +390,18 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 3)];
 /// vectors at each `printf` site (`&["name={}|"]`-style literal tables) — it
 /// spends 11 borrowed tables and adds no owned one, which is why the
 /// `vtbl` pin stays at 0.
+/// Shell-fallback sites (`Command::new("bash")`) in emitted code, over the
+/// whole corpus. Before the native-pipeline pass this was 5: the `__sh_pipe`
+/// helper's comment (counted because it spelled the invocation), the
+/// redirected-stage and input-redirect fallbacks in `21_pipeline_interleave`,
+/// the trap dispatcher in `31_promote_trap`, and the explicit user-written
+/// `bash -c` in `22_vars_store`. After it, only the two fixtures whose SOURCE
+/// cannot be lowered remain: **2**. Every other fixture must measure zero, so
+/// a pipeline or process substitution routed back through a shell fails the
+/// run by name.
+const BASH_FALLBACK_MAX: usize = 2;
+const BASH_FALLBACK_FIXTURES: &[&str] = &["22_vars_store", "31_promote_trap"];
+
 const WBV_MIN: usize = 94;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
@@ -524,7 +536,13 @@ const STATICS_MAX: usize = 6;
 /// the corpus grew by three statics for three programs. The per-program pin
 /// did NOT move (still 6), which is the check that this is corpus growth and
 /// not per-program inflation; 47/48 added none (they need no store).
-const STATICS_TOTAL: usize = 110;
+///
+/// 110 -> 124 when the native-pipeline/process-substitution fixtures 49/50/51
+/// landed: 49 carries 4 statics (status, state cell, literal-newline switch,
+/// one borrowed word table), 50 and 51 carry 5 each (the shared store adds
+/// `__SH_VARS`). 14 for three programs, and the per-program maximum is still
+/// 6, so this is corpus growth, not a fan-out.
+const STATICS_TOTAL: usize = 124;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -696,6 +714,12 @@ struct Census {
     printf_interpreted: usize,
     /// lines the emitted `__sh_printf` interpreter body costs (0 = absent)
     printf_lines: usize,
+    /// `Command::new("bash")` sites in the emitted program — the shell
+    /// fallback. Pipelines and process substitution must not contribute any;
+    /// the only allowed fixtures are the ones whose SOURCE genuinely needs a
+    /// shell (an explicit `bash -c`, or a trap body evaluated as text).
+    /// Pinned by [`BASH_FALLBACK_MAX`].
+    bash_fallback: usize,
     /// word lists emitted as a borrowed slice of slices (`&[&[`): the
     /// all-literal and `Cow`-element forms of `borrow_word_vecs`
     word_borrowed: usize,
@@ -753,6 +777,7 @@ impl Census {
             printf_specialized: 0,
             printf_interpreted: 0,
             printf_lines: 0,
+            bash_fallback: count("Command::new(\"bash\")"),
             word_borrowed: count("&[&["),
             to_string: count(".to_string()"),
             lit_tos: count("\".to_string()"),
@@ -785,6 +810,7 @@ impl Census {
         self.printf_specialized += o.printf_specialized;
         self.printf_interpreted += o.printf_interpreted;
         self.printf_lines += o.printf_lines;
+        self.bash_fallback += o.bash_fallback;
         self.word_borrowed += o.word_borrowed;
         self.to_string += o.to_string;
         self.lit_tos += o.lit_tos;
@@ -1265,6 +1291,12 @@ fn print_drift(name: &str, harness: &str, real: &str) {
 ///
 /// Folding a lower number into this table is part of the change that lowers
 /// it, so headroom cannot silently reappear.
+///
+/// The native-pipeline work left this at 11: `49_pipeline_native` counts one
+/// `stdin_path` snapshot in `__sh_pipe`, exactly offset by `21` no longer
+/// shipping the shell-spawn helper's clone. The process-substitution fixtures
+/// contribute ZERO `.clone()` sites — FIFO paths move into their threads and
+/// the store is snapshotted only when the producer actually reads a variable.
 const SCORE_BASELINE: &[(&str, usize)] = &[
     ("clone-call", 11),
     ("allow-non-upper-case-globals", 0),
@@ -1428,6 +1460,15 @@ fn main() {
         .filter(|p| p.extension().map(|e| e == "sh").unwrap_or(false))
         .collect();
     files.sort();
+    // debug aid: `--only <substring>` renders/checks just the matching
+    // fixtures. The full gate never passes it, so the pins and the coverage
+    // check still see the whole corpus.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--only") {
+        if let Some(needle) = args.get(i + 1) {
+            files.retain(|p| p.to_string_lossy().contains(needle.as_str()));
+        }
+    }
 
     let scratch = std::env::temp_dir().join("rust_idiom_gate");
     let clippy_err = clippy_probe().err();
@@ -1513,6 +1554,13 @@ fn main() {
         c.printf_specialized = emit.printf_specialized;
         c.printf_interpreted = emit.printf_interpreted;
         c.printf_lines = helper_body_lines(&code, "printf");
+        if c.bash_fallback > 0 && !BASH_FALLBACK_FIXTURES.contains(&name.as_str()) {
+            println!(
+                "{name:<20} SHELL-FALLBACK: {} `Command::new(\"bash\")` site(s) — only {:?} may ship one",
+                c.bash_fallback, BASH_FALLBACK_FIXTURES
+            );
+            failures += 1;
+        }
         // The promoted-vs-stored split, from the SAME verdict the renderer
         // uses, plus a proof per promoted name that a bare `let` binding
         // carrying it is really in the emitted text.
@@ -1903,6 +1951,13 @@ fn main() {
         ("pfc  __sh_printf call sites", PRINTF_CALL_MAX, total.printf_call, "<=", false),
         ("vtbl owned word tables", OWNED_TABLES_MAX, total.owned_tables, "<=", false),
         ("tos  .to_string() calls", TOS_MAX, total.to_string, "<=", false),
+        (
+            "bash shell falls back",
+            BASH_FALLBACK_MAX,
+            total.bash_fallback,
+            "<=",
+            false,
+        ),
         ("st   statics per program", STATICS_MAX, max_static_decls, "<=", false),
         ("st   static declarations", STATICS_TOTAL, total.static_decls, "<=", false),
         ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<=", false),

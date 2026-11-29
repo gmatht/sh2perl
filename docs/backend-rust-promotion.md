@@ -122,6 +122,52 @@ to write `Vec<Word>` and fail E0308), and `${arr[@]}` now folds its constant
 offset/length at render time instead of emitting `0 < 0` and five `as` casts
 that clippy rejects.
 
+## Pipelines and process substitution are spawned, not handed to a shell
+
+Every pipeline stage whose argv the renderer can spell is spawned by the
+emitted program itself and the stages are connected with REAL OS pipes
+(`__sh_pipe`). A stage that redirects its stdout/stdin to a FILE is the same
+story: `__sh_stage` spawns it with that fd wired, and the next stage gets EOF
+from the closed pipe, which is what bash gives it. `grep … > out | wc -c` and
+`wc -l < in` therefore no longer reconstruct shell text; the old
+`__sh_spawn("grep … > out | wc -c")` route is gone from the corpus.
+
+Process substitution is lowered the same way. The shared
+`transforms/process_subst` pass still materializes `<(...)`/`>(...)` into
+`mktemp` + producer-write + consumer + `rm` for the renderers that need the
+temp-file form, and records the direction in the write redirect's otherwise
+unused `interpolate` bit. The Rust renderer recognises that statement group
+(`ps_block`, including the flattened form the structuring passes leave) and
+replaces the whole materialization with a FIFO:
+
+* the consumer is spawned as a real process (or gets the FIFO on stdin for
+  `cmd < <( … )`), before the producer starts;
+* the producer writes the FIFO with a blocking write-only open — that open is
+  the rendezvous with the consumer, so the producer cannot race ahead, write
+  and close before the consumer opens the read end;
+* process-in runs the producer against a snapshot of the variable store (a
+  subshell's writes die with it) and takes the CONSUMER's status; process-out
+  runs the consumer on a thread while the producer stays in the current
+  shell and keeps ITS status (`printf x > >(grep zzz); echo $?` is 0);
+* `__sh_ps_spawn`/`__sh_ps_wait` do the spawn/wait with the same capture and
+  output-redirect sinks as the rest of the runtime, and the FIFO is unlinked
+  when both sides are done. The FIFO path is MOVED into its thread (no
+  `.clone()`), and the variable store is snapshotted only when the producer
+  body actually reads a variable.
+
+The shell fallback is now counted, not described: `BASH_FALLBACK_MAX` in
+`src/bin/rust_fixtures.rs` pins `Command::new("bash")` sites in emitted code
+at **2** (before the native pass it was 5), and `BASH_FALLBACK_FIXTURES`
+allows them only in `22_vars_store` (the source literally writes `bash -c`) and
+`31_promote_trap` (a trap body is shell text evaluated later). Any other
+fixture that ships a shell fails the run by name.
+
+What still uses the temp-file form: a process substitution whose consumer is
+not a single spawnable external command (a compound body, for example). That
+is the transform's documented fallback, and it cannot hide — it shows up as a
+`Command::new("bash")` site under a fixture outside the allowlist. `pipefail`
+is not modelled by this backend, so no fixture asserts it.
+
 ## Fixtures
 
 | fixture | proves |
@@ -135,6 +181,9 @@ that clippy rejects.
 | `46_declare_assoc` | `declare -A`: key/value read, `${#map[@]}`, `${!map[@]}` (order-independent — see gaps) |
 | `47_readonly_refuse` | `readonly`: the write is REFUSED (status 1, value survives), both `readonly r=1` and the mark-then-assign form |
 | `48_echo_mixed` | plain `echo`, `echo -n` and captures in ONE program: every `__sh_print_words` call site agrees on arity |
+| `49_pipeline_native` | plain, multi-stage and failing pipelines, a redirected stage, and an input-redirected command — all spawned with real pipes/files, no shell |
+| `50_procsub_read` | `cat <(…)`, two process substitutions in one `diff`, `cat < <(…)`: consumer status, not producer status |
+| `51_procsub_write` | `printf > >(cat)` and `printf > >(grep zzz)`: bytes reach the consumer, `$?` stays the producer's |
 | `28_promote_safe` | `name`, `n` are `let mut` bindings; no store call for either |
 | `23_promote_split` | `plain` (borrow) and `greeting` promote in the same program where `printf -v target` stays stored |
 | `29_promote_poison` | `export`/`readonly`/`unset`/`printf -v` names keep the store |
@@ -153,16 +202,16 @@ silent narrowing (a safe name falling back) fails `--check` by name.
 These are pre-existing and each has a minimal repro; none of them is exercised
 by a committed fixture, which is why they are written down here instead.
 
-1. **Process substitution is not modelled by the core.** `cat <( echo hi )`
-   and `cat < <( echo hi )` both lower to `bash -c "… \`IR debug dump\`"`, so
-   the consumer prints nothing. The backend's `__ps_tmp` / FIFO path only
-   handles producers the core already lowered; nothing does today. Fixing it
-   is a front-end + IR slice, not an emitter one.
-2. **`${!map[@]}` / `${!arr[@]}` iterate in a different ORDER than bash.** The
+1. **`${!map[@]}` / `${!arr[@]}` iterate in a different ORDER than bash.** The
    rendered map is a `BTreeMap` (sorted) and bash walks an associative array in
    hash order, so a fixture cannot assert the sequence. `46_declare_assoc`
    sums key lengths instead; giving the store an insertion-ordered map is the
    fix, and it is a store-shape change, not an emitter one.
+2. **A process substitution whose consumer is compound** (`>(while read …)`,
+   a subshell body) is not a single spawnable argv, so `ps_block` refuses it
+   and the transform's temp-file materialization renders as before. It is a
+   counted fallback (the fixture fails by name if it ships a shell), not a
+   silent route.
 3. **`__sh_print_words` arity** is now uniform: `drop_true_nl_arg` only fires
    when EVERY call site has the two-argument shape with a literal `true`, and
    `48_echo_mixed` exercises plain `echo`, `echo -n` and captures in the same

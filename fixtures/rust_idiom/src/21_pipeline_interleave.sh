@@ -14,8 +14,8 @@ echo "two=$two"
 echo "head:$(printf '%s\n' x y z | tail -1)"
 lastcats=$(cat alpha.txt beta.txt | wc -l)
 echo "lines=$lastcats"
-# a stage carrying a redirection cannot be spelled as an argv: it keeps the
-# documented `bash -c` fallback (see native_stage_argv), and must still match
+# a stage carrying a redirection is spawned natively with the file fd wired;
+# the next stage sees EOF, exactly as bash gives it
 grep -h . alpha.txt beta.txt > joined.txt | wc -c
 wc -l < joined.txt
 printf 'end\n'
