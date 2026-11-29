@@ -57,6 +57,12 @@ guard Die folded into Exit, other_ => not a terminator (source's `_ => false`): 
 
 [counts]
 31 verified, 0 errors (verus --triggers-mode silent --rlimit 40 uae_terminators.rs)
+EXECUTABLE 2026-11-29: the rows below are declared in proofs/verus/mutate.py
+(`uae/*`), re-measured against the CURRENT proof bytes, so
+`python3 proofs/verus/mutate.py --only uae` re-runs them
+instead of trusting this prose. Where a count here differs from the one in
+the gate, the gate's is the measurement on today's file (the proof may have
+grown since this table was written).
 The plan's four mutants, measured 2026-11-28 against that baseline (proof sha
 abeb2e27f1c7), each restored byte-identically to the same sha afterwards. Each
 is measured in BOTH spellings: the verdict-side one (`terminates`/`esc_one`

@@ -53,6 +53,12 @@ guard X children carried as Seq (layout / structural order): PRESENT
 
 [counts]
 70 verified, 0 errors (verus --triggers-mode silent --rlimit 40 status_reads_traversal.rs)
+EXECUTABLE 2026-11-29: the rows below are declared in proofs/verus/mutate.py
+(`trav/*`), re-measured against the CURRENT proof bytes, so
+`python3 proofs/verus/mutate.py --only trav` re-runs them
+instead of trusting this prose. Where a count here differs from the one in
+the gate, the gate's is the measurement on today's file (the proof may have
+grown since this table was written).
 mutants, re-measured 2026-11-28 against the proof sha above and each restored
   byte-identically (sha256 re-checked after every run: ad95c02d8d5a):
   (a) Cap/backtick arm dropped (X::Cap(_) => false)
