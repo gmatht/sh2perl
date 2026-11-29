@@ -162,9 +162,51 @@ The shell fallback is now counted, not described: `BASH_FALLBACK_MAX` in
 at **3** (before the native pass it was 5; 2 after it, 3 once
 `52_procsub_compound` exercised the documented compound-consumer route), and
 `BASH_FALLBACK_FIXTURES` allows them only in `22_vars_store` (the source
-literally writes `bash -c`), `31_promote_trap` (a trap body is shell text
-evaluated later) and `52_procsub_compound` (a `while` consumer is not one
-spawnable argv). Any other fixture that ships a shell fails the run by name.
+literally writes `bash -c` with an env prefix, which the argv route does not
+spell yet), `31_promote_trap` (a trap body is shell text evaluated later) and
+`52_procsub_compound` (a `while` consumer is not one spawnable argv). Any
+other fixture that ships a shell fails the run by name.
+
+## One status mapper for every spawn
+
+`$?`, `${PIPESTATUS[*]}`, `${PIPESTATUS[0]}` and the diagnostic bash prints for
+a command that never ran are ONE question asked in five places, so they are
+answered by one helper set (`__sh_status`, `__sh_spawn_status`,
+`__sh_set_pipestatus`, `__sh_ps_words`, `__sh_ps_at`/`__sh_ps_word`):
+
+* `__sh_status(ExitStatus)` is the bash number for a finished child — its exit
+  code, or `128 + signal` when a signal killed it. Every waiting path asks it
+  (`__sh_pipe`, `__sh_stage`, `__sh_run`, `__sh_run_argv`, `__sh_ps_wait`,
+  `__sh_capture_rc`), so a SIGTERM stage is 143 in all of them instead of the
+  old `code().unwrap_or(1)` (which reported 1).
+* `__sh_spawn_status(prog, err, line)` classifies a spawn that never started by
+  its `io::ErrorKind`: `NotFound` → **127**, `PermissionDenied` → **126**,
+  anything else → **1**, and prints bash's own line
+  (`prog: line N: cmd: command not found` / `: Permission denied` — a path is
+  reported with the system wording, a bare name as "command not found"). The
+  line is a LITERAL argument at the call site (`__sh_pipe(…, 4)`), taken from
+  the same address-keyed line map the readonly refusal markers use, so the
+  program never names a line it did not come from. A statement the IR carries
+  no line for passes 0 and the mapper omits the prefix rather than guessing.
+* `__sh_pipe` records one status per stage whether the stage RAN or not. A
+  stage that fails to spawn still occupies its PIPESTATUS slot, and the later
+  stages still run — with EOF on stdin, not this process's stdin — so
+  `nosuch | cat` is pipeline status 0 with `PIPESTATUS=(127 0)`, exactly bash.
+* A plain external simple command (`name word…`, no per-command env, not a
+  builtin) is now spawned by the emitted program (`__sh_run_argv`) instead of
+  being handed to `bash -c` as reconstructed text. That is what makes the
+  127/126 classification possible at all: a child shell reports its own
+  `bash: line 1:`, never the script's line. Everything whose argv cannot be
+  spelled still goes through `__sh_run`, and its status still comes from the
+  same mapper.
+* PIPESTATUS is READ from the status cell, not from the variable store:
+  `${PIPESTATUS[*]}`, `${PIPESTATUS[i]}`, `PIPESTATUS[i]` and
+  `${#PIPESTATUS[@]}` all lower to `__sh_ps_words()`/`__sh_ps_at(i)` at the
+  renderer's accessor entry points. A program whose only variable-shaped state
+  is PIPESTATUS therefore carries no store at all — it used to drag
+  `__SH_VARS`, `__ShVar`, `__ShVal` and the whole read path in with it, and the
+  generated program then failed to build under `-D warnings` because those
+  pieces were dead code.
 
 What still uses the temp-file form: a process substitution whose consumer is
 not a single spawnable external command (a compound body, for example). That
@@ -191,6 +233,8 @@ is not modelled by this backend, so no fixture asserts it.
 | `50_procsub_read` | `cat <(…)`, two process substitutions in one `diff`, `cat < <(…)`: consumer status, not producer status |
 | `51_procsub_write` | `printf > >(cat)` and `printf > >(grep zzz)`: bytes reach the consumer, `$?` stays the producer's |
 | `52_procsub_compound` | `printf > >(while read …; done)`: the consumer is compound, so this is the DOCUMENTED temp-file fallback with one counted `bash -c` site; stdout/status still match bash |
+| `53_status_native` | a lone missing command and a lone non-executable file are 127/126, their pipeline forms are pipeline status 0 with `PIPESTATUS=(127 0)`/`(126 0)`, and the stderr is byte-identical to bash's `f.sh: line N: cmd: command not found` / `Permission denied` (`# stderr-exact:`) |
+| `54_status_signal` | a signal-killed stage is `128+signal` in PIPESTATUS (143 for SIGTERM), mid-chain signal and mid-chain missing command both leave the chain's status to the last stage — the missing one prints ONE bash diagnostic at its own line |
 | `28_promote_safe` | `name`, `n` are `let mut` bindings; no store call for either |
 | `23_promote_split` | `plain` (borrow) and `greeting` promote in the same program where `printf -v target` stays stored |
 | `29_promote_poison` | `export`/`readonly`/`unset`/`printf -v` names keep the store |

@@ -60,8 +60,8 @@ fn __sh_ps_fifo() -> String {
         if n > 100 { return p.to_string_lossy().into_owned(); }
     }
 }
-fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Option<std::process::Child> {
-    let prog = argv.first()?;
+fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Result<std::process::Child, i32> {
+    let Some(prog) = argv.first() else { return Err(1); };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
     let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some()
@@ -69,16 +69,18 @@ fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Option<std::process
     if !want_out { let _ = std::io::Write::flush(&mut std::io::stdout()); }
     if want_out { c.stdout(std::process::Stdio::piped()); }
     if let Some(p) = stdin_path {
-        let f = std::fs::File::open(p).ok()?;
+        let f = std::fs::File::open(p).map_err(|_| 1)?;
         c.stdin(std::process::Stdio::from(f));
     }
-    c.spawn().ok()
+    // A consumer that never started is a STATUS, not an empty `Option`: the
+    // caller reports 127/126 exactly as a plain command would.
+    c.spawn().map_err(|e| __sh_spawn_status(prog.as_ref(), &e, 0))
 }
-fn __sh_ps_wait(ch: Option<std::process::Child>) -> i32 {
-    let Some(mut ch) = ch else { return 1; };
+fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
+    let Ok(mut ch) = ch else { return ch.err().unwrap_or(1); };
     let mut out = Vec::new();
     if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
-    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
+    let rc = ch.wait().map_or(1, __sh_status);
     if !out.is_empty() {
         let mut used = false;
         __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
@@ -91,6 +93,48 @@ fn __sh_ps_wait(ch: Option<std::process::Child>) -> i32 {
         }
     }
     rc
+}
+
+/// The bash number for a finished child: its exit code, or `128 + signal`
+/// when a signal killed it (`kill -TERM $$` in a stage is 143, not 1).
+fn __sh_status(exit: std::process::ExitStatus) -> i32 {
+    if let Some(c) = exit.code() { return c; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(s) = exit.signal() { return 128 + s; }
+    }
+    1
+}
+/// The bash classification of a spawn that never started: 127 when the
+/// command was not found, 126 when it exists but cannot be executed, 1 for
+/// any other failure â plus the diagnostic bash prints for it, which names
+/// the source line the statement came from (`line` is 0 when the IR carried
+/// no line, and the prefix then omits it rather than printing a wrong one).
+fn __sh_spawn_status(prog: &str, err: &std::io::Error, line: u32) -> i32 {
+    use std::io::ErrorKind;
+    // bash separates the two NotFound cases: a bare name is looked up on
+    // PATH and reported as "command not found", a path (`./x`) is opened
+    // and reported with the system's wording.
+    // the three bash wordings are BORROWED constants, not allocations: the
+    // message is only ever printed
+    let what: std::borrow::Cow<'_, str> = match err.kind() {
+        ErrorKind::NotFound if prog.contains('/') => "No such file or directory".into(),
+        ErrorKind::NotFound => "command not found".into(),
+        ErrorKind::PermissionDenied => "Permission denied".into(),
+        _ => err.to_string().into(),
+    };
+    let who = std::env::args().next().unwrap_or_default();
+    if line > 0 {
+        eprintln!("{who}: line {line}: {prog}: {what}");
+    } else {
+        eprintln!("{who}: {prog}: {what}");
+    }
+    match err.kind() {
+        ErrorKind::NotFound => 127,
+        ErrorKind::PermissionDenied => 126,
+        _ => 1,
+    }
 }
 
 /// One stored value: the shell-visible text plus whichever typed payload

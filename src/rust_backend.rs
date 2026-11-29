@@ -7866,6 +7866,13 @@ impl Render {
     }
 
     fn read_arr(&mut self, name: &str) -> String {
+        // PIPESTATUS is RUNTIME STATE, not a shell variable: it is read from
+        // the status cell directly, so a program whose only array-shaped
+        // state is PIPESTATUS never drags the variable store in with it.
+        if name == "PIPESTATUS" {
+            self.add_helper("status");
+            return "__sh_ps_words()".to_string();
+        }
         // LOCAL ARRAY: hand the fixed array over as a slice (no clone of
         // a static, no growable container).
         if self.is_local_array(name) {
@@ -8039,6 +8046,12 @@ impl Render {
     }
 
     fn array_index_strict(&mut self, var: &str, key: &str, usize_key: bool) -> String {
+        // PIPESTATUS: a runtime-state read (bash's bounds rule: anything
+        // outside the list is 0), not a store lookup
+        if var == "PIPESTATUS" {
+            self.add_helper("status");
+            return format!("__sh_ps_word({key})");
+        }
         // LOCAL ARRAY: a fixed-size Rust array indexed in place. CPython
         // semantics (`xs[i]`: negative wraps, OOB aborts exit(1)) are
         // preserved with the array's OWN length.
@@ -8144,6 +8157,11 @@ impl Render {
     /// negative-wrap / OOB-exit(1) semantics as `array_index_strict`,
     /// yielding the i64 element directly (Copy — no clone, no parse).
     fn array_index_num(&mut self, var: &str, key: &str) -> String {
+        // PIPESTATUS: runtime state, already an i64
+        if var == "PIPESTATUS" {
+            self.add_helper("status");
+            return format!("__sh_ps_at({key})");
+        }
         // LOCAL INT ARRAY: direct fixed-array read (no home/len query).
         if self.is_local_array(var) {
             let m = self.ident_base(var);
@@ -8173,12 +8191,10 @@ impl Render {
 
     fn array_elem(&mut self, name: &str, key: &str) -> String {
         if name == "PIPESTATUS" {
-            // the pipeline stage rcs (populated by pipeline_stmt); the
-            // guard must be scoped (two reads in one expression would
-            // otherwise deadlock the non-reentrant mutex)
-            return format!(
-                "{{ let __p = __SH_PIPESTATUS.lock().unwrap(); __p.get({key} as usize).cloned().unwrap_or(0).to_string() }}"
-            );
+            // the pipeline stage rcs, read from the status cell (runtime
+            // state, NOT the variable store)
+            self.add_helper("status");
+            return format!("__sh_ps_word({key}).to_string()");
         }
         let m = self.tls(name);
         format!("__sh_v_w_at({m}, {key} as usize).to_string()")
@@ -10060,12 +10076,14 @@ impl Render {
                 // (a child bash would not see the native store)
                 let interp = self.dollar_interp(&joined);
                 self.add_helper("run");
-                self.emit(&format!("__SH_RC.store(__sh_run(&{interp}), Ordering::SeqCst);"));
+                let ln = self.cur_line_num();
+                self.emit(&format!("__SH_RC.store(__sh_run(&{interp}, {ln}), Ordering::SeqCst);"));
             }
             "command" => {
                 let text = self.cmd_text(&words, None);
                 self.add_helper("run");
-                self.emit(&format!("__SH_RC.store(__sh_run(&{text}), Ordering::SeqCst);"));
+                let ln = self.cur_line_num();
+                self.emit(&format!("__SH_RC.store(__sh_run(&{text}, {ln}), Ordering::SeqCst);"));
             }
             "source" | "." => {
                 // `. file args` — the sourced assignments must land in
@@ -10112,22 +10130,46 @@ impl Render {
                 // `exec 3>&1` (redirects ONLY) just applies the redirects
                 // in a child — the process must NOT exit.
                 let text = self.cmd_text(&words, None);
+                let ln = self.cur_line_num();
                 if words.is_empty() {
                     self.add_helper("run");
-                    self.emit(&format!("__SH_RC.store(__sh_run(&{text}), Ordering::SeqCst);"));
+                    self.emit(&format!("__SH_RC.store(__sh_run(&{text}, {ln}), Ordering::SeqCst);"));
                     return;
                 }
                 self.add_helper("run");
-                self.emit(&format!("std::process::exit(__sh_run(&{text}));"));
+                self.emit(&format!("std::process::exit(__sh_run(&{text}, {ln}));"));
             }
             _ => {
+                // An external simple command the emitted program can spawn
+                // itself is spawned natively — that is the ONLY way its
+                // failure reaches bash's 127/126 classification with bash's
+                // `prog: line N: cmd: …` diagnostic (a `bash -c` child names
+                // its own line 1). Everything the argv cannot spell keeps
+                // the shell-out: per-command env, a dynamic command word, a
+                // command that is really a builtin.
+                let argv = if env.is_none() {
+                    let cmd_word = IrExpr::Str(cmd.to_string(), crate::ir::StrStyle::DoubleQuoted);
+                    let items: Vec<&IrExpr> = words.to_vec();
+                    self.native_argv_refs(&cmd_word, cmd, &items)
+                } else {
+                    None
+                };
+                if let Some(argv) = argv {
+                    self.add_helper("run_argv");
+                    let ln = self.cur_line_num();
+                    self.emit(&format!(
+                        "__SH_RC.store(__sh_run_argv(&{argv}, {ln}), Ordering::SeqCst);"
+                    ));
+                    return;
+                }
                 // unknown builtin or external command — bash -c shell-out
                 let cmd_word = IrExpr::Str(cmd.to_string(), crate::ir::StrStyle::DoubleQuoted);
                 let mut all: Vec<&IrExpr> = vec![&cmd_word];
                 all.extend(words.iter());
                 let text = self.cmd_text(&all, env.as_deref());
                 self.add_helper("run");
-                self.emit(&format!("__SH_RC.store(__sh_run(&{text}), Ordering::SeqCst);"));
+                let ln = self.cur_line_num();
+                self.emit(&format!("__SH_RC.store(__sh_run(&{text}, {ln}), Ordering::SeqCst);"));
             }
         }
     }
@@ -10218,7 +10260,10 @@ impl Render {
                 all.extend(words.iter());
                 let text = self.cmd_text(&all, env.as_deref());
                 self.add_helper("run");
-                format!("{{ let __r = __sh_run(&{text}); __SH_RC.store(__r, Ordering::SeqCst); __r == 0 }}")
+                {
+                    let ln = self.cur_line_num();
+                    format!("{{ let __r = __sh_run(&{text}, {ln}); __SH_RC.store(__r, Ordering::SeqCst); __r == 0 }}")
+                }
             }
         }
     }
@@ -10280,7 +10325,10 @@ impl Render {
                 all.extend(words.iter());
                 let text = self.cmd_text(&all, None);
                 self.add_helper("run");
-                format!("{{ let _ = __sh_run(&{text}); String::new() }}")
+                {
+                    let ln = self.cur_line_num();
+                    format!("{{ let _ = __sh_run(&{text}, {ln}); String::new() }}")
+                }
             }
         }
     }
@@ -11796,10 +11844,9 @@ impl Render {
             }
             self.assoc_get(name, &key)
         } else if name == "PIPESTATUS" {
-            // the pipeline stage rcs (populated by pipeline_stmt)
-            format!(
-                "__SH_PIPESTATUS.lock().unwrap().get({key} as usize).cloned().unwrap_or(0).to_string()"
-            )
+            // the pipeline stage rcs, read from the status cell
+            self.add_helper("status");
+            format!("__sh_ps_at({key}).to_string()")
         } else if self.is_local_array(name) {
             self.local_array_elem_str(name, &key)
         } else {
@@ -12284,19 +12331,20 @@ impl Render {
                     "None".to_string()
                 };
                 let arr = word_groups_arg(&argv_stages);
+                let ln = self.cur_line_num();
                 if j == n {
                     // the run ends the pipeline: its last stage writes to fd 1
                     // (or the active `$(…)`/redirect sink, which `__sh_pipe`
                     // picks up), and it already recorded PIPESTATUS
                     self.emit(&format!(
-                        "__SH_RC.store(__sh_pipe({arr}, {input}, None), Ordering::SeqCst);"
+                        "__SH_RC.store(__sh_pipe({arr}, {input}, None, {ln}), Ordering::SeqCst);"
                     ));
                 } else {
                     // later stages still need these bytes as their stdin
                     let tmp = self.gensym("__sh_pout");
                     self.emit(&format!("let mut {tmp}: Vec<u8> = Vec::new();"));
                     self.emit(&format!(
-                        "__SH_RC.store(__sh_pipe({arr}, {input}, Some(&mut {tmp})), Ordering::SeqCst);"
+                        "__SH_RC.store(__sh_pipe({arr}, {input}, Some(&mut {tmp}), {ln}), Ordering::SeqCst);"
                     ));
                     self.emit(&format!("{buf} = {tmp};"));
                 }
@@ -12332,8 +12380,9 @@ impl Render {
                     let outp = out_path
                         .map(|p| format!("Some(&{p})"))
                         .unwrap_or_else(|| "None".to_string());
+                    let ln = self.cur_line_num();
                     self.emit(&format!(
-                        "__SH_RC.store(__sh_stage(&{argv}, {input}, {inp}, {outp}, {append}), Ordering::SeqCst);"
+                        "__SH_RC.store(__sh_stage(&{argv}, {input}, {inp}, {outp}, {append}, {ln}), Ordering::SeqCst);"
                     ));
                     self.emit("__SH_PIPESTATUS.lock().unwrap().push(__SH_RC.load(Ordering::SeqCst));");
                     if !last {
@@ -12386,7 +12435,10 @@ impl Render {
                     joined = t;
                 }
                 if j == n {
-                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{joined}, Some(&{buf})), Ordering::SeqCst);"));
+                    self.emit(&format!(
+                        "__SH_RC.store(__sh_spawn(&{joined}, Some(&{buf}), {}), Ordering::SeqCst);",
+                        self.cur_line_num()
+                    ));
                 } else {
                     self.emit(&format!("{buf} = __sh_cap_bytes(&{joined}, Some(&{buf}));"));
                 }
@@ -12399,7 +12451,10 @@ impl Render {
             if let Some(text) = self.stage_text(st) {
                 // shell stage
                 if last {
-                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{text}, Some(&{buf})), Ordering::SeqCst);"));
+                    self.emit(&format!(
+                        "__SH_RC.store(__sh_spawn(&{text}, Some(&{buf}), {}), Ordering::SeqCst);",
+                        self.cur_line_num()
+                    ));
                 } else {
                     self.emit(&format!("{buf} = __sh_cap_bytes(&{text}, Some(&{buf}));"));
                 }
@@ -12636,7 +12691,7 @@ impl Render {
             // shell semantics require.
             let joins = self.gensym("__sh_ps_joins");
             self.emit(&format!("let mut {joins} = Vec::new();"));
-            self.emit("if __sh_ps_child.is_some() {");
+            self.emit("if __sh_ps_child.is_ok() {");
             self.depth += 1;
             for (p, path) in prods.iter().zip(paths.into_iter()) {
                 // the path MOVES into the producer thread; the cleanup reads
@@ -13128,8 +13183,9 @@ impl Render {
                 let outp = out_path
                     .map(|p| format!("Some(&{p})"))
                     .unwrap_or_else(|| "None".to_string());
+                let ln = self.cur_line_num();
                 self.emit(&format!(
-                    "__SH_RC.store(__sh_stage(&{argv}, None, {inp}, {outp}, {append}), Ordering::SeqCst);"
+                    "__SH_RC.store(__sh_stage(&{argv}, None, {inp}, {outp}, {append}, {ln}), Ordering::SeqCst);"
                 ));
                 return;
             }
@@ -13208,10 +13264,14 @@ impl Render {
                 self.add_helper("spawn");
                 if let Some(inp) = input {
                     self.emit(&format!(
-                        "__SH_RC.store(__sh_spawn(&{full}, Some({inp}.as_bytes())), Ordering::SeqCst);"
+                        "__SH_RC.store(__sh_spawn(&{full}, Some({inp}.as_bytes()), {}), Ordering::SeqCst);",
+                        self.cur_line_num()
                     ));
                 } else {
-                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{full}, None), Ordering::SeqCst);"));
+                    self.emit(&format!(
+                        "__SH_RC.store(__sh_spawn(&{full}, None, {}), Ordering::SeqCst);",
+                        self.cur_line_num()
+                    ));
                 }
                 return;
             }
@@ -15325,22 +15385,31 @@ impl Render {
     fn stmt(&mut self, s: &IrStmt) {
         self.cur_is_subshell_tail = std::mem::take(&mut self.subshell_tail);
         self.unwind_guard();
+        let Some(line) = self
+            .stmt_lines_by_addr
+            .get(&(s as *const IrStmt as usize))
+            .copied()
+        else {
+            self.stmt_body(s);
+            return;
+        };
+        let saved = self.cur_line.replace(line);
         if self.readonly_vars.is_empty() {
+            // no refusal can be raised, so no store marker is needed — but
+            // `cur_line` still has to be right: a spawn that fails names the
+            // line bash names (`f.sh: line 4: nosuch: command not found`)
             self.stmt_body(s);
         } else {
-            match self
-                .stmt_lines_by_addr
-                .get(&(s as *const IrStmt as usize))
-                .copied()
-            {
-                Some(line) => {
-                    let saved = self.cur_line.replace(line);
-                    self.store_line_marker(s, line);
-                    self.cur_line = saved;
-                }
-                None => self.stmt_body(s),
-            }
+            self.store_line_marker(s, line);
         }
+        self.cur_line = saved;
+    }
+
+    /// The source line of the statement being rendered, as the `u32` the
+    /// status mapper prints. 0 means "the IR carried no line" — the mapper
+    /// then omits the `line N:` part instead of printing a wrong number.
+    fn cur_line_num(&self) -> u32 {
+        self.cur_line.map_or(0, |n| n as u32)
     }
 
     fn stmt_body(&mut self, s: &IrStmt) {
@@ -16916,7 +16985,8 @@ impl Render {
                     }
                 }
                 self.add_helper("run");
-                self.emit(&format!("__SH_RC.store(__sh_run(&{full}), Ordering::SeqCst);"));
+                                    let ln = self.cur_line_num();
+                    self.emit(&format!("__SH_RC.store(__sh_run(&{full}, {ln}), Ordering::SeqCst);"));
             }
             IrStmt::Pipeline { stages, .. } => {
                 self.pipeline_stmt(stages);
@@ -17966,8 +18036,8 @@ const HELPER_ORDER: &[&str] = &[
     // 64-bit wrap; a plain operator panics in a debug build)
     "add", "sub", "mul", "neg", "shl", "shr",
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
-    "cap_bytes", "capture_rc", "spawn", "pipe", "stage", "ps", "run", "readline", "read_fields", "split_ifs",
-    "fnmatch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
+    "cap_bytes", "capture_rc", "spawn", "pipe", "stage", "ps", "run", "run_argv", "readline", "read_fields", "split_ifs",
+    "fnmatch", "status", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
     "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
@@ -18082,9 +18152,15 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         // dependencies have to be declarable without the interpreter
         "printf_conv" => &["printf_b", "atoi", "atou"],
         "capture_rc" => &["cap_bytes"],
-        "run" => &["spawn"],
-        "stage" => &[],
-        "ps" => &[],
+        "run" => &["spawn", "status"],
+        // every spawn path maps its result through the status mapper: a
+        // signal-killed child is 128+signal, a failed spawn is 127/126
+        "stage" => &["status"],
+        "status" => &[],
+        "pipe" => &["status"],
+        "spawn" => &["status"],
+        "run_argv" => &["status"],
+        "ps" => &["status"],
         "run_traps" => &["spawn"],
         "strippre" | "stripsuf" | "replace" => &["fnmatch"],
         "glob" => &["cap_bytes"],
@@ -18605,7 +18681,7 @@ impl Drop for __ShLocalGuard {
     if let Some(mut so) = ch.stdout.take() {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
-    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
+    let rc = ch.wait().map_or(1, __sh_status);
     let mut s = String::from_utf8_lossy(&out).into_owned();
     while s.ends_with('\n') { s.pop(); }
     (s, rc)
@@ -18972,7 +19048,7 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
         None => 0,
     }
 }"#,
-        "pipe" => r#"fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
+        "pipe" => r#"fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>, line: u32) -> i32 {
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
     // handed back to a shell. SIGPIPE works because the kernel closes the
@@ -19001,10 +19077,13 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
     let mut prev: Option<std::process::ChildStdout> = None;
-    let mut children: Vec<std::process::Child> = Vec::new();
-    let mut spawn_err = false;
+    // one entry per stage, in stage order — a stage that never STARTED
+    // (spawn error) still has one, because bash's PIPESTATUS is one-for-one
+    // with the stages whether they ran or not
+    let mut statuses: Vec<i32> = vec![0; stages.len()];
+    let mut started: Vec<(usize, std::process::Child)> = Vec::new();
     for (i, argv) in stages.iter().enumerate() {
-        let Some(prog) = argv.first() else { spawn_err = true; break; };
+        let Some(prog) = argv.first() else { continue; };
         let mut c = std::process::Command::new(prog.as_ref());
         for a in &argv[1..] { c.arg(a.as_ref()); }
         if i == 0 {
@@ -19019,30 +19098,38 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
             // the previous stage's write end moves into this child, so our
             // own copy is dropped and the reader sees EOF
             c.stdin(std::process::Stdio::from(p));
+        } else {
+            // an earlier stage never started: its output is EMPTY, so this
+            // one sees EOF — not our own stdin (`nosuch | cat` prints
+            // nothing and exits 0, exactly as bash does)
+            c.stdin(std::process::Stdio::null());
         }
         if i < last || sink.is_some() || want_out { c.stdout(std::process::Stdio::piped()); }
-        let Ok(mut ch) = c.spawn() else { spawn_err = true; break; };
-        if i == 0 {
-            if let Some(data) = input.take() {
-                if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
+        match c.spawn() {
+            Ok(mut ch) => {
+                if i == 0 {
+                    if let Some(data) = input.take() {
+                        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
+                    }
+                }
+                if i < last { prev = ch.stdout.take(); }
+                started.push((i, ch));
             }
+            // the stage never ran: classify it, keep going (bash runs the
+            // later stages), and leave its status where PIPESTATUS wants it
+            Err(e) => { statuses[i] = __sh_spawn_status(prog.as_ref(), &e, line); }
         }
-        if i < last { prev = ch.stdout.take(); }
-        children.push(ch);
     }
     let mut out = Vec::new();
     if sink.is_some() || want_out {
         // read the tail BEFORE waiting: a stage that keeps writing would
         // block on a full pipe otherwise
-        if let Some(mut so) = children.last_mut().and_then(|c| c.stdout.take()) {
+        if let Some(mut so) = started.last_mut().and_then(|(_, c)| c.stdout.take()) {
             let _ = std::io::Read::read_to_end(&mut so, &mut out);
         }
     }
-    // bash gives PIPESTATUS one entry per stage; the last stage's status is
-    // the pipeline's `$?`
-    let mut statuses: Vec<i32> = Vec::new();
-    for ch in &mut children {
-        statuses.push(ch.wait().map_or(1, |s| s.code().unwrap_or(1)));
+    for (pos, ch) in &mut started {
+        if let Ok(s) = ch.wait() { statuses[*pos] = __sh_status(s); }
     }
     {
         // ONE method call on the cell, not a named guard: the state store is
@@ -19065,7 +19152,6 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
             }
         }
     }
-    if spawn_err { return 1; }
     statuses.last().copied().unwrap_or(0)
 }"#,
         // One external stage with REAL file redirections: the emitted program
@@ -19073,7 +19159,7 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
         // buffer or a file, and stdout to a file when the stage redirects it.
         // Used by the pipeline emitter for a redirected stage and by
         // `redirect_render` for the same shape in statement position.
-        "stage" => r#"fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool) -> i32 {
+        "stage" => r#"fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool, line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 1; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -19092,13 +19178,101 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
     } else {
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
-    let Ok(mut ch) = c.spawn() else { return 1; };
+    let mut ch = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return __sh_spawn_status(prog.as_ref(), &e, line),
+    };
     if in_path.is_none() {
         if let Some(d) = input {
             if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, d); }
         }
     }
-    ch.wait().map_or(1, |s| s.code().unwrap_or(1))
+    ch.wait().map_or(1, __sh_status)
+}"#,
+        // ── THE STATUS MAPPER ───────────────────────────────────────────
+        // Every native spawn path (a lone external command, a pipeline
+        // stage, a redirected stage, a process-substitution consumer) asks
+        // these four questions in exactly the same way, so the numbers and
+        // the diagnostics are the ones bash produces:
+        //   * what number does a finished child have?  -> __sh_status
+        //   * what number does a child that never started have, and what
+        //     does bash say about it?                 -> __sh_spawn_status
+        //   * what is PIPESTATUS now?                  -> __sh_set_pipestatus
+        //     (+ its two read accessors `__sh_ps_words`/`__sh_ps_at`)
+        "status" => r#"/// The bash number for a finished child: its exit code, or `128 + signal`
+/// when a signal killed it (`kill -TERM $$` in a stage is 143, not 1).
+fn __sh_status(exit: std::process::ExitStatus) -> i32 {
+    if let Some(c) = exit.code() { return c; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(s) = exit.signal() { return 128 + s; }
+    }
+    1
+}
+/// The bash classification of a spawn that never started: 127 when the
+/// command was not found, 126 when it exists but cannot be executed, 1 for
+/// any other failure — plus the diagnostic bash prints for it, which names
+/// the source line the statement came from (`line` is 0 when the IR carried
+/// no line, and the prefix then omits it rather than printing a wrong one).
+fn __sh_spawn_status(prog: &str, err: &std::io::Error, line: u32) -> i32 {
+    use std::io::ErrorKind;
+    // bash separates the two NotFound cases: a bare name is looked up on
+    // PATH and reported as "command not found", a path (`./x`) is opened
+    // and reported with the system's wording.
+    // the three bash wordings are BORROWED constants, not allocations: the
+    // message is only ever printed
+    let what: std::borrow::Cow<'_, str> = match err.kind() {
+        ErrorKind::NotFound if prog.contains('/') => "No such file or directory".into(),
+        ErrorKind::NotFound => "command not found".into(),
+        ErrorKind::PermissionDenied => "Permission denied".into(),
+        _ => err.to_string().into(),
+    };
+    let who = std::env::args().next().unwrap_or_default();
+    if line > 0 {
+        eprintln!("{who}: line {line}: {prog}: {what}");
+    } else {
+        eprintln!("{who}: {prog}: {what}");
+    }
+    match err.kind() {
+        ErrorKind::NotFound => 127,
+        ErrorKind::PermissionDenied => 126,
+        _ => 1,
+    }
+}
+/// Record the statuses of the command that just ran. Bash gives PIPESTATUS
+/// one entry per pipeline stage and exactly one for a simple command, so
+/// this REPLACES the recorded list rather than appending to it.
+fn __sh_set_pipestatus(rs: &[i32]) {
+    // ONE expression, no named guard: the state store is a single mutex, so a
+    // guard bound to a `let` and then read field-by-field would be a guard
+    // whose scope owns the whole lock (and a move out of its `pipestatus`).
+    *__SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = rs.to_vec();
+}
+/// `PIPESTATUS` as a word list. It is runtime state, not a shell variable:
+/// reading it must not drag in the variable store (a program whose only
+/// variable-shaped state is PIPESTATUS has no store at all).
+fn __sh_ps_words() -> Vec<Word> {
+    __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|n| Word::Owned(n.to_string())).collect()
+}
+/// `PIPESTATUS[i]` — bash's bounds rule: an index outside the list reads 0
+/// (the list is never empty for a program that reads it, and a negative
+/// index is out of range, not a from-the-end read).
+fn __sh_ps_at(i: i64) -> i64 {
+    // out of range reads 0 (bash's rule: a negative index is not a
+    // from-the-end read), and the guard never leaves this expression — the
+    // state store is ONE mutex. `TryFrom`, not `as`: a cast would truncate on
+    // a 32-bit target and wrap the sign here.
+    use std::convert::TryFrom as _;
+    match __SH_PIPESTATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(usize::try_from(i).unwrap_or(usize::MAX)) {
+        Some(n) => i64::from(*n),
+        None => 0,
+    }
+}
+/// [`__sh_ps_at`] in the store's word currency, for the readers that hand a
+/// `Word` on (`${PIPESTATUS[0]}` in a word list).
+fn __sh_ps_word(i: i64) -> Word {
+    Word::Owned(__sh_ps_at(i).to_string())
 }"#,
         // Process substitution, wired with a REAL FIFO: the two sides are
         // separate processes (or an in-process builtin on the producing
@@ -19127,8 +19301,8 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
         if n > 100 { return p.to_string_lossy().into_owned(); }
     }
 }
-fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Option<std::process::Child> {
-    let prog = argv.first()?;
+fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Result<std::process::Child, i32> {
+    let Some(prog) = argv.first() else { return Err(1); };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
     let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some()
@@ -19136,16 +19310,18 @@ fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Option<std::process
     if !want_out { let _ = std::io::Write::flush(&mut std::io::stdout()); }
     if want_out { c.stdout(std::process::Stdio::piped()); }
     if let Some(p) = stdin_path {
-        let f = std::fs::File::open(p).ok()?;
+        let f = std::fs::File::open(p).map_err(|_| 1)?;
         c.stdin(std::process::Stdio::from(f));
     }
-    c.spawn().ok()
+    // A consumer that never started is a STATUS, not an empty `Option`: the
+    // caller reports 127/126 exactly as a plain command would.
+    c.spawn().map_err(|e| __sh_spawn_status(prog.as_ref(), &e, 0))
 }
-fn __sh_ps_wait(ch: Option<std::process::Child>) -> i32 {
-    let Some(mut ch) = ch else { return 1; };
+fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
+    let Ok(mut ch) = ch else { return ch.err().unwrap_or(1); };
     let mut out = Vec::new();
     if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
-    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
+    let rc = ch.wait().map_or(1, __sh_status);
     if !out.is_empty() {
         let mut used = false;
         __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
@@ -19159,7 +19335,7 @@ fn __sh_ps_wait(ch: Option<std::process::Child>) -> i32 {
     }
     rc
 }"#,
-        "spawn" => r#"fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
+        "spawn" => r#"fn __sh_spawn(cmd: &str, input: Option<&[u8]>, line: u32) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin
     // (`echo x | grep -f <(…)` — the grep reads the echo's buffer)
     let mut input = input.map(<[u8]>::to_vec);
@@ -19190,7 +19366,10 @@ fn __sh_ps_wait(ch: Option<std::process::Child>) -> i32 {
         }
     }
     if input.is_some() { c.stdin(std::process::Stdio::piped()); }
-    let Ok(mut ch) = c.spawn() else { return 1 };
+    let mut ch = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return __sh_spawn_status("bash", &e, line),
+    };
     if let Some(data) = input {
         if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
     }
@@ -19198,7 +19377,7 @@ fn __sh_ps_wait(ch: Option<std::process::Child>) -> i32 {
     if let Some(mut so) = ch.stdout.take() {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
-    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
+    let rc = ch.wait().map_or(1, __sh_status);
     if !out.is_empty() {
         let mut used = false;
         __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
@@ -19212,12 +19391,37 @@ fn __sh_ps_wait(ch: Option<std::process::Child>) -> i32 {
     }
     rc
 }"#,
-        "run" => r#"fn __sh_run(cmd: &str) -> i32 {
-    __sh_spawn(cmd, None)
+        "run" => r#"fn __sh_run(cmd: &str, line: u32) -> i32 {
+    let rc = __sh_spawn(cmd, None, line);
+    // a simple command's PIPESTATUS is exactly its own status
+    __sh_set_pipestatus(&[rc]);
+    rc
+}"#,
+        // A plain external command spawned BY THE EMITTED PROGRAM (no shell
+        // in between): `name word…`. The point is the failure path — a
+        // command that does not exist is 127 and one that cannot be executed
+        // is 126, with the diagnostic bash prints, which a `bash -c` child
+        // could never produce (`bash: line 1: …` names the child's line, not
+        // the script's).
+        "run_argv" => r#"fn __sh_run_argv(argv: &[Word], line: u32) -> i32 {
+    let Some(prog) = argv.first() else { return 0; };
+    let mut c = std::process::Command::new(prog.as_ref());
+    for a in &argv[1..] { c.arg(a.as_ref()); }
+    // the child inherits fd 1 raw — flush Rust's buffered stdout first so a
+    // `print!` written before it reaches fd 1 ahead of the child's bytes
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let rc = match c.spawn() {
+        Ok(mut ch) => ch.wait().map_or(1, __sh_status),
+        Err(e) => __sh_spawn_status(prog.as_ref(), &e, line),
+    };
+    __sh_set_pipestatus(&[rc]);
+    rc
 }"#,
         "run_traps" => r#"fn __sh_run_traps() {
     let hs = std::mem::take(&mut *__SH_TRAPS.lock().unwrap());
-    for h in hs { let _ = __sh_spawn(h.as_ref(), None); }
+    // a trap runs at an event, not at a statement: there is no source line
+    // to name, so the diagnostic omits it
+    for h in hs { let _ = __sh_spawn(h.as_ref(), None, 0); }
 }"#,
         "readline" => r#"fn __sh_readline() -> (String, bool) {
     let mut buf: Vec<u8> = Vec::new();
@@ -20199,6 +20403,13 @@ impl Render {
 
     /// The shared argv construction of [`Self::native_stage_argv`].
     fn native_argv(&mut self, cmd: &IrExpr, name: &str, args: &[IrExpr]) -> Option<String> {
+        let refs: Vec<&IrExpr> = args.iter().collect();
+        self.native_argv_refs(cmd, name, &refs)
+    }
+
+    /// [`Self::native_argv`] over borrowed words (the statement path carries
+    /// `&IrExpr` words, not an owned `Array`).
+    fn native_argv_refs(&mut self, cmd: &IrExpr, name: &str, args: &[&IrExpr]) -> Option<String> {
         if name.is_empty() || is_native_cmd(name) {
             return None;
         }

@@ -38,7 +38,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     print!("{s}");
 }
 
-fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>) -> i32 {
+fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<&mut Vec<u8>>, line: u32) -> i32 {
     // The emitted program owns the pipeline: every stage is spawned right
     // here and the stages are connected with REAL OS pipes, so nothing is
     // handed back to a shell. SIGPIPE works because the kernel closes the
@@ -67,10 +67,13 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
     let mut prev: Option<std::process::ChildStdout> = None;
-    let mut children: Vec<std::process::Child> = Vec::new();
-    let mut spawn_err = false;
+    // one entry per stage, in stage order â a stage that never STARTED
+    // (spawn error) still has one, because bash's PIPESTATUS is one-for-one
+    // with the stages whether they ran or not
+    let mut statuses: Vec<i32> = vec![0; stages.len()];
+    let mut started: Vec<(usize, std::process::Child)> = Vec::new();
     for (i, argv) in stages.iter().enumerate() {
-        let Some(prog) = argv.first() else { spawn_err = true; break; };
+        let Some(prog) = argv.first() else { continue; };
         let mut c = std::process::Command::new(prog.as_ref());
         for a in &argv[1..] { c.arg(a.as_ref()); }
         if i == 0 {
@@ -85,30 +88,38 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
             // the previous stage's write end moves into this child, so our
             // own copy is dropped and the reader sees EOF
             c.stdin(std::process::Stdio::from(p));
+        } else {
+            // an earlier stage never started: its output is EMPTY, so this
+            // one sees EOF â not our own stdin (`nosuch | cat` prints
+            // nothing and exits 0, exactly as bash does)
+            c.stdin(std::process::Stdio::null());
         }
         if i < last || sink.is_some() || want_out { c.stdout(std::process::Stdio::piped()); }
-        let Ok(mut ch) = c.spawn() else { spawn_err = true; break; };
-        if i == 0 {
-            if let Some(data) = input.take() {
-                if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
+        match c.spawn() {
+            Ok(mut ch) => {
+                if i == 0 {
+                    if let Some(data) = input.take() {
+                        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
+                    }
+                }
+                if i < last { prev = ch.stdout.take(); }
+                started.push((i, ch));
             }
+            // the stage never ran: classify it, keep going (bash runs the
+            // later stages), and leave its status where PIPESTATUS wants it
+            Err(e) => { statuses[i] = __sh_spawn_status(prog.as_ref(), &e, line); }
         }
-        if i < last { prev = ch.stdout.take(); }
-        children.push(ch);
     }
     let mut out = Vec::new();
     if sink.is_some() || want_out {
         // read the tail BEFORE waiting: a stage that keeps writing would
         // block on a full pipe otherwise
-        if let Some(mut so) = children.last_mut().and_then(|c| c.stdout.take()) {
+        if let Some(mut so) = started.last_mut().and_then(|(_, c)| c.stdout.take()) {
             let _ = std::io::Read::read_to_end(&mut so, &mut out);
         }
     }
-    // bash gives PIPESTATUS one entry per stage; the last stage's status is
-    // the pipeline's `$?`
-    let mut statuses: Vec<i32> = Vec::new();
-    for ch in &mut children {
-        statuses.push(ch.wait().map_or(1, |s| s.code().unwrap_or(1)));
+    for (pos, ch) in &mut started {
+        if let Ok(s) = ch.wait() { statuses[*pos] = __sh_status(s); }
     }
     {
         // ONE method call on the cell, not a named guard: the state store is
@@ -131,11 +142,10 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
             }
         }
     }
-    if spawn_err { return 1; }
     statuses.last().copied().unwrap_or(0)
 }
 
-fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool) -> i32 {
+fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool, line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 1; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -154,13 +164,58 @@ fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_pa
     } else {
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
-    let Ok(mut ch) = c.spawn() else { return 1; };
+    let mut ch = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return __sh_spawn_status(prog.as_ref(), &e, line),
+    };
     if in_path.is_none() {
         if let Some(d) = input {
             if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, d); }
         }
     }
-    ch.wait().map_or(1, |s| s.code().unwrap_or(1))
+    ch.wait().map_or(1, __sh_status)
+}
+
+/// The bash number for a finished child: its exit code, or `128 + signal`
+/// when a signal killed it (`kill -TERM $$` in a stage is 143, not 1).
+fn __sh_status(exit: std::process::ExitStatus) -> i32 {
+    if let Some(c) = exit.code() { return c; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(s) = exit.signal() { return 128 + s; }
+    }
+    1
+}
+/// The bash classification of a spawn that never started: 127 when the
+/// command was not found, 126 when it exists but cannot be executed, 1 for
+/// any other failure â plus the diagnostic bash prints for it, which names
+/// the source line the statement came from (`line` is 0 when the IR carried
+/// no line, and the prefix then omits it rather than printing a wrong one).
+fn __sh_spawn_status(prog: &str, err: &std::io::Error, line: u32) -> i32 {
+    use std::io::ErrorKind;
+    // bash separates the two NotFound cases: a bare name is looked up on
+    // PATH and reported as "command not found", a path (`./x`) is opened
+    // and reported with the system's wording.
+    // the three bash wordings are BORROWED constants, not allocations: the
+    // message is only ever printed
+    let what: std::borrow::Cow<'_, str> = match err.kind() {
+        ErrorKind::NotFound if prog.contains('/') => "No such file or directory".into(),
+        ErrorKind::NotFound => "command not found".into(),
+        ErrorKind::PermissionDenied => "Permission denied".into(),
+        _ => err.to_string().into(),
+    };
+    let who = std::env::args().next().unwrap_or_default();
+    if line > 0 {
+        eprintln!("{who}: line {line}: {prog}: {what}");
+    } else {
+        eprintln!("{who}: {prog}: {what}");
+    }
+    match err.kind() {
+        ErrorKind::NotFound => 127,
+        ErrorKind::PermissionDenied => 126,
+        _ => 1,
+    }
 }
 
 /// One stored value: the shell-visible text plus whichever typed payload
@@ -257,7 +312,7 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
 fn main() {
     __sh_print_words(&[&["start:"]], false);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["cat".into(), "alpha.txt".into()].as_slice(), vec!["tr".into(), "a-z".into(), "A-Z".into()].as_slice(), vec!["wc".into(), "-l".into()].as_slice()], None, None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["cat".into(), "alpha.txt".into()].as_slice(), vec!["tr".into(), "a-z".into(), "A-Z".into()].as_slice(), vec!["wc".into(), "-l".into()].as_slice()], None, None, 0), Ordering::SeqCst);
     __sh_print_words(&[&["flush:"]], false);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf1: Vec<u8> = Vec::new();
@@ -272,10 +327,10 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout2);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sort".into(), "-r".into()].as_slice(), vec!["head".into(), "-2".into()].as_slice()], Some(&__sh_pbuf1), None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sort".into(), "-r".into()].as_slice(), vec!["head".into(), "-2".into()].as_slice()], Some(&__sh_pbuf1), None, 9), Ordering::SeqCst);
     __sh_print_words(&[&["glob:"]], false);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["wc".into(), "-l".into(), "alpha.txt".into(), "beta.txt".into(), "gamma.txt".into()].as_slice(), vec!["grep".into(), "total".into()].as_slice()], None, None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["wc".into(), "-l".into(), "alpha.txt".into(), "beta.txt".into(), "gamma.txt".into()].as_slice(), vec!["grep".into(), "total".into()].as_slice()], None, None, 0), Ordering::SeqCst);
     __sh_v_set_s("two", {
     let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
@@ -294,7 +349,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout7);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sed".into(), "-n".into(), "2p".into()].as_slice()], Some(&__sh_pbuf6), None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sed".into(), "-n".into(), "2p".into()].as_slice()], Some(&__sh_pbuf6), None, 12), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
@@ -322,7 +377,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout9);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["tail".into(), "-1".into()].as_slice()], Some(&__sh_pbuf8), None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["tail".into(), "-1".into()].as_slice()], Some(&__sh_pbuf8), None, 14), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
@@ -337,7 +392,7 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["cat".into(), "alpha.txt".into(), "beta.txt".into()].as_slice(), vec!["wc".into(), "-l".into()].as_slice()], None, None), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["cat".into(), "alpha.txt".into(), "beta.txt".into()].as_slice(), vec!["wc".into(), "-l".into()].as_slice()], None, None, 15), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
@@ -349,11 +404,11 @@ fn main() {
     __sh_print_words::<Word>(&[&[format!("lines={lastcats}").into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf11: Vec<u8> = Vec::new();
-    __SH_RC.store(__sh_stage(&["grep".into(), "-h".into(), ".".into(), "alpha.txt".into(), "beta.txt".into()], None, None, Some("joined.txt"), false), Ordering::SeqCst);
+    __SH_RC.store(__sh_stage(&["grep".into(), "-h".into(), ".".into(), "alpha.txt".into(), "beta.txt".into()], None, None, Some("joined.txt"), false, 19), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
     __sh_pbuf11.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["wc".into(), "-c".into()].as_slice()], Some(&__sh_pbuf11), None), Ordering::SeqCst);
-    __SH_RC.store(__sh_stage(&["wc".into(), "-l".into()], None, Some("joined.txt"), None, false), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe::<Word>(&[vec!["wc".into(), "-c".into()].as_slice()], Some(&__sh_pbuf11), None, 19), Ordering::SeqCst);
+    __SH_RC.store(__sh_stage(&["wc".into(), "-l".into()], None, Some("joined.txt"), None, false, 20), Ordering::SeqCst);
     __sh_print_words(&[&["end\n"]], false);
     __sh_v_set_s("PRINTF_NUM", "42");
     __sh_print_words::<Word>(&[&[format!("pn={}", __sh_v_s("PRINTF_NUM")).into()]], true);

@@ -514,7 +514,15 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// `__ShStore`, so each pays the store's own string path; no existing fixture
 /// gained a call, and `ltos` (the owned-String-of-a-literal subset) stayed at
 /// 4 even though 41_`( … )` was the first capture to write a stored name.
-const TOS_MAX: usize = 113;
+/// 113 -> 117: the status mapper's own conversions, and nothing else. The
+/// helper set now ships `__sh_status`/`__sh_spawn_status`/
+/// `__sh_ps_words`/`__sh_ps_word`, whose whole job is to turn a child status
+/// (an `i32`) into the text bash prints (`PIPESTATUS`, `${PIPESTATUS[0]}`) —
+/// four of those helpers' conversion sites land in the corpus total. Per
+/// program the count did not rise, no call site gained an allocation, and
+/// `ltos` stayed at 7 because the three bash diagnostic wordings are borrowed
+/// `Cow` constants (`"command not found".into()`), not `"…".to_string()`.
+const TOS_MAX: usize = 117;
 
 /// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
 /// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
@@ -552,7 +560,16 @@ const STATICS_MAX: usize = 6;
 /// 124 -> 129 when `52_procsub_compound` joined: its temp-file fallback keeps
 /// the shared store and adds no new static shape (5, the same as 50/51).
 /// Per-program maximum unchanged at 6.
-const STATICS_TOTAL: usize = 129;
+///
+/// 129 -> 137 when the status mapper landed: `PIPESTATUS` is now READ from
+/// the status cell by the eight programs that look at a stage result
+/// (03/21/22/31/49/50/51/52/53/54 — the ones whose old read went through the
+/// variable store and therefore never referenced `__SH_PIPESTATUS`), so the
+/// static the pipeline path already wrote is no longer pruned. It is the SAME
+/// `__SH_PIPESTATUS` declaration that has always been emitted, not a new
+/// shape: per-program maximum is still 6, and `22_vars_store` LOST the
+/// `__sh_wq`-era static it used to drag in with the store read.
+const STATICS_TOTAL: usize = 137;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -1310,8 +1327,13 @@ fn print_drift(name: &str, harness: &str, real: &str) {
 /// reads a variable. 11 -> 12 when `52_procsub_compound` joined: its temp-file
 /// fallback ships `__sh_capture`, whose `stdin_path` snapshot counts once per
 /// program, so this is one more program carrying the same helper clone.
+/// 12 -> 14 when the status fixtures 53/54 joined: both run a real pipeline
+/// (`nosuch | cat`), so both carry `__sh_pipe` and its one `stdin_path`
+/// snapshot. No existing program gained a clone — the status mapper itself
+/// allocates nothing (its diagnostics are borrowed `Cow` wordings and
+/// `PIPESTATUS` is read in place).
 const SCORE_BASELINE: &[(&str, usize)] = &[
-    ("clone-call", 12),
+    ("clone-call", 14),
     ("allow-non-upper-case-globals", 0),
     ("literal-to-string", 7),
     ("clippy::too_many_lines", 3),

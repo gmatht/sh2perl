@@ -51,7 +51,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     print!("{s}");
 }
 
-fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
+fn __sh_spawn(cmd: &str, input: Option<&[u8]>, line: u32) -> i32 {
     // a shell-out inside a native stage inherits the stage's stdin
     // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
     let mut input = input.map(<[u8]>::to_vec);
@@ -82,7 +82,10 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
         }
     }
     if input.is_some() { c.stdin(std::process::Stdio::piped()); }
-    let Ok(mut ch) = c.spawn() else { return 1 };
+    let mut ch = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return __sh_spawn_status("bash", &e, line),
+    };
     if let Some(data) = input {
         if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
     }
@@ -90,7 +93,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     if let Some(mut so) = ch.stdout.take() {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
-    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
+    let rc = ch.wait().map_or(1, __sh_status);
     if !out.is_empty() {
         let mut used = false;
         __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
@@ -105,8 +108,11 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     rc
 }
 
-fn __sh_run(cmd: &str) -> i32 {
-    __sh_spawn(cmd, None)
+fn __sh_run(cmd: &str, line: u32) -> i32 {
+    let rc = __sh_spawn(cmd, None, line);
+    // a simple command's PIPESTATUS is exactly its own status
+    __sh_set_pipestatus(&[rc]);
+    rc
 }
 
 fn __sh_readline() -> (String, bool) {
@@ -151,6 +157,57 @@ fn __sh_read_fields(line: &str, ifs: &str, n: usize) -> Vec<Word> {
     let rest: String = ch[i.min(ch.len())..].iter().collect();
     fields.push(Word::Owned(rest));
     fields
+}
+
+/// The bash number for a finished child: its exit code, or `128 + signal`
+/// when a signal killed it (`kill -TERM $$` in a stage is 143, not 1).
+fn __sh_status(exit: std::process::ExitStatus) -> i32 {
+    if let Some(c) = exit.code() { return c; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(s) = exit.signal() { return 128 + s; }
+    }
+    1
+}
+/// The bash classification of a spawn that never started: 127 when the
+/// command was not found, 126 when it exists but cannot be executed, 1 for
+/// any other failure â plus the diagnostic bash prints for it, which names
+/// the source line the statement came from (`line` is 0 when the IR carried
+/// no line, and the prefix then omits it rather than printing a wrong one).
+fn __sh_spawn_status(prog: &str, err: &std::io::Error, line: u32) -> i32 {
+    use std::io::ErrorKind;
+    // bash separates the two NotFound cases: a bare name is looked up on
+    // PATH and reported as "command not found", a path (`./x`) is opened
+    // and reported with the system's wording.
+    // the three bash wordings are BORROWED constants, not allocations: the
+    // message is only ever printed
+    let what: std::borrow::Cow<'_, str> = match err.kind() {
+        ErrorKind::NotFound if prog.contains('/') => "No such file or directory".into(),
+        ErrorKind::NotFound => "command not found".into(),
+        ErrorKind::PermissionDenied => "Permission denied".into(),
+        _ => err.to_string().into(),
+    };
+    let who = std::env::args().next().unwrap_or_default();
+    if line > 0 {
+        eprintln!("{who}: line {line}: {prog}: {what}");
+    } else {
+        eprintln!("{who}: {prog}: {what}");
+    }
+    match err.kind() {
+        ErrorKind::NotFound => 127,
+        ErrorKind::PermissionDenied => 126,
+        _ => 1,
+    }
+}
+/// Record the statuses of the command that just ran. Bash gives PIPESTATUS
+/// one entry per pipeline stage and exactly one for a simple command, so
+/// this REPLACES the recorded list rather than appending to it.
+fn __sh_set_pipestatus(rs: &[i32]) {
+    // ONE expression, no named guard: the state store is a single mutex, so a
+    // guard bound to a `let` and then read field-by-field would be a guard
+    // whose scope owns the whole lock (and a move out of its `pipestatus`).
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus = rs.to_vec();
 }
 
 /// One stored value: the shell-visible text plus whichever typed payload
@@ -236,11 +293,13 @@ struct __ShState {
     out: Option<Vec<u8>>,
     stdin: Option<Box<dyn std::io::Read + Send>>,
     stdin_path: Option<std::path::PathBuf>,
+    pipestatus: Vec<i32>,
 }
 static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
     out: None,
     stdin: None,
     stdin_path: None,
+    pipestatus: Vec::new(),
 });
 fn main() {
     __sh_v_set_s("__ps_tmp0", {
@@ -248,7 +307,7 @@ fn main() {
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
-    __SH_RC.store(__sh_run(&__sh_wq(&["mktemp".into()])), Ordering::SeqCst);
+    __SH_RC.store(__sh_run(&__sh_wq(&["mktemp".into()]), 0), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
@@ -280,7 +339,7 @@ __any
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path = __oldinp;
     }
-    __SH_RC.store(__sh_run(&__sh_wq(&["rm".into(), "-f".into(), __sh_v_s("__ps_tmp0").into()])), Ordering::SeqCst);
+    __SH_RC.store(__sh_run(&__sh_wq(&["rm".into(), "-f".into(), __sh_v_s("__ps_tmp0").into()]), 0), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }
