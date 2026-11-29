@@ -238,6 +238,10 @@ pub fn apply(stmts: &mut Vec<IrStmt>) -> bool {
     // into a transform-phase walk (test_lowering's): transform phase runs
     // pre-emission, before shir_to_estree sets it fresh. Unset = all-live.
     crate::shir::clear_fn_end_live();
+    // cat-read names its line/counter vars from a process-global counter;
+    // restart it so the names depend only on the program, not on how many
+    // programs this process rendered before (the A1 mirror is byte-exact).
+    cat_read::reset_seq();
     let enabled = enabled_names();
     let mut changed = false;
     for (name, tf) in all() {

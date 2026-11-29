@@ -24,6 +24,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
+/// Restart the `__clN`/`__cnN` naming at 1 for the next program.
+///
+/// The counter is process-global, so a pipeline that applies the transform
+/// more than once before the text that is actually rendered (the fixtures
+/// harness renders its own pass AND a second parse through the CLI mirror)
+/// numbered the same two `cat` loops 5/6 in one path and 1/2 in the other —
+/// the mirror comparison is byte-for-byte, so the program's name choice has
+/// to be a pure function of the program. `transforms::apply` resets it once
+/// per application.
+pub fn reset_seq() {
+    SEQ.store(0, Ordering::Relaxed);
+}
+
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let mut changed = false;
     for st in stmts.iter_mut() {

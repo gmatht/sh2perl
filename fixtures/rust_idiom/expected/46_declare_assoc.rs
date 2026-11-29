@@ -74,6 +74,16 @@ fn __sh_v_put(name: &str, val: __ShVal) {
     });
 }
 
+fn __sh_v_i(name: &str) -> i64 {
+    match __sh_v_get(name) {
+        Some(v) => match v.val.int {
+            Some(n) => n,
+            None => v.val.text().trim().parse::<i64>().unwrap_or(0),
+        },
+        None => 0,
+    }
+}
+
 fn __sh_v_s(name: &str) -> String {
     match __sh_v_get(name) { Some(v) => v.val.text().into_owned(), None => String::new() }
 }
@@ -137,14 +147,14 @@ fn main() {
     __sh_v_m_set("map", "a", "V");
     println!("{}", __sh_v_m_get("map", "a"));
     println!("{}", (__sh_v_len("map")));
-    let mut n = "0".to_string();
+    __sh_v_set_s("n", "0");
     let __sh_items0: Vec<Word> = __sh_cat(&[__sh_v_m_keys("map")]);
     let mut __sh_i1: usize = 0;
     loop {
     if __sh_i1 >= __sh_items0.len() { break; }
         __sh_v_set_s("key", __sh_items0[__sh_i1].to_string());
-        n = __sh_add(n.trim().parse::<i64>().unwrap_or(0), { use std::convert::TryFrom as _; i64::try_from(__sh_v_s("key").chars().count()).unwrap_or(i64::MAX) }).to_string();
+        __sh_v_set_s("n", __sh_add(__sh_v_i("n"), { use std::convert::TryFrom as _; i64::try_from(__sh_v_s("key").chars().count()).unwrap_or(i64::MAX) }).to_string());
     __sh_i1 += 1;
     }
-    println!("keys={n}");
+    println!("keys={}", __sh_v_s("n"));
 }

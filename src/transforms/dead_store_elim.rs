@@ -115,6 +115,13 @@ fn has_dynamic_write(stmts: &[IrStmt]) -> bool {
                 if is_dynamic_write_call(func, args) {
                     return true;
                 }
+                // `${!name}` is a dynamic READ: it can read any variable the
+                // name happens to hold, so no store is provably never-read.
+                // (`super::copy_propagation` owns the predicate — the two
+                // transforms must refuse on exactly the same programs.)
+                if super::copy_propagation::is_indirect_read(func, args) {
+                    return true;
+                }
                 args.iter().any(walk_expr)
             }
             IrExpr::Array(items) => items.iter().any(walk_expr),

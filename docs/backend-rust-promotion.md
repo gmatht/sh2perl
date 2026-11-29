@@ -234,6 +234,13 @@ is not modelled by this backend, so no fixture asserts it.
 | `51_procsub_write` | `printf > >(cat)` and `printf > >(grep zzz)`: bytes reach the consumer, `$?` stays the producer's |
 | `52_procsub_compound` | `printf > >(while read …; done)`: the consumer is compound, so this is the DOCUMENTED temp-file fallback with one counted `bash -c` site; stdout/status still match bash |
 | `53_status_native` | a lone missing command and a lone non-executable file are 127/126, their pipeline forms are pipeline status 0 with `PIPESTATUS=(127 0)`/`(126 0)`, and the stderr is byte-identical to bash's `f.sh: line N: cmd: command not found` / `Permission denied` (`# stderr-exact:`) |
+| `55_indirect_expand` | `${!ref}` reads the name at run time: the read is a store read, and the program still matches bash |
+| `56_pipestatus` | every stage's `${PIPESTATUS[i]}` is observable, so no stage may lose its status write (`false \| true` is `1-0`, not `1-1`) |
+| `57_printf_v` | `printf -v NAME` writes TEXT into the store: an earlier literal is not folded and a numeric home is not assumed |
+| `58_capture_only_status` | a command substitution as the ONLY spawn still ships the status mapper it calls |
+| `59_nested_arg_clone` | a `.clone()` that is a FUNCTION ARGUMENT is a move: it must survive the pass that drops formatting-argument clones |
+| `60_dead_store_overwrite` | a store overwritten before any read is dead even when the binding is hoisted mid-program |
+| `61_fd_file_truncate` | `exec 3>f` opens (truncates) at exec time, twice over; `exec 3>&-` spawns nothing |
 | `54_status_signal` | a signal-killed stage is `128+signal` in PIPESTATUS (143 for SIGTERM), mid-chain signal and mid-chain missing command both leave the chain's status to the last stage — the missing one prints ONE bash diagnostic at its own line |
 | `28_promote_safe` | `name`, `n` are `let mut` bindings; no store call for either |
 | `23_promote_split` | `plain` (borrow) and `greeting` promote in the same program where `printf -v target` stays stored |
@@ -247,6 +254,96 @@ is not modelled by this backend, so no fixture asserts it.
 `PROMOTION_EXPECT` in `src/bin/rust_fixtures.rs` pins the positive and negative
 names per fixture, so a silent widening (a poison name becoming a `let`) or a
 silent narrowing (a safe name falling back) fails `--check` by name.
+
+## The differential fuzz net
+
+Sixty-one hand-written fixtures cannot show that the text-rewriting passes are
+safe: `drop_single_use_clones` decides whether to delete a `.clone()`
+by COUNTING the identifier in the surrounding line, `drop_true_nl_arg` decides
+an arity from the set of literals at call sites, `specialize_literal_printf`
+decides a format from a string. Each of those can only be trusted on shapes
+nobody thought to write down. `src/fuzz_net.rs` is the net that generates
+those shapes.
+
+```bash
+cargo run --bin rust_fixtures -- --fuzz            # the GATE, same code path
+cargo run --release --bin rust_fuzz                # the standalone binary
+cargo run --release --bin rust_fuzz -- --seed 7 --cases 120
+cargo run --release --bin rust_fuzz -- --regress   # committed regressions only
+cargo run --release --bin rust_fuzz -- --script case.sh --profile both
+cargo test --test fuzz_net                         # the same net, small corpus
+```
+
+`--fuzz` in the harness is thin wiring: it calls `fuzz_net::drive` with the
+defaults, so the gate and the CI test are one implementation.
+
+**What one case is.** A program is generated from a seeded LCG, rendered
+through the backend, and compiled TWICE — plain `rustc` (debug assertions and
+overflow checks on) and `rustc -O`. It is then executed three times: under
+`bash`, and under both builds, in fresh directories. stdout, stderr, the exit
+status AND the files left behind must all match; `--keep` leaves every
+artifact (`<tmp>/seed<N>/case<NNNN>/main.rs`) for inspection. Generated code
+that fails to compile, fails clippy (`-W clippy::pedantic -D warnings`, the
+same strictness as the fixture gate), panics, or writes different bytes is a
+failure — never a skip.
+
+**Knobs.** `--seed N` (one set; default is `DEFAULT_SEEDS`, eight sets),
+`--cases N` (programs per set, default 12 → 96 programs), `--profile
+debug|release|both`, `--keep`, `--script F` (replay one program the report
+printed), `--regress` (only the committed corpus). Every parameter is a
+function of the seed, so the same seed replays the same programs, byte for
+byte.
+
+**The grammar.** A typed prelude (`a=0`, `b="seed"`, `c=3`, `d="w"`,
+`sp="x y"`) plus 3–8 statements drawn from 55 arms: simple commands with
+literal args, quoting vs word splitting, parameter expansion
+(default/alternate, length, substring, strip, substitution, case ops),
+arithmetic (including i64 overflow/wrap and masked shifts), assignments and
+`$(( … ))` accumulator loops, `if`/`[` comparisons, `while read`, `case`,
+`for` over words, pipelines (native multi-stage, into a capture, `PIPESTATUS`
+reads), subshells and `(exit N); echo $?`, redirects (`>`, `>>`, `<`, group,
+`exec N>f` + `>&N`), globs, `printf` with literal and runtime formats,
+`local` shadowing across a call, a name written in a function body and read
+across the call boundary, `$?` after success/failure/`:`, `${!ref}`,
+`printf -v NAME`, and shapes that must stay in the store (poison names,
+borrowed-only reads). `SHAPES` names eleven of these; a DEFAULT run FAILS if
+any of them was never generated, so a generator edit that quietly loses a
+shape is red rather than silent. Seeded coverage counts are printed
+(`readonly_case=`, `overflow_case=`, `dead_case=`).
+
+**No diff is muted.** A failure writes the minimised program to
+`fixtures/rust_fuzz_regressions/seed<seed>_case<NNNN>_<cause>.sh` and REPLAYS
+it on every later run (and in `cargo test --test fuzz_net`); it stays
+committed and red until the render path is fixed. The corpus is currently
+twenty programs, and the bugs it found are fixtures of their own:
+
+| found by the net | fix | fixture |
+|---|---|---|
+| `${PIPESTATUS[i]}` read, but a stage's status write was dead (an in-process stage reported the chain's status: `1-1` for `false \| true`) | `prog_reads_pipestatus` gates the unread-status liveness | `56_pipestatus` |
+| `printf -v NAME` treated as a constant / as an integer home | `printf -v` poisons the name in the const, numeric-lift and copy-propagation analyses | `57_printf_v` |
+| a program whose ONLY spawn is a command substitution emitted `__sh_capture_rc` without `__sh_status` (E0425) | `helper_deps`: `capture_rc` depends on `status` | `58_capture_only_status` |
+| `println!("{}", f(b.clone()))` lost the clone, moving `b` into `f` (E0382) | `drop_single_use_clones` requires the clone to BE the formatting argument (paren depth 1) | `59_nested_arg_clone` |
+| `hn=3; echo hoist; hn=3; while …` — the hoisted binding's first store was dead (`unused_assignments`) | `drop_dead_local_stores` rule 1b: an unconditional same-indent overwrite that reads nothing makes the earlier store dead | `60_dead_store_overwrite` |
+| `exec 3>f` twice appended instead of truncating | `redirect_render` opens (`File::create`) at exec time for fd>2 file targets | `61_fd_file_truncate` |
+| `${!ref}` indirect read (earlier pass) | renderer arms + `copy_propagation::is_indirect_read` | `55_indirect_expand` |
+| `__sh_print_words` arity: a nested call was invisible to the uniformity scan, so `drop_constant_nl_arg` dropped the parameter under a `, false` call (E0061) | the scan collects NESTED calls and the strip recurses | `58_capture_only_status` (its capture prints through a print word) |
+| `exec 3>&-` (redirects only) shelled out to `bash -c ""` | the `exec` arm stores status 0 and spawns nothing | `61_fd_file_truncate` |
+
+**Does the net bite?** Two injections were run and reverted, not shipped:
+making `drop_single_use_clones`'s nested-argument test unconditional put
+`seed6_case0000_rustc-error-e0382-borrow-of-moved-value-b` back to E0382
+(`failed=1`, exit 1); making `__sh_add` subtract produced `seed 2 case 0000
+DIVERGED (debug)` on a freshly GENERATED program, `matched=9 diverged=3`,
+exit 1, with the program text printed — the report is `--seed 2 --cases 12`
+away from reproducing.
+
+**Deliberate narrowings** (both in `generate`, both asserted): no unquoted `!`
+inside a word, because the front end splits `echo a!b` into two words (a
+front-end defect, not the backend's); and `cat FILE` only reads a file this
+program wrote with a terminating newline, because the `cat` → `ForEachLine`
+lowering prints one newline per line and an unterminated last line is a known
+gap (see below). Neither is a silenced diff: nothing in the grammar is
+generated, compared and then excused.
 
 ## Known gaps (found by this slice, not fixed by it)
 
@@ -263,7 +360,12 @@ by a committed fixture, which is why they are written down here instead.
    and the transform's temp-file materialization renders as before. It is a
    counted fallback (the fixture fails by name if it ships a shell), not a
    silent route; `52_procsub_compound` exercises it and pins the count at 3.
-3. **`__sh_print_words` arity** is now uniform: `drop_true_nl_arg` only fires
+3. **`cat FILE` on a file whose last line has no newline** prints one newline
+   per line, so `printf x > f; cat f` emits `x\n` where bash emits `x`. The
+   fuzz grammar writes every file it reads with a newline on purpose (that
+   narrowing is asserted in `generate`); the lowering, not the fixture, is
+   where the fix belongs.
+4. **`__sh_print_words` arity** is now uniform: `drop_true_nl_arg` only fires
    when EVERY call site has the two-argument shape with a literal `true`, and
    `48_echo_mixed` exercises plain `echo`, `echo -n` and captures in the same
    program, so a disagreement fails `--check` instead of hiding behind the
@@ -273,6 +375,7 @@ by a committed fixture, which is why they are written down here instead.
 
 ```
 cargo run --bin rust_fixtures -- --check   # behaviour + promotion pins + drift
+cargo run --bin rust_fixtures -- --fuzz    # 96 generated programs, bash vs Rust
 cargo run --bin rust_fixtures -- --score   # idiomatic counts, per family
 cargo test --lib promotion_poison_tests    # one case per poison category
 cargo test --lib rust_backend::            # emitter tests

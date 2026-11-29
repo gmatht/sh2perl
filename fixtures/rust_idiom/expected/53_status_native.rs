@@ -255,6 +255,7 @@ fn main() {
         let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File::create("noexec.sh").or_else(|_| std::fs::File::open("/dev/null")).ok());
         __sh_print_words(&[&["#!/bin/sh\necho hi\n"]], false);
+        __SH_RC.store(0, Ordering::SeqCst);
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __oldout);
     }
     __SH_RC.store(__sh_run_argv(&["nosuch_xyz".into()], 9), Ordering::SeqCst);

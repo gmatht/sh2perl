@@ -27,10 +27,12 @@
 //! configuration error rather than a green run), as is a default run that
 //! never generated one of [`SHAPES`].
 //!
-//! The default run is the GATE: four seeded programs sets, bounded so a full
-//! check fits in a couple of minutes (each program costs two `rustc` builds,
-//! two clippy runs and three executions). `--seed` selects one seed and
-//! `--cases` widens it; neither changes what a failure means.
+//! The default run is the GATE: eight seeded program sets of twelve, 96
+//! programs in all, bounded so a full check fits in a few minutes (each
+//! program costs two `rustc` builds, two clippy runs and three executions).
+//! `--seed` selects one seed and `--cases` widens it; neither changes what a
+//! failure means. The seeds are [`DEFAULT_SEEDS`]; widening the net is
+//! `--cases` (and `--seed` for one set on its own).
 //!
 //! ## What it proves
 //!
@@ -103,8 +105,25 @@
 //! `\u{1}SH2GLOB\u{1}` sentinel; `${unset:+alt}` and `${empty:+alt}` are the
 //! empty string while `${set:+alt}` is the alternate; `exec 3>f` followed by
 //! `>&3` writes the file; `while read -r l < f` and `(exit 3); echo $?`
-//! compile and match bash. [`SHAPES`] names the six, and a DEFAULT run FAILS
-//! loudly when any of them was never generated — silence is not success.
+//! compile and match bash; `${!ref}`, `printf -v` and `${PIPESTATUS[i]}` are
+//! generated and compared. [`SHAPES`] names the eleven, and a DEFAULT run
+//! FAILS loudly when any of them was never generated — silence is not
+//! success.
+//!
+//! ## What the grammar deliberately does NOT generate
+//!
+//! Two narrowings, both asserted rather than remembered (`generate`'s
+//! `assert_no_bare_bang`, and the `cat FILE` rule below):
+//!
+//!   * no unquoted `!` inside a word. The FRONT END splits it — `echo a!b`
+//!     reaches the renderer as the two words `a` and `!b`, which bash never
+//!     produces — so a generated program would report a front-end divergence
+//!     as a backend one. `!` inside quotes (`printf '%s!'`) and inside
+//!     `${!name}` is generated and compared.
+//!   * `cat FILE` only ever reads a file this program wrote, and always one
+//!     that ends in a newline: the `cat` → `ForEachLine` lowering prints a
+//!     newline per line, so an unterminated last line is not the backend's
+//!     to judge (`printf x > f; cat f` is documented in the promotion doc).
 //!
 //! ## Summary line
 //!
@@ -182,11 +201,25 @@ fn printf_stmt(rng: &mut Rng) -> String {
 }
 
 /// One random program: the typed prelude plus 3..8 statements.
+///
+/// The grammar is the backend's SUPPORTED surface, and it is narrowed on
+/// purpose in exactly two places. Both narrowings are asserted, so widening
+/// the grammar without fixing them fails loudly instead of going quiet:
+///
+///   * no `!` anywhere in the program text. The front end splits an unquoted
+///     word at `!` (`echo a!b` reaches the renderer as the two words `a` and
+///     `!b`, which bash never does); until that is fixed upstream the
+///     generator keeps `!` out of every literal, and the assert below is
+///     what documents it.
+///   * `cat FILE` only ever reads a file this program wrote with `echo`/
+///     `printf '\n'`, i.e. one that ENDS in a newline. The cat→ForEachLine
+///     lowering prints a newline per line, so a file whose last line is
+///     unterminated (`printf x > f; cat f`) is not this net's to judge.
 fn generate(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(50) {
+        match rng.below(55) {
             // `local` shadow + restore: the caller's value must survive the call.
             // NOT named `lf`: arm 14 guards on `f() {` and `lf() {` contains it.
             45 => {
@@ -496,12 +529,100 @@ fn generate(rng: &mut Rng) -> String {
             },
             // `&&` / `||` on a builtin TEST: a condition, not a command status
             44 => s.push_str("test -n q && echo yes\ntest -z q || echo noz\n"),
+            // `${!ref}` INDIRECT READ: the name comes from another variable,
+            // so the renderer must NOT lift `b` into a plain binding it hands
+            // to a nested store read, and no pass may fold the result.
+            50 => {
+                if !s.contains("ind=${!ref}") {
+                    s.push_str("ref=b\n");
+                }
+                s.push_str("echo \"ind=${!ref}\"\n");
+            }
+            // `printf -v NAME`: the builtin writes NAME BY WORD into the
+            // store. A literal `pv` written just before must not be folded
+            // into the read, and the name must not be typed numeric (the
+            // stored value is the format's text, not a parsed integer).
+            51 => {
+                if !s.contains("printf -v pv") {
+                    s.push_str("pv=1\nprintf -v pv '%s' \"$b\"\n");
+                }
+                s.push_str("echo \"pv=$pv\"\n");
+            }
+            // `${PIPESTATUS[i]}` reads EVERY stage's status, so a stage's
+            // status write is observable even when it runs in process:
+            // `false | true` must leave 1 and 0 (an in-process stage that
+            // dropped its `store(0)` used to report the chain's status).
+            52 => {
+                s.push_str(
+                    "false | true\necho \"ps=${PIPESTATUS[0]}-${PIPESTATUS[1]}\"\n",
+                );
+                s.push_str(
+                    "printf 'a\\nb\\n' | wc -l\necho \"ps2=${PIPESTATUS[0]}-${PIPESTATUS[1]}\"\n",
+                );
+            }
+            // The SAME IDENTIFIER in a clonable-looking position and inside a
+            // literal that SPELLS its name: `drop_single_use_clones` counts
+            // identifiers in emitted text, so a wrong count here shows up as
+            // an output mismatch (`value=seed` / the wrong value printed).
+            53 => {
+                s.push_str("v=\"$b\"\necho \"value=$v\"\n");
+                s.push_str("echo \"$v quiet\"\necho \"$v\"\n");
+            }
+            // A HOISTED LOOP COUNTER whose first literal store is dead: the
+            // binding is declared once and the initializer is overwritten
+            // before any read, so the emitter must drop that store (and the
+            // program must still count down the same way).
+            54 => {
+                s.push_str(
+                    "hn=3\necho hoist\nhn=3\nwhile [ \"$hn\" -gt 0 ]; do hn=$((hn - 1)); echo \"hn=$hn\"; done\necho \"hn=$hn\"\n",
+                );
+            }
             // an arithmetic word inside a printed expansion
             _ => s.push_str("echo \"n=$((c + 1))\"\n"),
         }
     }
     s.push_str("echo \"end $a $b $c\"\n");
+    // The documented narrowing, made a hard assertion (see this function's
+    // comment): `!` is allowed only where the front end keeps it — inside a
+    // quoted word (`printf '%s!' "$b"`) or inside an indirect reference
+    // (`${!ref}`). An unquoted `!` glued into a word is the shape the front
+    // end splits (`echo a!b` → the words `a` and `!b`), and the net must not
+    // try to judge it.
+    assert_no_bare_bang(&s);
     s
+}
+
+/// Reject an unquoted `!` that is not part of `${!name}` — see `generate`.
+fn assert_no_bare_bang(prog: &str) {
+    let chars: Vec<char> = prog.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                if q == '"' && c == '\\' {
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                } else if c == '!' {
+                    let indirect =
+                        i >= 2 && chars[i - 1] == '{' && chars[i - 2] == '$';
+                    assert!(
+                        indirect,
+                        "unquoted `!` in a word — the front end splits `a!b` into `a` and `!b`; \
+                         quote it or narrow the arm (program: {prog:?})"
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// `i64::MIN` built at RUN time (a literal would be const-folded into the
@@ -1104,6 +1225,10 @@ fn show(case: &str, src: &str, outcome: &Outcome) {
 /// a failure means.
 const DEFAULT_SEEDS: [u64; 8] = [1, 2, 3, 4, 6, 7, 8, 9];
 
+/// Programs generated per seed when `--cases` is not given. Small enough that
+/// the whole default gate (8 seeds × this) fits in a normal check run.
+pub const DEFAULT_CASES: u64 = 12;
+
 /// How many statements the minimiser may try to delete before it stops.
 const MINIMISE_ATTEMPTS: usize = 16;
 
@@ -1148,15 +1273,20 @@ impl Tally {
 /// How many generated programs carried a surface whose silent disappearance
 /// would otherwise be invisible (a generator change that stops covering the
 /// overflow or dead-store class shows up here).
-/// The six shapes this net exists to prove. Every one must be GENERATED in a
+/// The shapes this net exists to prove. Every one must be GENERATED in a
 /// default run — a quiet generator is a failed gate, not a green one.
-const SHAPES: [(&str, &str); 6] = [
+const SHAPES: [(&str, &str); 11] = [
     ("local restore", "local "),
     ("exec N>f + >&N", "exec 3>"),
     ("(exit N); echo $?", "(exit "),
     ("${x:+alt}", ":+alt"),
     ("while read -r pipe", "| while read -r"),
     ("printf glob arg", "*y*"),
+    ("${!ref} indirect read", "ind=${!ref}"),
+    ("printf -v NAME", "printf -v pv"),
+    ("${PIPESTATUS[i]} read", "ps=${PIPESTATUS[0]}"),
+    ("literal spells the ident", "value=$v"),
+    ("hoisted counter dead init", "echo hoist"),
 ];
 
 #[derive(Default)]
@@ -1165,7 +1295,7 @@ struct Coverage {
     overflow_case: u64,
     dead_case: u64,
     /// Per-shape generation counts, index-aligned with [`SHAPES`].
-    shapes: [u64; 6],
+    shapes: [u64; 11],
 }
 
 impl Coverage {
@@ -1200,7 +1330,7 @@ impl Coverage {
 /// this same code, so a human and CI invoke one implementation.
 pub fn cli() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut cases = 12u64;
+    let mut cases = DEFAULT_CASES;
     let mut seed: Option<u64> = None;
     let mut keep = false;
     let mut script: Option<PathBuf> = None;
@@ -1258,6 +1388,50 @@ pub fn cli() {
         }
     }
 
+    let code = drive(Run { cases, seed, keep, script, regress, profiles });
+    std::process::exit(code);
+}
+
+/// One configuration of the differential net.
+///
+/// `cli()` builds this from the `rust_fuzz` arguments and the fixtures
+/// harness's `--fuzz` builds it directly, so a gate run and a harness run are
+/// the SAME generator, comparison and regression landing — never a second
+/// implementation that can drift.
+#[derive(Clone, Debug)]
+pub struct Run {
+    /// Programs per seed.
+    pub cases: u64,
+    /// One seed, or `None` for every seed in [`DEFAULT_SEEDS`].
+    pub seed: Option<u64>,
+    /// Keep each case's generated source on disk (the default cleans up
+    /// matching cases; failures are always kept).
+    pub keep: bool,
+    /// Replay ONE program instead of generating (the reproducer path).
+    pub script: Option<PathBuf>,
+    /// Run only the committed regressions.
+    pub regress: bool,
+    /// Which builds of the generated program to compare (`debug`, `release`).
+    pub profiles: Vec<&'static str>,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self {
+            cases: DEFAULT_CASES,
+            seed: None,
+            keep: false,
+            script: None,
+            regress: false,
+            profiles: vec!["debug", "release"],
+        }
+    }
+}
+
+/// Drive one run. Returns the process exit code (0 = every generated program
+/// matched bash and every coverage assertion held).
+pub fn drive(opts: Run) -> i32 {
+    let Run { cases, seed, keep, script, regress, profiles } = opts;
     let seeds: Vec<u64> = match seed {
         Some(s) => vec![s],
         None => DEFAULT_SEEDS.to_vec(),
@@ -1281,10 +1455,10 @@ pub fn cli() {
                 "rust_fuzz: a COMMITTED regression fixture no longer matches bash (see above); \
                  it stays committed, and the net stays red until it passes"
             );
-            std::process::exit(1);
+            return 1;
         }
         if regress {
-            return;
+            return 0;
         }
     }
 
@@ -1306,9 +1480,9 @@ pub fn cli() {
             if let Some(small) = minimise(&src, &dir.join("min"), &profiles, MINIMISE_ATTEMPTS) {
                 println!("--- minimised program (still fails) ---\n{small}");
             }
-            std::process::exit(1);
+            return 1;
         }
-        return;
+        return 0;
     }
 
     let mut total = Tally::default();
@@ -1403,7 +1577,7 @@ pub fn cli() {
                 "rust_fuzz: COVERAGE FAILURE — never generated in a default run: {}",
                 missing.join(", ")
             );
-            std::process::exit(1);
+            return 1;
         }
     }
     // No silent skips: every generated program must have been executed.
@@ -1413,9 +1587,10 @@ pub fn cli() {
             "rust_fuzz: SKIPPED PROGRAMS — generated {generated}, executed {}",
             total.executed
         );
-        std::process::exit(1);
+        return 1;
     }
     if total.failed() > 0 {
-        std::process::exit(1);
+        return 1;
     }
+    0
 }

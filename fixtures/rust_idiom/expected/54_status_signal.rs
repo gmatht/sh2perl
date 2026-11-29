@@ -231,6 +231,7 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     __SH_RC.store(__sh_pipe::<Word>(&[vec!["sh".into(), "-c".into(), "kill -TERM $$".into()].as_slice(), vec!["cat".into()].as_slice()], None, None, 6), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("sig rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]]);
+    __SH_RC.store(0, Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf1: Vec<u8> = Vec::new();
     {
@@ -245,6 +246,7 @@ fn main() {
 }
     __SH_RC.store(__sh_pipe::<Word>(&[vec!["sh".into(), "-c".into(), "kill -TERM $$".into()].as_slice(), vec!["cat".into()].as_slice()], Some(&__sh_pbuf1), None, 8), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("mid-sig rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]]);
+    __SH_RC.store(0, Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf3: Vec<u8> = Vec::new();
     {

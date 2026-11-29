@@ -522,7 +522,14 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// program the count did not rise, no call site gained an allocation, and
 /// `ltos` stayed at 7 because the three bash diagnostic wordings are borrowed
 /// `Cow` constants (`"command not found".into()`), not `"…".to_string()`.
-const TOS_MAX: usize = 117;
+/// 117 -> 126 when the seven fixtures the fuzz net found joined the corpus
+/// (55–61: indirect expansion, PIPESTATUS liveness, `printf -v`, a
+/// capture-only spawn, a clone in a function argument, a dead store, and
+/// `exec N>f` truncation). Nine of the thirteen new call sites are the store
+/// path each store-bound fixture already paid (`__sh_v_set_s`/`__sh_v_s`);
+/// the rest are the status mapper's text for PIPESTATUS. No existing fixture
+/// gained one: per program the count is unchanged.
+const TOS_MAX: usize = 126;
 
 /// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
 /// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
@@ -569,7 +576,15 @@ const STATICS_MAX: usize = 6;
 /// `__SH_PIPESTATUS` declaration that has always been emitted, not a new
 /// shape: per-program maximum is still 6, and `22_vars_store` LOST the
 /// `__sh_wq`-era static it used to drag in with the store read.
-const STATICS_TOTAL: usize = 137;
+///
+/// 137 -> 154 when the seven fuzz-found fixtures landed (55–61). Two of them
+/// are store programs (`55_indirect_expand`, `57_printf_v`, 7 and 6 statics —
+/// the indirect read and the `printf -v` write both keep their names in the
+/// store) and two carry the status cell plus a pipeline table
+/// (`56_pipestatus` 4, `61_fd_file_truncate` 4); 58/59/60 need none. Per
+/// program the maximum did NOT move (still 6), which is the check that this
+/// is corpus growth rather than a new per-program fan-out.
+const STATICS_TOTAL: usize = 154;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -1332,8 +1347,13 @@ fn print_drift(name: &str, harness: &str, real: &str) {
 /// snapshot. No existing program gained a clone — the status mapper itself
 /// allocates nothing (its diagnostics are borrowed `Cow` wordings and
 /// `PIPESTATUS` is read in place).
+///
+/// 14 -> 15 when `56_pipestatus` joined: it runs a real pipeline, so it carries
+/// `__sh_pipe` and that helper's one `stdin_path` snapshot. No existing
+/// program gained a clone — the `${PIPESTATUS[i]}` read itself allocates
+/// nothing.
 const SCORE_BASELINE: &[(&str, usize)] = &[
-    ("clone-call", 14),
+    ("clone-call", 15),
     ("allow-non-upper-case-globals", 0),
     ("literal-to-string", 7),
     ("clippy::too_many_lines", 3),
@@ -1564,6 +1584,43 @@ fn main() {
         };
         let failures = idiom_gate(&files, &scratch, &shir);
         std::process::exit(if failures == 0 { 0 } else { 1 });
+    }
+    // `--fuzz`: the differential net. The generator, the bash-vs-Rust
+    // comparison and the regression landing all live in `fuzz_net` (the same
+    // code `rust_fuzz` and `tests/fuzz_net.rs` drive), so this mode is a thin
+    // front end and cannot drift into a second implementation. `--seed N` and
+    // `--count N` are the only knobs; with neither, the net runs its documented
+    // default seeds at `DEFAULT_CASES` programs each — reproducible, and a
+    // failure always names the seed that replays it.
+    if std::env::args().any(|a| a == "--fuzz") {
+        let num_arg = |flag: &str| -> Option<u64> {
+            let args: Vec<String> = std::env::args().collect();
+            let i = args.iter().position(|a| a == flag)?;
+            let raw = args.get(i + 1)?;
+            let parsed = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16)
+            } else {
+                raw.parse::<u64>()
+            };
+            match parsed {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    println!("fuzz: `{flag} {raw}` is not a number");
+                    std::process::exit(2);
+                }
+            }
+        };
+        let cases = num_arg("--count").unwrap_or(debashl::fuzz_net::DEFAULT_CASES);
+        if cases == 0 {
+            println!("fuzz: `--count 0` would compare nothing — the net refuses to pass empty");
+            std::process::exit(2);
+        }
+        let opts = debashl::fuzz_net::Run {
+            cases,
+            seed: num_arg("--seed"),
+            ..Default::default()
+        };
+        std::process::exit(debashl::fuzz_net::drive(opts));
     }
     println!(
         "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",

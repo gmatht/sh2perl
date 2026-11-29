@@ -52,6 +52,29 @@ enum Def {
     Literal(IrExpr),
 }
 
+/// Is this call an INDIRECT variable read — `${!name}`?
+///
+/// The name read is chosen at RUN time (whatever `name` holds), so no
+/// variable in the program is provably literal and no store is provably
+/// dead. The A1 keeps the front end's raw name with its `!` prefix
+/// (`param("", "!name")`) rather than lowering the indirection; the shell's
+/// key-LIST forms (`${!prefix@}`, `${!prefix*}`, `${!arr[@]}`) are array
+/// evidence and do not route through this predicate (they carry `@`, `*` or
+/// an index, and the renderer's array collector takes them).
+///
+/// Shared by the two consumer transforms (copy-propagation folds a literal
+/// read, dead-store-elim drops a never-read store) — both are unsound the
+/// moment any read is dynamic, and `dead_store_elim` imports this one so
+/// the predicate cannot drift.
+pub(crate) fn is_indirect_read(func: &str, args: &[IrExpr]) -> bool {
+    func == "param"
+        && matches!(
+            args.get(1),
+            Some(IrExpr::Str(n, _)) if n.strip_prefix('!').map(|r| !r.is_empty()).unwrap_or(false)
+        )
+}
+
+/// The CODE of a command name
 /// Apply the transform. Returns whether anything changed.
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     // single-def table: var → its single def (if qualifies)
@@ -539,6 +562,29 @@ fn classify_builtin_writes(
         }
         return;
     }
+    if cname == "printf" {
+        // `printf -v NAME fmt …` WRITES by word, not as a statement target.
+        // Missing it folded a later `$NAME` back to an earlier literal
+        // (`pv=1; printf -v pv '%s' "$b"; echo "pv=$pv"` printed `pv=1`
+        // while the `printf -v` really did store `seed`). Count it as a
+        // second, NON-literal write of NAME, which is what disqualifies the
+        // fold.
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if matches!(a, IrExpr::Str(s, _) if s == "-v") {
+                if let Some(IrExpr::Str(name, _)) = it.next() {
+                    if !name.is_empty() {
+                        // the value is the `-v` word itself and `top` is
+                        // false: a write that is neither top-level nor a
+                        // literal, so it can only ever DISQUALIFY a fold
+                        site(counts, values, name, a, false);
+                    }
+                }
+                break;
+            }
+        }
+        return;
+    }
     if cname == "let" {
         for a in args {
             if let IrExpr::Str(s, _) = a {
@@ -620,6 +666,14 @@ fn count_expr_assigns(
             }
         }
         IrExpr::Call { func, args, .. } => {
+            if is_indirect_read(func, args) {
+                // `${!name}`: which variable is read is decided at run time,
+                // so a "single-def literal" verdict is not a value the read
+                // must observe — folding it in would leave the store copy
+                // behind (or, worse, drop it) and the indirect read empty.
+                // Same REFUSE as eval/source: bail the whole fold.
+                *dynamic = true;
+            }
             if matches!(func.as_str(), "setVar" | "setArray" | "setArrayAppend" | "assign") {
                 if let Some(IrExpr::Str(n, _)) = args.first() {
                     site(counts, values, n, &IrExpr::Bool(false), false);

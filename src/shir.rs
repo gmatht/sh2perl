@@ -339,6 +339,81 @@ pub fn prog_observes_exit_status(prog: &IrProgram) -> bool {
     stmts(&prog.stmts) || prog.subs.iter().any(|s| stmts(&s.body))
 }
 
+/// Does the program read `${PIPESTATUS[…]}` — the PER-STAGE statuses of the
+/// last pipeline?
+///
+/// A `PIPESTATUS` read observes more than `$?`: it observes every stage's
+/// status, including the stages whose status write the lastExit liveness
+/// would otherwise call dead. That is why this predicate feeds
+/// [`compute_lastexit_deadness`]: with a `PIPESTATUS` read in the program, no
+/// status write is droppable (`false | true; echo "${PIPESTATUS[1]}"` must
+/// print 0 — the `true` stage's own `__SH_RC.store(0)` is the only thing that
+/// can say so). Over-approximated: any mention of the name counts, and a
+/// spurious hit only keeps a write live.
+pub fn prog_reads_pipestatus(prog: &IrProgram) -> bool {
+    fn strs(v: &[IrStmt]) -> bool {
+        v.iter().any(stmt)
+    }
+    fn saw(s: &str) -> bool {
+        s.contains("PIPESTATUS")
+    }
+    fn expr(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Str(s, _) | IrExpr::Var(s, _) | IrExpr::Ident(s) => saw(s),
+            IrExpr::Call { args, .. } => args.iter().any(expr),
+            IrExpr::Array(items) => items.iter().any(expr),
+            IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
+                InterpPart::Lit(s) => saw(s),
+                InterpPart::Expr(e) => expr(e),
+            }),
+            IrExpr::Capture { expr: inner, .. } => expr(inner),
+            IrExpr::BinOp { lhs, rhs, .. } => expr(lhs) || expr(rhs),
+            IrExpr::Ternary { cond, then, else_ } => expr(cond) || expr(then) || expr(else_),
+            IrExpr::DefinedOr { expr: a, default } => expr(a) || expr(default),
+            IrExpr::Arrow(body) | IrExpr::Lambda { body, .. } => strs(body),
+            IrExpr::Index { var, key } => saw(var) || expr(key),
+            IrExpr::MethodCall { obj, args, .. } => expr(obj) || args.iter().any(expr),
+            _ => false,
+        }
+    }
+    fn stmt(s: &IrStmt) -> bool {
+        match s {
+            IrStmt::Assign { targets, expr: e, .. } => {
+                targets.iter().any(|t| saw(&t.var)) || expr(e)
+            }
+            IrStmt::Declare { init, .. } => init.as_ref().map(expr).unwrap_or(false),
+            IrStmt::Expr(e) => expr(e),
+            IrStmt::Exec { cmd, args, .. } => expr(cmd) || args.iter().any(expr),
+            IrStmt::Output { value, .. } => expr(value),
+            IrStmt::WriteFile { path, content, .. } => expr(path) || expr(content),
+            IrStmt::If { cond, then, elsifs, else_ } => {
+                expr(cond)
+                    || strs(then)
+                    || elsifs.iter().any(|(c, b)| expr(c) || strs(b))
+                    || strs(else_)
+            }
+            IrStmt::While { cond, body, .. } | IrStmt::DoWhile { cond, body, .. } => {
+                expr(cond) || strs(body)
+            }
+            IrStmt::For { iter, body, .. } => expr(iter) || strs(body),
+            IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => strs(b),
+            IrStmt::Redirect { inner, redirects } => {
+                strs(inner)
+                    || redirects.iter().any(|r| match r {
+                        IrRedirect { target, .. } => expr(target),
+                    })
+            }
+            IrStmt::Function { body, named_blocks, .. } => {
+                strs(body) || named_blocks.iter().any(|(_, b)| strs(b))
+            }
+            IrStmt::Pipeline { stages, .. } => stages.iter().any(|s| strs(s)),
+            IrStmt::Return(e) | IrStmt::Exit(e) => e.as_ref().map(expr).unwrap_or(false),
+            _ => false,
+        }
+    }
+    strs(&prog.stmts) || prog.subs.iter().any(|s| strs(&s.body))
+}
+
 /// The register-elision verdict every backend can use: the source
 /// language has no `$?` AND the program never lowers a status read, so
 /// no emitted status variable can ever be observed.
@@ -1123,6 +1198,14 @@ static LASTEXIT_UNREAD: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 /// `prog` it then renders.
 pub fn install_unread_status_writes(prog: &IrProgram, errexit: bool) {
     if errexit {
+        *LASTEXIT_UNREAD.lock().unwrap() = Some(HashSet::new());
+        return;
+    }
+    if prog_reads_pipestatus(prog) {
+        // A `${PIPESTATUS[…]}` read observes EVERY pipeline stage's status
+        // (`false | true` must leave 1 and 0), so no statement's status
+        // write is droppable — the same conservative verdict the lastExit
+        // liveness takes.
         *LASTEXIT_UNREAD.lock().unwrap() = Some(HashSet::new());
         return;
     }
@@ -3014,6 +3097,14 @@ fn compute_lastexit_deadness(prog: &IrProgram, errexit: bool) -> HashMap<usize, 
         mark_lastexit_dead(&prog.stmts, &live, &mut dead);
         *TEST_COND_DEAD.lock().unwrap() = Some(all_statements(prog));
         *LOOP_STATUS_DEAD.lock().unwrap() = Some(all_statements(prog));
+        return dead;
+    }
+    if prog_reads_pipestatus(prog) {
+        // A `${PIPESTATUS[…]}` read observes EVERY stage's status, so no
+        // stage status write is droppable (`false | true` must record 1 and
+        // 0, not 1 and 1). Keep the test-condition verdicts live too: the
+        // same walk feeds them.
+        *TEST_COND_DEAD.lock().unwrap() = Some(HashMap::new());
         return dead;
     }
     let mut live: HashSet<usize> = HashSet::new();
@@ -8217,6 +8308,21 @@ use std::collections::{HashMap, HashSet};
             builtin_names(rest, &mut names);
             for n in names {
                 acc.runtime_written.insert(n);
+            }
+            return;
+        }
+        if cname == "printf" {
+            // `printf -v NAME …` writes NAME BY WORD: the store owns it, so
+            // no literal written before it is the variable's value
+            // (`pv=1; printf -v pv '%s' "$b"` prints `seed`, not `1`).
+            let mut it = rest.iter();
+            while let Some(w) = it.next() {
+                if matches!(w, IrExpr::Str(sv, _) if sv == "-v") {
+                    if let Some(IrExpr::Str(n, _)) = it.next() {
+                        acc.runtime_written.insert(n.clone());
+                    }
+                    return;
+                }
             }
             return;
         }
@@ -23966,6 +24072,25 @@ pub(crate) fn numeric_lift_vars(prog: &IrProgram) -> HashSet<String> {
                     // `builtin` is the sync-builtin-dispatch callee (M8) —
                     // same write-builtin semantics as exec-lowered builtins
                     if let Some(IrExpr::Str(cname, _)) = args.first() {
+                        // `printf -v NAME …` writes NAME by word. A lifted
+                        // native binding would never see that write, and a
+                        // NUMERIC binding would have to parse the value:
+                        // `pv=1; printf -v pv '%s' "$b"; echo "$pv"` must
+                        // print bash's text, so the name stays store-bound
+                        // text.
+                        if cname == "printf" {
+                            if let Some(IrExpr::Array(items)) = args.get(1) {
+                                let mut it = items.iter();
+                                while let Some(w) = it.next() {
+                                    if matches!(w, IrExpr::Str(sv, _) if sv == "-v") {
+                                        if let Some(IrExpr::Str(n, _)) = it.next() {
+                                            excluded.insert(n.clone());
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         if matches!(
                             cname.as_str(),
                             "read"

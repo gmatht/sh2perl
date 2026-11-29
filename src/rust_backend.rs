@@ -2077,9 +2077,90 @@ fn golf_rust(text: &str) -> String {
 /// A helper is "called" when its name appears on a line OTHER than its
 /// own signature line. Comments mentioning the name don't count, so the
 /// definition's doc/comments are ignored.
+/// The variable name behind an INDIRECT read: `${!ref}` reaches the renderer
+/// as a `!`-prefixed name (the front end keeps the `!` and does not lower the
+/// indirection), so `!ref` means "the value of the variable whose name is in
+/// `ref`". Only a plain identifier qualifies — `${!prefix*}` / `${!arr[@]}`
+/// are key LISTS and take the array paths.
+fn indirect_inner(name: &str) -> Option<&str> {
+    let inner = name.strip_prefix('!')?;
+    let mut cs = inner.chars();
+    let first = cs.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !cs.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(inner)
+}
+
+/// The CODE of an emitted line: a string literal's body is blanked out, and
+/// an INLINE FORMAT CAPTURE (`println!("n={n}")`) survives, because that IS
+/// a read of `n` — the spelling happens to sit inside the literal.
+///
+/// Every textual decision in this renderer (dead stores, single-use clones)
+/// counts identifier occurrences, and a literal is DATA: the escape `\n` in
+/// `print_words(&["one-two\n"])` is not a mention of a variable named `n`,
+/// and `echo "the n value"` is not a read of one. Counting them kept dead
+/// stores alive, which rustc then rejected as `unused_assignments` under
+/// `-D warnings` (fuzz case: a hoisted loop counter whose seed was written
+/// before it was ever read).
+fn code_only(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut it = line.chars().peekable();
+    let mut prev = '\0';
+    while let Some(c) = it.next() {
+        // `'"'` is a CHAR literal, not the start of a string
+        if c != '"' || prev == '\'' {
+            out.push(c);
+            prev = c;
+            continue;
+        }
+        // opening quote: keep the boundary so `x"…"` stays one token
+        out.push(' ');
+        while let Some(d) = it.next() {
+            match d {
+                '\\' => {
+                    // an escape sequence is never an identifier
+                    it.next();
+                    out.push(' ');
+                }
+                '"' => break,
+                '{' => {
+                    let mut spec = String::new();
+                    for e in it.by_ref() {
+                        if e == '}' {
+                            break;
+                        }
+                        spec.push(e);
+                    }
+                    let name: String = spec
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    // `{name}` / `{name:spec}` capture a binding; `{}` and
+                    // `{0}` are positional and name nothing
+                    if !name.is_empty() && !spec.starts_with(|c: char| c.is_ascii_digit()) {
+                        out.push(' ');
+                        out.push_str(&name);
+                        out.push(' ');
+                    }
+                }
+                _ => out.push(' '),
+            }
+        }
+        out.push(' ');
+        prev = '"';
+    }
+    out
+}
+
 /// Is `name` mentioned in `line` as a whole identifier (`__sh_q` does not
-/// match inside `__sh_q_printf`)?
+/// match inside `__sh_q_printf`), in CODE rather than inside a literal?
 fn mentions_ident(line: &str, name: &str) -> bool {
+    let code = code_only(line);
+    let line = code.as_str();
     let mut from = 0usize;
     while let Some(k) = line[from..].find(name) {
         let at = from + k;
@@ -3876,6 +3957,26 @@ fn word_slice_pass(t: &str) -> String {
 /// reaches every producer of a word (interpolation, printf arguments, the
 /// word-vector groups), so the simplification lives in one textual pass
 /// rather than in each of them. An argument that already ends in
+/// Does this rendered expression already produce an OWNED `String`? A
+/// `.to_string()` on one is a clone of a fresh buffer (`clippy::
+/// redundant_clone` in the emitted program), so the two `format!("{}", x)` →
+/// `x.to_string()` rewrites ask this first and hand over the value instead.
+fn expr_owns_string(e: &str) -> bool {
+    let t = e.trim();
+    let t = if t.starts_with('(') && scan_matching(t, 0) == Some(t.len() - 1) {
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    };
+    t.starts_with("format!(")
+        || t.starts_with("String::from(")
+        || t.starts_with("String::new(")
+        || t.starts_with("__sh_cat(")
+        || t.starts_with("__sh_v_s(")
+        || t.ends_with(".to_string()")
+        || t.ends_with(".into_owned()")
+}
+
 /// `.to_string()` is left alone (the wrapper would only clone a fresh String).
 fn unformat_single_slot(text: &str) -> String {
     let mut s = text.to_string();
@@ -3893,7 +3994,7 @@ fn unformat_single_slot(text: &str) -> String {
             if ranges.len() == 2 && region[ranges[0].0..ranges[0].1].trim() == "\"{}\"" {
                 let arg = region[ranges[1].0..ranges[1].1].trim();
                 let base = strip_word_coercion(arg);
-                let rep = if base.ends_with(".to_string()") {
+                let rep = if expr_owns_string(base) {
                     base.to_string()
                 } else {
                     format!("({base}).to_string()")
@@ -4363,6 +4464,48 @@ fn print_words_calls(t: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Drop the trailing `, <lit>` argument of every `__sh_print_words` call,
+/// NESTED calls included (the recursion mirrors [`strip_true_nl`]).
+fn strip_trailing_bool_arg(t: &str, lit: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    const NEEDLE: &str = "__sh_print_words";
+    let suffix = format!(", {lit}");
+    while let Some(p) = t[i..].find(NEEDLE) {
+        let at = i + p;
+        out.push_str(&t[i..at]);
+        let mut j = at + NEEDLE.len();
+        if t[j..].starts_with("::<") {
+            match t[j..].find('>') {
+                Some(k) => j += k + 1,
+                None => break,
+            }
+        }
+        if !t[j..].starts_with('(') {
+            out.push_str(&t[at..j]);
+            i = j;
+            continue;
+        }
+        let Some(close) = scan_matching(t, j) else {
+            out.push_str(&t[at..j]);
+            i = j;
+            continue;
+        };
+        let inner = strip_trailing_bool_arg(&t[j + 1..close], lit);
+        match inner.trim_end().strip_suffix(&suffix) {
+            Some(short) => {
+                out.push_str(&t[at..j + 1]);
+                out.push_str(short);
+                out.push(')');
+            }
+            None => out.push_str(&t[at..close + 1]),
+        }
+        i = close + 1;
+    }
+    out.push_str(&t[i..]);
+    out
+}
+
 fn strip_true_nl(t: &str) -> String {
     let mut out = String::new();
     let mut i = 0usize;
@@ -4418,31 +4561,18 @@ fn drop_constant_nl_arg(t: &str) -> String {
     if !t.contains(DEF) {
         return t.to_string();
     }
+    // EVERY call must pass the same literal — NESTED ones included. A call
+    // inside another call's argument list (a capture block printing through
+    // a print word) is the shape that used to be skipped: `i = close + 1`
+    // jumped over it, the visible calls all said `true`, the parameter was
+    // dropped, and the nested `, false` was left calling a one-argument
+    // helper (E0061). `print_words_calls` walks into nested calls, so it is
+    // the right collector, and the strip below is recursive for the same
+    // reason.
+    let calls = print_words_calls(t);
     let mut values: Vec<bool> = Vec::new();
-    let mut calls: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0usize;
-    while let Some(p) = t[i..].find(NEEDLE) {
-        let at = i + p;
-        i = at + NEEDLE.len();
-        // the definition itself, and any `fn`-prefixed mention
-        if t[..at].ends_with("fn ") {
-            continue;
-        }
-        let mut j = at + NEEDLE.len();
-        // `__sh_print_words::<Word>(` — the turbofish is optional
-        if t[j..].starts_with("::<") {
-            match t[j..].find('>') {
-                Some(k) => j += k + 1,
-                None => break,
-            }
-        }
-        if !t[j..].starts_with('(') {
-            continue;
-        }
-        let Some(close) = scan_matching(t, j) else {
-            break;
-        };
-        let inner = &t[j + 1..close];
+    for (open, close) in &calls {
+        let inner = &t[open + 1..*close];
         let ranges = top_comma_ranges(inner);
         let Some(last) = ranges.last() else {
             return t.to_string();
@@ -4453,24 +4583,12 @@ fn drop_constant_nl_arg(t: &str) -> String {
             _ => return t.to_string(),
         };
         values.push(v);
-        calls.push((j, close));
-        i = close + 1;
     }
     if calls.is_empty() || values.iter().any(|v| *v != values[0]) {
         return t.to_string();
     }
     let on = values[0];
-    // call sites first, last to first: the spans are byte offsets into `t`
-    let mut out = t.to_string();
-    for (open, close) in calls.iter().rev() {
-        let inner = out[open + 1..*close].to_string();
-        let ranges = top_comma_ranges(&inner);
-        let Some(last) = ranges.last() else {
-            continue;
-        };
-        let kept = inner[..last.0].trim_end().trim_end_matches(',').to_string();
-        out.replace_range(open + 1..*close, &kept);
-    }
+    let mut out = strip_trailing_bool_arg(t, if on { "true" } else { "false" });
     out = out.replace(DEF, "fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {");
     if on {
         out.replace(BODY, "    s.push('\\n');")
@@ -4956,8 +5074,11 @@ fn enclosing_fn_range(t: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Count whole-identifier occurrences of `name` in `t`.
+/// Count whole-identifier occurrences of `name` in `t` — in CODE: a name that
+/// only appears inside a string literal is not a use (see [`code_only`]).
 fn count_ident(t: &str, name: &str) -> usize {
+    let code = code_only(t);
+    let t = code.as_str();
     let b = t.as_bytes();
     let mut n = 0usize;
     for (i, _) in t.match_indices(name) {
@@ -5043,7 +5164,15 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
         // line prefix — not the enclosing statement — is what identifies the
         // macro the argument belongs to)
         let head = &t[t[..at].rfind('\n').map(|i| i + 1).unwrap_or(0)..at];
-        let fmt_arg = [
+        // (ii) needs the clone to BE the formatting argument, not merely sit
+        // somewhere inside one: `println!("{}", x.clone())` borrows x, but
+        // `println!("{}", f(x.clone()))` MOVES x into `f` — dropping that
+        // clone moved a promoted local out of a `String`-parameter call and
+        // left the next read of it a borrow-after-move (E0382). So the
+        // enclosing macro's `(` must still be the only open paren at the
+        // clone site. A literal's stray paren can only make this FALSE, which
+        // keeps a clone rather than dropping one.
+        const FMT_MACROS: [&str; 8] = [
             "format!(",
             "print!(",
             "println!(",
@@ -5052,9 +5181,37 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
             "write!(",
             "writeln!(",
             "panic!(",
-        ]
-        .iter()
-        .any(|m| head.contains(m));
+        ];
+        let fmt_arg = match FMT_MACROS
+            .iter()
+            .filter_map(|m| head.rfind(m).map(|p| (p, m.len())))
+            .max()
+        {
+            Some((p, len)) => {
+                let mut depth = 0i32;
+                for ch in head[p + len - 1..].chars() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                depth == 1
+            }
+            None => false,
+        };
+        // (ii-b) the clone is the operand of a BORROW — `&(name.clone())`, the
+        // shape the literal-printf specialization builds for a padded `%s`.
+        // A reference never moves the value, so the clone there is pure
+        // allocation (and `clippy::redundant_clone` in the emitted program).
+        // `f(name.clone())` — a BY-VALUE argument — does move, which is why
+        // (ii) requires the clone to BE the formatting argument and this rule
+        // requires the `&`.
+        let borrowed = {
+            let before = t[..ls].trim_end();
+            let before = before.strip_suffix('(').unwrap_or(before).trim_end();
+            before.ends_with('&')
+        };
         // (iii) a renderer temp bound by the emission itself (`__sh_pbuf1`:
         // declared, assigned, read once) — the same argument as (i), with the
         // declaration and the write counted separately.
@@ -5066,7 +5223,7 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
             let line_start = t[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
             t[line_start..at].trim_start().starts_with(&format!("{name} = "))
         };
-        if !(single_use || fmt_arg || temp_single_use || self_assign) {
+        if !(single_use || fmt_arg || borrowed || temp_single_use || self_assign) {
             continue;
         }
         edits.push((at, after));
@@ -5576,6 +5733,15 @@ fn drop_dead_literal_lets(t: &str) -> String {
 //     and it is why no `#[allow(unused_assignments)]` is emitted any more.
 //  3. a declaration whose name is mentioned nowhere else loses the binding
 //     (its initializer is evaluated only when it has an effect).
+//  3b. a TYPED declaration whose first mention is an unconditional write at
+//     the SAME indent has a dead initializer: `let mut n: i64 = 3;` becomes
+//     `let mut n: i64;` and the later write carries the first value. Only a
+//     typed binding can defer (`let mut n;` has no type to infer), and the
+//     generated program is guarded by rustc's own definite-assignment check:
+//     if any path could reach a read first it is E0381, not silent
+//     unsoundness. This is the shape the fuzz net drew with a loop-carried
+//     counter: the promotion hoists the declaration, and the script's first
+//     write lands after unrelated statements.
 //  4. `mut` goes away when no assignment to the name remains.
 //
 // A wrong "no side effect" verdict would drop work, so the purity test is a
@@ -5605,8 +5771,33 @@ fn drop_dead_local_stores(t: &str, promoted: &BTreeMap<String, String>) -> Strin
                     if !aggregates.contains(&name)
                         && in_name_scope(&unit_of, &unit_names, i, promoted, &name) =>
                 {
+                    // 1a. nothing later mentions the name at all, or
+                    // 1b. the FIRST mention after this store is an
+                    //     unconditional write of the same name at the same
+                    //     indent that does not read it — nothing in between
+                    //     mentions the name (by construction of "first
+                    //     mention"), so the stored value is never observed.
+                    //     This is the script's `hn=3; echo hoist; hn=3;`
+                    //     after promotion hoisted the binding: rustc called
+                    //     the first store `unused_assignments`.
+                    let unit_end = unit_of[i]
+                        .end_of(&lines)
+                        .min(lines.len().saturating_sub(1));
+                    let overwritten = (i + 1..=unit_end)
+                        .find(|k| {
+                            !lines[*k].trim().is_empty()
+                                && !is_comment_line(&lines[*k])
+                                && mentions_ident(&lines[*k], &name)
+                        })
+                        .map(|k| {
+                            line_indent(&lines[k]) == line_indent(line)
+                                && assign_of(&lines[k])
+                                    .map(|(n, v)| n == name && !mentions_ident(&v, &name))
+                                    .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
                     !inside_loop_body(&lines, i)
-                        && !mentioned_after(&lines, i, &name, unit_of[i].end_of(&lines))
+                        && (overwritten || !mentioned_after(&lines, i, &name, unit_end))
                 }
                 _ => false,
             };
@@ -5627,6 +5818,22 @@ fn drop_dead_local_stores(t: &str, promoted: &BTreeMap<String, String>) -> Strin
         let mut i = 0usize;
         while i < lines.len() {
             let Some(decl) = decl_of(&lines[i]) else {
+                // safety net for rule 3b: a bare `let [mut] x;` whose write
+                // was itself dropped has no initializer to infer a type from
+                // and no reader, so the binding goes with the write.
+                if let Some((name, _)) = bare_let_of(&lines[i]) {
+                    if in_name_scope(&unit_of, &unit_names, i, promoted, &name) {
+                        let unit_end = unit_of[i].end_of(&lines);
+                        let used = lines.iter().enumerate().any(|(k, l)| {
+                            k != i && k <= unit_end && !is_comment_line(l) && mentions_ident(l, &name)
+                        });
+                        if !used {
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
                 out.push(lines[i].clone());
                 i += 1;
                 continue;
@@ -5638,7 +5845,10 @@ fn drop_dead_local_stores(t: &str, promoted: &BTreeMap<String, String>) -> Strin
                 i += 1;
                 continue;
             }
-            let unit_end = unit_of[i].end_of(&lines);
+            // `end_of` is the unit's LAST line, clamped: a unit whose end was
+            // computed before the trailing blank lines were trimmed must never
+            // index past the vector.
+            let unit_end = unit_of[i].end_of(&lines).min(lines.len().saturating_sub(1));
             let ind = " ".repeat(decl.indent);
             // the next code line, if it is an unconditional write of this
             // very name (same indent = same block, so it always runs)
@@ -5661,6 +5871,53 @@ fn drop_dead_local_stores(t: &str, promoted: &BTreeMap<String, String>) -> Strin
                 }
                 i = j + 1;
                 continue;
+            }
+            // rule 3b: the initial value is dead when the FIRST mention of
+            // the name after the declaration is an unconditional write in the
+            // same block — nothing between the two can read what it stored.
+            // The write must itself survive rule 1 (a loop body, or a value
+            // somebody reads later), otherwise the binding would be left with
+            // no initializer AND no write and rustc could not infer its type;
+            // the bare-`let` rule below is the safety net for the residue.
+            let first_mention = (i + 1..=unit_end).find(|k| {
+                !lines[*k].trim().is_empty()
+                    && !is_comment_line(&lines[*k])
+                    && mentions_ident(&lines[*k], &decl.name)
+            });
+            if let Some(k) = first_mention {
+                let unconditional_write = assign_of(&lines[k])
+                    .map(|(n, v)| {
+                        n == decl.name
+                            && line_indent(&lines[k]) == decl.indent
+                            && !mentions_ident(&v, &decl.name)
+                    })
+                    .unwrap_or(false);
+                let write_survives = inside_loop_body(&lines, k)
+                    || mentioned_after(&lines, k, &decl.name, unit_end);
+                if unconditional_write && write_survives {
+                    changed = true;
+                    if !store_rhs_is_side_effect_free(&decl.init) {
+                        out.push(format!("{ind}let _ = {}", decl.init));
+                    }
+                    let mut head = decl.head.trim_end_matches(" = ").trim_end().to_string();
+                    // a deferred initialization is not a MUTATION: `let x;`
+                    // followed by one `x = V;` needs no `mut`, and keeping it
+                    // is an `unused_mut` failure under `-D warnings`. Only a
+                    // SECOND write after it makes the binding mutable again.
+                    let second_write = lines.iter().enumerate().any(|(m, l)| {
+                        m > k
+                            && m <= unit_end
+                            && !is_comment_line(l)
+                            && (assign_of(l).map(|(n, _)| n == decl.name).unwrap_or(false)
+                                || line_assigns_ident(l, &decl.name))
+                    });
+                    if !second_write {
+                        head = head.replacen("let mut ", "let ", 1);
+                    }
+                    out.push(format!("{ind}{head};"));
+                    i += 1;
+                    continue;
+                }
             }
             // any mention outside the declaration keeps the binding
             let mentioned = lines
@@ -5779,6 +6036,25 @@ fn decl_of(line: &str) -> Option<Decl> {
         mutable,
         indent: line_indent(line),
     })
+}
+
+/// `let [mut] NAME[: TYPE];` — a declaration with NO initializer (the shape
+/// [`drop_dead_local_stores`] leaves when it removes a dead initial value).
+fn bare_let_of(line: &str) -> Option<(String, usize)> {
+    let t = strip_attrs(line);
+    let rest = t.strip_prefix("let ")?;
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let (name, at) = ident_at(rest)?;
+    if name == "_" {
+        return None;
+    }
+    let tail = rest[at..].trim();
+    let tail = tail.strip_suffix(';')?;
+    let between = tail.trim();
+    if !between.is_empty() && !between.starts_with(':') {
+        return None;
+    }
+    Some((name, line_indent(line)))
 }
 
 /// `NAME = RHS;` (a plain assignment, not `==`).
@@ -8396,6 +8672,14 @@ impl Render {
                     // non-empty (test operands, defaults)
                     "\"5.1.16\".to_string()".to_string()
                 }
+                n if indirect_inner(n).is_some() => {
+                    // `${!name}` — the VALUE of the variable whose NAME is
+                    // held in `name`. `walk_expr` vetoed promotion for this
+                    // whole program, so both levels are store entries.
+                    let inner = indirect_inner(n).unwrap_or_default();
+                    let key = self.v_s(inner);
+                    format!("__sh_v_s(&{key})")
+                }
                 n if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
                     self.add_helper("arg");
                     let i = n.parse::<usize>().unwrap_or(1).saturating_sub(1);
@@ -8447,6 +8731,14 @@ impl Render {
                     }
                     self.probe_wild();
                     "__SH_ARGV.lock().unwrap().len() as i64".to_string()
+                }
+                n if indirect_inner(n).is_some() => {
+                    // `${!name}` in a numeric position: the value behind the
+                    // computed name is a store STRING, so it takes the same
+                    // trim/parse route as any other text home.
+                    let inner = indirect_inner(n).unwrap_or_default();
+                    let key = self.v_s(inner);
+                    format!("__sh_v_s(&{key}).trim().parse::<i64>().unwrap_or(0)")
                 }
                 n if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
                     self.add_helper("arg");
@@ -9401,8 +9693,11 @@ impl Render {
         if args.is_empty() {
             Self::rust_str_expr(&raw)
         } else if args.len() == 1 && fmt == "{}" {
-            // one part, no literal text: `format!("{}", x)` IS `x.to_string()`
-            if args[0].ends_with(".to_string()") {
+            // one part, no literal text: `format!("{}", x)` IS `x.to_string()`.
+            // A part that ALREADY owns a `String` needs neither: the call
+            // would clone a buffer nothing else holds (`clippy::
+            // redundant_clone` in the emitted program).
+            if expr_owns_string(&args[0]) {
                 args.swap_remove(0)
             } else {
                 format!("({}).to_string()", args[0])
@@ -10132,8 +10427,12 @@ impl Render {
                 let text = self.cmd_text(&words, None);
                 let ln = self.cur_line_num();
                 if words.is_empty() {
-                    self.add_helper("run");
-                    self.emit(&format!("__SH_RC.store(__sh_run(&{text}, {ln}), Ordering::SeqCst);"));
+                    // Redirects only (`exec 3>f`, `exec 3>&-`): the redirect
+                    // emission already opened/closed the fd, and bash leaves
+                    // the status at 0 without spawning anything. Shelling out
+                    // to `bash -c ""` here only bought a `bash` site in the
+                    // emitted program (which the shell-fallback gate counts).
+                    self.emit("__SH_RC.store(0, Ordering::SeqCst);");
                     return;
                 }
                 self.add_helper("run");
@@ -13136,6 +13435,43 @@ impl Render {
                     // remember the path so a later `>&3` writes there
                     let te = self.expr_str(&r.target.clone().unwrap());
                     self.fd_files.insert(r.fd, (te, r.mode.clone()));
+                }
+            }
+        }
+        // `exec 3>f` performs the OPEN now: bash creates and truncates the
+        // file at the exec statement, and a later `>&3` writes from that
+        // offset. The lazy open at `>&3` cannot truncate, so without this a
+        // SECOND `exec 3>f` appended onto the first run's bytes (the fuzz
+        // net's `ef.txt` held two lines where bash kept one).
+        {
+            let bare_exec = inner.is_empty()
+                || matches!(
+                    inner,
+                    [IrStmt::Expr(IrExpr::Call { func, args })]
+                        if (func == "exec" || func == "builtin")
+                            && matches!(args.get(1), Some(IrExpr::Array(a)) if a.is_empty())
+                );
+            if bare_exec {
+                let mut creates: Vec<String> = Vec::new();
+                for r in redirs {
+                    let Some(IrExpr::Str(ts, _)) = &r.target else { continue };
+                    // `exec 3>&-` closes the fd; some lowerings spell the
+                    // close as the bare target `-`, which is NOT a file.
+                    if r.fd <= 2 || ts.starts_with('&') || ts == "-" || ts.is_empty() {
+                        continue;
+                    }
+                    let te = self.expr_str(&r.target.clone().unwrap());
+                    let targ = file_path_arg(&te);
+                    match r.mode.as_str() {
+                        "w" => creates.push(format!("let _ = std::fs::File::create({targ});")),
+                        "a" => creates.push(format!(
+                            "let _ = std::fs::OpenOptions::new().append(true).create(true).open({targ});"
+                        )),
+                        _ => {}
+                    }
+                }
+                for c in creates {
+                    self.emit(&c);
                 }
             }
         }
@@ -18151,7 +18487,11 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         // path that does not ship `__sh_printf` at all — so its own
         // dependencies have to be declarable without the interpreter
         "printf_conv" => &["printf_b", "atoi", "atou"],
-        "capture_rc" => &["cap_bytes"],
+        // __sh_capture_rc maps the child's wait status through the status
+        // mapper (`ch.wait().map_or(1, __sh_status)`), so the mapper ships
+        // with it: a program whose ONLY spawn is a command substitution used
+        // to emit `__sh_status` nowhere and fail to compile (E0425).
+        "capture_rc" => &["cap_bytes", "status"],
         "run" => &["spawn", "status"],
         // every spawn path maps its result through the status mapper: a
         // signal-killed child is 128+signal, a failed spawn is 127/126
@@ -23606,10 +23946,20 @@ fn collect_arrays_expr(e: &IrExpr, arrays: &mut BTreeSet<String>, assoc: &mut BT
                     // bare scalar `${x}` / `${x:2:3}` is just a var read
                     // (the element-slice decision is the renderer's, based
                     // on the OTHER array evidence)
+                    // `${!name}` is a scalar INDIRECT read (the value of the
+                    // variable whose name is in `name`): only the LIST forms
+                    // repeat the `!` (`${!prefix@}`, `${!prefix*}`, and the
+                    // key list `${!arr[@]}`), and those are array-shaped.
+                    // Treating the scalar form as an array made `ref` a word
+                    // array, so its values were written as `Vec<String>` into
+                    // a `Vec<Cow>` store (a type error) and the indirect read
+                    // had nothing to read.
+                    let indirect_list = raw.starts_with('!')
+                        && (raw.ends_with('@') || raw.ends_with('*') || raw.contains('['));
                     let array_shaped = raw.contains('[')
                         || raw.ends_with("[@]")
                         || raw.ends_with("[*]")
-                        || raw.starts_with('!')
+                        || indirect_list
                         || raw.starts_with('#')
                         || idx_at;
                     if array_shaped {
@@ -23618,6 +23968,8 @@ fn collect_arrays_expr(e: &IrExpr, arrays: &mut BTreeSet<String>, assoc: &mut BT
                             // without the `@`/`*` suffix (`prefix*`,
                             // `array[$i]`)
                             let base = array_base_name(name);
+                            // `${!arr[@]}` names `arr`
+                            let base = base.strip_prefix('!').unwrap_or(&base).to_string();
                             if !base.is_empty()
                                 && !base.starts_with('$')
                                 && !base.chars().all(|c| c.is_ascii_digit())
@@ -24173,20 +24525,25 @@ fn dynamic_var_names(prog: &IrProgram) -> Option<BTreeSet<String>> {
                 // `${!name}` arrives as a `!`-prefixed name: indirection
                 // reads a name computed at run time, which a `let` cannot
                 // serve, so the whole program keeps its store.
-                //
-                // NOT EXERCISED BY A FIXTURE, on purpose: the front end does
-                // not LOWER indirection. The parser keeps the `!` in the name,
-                // so `echo "${!ref}"` becomes `getVar("!ref")` and renders
-                // as `__sh_env("!ref")` — an environment lookup of a literal
-                // key, never a store read of `ref`. A fixture for it would
-                // therefore compare bash's indirect expansion against an
-                // unrelated env lookup and prove nothing about this branch.
-                // The branch stays as the guard for any ingress that DOES
-                // lower indirection (hand-written A1 JSON, a future front
-                // end); when one exists it becomes a fixture.
+                // (`fixtures/rust_idiom/src/55_indirect_expand.sh` is the
+                // fixture: with the veto in place `ref` and `a` both stay in
+                // the store and the read nests two `__sh_v_s` calls.)
                 if func == "getVar" || func == "setVar" {
                     if let Some(IrExpr::Str(name, _)) = args.first() {
                         if name.starts_with('!') {
+                            return false;
+                        }
+                    }
+                }
+                // `${!name}` as the FRONT END actually emits it: a `param`
+                // call whose name word keeps the `!` (`args[1]`, with the
+                // operator in `args[0]`). The name read is computed at run
+                // time, so no `let` can serve it and the whole program keeps
+                // its store — that is what makes the nested `__sh_v_s` read
+                // in `getvar_str` sound.
+                if func == "param" {
+                    if let Some(IrExpr::Str(raw, _)) = args.get(1) {
+                        if raw.starts_with('!') {
                             return false;
                         }
                     }
@@ -24912,8 +25269,15 @@ fn literal_seed_locals(prog: &IrProgram) -> BTreeSet<String> {
     use crate::shir_passes::list_profile::use_scopes;
     let mut out: BTreeSet<String> = BTreeSet::new();
     // Dynamic name resolution (`${!n}`, eval, a nameref) makes "one write" a
-    // claim about the text, not about the run: refuse the whole program.
-    if dynamic_var_names(prog).is_none() || program_binds_nameref(prog) {
+    // claim about the text, not about the run: refuse the whole program. The
+    // poisoned NAME SET matters just as much: `printf -v b '%s' seven` writes
+    // `b` through a name the statement walk does not see as an assignment, so
+    // "exactly one write" counted `b=2` and the seed folded every later read
+    // back to 2. A name some construct can write by name is not a seed.
+    let Some(dyns) = dynamic_var_names(prog) else {
+        return out;
+    };
+    if program_binds_nameref(prog) {
         return out;
     }
     let writes: HashMap<String, usize> = use_scopes(prog)
@@ -24939,11 +25303,17 @@ fn literal_seed_locals(prog: &IrProgram) -> BTreeSet<String> {
             _ => None,
         }
     }
-    fn walk(stmts: &[IrStmt], writes: &HashMap<String, usize>, out: &mut BTreeSet<String>) {
+    fn walk(
+        stmts: &[IrStmt],
+        writes: &HashMap<String, usize>,
+        dyns: &BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
         for st in stmts {
             match st {
                 IrStmt::Assign { targets, expr, .. } if targets.len() == 1 => {
                     if targets[0].indices.is_empty()
+                        && !dyns.contains(&targets[0].var)
                         && writes.get(&targets[0].var) == Some(&1)
                         && seed_text(expr)
                             .is_some_and(|t| string_literal_word(&rust_str_lit(&t)).is_some())
@@ -24956,34 +25326,34 @@ fn literal_seed_locals(prog: &IrProgram) -> BTreeSet<String> {
                         .is_some_and(|t| string_literal_word(&rust_str_lit(&t)).is_some());
                     if ok {
                         for v in vars {
-                            if writes.get(&v.name) == Some(&1) {
+                            if !dyns.contains(&v.name) && writes.get(&v.name) == Some(&1) {
                                 out.insert(v.name.clone());
                             }
                         }
                     }
                 }
                 IrStmt::If { then, elsifs, else_, .. } => {
-                    walk(then, writes, out);
+                    walk(then, writes, dyns, out);
                     for (_, b) in elsifs {
-                        walk(b, writes, out);
+                        walk(b, writes, dyns, out);
                     }
-                    walk(else_, writes, out);
+                    walk(else_, writes, dyns, out);
                 }
                 IrStmt::While { body, .. }
                 | IrStmt::For { body, .. }
                 | IrStmt::Block(body)
-                | IrStmt::DoWhile { body, .. } => walk(body, writes, out),
+                | IrStmt::DoWhile { body, .. } => walk(body, writes, dyns, out),
                 IrStmt::Function { body, named_blocks, .. } => {
-                    walk(body, writes, out);
+                    walk(body, writes, dyns, out);
                     for (_, b) in named_blocks {
-                        walk(b, writes, out);
+                        walk(b, writes, dyns, out);
                     }
                 }
                 _ => {}
             }
         }
     }
-    walk(&prog.stmts, &writes, &mut out);
+    walk(&prog.stmts, &writes, &dyns, &mut out);
     out
 }
 
@@ -28192,6 +28562,20 @@ mod tests {
             "the dead initializer survived next to the live write:\n{merged}"
         );
         assert!(merged.contains("let x = 2;"), "merged binding missing:\n{merged}");
+    }
+
+    /// The fuzz net's hoisted-counter shape: a top-level write that a later
+    /// UNCONDITIONAL write replaces. Declaring `let mut n = 3;` and then
+    /// assigning `n = 3;` again is `unused_assignments` (`-D warnings`), so
+    /// the binding hoists bare and the first write becomes the assignment.
+    #[test]
+    fn hoisted_counter_dead_initializer_is_deferred() {
+        let out = render(
+            "n=3\necho hi\nn=3\nwhile [ \"$n\" -gt 0 ]; do\n  n=$((n - 1))\n  echo \"n=$n\"\ndone\necho \"done=$n\"\n",
+        );
+        assert!(out.contains("let mut n: i64;"), "bare hoisted decl missing:\n{out}");
+        assert!(!out.contains("let mut n = "), "the dead initializer came back:\n{out}");
+        assert!(out.contains("n = 3;"), "the live write is gone:\n{out}");
     }
 
     #[test]
