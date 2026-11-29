@@ -1571,6 +1571,380 @@ def emit_bcf_pin(pin: dict) -> list[str]:
     return out
 
 
+
+PIPELINES_HELPERS = r'''use super::*;
+
+fn pg_s(x: &str) -> IrExpr {
+    IrExpr::Str(x.to_string(), StrStyle::DoubleQuoted)
+}
+
+/// One pipeline stage: `cmd words...` inside the Arrow body the folds expect.
+fn pg_stage(cmd: &str, words: &[&str]) -> IrExpr {
+    IrExpr::Arrow(vec![IrStmt::Expr(IrExpr::Call {
+        func: "exec".to_string(),
+        args: vec![
+            pg_s(cmd),
+            IrExpr::Array(words.iter().map(|w| pg_s(w)).collect()),
+        ],
+    })])
+}
+
+/// `pipeline [stage ...]`.
+fn pg_pipeline(stages: &[(&str, &[&str])]) -> IrStmt {
+    IrStmt::Expr(IrExpr::Call {
+        func: "pipeline".to_string(),
+        args: vec![IrExpr::Array(
+            stages.iter().map(|(c, w)| pg_stage(c, w)).collect(),
+        )],
+    })
+}
+
+/// A bare `cmd words...` exec statement (comm, diff, sort FILE).
+fn pg_call(cmd: &str, words: &[&str]) -> IrStmt {
+    IrStmt::Expr(IrExpr::Call {
+        func: "exec".to_string(),
+        args: vec![
+            pg_s(cmd),
+            IrExpr::Array(words.iter().map(|w| pg_s(w)).collect()),
+        ],
+    })
+}
+
+/// The folded statement\'s printed text, when the fold emits an `Output`.
+fn pg_out(st: &IrStmt) -> Option<String> {
+    let IrStmt::Block(items) = st else { return None };
+    match items.first() {
+        Some(IrStmt::Output { value: IrExpr::Str(s, _), .. }) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// The Perl the file folds emit for the runtime to execute.
+fn pg_text(st: &IrStmt) -> Option<String> {
+    match st {
+        IrStmt::RawText(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// `stmt > path` for the file folds.
+fn pg_redirect(inner: IrStmt, path: &str) -> IrStmt {
+    IrStmt::Redirect {
+        inner: vec![inner],
+        redirects: vec![crate::ir::IrRedirect {
+            fd: Some(1),
+            mode: "w".to_string(),
+            target: pg_s(path),
+            interpolate: false,
+        }],
+    }
+}
+
+/// A unique witness path; two tests never share one.
+fn pg_tmp(tag: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir()
+        .join(format!("sh2pin_{}_{}_{}", tag, std::process::id(), n))
+        .to_string_lossy()
+        .to_string()
+}
+
+fn pg_write(path: &str, body: &str) {
+    std::fs::write(path, body).expect("write the witness");
+}
+
+/// stdout (lossy) and exit status of a child process.
+fn pg_run(cmd: &str, args: &[&str]) -> (String, i32) {
+    let out = std::process::Command::new(cmd)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {cmd}: {e}"));
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+/// The emitted Perl on its own, against the real files on disk.
+fn pg_perl(code: &str) -> (String, i32) {
+    // The rendered program ends with an END block that exits with
+    // `$main_exit_code`; the fold's snippet only SETS it, so the wrapper is
+    // what the runtime would do, not a change to the code under test.
+    // The folds emit snippets written for the renderer's preamble: the
+    // `use English` line (so `$INPUT_RECORD_SEPARATOR` IS `$/`) and the END
+    // block that exits with `$main_exit_code`. Both are the RUNTIME the code
+    // is emitted into, not a change to the code under test.
+    let wrapped = format!(
+        "use English qw(-no_match_vars $ERRNO $EVAL_ERROR \
+         $INPUT_RECORD_SEPARATOR $OS_ERROR $PROGRAM_NAME);\n\
+         sub __sh_num {{ my $__v = shift(); return 0 if !defined($__v) || $__v eq q{{}}; \
+         no warnings qw(numeric); return 0 + $__v; }}\n{code}\n\
+         exit(defined($main_exit_code) ? $main_exit_code : 0);"
+    );
+    let out = std::process::Command::new("perl")
+        .args(["-e", &wrapped])
+        .output()
+        .expect("perl");
+    if !out.status.success() || std::env::var("PIN_DEBUG").is_ok() {
+        eprintln!(
+            "perl: status={:?} stdout={:?} stderr={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        eprintln!("code: {code}");
+        eprintln!("wrapped: {wrapped}");
+    }
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+fn pg_bash(script: &str) -> (String, i32) {
+    pg_run("bash", &["-c", script])
+}
+
+/// `bash argv...` — no quoting layer, so a witness path needs no escaping.
+fn pg_bash_argv(argv: &[&str]) -> (String, i32) {
+    pg_run(argv[0], &argv[1..])
+}
+
+/// What the folded statement PRINTS: `Output` text directly, or the emitted
+/// Perl run for real (the comm/diff/xargs/sort-file folds emit code).
+fn pg_produced(st: &IrStmt) -> (String, i32) {
+    if let Some(s) = pg_out(st) {
+        return (s, 0);
+    }
+    let code = pg_text(st).expect("the fold must emit Output or RawText");
+    pg_perl(&code)
+}
+
+/// `ls words... || echo arg` — the `|| echo` guard the ls fold rewrites.
+fn pg_ls_or(words: &[&str], echo_arg: &str) -> IrStmt {
+    IrStmt::Expr(IrExpr::BinOp {
+        lhs: Box::new(IrExpr::Call {
+            func: "exec".to_string(),
+            args: vec![
+                pg_s("ls"),
+                IrExpr::Array(words.iter().map(|w| pg_s(w)).collect()),
+            ],
+        }),
+        op: BinOpKind::Or,
+        rhs: Box::new(IrExpr::Call {
+            func: "exec".to_string(),
+            args: vec![
+                pg_s("echo"),
+                IrExpr::Array(vec![pg_s(echo_arg)]),
+            ],
+        }),
+    })
+}
+
+fn pg_clean(paths: &[String]) {
+    for p in paths {
+        let _ = std::fs::remove_file(p);
+    }
+}
+'''
+
+
+def pg_words(words: list[str]) -> str:
+    """A Rust expression list for words: `@name` is a witness-path variable."""
+    out = []
+    for w in words:
+        out.append("&" + w[1:] if w.startswith("@") else lit(w))
+    return ", ".join(out)
+
+
+def pg_allocs(pin: dict, out: list[str]) -> list[str]:
+    """Allocate the witness paths a pin needs; returns the tags in order."""
+    tags = list(pin.get("tmp", []))
+    for tag in pin.get("files", {}):
+        if tag not in tags:
+            tags.append(tag)
+    if pin.get("redirect") and pin["redirect"] not in tags:
+        tags.append(pin["redirect"])
+    for tag in tags:
+        out.append("    let %s = pg_tmp(%s);" % (tag, lit(tag)))
+    for tag in tags:
+        if tag in pin.get("files", {}):
+            out.append("    pg_write(&%s, %s);" % (tag, lit(pin["files"][tag])))
+    return tags
+
+
+def pg_cmp_bash(pin: dict, out: list[str], primary: str) -> None:
+    """Compare the shell's answer on the same witness, when the spec asks."""
+    if "bash_argv" in pin:
+        argv = pin["bash_argv"]
+        out.append(
+            "    let (bsh, bst) = pg_bash_argv(&[%s]);" % pg_words(argv)
+        )
+    elif "bash" in pin:
+        out.append("    let (bsh, bst) = pg_bash(%s);" % lit(pin["bash"]))
+    else:
+        return
+    if pin.get("bash_differs"):
+        out.append(
+            '    assert_ne!(bsh, %s, "DIVERGENCE: the fold and the shell differ here");'
+            % primary
+        )
+    else:
+        out.append('    assert_eq!(bsh, %s, "the shell agrees with the fold");' % primary)
+        if pin.get("bash_status", True):
+            out.append("    assert_eq!(bst, status);")
+
+
+def emit_pipelines_pin(pin: dict) -> list[str]:
+    """One test for a `shir_native_pipelines` pin: drive the REAL fold."""
+    kind = pin["kind"]
+    fold = pin["fold"]
+    out = [
+        "",
+        "/// Manifest row: `pin %s` in shir_native_pipelines_sync.txt." % pin["pin"],
+        "/// " + pin["note"],
+        "#[test]",
+        "fn %s() {" % pin["pin"],
+    ]
+    tags = pg_allocs(pin, out)
+    if kind == "pipe":
+        stages = ", ".join(
+            "(%s, &[%s])" % (lit(c), pg_words(ws)) for c, ws in pin["stages"]
+        )
+        out.append("    let mut st = pg_pipeline(&[%s]);" % stages)
+        if pin.get("fire", True):
+            out += ["    assert!(%s(&mut st), \"the fold declined the witness\");" % fold]
+            if pin.get("produced"):
+                out.append("    let (got, status) = pg_produced(&st);")
+            else:
+                out.append("    let got = pg_out(&st).expect(\"the fold emits Output\");")
+                out.append("    let status = 0;")
+            out.append("    assert_eq!(got, %s);" % lit(pin["expect"]))
+        else:
+            out += [
+                "    assert!(!%s(&mut st), \"the gate must refuse this witness\");" % fold,
+                '    assert!(pg_out(&st).is_none(), "a refused shape is left untouched");',
+            ]
+        if pin.get("fire", True):
+            pg_cmp_bash(pin, out, "got")
+        if "contrast" in pin:
+            con = pin["contrast"]
+            cstages = ", ".join(
+                "(%s, &[%s])" % (lit(c), pg_words(ws)) for c, ws in con["stages"]
+            )
+            out += [
+                "    // the same witness under the contrasting flags: the",
+                "    // difference the pin names, on identical input.",
+                "    let mut other = pg_pipeline(&[%s]);" % cstages,
+                '    assert!(%s(&mut other), "the contrast shape is also in the gate");' % fold,
+                '    let other_out = pg_out(&other).expect("the contrast fold emits Output");',
+            ]
+            if "expect" in con:
+                out.append("    assert_eq!(other_out, %s);" % lit(con["expect"]))
+            else:
+                out.append('    assert_eq!(other_out, got, "the two spellings agree");')
+    elif kind == "cases":
+        for case in pin["cases"]:
+            if pin.get("call_form"):
+                cmd, ws = case["stages"][0]
+                out.append(
+                    "    let mut st = pg_call(%s, &[%s]);" % (lit(cmd), pg_words(ws))
+                )
+            else:
+                stages = ", ".join(
+                    "(%s, &[%s])" % (lit(c), pg_words(ws)) for c, ws in case["stages"]
+                )
+                out.append("    let mut st = pg_pipeline(&[%s]);" % stages)
+            if case.get("fire", True):
+                out.append('    assert!(%s(&mut st), "the gate must accept this one");' % fold)
+                if "expect" in case:
+                    out.append(
+                        "    assert_eq!(pg_out(&st).as_deref(), Some(%s));" % lit(case["expect"])
+                    )
+            else:
+                out += [
+                    '    assert!(!%s(&mut st), "the gate must refuse this one");' % fold,
+                    '    assert!(pg_out(&st).is_none(), "a refused shape is left untouched");',
+                ]
+    elif kind == "fire_only":
+        out.append(
+            "    let mut st = pg_call(%s, &[%s]);" % (lit(pin["call"][0]), pg_words(pin["call"][1:]))
+        )
+        out.append('    assert!(%s(&mut st), "the fold must fire");' % fold)
+        if "contains" in pin:
+            out.append('    let code = pg_text(&st).expect("the fold emits Perl");')
+            for frag in pin["contains"]:
+                out.append(
+                    '    assert!(code.contains(%s), "the emitted Perl must name it: {code}");'
+                    % lit(frag)
+                )
+    elif kind == "ls_or":
+        out.append(
+            "    let mut st = pg_ls_or(&[%s], %s);"
+            % (pg_words(pin["ls_words"]), lit(pin["echo_arg"]))
+        )
+        out += [
+            '    assert!(%s(&mut st), "the fold must fire on the guard");' % fold,
+            '    let code = pg_text(&st).expect("the fold emits Perl");',
+            "    let (got, status) = pg_perl(&code);",
+        ]
+        if "expect_path" in pin:
+            out.append(
+                '    assert_eq!(got, format!("{}\\n", %s));' % pin["expect_path"]
+            )
+        else:
+            out.append("    assert_eq!(got, %s);" % lit(pin["expect"]))
+        if "expect_status" in pin:
+            out.append("    assert_eq!(status, %d);" % pin["expect_status"])
+        pg_cmp_bash(pin, out, "got")
+    elif kind == "run":
+        if pin.get("redirect"):
+            out.append(
+                "    let mut st = pg_redirect(pg_call(%s, &[%s]), &%s);"
+                % (lit(pin["call"][0]), pg_words(pin["call"][1:]), pin["redirect"])
+            )
+        else:
+            out.append(
+                "    let mut st = pg_call(%s, &[%s]);"
+                % (lit(pin["call"][0]), pg_words(pin["call"][1:]))
+            )
+        if not pin.get("fire", True):
+            out += [
+                '    assert!(!%s(&mut st), "the gate must refuse this shape");' % fold,
+                '    assert!(pg_text(&st).is_none(), "a refused shape is left untouched");',
+            ]
+        else:
+            out += [
+                "    assert!(%s(&mut st), \"the fold declined the witness\");" % fold,
+                '    let code = pg_text(&st).expect("the fold emits Perl");',
+                '    if std::env::var("PIN_DEBUG").is_ok() { eprintln!("{code}"); }',
+                '    if std::env::var("PIN_DEBUG").is_ok() { for p in [%s].iter() { eprintln!("{p}: {:?}", std::fs::read_to_string(p)); } }'
+                % ", ".join("%s.as_str()" % t for t in tags),
+                "    let (stdout, status) = pg_perl(&code);",
+            ]
+            if pin.get("redirect"):
+                out += [
+                    '    assert_eq!(stdout, "", "the redirect form writes the file");',
+                    '    let got = std::fs::read_to_string(&%s).expect("the emitted Perl wrote it");'
+                    % pin["redirect"],
+                ]
+            else:
+                out.append("    let got = stdout;")
+            out.append("    assert_eq!(got, %s);" % lit(pin["expect"]))
+            if "expect_status" in pin:
+                out.append("    assert_eq!(status, %d);" % pin["expect_status"])
+            pg_cmp_bash(pin, out, "got")
+    else:
+        raise SystemExit("unknown pipelines kind %s" % kind)
+    if tags and pin.get("cleanup", True):
+        out.append(
+            "    pg_clean(&[%s]);" % ", ".join("%s.clone()" % t for t in tags)
+        )
+    out.append("}")
+    return out
+
 FAMILIES = {
     "f1": (RUST_HELPERS, emit_pin),
     "status_reads": (STATUS_HELPERS, emit_status_pin),
@@ -1582,17 +1956,62 @@ FAMILIES = {
     "command_noop_cond": (COMMAND_NOOP_COND_HELPERS, emit_command_noop_cond_pin),
     "text_capture": (TCF_HELPERS, emit_tcf_pin),
     "bc_float": (BCF_HELPERS, emit_bcf_pin),
+    "pipelines": (PIPELINES_HELPERS, emit_pipelines_pin),
 }
 
 
-def render(spec: dict) -> str:
-    helpers, emit = FAMILIES[spec.get("family", "f1")]
-    out = ["// " + line for line in spec["header"]]
+def sibling_specs(spec: dict) -> list[tuple[str, dict]]:
+    """Every spec that writes the same generated module, sorted by file name.
+
+    One module may host several specs: `src/transforms/native_pin_tests.rs`
+    carries the F1 head/tail/sort pins AND the pipelines cluster, because both
+    families drive folds that live in `shir_native_stmt.rs` and the test module
+    must be a CHILD of that file to reach them. Regenerating from any sibling
+    rewrites the module from all of them, so no spec can clobber another.
+    """
+    d = os.path.join(HERE, "pin_specs")
+    out = []
+    for f in sorted(os.listdir(d)):
+        if not f.endswith(".json"):
+            continue
+        sp = json.load(open(os.path.join(d, f), encoding="utf-8"))
+        if sp["rust_file"] == spec["rust_file"]:
+            out.append((f, sp))
+    return out
+
+
+def render_group(items: list[tuple[str, dict]]) -> str:
+    names = ", ".join(f for f, _ in items)
+    out = [
+        "// @generated by proofs/verus/gen_pin_tests.py from proofs/verus/pin_specs/"
+        + (names if len(items) == 1 else "{" + names + "}"),
+        "// DO NOT EDIT: regenerate with `python3 proofs/verus/gen_pin_tests.py "
+        + (items[0][1] and "" or "")
+        + "<one of the specs named here> --emit`.",
+        "// Each test mirrors one [pins] row of the manifest its spec names and drives",
+        "// the REAL function the proof models (never a copy of it).",
+    ]
+    for f, sp in items:
+        out.append("//   %s -> %s_sync.txt" % (f, sp["manifest"]))
+        for line in sp.get("header", []):
+            out.append("//     " + line)
     out.append("")
-    out.extend(helpers.rstrip("\n").splitlines())
-    for pin in spec["pins"]:
-        out.extend(emit(pin))
+    seen: list[str] = []
+    for _, sp in items:
+        helpers, _ = FAMILIES[sp.get("family", "f1")]
+        if helpers not in seen:
+            seen.append(helpers)
+    for h in seen:
+        out.extend(h.rstrip("\n").splitlines())
+    for _, sp in items:
+        _, emit = FAMILIES[sp.get("family", "f1")]
+        for pin in sp["pins"]:
+            out.extend(emit(pin))
     return "\n".join(out) + "\n"
+
+
+def render(spec: dict) -> str:
+    return render_group(sibling_specs(spec))
 
 
 def ensure_registration(spec: dict) -> bool:
@@ -1707,10 +2126,17 @@ def main() -> int:
     if not spec_path:
         spec_path = os.path.join(HERE, "pin_specs", "f1_head_tail.json")
     spec = json.load(open(spec_path, encoding="utf-8"))
-    mpath = manifest_path(spec)
-    text = open(mpath, encoding="utf-8").read()
+    group = sibling_specs(spec)
+    if not group:
+        group = [(os.path.basename(spec_path), spec)]
 
-    problems = check_rows(spec, text)
+    # Every spec's pins must be real rows of its own manifest.
+    texts: dict[str, str] = {}
+    problems: list[str] = []
+    for f, sp in group:
+        mp = manifest_path(sp)
+        texts[mp] = open(mp, encoding="utf-8").read()
+        problems += [f"{f}: {p}" for p in check_rows(sp, texts[mp])]
     if problems:
         for p in problems:
             print(f"FAIL {p}", file=sys.stderr)
@@ -1718,29 +2144,42 @@ def main() -> int:
 
     if "--emit" in flags or "--run" in flags:
         rust = os.path.join(REPO, spec["rust_file"])
-        open(rust, "w", encoding="utf-8").write(render(spec))
-        print(f"wrote {os.path.relpath(rust, REPO)} ({len(spec['pins'])} tests)")
+        open(rust, "w", encoding="utf-8").write(render_group(group))
+        total = sum(len(sp["pins"]) for _, sp in group)
+        print(
+            f"wrote {os.path.relpath(rust, REPO)} ({total} tests from "
+            f"{len(group)} spec(s))"
+        )
         if ensure_registration(spec):
             print(f"registered the test module at the end of {spec['register_in']}")
 
     if not ("--run" in flags or "--check" in flags):
         return 0
 
-    verdicts = run_tests([p["pin"] for p in spec["pins"]])
+    all_pins = [p["pin"] for _, sp in group for p in sp["pins"]]
+    verdicts = run_tests(all_pins)
     passed = {n for n, ok in verdicts.items() if ok}
-    for pin in spec["pins"]:
-        state = "PASS" if pin["pin"] in passed else "FAIL/MISSING"
-        print(f"  {pin['pin']}: {state}")
+    for _, sp in group:
+        for pin in sp["pins"]:
+            state = "PASS" if pin["pin"] in passed else "FAIL/MISSING"
+            print(f"  {pin['pin']}: {state}")
 
     if "--check" in flags:
-        return 0 if len(passed) == len(spec["pins"]) else 1
+        return 0 if len(passed) == len(all_pins) else 1
 
-    new_text, changed = flip(spec, text, passed)
-    if changed:
-        open(mpath, "w", encoding="utf-8").write(new_text)
-        print(f"updated {len(changed)} row(s) in {os.path.relpath(mpath, REPO)}")
-    if len(passed) != len(spec["pins"]):
-        print("some tests did not pass; those rows stay UNMIRRORED", file=sys.stderr)
+    red = 0
+    for f, sp in group:
+        mp = manifest_path(sp)
+        # Only THIS spec's pins may touch its manifest: a sibling spec's
+        # verdicts would add exec rows for pins the manifest never lists.
+        own = {p["pin"] for p in sp["pins"] if p["pin"] in passed}
+        new_text, changed = flip(sp, texts[mp], own)
+        if changed:
+            open(mp, "w", encoding="utf-8").write(new_text)
+            print(f"updated {len(changed)} row(s) in {os.path.relpath(mp, REPO)}")
+        red += sum(1 for p in sp["pins"] if p["pin"] not in passed)
+    if red:
+        print(f"{red} test(s) did not pass; those rows stay UNMIRRORED", file=sys.stderr)
         return 1
     return 0
 

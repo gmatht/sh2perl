@@ -9783,6 +9783,28 @@ branch winning regardless of order
 (`pin_both_numeric_flags_are_accepted_where_the_shell_refuses`). 10 new pins, 7
 new mutants.
 
+**F4's 48 pins now run against the source (all MAPPED).** The manifest's rows
+were the last big family with no executed test: `pin_specs/shir_native_pipelines.json`
+names each of the 48, and `gen_pin_tests.py` writes them into
+`src/transforms/native_pin_tests.rs`, which `shir_native_stmt.rs` already
+registers (`#[path = "native_pin_tests.rs"] mod pin_tests;`). That source file's
+sha256 is pinned by the rest of the manifest set, so the pins never edit it: the
+generator **merges every spec that names the same `rust_file`** into one module,
+which is how F1's 11 and F4's 48 became one `mod pin_tests` (59 tests; either
+spec regenerates all of them from both) instead of a second `#[path]` line.
+Each pin drives the real fold — `native_sort_stmt`, `native_echo_xargs_stmt`,
+`native_comm_stmt`, `native_diff_files_stmt`, `native_sort_file_stmt`,
+`native_ls_stmt` — to its emitted text, then runs that text the way the renderer
+would (the `use English` preamble, `__sh_num`, the `exit($main_exit_code)` end)
+on witness files it writes, and cross-checks `bash` where the law states
+agreement. Executing them found three divergences the laws do not claim, kept as
+pinned findings rather than weakened assertions: the xargs fold writes a trailing
+blank line (`A B CONTENT\n\n`, ` A\n\n`) where `echo` writes one newline — the
+law is the argv join, not the bytes; a reordering's `diff` script is a valid one
+but not GNU's (`0a1 >b / 2d2 <b` where `diff` prints `1,2c1,2`); and the `ls`
+fold reports status 2 for a missing operand where bash's `|| echo` reports 0
+(the model's `ls_rc` is the `ls` status, the shell's `||` swallows it).
+
 **What is NOT mirrored or NOT proved** — said plainly:
 - `sort`'s key **fidelity**, not its ordering (d-F4-3c, narrowed by d-F4-7):
   every accepted flag now carries an ordering law (§9), so what remains is
@@ -10244,7 +10266,10 @@ proved now:
   `-c N` first/last-byte windows with their length clamp match bash.
 
 Pins: `tail -c` clamps to the whole input, `head -c 0` is empty, `tr` leaves
-characters outside its set alone, `wc` needs one newline per line. Mutants,
+characters outside its set alone, `wc` needs one newline per line. All eleven
+rows are MAPPED (`pin_specs/f1_head_tail.json`, `gen_pin_tests.py --run`), and
+they share `src/transforms/native_pin_tests.rs` with F4's 48: the generator
+merges every spec that names the same `rust_file` into one generated module. Mutants,
 measured: skipping the translation (**17v/1e**), an off-by-one newline count
 (**15v/3e**), head taking the suffix (**17v/1e**), and tail clamping to empty
 (**16v/2e**) are counted; dropping join's later lines is rejected before
