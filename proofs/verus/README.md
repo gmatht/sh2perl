@@ -9670,12 +9670,12 @@ entry is not a lost rewrite but wrong output, so this is a soundness law.
   `record_file_write` has no source test, so all 9 pins are **UNMIRRORED by
   design** and no `[exec]` row exists.
 
-### Items F3 / F4 — `find`/`head`, `xargs`/`comm`, `diff`, `sort`/`ls` (18 + 160 obligations)
+### Items F3 / F4 — `find`/`head`, `xargs`/`comm`, `diff`, `sort`/`ls` (18 + 200 obligations)
 
     verus --triggers-mode silent --rlimit 40 proofs/verus/shir_native_find_ls.rs
     -> verification results:: 18 verified, 0 errors
     verus --triggers-mode silent --rlimit 40 proofs/verus/shir_native_pipelines.rs
-    -> verification results:: 160 verified, 0 errors
+    -> verification results:: 200 verified, 0 errors
 
 **F3 (`shir_native_find_ls.rs`).** The fold does not emit `find`; it emits a Perl
 walk whose matcher is `substr($__e, -N) eq Q`. Proved against an indexwise
@@ -9733,10 +9733,11 @@ is **exactly** the seven modelled spellings, in both directions (the `<==` half
 is what stops the gate refusing a word its own semantics describe), and
 `decode_flags_returns_the_or_of_the_words` says each flag is set iff a word that
 spells it appears — so order, repetition and interleaving cannot change the
-comparator. `sort_gate_selects_a_modelled_comparator` is the bridge to the
-laws: an accepted flag list selects the byte-order or `-n` path, and `-h` is
-proved to be the *only* accepted spelling the model does not cover
-(`sort_model_covers`, plus `pin_sort_gate_human_is_the_unmodelled_path`).
+comparator. `sort_gate_flags_are_the_words_flags` is the bridge to the
+laws: each of the three flags the fold decodes equals the OR of the words that
+spell it — with no `!h` restriction since d-F4-7 models the human key too, so
+`pin_sort_gate_human_is_covered_by_the_key_model` now checks that `-h`/`-hr`/`-rh`
+land on `sort_branch` 1 and its ordering law rather than on a gap.
 `sort_gate_refuses_an_unmodelled_word` generalizes the refusal: one foreign
 word anywhere in the list stops the fold. For the `sort FILE` fold,
 `decode_file_args_accepts_iff` gives its own grammar — per-**byte** `n`/`r`
@@ -9753,20 +9754,49 @@ place in this cluster where the gate is wider than the law's domain, and it is
 pinned as such (`pin_diff_gate_takes_a_flag_as_a_path`) rather than left
 implicit. 11 new pins, 6 new mutants.
 
+**d-F4-7 — every accepted flag has a proved comparator (closed).** §9 closes
+what §8 left open: `-h` and the float spellings are now *inside* an ordering law
+rather than footnotes. A `NumKey` is a sign, a no-leading-zero digit string and
+a power of ten, so the comparator is exact integer arithmetic and never touches
+`f64`; `lemma_nk_cmp_trans`/`_antisym`/`_decisive` (via
+`lemma_cmp_digits_pad`/`_le_trans` and `lemma_cmp_mag_le_trans`) make `nk_cmp` a
+**linear order**. `dec_key` is the whole `parse::<f64>` decimal grammar (sign,
+digits, fraction, `e`/`E` with an optional sign) and `human_key` is
+`human_size` (trim, an optional `K`/`M`/`G`/`T`/`k`/`m` suffix, the prefix's
+exact decimal, times `10^(3*unit)` — so `1.5K` is 1500, not 1536). `sel_key`
+picks between them, and `sort_s_is_ordered_and_a_permutation` +
+`sort_s_reversed_is_descending` prove one ordered-permutation law per key, once,
+with the key as a parameter — so `-n`, `-nr`, `-h` and `-hr` all share it.
+`every_accepted_flag_selects_a_proved_comparator` composes the gate with those
+laws: an accepted flag list puts `sort_branch` at 0 (decimal key), 1 (human key)
+or 2 (byte order, §5's law), and 0/1 carry §9's — **no accepted flag is left
+unclassified**. Three measured divergences from GNU `sort` fall out and are
+pinned as findings instead of edits to `src/` (its sha is pinned by the rest of
+the manifest set): the fold's `-h` multiplies by `10^3` where `sort -h` uses
+1024, so `1K` *ties* `1000` for the fold while the shell orders 1000 first
+(`pin_human_key_disagrees_with_the_shell_on_mixed_units`); the fold's `-n` is
+`parse::<f64>`, which takes exponents, where `sort -n` reads leading digits
+(`1e3` is 1000 for the fold, 1 for the shell —
+`pin_numeric_key_accepts_exponents_where_the_shell_does_not`); and the flag loop
+accepts `-n -h`, which the shell refuses as incompatible, with the numeric
+branch winning regardless of order
+(`pin_both_numeric_flags_are_accepted_where_the_shell_refuses`). 10 new pins, 7
+new mutants.
+
 **What is NOT mirrored or NOT proved** — said plainly:
-- `sort`'s float spellings and `-h` are not covered (d-F4-3c): `num_key` is the
-  integer fragment of `parse::<f64>` (`-12`, `007`), not `1.5`/`1e3`, and the
-  `human_size` key that `-h` uses is not modelled although the fold accepts it.
-  d-F4-6 now says **where** that boundary is: the flag gate is proved, `-h` is
-  proved to be the only accepted spelling the model does not cover, and `-u`,
-  `-k`, `-t`, long flags, a lone `-` and operands are proved refused. The
-  residual gap is the **input** side, which no gate can close because the fold
-  accepts any literal producer: `pin_float_spelling_is_outside_the_numeric_key`
-  pins `1.5` and `1e3` reading as key 0. `native_sort_file_stmt`'s numeric key
+- `sort`'s key **fidelity**, not its ordering (d-F4-3c, narrowed by d-F4-7):
+  every accepted flag now carries an ordering law (§9), so what remains is
+  faithfulness for spellings outside the modelled grammar. `num_key` is still
+  the integer fragment of `parse::<f64>`, and `dec_key`/`human_key` read
+  `inf`/`NaN`/`1_0`/`0x10` as key 0 where `parse::<f64>` reads infinity, NaN and
+  two accepted-but-different values (`pin_dec_key_falls_back_to_zero` pins that
+  choice), while `human_size` trims Unicode whitespace where
+  `trim_start`/`trim_end` model ASCII blanks. `-u`, `-k`, `-t`, long flags, a
+  lone `-` and operands are proved refused. `native_sort_file_stmt`'s numeric key
   (`__sh_num($a) <=> __sh_num($b)`) is a different fold (the `sort FILE`
-  shell-out) and is not covered either, though its *gate* is now proved. The
-  byte-level join of the sorted lines is the §1 `join_sep`/`echo_bytes` model,
-  not restated for sort.
+  shell-out) and is not covered, though its *gate* is proved. The byte-level join
+  of the sorted lines is the §1 `join_sep`/`echo_bytes` model, not restated for
+  sort.
 - `comm -12`'s general law IS proved (d-F4-4): `comm_12_is_the_intersection`
   says a line is printed **iff** both sorted files hold it, with
   `comm_12_only_common` as the soundness half (no sortedness hypothesis at all:
@@ -9799,7 +9829,7 @@ implicit. 11 new pins, 6 new mutants.
   simplification by the printed-pair pins. Still out of model: the byte-level
   hunk text (`@@` headers, `-`/`+` prefixes, the context window), which is the
   renderer's output rather than the walk's decision.
-- Pins: all 4 F3 pins and all 38 F4 pins are **UNMIRRORED**. The two
+- Pins: all 4 F3 pins and all 48 F4 pins are **UNMIRRORED**. The two
   `find_with[out]_head_*` tests exercise the same fold but assert its EMITTED
   TEXT, so they would not notice a change to the splice law; no source test
   asserts the matcher, the grammar, `comm` or the `xargs` fold. The manifests say
@@ -9839,7 +9869,22 @@ accept-iff law 148v/1e with the pins stripped, and are caught by the pins first
 when they are present; the diff gate refusing a flag-shaped operand fails
 `diff_gate_is_two_words_and_checks_nothing` the same way. So each gate law is
 load-bearing on its own, and the two `sort` laws split the two failure modes:
-who gets through (the iff) and what a word sets (the OR).
+who gets through (the iff) and what a word sets (the OR). F4 §9 (`d-F4-7`,
+`df0861a343ef`, its code unchanged by the later header-comment edit
+`1f8a503784aa`), seven key mutants, all rejected, each run twice — full file and
+with every `pub proof fn pin_*` stripped (the pins-stripped baseline is 152v/0e,
+which is how blind the law alone is): reversing `cmp_digits`, ignoring the sign in
+`nk_cmp`, `human_shift` losing its `K` multiplier, `dec_key` making a dotted
+spelling non-numeric, `cmp_mag` going partial on different digit counts,
+`sel_key` using the decimal key for `-h`, and inserting after instead of before
+equal keys. Attribution measured rather than assumed: the sign, the partial
+`cmp_mag` and the insertion-order edits fail the **law** (`lemma_nk_cmp_trans`
+1e; `lemma_cmp_mag_le_trans`+`lemma_nk_cmp_trans` 2e;
+`lemma_ins_s_sorted`/`_len`/`_cnt` 3e), while the other four leave a total order
+in place and are caught only by the pins — the reversed digit comparison (still a
+linear order), the dropped `K` and the non-numeric float and the decimal-key
+`-h` all verify 152v/0e with the pins stripped. So the law fixes the *shape* and
+the pinned values fix *which* total order and key.
 
 ## `shir_native_stmt.rs` — no single law; a decomposition plan (cluster C proved)
 

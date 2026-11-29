@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_pipelines
-# source sha: shir_native_stmt=3b243603f88f  proof sha: e57a4eff4313
+# source sha: shir_native_stmt=3b243603f88f  proof sha: 1f8a503784aa
 # source: src/transforms/shir_native_stmt.rs — cluster F4, `xargs` / `comm` /
 #   `diff` / `sort` / `ls`
 #   surface: native_echo_xargs_stmt (5290), native_comm_stmt (6756),
@@ -113,6 +113,25 @@
 #   lemma_rev_len, lemma_rev_index → lemma_rev_desc_lex / lemma_rev_desc_key (the
 #     mirror-index fact `rev(ys)[i] == ys[len-1-i]`)
 #   lemma_sorted_adj → lemma_rev_desc_lex (instance of `sorted` at index j)
+#   §9 (d-F4-7): `NumKey` (sign, no-leading-zero mantissa, power of ten) is an
+#     EXACT decimal value, so the comparator is integer arithmetic and never
+#     `f64`; `lemma_cmp_digits_self/antisym/decisive/le_zero/le_trans/pad`,
+#     `lemma_cmp_mag_antisym/le_trans` and `lemma_nk_cmp_self/antisym/decisive/
+#     trans` make `nk_cmp` a linear order; `dec_key` is the whole
+#     `parse::<f64>` decimal grammar (sign, digits, fraction, `e`/`E` with an
+#     optional sign) and `human_key` is `human_size` (trim, an optional
+#     K/M/G/T/k/m suffix, the prefix's exact decimal, times 10^(3*unit));
+#     `sel_key` picks between them; `lemma_asc_s_tail/cons`,
+#     `lemma_ins_s_sorted/len/cnt` give `sort_s_is_ordered_and_a_permutation`
+#     (ordered by the selected key AND a permutation) and `lemma_rev_desc_s`
+#     gives `sort_s_reversed_is_descending` for the `-r` half — one law per key,
+#     proved once with the key as a parameter, so `-n`/`-nr`/`-h`/`-hr` share it;
+#     `every_accepted_flag_selects_a_proved_comparator` composes the gate with
+#     those laws: an accepted flag list puts `sort_branch` at 0, 1 or 2 and 0/1
+#     carry the key law (2 is §5's byte order), so no accepted flag is left
+#     unclassified. `sort_gate_flags_are_the_words_flags` (d-F4-6, widened) no
+#     longer assumes `!h`: the flags the fold decodes are the flags its words
+#     spell, `-h` included.
 
 [pins]
 pin pin_xargs_appends_one_word -> UNMIRRORED (no source test covers the xargs fold)
@@ -144,7 +163,7 @@ pin pin_flag_spelling_nr_matches_n_then_r -> UNMIRRORED (`-nr`/`-rn` decode like
 pin pin_unknown_flag_is_refused -> UNMIRRORED (`-u` decodes to None, the shell-out stays)
 pin pin_sort_gate_accepts_the_modelled_spellings -> UNMIRRORED (the gate law's concrete side: -n/-r/-nr/-n -r/-r -r all decode)
 pin pin_sort_gate_refuses_the_unmodelled_flags -> UNMIRRORED (d-F4-6: -u/-k/-t refused, and refused in the MIDDLE of a list; a lone `-` and an operand are refused too)
-pin pin_sort_gate_human_is_the_unmodelled_path -> UNMIRRORED (d-F4-6: -h/-hr/-rh are ACCEPTED and set human — the one accepted, unmodelled path)
+pin pin_sort_gate_human_is_covered_by_the_key_model -> UNMIRRORED (d-F4-6+d-F4-7: -h/-hr/-rh are ACCEPTED and set human; `sort_branch` sends them to the human key, whose ordering law is §9's `sort_s_is_ordered_and_a_permutation` — the path is modelled now)
 pin pin_sort_gate_and_law_compose -> UNMIRRORED (d-F4-6: the gate accepts `-n`, so the -n law is what applies to the two-line file)
 pin pin_float_spelling_is_outside_the_numeric_key -> UNMIRRORED (d-F4-6: `1.5` and `1e3` read as key 0 — the input side is not gated)
 pin pin_file_sort_gate_refuses_what_the_pipeline_accepts -> UNMIRRORED (d-F4-6: the two `sort` folds have different grammars; -h refused here, accepted there)
@@ -153,6 +172,16 @@ pin pin_file_sort_gate_needs_exactly_one_operand -> UNMIRRORED (d-F4-6: no opera
 pin pin_diff_gate_takes_a_flag_as_a_path -> UNMIRRORED (d-F4-6: `diff -u F` FIRES with -u as a path — the gate is wider than the law's domain)
 pin pin_comm_gate_refuses_every_other_spelling -> UNMIRRORED (d-F4-6: -21/-1/-2/-3 refused, two -12s accepted)
 pin pin_comm_gate_is_order_free -> UNMIRRORED (d-F4-6: -12 before, between or after the paths all decode; no -12 refuses)
+pin pin_dec_key_reads_decimals_and_exponents -> UNMIRRORED (d-F4-7: `1.5`, `2`, `-3`, `1e3`, `.5` and `5.` decode to their exact values)
+pin pin_dec_key_falls_back_to_zero -> UNMIRRORED (d-F4-7: `abc`, `inf`, `1.5x`, the empty line and a leading blank read as key 0 — the `unwrap_or(0.0)` fallback, with `inf` a pinned modelling choice, not shell behaviour)
+pin pin_human_key_reads_the_suffix -> UNMIRRORED (d-F4-7: `1K`->10^3, `1.5K`->1.5*10^3 (1500, NOT 1536), `" 2M "`->2*10^6, `abc`->0, lowercase `g` is not a suffix)
+pin pin_key_order_on_the_spellings -> UNMIRRORED (d-F4-7: 1.5 < 2 < 10, -3 first, `1.5` ties `1.50`, `1K` ties `1000`, `500` < `1K`)
+pin pin_sort_s_numeric_orders_floats -> UNMIRRORED (d-F4-7: `-n` on 1.5/10/2 prints 1.5, 2, 10; `1.5` and `1.50` keep input order — the stability of the emitted `sort_by`)
+pin pin_sort_s_human_orders_sizes -> UNMIRRORED (d-F4-7: `-h` on 1K/1000/500 prints 500, 1K, 1000)
+pin pin_sort_s_reversed_descends -> UNMIRRORED (d-F4-7: the `-hr` half on the same file, and the multiset is kept)
+pin pin_human_key_disagrees_with_the_shell_on_mixed_units -> UNMIRRORED (d-F4-7 FINDING: fold `-h` ties `1K` with `1000` (decimal 1e3) while `sort -h` orders 1024 > 1000 — the fold's mixed-unit order is wrong against GNU, pinned rather than fixed)
+pin pin_numeric_key_accepts_exponents_where_the_shell_does_not -> UNMIRRORED (d-F4-7 FINDING: fold `-n` reads `1e3` as 1000 (`parse::<f64>`), `sort -n` as 1 (leading digits), so `1e3` vs `999` orders differently)
+pin pin_both_numeric_flags_are_accepted_where_the_shell_refuses -> UNMIRRORED (d-F4-7 FINDING: `-n -h` and `-h -n` decode (numeric branch wins, `sort_branch(true,true)==0`); the shell errors with "options are incompatible")
 
 [guards]
 guard law xargs_appends_the_input_word (the general agreement): PRESENT
@@ -189,15 +218,22 @@ guard comm_gate_refuses_a_foreign_flag (d-F4-6: `-21`/`-1`/`-2`/`-3`/`--total` s
 guard lemma_all_sort_flag_words_at / lemma_all_dash_at / lemma_nonflag_count_nonneg / lemma_nonflag_count_step / lemma_file_flags_ok_step: PRESENT
 guard lemma_digits_nonneg / lemma_asc_key_tail / lemma_ins_key_head / lemma_ins_key_sorted / lemma_ins_key_cnt / lemma_ins_key_len / lemma_sort_n_asc / lemma_sort_n_cnt / lemma_sort_n_len / lemma_pass_sort_len / lemma_ins_len: PRESENT
 guard lemma_rev_len / lemma_rev_index / lemma_rev_cnt / lemma_cnt_at_push / lemma_sorted_adj / lemma_rev_desc_lex / lemma_rev_desc_key: PRESENT
-guard sort's -h human_size key and float spellings: NOT PROVED (d-F4-3c; d-F4-6 narrows WHERE: the flag gate is now proved, and -h is proved to be the only ACCEPTED flag spelling the model does not cover, while -u/-k/-t/long/lone-dash/operands are proved refused. The residual gap is the INPUT side, which no gate can check because the fold accepts any literal producer: 1.5/1e3 read as key 0, pinned)
+guard law sort_s_is_ordered_and_a_permutation (d-F4-7: ordered by the SELECTED key and a permutation, for BOTH keys): PRESENT
+guard law sort_s_reversed_is_descending (d-F4-7: the reverse descends by the selected key, multiset kept): PRESENT
+guard law every_accepted_flag_selects_a_proved_comparator (d-F4-7: sort_branch 0/1 carry §9's key law, 2 is §5's byte order — no accepted flag unclassified): PRESENT
+guard law sort_gate_flags_are_the_words_flags (d-F4-6, widened: n/h/r each equal the OR of the words, with no `!h` hypothesis): PRESENT
+guard lemma_nk_cmp_trans / lemma_nk_cmp_antisym / lemma_nk_cmp_decisive (d-F4-7: nk_cmp is a linear order): PRESENT
+guard lemma_cmp_digits_self / _antisym / _decisive / _le_zero / _le_trans / _pad, lemma_cmp_mag_antisym / _le_trans: PRESENT
+guard lemma_asc_s_tail / lemma_asc_s_cons / lemma_ins_s_sorted / lemma_ins_s_len / lemma_ins_s_cnt / lemma_rev_desc_s: PRESENT
+guard sort's key FIDELITY outside the modelled grammar: NOT PROVED (d-F4-3c, narrowed by d-F4-7: the ORDERING is proved for every accepted flag and both keys; what is not modelled is `inf`/`NaN`/`1_0`/`0x10` (key 0 here, infinity/NaN/two values in `parse::<f64>`) and Unicode whitespace in `human_size`'s trim (ASCII blanks here))
 guard native_sort_file_stmt's numeric key: NOT PROVED (a different fold, outside this cluster; its GATE is now proved by d-F4-6 — per-byte n/r flags, one operand, -h refused)
 guard law diff_prints_iff_the_files_differ (d-F4-5b, both directions): PRESENT
 guard lemma_silent_walk_matches (silence ⇒ equal cursors and prefixes): PRESENT
 guard printf/echo escape decoding: DELEGATED to cluster E (shir_native_echo.rs)
 
 [counts]
-160 verified, 0 errors (verus --triggers-mode silent --rlimit 40 shir_native_pipelines.rs)
-38 pins, all UNMIRRORED: the module's 8 tests cover command chains, file tests and
+200 verified, 0 errors (verus --triggers-mode silent --rlimit 40 shir_native_pipelines.rs)
+48 pins, all UNMIRRORED: the module's 8 tests cover command chains, file tests and
 the two find/head walks — none exercises comm, the xargs fold, the diff fold, sort
 or ls. (The 8 tests are in shir_native_stmt.rs; the two find/head ones assert the
 EMITTED TEXT of their walk, which no law here models, so they are not mirrors.)
@@ -388,3 +424,49 @@ re-checked after the battery and is still e57a4eff4313:
   while G1c, which really narrows the accept set, fails it (124v/1e). The two laws
   therefore cover the two failure modes separately: who gets through (the iff) and
   what they set (the OR lemma).
+
+d-F4-7 KEY/SORT mutants (measured 2026-11-29 against proof sha df0861a343ef, baseline
+200v/0e, whose code is unchanged by the later header-comment edit 1f8a503784aa). Each
+mutant is a separate /tmp copy of that sha, so the proof bytes under test were never
+rewritten; the base copy's sha256 was re-checked after the battery (df0861a343ef),
+source untouched (shir_native_stmt=3b243603f88f).
+Attribution was MEASURED, not assumed: every mutant was run twice, once on the full
+file and once with every `pub proof fn pin_*` block stripped (the pins-stripped
+baseline is 152v/0e — that is how blind the law alone is):
+  M1  cmp_digits compares the wrong way              rejected by pin_key_order_on_the_spellings
+                                                     (pins stripped: 152v/0e — the reversal is
+                                                     still a linear order, so ONLY the pin can
+                                                     see it: the law pins the relation to the
+                                                     value, not just its shape)
+  M2  nk_cmp ignores the sign                        rejected at lemma_nk_cmp_trans
+                                                     (pins stripped: 1 error, transitivity of
+                                                     the sign ordering fails — LAW)
+  M3  human_shift ignores the K unit                 rejected by pin_human_key_reads_the_suffix
+                                                     (pins stripped: 152v/0e — dropping the
+                                                     multiplier keeps a total order, so only
+                                                     the key VALUE pins see it)
+  M4  dec_key makes a dotted spelling non-numeric    rejected by
+                                                     pin_dec_key_reads_decimals_and_exponents
+                                                     (pins stripped: 152v/0e — "the float key
+                                                     silently non-numeric" is a VALUE change,
+                                                     not an ordering one)
+  M5  cmp_mag partial on different digit counts      rejected at lemma_cmp_mag_le_trans and
+                                                     lemma_nk_cmp_trans (pins stripped: 2
+                                                     errors — weakening the human-size order to
+                                                     a partial order breaks the law itself)
+  M6  sel_key accepts -h with no human key           rejected by pin_sort_s_human_orders_sizes
+                                                     (pins stripped: 152v/0e — using the decimal
+                                                     key for `-h` is still a total order, so the
+                                                     law cannot see it and the pin must)
+  M7  insert after equal keys instead of before      rejected at lemma_ins_s_sorted /
+                                                     lemma_ins_s_len / lemma_ins_s_cnt (pins
+                                                     stripped: 3 errors) and by
+                                                     pin_sort_s_numeric_orders_floats: the
+                                                     proof's insertion step is load-bearing for
+                                                     both the law's own induction and stability
+  Every rejection inspected: all are VERIFICATION failures (`expression simplifies to ...`
+  at a `by (compute)` pin, or a failed postcondition/assertion in a lemma), none a
+  mutant-spelling compile error. The split is the point of the battery: M2/M5/M7 are
+  caught by the ORDERING LAW alone, M1/M3/M4/M6 only by the pins — each of those four
+  leaves a total order in place while changing WHICH total order or which key value, so
+  the law's shape survives and the pinned values are what hold the model to the source.

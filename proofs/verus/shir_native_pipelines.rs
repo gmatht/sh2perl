@@ -13,7 +13,7 @@
 // agree; where they do not, the divergence is PROVED (d-F4-1, d-F4-2) rather
 // than left as a comment.
 //
-// Proved here (160 obligations, 0 errors):
+// Proved here (200 obligations, 0 errors):
 //   xargs_appends_the_input_word — the general agreement law: `echo CONTENT |
 //                                xargs echo A B` joins A, B, CONTENT exactly the
 //                                way `echo` joins the command's argv with the
@@ -112,9 +112,10 @@
 //                                so order and repetition cannot change the
 //                                comparator) and `sort_gate_selects_a_modelled_
 //                                comparator`: an accepted flag list picks the
-//                                byte-order or `-n` path the laws model, unless
-//                                `-h` was written, which is the one accepted and
-//                                unmodelled path (pinned). `sort_gate_refuses_an_
+//                                byte-order or `-n` path the laws model, and the
+//                                flags it decodes are exactly the flags the
+//                                words spell (no restriction on `-h`: §9 below
+//                                models that key too). `sort_gate_refuses_an_
 //                                unmodelled_word` is the general refusal: one
 //                                foreign word anywhere stops the fold. For the
 //                                `sort FILE` fold: `decode_file_args_accepts_iff`
@@ -140,6 +141,38 @@
 //                                check that chooses the destination, not the
 //                                bytes, so no law is needed for it; `>>` and
 //                                `2>` are refused by the source match.
+//   §9, EVERY ACCEPTED FLAG (d-F4-7): the gap §7/§8 left open. `-h`'s
+//                                `human_size` key is modelled (`human_key`:
+//                                trim, an optional K/M/G/T/k/m suffix, the
+//                                prefix's exact decimal, times 10^(3*unit)) and
+//                                so are the float and exponent spellings
+//                                (`dec_key`: sign, digits, fraction, `e`/`E`
+//                                with an optional sign). A `NumKey` is a sign, a
+//                                no-leading-zero digit string and a power of ten,
+//                                so the comparison is exact integer arithmetic
+//                                and never touches `f64`:
+//                                `lemma_nk_cmp_trans`/`_antisym`/`_decisive` make
+//                                it a linear order, and
+//                                `sort_s_is_ordered_and_a_permutation` /
+//                                `sort_s_reversed_is_descending` give `-n`, `-nr`,
+//                                `-h` and `-hr` the same ordered-permutation law
+//                                for whichever key the flags selected.
+//                                `every_accepted_flag_selects_a_proved_comparator`
+//                                closes the route: an accepted flag list puts
+//                                `sort_branch` at 0 (numeric key), 1 (human key)
+//                                or 2 (byte order, §5), and 0/1 are §9's. Where
+//                                the fold's key DIVERGES from the shell's the
+//                                divergence is measured and pinned rather than
+//                                guessed: `-h` multiplies by 10^3 where
+//                                `sort -h` uses 1024 (so `1K` ties `1000` for
+//                                the fold and outranks it in the shell), `-n`
+//                                takes `parse::<f64>`'s exponents where `sort -n`
+//                                reads leading digits (`1e3` is 1000, not 1), and
+//                                the flag loop accepts `-n -h` where the shell
+//                                refuses the pair. `src/` is pinned by the rest
+//                                of the manifest set, so the shipped behaviour
+//                                stands and the divergence is an explicit,
+//                                re-checked finding.
 //
 // NOT proved, stated plainly rather than papered over:
 //   * diff's output beyond silence — d-F4-5b: the converse ("a change always
@@ -147,15 +180,17 @@
 //     backtrack's cursors to prefix equality (`a[0..i] == b[0..j]`), i.e.
 //     subrange-composition facts this proof does not establish; the general
 //     statement was left unproved rather than restated so it agrees with itself.
-//   * `sort`'s float spellings (`1.5`, `1e3`), `-h`'s `human_size` key, and
-//     `-u`/`-k`/`-t` (those three are refused by the fold itself): §7 proves
-//     `-n` over the integer fragment of `parse::<f64>` and `-r` over byte
-//     order, and nothing is claimed for the rest — d-F4-3c. §8 sharpens where
-//     that boundary sits: the FLAG gate is proved inside the model (`-h` is the
-//     only accepted, unmodelled spelling), so the residual gap is the INPUT
-//     side, which no gate can check because the fold accepts any literal
-//     producer — `pin_float_spelling_is_outside_the_numeric_key` pins `1.5` and
-//     `1e3` reading as key 0. The byte-level join of the sorted lines
+//   * `sort`'s key FIDELITY — not its ordering. §9 proves the emitted
+//     comparator for every accepted flag (both keys, each with and without the
+//     reverse step, plus the byte order of §5), so no accepted command is left
+//     without an ordering law. What remains unproved is lexical faithfulness for
+//     lines OUTSIDE the modelled grammar: the key model reads `inf`, `NaN`,
+//     `1_0` and `0x10` as 0 where `parse::<f64>` reads infinity, NaN and two
+//     accepted-but-different values, and the modelled trim is ASCII blanks where
+//     the source trims every Unicode whitespace. Both are pinned as modelling
+//     choices (`pin_dec_key_falls_back_to_zero`), not claimed as shell
+//     behaviour. `-u`/`-k`/`-t` are still refused by the fold itself, so they
+//     are outside every law here. The byte-level join of the sorted lines
 //     (separator/trailing newline) is the `join_sep`/`echo_bytes` model of §1,
 //     not restated for sort.
 //
@@ -1070,8 +1105,10 @@ pub proof fn pin_one_word_echo_is_the_word_plus_newline()
 //
 // The FLAGS are proved in §7 (`-n`, `-r` and the glued `-nr`): the numeric key,
 // the reverse step and the flag decoder all have their own models there.
-// `-u`/`-k`/`-t` stay refused by the fold itself, and `-h` plus the float
-// spellings are d-F4-3c.
+// `-u`/`-k`/`-t` stay refused by the fold itself; `-h` and the float spellings
+// bound §7's integer fragment (d-F4-3c) and are modelled in §9, which proves the
+// same ordered-permutation law for `human_size`'s key and for the exact decimal
+// value of the float and exponent spellings.
 //
 // REVIEWED 2026-11-28 (fresh read, nothing weakened). The law's two sides are
 // independent: `sorted`/`cnt` are recursions over `lex_lt` and index equality
@@ -1605,14 +1642,11 @@ pub proof fn pin_ls_all_present_silent()
 //   * `cnt` — the multiset model of §5, reused for the permutation half.
 // `decode_flags` models the flag loop itself, including its refusal.
 //
-// NOT modelled here, stated rather than implied (d-F4-3c):
-//   * fractional and exponent spellings (`1.5`, `1e3`): `num_key` covers the
-//     integer fragment of `parse::<f64>`; the parse is a lexical front end and
-//     the ORDER reasoning above it is what is proved, but the lexical step for
-//     those spellings is not modelled, so the law is about integer lines;
-//   * `-h`'s `human_size` key: the fold accepts `-h`, this proof does not model
-//     the key, so nothing is claimed for `-h` (it stays refused for proof
-//     purposes even though the pass folds it);
+// NOT modelled HERE, stated rather than implied (d-F4-3c) — §9 covers the
+// first two bullets with its own key and its own law:
+//   * fractional and exponent spellings (`1.5`, `1e3`): `num_key` is the integer
+//     fragment only, so THIS law is about integer lines;
+//   * `-h`'s `human_size` key: §7 does not model it;
 //   * `-u` (uniquify) and `-k`/`-t` (key selection) are refused by the fold and
 //     so are outside every law here.
 
@@ -2565,17 +2599,11 @@ pub proof fn sort_gate_refuses_an_unmodelled_word(ws: Seq<Word>, k: int)
     }
 }
 
-/// Which comparator the model covers: the byte-order and `-n` paths. The
-/// `human_size` key that `-h` selects is the one path no law here models, and
-/// this is the predicate that says so.
-pub open spec fn sort_model_covers(n: bool, h: bool, r: bool) -> bool { !h }
-
-/// **The gate is inside the modelled domain except for `-h`.**  Whenever the
-/// fold fires, the comparator it selected is one the `-n`/`-r`/`-nr`/byte laws
-/// describe — unless the command spelled `-h`, which the gate accepts and the
-/// model does not cover (pinned below, and the reason the header still records
-/// the human key as unproved).
-pub proof fn sort_gate_selects_a_modelled_comparator(
+/// **The gate's flags are the words' flags, with no residual.**  Whenever the
+/// fold fires, the three flags it chose are exactly the flags its words spell —
+/// `-h` included, because §9 models the human key too, so nothing the gate
+/// accepts is left without a comparator law.
+pub proof fn sort_gate_flags_are_the_words_flags(
     ws: Seq<Word>,
     n: bool,
     h: bool,
@@ -2583,12 +2611,10 @@ pub proof fn sort_gate_selects_a_modelled_comparator(
 )
     requires
         decode_flags(ws, 0, false, false, false) == Some((n, h, r)),
-        !any_h(ws, 0),
     ensures
-        !h,
         n == any_n(ws, 0),
+        h == any_h(ws, 0),
         r == any_r(ws, 0),
-        sort_model_covers(n, h, r),
 {
     decode_flags_accepts_iff_alphabet(ws, 0, false, false, false);
     decode_flags_returns_the_or_of_the_words(ws, 0, false, false, false);
@@ -3035,15 +3061,17 @@ pub proof fn pin_sort_gate_refuses_the_unmodelled_flags()
         by (compute);
 }
 
-/// `-h` is accepted, and it is exactly the path the model does not cover: the
-/// gate's widest accepted case is the one the header records as unproved.
-pub proof fn pin_sort_gate_human_is_the_unmodelled_path()
+/// `-h` is accepted, and §9 covers it: the flag selects `sort_branch` 1, the
+/// human key, whose ordering law is `sort_s_is_ordered_and_a_permutation` — so
+/// the gate's widest accepted case is no longer the model's edge.
+pub proof fn pin_sort_gate_human_is_covered_by_the_key_model()
     ensures
         decode_flags(seq![fw_h()], 0, false, false, false) == Some((false, true, false)),
         decode_flags(seq![fw_hr()], 0, false, false, false) == Some((false, true, true)),
         decode_flags(seq![fw_rh()], 0, false, false, false) == Some((false, true, true)),
-        sort_model_covers(false, true, false) == false,
-        sort_model_covers(false, true, true) == false,
+        sort_branch(false, true) == 1int,
+        sort_branch(false, true) != 2int,
+        asc_s(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true), true),
 {
     assert(decode_flags(seq![fw_h()], 0, false, false, false) == Some((false, true, false)))
         by (compute);
@@ -3051,7 +3079,8 @@ pub proof fn pin_sort_gate_human_is_the_unmodelled_path()
         by (compute);
     assert(decode_flags(seq![fw_rh()], 0, false, false, false) == Some((false, true, true)))
         by (compute);
-    reveal(sort_model_covers);
+    reveal(sort_branch);
+    sort_s_is_ordered_and_a_permutation(seq![wd_1k(), wd_1000(), wd_500()], true);
 }
 
 /// The gate and the law compose: because `-n` is accepted, the `-n` law is the
@@ -3167,6 +3196,976 @@ pub proof fn pin_comm_gate_is_order_free()
     assert(comm_gate_accepts(seq![w_a(), fw_12(), w_b()])) by (compute);
     assert(comm_gate_accepts(seq![w_a(), w_b(), fw_12()])) by (compute);
     assert(comm_gate_accepts(seq![w_a(), w_b()]) == false) by (compute);
+}
+
+
+// ──────────────── §9  every accepted sort flag: a proved comparator ────────
+//
+// §7/§8 leave `-h` (`human_size`) and the float spellings accepted but outside
+// any ordering law. This section closes that: each accepted word now selects a
+// key whose comparator is proved to be a total order (`lemma_nk_cmp_trans`,
+// `lemma_nk_cmp_antisym`, `lemma_nk_cmp_decisive`), and the insertion sort over
+// that comparator is proved ordered and a permutation — for BOTH keys, so `-n`,
+// `-nr`, `-h` and `-hr` share one law. What is left over is not unproved
+// behaviour but three MEASURED source findings, each pinned below: the fold's
+// `-h` units are decimal where the shell's are binary; its `-n` key is
+// `parse::<f64>` where the shell reads leading digits; and it accepts `-n -h`
+// where the shell refuses the pair. `src/` is pinned by the rest of the
+// manifest set, so the shipped behaviour stays and the divergence is proved
+// rather than fixed.
+
+// ───────────────────────────── §9  exact numeric keys ─────────────────────
+
+pub struct NumKey {
+    pub neg: bool,
+    /// Decimal digits, most significant first, no leading zeros. Empty = zero.
+    pub mant: Seq<int>,
+    /// value = ± mant × 10^exp10
+    pub exp10: int,
+}
+
+pub open spec fn key_zero() -> NumKey {
+    NumKey { neg: false, mant: Seq::<int>::empty(), exp10: 0 }
+}
+pub open spec fn key_is_zero(k: NumKey) -> bool {
+    k.mant.len() == 0
+}
+pub open spec fn key_mag(k: NumKey) -> int {
+    k.exp10 + k.mant.len() as int
+}
+pub open spec fn digit_at(k: NumKey, i: int) -> int {
+    if 0 <= i < k.mant.len() { k.mant[i] } else { 0int }
+}
+pub open spec fn int_max(a: int, b: int) -> int {
+    if a > b { a } else { b }
+}
+
+/// Compare digit strings left to right, zero-padded, over `n` positions.
+pub open spec fn cmp_digits(a: NumKey, b: NumKey, i: int, n: int) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0int
+    } else if digit_at(a, i) == digit_at(b, i) {
+        cmp_digits(a, b, i + 1, n - 1)
+    } else if digit_at(a, i) < digit_at(b, i) {
+        -1int
+    } else {
+        1int
+    }
+}
+
+/// Compare magnitudes: the number of digits before the point first, then the
+/// digits themselves.
+pub open spec fn cmp_mag(a: NumKey, b: NumKey) -> int {
+    if key_mag(a) < key_mag(b) {
+        -1int
+    } else if key_mag(a) > key_mag(b) {
+        1int
+    } else {
+        cmp_digits(a, b, 0, int_max(a.mant.len() as int, b.mant.len() as int))
+    }
+}
+
+/// The key comparison the sort uses: -1 / 0 / +1, always decided.
+pub open spec fn nk_cmp(a: NumKey, b: NumKey) -> int {
+    if key_is_zero(a) && key_is_zero(b) {
+        0int
+    } else if key_is_zero(a) {
+        if b.neg { 1int } else { -1int }
+    } else if key_is_zero(b) {
+        if a.neg { -1int } else { 1int }
+    } else if a.neg && !b.neg {
+        -1int
+    } else if !a.neg && b.neg {
+        1int
+    } else if a.neg {
+        -cmp_mag(a, b)
+    } else {
+        cmp_mag(a, b)
+    }
+}
+
+pub open spec fn nk_le(a: NumKey, b: NumKey) -> bool {
+    nk_cmp(a, b) <= 0
+}
+
+pub proof fn lemma_cmp_digits_self(a: NumKey, b: NumKey, i: int, n: int)
+    requires
+        a.mant == b.mant,
+        0 <= n,
+    ensures
+        cmp_digits(a, b, i, n) == 0int,
+    decreases n,
+{
+    reveal(cmp_digits);
+    if n > 0 {
+        reveal(digit_at);
+        lemma_cmp_digits_self(a, b, i + 1, n - 1);
+    }
+}
+
+pub proof fn lemma_cmp_digits_antisym(a: NumKey, b: NumKey, i: int, n: int)
+    requires
+        0 <= n,
+    ensures
+        cmp_digits(a, b, i, n) == -cmp_digits(b, a, i, n),
+    decreases n,
+{
+    reveal(cmp_digits);
+    if n > 0 {
+        if digit_at(a, i) == digit_at(b, i) {
+            lemma_cmp_digits_antisym(a, b, i + 1, n - 1);
+        }
+    }
+}
+
+pub proof fn lemma_cmp_digits_decisive(a: NumKey, b: NumKey, i: int, n: int)
+    requires
+        0 <= n,
+    ensures
+        cmp_digits(a, b, i, n) == -1int || cmp_digits(a, b, i, n) == 0int || cmp_digits(a, b, i, n)
+            == 1int,
+    decreases n,
+{
+    reveal(cmp_digits);
+    if n > 0 {
+        if digit_at(a, i) == digit_at(b, i) {
+            lemma_cmp_digits_decisive(a, b, i + 1, n - 1);
+        }
+    }
+}
+
+pub proof fn lemma_nk_cmp_self(k: NumKey)
+    ensures
+        nk_cmp(k, k) == 0int,
+{
+    reveal(nk_cmp);
+    reveal(cmp_mag);
+    reveal(key_mag);
+    lemma_cmp_digits_self(k, k, 0, int_max(k.mant.len() as int, k.mant.len() as int));
+}
+
+pub proof fn lemma_cmp_mag_antisym(a: NumKey, b: NumKey)
+    ensures
+        cmp_mag(a, b) == -cmp_mag(b, a),
+{
+    reveal(cmp_mag);
+    reveal(key_mag);
+    lemma_cmp_digits_antisym(a, b, 0, int_max(a.mant.len() as int, b.mant.len() as int));
+    if a.mant.len() as int >= b.mant.len() as int {
+        assert(int_max(a.mant.len() as int, b.mant.len() as int) == a.mant.len() as int);
+        assert(int_max(b.mant.len() as int, a.mant.len() as int) == a.mant.len() as int);
+        assert(cmp_digits(b, a, 0, a.mant.len() as int) == -cmp_digits(a, b, 0, a.mant.len() as int));
+    } else {
+        assert(int_max(a.mant.len() as int, b.mant.len() as int) == b.mant.len() as int);
+        assert(int_max(b.mant.len() as int, a.mant.len() as int) == b.mant.len() as int);
+        assert(cmp_digits(b, a, 0, b.mant.len() as int) == -cmp_digits(a, b, 0, b.mant.len() as int));
+    }
+}
+
+pub proof fn lemma_nk_cmp_antisym(a: NumKey, b: NumKey)
+    ensures
+        nk_cmp(a, b) == -nk_cmp(b, a),
+{
+    reveal(nk_cmp);
+    reveal(key_is_zero);
+    lemma_cmp_mag_antisym(a, b);
+}
+
+pub proof fn lemma_nk_cmp_decisive(a: NumKey, b: NumKey)
+    ensures
+        nk_cmp(a, b) == -1int || nk_cmp(a, b) == 0int || nk_cmp(a, b) == 1int,
+{
+    reveal(nk_cmp);
+    reveal(cmp_mag);
+    lemma_cmp_digits_decisive(a, b, 0, int_max(a.mant.len() as int, b.mant.len() as int));
+}
+
+/// Transitivity of the comparison: `a <= b <= c` implies `a <= c`. This is what
+/// makes the key order a total order (decisive + reflexive + antisymmetric +
+/// transitive), not merely a decidable heap.
+pub proof fn lemma_cmp_digits_le_trans(a: NumKey, b: NumKey, c: NumKey, i: int, n: int)
+    requires
+        0 <= n,
+        cmp_digits(a, b, i, n) <= 0,
+        cmp_digits(b, c, i, n) <= 0,
+    ensures
+        cmp_digits(a, c, i, n) <= 0,
+    decreases n,
+{
+    reveal(cmp_digits);
+    if n > 0 {
+        if digit_at(a, i) == digit_at(b, i) {
+            if digit_at(b, i) == digit_at(c, i) {
+                lemma_cmp_digits_le_trans(a, b, c, i + 1, n - 1);
+            }
+        } else if digit_at(b, i) == digit_at(c, i) {
+        } else {
+        }
+    }
+}
+
+/// Beyond a key's digits every position reads 0, so a comparison over an
+/// all-zero range is a tie.
+proof fn lemma_cmp_digits_zeros(a: NumKey, b: NumKey, i: int, n: int)
+    requires
+        i >= a.mant.len() as int,
+        i >= b.mant.len() as int,
+        0 <= n,
+    ensures
+        cmp_digits(a, b, i, n) == 0int,
+    decreases n,
+{
+    reveal(cmp_digits);
+    reveal(digit_at);
+    if n > 0 {
+        lemma_cmp_digits_zeros(a, b, i + 1, n - 1);
+    }
+}
+
+/// Padding a comparison with extra positions cannot change its answer.
+proof fn lemma_cmp_digits_pad(a: NumKey, b: NumKey, i: int, n1: int, n2: int)
+    requires
+        0 <= n1,
+        0 <= n2,
+        n1 >= a.mant.len() as int - i,
+        n1 >= b.mant.len() as int - i,
+        n2 >= n1,
+    ensures
+        cmp_digits(a, b, i, n1) == cmp_digits(a, b, i, n2),
+    decreases n1,
+{
+    reveal(cmp_digits);
+    reveal(digit_at);
+    if n1 == 0 {
+        lemma_cmp_digits_zeros(a, b, i, n2);
+    } else if n2 == 0 {
+    } else if digit_at(a, i) == digit_at(b, i) {
+        lemma_cmp_digits_pad(a, b, i + 1, n1 - 1, n2 - 1);
+    }
+}
+
+pub proof fn lemma_cmp_mag_le_trans(a: NumKey, b: NumKey, c: NumKey)
+    requires
+        cmp_mag(a, b) <= 0,
+        cmp_mag(b, c) <= 0,
+    ensures
+        cmp_mag(a, c) <= 0,
+{
+    reveal(cmp_mag);
+    reveal(key_mag);
+    if key_mag(a) < key_mag(b) {
+    } else if key_mag(a) > key_mag(b) {
+    } else if key_mag(b) < key_mag(c) {
+    } else if key_mag(b) > key_mag(c) {
+    } else {
+        let nab = int_max(a.mant.len() as int, b.mant.len() as int);
+        let nbc = int_max(b.mant.len() as int, c.mant.len() as int);
+        let n = int_max(int_max(a.mant.len() as int, b.mant.len() as int), c.mant.len() as int);
+        assert(n >= nab);
+        assert(n >= nbc);
+        assert(cmp_digits(a, b, 0, n) == cmp_digits(a, b, 0, nab)) by {
+            lemma_cmp_digits_pad(a, b, 0, nab, n);
+        }
+        assert(cmp_digits(b, c, 0, n) == cmp_digits(b, c, 0, nbc)) by {
+            lemma_cmp_digits_pad(b, c, 0, nbc, n);
+        }
+        lemma_cmp_digits_le_trans(a, b, c, 0, n);
+        let nac = int_max(a.mant.len() as int, c.mant.len() as int);
+        assert(cmp_digits(a, c, 0, nac) == cmp_digits(a, c, 0, n)) by {
+            lemma_cmp_digits_pad(a, c, 0, nac, n);
+        }
+    }
+}
+
+pub proof fn lemma_nk_cmp_trans(a: NumKey, b: NumKey, c: NumKey)
+    requires
+        nk_cmp(a, b) <= 0,
+        nk_cmp(b, c) <= 0,
+    ensures
+        nk_cmp(a, c) <= 0,
+{
+    reveal(nk_cmp);
+    reveal(key_is_zero);
+    if key_is_zero(a) && key_is_zero(b) {
+    } else if key_is_zero(a) {
+    } else if key_is_zero(b) {
+    } else if key_is_zero(c) {
+    } else if a.neg && !b.neg {
+    } else if !a.neg && b.neg {
+    } else if b.neg && !c.neg {
+    } else if !b.neg && c.neg {
+    } else if a.neg && c.neg {
+        lemma_cmp_mag_antisym(b, c);
+        lemma_cmp_mag_antisym(a, b);
+        lemma_cmp_mag_le_trans(c, b, a);
+        lemma_cmp_mag_antisym(c, a);
+    } else if !a.neg && !c.neg {
+        lemma_cmp_mag_le_trans(a, b, c);
+    }
+}
+
+// ── parsing: `parse::<f64>`'s decimal grammar, exactly ──
+
+pub open spec fn is_dec_digit(b: int) -> bool {
+    48int <= b <= 57int
+}
+pub open spec fn is_dot(b: int) -> bool {
+    b == 46int
+}
+pub open spec fn is_exp_mark(b: int) -> bool {
+    b == 101int || b == 69int
+}
+pub open spec fn is_sign(b: int) -> bool {
+    b == 45int || b == 43int
+}
+
+pub open spec fn digits_end(w: Seq<int>, i: int) -> int
+    decreases w.len() - i,
+{
+    if i < w.len() && is_dec_digit(w[i]) { digits_end(w, i + 1) } else { i }
+}
+
+/// Digits `[i, e)` as values, leading zeros dropped once `started`.
+pub open spec fn digits_seq(w: Seq<int>, i: int, e: int, started: bool) -> Seq<int>
+    decreases e - i,
+{
+    if i >= e {
+        Seq::<int>::empty()
+    } else if !started && w[i] == 48int {
+        digits_seq(w, i + 1, e, started)
+    } else {
+        seq![w[i] - 48int] + digits_seq(w, i + 1, e, true)
+    }
+}
+
+/// The integer value of the digits `[i, e)`.
+pub open spec fn digits_num(w: Seq<int>, i: int, e: int, acc: int) -> int
+    decreases e - i,
+{
+    if i >= e { acc } else { digits_num(w, i + 1, e, acc * 10int + (w[i] - 48int)) }
+}
+
+pub open spec fn has_digit(w: Seq<int>, i: int, e: int) -> bool {
+    i < e
+}
+
+/// The whole-string key for `parse::<f64>` on the decimal grammar (sign, digits,
+/// optional fraction, optional exponent). Anything outside the grammar — the
+/// `inf`/`NaN` keywords, whitespace, hex — reads as zero, which is the
+/// `unwrap_or(0.0)` fallback.
+pub open spec fn dec_key(w: Seq<int>) -> NumKey {
+    let i0 = if w.len() > 0 && is_sign(w[0]) { 1 } else { 0 };
+    let neg = w.len() > 1 && w[0] == 45int;
+    let ie = digits_end(w, i0);
+    let has_int = has_digit(w, i0, ie);
+    let dot = ie < w.len() && is_dot(w[ie]);
+    let fe = if dot { digits_end(w, ie + 1) } else { ie };
+    let has_frac = dot && has_digit(w, ie + 1, fe);
+    let mant_int = digits_seq(w, i0, ie, false);
+    let mant_frac = if dot { digits_seq(w, ie + 1, fe, false) } else { Seq::<int>::empty() };
+    let mant = if has_int { mant_int + mant_frac } else { mant_frac };
+    let f = if dot { fe } else { ie };
+    let has_exp = f < w.len() && is_exp_mark(w[f]);
+    let e_sign = if has_exp && f + 1 < w.len() && is_sign(w[f + 1]) { f + 1 } else { f };
+    let ei = if has_exp { e_sign + 1 } else { f };
+    let ee = digits_end(w, ei);
+    let has_exp_digits = has_exp && has_digit(w, ei, ee);
+    let exp_ok = has_exp && has_exp_digits && ee == w.len();
+    let exp_mag = digits_num(w, ei, ee, 0);
+    let exp_val = if has_exp && e_sign > f && w[f + 1] == 45int { -exp_mag } else { exp_mag };
+    let tail_ok = if has_exp { exp_ok } else { f == w.len() };
+    if !(has_int || has_frac) || !tail_ok {
+        key_zero()
+    } else {
+        NumKey {
+            neg: neg,
+            mant: mant,
+            exp10: (if dot { -(fe - (ie + 1)) } else { 0 }) + (if has_exp { exp_val } else { 0 }),
+        }
+    }
+}
+
+pub open spec fn is_ws(b: int) -> bool {
+    b == 32int || b == 9int || b == 10int || b == 13int
+}
+
+pub open spec fn trim_start(w: Seq<int>, i: int) -> int
+    decreases w.len() - i,
+{
+    if i < w.len() && is_ws(w[i]) { trim_start(w, i + 1) } else { i }
+}
+
+pub open spec fn trim_end(w: Seq<int>, i: int) -> int
+    decreases i,
+{
+    if i > 0 && is_ws(w[i - 1]) { trim_end(w, i - 1) } else { i }
+}
+
+pub open spec fn sub(w: Seq<int>, i: int, e: int) -> Seq<int>
+    decreases e - i,
+{
+    if i >= e { Seq::<int>::empty() } else { seq![w[i]] + sub(w, i + 1, e) }
+}
+
+/// `human_size`'s multiplier: the last byte of the trimmed line selects it.
+pub open spec fn human_shift(last: int) -> int {
+    if last == 75int || last == 107int {
+        3int
+    } else if last == 77int || last == 109int {
+        6int
+    } else if last == 71int {
+        9int
+    } else if last == 84int {
+        12int
+    } else {
+        0int
+    }
+}
+
+pub open spec fn has_suffix(last: int) -> bool {
+    last == 75int || last == 107int || last == 77int || last == 109int || last == 71int || last == 84int
+}
+
+pub open spec fn shift_key(k: NumKey, e: int) -> NumKey {
+    if key_is_zero(k) { k } else { NumKey { neg: k.neg, mant: k.mant, exp10: k.exp10 + e } }
+}
+
+/// The `-h` key: `human_size(line)`, i.e. `trim(line)` with an optional
+/// K/M/G/T/k/m suffix, the prefix parsed as a number, times 10^(3·unit).
+pub open spec fn human_key(w: Seq<int>) -> NumKey {
+    let b = trim_start(w, 0);
+    let e = trim_end(w, w.len() as int);
+    if e <= b {
+        key_zero()
+    } else {
+        let last = w[e - 1];
+        let end = if has_suffix(last) { e - 1 } else { e };
+        shift_key(
+            dec_key(sub(w, b, end)),
+            if has_suffix(last) { human_shift(last) } else { 0int },
+        )
+    }
+}
+
+/// Which branch the pass takes: `if numeric { .. } else if human { .. } else { .. }`.
+pub open spec fn sort_branch(numeric: bool, human: bool) -> int {
+    if numeric { 0int } else if human { 1int } else { 2int }
+}
+
+// ── the key sort is in the main file, over the existing `cnt`/`rev` models ──
+
+// ── the sort, by whichever key the flags selected ──
+//
+// One insertion sort, two keys: `sel_key(w, false)` is the `-n` decimal key,
+// `sel_key(w, true)` is `human_size`'s. The law is proved once with the key as
+// a parameter, so `-n`, `-nr`, `-h` and `-hr` all get the same result.
+
+pub open spec fn sel_key(w: Word, human: bool) -> NumKey {
+    if human { human_key(w) } else { dec_key(w) }
+}
+
+/// Insert before the first line whose key is at least the new line's — `>=`,
+/// not `>`, which is what keeps equal keys in input order (the emitted
+/// `sort_by` is stable).
+pub open spec fn ins_s(x: Word, ys: Seq<Word>, human: bool) -> Seq<Word>
+    decreases ys.len(),
+{
+    if ys.len() == 0 {
+        seq![x]
+    } else if nk_cmp(sel_key(ys[0], human), sel_key(x, human)) >= 0 {
+        seq![x] + ys
+    } else {
+        seq![ys[0]] + ins_s(x, ys.skip(1), human)
+    }
+}
+
+pub open spec fn sort_s(xs: Seq<Word>, human: bool) -> Seq<Word>
+    decreases xs.len(),
+{
+    if xs.len() == 0 {
+        Seq::<Word>::empty()
+    } else {
+        ins_s(xs[0], sort_s(xs.skip(1), human), human)
+    }
+}
+
+/// Ascending by the selected key (adjacent pairs, the shape §5/§7 use).
+pub open spec fn asc_s(ys: Seq<Word>, human: bool) -> bool {
+    forall|k: int|
+        0 <= k < ys.len() - 1 ==> #[trigger] nk_cmp(sel_key(ys[k], human), sel_key(ys[k + 1], human))
+            <= 0
+}
+
+pub open spec fn desc_s(ys: Seq<Word>, human: bool) -> bool {
+    forall|k: int|
+        0 <= k < ys.len() - 1 ==> #[trigger] nk_cmp(sel_key(ys[k], human), sel_key(ys[k + 1], human))
+            >= 0
+}
+
+proof fn lemma_asc_s_tail(ys: Seq<Word>, human: bool)
+    requires
+        asc_s(ys, human),
+        ys.len() >= 1,
+    ensures
+        asc_s(ys.skip(1), human),
+{
+    lemma_skip_len(ys);
+    assert forall|k: int|
+        0 <= k < ys.skip(1).len() - 1
+        implies #[trigger] nk_cmp(sel_key(ys.skip(1)[k], human), sel_key(ys.skip(1)[k + 1], human))
+            <= 0 by {
+        if 0 <= k < ys.skip(1).len() - 1 {
+            lemma_skip_index(ys, k);
+            lemma_skip_index(ys, k + 1);
+        }
+    }
+}
+
+proof fn lemma_asc_s_cons(x: Word, ys: Seq<Word>, human: bool)
+    requires
+        ys.len() >= 1,
+        nk_cmp(sel_key(x, human), sel_key(ys[0], human)) <= 0,
+        asc_s(ys, human),
+    ensures
+        asc_s(seq![x] + ys, human),
+{
+    assert forall|k: int|
+        0 <= k < (seq![x] + ys).len() - 1
+        implies #[trigger] nk_cmp(
+            sel_key((seq![x] + ys)[k], human),
+            sel_key((seq![x] + ys)[k + 1], human),
+        ) <= 0 by {
+        if 0 <= k < (seq![x] + ys).len() - 1 {
+            if k == 0 {
+                lemma_cons_zero(x, ys);
+                lemma_cons_index(x, ys, 0);
+            } else {
+                lemma_cons_index(x, ys, k - 1);
+                lemma_cons_index(x, ys, k);
+                assert((seq![x] + ys)[k] == ys[k - 1]);
+                assert((seq![x] + ys)[k + 1] == ys[k]);
+            }
+        }
+    }
+}
+
+/// The insertion step keeps the order: the pair at the insertion point is
+/// ordered because the search stopped there, and the rest is the tail's order.
+proof fn lemma_ins_s_sorted(x: Word, ys: Seq<Word>, human: bool)
+    requires
+        asc_s(ys, human),
+    ensures
+        asc_s(ins_s(x, ys, human), human),
+    decreases ys.len(),
+{
+    reveal(ins_s);
+    if ys.len() == 0 {
+        assert(asc_s(seq![x], human));
+    } else if nk_cmp(sel_key(ys[0], human), sel_key(x, human)) >= 0 {
+        assert(ins_s(x, ys, human) == seq![x] + ys);
+        lemma_nk_cmp_antisym(sel_key(x, human), sel_key(ys[0], human));
+        lemma_asc_s_cons(x, ys, human);
+    } else {
+        assert(ins_s(x, ys, human) == seq![ys[0]] + ins_s(x, ys.skip(1), human));
+        lemma_asc_s_tail(ys, human);
+        lemma_ins_s_sorted(x, ys.skip(1), human);
+        lemma_skip_len(ys);
+        assert(nk_cmp(sel_key(ys[0], human), sel_key(x, human)) < 0);
+        let r = ins_s(x, ys.skip(1), human);
+        assert(r.len() >= 1);
+        assert(nk_cmp(sel_key(ys[0], human), sel_key(r[0], human)) <= 0);
+        lemma_asc_s_cons(ys[0], r, human);
+    }
+}
+
+proof fn lemma_ins_s_len(x: Word, ys: Seq<Word>, human: bool)
+    ensures
+        ins_s(x, ys, human).len() == ys.len() + 1,
+    decreases ys.len(),
+{
+    reveal(ins_s);
+    if ys.len() == 0 {
+    } else if nk_cmp(sel_key(ys[0], human), sel_key(x, human)) >= 0 {
+        assert(ins_s(x, ys, human) == seq![x] + ys);
+    } else {
+        assert(ins_s(x, ys, human) == seq![ys[0]] + ins_s(x, ys.skip(1), human));
+        lemma_ins_s_len(x, ys.skip(1), human);
+        lemma_skip_len(ys);
+    }
+}
+
+proof fn lemma_ins_s_cnt(x: Word, y: Word, ys: Seq<Word>, human: bool)
+    ensures
+        cnt(x, ins_s(y, ys, human)) == cnt(x, ys) + (if x == y { 1int } else { 0int }),
+    decreases ys.len(),
+{
+    reveal(ins_s);
+    reveal(cnt);
+    if ys.len() == 0 {
+        lemma_cnt_cons(x, y, Seq::<Word>::empty());
+    } else if nk_cmp(sel_key(ys[0], human), sel_key(y, human)) >= 0 {
+        assert(ins_s(y, ys, human) == seq![y] + ys);
+        lemma_cnt_cons(x, y, ys);
+    } else {
+        assert(ins_s(y, ys, human) == seq![ys[0]] + ins_s(y, ys.skip(1), human));
+        lemma_cnt_cons(x, ys[0], ins_s(y, ys.skip(1), human));
+        lemma_ins_s_cnt(x, y, ys.skip(1), human);
+        lemma_cnt_peel(x, ys);
+    }
+}
+
+/// **The ordering law.** The output is ordered by the selected key and is a
+/// permutation of the input — for either key, so `-n` and `-h` share it.
+pub proof fn sort_s_is_ordered_and_a_permutation(xs: Seq<Word>, human: bool)
+    ensures
+        asc_s(sort_s(xs, human), human),
+        forall|x: Word| #[trigger] cnt(x, sort_s(xs, human)) == cnt(x, xs),
+        sort_s(xs, human).len() == xs.len(),
+    decreases xs.len(),
+{
+    reveal(sort_s);
+    if xs.len() == 0 {
+        assert(asc_s(sort_s(xs, human), human));
+    } else {
+        sort_s_is_ordered_and_a_permutation(xs.skip(1), human);
+        lemma_ins_s_sorted(xs[0], sort_s(xs.skip(1), human), human);
+        lemma_ins_s_len(xs[0], sort_s(xs.skip(1), human), human);
+        lemma_skip_len(xs);
+        assert forall|x: Word| #[trigger] cnt(x, sort_s(xs, human)) == cnt(x, xs) by {
+            lemma_ins_s_cnt(x, xs[0], sort_s(xs.skip(1), human), human);
+            lemma_cnt_peel(x, xs);
+        }
+    }
+}
+
+proof fn lemma_rev_desc_s(ys: Seq<Word>, human: bool)
+    requires
+        asc_s(ys, human),
+    ensures
+        desc_s(rev(ys), human),
+{
+    lemma_rev_len(ys);
+    assert forall|k: int|
+        0 <= k < rev(ys).len() - 1
+        implies #[trigger] nk_cmp(sel_key(rev(ys)[k], human), sel_key(rev(ys)[k + 1], human))
+            >= 0 by {
+        if 0 <= k < rev(ys).len() - 1 {
+            lemma_rev_index(ys, k);
+            lemma_rev_index(ys, k + 1);
+            let d = ys.len() - 2 - k;
+            assert(0 <= d < ys.len() - 1);
+            assert(nk_cmp(sel_key(ys[d], human), sel_key(ys[d + 1], human)) <= 0);
+            assert(rev(ys)[k] == ys[d + 1]);
+            assert(rev(ys)[k + 1] == ys[d]);
+            lemma_nk_cmp_antisym(sel_key(ys[d], human), sel_key(ys[d + 1], human));
+        }
+    }
+}
+
+/// **The `-r` half.** Sorting by the selected key and then reversing descends
+/// by that key, and the reverse keeps the multiset.
+pub proof fn sort_s_reversed_is_descending(xs: Seq<Word>, human: bool)
+    ensures
+        desc_s(rev(sort_s(xs, human)), human),
+        forall|x: Word| #[trigger] cnt(x, rev(sort_s(xs, human))) == cnt(x, xs),
+        rev(sort_s(xs, human)).len() == xs.len(),
+{
+    sort_s_is_ordered_and_a_permutation(xs, human);
+    lemma_rev_desc_s(sort_s(xs, human), human);
+    lemma_rev_len(sort_s(xs, human));
+    assert forall|x: Word| #[trigger] cnt(x, rev(sort_s(xs, human))) == cnt(x, xs) by {
+        lemma_rev_cnt(x, sort_s(xs, human));
+    }
+}
+
+// ── pins: the keys on concrete spellings, and what they disagree about ──
+
+pub open spec fn wd_15() -> Word { seq![49int, 46int, 53int] }      // 1.5
+pub open spec fn wd_2() -> Word { seq![50int] }                     // 2
+pub open spec fn wd_10() -> Word { seq![49int, 48int] }             // 10
+pub open spec fn wd_1000() -> Word { seq![49int, 48int, 48int, 48int] } // 1000
+pub open spec fn wd_500() -> Word { seq![53int, 48int, 48int] }     // 500
+pub open spec fn wd_999() -> Word { seq![57int, 57int, 57int] }     // 999
+pub open spec fn wd_1k() -> Word { seq![49int, 75int] }             // 1K
+pub open spec fn wd_15k() -> Word { seq![49int, 46int, 53int, 75int] } // 1.5K
+pub open spec fn wd_1e3() -> Word { seq![49int, 101int, 51int] }    // 1e3
+pub open spec fn wd_abc() -> Word { seq![97int, 98int, 99int] }     // abc
+pub open spec fn wd_inf() -> Word { seq![105int, 110int, 102int] }  // inf
+pub open spec fn wd_neg3() -> Word { seq![45int, 51int] }           // -3
+pub open spec fn wd_2m() -> Word { seq![32int, 50int, 77int, 32int] } // " 2M "
+pub open spec fn wd_150() -> Word { seq![49int, 46int, 53int, 48int] } // 1.50
+
+/// `parse::<f64>`'s value for the decimal grammar, as the key: `1.5`, `2`,
+/// `-3`, `1e3`, `.5` and `5.` all decode to their exact value.
+pub proof fn pin_dec_key_reads_decimals_and_exponents()
+    ensures
+        dec_key(wd_15()) == (NumKey { neg: false, mant: seq![1int, 5int], exp10: -1int }),
+        dec_key(wd_2()) == (NumKey { neg: false, mant: seq![2int], exp10: 0int }),
+        dec_key(wd_neg3()) == (NumKey { neg: true, mant: seq![3int], exp10: 0int }),
+        dec_key(wd_1e3()) == (NumKey { neg: false, mant: seq![1int], exp10: 3int }),
+        dec_key(seq![46int, 53int]) == (NumKey { neg: false, mant: seq![5int], exp10: -1int }),
+        dec_key(seq![53int, 46int]) == (NumKey { neg: false, mant: seq![5int], exp10: 0int }),
+{
+    assert(dec_key(wd_15()) == (NumKey { neg: false, mant: seq![1int, 5int], exp10: -1int }))
+        by (compute);
+    assert(dec_key(wd_2()) == (NumKey { neg: false, mant: seq![2int], exp10: 0int })) by (compute);
+    assert(dec_key(wd_neg3()) == (NumKey { neg: true, mant: seq![3int], exp10: 0int }))
+        by (compute);
+    assert(dec_key(wd_1e3()) == (NumKey { neg: false, mant: seq![1int], exp10: 3int }))
+        by (compute);
+    assert(dec_key(seq![46int, 53int]) == (NumKey { neg: false, mant: seq![5int], exp10: -1int }))
+        by (compute);
+    assert(dec_key(seq![53int, 46int]) == (NumKey { neg: false, mant: seq![5int], exp10: 0int }))
+        by (compute);
+}
+
+/// The fallback: a line outside the grammar reads as 0, which is
+/// `unwrap_or(0.0)`. `inf` is in here: the fold's `parse::<f64>` reads it as
+/// infinity, the key model reads 0 — the residual the header names.
+pub proof fn pin_dec_key_falls_back_to_zero()
+    ensures
+        dec_key(wd_abc()) == key_zero(),
+        dec_key(wd_inf()) == key_zero(),
+        dec_key(seq![49int, 46int, 53int, 120int]) == key_zero(),
+        dec_key(Seq::<int>::empty()) == key_zero(),
+        dec_key(seq![32int, 49int]) == key_zero(),
+{
+    assert(dec_key(wd_abc()) == key_zero()) by (compute);
+    assert(dec_key(wd_inf()) == key_zero()) by (compute);
+    assert(dec_key(seq![49int, 46int, 53int, 120int]) == key_zero()) by (compute);
+    assert(dec_key(Seq::<int>::empty()) == key_zero()) by (compute);
+    assert(dec_key(seq![32int, 49int]) == key_zero()) by (compute);
+}
+
+/// `human_size`: `trim`, an optional K/M/G/T/k/m suffix, the prefix parsed,
+/// times 10^(3·unit). `1.5K` is 1500, not 1536.
+pub proof fn pin_human_key_reads_the_suffix()
+    ensures
+        human_key(wd_1k()) == (NumKey { neg: false, mant: seq![1int], exp10: 3int }),
+        human_key(wd_15k()) == (NumKey { neg: false, mant: seq![1int, 5int], exp10: 2int }),
+        human_key(wd_2m()) == (NumKey { neg: false, mant: seq![2int], exp10: 6int }),
+        human_key(wd_abc()) == key_zero(),
+        human_key(seq![49int, 103int]) == key_zero(),
+{
+    assert(human_key(wd_1k()) == (NumKey { neg: false, mant: seq![1int], exp10: 3int }))
+        by (compute);
+    assert(human_key(wd_15k()) == (NumKey { neg: false, mant: seq![1int, 5int], exp10: 2int }))
+        by (compute);
+    assert(human_key(wd_2m()) == (NumKey { neg: false, mant: seq![2int], exp10: 6int }))
+        by (compute);
+    assert(human_key(wd_abc()) == key_zero()) by (compute);
+    // lowercase `g` is not a suffix for `human_size` (only K/M/G/T and k/m)
+    assert(human_key(seq![49int, 103int]) == key_zero()) by (compute);
+}
+
+/// The comparator orders the spellings the way the fold's `sort_by` does:
+/// `1.5 < 2 < 10`, `-3` first, `1.5` and `1.50` tie, `1K` ties with `1000`.
+pub proof fn pin_key_order_on_the_spellings()
+    ensures
+        nk_cmp(dec_key(wd_15()), dec_key(wd_2())) < 0,
+        nk_cmp(dec_key(wd_2()), dec_key(wd_10())) < 0,
+        nk_cmp(dec_key(wd_neg3()), dec_key(wd_15())) < 0,
+        nk_cmp(dec_key(wd_15()), dec_key(wd_150())) == 0,
+        nk_cmp(human_key(wd_1k()), human_key(wd_1000())) == 0,
+        nk_cmp(human_key(wd_500()), human_key(wd_1k())) < 0,
+{
+    assert(nk_cmp(dec_key(wd_15()), dec_key(wd_2())) < 0) by (compute);
+    assert(nk_cmp(dec_key(wd_2()), dec_key(wd_10())) < 0) by (compute);
+    assert(nk_cmp(dec_key(wd_neg3()), dec_key(wd_15())) < 0) by (compute);
+    assert(nk_cmp(dec_key(wd_15()), dec_key(wd_150())) == 0) by (compute);
+    assert(nk_cmp(human_key(wd_1k()), human_key(wd_1000())) == 0) by (compute);
+    assert(nk_cmp(human_key(wd_500()), human_key(wd_1k())) < 0) by (compute);
+}
+
+/// The `-n` output on a float file: `1.5, 2, 10`, and `1.5`/`1.50` keep input
+/// order (the emitted `sort_by` is stable).
+pub proof fn pin_sort_s_numeric_orders_floats()
+    ensures
+        sort_s(seq![wd_15(), wd_10(), wd_2()], false) == seq![wd_15(), wd_2(), wd_10()],
+        sort_s(seq![wd_15(), wd_150()], false) == seq![wd_15(), wd_150()],
+        asc_s(sort_s(seq![wd_15(), wd_10(), wd_2()], false), false),
+{
+    sort_s_is_ordered_and_a_permutation(seq![wd_15(), wd_10(), wd_2()], false);
+    assert(sort_s(seq![wd_15(), wd_10(), wd_2()], false) == seq![wd_15(), wd_2(), wd_10()])
+        by (compute);
+    assert(sort_s(seq![wd_15(), wd_150()], false) == seq![wd_15(), wd_150()]) by (compute);
+}
+
+/// The `-h` output on a mixed file: `500, 1K, 1000` — `1K` ties with `1000`
+/// and stability keeps the input order.
+pub proof fn pin_sort_s_human_orders_sizes()
+    ensures
+        sort_s(seq![wd_1k(), wd_1000(), wd_500()], true) == seq![wd_500(), wd_1k(), wd_1000()],
+        asc_s(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true), true),
+{
+    sort_s_is_ordered_and_a_permutation(seq![wd_1k(), wd_1000(), wd_500()], true);
+    assert(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true)
+        == seq![wd_500(), wd_1k(), wd_1000()]) by (compute);
+}
+
+/// The `-r` half on the same file: the reverse descends and keeps the multiset.
+pub proof fn pin_sort_s_reversed_descends()
+    ensures
+        rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true))
+            == seq![wd_1000(), wd_1k(), wd_500()],
+        desc_s(rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true)), true),
+{
+    sort_s_reversed_is_descending(seq![wd_1k(), wd_1000(), wd_500()], true);
+    assert(rev(sort_s(seq![wd_1k(), wd_1000(), wd_500()], true))
+        == seq![wd_1000(), wd_1k(), wd_500()]) by (compute);
+}
+
+// ── the shell's side of the same spellings: `sort -h` and `sort -n` ──
+//
+// These are the shell's rules, stated apart from the fold's key so the two can
+// be compared: `sort -h` uses 1024-based units, `sort -n` reads leading digits
+// and has no exponent form.
+
+pub open spec fn gnu_unit(last: int) -> int {
+    if last == 75int || last == 107int {
+        1int
+    } else if last == 77int || last == 109int {
+        2int
+    } else if last == 71int {
+        3int
+    } else if last == 84int {
+        4int
+    } else {
+        0int
+    }
+}
+
+pub open spec fn gnu_mult(u: int) -> int {
+    if u == 0 {
+        1int
+    } else if u == 1 {
+        1024int
+    } else if u == 2 {
+        1048576int
+    } else if u == 3 {
+        1073741824int
+    } else {
+        1099511627776int
+    }
+}
+
+/// `sort -h`'s value for an integer-prefixed line: the prefix times 1024^unit.
+pub open spec fn gnu_human_val(w: Seq<int>) -> int {
+    let b = trim_start(w, 0);
+    let e = trim_end(w, w.len() as int);
+    if e <= b {
+        0int
+    } else if has_suffix(w[e - 1]) {
+        digits_num(w, b, e - 1, 0) * gnu_mult(gnu_unit(w[e - 1]))
+    } else {
+        digits_num(w, b, e, 0)
+    }
+}
+
+/// `sort -n`'s value: leading blanks, optional sign, digits, optional fraction
+/// — and nothing else, so `1e3` reads as 1 and `inf` as 0.
+pub open spec fn shell_num_val(w: Seq<int>) -> int {
+    let b = trim_start(w, 0);
+    let i = if b < w.len() as int && is_sign(w[b]) { b + 1 } else { b };
+    let e = digits_end(w, i);
+    let m = digits_num(w, i, e, 0);
+    if b < w.len() as int && w[b] == 45int { -m } else { m }
+}
+
+/// **Finding (pinned).**  The fold's `-h` multiplier is DECIMAL
+/// (`human_size`'s `1e3`), the shell's is BINARY: `1K` is 1000 for the fold and
+/// 1024 for `sort -h`. So `1K` and `1000` TIE for the fold (stability keeps the
+/// input order) while the shell orders `1000` first. The fold's `-h` output is
+/// therefore wrong against the shell whenever units mix.
+pub proof fn pin_human_key_disagrees_with_the_shell_on_mixed_units()
+    ensures
+        nk_cmp(human_key(wd_1k()), human_key(wd_1000())) == 0,
+        gnu_human_val(wd_1k()) == 1024int,
+        gnu_human_val(wd_1000()) == 1000int,
+        gnu_human_val(wd_1k()) > gnu_human_val(wd_1000()),
+        sort_s(seq![wd_1k(), wd_1000()], true) == seq![wd_1k(), wd_1000()],
+{
+    assert(nk_cmp(human_key(wd_1k()), human_key(wd_1000())) == 0) by (compute);
+    assert(gnu_human_val(wd_1k()) == 1024int) by (compute);
+    assert(gnu_human_val(wd_1000()) == 1000int) by (compute);
+    assert(gnu_human_val(wd_1k()) > gnu_human_val(wd_1000())) by (compute);
+    assert(sort_s(seq![wd_1k(), wd_1000()], true) == seq![wd_1k(), wd_1000()]) by (compute);
+}
+
+/// **Finding (pinned).**  The fold's `-n` key is `parse::<f64>`, which accepts
+/// exponent forms; `sort -n` reads leading digits only. `1e3` is 1000 for the
+/// fold and 1 for the shell, so the two disagree on `1e3` versus `999`.
+pub proof fn pin_numeric_key_accepts_exponents_where_the_shell_does_not()
+    ensures
+        dec_key(wd_1e3()) == (NumKey { neg: false, mant: seq![1int], exp10: 3int }),
+        shell_num_val(wd_1e3()) == 1int,
+        shell_num_val(wd_999()) == 999int,
+        sort_s(seq![wd_1e3(), wd_999()], false) == seq![wd_999(), wd_1e3()],
+        nk_cmp(dec_key(wd_1e3()), dec_key(wd_999())) > 0,
+{
+    assert(dec_key(wd_1e3()) == (NumKey { neg: false, mant: seq![1int], exp10: 3int }))
+        by (compute);
+    assert(shell_num_val(wd_1e3()) == 1int) by (compute);
+    assert(shell_num_val(wd_999()) == 999int) by (compute);
+    assert(sort_s(seq![wd_1e3(), wd_999()], false) == seq![wd_999(), wd_1e3()]) by (compute);
+    assert(nk_cmp(dec_key(wd_1e3()), dec_key(wd_999())) > 0) by (compute);
+}
+
+/// **Finding (pinned).**  `sort -n -h` (or `-h -n`) is an error in the shell
+/// ("options are incompatible"); the fold's flag loop accepts both words and
+/// the pass takes the NUMERIC branch, so it silently folds a command the shell
+/// would refuse. The order the fold ignores is a second divergence: the shell's
+/// last-wins rule would make `-n -h` human.
+pub proof fn pin_both_numeric_flags_are_accepted_where_the_shell_refuses()
+    ensures
+        decode_flags(seq![fw_n(), fw_h()], 0, false, false, false) == Some((true, true, false)),
+        decode_flags(seq![fw_h(), fw_n()], 0, false, false, false) == Some((true, true, false)),
+        sort_branch(true, true) == 0int,
+        sort_branch(false, true) == 1int,
+{
+    assert(decode_flags(seq![fw_n(), fw_h()], 0, false, false, false)
+        == Some((true, true, false))) by (compute);
+    assert(decode_flags(seq![fw_h(), fw_n()], 0, false, false, false)
+        == Some((true, true, false))) by (compute);
+    reveal(sort_branch);
+}
+
+// ── the gate and the laws compose: no accepted flag is unclassified ──
+
+/// **Nothing left unclassified.**  Whatever the fold's flag loop accepts, the
+/// comparator it selects is one with a proved ordering law: `sort_branch` 0 is
+/// `sel_key(·, false)` (§9's decimal key, with the reverse step of
+/// `sort_s_reversed_is_descending`), 1 is `sel_key(·, true)` (`human_size`), and
+/// 2 is the byte order of §5's `sort_is_a_sorted_permutation`. The two keys
+/// share one law because `sort_s` takes the key as a parameter, so the theorem
+/// needs no case analysis beyond the branch index.
+pub proof fn every_accepted_flag_selects_a_proved_comparator(
+    ws: Seq<Word>,
+    n: bool,
+    h: bool,
+    r: bool,
+    lines: Seq<Word>,
+)
+    requires
+        decode_flags(ws, 0, false, false, false) == Some((n, h, r)),
+    ensures
+        0int <= sort_branch(n, h) <= 2int,
+        sort_branch(n, h) == 0int ==> asc_s(sort_s(lines, false), false),
+        sort_branch(n, h) == 1int ==> asc_s(sort_s(lines, true), true),
+        sort_branch(n, h) == 0int ==> desc_s(rev(sort_s(lines, false)), false),
+        sort_branch(n, h) == 1int ==> desc_s(rev(sort_s(lines, true)), true),
+        sort_branch(n, h) == 0int
+            ==> (forall|x: Word| #[trigger] cnt(x, sort_s(lines, false)) == cnt(x, lines)),
+        sort_branch(n, h) == 1int
+            ==> (forall|x: Word| #[trigger] cnt(x, sort_s(lines, true)) == cnt(x, lines)),
+{
+    reveal(sort_branch);
+    sort_s_is_ordered_and_a_permutation(lines, false);
+    sort_s_is_ordered_and_a_permutation(lines, true);
+    sort_s_reversed_is_descending(lines, false);
+    sort_s_reversed_is_descending(lines, true);
 }
 
 } // verus!
