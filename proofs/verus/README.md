@@ -67,11 +67,25 @@ can never be applied to a revision the claim was not made on), applies exactly
 one occurrence, runs Verus, checks the summary line and the functions the
 errors point into, then restores the original bytes and re-hashes them — a
 non-identical restore is a hard failure whatever the verdict was. The table
-covers the six stages landed 2026-11-24..27 (38 mutants, all reproducing);
-`strip` is not in it yet. Two rows record where measurement diverges from the
-header's label: `uae/m3` fails at `terminates_stops`, not the `trunc_sound`
-the header also names (the 29v/2e count matches), and `text/s2`'s first false
-concrete pin is `pin_analysis_shapes`, not `pin_emit_is_richer`.
+covers the six stages landed 2026-11-24..27 plus the pipeline cluster
+(74 mutants over 8 proofs, all reproducing); `strip` is not in it yet. Two rows
+record where measurement diverges from the header's label: `uae/m3` fails at
+`terminates_stops`, not the `trunc_sound` the header also names (the 29v/2e
+count matches), and `text/s2`'s first false concrete pin is
+`pin_analysis_shapes`, not `pin_emit_is_richer`.
+
+The `pipelines/*` rows are the first PORT of a `*_sync.txt` manifest's prose
+tables into the gate: the pipeline cluster's M5-M26 and d-F4-5b's D1-D4, whose
+~90-line table in `shir_native_pipelines_sync.txt` was the only record of
+"the law still bites". Porting them surfaced that the gate had rotted: five of
+the seven pinned proofs had moved since their rows were written (so every row
+of those tables exited at the sha assertion instead of running) and three
+baselines had grown (51->52, 37->43, 27->32). The pins, baselines and every
+row's count are now re-measured against the current bytes -- the counts in the
+gate are the measurements, which is why some differ from the prose written on
+an older revision -- and `mutate.py` runs 74/74 with all files restored
+byte-identically. The manifest's d-F4-4, d-F4-6, d-F4-7 and §10 tables are
+still prose and are the next port.
 
 A `*_sync.txt` manifest is a claim that this proof models THAT source, that its
 pins exist, and that these rows were executed. The checker fails the claim

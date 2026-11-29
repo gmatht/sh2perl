@@ -254,6 +254,17 @@ as pinned findings (expect + bash_differs, the note carries the finding): the xa
 fold's trailing blank line, the diff fold's non-GNU edit script for a reordering,
 and the ls fold's status 2 where `ls || echo` reports 0.
 
+EXECUTABLE 2026-11-29: the M5-M26 and D1-D4 rows of the tables below are
+declared in `proofs/verus/mutate.py` (`pipelines/*`), so the gate re-measures
+them instead of trusting this prose:
+    python3 proofs/verus/mutate.py --only pipelines
+Their expectations were calibrated against the CURRENT proof sha
+`ece535daf78d` (211 verified), which is why some counts differ from the
+revision the prose recorded (the `ls`-status rows are 210v/1e here, not
+54v/1e under the 55-obligation revision the row was written on). The
+d-F4-4, d-F4-6, d-F4-7 and §10 tables below are still prose; they are the
+next port.
+
 mutants measured 2026-11-28 against proof sha 4c8543b9e7d7, each on a /tmp copy (the
 source untouched), sha re-checked afterwards (4c8543b9e7d7; source sha256 unchanged
 before and after). Those rows were not re-run under ca457164c1bf: the d-F4-4 work

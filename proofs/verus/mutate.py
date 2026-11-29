@@ -30,6 +30,29 @@ where the header gives one; entries the header records only as a class
 ("rejected at simplification") assert the class and name the pin when the
 header names it.
 
+The `pipelines/*` rows are the first PORT of a `*_sync.txt` manifest's prose
+mutant tables into this gate: the pipeline cluster's M5-M26 (the 2026-11-28
+battery) and D1-D4 (the d-F4-5b diff battery), re-measured against proof sha
+ece535daf78d -- so "the law still bites" is a running check for that manifest
+rather than a comment in it.  M5-M18 were measured there at older revisions,
+and the counts here are the CURRENT ones (the proof has grown: the baseline is
+211, so e.g. the `ls`-status rows read 210v/1e where the prose recorded
+54v/1e under a 55-obligation revision).  The rest of the manifest's tables
+(d-F4-4, d-F4-6, d-F4-7, §10) are still prose and are the next port.
+
+RE-PINNED 2026-11-29: running this gate for the first time in a while showed it
+had silently stopped checking anything -- five of the seven pinned proofs had
+moved (affix_strip_fold, text_capture_fold, bc_float_clean, uae_terminators,
+status_reads_traversal) so every row of those tables exited 2 at the sha
+assertion, and three baselines had grown (affix 51 -> 52, text_capture_fold
+37 -> 43, bc_float_clean 27 -> 32).  The pins and baselines are now the
+CURRENT bytes and every row's count was re-measured against them (the stored
+expectations are those measurements, which is why some differ from the header
+prose written on an older revision).  A handful of `find` strings also had to
+be re-anchored to the current text (the text_capture_fold `printed` arm, and
+bc_float_clean's `is_ws_sem` rename).  A gate that is not run rots: the sha
+check is what turns rot into a red run, and the re-pin is what keeps it useful.
+
 Usage
 -----
     python3 proofs/verus/mutate.py                 # run every mutant, assert
@@ -63,24 +86,26 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # proof file -> leading 12 hex of sha256, the same digest the `*_sync.txt`
 # manifests record.  A mismatch means the proof changed under the claims.
 PROOF_SHA = {
-    "affix_strip_fold": "3b53272ba452",
-    "text_capture_fold": "07fb8a9ab9a2",
-    "bc_float_clean": "8a1fe6ed7371",
-    "uae_terminators": "300c286819f1",
+    "affix_strip_fold": "0de59fb31de2",
+    "text_capture_fold": "fce07f78474d",
+    "bc_float_clean": "a7a305e7d2ae",
+    "uae_terminators": "47ffab46efc4",
     "status_reads": "467f5b75b0c5",
-    "status_reads_traversal": "dff0d2f529a1",
+    "status_reads_traversal": "ad95c02d8d5a",
     "shir_native_herestring": "b4092c0ad51c",
+    "shir_native_pipelines": "ece535daf78d",
 }
 
 # proof file -> obligations the pristine run reports (header baseline).
 BASELINE = {
-    "affix_strip_fold": 51,
-    "text_capture_fold": 37,
-    "bc_float_clean": 27,
+    "affix_strip_fold": 52,
+    "text_capture_fold": 43,
+    "bc_float_clean": 32,
     "uae_terminators": 31,
     "status_reads": 28,
     "status_reads_traversal": 70,
     "shir_native_herestring": 20,
+    "shir_native_pipelines": 211,
 }
 
 
@@ -116,7 +141,7 @@ MUTANTS = [
         "affix_strip_fold",
         "    if is_prefix(s, p) {\n        s.skip(p.len() as int)\n    } else {\n        s\n    }\n",
         "    s.skip(p.len() as int)\n",
-        None, None, ("pin_literal_one_length",),
+        None, None, ('pin_literal_one_length',),
         "strip the affix without checking it is present",
     ),
     Mutant(
@@ -124,7 +149,7 @@ MUTANTS = [
         "affix_strip_fold",
         "        s.skip(p.len() as int)",
         "        s.skip((p.len() + 1) as int)",
-        None, None, ("pin_literal_one_length",),
+        None, None, ('pin_literal_one_length',),
         "over-strip one char past the declared affix",
     ),
     Mutant(
@@ -132,7 +157,7 @@ MUTANTS = [
         "affix_strip_fold",
         "    c == '*' || c == '?' || c == '[' || c == '\\\\'",
         "    c == '?' || c == '[' || c == '\\\\'",
-        None, None, ("pin_magic_is_refused",),
+        None, None, ('pin_magic_is_refused',),
         "`*` no longer counted as glob magic",
     ),
     Mutant(
@@ -140,7 +165,7 @@ MUTANTS = [
         "affix_strip_fold",
         "        Term::Node => Term::Node,",
         "        Term::Node => Term::Param(1, seq!['a']),",
-        48, 3, ("fold_t_covers", "fold_t_preserves", "fold_is_idempotent"),
+        49, 3, ('fold_t_covers', 'fold_t_preserves', 'fold_is_idempotent'),
         "the fold's output re-enters the rewritable class",
     ),
     Mutant(
@@ -148,7 +173,7 @@ MUTANTS = [
         "affix_strip_fold",
         "        Term::Call(xs) => Term::Call(fold_ss(xs)),",
         "        Term::Call(xs) => Term::Call(xs),",
-        None, None, ("pin_nested_site_is_visited",),
+        None, None, ('pin_nested_site_is_visited',),
         "the visit forgets to descend into a call's arguments",
     ),
     Mutant(
@@ -156,7 +181,7 @@ MUTANTS = [
         "affix_strip_fold",
         "    if 0 < p.len() && lit_free(p) {\n        1\n    } else if single_star_shape(p) && no_hard_magic(p) {",
         "    if 0 < p.len() && lit_free(p) {\n        0\n    } else if single_star_shape(p) && no_hard_magic(p) {",
-        None, None, ("pin_nested_site_is_visited",),
+        None, None, ('pin_nested_site_is_visited',),
         "the shape classifier forgets the literal branch",
     ),
     Mutant(
@@ -164,7 +189,7 @@ MUTANTS = [
         "affix_strip_fold",
         "    } else if single_star_shape(p) && no_hard_magic(p) {\n        2",
         "    } else if count_star(p) == 1 && no_hard_magic(p) {\n        2",
-        None, None, ("pin_middle_star_is_refused",),
+        None, None, ('pin_middle_star_is_refused',),
         "the shape classifier accepts a middle star",
     ),
     # ── text_capture_fold.rs — baseline 31/0 ────────────────────────────────
@@ -173,7 +198,7 @@ MUTANTS = [
         "text_capture_fold",
         "            Tok::Sub(s) => no_syntax(s, 0),",
         "            Tok::Sub(_s) => true,",
-        36, 1, ("lemma_tokens",),
+        42, 1, ('lemma_tokens',),
         "the gate accepts a syntax character (fails at the `lemma_chars` call)",
     ),
     Mutant(
@@ -181,7 +206,7 @@ MUTANTS = [
         "text_capture_fold",
         "        seq![Tok::Sp].add(sub_chars(s, i + 1))",
         "        seq![Tok::Ch(s[i])].add(sub_chars(s, i + 1))",
-        36, 1, ("lemma_chars",),
+        42, 1, ('lemma_chars',),
         "the substitution's space becomes a literal char",
     ),
     Mutant(
@@ -189,7 +214,7 @@ MUTANTS = [
         "text_capture_fold",
         "        seq![Tok::Sp].add(lit_chars(s, i + 1))",
         "        seq![Tok::Ch(s[i])].add(lit_chars(s, i + 1))",
-        36, 1, ("lemma_chars",),
+        42, 1, ('lemma_chars',),
         "the folded text's space becomes a literal char",
     ),
     Mutant(
@@ -197,7 +222,7 @@ MUTANTS = [
         "text_capture_fold",
         "            W::Rt => false,\n        }) && all_lit(ws, i + 1)",
         "            W::Rt => true,\n        }) && all_lit(ws, i + 1)",
-        None, None, ("pin_analysis_shapes",),
+        None, None, ('pin_analysis_shapes',),
         "an Rt word counted as literal",
     ),
     Mutant(
@@ -205,7 +230,7 @@ MUTANTS = [
         "text_capture_fold",
         "        Head::Echo => if all_lit(ws, 0) && !any_flag(ws, 0) && !any_broken(ws, 0) {",
         "        Head::Echo => if all_lit(ws, 0) && !any_broken(ws, 0) {",
-        None, None, ("pin_analysis_shapes",),
+        None, None, ('pin_analysis_shapes',),
         "the echo-flag refusal dropped from `analysis` (the header names "
         "pin_emit_is_richer; the first concrete pin to compute false on this "
         "mutation is pin_analysis_shapes)",
@@ -215,7 +240,7 @@ MUTANTS = [
         "text_capture_fold",
         "        seq![' '].add(wtext(ws[i])).add(join(ws, i + 1))",
         "        wtext(ws[i]).add(join(ws, i + 1))",
-        None, None, ("pin_analysis_shapes",),
+        None, None, ('pin_analysis_shapes',),
         "the join drops its separator",
     ),
     Mutant(
@@ -223,7 +248,7 @@ MUTANTS = [
         "text_capture_fold",
         "        Head::Other => None,",
         "        Head::Other => if all_lit(ws, 0) { Some(join(ws, 0)) } else { None },",
-        None, None, ("pin_analysis_shapes",),
+        None, None, ('pin_analysis_shapes',),
         "every head prints its words",
     ),
     Mutant(
@@ -232,7 +257,7 @@ MUTANTS = [
         "    } else {\n        seq![Tok::Ch(s[i])].add(sub_chars(s, i + 1))\n    }\n",
         "    } else if syntax_quoted(s[i]) {\n        seq![Tok::Syn(s[i])].add(sub_chars(s, i + 1))\n"
         "    } else {\n        seq![Tok::Ch(s[i])].add(sub_chars(s, i + 1))\n    }\n",
-        None, None, ("pin_a_quote_breaks_the_parse",),
+        None, None, ('pin_a_quote_breaks_the_parse',),
         "a quote treated as syntax to the substitution",
     ),
     Mutant(
@@ -245,17 +270,15 @@ MUTANTS = [
         "|| c == '.' || c == '/' || c == '-'\n"
         "}",
         "pub open spec fn safe_char(c: char) -> bool {\n    true\n}",
-        None, None, ("pin_safe_splice",),
+        None, None, ('pin_safe_splice',),
         "the unquoted gate wide open",
     ),
     Mutant(
         "text/s7-printed-prints-rt-as-empty",
         "text_capture_fold",
-        "            W::Rt => Option::None,\n        }\n    }\n}\n\n"
-        "/// echo flags, as the SEMANTIC side sees them",
-        "            W::Rt => Option::Some(Seq::empty()),\n        }\n    }\n}\n\n"
-        "/// echo flags, as the SEMANTIC side sees them",
-        None, None, ("pin_printed_assembles_the_text",),
+        "            W::Rt => Option::None,\n        }\n    }\n}",
+        "            W::Rt => Option::Some(Seq::empty()),\n        }\n    }\n}",
+        None, None, ('main',),
         "the independent semantic recursion prints an Rt word as empty text",
     ),
     # ── shir_native_herestring.rs — baseline 20/0, six documented mutants ──
@@ -274,7 +297,7 @@ MUTANTS = [
         "                Option::None\n"
         "            },\n"
         "            Cmd::Grep =>",
-        None, None, ("pin_refusals",),
+        None, None, ('pin_refusals',),
         "bare `tr` (which exits 1) collapses to `true`",
     ),
     Mutant(
@@ -282,7 +305,7 @@ MUTANTS = [
         "shir_native_herestring",
         "Cmd::Grep => if plain(ws, 0) == 1 && !has_dyn(ws, 0) && !has_c(ws, 0)",
         "Cmd::Grep => if plain(ws, 0) == 1 && !has_dyn(ws, 0)",
-        None, None, ("pin_refusals",),
+        None, None, ('pin_refusals',),
         "`grep -c` (which would print `0`) collapses",
     ),
     Mutant(
@@ -290,7 +313,7 @@ MUTANTS = [
         "shir_native_herestring",
         "Cmd::Grep => if plain(ws, 0) == 1 &&",
         "Cmd::Grep => if plain(ws, 0) >= 1 &&",
-        None, None, ("pin_refusals",),
+        None, None, ('pin_refusals',),
         "a grep file operand collapses",
     ),
     Mutant(
@@ -304,7 +327,7 @@ MUTANTS = [
         "            W::Lit(_s) => true,\n"
         "            _ => false,\n"
         "        }) && dash_ok(ws, i + 1)",
-        None, None, ("pin_refusals",),
+        None, None, ('pin_refusals',),
         "`cat` accepts a file operand",
     ),
     Mutant(
@@ -318,7 +341,7 @@ MUTANTS = [
         "            _ => true,\n"
         "        }\n    }\n}\n\n"
         "pub open spec fn collapse",
-        None, None, ("pin_refusals",),
+        None, None, ('pin_refusals',),
         "an interpolated pattern is accepted",
     ),
     Mutant(
@@ -330,7 +353,7 @@ MUTANTS = [
         "            W::Dyn => false,\n"
         "            _ => false,\n"
         "        }) || has_dyn(ws, i + 1)",
-        19, 1, ("lemma_dyn",),
+        19, 1, ('lemma_dyn',),
         "the analysis accepts a dynamic word, whose runtime text is unknown "
         "— no pin computes this shape, so the refinement bridge lemma "
         "(has_dyn == s_dyn) that carries the law is falsified, and the law "
@@ -342,7 +365,7 @@ MUTANTS = [
         "bc_float_clean",
         "if j + 3 <= e && s[j] == '0' && s[j + 1] == '.' && s[j + 2] == '0' && all_ws(s, j + 3, e) {",
         "if j + 3 <= e && s[j + 1] == '.' && s[j + 2] == '0' && all_ws(s, j + 3, e) {",
-        26, 1, ("strip_removes_only_the_identity",),
+        31, 1, ('strip_removes_only_the_identity',),
         "strip drops the `s[j] == '0'` check (the law's DFA step into SeeZero)",
     ),
     Mutant(
@@ -350,7 +373,7 @@ MUTANTS = [
         "bc_float_clean",
         "        } else if c == '0' {\n            Some(Q::SeeZero)",
         "        } else if c == '0' || c == '1' {\n            Some(Q::SeeZero)",
-        26, 1, ("lemma_run_consumes",),
+        31, 1, ('lemma_run_consumes',),
         "DFA AfterPlus also accepts '1' (the term-shape equation)",
     ),
     Mutant(
@@ -358,7 +381,7 @@ MUTANTS = [
         "bc_float_clean",
         "    if i >= a.len() {\n        0\n    } else {\n        a[i] + total(a, i + 1)",
         "    if i >= a.len() {\n        1\n    } else {\n        a[i] + total(a, i + 1)",
-        26, 1, ("lemma_total_push",),
+        31, 1, ('lemma_total_push',),
         "the term model's `total` base case is 1",
     ),
     Mutant(
@@ -366,7 +389,7 @@ MUTANTS = [
         "bc_float_clean",
         " && all_ws(s, j + 3, e) {",
         " {",
-        None, None, ("pin_strip_refusals",),
+        None, None, ('pin_strip_refusals',),
         "the strip drops the trailing-whitespace gate",
     ),
     Mutant(
@@ -374,23 +397,23 @@ MUTANTS = [
         "bc_float_clean",
         "Some(s.subrange(0, trim_start(s, i)))",
         "Some(s.subrange(0, i))",
-        None, None, ("pin_strip_shapes",),
+        None, None, ('pin_strip_shapes',),
         "the strip keeps the whitespace before '+'",
     ),
     Mutant(
         "bc/M4-dfa-trail-accepts-any-char",
         "bc_float_clean",
-        "        Q::Trail => if is_ws(c) { Some(Q::Trail) } else { None },",
+        "        Q::Trail => if is_ws_sem(c) { Some(Q::Trail) } else { None },",
         "        Q::Trail => Some(Q::Trail),",
-        None, None, ("pin_dfa_agrees",),
+        None, None, ('pin_dfa_agrees',),
         "DFA Trail accepts any character",
     ),
     Mutant(
         "bc/M6-dfa-beforeplus-stops-skipping-ws",
         "bc_float_clean",
-        "        Q::BeforePlus => if is_ws(c) {",
+        "        Q::BeforePlus => if is_ws_sem(c) {",
         "        Q::BeforePlus => if false {",
-        None, None, ("pin_dfa_agrees",),
+        None, None, ('pin_dfa_agrees',),
         "DFA BeforePlus stops skipping whitespace",
     ),
     Mutant(
@@ -398,7 +421,7 @@ MUTANTS = [
         "bc_float_clean",
         "        trim_start(s, i - 1)",
         "        i",
-        None, None, ("pin_strip_shapes",),
+        None, None, ('pin_strip_shapes',),
         "trim_start does not trim",
     ),
     Mutant(
@@ -406,7 +429,7 @@ MUTANTS = [
         "bc_float_clean",
         "        -1\n    } else if s[i - 1] == '+' {",
         "        -1\n    } else if s[i - 1] == '+' && i == (s.len() as int) {",
-        None, None, ("pin_strip_shapes",),
+        None, None, ('pin_strip_shapes',),
         "last_plus only sees an adjacent '+'",
     ),
     Mutant(
@@ -414,7 +437,7 @@ MUTANTS = [
         "bc_float_clean",
         "        skip_ws(s, i + 1)",
         "        i",
-        None, None, ("pin_strip_shapes",),
+        None, None, ('pin_strip_shapes',),
         "skip_ws skips nothing",
     ),
     # ── uae_terminators.rs — baseline 31/0 ─────────────────────────────────
@@ -423,7 +446,7 @@ MUTANTS = [
         "uae_terminators",
         "        Stmt::While { .. } => false,",
         "        Stmt::While { body, .. } => escapes(body),",
-        None, None, ("pin_nested_break_does_not_escape",),
+        None, None, ('pin_nested_break_does_not_escape',),
         "count a nested loop's `break` as escaping its parent",
     ),
     Mutant(
@@ -437,7 +460,7 @@ MUTANTS = [
         "            _ => false,\n"
         "        })\n"
         "    {\n        seq![l[0]]",
-        30, 1, ("trunc_sound",),
+        30, 1, ('trunc_sound',),
         "truncate after a terminator nested in an `if`",
     ),
     Mutant(
@@ -445,7 +468,7 @@ MUTANTS = [
         "uae_terminators",
         "        Stmt::Return => in_fn,",
         "        Stmt::Return => true,",
-        29, 2, ("terminates_stops", "return_truncates_only_a_function_body"),
+        29, 2, ('terminates_stops', 'return_truncates_only_a_function_body'),
         "treat a top-level `Return` as a terminator (the header also names "
         "trunc_sound; measured: terminates_stops + the Return law)",
     ),
@@ -459,7 +482,7 @@ MUTANTS = [
         "            _ => false,\n"
         "        })\n"
         "    {\n        seq![l[0]]",
-        30, 1, ("trunc_sound",),
+        30, 1, ('trunc_sound',),
         "truncate after a `case`-nested `Exit`",
     ),
     Mutant(
@@ -467,7 +490,7 @@ MUTANTS = [
         "uae_terminators",
         "        seq![l[0]]",
         "        Seq::<Stmt>::empty()",
-        None, None, ("pin_trunc_shapes",),
+        None, None, ('pin_trunc_shapes',),
         "drop the terminator itself from the kept prefix",
     ),
     Mutant(
@@ -475,7 +498,7 @@ MUTANTS = [
         "uae_terminators",
         "                run(body, in_fn)",
         "                match run(body, in_fn) { (o, Sig::Brk) => (o, Sig::Spin), r => r }",
-        None, None, ("pin_case_break_escapes",),
+        None, None, ('pin_case_break_escapes',),
         "let a `case` break `continue` instead of ending the loop",
     ),
     Mutant(
@@ -487,7 +510,7 @@ MUTANTS = [
         "        if h.1 != Sig::None {\n"
         "            // the list stops: nothing after this statement runs\n"
         "            (h.0.add(run(l.drop_first(), in_fn).0), h.1)",
-        None, None, ("pin_break_stops_the_list",),
+        None, None, ('pin_break_stops_the_list',),
         "run past a non-None signal",
     ),
     # ── status_reads.rs — baseline 28/0, four documented mutants ───────────
@@ -496,7 +519,7 @@ MUTANTS = [
         "status_reads",
         "        !live(list)[i],\n",
         "",
-        27, 1, ("dead_store_law",),
+        27, 1, ('dead_store_law',),
         "`dead_store_law`'s premise `!live(list)[i]` deleted",
     ),
     Mutant(
@@ -504,7 +527,7 @@ MUTANTS = [
         "status_reads",
         "            if need && st.stores {\n                false",
         "            if need && st.stores {\n                need",
-        None, None, ("pin_stores_before_the_nearest_read_are_dropped",),
+        None, None, ('pin_stores_before_the_nearest_read_are_dropped',),
         "a definite store no longer resets `need`",
     ),
     Mutant(
@@ -512,7 +535,7 @@ MUTANTS = [
         "status_reads",
         "        (need || (!st.stores && st.nested), true)",
         "        (need, true)",
-        None, None, ("pin_nested_after_write_keeps_the_store",),
+        None, None, ('pin_nested_after_write_keeps_the_store',),
         "the `!st.stores && st.nested` self-observation term deleted",
     ),
     Mutant(
@@ -523,7 +546,7 @@ MUTANTS = [
         "        true\n"
         "    } else if sts(list, i + 1) {\n",
         "    } else if sts(list, i + 1) {\n",
-        25, 3, ("scan_agrees", "reaches_read", "reaches_exit"),
+        25, 3, ('scan_agrees', 'reaches_read', 'reaches_exit'),
         "the read anchor `else if rds(list, i + 1)` deleted",
     ),
     # ── status_reads_traversal.rs — baseline 70/0, four documented mutants ─
@@ -532,7 +555,7 @@ MUTANTS = [
         "status_reads_traversal",
         "        X::Cap(k) => an_xs(k, fns),",
         "        X::Cap(_) => false,",
-        69, 1, ("reads_exact_x",),
+        69, 1, ('reads_exact_x',),
         "read walk drops the Cap/backtick arm",
     ),
     Mutant(
@@ -540,7 +563,7 @@ MUTANTS = [
         "status_reads_traversal",
         "        X::StrQ(q) => q,",
         "        X::StrQ(_) => false,",
-        None, None, ("pin_bodies_are_localised",),
+        None, None, ('pin_bodies_are_localised',),
         "\"a literal text is never a read\"",
     ),
     Mutant(
@@ -548,7 +571,7 @@ MUTANTS = [
         "status_reads_traversal",
         "        S::Redir(l) => rbs_l(l, fns),",
         "        S::Redir(_) => false,",
-        None, None, ("pin_nested_redirect_reads_before_store",),
+        None, None, ('pin_nested_redirect_reads_before_store',),
         "nested walk drops Redirect (an_nested's arm; mutating the READ walk "
         "instead is a counted failure, not this mutant)",
     ),
@@ -557,8 +580,222 @@ MUTANTS = [
         "status_reads_traversal",
         "        S::IfS(_, _, _, _) => seq![Ins::IRc, Ins::IBranch],",
         "        S::IfS(_, _, _, _) => seq![Ins::IBranch],",
-        None, None, ("pin_control_flow_stores",),
+        None, None, ('pin_control_flow_stores',),
         "`emit_s` stops writing the register for an `If` fragment",
+    ),
+
+    # ── shir_native_pipelines.rs — the pipeline cluster's declared table
+    #    (M5-M26 of the 2026-11-28 battery, D1-D4 of the d-F4-5b battery;
+    #    ported from the manifest's prose rows into this gate).
+    #    Expectations are MEASURED against the pinned sha; `--calibrate`
+    #    printed them, the asserting run is the gate. ────────────────
+    Mutant(
+        "pipelines/m5-echo-separator-dropped",
+        "shir_native_pipelines",
+        '        ws[i] + seq![sep] + join_at(ws, sep, i + 1)',
+        '        ws[i] + join_at(ws, sep, i + 1)',
+        None, None, ('xargs_splits_on_whitespace',),
+        'the echo word separator dropped (join_at loses `sep`)',
+    ),
+    Mutant(
+        "pipelines/m6-comm-advances-one-cursor",
+        "shir_native_pipelines",
+        '        seq![a[i]] + merge(a, b, i + 1, j + 1)',
+        '        seq![a[i]] + merge(a, b, i + 1, j)',
+        None, None, ('pin_comm_duplicate_prints_once',),
+        'comm advances only the first cursor on a match',
+    ),
+    Mutant(
+        "pipelines/m7-echo-newline-dropped",
+        "shir_native_pipelines",
+        '    join_sep(ws, 32) + seq![10int]',
+        '    join_sep(ws, 32)',
+        None, None, ('xargs_splits_on_whitespace',),
+        'the newline dropped from echo',
+    ),
+    Mutant(
+        "pipelines/m8-xargs-appended-word-dropped",
+        "shir_native_pipelines",
+        '        }) + content,',
+        '        }),',
+        209, 2, ('xargs_appends_the_input_word', 'pin_xargs_appends_one_word'),
+        'the appended xargs word dropped from the join law',
+    ),
+    Mutant(
+        "pipelines/m9-diff-prefix-match-removed",
+        "shir_native_pipelines",
+        '    } else if a[i - 1] == b[j - 1] {\n        prints_any(a, b, i - 1, j - 1)',
+        '    } else if false {\n        prints_any(a, b, i - 1, j - 1)',
+        None, None, ('pin_diff_of_differing_files_prints',),
+        'the diff prefix-match entry removed',
+    ),
+    Mutant(
+        "pipelines/m10-diff-hunk-guard-false",
+        "shir_native_pipelines",
+        '        prints_any(a, b, i - 1, j - 1)\n    } else {\n        true',
+        '        prints_any(a, b, i - 1, j - 1)\n    } else {\n        false',
+        None, None, ('pin_diff_changed_line_prints',),
+        'the diff hunk guard made always-false',
+    ),
+    Mutant(
+        "pipelines/m11-dp-loses-match-step",
+        "shir_native_pipelines",
+        '        lcs(a, b, i - 1, j - 1) + 1',
+        '        lcs(a, b, i - 1, j - 1)',
+        210, 1, ('lemma_lcs_identical',),
+        'the DP recurrence loses its match step',
+    ),
+    Mutant(
+        "pipelines/m12-ins-drops-head",
+        "shir_native_pipelines",
+        '        seq![ys[0]] + ins(x, ys.skip(1))',
+        '        ins(x, ys.skip(1))',
+        None, None, ('pin_sort_sorted_permutation',),
+        '`ins` drops the head line (lost element)',
+    ),
+    Mutant(
+        "pipelines/m13-ins-compares-backwards",
+        "shir_native_pipelines",
+        '    } else if lex_lt(x, ys[0]) {\n        seq![x] + ys',
+        '    } else if lex_lt(ys[0], x) {\n        seq![x] + ys',
+        None, None, ('pin_sort_sorted_permutation',),
+        '`ins` compares the wrong way round',
+    ),
+    Mutant(
+        "pipelines/m14-cnt-drops-multiset-step",
+        "shir_native_pipelines",
+        '        (if ys[i] == x { 1int } else { 0int }) + cnt_at(x, ys, i + 1)',
+        '        cnt_at(x, ys, i + 1)',
+        None, None, ('pin_sort_keeps_duplicates',),
+        'the multiset step dropped from `cnt_at`',
+    ),
+    Mutant(
+        "pipelines/m15-pass-sort-ignores-head",
+        "shir_native_pipelines",
+        '        ins(xs[0], pass_sort(xs.skip(1)))',
+        '        pass_sort(xs.skip(1))',
+        None, None, ('pin_sort_sorted_permutation',),
+        '`pass_sort` ignores its first line',
+    ),
+    Mutant(
+        "pipelines/m16-ls-status-always-zero",
+        "shir_native_pipelines",
+        '        if bad { 2int } else { 0int }\n    } else {\n        scan_rc(present, bad || !present[i], i + 1)',
+        '        0int\n    } else {\n        scan_rc(present, bad || !present[i], i + 1)',
+        210, 1, ('lemma_scan_unfold', 'lemma_silent_walk_matches'),
+        'the `ls` status made always 0',
+    ),
+    Mutant(
+        "pipelines/m17-echo-guard-always-true",
+        "shir_native_pipelines",
+        'pub open spec fn prints_echo(rc: int) -> bool {\n    rc != 0',
+        'pub open spec fn prints_echo(rc: int) -> bool {\n    rc != 0 || true',
+        209, 2, ('ls_fallback_prints_iff_missing', 'pin_ls_all_present_silent'),
+        'the `|| echo` guard made always-true',
+    ),
+    Mutant(
+        "pipelines/m18-ls-forgets-running-flag",
+        "shir_native_pipelines",
+        '    } else {\n        scan_rc(present, bad || !present[i], i + 1)\n    }\n}',
+        '    } else {\n        scan_rc(present, bad, i + 1)\n    }\n}',
+        210, 1, ('lemma_scan_unfold', 'lemma_silent_walk_matches'),
+        'the `ls` loop forgets its running flag',
+    ),
+    Mutant(
+        "pipelines/m19-ins-key-after-equal",
+        "shir_native_pipelines",
+        '    if ys.len() == 0 {\n        seq![x]\n    } else if num_key(ys[0]) >= num_key(x) {',
+        '    if ys.len() == 0 {\n        seq![x]\n    } else if num_key(ys[0]) > num_key(x) {',
+        None, None, ('pin_sort_n_keeps_equal_keys_in_input_order',),
+        '`ins_key` inserts AFTER equal keys (stability lost)',
+    ),
+    Mutant(
+        "pipelines/m20-num-key-drops-sign",
+        "shir_native_pipelines",
+        '        -digits_val(w, 1)',
+        '        digits_val(w, 1)',
+        None, None, ('pin_numeric_key_is_the_line_value',),
+        '`num_key` drops the sign',
+    ),
+    Mutant(
+        "pipelines/m21-rev-identity",
+        "shir_native_pipelines",
+        'pub open spec fn rev(ys: Seq<Word>) -> Seq<Word>\n    decreases ys.len(),\n{\n    if ys.len() == 0 {\n        Seq::<Word>::empty()\n    } else {\n        rev(ys.skip(1)).push(ys[0])\n    }\n}',
+        'pub open spec fn rev(ys: Seq<Word>) -> Seq<Word> {\n    ys\n}',
+        None, None, ('pin_sort_r_reverses_the_two_line_file',),
+        '`rev` made the identity',
+    ),
+    Mutant(
+        "pipelines/m22-ins-key-compares-bytes",
+        "shir_native_pipelines",
+        '    if ys.len() == 0 {\n        seq![x]\n    } else if num_key(ys[0]) >= num_key(x) {',
+        '    if ys.len() == 0 {\n        seq![x]\n    } else if !lex_lt(ys[0], x) {',
+        None, None, ('pin_sort_n_puts_9_before_10',),
+        '`ins_key` compares bytes instead of keys',
+    ),
+    Mutant(
+        "pipelines/m23-asc-key-demands-descending",
+        "shir_native_pipelines",
+        '    forall|k: int| 0 <= k < ys.len() - 1 ==> #[trigger] num_key(ys[k]) <= num_key(ys[k + 1])',
+        '    forall|k: int| 0 <= k < ys.len() - 1 ==> #[trigger] num_key(ys[k]) >= num_key(ys[k + 1])',
+        208, 3, ('lemma_asc_key_tail', 'lemma_ins_key_sorted', 'lemma_rev_desc_key'),
+        '`asc_key` demands DESCENDING keys',
+    ),
+    Mutant(
+        "pipelines/m24-digits-acc-drops-place-value",
+        "shir_native_pipelines",
+        '        digits_acc(w, i + 1, acc * 10int + (w[i] - 48int))',
+        '        digits_acc(w, i + 1, acc + (w[i] - 48int))',
+        None, None, ('pin_numeric_key_is_the_line_value',),
+        '`digits_acc` drops the x10 place value',
+    ),
+    Mutant(
+        "pipelines/m25-unknown-flag-accepted",
+        "shir_native_pipelines",
+        '    } else {\n        None::<(bool, bool, bool)>\n    }\n}',
+        '    } else {\n        decode_flags(ws, i + 1, numeric, human, reverse)\n    }\n}',
+        None, None, ('pin_unknown_flag_is_refused',),
+        'an unknown flag is accepted, not refused',
+    ),
+    Mutant(
+        "pipelines/m26-num-key-loses-unwrap",
+        "shir_native_pipelines",
+        '    if is_int_lit(w) { key_signed(w) } else { 0int }',
+        '    key_signed(w)',
+        None, None, ('pin_float_spelling_is_outside_the_numeric_key',),
+        '`num_key` loses `unwrap_or(0.0)`',
+    ),
+    Mutant(
+        "pipelines/d1-walk-forgets-tail-loops",
+        "shir_native_pipelines",
+        '        i > 0 || j > 0',
+        '        false',
+        210, 1, ('lemma_silent_walk_matches',),
+        'the emit walk forgets its tail loops (base -> false)',
+    ),
+    Mutant(
+        "pipelines/d2-prefix-match-advances-one",
+        "shir_native_pipelines",
+        '        prints_any(a, b, i - 1, j - 1)',
+        '        prints_any(a, b, i - 1, j)',
+        None, None, ('pin_diff_of_differing_files_prints',),
+        'the prefix match advances one cursor only',
+    ),
+    Mutant(
+        "pipelines/d3-mismatch-branch-prints-nothing",
+        "shir_native_pipelines",
+        '        prints_any(a, b, i - 1, j - 1)\n    } else {\n        true',
+        '        prints_any(a, b, i - 1, j - 1)\n    } else {\n        false',
+        None, None, ('pin_diff_changed_line_prints',),
+        'the mismatch branch prints nothing',
+    ),
+    Mutant(
+        "pipelines/d4-only-two-sided-leftover",
+        "shir_native_pipelines",
+        '        i > 0 || j > 0',
+        '        i > 0 && j > 0',
+        210, 1, ('lemma_silent_walk_matches',),
+        'only a two-sided leftover prints (base -> &&)',
     ),
 ]
 
@@ -656,6 +893,24 @@ class Observation:
     note: str = ""
 
 
+def is_compile_error(output: str, verdict: Optional[Tuple[int, int]]) -> bool:
+    """True only for a rustc failure, not for a refuted `by (compute)` pin.
+
+    A mutation can stop before the verifier summary in two very different
+    ways, and the mutant contract treats them differently: a rustc error
+    means the mutation was never checked (a broken row), while a concrete
+    pin that simplifies to false is the expected rejection.  Decide the two
+    explicitly rather than by operator precedence.
+    """
+    if "error[E" in output:  # rustc diagnostic (type, borrow, syntax)
+        return True
+    if verdict is not None:  # the verifier ran and printed its summary
+        return False
+    if "simplif" in output.lower():  # a `by (compute)` pin refuted
+        return False
+    return "aborting due to" in output
+
+
 def observe(m: Mutant, text: str, verus: str, verbose: bool) -> Observation:
     mutated = mutate_once(m, text)
     path = proof_path(m.proof)
@@ -664,15 +919,14 @@ def observe(m: Mutant, text: str, verus: str, verbose: bool) -> Observation:
     # evidence at all.
     with open(path, "wb") as fh:
         fh.write(mutated.encode("utf-8"))
-    rc, out = run_verus(verus, m.proof, m.rlimit)
+    _, out = run_verus(verus, m.proof, m.rlimit)
     if verbose:
         print(out)
     verdict = summarise(out)
-    compile_error = "error[E" in out or "aborting due to" in out and verdict is None and "simplif" not in out.lower()
     return Observation(
         verdict=verdict,
         obligations=failing_fns(mutated, out),
-        compiled=not compile_error,
+        compiled=not is_compile_error(out, verdict),
         output=out,
     )
 
@@ -705,18 +959,13 @@ def check(m: Mutant, obs: Observation) -> Optional[str]:
         )
     if not obs.compiled:
         return "the mutation did not compile (rustc error, not a refuted pin)"
-    if m.obligations:
-        # A `by (compute)` rejection prints the failing concrete pin's
-        # expression, not a function site; the pin name is only in the source.
-        # We can still require that the output mentions the pin's assertion.
-        pass
     return None
 
 
 def baseline(verus: str, proofs, verbose: bool) -> bool:
     ok = True
     for proof in proofs:
-        rc, out = run_verus(verus, proof, 40)
+        _, out = run_verus(verus, proof, 40)
         got = summarise(out)
         want = (BASELINE[proof], 0)
         if got != want:
@@ -835,6 +1084,13 @@ def self_check(verus: str, verbose: bool) -> int:
     Uses `bc/M10` twice: the declared row (must pass) and the same mutation
     with the expectation shifted by one (must fail).  A checker that passes
     both is not checking anything.
+
+    It also exercises `is_compile_error` against a REAL compile failure on a
+    row the table declares simplification-rejected: the same row is run once
+    with an injected type error (must be rejected as "did not compile", not
+    accepted as a refuted pin) and once unseeded (must be accepted in its
+    declared class).  The full sweep has no compile failures of its own, so
+    without this the compile-vs-refuted ordering would never be tested.
     """
     real = next(m for m in MUTANTS if m.name == "bc/M10-total-base-case-is-one")
     falsified = Mutant(
@@ -844,7 +1100,7 @@ def self_check(verus: str, verbose: bool) -> int:
     path = proof_path(real.proof)
     pre = sha256_file(path)
     ok = True
-    for label, m, want in (("declared", real, None), ("falsified", falsified, "fail")):
+    for label, m in (("declared", real), ("falsified", falsified)):
         original = open(path, "rb").read()
         restore_failed = False
         try:
@@ -867,6 +1123,58 @@ def self_check(verus: str, verbose: bool) -> int:
         else:
             print(f"self-check ok: the {label} row was "
                   f"{'accepted' if passed else 'rejected'}")
+    # ── compile error vs refuted pin, on a real rustc failure ──────────
+    # The table has no compile-failure rows, so seed one onto a row whose
+    # declared class is simplification-rejected: a type error after the
+    # prelude import.  A `by (compute)` rejection must stay distinguishable
+    # from this, both by `is_compile_error` and by `check`.
+    row = next(m for m in MUTANTS if not m.counted)
+    seed_find = "use vstd::prelude::*;\n"
+    seed_replace = (seed_find
+                    + "\nfn __seed_compile_error() { let _x: u8 = \"seed\"; }\n")
+    seeded = Mutant(row.name + "-compile-seed", row.proof, seed_find,
+                    seed_replace, None, None, ())
+    path = proof_path(row.proof)
+    pre = sha256_file(path)
+    sealed_text = open(path, encoding="utf-8").read()
+    if sealed_text.count(seed_find) != 1:
+        print(f"self-check FAIL: seed anchor occurs "
+              f"{sealed_text.count(seed_find)} times in {row.proof}")
+        return 1
+    for label, m, want_compile, want_accepted in (
+        ("compile-seeded", seeded, True, False),
+        ("seed-removed", row, False, True),
+    ):
+        original = open(path, "rb").read()
+        restore_failed = False
+        try:
+            obs = observe(m, original.decode("utf-8"), verus, verbose)
+        finally:
+            with open(path, "wb") as fh:
+                fh.write(original)
+            post = sha256_file(path)
+            if post != pre:
+                restore_failed = True
+                print(f"self-check: RESTORE FAILED ({post} != {pre})", file=sys.stderr)
+        if restore_failed:
+            return 2
+        got_compile = is_compile_error(obs.output, obs.verdict)
+        why = check(m, obs)
+        accepted = why is None
+        if got_compile != want_compile or accepted != want_accepted:
+            ok = False
+            print(f"self-check FAIL: {label} ({m.name}) was "
+                  f"{'compile-error' if got_compile else 'not-compile-error'}, "
+                  f"{'accepted' if accepted else 'rejected'} ({why or 'ok'})")
+            if verbose:
+                print(obs.output)
+        elif want_compile:
+            print(f"self-check ok: {label} ({m.name}) reported as a compile "
+                  f"error by is_compile_error and rejected: {why}")
+        else:
+            print(f"self-check ok: {label} ({m.name}) accepted in its "
+                  f"declared class (simplification-rejected)")
+
     print("self-check: the assertions bite" if ok else "self-check: BROKEN")
     return 0 if ok else 1
 
