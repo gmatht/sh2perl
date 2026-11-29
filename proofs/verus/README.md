@@ -9670,12 +9670,12 @@ entry is not a lost rewrite but wrong output, so this is a soundness law.
   `record_file_write` has no source test, so all 9 pins are **UNMIRRORED by
   design** and no `[exec]` row exists.
 
-### Items F3 / F4 — `find`/`head`, `xargs`/`comm`, `diff`, `sort`/`ls` (18 + 94 obligations)
+### Items F3 / F4 — `find`/`head`, `xargs`/`comm`, `diff`, `sort`/`ls` (18 + 160 obligations)
 
     verus --triggers-mode silent --rlimit 40 proofs/verus/shir_native_find_ls.rs
     -> verification results:: 18 verified, 0 errors
     verus --triggers-mode silent --rlimit 40 proofs/verus/shir_native_pipelines.rs
-    -> verification results:: 94 verified, 0 errors
+    -> verification results:: 160 verified, 0 errors
 
 **F3 (`shir_native_find_ls.rs`).** The fold does not emit `find`; it emits a Perl
 walk whose matcher is `substr($__e, -N) eq Q`. Proved against an indexwise
@@ -9725,14 +9725,48 @@ although `cmp` would leave them the other way, `1`/`01` keep their input order
 inserting after instead of before equal keys), `-nr`/`-rn` decode like `-n`
 `-r`, and `-u` is refused.
 
+**d-F4-6 — the gate.** Every law above says what the emitted Perl means when
+the fold fires; §8 proves *which commands make it fire*, each against its own
+source loop, so a fold can no longer rewrite a shape its law never described.
+For the pipeline `sort`: `decode_flags_accepts_iff_alphabet` says the accept set
+is **exactly** the seven modelled spellings, in both directions (the `<==` half
+is what stops the gate refusing a word its own semantics describe), and
+`decode_flags_returns_the_or_of_the_words` says each flag is set iff a word that
+spells it appears — so order, repetition and interleaving cannot change the
+comparator. `sort_gate_selects_a_modelled_comparator` is the bridge to the
+laws: an accepted flag list selects the byte-order or `-n` path, and `-h` is
+proved to be the *only* accepted spelling the model does not cover
+(`sort_model_covers`, plus `pin_sort_gate_human_is_the_unmodelled_path`).
+`sort_gate_refuses_an_unmodelled_word` generalizes the refusal: one foreign
+word anywhere in the list stops the fold. For the `sort FILE` fold,
+`decode_file_args_accepts_iff` gives its own grammar — per-**byte** `n`/`r`
+flags (`-nrr` accepted), flags on either side of the operand, at most one
+operand — and `file_sort_gate_refuses_the_human_key` proves what makes the two
+`sort` folds different: `-h` stops this fold at the very place the pipeline
+fold accepts it. For `comm`, `decode_comm_args_accepts_iff` and
+`comm_gate_refuses_a_foreign_flag`: `-12` at least once, **no** other
+dash-shaped word, exactly two operands — `-21`, `-1`, `-2`, `-3` and `--total`
+stop the fold, so the two-pointer walk only ever runs on the form it models.
+For `diff`, `diff_gate_is_two_words_and_checks_nothing` proves the gate is a
+word **count**: `diff -u F` fires with `-u` taken as a path. That is the one
+place in this cluster where the gate is wider than the law's domain, and it is
+pinned as such (`pin_diff_gate_takes_a_flag_as_a_path`) rather than left
+implicit. 11 new pins, 6 new mutants.
+
 **What is NOT mirrored or NOT proved** — said plainly:
 - `sort`'s float spellings and `-h` are not covered (d-F4-3c): `num_key` is the
   integer fragment of `parse::<f64>` (`-12`, `007`), not `1.5`/`1e3`, and the
   `human_size` key that `-h` uses is not modelled although the fold accepts it.
-  `-u`, `-k` and `-t` are refused by the fold itself. `native_sort_file_stmt`'s
-  numeric key (`__sh_num($a) <=> __sh_num($b)`) is a different fold (the
-  `sort FILE` shell-out) and is not covered either. The byte-level join of the
-  sorted lines is the §1 `join_sep`/`echo_bytes` model, not restated for sort.
+  d-F4-6 now says **where** that boundary is: the flag gate is proved, `-h` is
+  proved to be the only accepted spelling the model does not cover, and `-u`,
+  `-k`, `-t`, long flags, a lone `-` and operands are proved refused. The
+  residual gap is the **input** side, which no gate can close because the fold
+  accepts any literal producer: `pin_float_spelling_is_outside_the_numeric_key`
+  pins `1.5` and `1e3` reading as key 0. `native_sort_file_stmt`'s numeric key
+  (`__sh_num($a) <=> __sh_num($b)`) is a different fold (the `sort FILE`
+  shell-out) and is not covered either, though its *gate* is now proved. The
+  byte-level join of the sorted lines is the §1 `join_sep`/`echo_bytes` model,
+  not restated for sort.
 - `comm -12`'s general law IS proved (d-F4-4): `comm_12_is_the_intersection`
   says a line is printed **iff** both sorted files hold it, with
   `comm_12_only_common` as the soundness half (no sortedness hypothesis at all:
@@ -9765,7 +9799,7 @@ inserting after instead of before equal keys), `-nr`/`-rn` decode like `-n`
   simplification by the printed-pair pins. Still out of model: the byte-level
   hunk text (`@@` headers, `-`/`+` prefixes, the context window), which is the
   renderer's output rather than the walk's decision.
-- Pins: all 4 F3 pins and all 27 F4 pins are **UNMIRRORED**. The two
+- Pins: all 4 F3 pins and all 38 F4 pins are **UNMIRRORED**. The two
   `find_with[out]_head_*` tests exercise the same fold but assert its EMITTED
   TEXT, so they would not notice a change to the splice law; no source test
   asserts the matcher, the grammar, `comm` or the `xargs` fold. The manifests say
@@ -9792,7 +9826,20 @@ simplification; `asc_key` demanding descending keys 91v/3e (assertion failed in
 losing `unwrap_or(0.0)` 93v/1e (postcondition). Every rejection inspected as a
 verification failure, none a compile error, so the xargs law, the diff law, the
 DP lemma, the sorted-permutation law, the `ls` status law and the `-n`/`-r`/`-nr`
-laws are each load-bearing.
+laws are each load-bearing. F4 §8 (`d-F4-6`, `e57a4eff4313`), eight gate mutants,
+all rejected: `word_h`/`word_r` losing `-hr` and `word_n` losing `-rn` are caught at
+the word-partition assertion inside `decode_flags_returns_the_or_of_the_words`
+(they leave the accept set unchanged, so the alphabet law is correctly blind —
+measured: with that lemma and the pins stripped the file verifies 145v/0e), while
+the alphabet losing `-hr` in both predicates fails `decode_flags_accepts_iff_
+alphabet` itself (124v/1e, pins and the OR lemma stripped so the accept-set law
+stands alone). The file gate's three edits — stop checking the flag bytes, allow a
+second operand — and the comm gate's (any dash word counts as `-12`) each fail the
+accept-iff law 148v/1e with the pins stripped, and are caught by the pins first
+when they are present; the diff gate refusing a flag-shaped operand fails
+`diff_gate_is_two_words_and_checks_nothing` the same way. So each gate law is
+load-bearing on its own, and the two `sort` laws split the two failure modes:
+who gets through (the iff) and what a word sets (the OR).
 
 ## `shir_native_stmt.rs` — no single law; a decomposition plan (cluster C proved)
 

@@ -13,7 +13,7 @@
 // agree; where they do not, the divergence is PROVED (d-F4-1, d-F4-2) rather
 // than left as a comment.
 //
-// Proved here (120 obligations, 0 errors):
+// Proved here (160 obligations, 0 errors):
 //   xargs_appends_the_input_word — the general agreement law: `echo CONTENT |
 //                                xargs echo A B` joins A, B, CONTENT exactly the
 //                                way `echo` joins the command's argv with the
@@ -101,6 +101,45 @@
 //                                is key-descending and a permutation. The glued
 //                                `-nr`/`-rn` spelling and the fold's refusal are
 //                                checked by `decode_flags` pins.
+//   §8, the GATE (d-F4-6): every law above says what the emitted Perl means
+//                                WHEN the fold fires; §8 proves WHICH commands
+//                                make it fire, against each source loop. For the
+//                                pipeline sort: `decode_flags_accepts_iff_alphabet`
+//                                — the accept set is exactly the seven modelled
+//                                spellings, both directions — plus
+//                                `decode_flags_returns_the_or_of_the_words` (each
+//                                flag is set iff a word that spells it appears,
+//                                so order and repetition cannot change the
+//                                comparator) and `sort_gate_selects_a_modelled_
+//                                comparator`: an accepted flag list picks the
+//                                byte-order or `-n` path the laws model, unless
+//                                `-h` was written, which is the one accepted and
+//                                unmodelled path (pinned). `sort_gate_refuses_an_
+//                                unmodelled_word` is the general refusal: one
+//                                foreign word anywhere stops the fold. For the
+//                                `sort FILE` fold: `decode_file_args_accepts_iff`
+//                                — per-BYTE `n`/`r` flags, at most one operand,
+//                                flags on either side of it — and
+//                                `file_sort_gate_refuses_the_human_key`: the two
+//                                `sort` folds do NOT share a grammar (`-h` is
+//                                accepted by one, refused by the other), which is
+//                                why each law is stated for its own fold. For
+//                                `comm`: `decode_comm_args_accepts_iff` and
+//                                `comm_gate_refuses_a_foreign_flag` — `-12` at
+//                                least once, NO other dash-shaped word, exactly
+//                                two operands; `-21`/`-1`/`-2`/`-3` are refused,
+//                                so the two-pointer walk only ever runs on the
+//                                form it models. For `diff`:
+//                                `diff_gate_is_two_words_and_checks_nothing` —
+//                                the gate is a word COUNT, so `diff -u F` fires
+//                                with `-u` taken as a path; that is the one place
+//                                in this cluster where the gate is wider than the
+//                                law's domain, and it is pinned as such rather
+//                                than left implicit. The redirect half of these
+//                                gates (one fd-1 truncating redirect) is a shape
+//                                check that chooses the destination, not the
+//                                bytes, so no law is needed for it; `>>` and
+//                                `2>` are refused by the source match.
 //
 // NOT proved, stated plainly rather than papered over:
 //   * diff's output beyond silence — d-F4-5b: the converse ("a change always
@@ -111,9 +150,14 @@
 //   * `sort`'s float spellings (`1.5`, `1e3`), `-h`'s `human_size` key, and
 //     `-u`/`-k`/`-t` (those three are refused by the fold itself): §7 proves
 //     `-n` over the integer fragment of `parse::<f64>` and `-r` over byte
-//     order, and nothing is claimed for the rest — d-F4-3c. The byte-level join
-//     of the sorted lines (separator/trailing newline) is the
-//     `join_sep`/`echo_bytes` model of §1, not restated for sort.
+//     order, and nothing is claimed for the rest — d-F4-3c. §8 sharpens where
+//     that boundary sits: the FLAG gate is proved inside the model (`-h` is the
+//     only accepted, unmodelled spelling), so the residual gap is the INPUT
+//     side, which no gate can check because the fold accepts any literal
+//     producer — `pin_float_spelling_is_outside_the_numeric_key` pins `1.5` and
+//     `1e3` reading as key 0. The byte-level join of the sorted lines
+//     (separator/trailing newline) is the `join_sep`/`echo_bytes` model of §1,
+//     not restated for sort.
 //
 // The xargs law's first formulation recursed with `skip` and needed
 // `(ws + [c]).skip(1) == ws.skip(1) + [c]`; that rewrite does not discharge
@@ -2254,6 +2298,875 @@ pub proof fn pin_unknown_flag_is_refused()
         == None::<(bool, bool, bool)>) by (compute);
     assert(decode_flags(seq![seq![45int, 110int], seq![45int, 117int]], 0, false, false, false)
         == None::<(bool, bool, bool)>) by (compute);
+}
+
+// ─────────────────────────── §8  the gate: what each fold accepts ──────────
+//
+// The laws above say what the emitted Perl MEANS when the fold fires. None of
+// them said which commands make the fold fire — so nothing ruled out a fold
+// rewriting a shape its law never described, which is the one remaining route
+// to a silently wrong rewrite. This section proves that gate for the three
+// folds of this cluster, each against its own source loop:
+//
+//   `native_sort_stmt` (1891)       the flag loop: `-n`, `-h`, `-r` and the
+//                                   glued two-letter forms only, nothing else
+//   `native_sort_file_stmt` (3487)  per-CHARACTER flags (`n`/`r` only) and one
+//                                   operand, flags allowed on either side
+//   `native_diff_files_stmt` (5842) exactly two words, and no flag test at all
+//   `native_comm_stmt` (6771)       `-12` at least once, no other flag-shaped
+//                                   word, exactly two operands
+//
+// Each gate law is a two-directional characterization of the accept set stated
+// apart from the source loop, so a word the fold accepts but the alphabet lacks
+// (or one it refuses but the alphabet has) breaks the law, not a comment.
+
+/// The words the pipeline `sort` fold's flag loop accepts, as bytes.
+pub open spec fn fw_n() -> Word { seq![45int, 110int] }
+pub open spec fn fw_h() -> Word { seq![45int, 104int] }
+pub open spec fn fw_r() -> Word { seq![45int, 114int] }
+pub open spec fn fw_nr() -> Word { seq![45int, 110int, 114int] }
+pub open spec fn fw_rn() -> Word { seq![45int, 114int, 110int] }
+pub open spec fn fw_hr() -> Word { seq![45int, 104int, 114int] }
+pub open spec fn fw_rh() -> Word { seq![45int, 114int, 104int] }
+pub open spec fn fw_u() -> Word { seq![45int, 117int] }
+pub open spec fn fw_k() -> Word { seq![45int, 107int] }
+pub open spec fn fw_t() -> Word { seq![45int, 116int] }
+pub open spec fn fw_12() -> Word { seq![45int, 49int, 50int] }
+pub open spec fn fw_21() -> Word { seq![45int, 50int, 49int] }
+pub open spec fn fw_1() -> Word { seq![45int, 49int] }
+pub open spec fn fw_2() -> Word { seq![45int, 50int] }
+pub open spec fn fw_3() -> Word { seq![45int, 51int] }
+pub open spec fn fw_dash() -> Word { seq![45int] }
+pub open spec fn w_a() -> Word { seq![97int] }
+pub open spec fn w_b() -> Word { seq![98int] }
+
+// ── the pipeline sort fold: the alphabet, per flag ──
+//
+// `word_n`/`word_h`/`word_r` are the three spellings that raise each flag, read
+// off the source's `match` arms. They are NOT derived from `decode_flags`.
+
+pub open spec fn word_n(w: Word) -> bool {
+    w == fw_n() || w == fw_nr() || w == fw_rn()
+}
+pub open spec fn word_h(w: Word) -> bool {
+    w == fw_h() || w == fw_hr() || w == fw_rh()
+}
+pub open spec fn word_r(w: Word) -> bool {
+    w == fw_r() || w == fw_nr() || w == fw_rn() || w == fw_hr() || w == fw_rh()
+}
+
+/// Anything else — `-u`, `-k`, `-t`, `--reverse`, a lone `-`, or an operand —
+/// is outside the alphabet and makes the fold refuse.
+pub open spec fn is_sort_flag_word(w: Word) -> bool {
+    word_n(w) || word_h(w) || word_r(w)
+}
+
+pub open spec fn all_sort_flag_words(ws: Seq<Word>, i: int) -> bool
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int {
+        true
+    } else {
+        is_sort_flag_word(ws[i]) && all_sort_flag_words(ws, i + 1)
+    }
+}
+
+pub open spec fn any_n(ws: Seq<Word>, i: int) -> bool
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int { false } else { word_n(ws[i]) || any_n(ws, i + 1) }
+}
+pub open spec fn any_h(ws: Seq<Word>, i: int) -> bool
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int { false } else { word_h(ws[i]) || any_h(ws, i + 1) }
+}
+pub open spec fn any_r(ws: Seq<Word>, i: int) -> bool
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int { false } else { word_r(ws[i]) || any_r(ws, i + 1) }
+}
+
+/// `decode_flags` returned `Some`: the fold fires.
+pub open spec fn decodes(ws: Seq<Word>, i: int, n: bool, h: bool, r: bool) -> bool {
+    match decode_flags(ws, i, n, h, r) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// **The pipeline sort gate is its alphabet.**  The decoder — the fold's own
+/// flag loop — accepts exactly when every word is one of the seven spellings
+/// it models, and refuses everything else. Both directions are load-bearing:
+/// the `==>` half says no unmodelled word can get through, the `<==` half says
+/// the gate does not refuse a word its own semantics describe.
+pub proof fn decode_flags_accepts_iff_alphabet(
+    ws: Seq<Word>,
+    i: int,
+    n: bool,
+    h: bool,
+    r: bool,
+)
+    requires
+        0 <= i <= ws.len(),
+    ensures
+        decodes(ws, i, n, h, r) <==> all_sort_flag_words(ws, i),
+    decreases ws.len() - i,
+{
+    reveal(decode_flags);
+    reveal(all_sort_flag_words);
+    if i >= ws.len() as int {
+    } else if ws[i] == fw_n() {
+        decode_flags_accepts_iff_alphabet(ws, i + 1, true, h, r);
+        reveal(is_sort_flag_word);
+        reveal(word_n);
+    } else if ws[i] == fw_h() {
+        decode_flags_accepts_iff_alphabet(ws, i + 1, n, true, r);
+        reveal(is_sort_flag_word);
+        reveal(word_h);
+    } else if ws[i] == fw_r() {
+        decode_flags_accepts_iff_alphabet(ws, i + 1, n, h, true);
+        reveal(is_sort_flag_word);
+        reveal(word_r);
+    } else if ws[i] == fw_nr() || ws[i] == fw_rn() {
+        decode_flags_accepts_iff_alphabet(ws, i + 1, true, h, true);
+        reveal(is_sort_flag_word);
+        reveal(word_n);
+        reveal(word_r);
+    } else if ws[i] == fw_hr() || ws[i] == fw_rh() {
+        decode_flags_accepts_iff_alphabet(ws, i + 1, n, true, true);
+        reveal(is_sort_flag_word);
+        reveal(word_h);
+        reveal(word_r);
+    } else {
+        reveal(is_sort_flag_word);
+        reveal(word_n);
+        reveal(word_h);
+        reveal(word_r);
+    }
+}
+
+/// The flags the decoder accumulates are exactly the words, OR-ed onto the
+/// initial flags: no word sets a flag it does not spell, no word is lost, and
+/// repetition and position do not matter.
+pub open spec fn flags_of(ws: Seq<Word>, i: int, n0: bool, h0: bool, r0: bool) -> (bool, bool, bool) {
+    (n0 || any_n(ws, i), h0 || any_h(ws, i), r0 || any_r(ws, i))
+}
+
+pub proof fn decode_flags_returns_the_or_of_the_words(
+    ws: Seq<Word>,
+    i: int,
+    n0: bool,
+    h0: bool,
+    r0: bool,
+)
+    requires
+        0 <= i <= ws.len(),
+        all_sort_flag_words(ws, i),
+    ensures
+        decode_flags(ws, i, n0, h0, r0) == Some(flags_of(ws, i, n0, h0, r0)),
+    decreases ws.len() - i,
+{
+    reveal(decode_flags);
+    if i >= ws.len() as int {
+        reveal(any_n);
+        reveal(any_h);
+        reveal(any_r);
+    } else if ws[i] == fw_n() {
+        decode_flags_returns_the_or_of_the_words(ws, i + 1, true, h0, r0);
+        reveal(any_n);
+        reveal(any_h);
+        reveal(any_r);
+        reveal(word_n);
+        reveal(word_h);
+        reveal(word_r);
+        assert(word_n(fw_n()) && !word_h(fw_n()) && !word_r(fw_n())) by (compute);
+        assert(flags_of(ws, i + 1, true, h0, r0) == flags_of(ws, i, n0, h0, r0));
+    } else if ws[i] == fw_h() {
+        decode_flags_returns_the_or_of_the_words(ws, i + 1, n0, true, r0);
+        reveal(any_n);
+        reveal(any_h);
+        reveal(any_r);
+        reveal(word_n);
+        reveal(word_h);
+        reveal(word_r);
+        assert(!word_n(fw_h()) && word_h(fw_h()) && !word_r(fw_h())) by (compute);
+        assert(flags_of(ws, i + 1, n0, true, r0) == flags_of(ws, i, n0, h0, r0));
+    } else if ws[i] == fw_r() {
+        decode_flags_returns_the_or_of_the_words(ws, i + 1, n0, h0, true);
+        reveal(any_n);
+        reveal(any_h);
+        reveal(any_r);
+        reveal(word_n);
+        reveal(word_h);
+        reveal(word_r);
+        assert(!word_n(fw_r()) && !word_h(fw_r()) && word_r(fw_r())) by (compute);
+        assert(flags_of(ws, i + 1, n0, h0, true) == flags_of(ws, i, n0, h0, r0));
+    } else if ws[i] == fw_nr() || ws[i] == fw_rn() {
+        decode_flags_returns_the_or_of_the_words(ws, i + 1, true, h0, true);
+        reveal(any_n);
+        reveal(any_h);
+        reveal(any_r);
+        reveal(word_n);
+        reveal(word_h);
+        reveal(word_r);
+        assert(word_n(fw_nr()) && !word_h(fw_nr()) && word_r(fw_nr())) by (compute);
+        assert(word_n(fw_rn()) && !word_h(fw_rn()) && word_r(fw_rn())) by (compute);
+        assert(flags_of(ws, i + 1, true, h0, true) == flags_of(ws, i, n0, h0, r0));
+    } else if ws[i] == fw_hr() || ws[i] == fw_rh() {
+        decode_flags_returns_the_or_of_the_words(ws, i + 1, n0, true, true);
+        reveal(any_n);
+        reveal(any_h);
+        reveal(any_r);
+        reveal(word_n);
+        reveal(word_h);
+        reveal(word_r);
+        assert(!word_n(fw_hr()) && word_h(fw_hr()) && word_r(fw_hr())) by (compute);
+        assert(!word_n(fw_rh()) && word_h(fw_rh()) && word_r(fw_rh())) by (compute);
+        assert(flags_of(ws, i + 1, n0, true, true) == flags_of(ws, i, n0, h0, r0));
+    } else {
+        reveal(all_sort_flag_words);
+        reveal(is_sort_flag_word);
+        reveal(word_n);
+        reveal(word_h);
+        reveal(word_r);
+    }
+}
+
+/// A word of the alphabet, read out of the all-quantified recursion.
+pub proof fn lemma_all_sort_flag_words_at(ws: Seq<Word>, i: int, j: int)
+    requires
+        0 <= i <= j < ws.len(),
+        all_sort_flag_words(ws, i),
+    ensures
+        is_sort_flag_word(ws[j]),
+    decreases j - i,
+{
+    reveal(all_sort_flag_words);
+    if i >= j {
+    } else {
+        lemma_all_sort_flag_words_at(ws, i + 1, j);
+    }
+}
+
+/// **The sort gate cannot widen the model.**  Whatever word the fold accepts
+/// elsewhere in the flag list, an unmodelled word anywhere in it stops the fold
+/// — so the rewrite always happens with flags one of the four laws covers.
+pub proof fn sort_gate_refuses_an_unmodelled_word(ws: Seq<Word>, k: int)
+    requires
+        0 <= k < ws.len(),
+        !is_sort_flag_word(ws[k]),
+    ensures
+        !decodes(ws, 0, false, false, false),
+{
+    if decodes(ws, 0, false, false, false) {
+        decode_flags_accepts_iff_alphabet(ws, 0, false, false, false);
+        lemma_all_sort_flag_words_at(ws, 0, k);
+    }
+}
+
+/// Which comparator the model covers: the byte-order and `-n` paths. The
+/// `human_size` key that `-h` selects is the one path no law here models, and
+/// this is the predicate that says so.
+pub open spec fn sort_model_covers(n: bool, h: bool, r: bool) -> bool { !h }
+
+/// **The gate is inside the modelled domain except for `-h`.**  Whenever the
+/// fold fires, the comparator it selected is one the `-n`/`-r`/`-nr`/byte laws
+/// describe — unless the command spelled `-h`, which the gate accepts and the
+/// model does not cover (pinned below, and the reason the header still records
+/// the human key as unproved).
+pub proof fn sort_gate_selects_a_modelled_comparator(
+    ws: Seq<Word>,
+    n: bool,
+    h: bool,
+    r: bool,
+)
+    requires
+        decode_flags(ws, 0, false, false, false) == Some((n, h, r)),
+        !any_h(ws, 0),
+    ensures
+        !h,
+        n == any_n(ws, 0),
+        r == any_r(ws, 0),
+        sort_model_covers(n, h, r),
+{
+    decode_flags_accepts_iff_alphabet(ws, 0, false, false, false);
+    decode_flags_returns_the_or_of_the_words(ws, 0, false, false, false);
+    reveal(flags_of);
+}
+
+// ── the `sort FILE` fold: its own, per-character grammar ──
+//
+// A different fold with a DIFFERENT accept set: `-n`/`-r` scanned byte by byte
+// (`-nrr` is accepted, `-nr` is not a special case here), the operand allowed
+// anywhere among the flags, and `h` — accepted by the pipeline fold — refused.
+
+pub open spec fn is_dash(w: Word) -> bool {
+    w.len() > 0 && w[0] == 45int
+}
+
+/// Every byte from `k` on is `n` or `r` (index recursion, so it reduces).
+pub open spec fn nr_from(w: Word, k: int) -> bool
+    decreases w.len() - k,
+{
+    if k >= w.len() as int {
+        true
+    } else {
+        (w[k] == 110int || w[k] == 114int) && nr_from(w, k + 1)
+    }
+}
+
+/// Some byte from `k` on is `n` (resp. `r`).
+pub open spec fn has_n_from(w: Word, k: int) -> bool
+    decreases w.len() - k,
+{
+    if k >= w.len() as int { false } else { w[k] == 110int || has_n_from(w, k + 1) }
+}
+pub open spec fn has_r_from(w: Word, k: int) -> bool
+    decreases w.len() - k,
+{
+    if k >= w.len() as int { false } else { w[k] == 114int || has_r_from(w, k + 1) }
+}
+
+/// A dash word the fold scans character by character (`-`, length 1, is an
+/// operand instead).
+pub open spec fn file_flag_word(w: Word) -> bool {
+    w.len() > 1 && is_dash(w)
+}
+
+pub open spec fn file_flag_ok(w: Word) -> bool {
+    file_flag_word(w) ==> nr_from(w, 1)
+}
+
+pub open spec fn file_flags_ok(ws: Seq<Word>, i: int) -> bool
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int {
+        true
+    } else {
+        file_flag_ok(ws[i]) && file_flags_ok(ws, i + 1)
+    }
+}
+
+/// Words the fold would take as its operand (not a flag-shaped word).
+pub open spec fn nonflag_count(ws: Seq<Word>, i: int) -> int
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int {
+        0
+    } else if file_flag_word(ws[i]) {
+        nonflag_count(ws, i + 1)
+    } else {
+        1 + nonflag_count(ws, i + 1)
+    }
+}
+
+/// The fold's argument loop: per-byte `n`/`r` flags, at most one operand, and
+/// the accumulator it carries (`n`, `r`, the operand seen so far).
+pub open spec fn decode_file_args(
+    ws: Seq<Word>,
+    i: int,
+    n: bool,
+    r: bool,
+    file: Option<Word>,
+) -> Option<(Option<Word>, bool, bool)>
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int {
+        Some((file, n, r))
+    } else if file_flag_word(ws[i]) {
+        if nr_from(ws[i], 1) {
+            decode_file_args(ws, i + 1, n || has_n_from(ws[i], 1), r || has_r_from(ws[i], 1), file)
+        } else {
+            None::<(Option<Word>, bool, bool)>
+        }
+    } else if file is Some {
+        None::<(Option<Word>, bool, bool)>
+    } else {
+        decode_file_args(ws, i + 1, n, r, Some(ws[i]))
+    }
+}
+
+pub open spec fn opt_one(o: Option<Word>) -> int {
+    match o {
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
+pub open spec fn file_decodes(
+    ws: Seq<Word>,
+    i: int,
+    n: bool,
+    r: bool,
+    file: Option<Word>,
+) -> bool {
+    match decode_file_args(ws, i, n, r, file) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+proof fn lemma_nonflag_count_nonneg(ws: Seq<Word>, i: int)
+    requires
+        0 <= i <= ws.len(),
+    ensures
+        nonflag_count(ws, i) >= 0,
+    decreases ws.len() - i,
+{
+    reveal(nonflag_count);
+    if i >= ws.len() as int {
+    } else if file_flag_word(ws[i]) {
+        lemma_nonflag_count_nonneg(ws, i + 1);
+    } else {
+        lemma_nonflag_count_nonneg(ws, i + 1);
+    }
+}
+
+proof fn lemma_file_flags_ok_step(ws: Seq<Word>, i: int)
+    requires
+        0 <= i < ws.len(),
+    ensures
+        file_flags_ok(ws, i) <==> (file_flag_ok(ws[i]) && file_flags_ok(ws, i + 1)),
+{
+    reveal(file_flags_ok);
+}
+
+proof fn lemma_nonflag_count_step(ws: Seq<Word>, i: int)
+    requires
+        0 <= i < ws.len(),
+    ensures
+        nonflag_count(ws, i) == (if file_flag_word(ws[i]) {
+            nonflag_count(ws, i + 1)
+        } else {
+            1 + nonflag_count(ws, i + 1)
+        }),
+{
+    reveal(nonflag_count);
+}
+
+/// **The `sort FILE` gate is its own grammar.**  The fold accepts exactly when
+/// every flag-shaped word spells only `n`/`r` bytes after its dash and there is
+/// at most one operand left over for it to read.
+pub proof fn decode_file_args_accepts_iff(
+    ws: Seq<Word>,
+    i: int,
+    n: bool,
+    r: bool,
+    file: Option<Word>,
+)
+    requires
+        0 <= i <= ws.len(),
+    ensures
+        file_decodes(ws, i, n, r, file) <==> (file_flags_ok(ws, i)
+            && nonflag_count(ws, i) + opt_one(file) <= 1),
+    decreases ws.len() - i,
+{
+    reveal(decode_file_args);
+    reveal(file_decodes);
+    if i >= ws.len() as int {
+        assert(opt_one(file) <= 1);
+    } else if file_flag_word(ws[i]) {
+        if nr_from(ws[i], 1) {
+            decode_file_args_accepts_iff(
+                ws,
+                i + 1,
+                n || has_n_from(ws[i], 1),
+                r || has_r_from(ws[i], 1),
+                file,
+            );
+            lemma_file_flags_ok_step(ws, i);
+            lemma_nonflag_count_step(ws, i);
+        } else {
+            lemma_file_flags_ok_step(ws, i);
+        }
+    } else if file is Some {
+        lemma_nonflag_count_step(ws, i);
+        lemma_nonflag_count_nonneg(ws, i + 1);
+    } else {
+        decode_file_args_accepts_iff(ws, i + 1, n, r, Some(ws[i]));
+        lemma_file_flags_ok_step(ws, i);
+        lemma_nonflag_count_step(ws, i);
+        assert(opt_one(Some(ws[i])) == 1);
+    }
+}
+
+/// The fold fires: it decoded a flag list AND found its one operand.
+pub open spec fn accepts_file_sort(ws: Seq<Word>) -> bool {
+    match decode_file_args(ws, 0, false, false, None) {
+        Some((Some(_), _, _)) => true,
+        _ => false,
+    }
+}
+
+/// **The `sort FILE` gate refuses `-h`.**  At any position, a `-h` word stops
+/// this fold — while the pipeline fold accepts it.  The two folds' domains
+/// differ, and the laws of each are stated for the fold they belong to.
+pub proof fn file_sort_gate_refuses_the_human_key(
+    ws: Seq<Word>,
+    i: int,
+    n: bool,
+    r: bool,
+    file: Option<Word>,
+)
+    requires
+        0 <= i < ws.len(),
+        ws[i] == fw_h(),
+    ensures
+        !file_decodes(ws, i, n, r, file),
+{
+    assert(!nr_from(fw_h(), 1)) by (compute);
+    decode_file_args_accepts_iff(ws, i, n, r, file);
+    lemma_file_flags_ok_step(ws, i);
+    reveal(file_flag_ok);
+    reveal(file_flag_word);
+    reveal(is_dash);
+}
+
+// ── the diff gate: two words, and nothing about them ──
+
+pub open spec fn decode_diff_args(ws: Seq<Word>) -> Option<(Word, Word)> {
+    if ws.len() == 2 { Some((ws[0], ws[1])) } else { None }
+}
+
+pub open spec fn diff_gate_accepts(ws: Seq<Word>) -> bool {
+    match decode_diff_args(ws) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// **The diff gate is a word count.**  `native_diff_files_stmt` checks
+/// `words.len() != 2` and nothing else: it never asks what the words spell, so
+/// `diff -u F` fires with `-u` taken as a path.  That is the one place in this
+/// cluster where the gate is WIDER than the law's domain — stated here rather
+/// than left implicit, and pinned concretely below.
+pub proof fn diff_gate_is_two_words_and_checks_nothing(ws: Seq<Word>)
+    ensures
+        diff_gate_accepts(ws) <==> ws.len() == 2,
+{
+    reveal(decode_diff_args);
+    reveal(diff_gate_accepts);
+}
+
+/// The gate hands the fold its two words verbatim, whatever they spell.
+pub proof fn diff_gate_hands_over_the_words(ws: Seq<Word>, a: Word, b: Word)
+    requires
+        decode_diff_args(ws) == Some((a, b)),
+    ensures
+        a == ws[0],
+        b == ws[1],
+{
+    reveal(decode_diff_args);
+}
+
+// ── the comm gate: `-12` at least once, no other flag, one path each side ──
+
+pub open spec fn any_comm_common(ws: Seq<Word>, i: int) -> bool
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int { false } else { ws[i] == fw_12() || any_comm_common(ws, i + 1) }
+}
+
+pub open spec fn all_dash_are_12(ws: Seq<Word>, i: int) -> bool
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int {
+        true
+    } else {
+        (is_dash(ws[i]) ==> ws[i] == fw_12()) && all_dash_are_12(ws, i + 1)
+    }
+}
+
+pub open spec fn decode_comm_args(
+    ws: Seq<Word>,
+    i: int,
+    only: bool,
+    files: Seq<Word>,
+) -> Option<(Seq<Word>, bool)>
+    decreases ws.len() - i,
+{
+    if i >= ws.len() as int {
+        if only && files.len() == 2 { Some((files, only)) } else { None }
+    } else if ws[i] == fw_12() {
+        decode_comm_args(ws, i + 1, true, files)
+    } else if is_dash(ws[i]) {
+        None
+    } else {
+        decode_comm_args(ws, i + 1, only, files.push(ws[i]))
+    }
+}
+
+pub open spec fn comm_decodes(ws: Seq<Word>, i: int, only: bool, files: Seq<Word>) -> bool {
+    match decode_comm_args(ws, i, only, files) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// **The comm gate is `-12` and two paths.**  `-12` must appear at least once,
+/// no other dash-shaped word may appear at all, and exactly two operands must
+/// be left.  Order is free and `-12` may repeat.
+pub proof fn decode_comm_args_accepts_iff(
+    ws: Seq<Word>,
+    i: int,
+    only: bool,
+    files: Seq<Word>,
+)
+    requires
+        0 <= i <= ws.len(),
+    ensures
+        comm_decodes(ws, i, only, files) <==> (all_dash_are_12(ws, i)
+            && nonflag_count(ws, i) + files.len() as int == 2
+            && (only || any_comm_common(ws, i))),
+    decreases ws.len() - i,
+{
+    reveal(decode_comm_args);
+    reveal(comm_decodes);
+    reveal(all_dash_are_12);
+    reveal(any_comm_common);
+    if i >= ws.len() as int {
+    } else if ws[i] == fw_12() {
+        decode_comm_args_accepts_iff(ws, i + 1, true, files);
+        lemma_nonflag_count_step(ws, i);
+    } else if is_dash(ws[i]) {
+        reveal(is_dash);
+        lemma_nonflag_count_step(ws, i);
+    } else {
+        decode_comm_args_accepts_iff(ws, i + 1, only, files.push(ws[i]));
+        lemma_nonflag_count_step(ws, i);
+        assert(files.push(ws[i]).len() as int == files.len() as int + 1);
+    }
+}
+
+pub open spec fn comm_gate_accepts(ws: Seq<Word>) -> bool {
+    comm_decodes(ws, 0, false, Seq::<Word>::empty())
+}
+
+pub proof fn comm_gate_is_only_12_and_two_paths(ws: Seq<Word>)
+    requires
+        comm_gate_accepts(ws),
+    ensures
+        any_comm_common(ws, 0),
+        all_dash_are_12(ws, 0),
+        nonflag_count(ws, 0) == 2,
+{
+    decode_comm_args_accepts_iff(ws, 0, false, Seq::<Word>::empty());
+    reveal(comm_gate_accepts);
+}
+
+/// A `-12` fact read out of the all-quantified recursion.
+pub proof fn lemma_all_dash_at(ws: Seq<Word>, i: int, j: int)
+    requires
+        0 <= i <= j < ws.len(),
+        all_dash_are_12(ws, i),
+    ensures
+        is_dash(ws[j]) ==> ws[j] == fw_12(),
+    decreases j - i,
+{
+    reveal(all_dash_are_12);
+    if i >= j {
+    } else {
+        lemma_all_dash_at(ws, i + 1, j);
+    }
+}
+
+/// **The comm gate has no flag escape hatch.**  Any dash-shaped word that is
+/// not `-12` — `-21`, `-1`, `-2`, `-3`, `-123`, `--total` — stops the fold, so
+/// the two-pointer walk always runs on the column-suppressed form it models.
+pub proof fn comm_gate_refuses_a_foreign_flag(ws: Seq<Word>, k: int)
+    requires
+        0 <= k < ws.len(),
+        is_dash(ws[k]),
+        ws[k] != fw_12(),
+    ensures
+        !comm_gate_accepts(ws),
+{
+    if comm_gate_accepts(ws) {
+        comm_gate_is_only_12_and_two_paths(ws);
+        lemma_all_dash_at(ws, 0, k);
+    }
+}
+
+// ── pins: the gate, word by word ──
+
+pub proof fn pin_sort_gate_accepts_the_modelled_spellings()
+    ensures
+        decode_flags(seq![fw_n()], 0, false, false, false) == Some((true, false, false)),
+        decode_flags(seq![fw_r()], 0, false, false, false) == Some((false, false, true)),
+        decode_flags(seq![fw_nr()], 0, false, false, false) == Some((true, false, true)),
+        decode_flags(seq![fw_n(), fw_r()], 0, false, false, false) == Some((true, false, true)),
+        decode_flags(seq![fw_r(), fw_r()], 0, false, false, false) == Some((false, false, true)),
+{
+    assert(decode_flags(seq![fw_n()], 0, false, false, false) == Some((true, false, false)))
+        by (compute);
+    assert(decode_flags(seq![fw_r()], 0, false, false, false) == Some((false, false, true)))
+        by (compute);
+    assert(decode_flags(seq![fw_nr()], 0, false, false, false) == Some((true, false, true)))
+        by (compute);
+    assert(decode_flags(seq![fw_n(), fw_r()], 0, false, false, false) == Some((true, false, true)))
+        by (compute);
+    assert(decode_flags(seq![fw_r(), fw_r()], 0, false, false, false) == Some((false, false, true)))
+        by (compute);
+}
+
+pub proof fn pin_sort_gate_refuses_the_unmodelled_flags()
+    ensures
+        decode_flags(seq![fw_u()], 0, false, false, false) == None::<(bool, bool, bool)>,
+        decode_flags(seq![fw_k()], 0, false, false, false) == None::<(bool, bool, bool)>,
+        decode_flags(seq![fw_t()], 0, false, false, false) == None::<(bool, bool, bool)>,
+        decode_flags(seq![fw_k(), fw_n()], 0, false, false, false)
+            == None::<(bool, bool, bool)>,
+        decode_flags(seq![fw_n(), fw_dash()], 0, false, false, false)
+            == None::<(bool, bool, bool)>,
+        decode_flags(seq![w_a()], 0, false, false, false) == None::<(bool, bool, bool)>,
+{
+    assert(decode_flags(seq![fw_u()], 0, false, false, false) == None::<(bool, bool, bool)>)
+        by (compute);
+    assert(decode_flags(seq![fw_k()], 0, false, false, false) == None::<(bool, bool, bool)>)
+        by (compute);
+    assert(decode_flags(seq![fw_t()], 0, false, false, false) == None::<(bool, bool, bool)>)
+        by (compute);
+    assert(decode_flags(seq![fw_k(), fw_n()], 0, false, false, false)
+        == None::<(bool, bool, bool)>) by (compute);
+    assert(decode_flags(seq![fw_n(), fw_dash()], 0, false, false, false)
+        == None::<(bool, bool, bool)>) by (compute);
+    assert(decode_flags(seq![w_a()], 0, false, false, false) == None::<(bool, bool, bool)>)
+        by (compute);
+}
+
+/// `-h` is accepted, and it is exactly the path the model does not cover: the
+/// gate's widest accepted case is the one the header records as unproved.
+pub proof fn pin_sort_gate_human_is_the_unmodelled_path()
+    ensures
+        decode_flags(seq![fw_h()], 0, false, false, false) == Some((false, true, false)),
+        decode_flags(seq![fw_hr()], 0, false, false, false) == Some((false, true, true)),
+        decode_flags(seq![fw_rh()], 0, false, false, false) == Some((false, true, true)),
+        sort_model_covers(false, true, false) == false,
+        sort_model_covers(false, true, true) == false,
+{
+    assert(decode_flags(seq![fw_h()], 0, false, false, false) == Some((false, true, false)))
+        by (compute);
+    assert(decode_flags(seq![fw_hr()], 0, false, false, false) == Some((false, true, true)))
+        by (compute);
+    assert(decode_flags(seq![fw_rh()], 0, false, false, false) == Some((false, true, true)))
+        by (compute);
+    reveal(sort_model_covers);
+}
+
+/// The gate and the law compose: because `-n` is accepted, the `-n` law is the
+/// one that applies to the two-line file, and it says what the fold prints.
+pub proof fn pin_sort_gate_and_law_compose()
+    ensures
+        decode_flags(seq![fw_n()], 0, false, false, false) == Some((true, false, false)),
+        asc_key(pass_sort_n(seq![w_ten(), w_nine()])),
+        pass_sort_n(seq![w_ten(), w_nine()]) == seq![w_nine(), w_ten()],
+{
+    sort_n_is_a_sorted_key_permutation(seq![w_ten(), w_nine()]);
+    assert(decode_flags(seq![fw_n()], 0, false, false, false) == Some((true, false, false)))
+        by (compute);
+    assert(pass_sort_n(seq![w_ten(), w_nine()]) == seq![w_nine(), w_ten()]) by (compute);
+}
+
+/// The input side is NOT gated: the fold accepts any literal producer, and
+/// `num_key` is the integer fragment only, so a float spelling sits outside the
+/// `-n` law's domain no matter what the flags say. Pinned on the two spellings
+/// the header names (`1.5`, `1e3`).
+pub proof fn pin_float_spelling_is_outside_the_numeric_key()
+    ensures
+        num_key(seq![49int, 46int, 53int]) == 0int,
+        num_key(seq![49int, 101int, 51int]) == 0int,
+        is_int_lit(seq![49int, 46int, 53int]) == false,
+{
+    assert(num_key(seq![49int, 46int, 53int]) == 0int) by (compute);
+    assert(num_key(seq![49int, 101int, 51int]) == 0int) by (compute);
+    assert(is_int_lit(seq![49int, 46int, 53int]) == false) by (compute);
+}
+
+/// The two `sort` folds do not have the same grammar: `-h` is refused by the
+/// file fold at the very place the pipeline fold accepts it.
+pub proof fn pin_file_sort_gate_refuses_what_the_pipeline_accepts()
+    ensures
+        file_decodes(seq![fw_h(), w_a()], 0, false, false, None) == false,
+        accepts_file_sort(seq![fw_h(), w_a()]) == false,
+        decodes(seq![fw_h()], 0, false, false, false) == true,
+{
+    assert(file_decodes(seq![fw_h(), w_a()], 0, false, false, None) == false) by (compute);
+    assert(accepts_file_sort(seq![fw_h(), w_a()]) == false) by (compute);
+    assert(decodes(seq![fw_h()], 0, false, false, false) == true) by (compute);
+}
+
+pub proof fn pin_file_sort_gate_takes_flags_around_the_operand()
+    ensures
+        decode_file_args(seq![fw_n(), w_a()], 0, false, false, None)
+            == Some((Some(w_a()), true, false)),
+        decode_file_args(seq![fw_n(), w_a(), fw_r()], 0, false, false, None)
+            == Some((Some(w_a()), true, true)),
+        decode_file_args(seq![fw_nr(), w_a()], 0, false, false, None)
+            == Some((Some(w_a()), true, true)),
+{
+    assert(decode_file_args(seq![fw_n(), w_a()], 0, false, false, None)
+        == Some((Some(w_a()), true, false))) by (compute);
+    assert(decode_file_args(seq![fw_n(), w_a(), fw_r()], 0, false, false, None)
+        == Some((Some(w_a()), true, true))) by (compute);
+    assert(decode_file_args(seq![fw_nr(), w_a()], 0, false, false, None)
+        == Some((Some(w_a()), true, true))) by (compute);
+}
+
+pub proof fn pin_file_sort_gate_needs_exactly_one_operand()
+    ensures
+        accepts_file_sort(seq![fw_n()]) == false,
+        accepts_file_sort(seq![w_a(), w_b()]) == false,
+        accepts_file_sort(seq![fw_n(), w_a()]) == true,
+{
+    assert(accepts_file_sort(seq![fw_n()]) == false) by (compute);
+    assert(accepts_file_sort(seq![w_a(), w_b()]) == false) by (compute);
+    assert(accepts_file_sort(seq![fw_n(), w_a()]) == true) by (compute);
+}
+
+/// The diff gate's blind spot, concretely: a flag-shaped word is taken as a
+/// path, so `diff -u F` fires. The law's domain is two file paths.
+pub proof fn pin_diff_gate_takes_a_flag_as_a_path()
+    ensures
+        diff_gate_accepts(seq![w_a(), w_b()]),
+        diff_gate_accepts(seq![fw_u(), w_a()]),
+        decode_diff_args(seq![fw_u(), w_a()]) == Some((fw_u(), w_a())),
+        diff_gate_accepts(seq![w_a()]) == false,
+        diff_gate_accepts(seq![w_a(), w_b(), fw_u()]) == false,
+{
+    assert(diff_gate_accepts(seq![w_a(), w_b()])) by (compute);
+    assert(diff_gate_accepts(seq![fw_u(), w_a()])) by (compute);
+    assert(decode_diff_args(seq![fw_u(), w_a()]) == Some((fw_u(), w_a()))) by (compute);
+    assert(diff_gate_accepts(seq![w_a()]) == false) by (compute);
+    assert(diff_gate_accepts(seq![w_a(), w_b(), fw_u()]) == false) by (compute);
+}
+
+pub proof fn pin_comm_gate_refuses_every_other_spelling()
+    ensures
+        comm_gate_accepts(seq![fw_21(), w_a(), w_b()]) == false,
+        comm_gate_accepts(seq![fw_1(), fw_2(), w_a(), w_b()]) == false,
+        comm_gate_accepts(seq![fw_12(), fw_3(), w_a(), w_b()]) == false,
+        comm_gate_accepts(seq![fw_12(), w_a()]) == false,
+        comm_gate_accepts(seq![fw_12(), w_a(), w_b(), fw_12()]) == true,
+{
+    assert(comm_gate_accepts(seq![fw_21(), w_a(), w_b()]) == false) by (compute);
+    assert(comm_gate_accepts(seq![fw_1(), fw_2(), w_a(), w_b()]) == false) by (compute);
+    assert(comm_gate_accepts(seq![fw_12(), fw_3(), w_a(), w_b()]) == false) by (compute);
+    assert(comm_gate_accepts(seq![fw_12(), w_a()]) == false) by (compute);
+    assert(comm_gate_accepts(seq![fw_12(), w_a(), w_b(), fw_12()]) == true) by (compute);
+}
+
+pub proof fn pin_comm_gate_is_order_free()
+    ensures
+        comm_gate_accepts(seq![fw_12(), w_a(), w_b()]),
+        comm_gate_accepts(seq![w_a(), fw_12(), w_b()]),
+        comm_gate_accepts(seq![w_a(), w_b(), fw_12()]),
+        comm_gate_accepts(seq![w_a(), w_b()]) == false,
+{
+    assert(comm_gate_accepts(seq![fw_12(), w_a(), w_b()])) by (compute);
+    assert(comm_gate_accepts(seq![w_a(), fw_12(), w_b()])) by (compute);
+    assert(comm_gate_accepts(seq![w_a(), w_b(), fw_12()])) by (compute);
+    assert(comm_gate_accepts(seq![w_a(), w_b()]) == false) by (compute);
 }
 
 } // verus!
