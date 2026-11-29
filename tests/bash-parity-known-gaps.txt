@@ -136,13 +136,36 @@ examples/test-expression-backslash-continuation	undef `$FILE` read in file tests
 #   tests/tier1/nested_backtick_backslash_arg.sh      (new pin: `$()` inside a
 #     capture with a `\\` argument reaching sed byte-exactly)
 #
-# Not covered by the corpus, found while writing that pin: a variable that
-# appears ONLY inside a `${name+word}` expansion in rebuilt shell text is not
-# exported to the child (`v=set; eval test \${v+set} && echo ok` prints ok in
-# bash, nothing in the render, exit 1) because `var_exports_str` matches `$name`
-# and not `${name…}`. Fixing it changes which names the export prelude emits for
-# every rebuilt command, so it is recorded here rather than fixed inside the
-# escaping pass.
+# ── `${name+word}`-only names in rebuilt shell text: FIXED ──────────────
+#
+# `v=set; eval test \${v+set} && echo ok` printed nothing in the render and
+# exited 1. The braced-name scan in `var_exports_str` already covered
+# `${name}`, but the words never reached it intact: the escaped `$` leaves the
+# payload tokenised (`set` is a KEYWORD token), so the WORD split after the
+# `+` into `\${v+` + `set}`, and the eval lowering then parsed only its first
+# word (`test`) — a no-argument `test` is false. Two fixes:
+#   * keyword tokens continue a word mid-word, so `\${v+set}` is one literal;
+#   * `eval` joins ALL of its words (bash joins them with single spaces)
+#     instead of reading the first static one.
+# For a value with no static form (`w=$1; eval test \${w+set} && …`) the eval
+# runs through `bash -c`, and its rebuilt word is quoted `'${w+set}'`; because
+# eval re-parses that text, `var_exports_str` now scans single-quoted text too
+# when the rebuilt command is `eval` — the child receives `$ENV{w}`.
+#
+# Measured now matching bash (stdout, stderr, exit):
+#   v=set; eval test \${v+set} && echo ok            → ok
+#   w=$1;  eval test \${w+set} && echo ok           → ok
+#   v=set; … | sed "s/ok/${v+set}/"                 → set
+#   tests/tier1/braced_only_export.sh (new pin)
+#
+# Residual limit (separate class, not this fix): a name the script NEVER
+# assigns but reads inside an eval string is exported as the empty string, so
+# the child sees it SET and `${name+word}` fires. bash's shell variable is
+# unset there:
+#   eval test \${nope+set} && echo y || echo n
+#     bash: n        perl: y
+# It needs runtime set-ness tracking (Perl undef vs bash unset) rather than an
+# export scan, and no corpus fixture exercises it.
 
 # ── A heredoc inside a command substitution: FIXED (was double-emitted) ──
 #

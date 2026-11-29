@@ -5078,7 +5078,12 @@ fn emit_stmt_owned(out: &mut String, stmt: &IrStmt, indent: usize) {
             // like bash (assignments then live only in that child — the
             // honest limit of the model).
             if capture.is_none() && call_arg_str(cmd).as_deref() == Some("eval") {
-                if let Some(text) = args.iter().find_map(static_word_text) {
+                let static_text = args
+                    .iter()
+                    .map(static_word_text)
+                    .collect::<Option<Vec<_>>>()
+                    .map(|parts| parts.join(" "));
+                if let Some(text) = static_text {
                     if let Ok(cmds) = crate::parser::commands::parse(&text) {
                         if !cmds.is_empty() {
                             let sub = crate::shir::ast_to_ir(&cmds);
@@ -8447,6 +8452,17 @@ fn var_exports_str(cmd: &str) -> String {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = String::new();
     let name_re = regex::Regex::new(r"^([a-zA-Z_][a-zA-Z0-9_]*)").unwrap();
+    // `eval` is the one command whose REBUILT words are shell SOURCE, not
+    // data: the word quoter writes `'${v+set}'`, bash strips those quotes,
+    // and eval re-parses the text — expanding `${v+set}` inside the child.
+    // The single-quote suppression below (for an embedded perl/awk script's
+    // own `$i`) must not apply there, or the child resolves the name to the
+    // empty string (`v=$1; eval test \${v+set} && echo ok` printed nothing).
+    let eval_source = cmd
+        .split_whitespace()
+        .next()
+        .map(|w| w.trim_matches(|c| c == '\'' || c == '"') == "eval")
+        .unwrap_or(false);
     // Heredoc bodies (e.g. an embedded `perl <<'EOF' … my $sum = 0; …`) are
     // NOT shell text — their `$vars` are the embedded program's own.
     let mut heredoc: Option<String> = None;
@@ -8481,7 +8497,7 @@ fn var_exports_str(cmd: &str) -> String {
             // A `$var` inside a single-quoted shell word is LITERAL text
             // (e.g. an embedded `perl -e '…$i…'` script) — it must not be
             // exported (that referenced an undeclared Perl var).
-            if c == '$' && !in_sq && i + 1 < chars.len() {
+            if c == '$' && (!in_sq || eval_source) && i + 1 < chars.len() {
                 // `"$@"` / `"$*"` — bash's positional list. The Perl
                 // @ARGV is not a scalar to export; the rebuilt shell text
                 // must carry the words themselves (see `bash_word_for`).
@@ -9462,6 +9478,24 @@ fn eval_word_shell_text(w: &IrExpr) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The shell SOURCE text of an `eval` argument list: bash expands every
+/// word, joins them with ONE space, and parses the result. Reading only the
+/// first static word (`eval test \${v+set}` → `test`) dropped the operand,
+/// so the eval'd `test` ran with no arguments and every such eval was false.
+/// A dynamic word contributes its shell spelling (see
+/// [`eval_word_shell_text`]); `None` when one can be expressed neither way.
+fn eval_words_shell_text(words: &[&IrExpr]) -> Option<String> {
+    let mut parts = Vec::with_capacity(words.len());
+    for w in words {
+        if let Some(t) = static_word_text(w) {
+            parts.push(t);
+        } else {
+            parts.push(eval_word_shell_text(w)?);
+        }
+    }
+    Some(parts.join(" "))
 }
 
 pub(crate) fn static_word_text(w: &IrExpr) -> Option<String> {
@@ -11096,7 +11130,12 @@ fn emit_exec_call(out: &mut String, call: &IrExpr, indent: usize) {
     // cannot be resolved at translation time; it falls through to the
     // shell-out, where the child parses it exactly like bash.
     if cmd == "eval" {
-        if let Some(text) = words.iter().find_map(|w| static_word_text(w)) {
+        let static_text = words
+            .iter()
+            .map(|w| static_word_text(w))
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join(" "));
+        if let Some(text) = static_text {
             if let Ok(cmds) = crate::parser::commands::parse(&text) {
                 if !cmds.is_empty() {
                     // `ast_to_ir_raw`, NOT `ast_to_ir` — the same rule Fix 7
@@ -11130,7 +11169,7 @@ fn emit_exec_call(out: &mut String, call: &IrExpr, indent: usize) {
         // semantics (a substituted `$x` becomes the VALUE's shell spelling)
         // instead of handing bash a mangled nested-quoting string
         // (075_eval_complex printed nothing).
-        if let Some(expanded) = words.iter().find_map(|w| eval_word_shell_text(w)) {
+        if let Some(expanded) = eval_words_shell_text(&words) {
             if let Ok(cmds) = crate::parser::commands::parse(&expanded) {
                 if !cmds.is_empty() {
                     // raw — same payload doctrine as the static arm above.

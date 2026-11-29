@@ -405,6 +405,7 @@ examples/variable-apostrophe-concat.sh	output-idiom	render-eq+bash-eq	2
 examples/variable-assignment-concatenated-string.sh	output-idiom	render-eq+bash-eq	2
 examples/zstd_example.sh	output-idiom,runtime-seam	render-eq+bash-eq	2
 tests/tier1/brace_sequence_expansion.sh	output-idiom	render-eq+bash-eq	14
+tests/tier1/braced_only_export.sh	output-idiom	render-eq+bash-eq	2
 tests/tier1/builtin_status.sh	output-idiom	render-eq+bash-eq	66
 tests/tier1/command_conditions.sh	output-idiom,runtime-seam	render-eq+bash-eq	18
 tests/tier1/cond_command_if.sh	output-idiom	render-eq+bash-eq	8

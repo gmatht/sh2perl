@@ -574,9 +574,18 @@ fn parse_word_inner(lexer: &mut Lexer) -> Result<Word, ParserError> {
             | Some(Token::While) | Some(Token::Until) | Some(Token::For)
             | Some(Token::Case) | Some(Token::Esac) | Some(Token::In)
             | Some(Token::Select) | Some(Token::Function) | Some(Token::Source)
-            // Word-INITIAL `true`/`false` may still continue (`false.sh`), so
-            // route them through the combine loop rather than ending the word.
+            // `true`/`false` and the builtin names below are reserved only as
+            // WHOLE words; glued into a word they are ordinary text. The
+            // escaped `${…}` payload is such a context: `echo \${v+set}`
+            // lexes `set` as Token::Set, and stopping there split the word
+            // into `\${v+` + `set}` (bash prints one word, `${v+set}`).
             | Some(Token::True) | Some(Token::False)
+            | Some(Token::Set) | Some(Token::Eval) | Some(Token::Exec)
+            | Some(Token::Trap) | Some(Token::Wait) | Some(Token::Shopt)
+            | Some(Token::Let) | Some(Token::Break) | Some(Token::Continue)
+            | Some(Token::Return) | Some(Token::Exit) | Some(Token::Export)
+            | Some(Token::Readonly) | Some(Token::Local) | Some(Token::Declare)
+            | Some(Token::Typeset) | Some(Token::Unset) | Some(Token::Shift)
     ) {
         let mut combined = String::new();
         loop {
@@ -651,6 +660,14 @@ fn parse_word_inner(lexer: &mut Lexer) -> Result<Word, ParserError> {
                 // the lexer's keyword token arrives mid-word (`/bin/false`,
                 // `a=true`) it is ordinary text and must continue the word.
                 | Some(Token::True) | Some(Token::False)
+                // Builtin-name keywords are whole-word-only too; mid-word they
+                // are text (`\${v+set}` must not split at `set`).
+                | Some(Token::Set) | Some(Token::Eval) | Some(Token::Exec)
+                | Some(Token::Trap) | Some(Token::Wait) | Some(Token::Shopt)
+                | Some(Token::Let) | Some(Token::Break) | Some(Token::Continue)
+                | Some(Token::Return) | Some(Token::Exit) | Some(Token::Export)
+                | Some(Token::Readonly) | Some(Token::Local) | Some(Token::Declare)
+                | Some(Token::Typeset) | Some(Token::Unset) | Some(Token::Shift)
                 => {
                     // For $, check if the NEXT token is a variable name
                     // (Identifier or Number). If so, break out so that
@@ -1415,9 +1432,18 @@ fn parse_word_no_newline_skip_inner(lexer: &mut Lexer) -> Result<Word, ParserErr
             | Some(Token::While) | Some(Token::Until) | Some(Token::For)
             | Some(Token::Case) | Some(Token::Esac) | Some(Token::In)
             | Some(Token::Select) | Some(Token::Function) | Some(Token::Source)
-            // Word-INITIAL `true`/`false` may still continue (`false.sh`), so
-            // route them through the combine loop rather than ending the word.
+            // `true`/`false` and the builtin names below are reserved only as
+            // WHOLE words; glued into a word they are ordinary text. The
+            // escaped `${…}` payload is such a context: `echo \${v+set}`
+            // lexes `set` as Token::Set, and stopping there split the word
+            // into `\${v+` + `set}` (bash prints one word, `${v+set}`).
             | Some(Token::True) | Some(Token::False)
+            | Some(Token::Set) | Some(Token::Eval) | Some(Token::Exec)
+            | Some(Token::Trap) | Some(Token::Wait) | Some(Token::Shopt)
+            | Some(Token::Let) | Some(Token::Break) | Some(Token::Continue)
+            | Some(Token::Return) | Some(Token::Exit) | Some(Token::Export)
+            | Some(Token::Readonly) | Some(Token::Local) | Some(Token::Declare)
+            | Some(Token::Typeset) | Some(Token::Unset) | Some(Token::Shift)
     ) {
         let mut combined = String::new();
         loop {
@@ -1499,6 +1525,14 @@ fn parse_word_no_newline_skip_inner(lexer: &mut Lexer) -> Result<Word, ParserErr
                 // the lexer's keyword token arrives mid-word (`/bin/false`,
                 // `a=true`) it is ordinary text and must continue the word.
                 | Some(Token::True) | Some(Token::False)
+                // Builtin-name keywords are whole-word-only too; mid-word they
+                // are text (`\${v+set}` must not split at `set`).
+                | Some(Token::Set) | Some(Token::Eval) | Some(Token::Exec)
+                | Some(Token::Trap) | Some(Token::Wait) | Some(Token::Shopt)
+                | Some(Token::Let) | Some(Token::Break) | Some(Token::Continue)
+                | Some(Token::Return) | Some(Token::Exit) | Some(Token::Export)
+                | Some(Token::Readonly) | Some(Token::Local) | Some(Token::Declare)
+                | Some(Token::Typeset) | Some(Token::Unset) | Some(Token::Shift)
                 => {
                     // For $, check if the NEXT token is a variable name
                     // (Identifier or Number). If so, break out so that
