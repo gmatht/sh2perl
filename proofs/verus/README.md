@@ -9011,6 +9011,26 @@ ending the loop (`pin_case_break_escapes`), and running past a non-None
 signal (`pin_break_stops_the_list`). Restored byte-identically after each
 run (sha256 in `uae_terminators_sync.txt`).
 
+Re-measured 2026-11-29 on HEAD `b543dee6a`, proof sha `47ffab46efc4`, after
+`src/shir.rs` was re-pinned to HEAD's blob `70b767ad54b2` (the audit and the
+reason the worktree copy is dirty with another worker's `param_ir` edit are
+in the manifest): 31 verified, 0 errors. m1 a nested loop's `break` escaping
+its parent is still rejected at simplification by
+`pin_nested_break_does_not_escape`; m2 (`Stmt::If { cond, .. } => cond` in
+`terminates`) **30 verified, 1 error** in `terminates_stops`; m3 (a
+top-level `Return` a terminator) **29 verified, 2 errors** (`trunc_sound`,
+`return_truncates_only_a_function_body`); m4 (`Stmt::Case { fires, .. } =>
+fires`) **30 verified, 1 error** in `terminates_stops`. Those two verdict
+spellings survive the pins because the pins assert only the UNTAKEN shapes
+(`cond: false` / `fires: false`); the cruder "every `if`/`case`
+terminates" spelling is refuted at simplification by
+`pin_conditional_exit_does_not_deaden` / `pin_case_exit_may_not_fire`. A
+law-level twin on an arm no pin covers (a `Block`-nested terminator ending
+the list, `blk_ends` added to `trunc`'s stop condition) gives **30
+verified, 1 error** in `trunc_sound`, so it is the law and not only the
+pins that makes over-pruning red. File restored byte-identically after
+every run.
+
 ### Scope (read this before quoting it)
 
 - The model unrolls a loop body ONCE and returns `Spin` ("another iteration

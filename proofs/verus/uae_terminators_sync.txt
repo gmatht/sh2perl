@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: uae_terminators
-# source sha: shir=86b738598fb8 (sha256 of src/shir.rs)
+# source sha: shir=70b767ad54b2 (sha256 of src/shir.rs)
 #   RE-AUDITED 2026-11-28 at 11118cb38. The row previously recorded 879d1775c017,
 #   the digest of src/shir.rs at 7d1c08df8. Everything this proof models is
 #   BYTE-IDENTICAL between that revision and HEAD: `stmt_terminates`,
@@ -13,11 +13,24 @@
 #   sits beside one"), none of which is inside the verdict, the escapes walk or
 #   the loop-condition test. So the digest is re-pinned here with that audit
 #   rather than bumped.
+#   RE-PINNED 2026-11-29 (4106ff5f6 -> HEAD): the only change to
+#   src/shir.rs since the audit above is the repo-wide `IrExpr::Arith`
+#   arity migration (`Arith(a)` -> `Arith(a, _)`, 85 hunks, all outside
+#   the verdict). Re-extracted at HEAD and compared byte-for-byte:
+#   `stmt_terminates`, `list_terminates`, `is_true_cond`, `loop_escapes`
+#   (with its nested `has_break`) and `program_observes_pipestatus` are
+#   identical at 4106ff5f6, at HEAD, and in the current worktree copy
+#   (concatenated bodies digest 3e1caa70cc26, 50 lines, at all three).
+#   The worktree copy of src/shir.rs is dirty with ANOTHER worker's
+#   uncommitted `param_ir` change (ParameterExpansion `DefaultValue` /
+#   `AssignDefault` split, sha 8e77c3821c2b, outside every function this
+#   proof models); the pin is HEAD's blob, which check_sync accepts as
+#   "recorded = HEAD blob; the worktree copy has uncommitted edits".
 # uae=21dacdcb3df8 (sha256 of src/transforms/unreachable_after_exit.rs; unchanged
 #   at HEAD; the only diff ever recorded for this file is the
 #   `#[cfg(test)] #[path = "uae_terminators_pin_tests.rs"] mod pin_tests;`
 #   registration appended after `pass`.)
-# proof sha: abeb2e27f1c7
+# proof sha: 47ffab46efc4
 
 [pins]
 pin pin_trunc_shapes -> test pin_trunc_shapes: MAPPED
@@ -76,6 +89,14 @@ at elaboration and that alone would not show the LAW is load-bearing.
        NOTE: the verdict-side spelling first needed `decreases` clauses on
        `terminates` and `list_terminates`; without them Verus rejects it for
        being mutually recursive, which is a syntactic red and not evidence.
+Re-measured 2026-11-29 on HEAD b543dee6a against proof sha 47ffab46efc4
+(source shir=70b767ad54b2): 31 verified, 0 errors; m1 0v + elaboration
+error at `pin_nested_break_does_not_escape`; m2 `Stmt::If { cond, .. }
+=> cond` 30v/1e in `terminates_stops`; m3 29v/2e (`trunc_sound`,
+`return_truncates_only_a_function_body`); m4 `Stmt::Case { fires, .. }
+=> fires` 30v/1e in `terminates_stops`; and a law-level twin on an
+unpinned arm (a `Block`-nested terminator ending the list, `blk_ends`
+in `trunc`) 30v/1e in `trunc_sound`. File restored byte-identically.
 Matched to the earlier measurements (2026-11-27) on the transform side exactly
 (30v/1e for m2, 30v/1e for m4, 29v/2e for m3); the verdict-side spellings and
 their elaboration reds are new here. No mutant stayed green, so no vacuity was

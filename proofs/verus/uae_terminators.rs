@@ -82,6 +82,35 @@
 //        (pin_case_break_escapes)
 //    m7  run past a non-None signal (pin_break_stops_the_list)
 //
+//  ── re-measured 2026-11-29 on HEAD b543dee6a (shir=70b767ad54b2), each
+//     mutant applied alone to a copy and the file restored byte-identically
+//     (sha256 below) ──
+//
+//    m1  a nested loop's `break` escapes its parent
+//        (`Stmt::While { .. } => false` -> `escapes(body)`, `ForS` likewise)
+//        -> rejected at simplification by `pin_nested_break_does_not_escape`
+//           (0 obligations reached; that red is the pin's job)
+//    m2  a conditional terminator deadens the enclosing list
+//        (`Stmt::If { cond, .. } => cond` in `terminates`, i.e. a taken `if`
+//         counts as ending the list)
+//        -> 30 verified, 1 error, postcondition in `terminates_stops`
+//    m3  `Return` is a terminator at top level (`Stmt::Return => true`)
+//        -> 29 verified, 2 errors, `trunc_sound` and
+//           `return_truncates_only_a_function_body`
+//    m4  a `case`-nested `Exit` deadens the enclosing list
+//        (`Stmt::Case { fires, .. } => fires`, i.e. a firing `case` ends it)
+//        -> 30 verified, 1 error, postcondition in `terminates_stops`
+//    twin for m2/m4 at law level, on an arm no pin covers: a terminator
+//        nested in a `Block` ending the list (`blk_ends` added to `trunc`'s
+//        stop condition) -> 30 verified, 1 error, `trunc_sound`'s assertion
+//
+//  The cruder verdict-side spellings (`Stmt::If { .. } => true`,
+//  `Stmt::Case { .. } => true`) are rejected one stage earlier, at
+//  simplification, by `pin_conditional_exit_does_not_deaden` and
+//  `pin_case_exit_may_not_fire`; the two spellings above survive the pins
+//  (which assert only the UNTAKEN shapes, `cond: false` / `fires: false`),
+//  so it is the law, not the pins, that catches them.
+//
 //  ─────────────────────────────────────────────────────────────────────────
 
 use vstd::prelude::*;
