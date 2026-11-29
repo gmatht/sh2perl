@@ -264,7 +264,7 @@ impl JavaRender {
         self.emit("System.exit((int) __SH_RC);");
         self.block_close();
         // flush the main body before emitting function definitions
-        let mut main_body = std::mem::take(&mut self.out);
+        let main_body = std::mem::take(&mut self.out);
         // function definitions (nested defs are hoisted flat)
         let mut fn_list: Vec<(String, Vec<IrStmt>)> = Vec::new();
         fn collect_fns(stmts: &[IrStmt], out: &mut Vec<(String, Vec<IrStmt>)>, seen: &mut BTreeSet<String>) {
@@ -1385,7 +1385,7 @@ impl JavaRender {
                 while i <= *end { parts.push(i.to_string()); i += 1; }
                 Ok(parts.join(", "))
             }
-            IrExpr::Call { func, args, .. } if func == "listVar" => {
+            IrExpr::Call { func, args: _, .. } if func == "listVar" => {
                 Ok("__SH_ARGV.toArray(new String[0])".to_string())
             }
             IrExpr::Call { func, args, .. } if func == "getVar" => {
@@ -1619,7 +1619,7 @@ impl JavaRender {
     }
 
     fn push_test_str(&mut self, w: &mut Vec<TestTok>, s: &str) {
-        let mut toks = if s.chars().any(|c| c.is_whitespace()) { split_test_text(s) } else { vec![s.to_string()] };
+        let toks = if s.chars().any(|c| c.is_whitespace()) { split_test_text(s) } else { vec![s.to_string()] };
         // merge an unclosed $( across subsequent tokens (the frontend splits
         // `[[ $(uname -r) == x ]]` into several string args)
         while let Some(last) = toks.last() {
@@ -1976,7 +1976,7 @@ impl JavaRender {
 
     fn expr_str_inner(&mut self, e: &IrExpr) -> Result<String, String> {
         match e {
-            IrExpr::Str(s, style) => {
+            IrExpr::Str(s, _style) => {
                 // \u{1}SH2GLOB\u{1} marks glob-to-expand patterns; bash-text
                 // children glob the bare pattern naturally
                 let cleaned = s.replace("\u{1}SH2GLOB\u{1}", "");
@@ -2176,7 +2176,7 @@ impl JavaRender {
     fn part_str(&mut self, e: &IrExpr) -> Result<String, String> {
         // interpolation part: array values splice with spaces
         match e {
-            IrExpr::Call { func, args, .. } if func == "listVar" => {
+            IrExpr::Call { func, args: _, .. } if func == "listVar" => {
                 Ok("String.join(\" \", __SH_ARGV)".to_string())
             }
             other => self.expr_str(other),

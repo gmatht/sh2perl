@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: test_lowering_stmt
-# source sha: test_lowering=b242686e9f48  proof sha: de31ba0e647c
+# source sha: test_lowering=dd736203df5b  proof sha: be0c236fca74
 
 [pins]
 pin pin_branch_status_is_the_body_status -> UNMIRRORED (by design — see VERUS.md §(b).4)
@@ -18,6 +18,7 @@ pin pin_guard_is_load_bearing -> test live_status_keeps_the_test: MAPPED
 pin pin_live_status_keeps_the_test -> test live_status_keeps_the_test: MAPPED
 pin pin_no_branch_taken_reports_zero -> UNMIRRORED (by design — see VERUS.md §(b).4)
 pin pin_other_cond_untouched -> UNMIRRORED (by design — see VERUS.md §(b).4)
+pin pin_read_after_writer_is_covered -> test read_after_writer_in_the_arm_still_lowers: MAPPED
 pin pin_test_cond_rewrites_to_the_same_value -> test numeric_compare_tests_lower_to_binop: MAPPED
 pin pin_while_lowered_agrees -> UNMIRRORED (by design — see VERUS.md §(b).4)
 pin pin_while_never_runs_reports_zero -> UNMIRRORED (by design — see VERUS.md §(b).4)
@@ -32,8 +33,8 @@ guard chain seed C: PRESENT
 guard chain seed estree: PRESENT
 
 [counts]
-proof-fns: 42
-pins: 19
+proof-fns: 45
+pins: 20
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -60,6 +61,7 @@ exec pin_guard_is_load_bearing (live_status_keeps_the_test): PASS
 exec pin_live_status_keeps_the_test (live_status_keeps_the_test): PASS
 exec pin_no_branch_taken_reports_zero: UNMIRRORED (not executed)
 exec pin_other_cond_untouched: UNMIRRORED (not executed)
+exec pin_read_after_writer_is_covered (read_after_writer_in_the_arm_still_lowers): PASS
 exec pin_test_cond_rewrites_to_the_same_value (numeric_compare_tests_lower_to_binop): PASS
 exec pin_while_lowered_agrees: UNMIRRORED (not executed)
 exec pin_while_never_runs_reports_zero: UNMIRRORED (not executed)

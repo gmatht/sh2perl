@@ -13,7 +13,7 @@
 //! on stdout with no sh2.*/TODO stub markers — so every construct lowers
 //! to REAL zsh syntax (no stubs).
 
-use crate::ir::{ArithAst, AssignTarget, BinOpKind, InterpPart, IrExpr, IrProgram, IrRedirect, IrStmt, StrStyle};
+use crate::ir::{ArithAst, BinOpKind, InterpPart, IrExpr, IrProgram, IrRedirect, IrStmt, StrStyle};
 use std::collections::{BTreeSet, HashSet};
 
 lazy_static::lazy_static! {

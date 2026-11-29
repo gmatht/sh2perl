@@ -1719,6 +1719,18 @@ pub(crate) fn ir_stmts_read_status(stmts: &[IrStmt]) -> bool {
 /// a subshell/function/background body whose first actions may read the
 /// inherited status. Over-approximated: a spurious reader keeps a write
 /// live (safe); a MISSED reader would drop a live write (never).
+///
+/// This predicate is TOTAL over every `IrStmt` form the IR admits: each
+/// variant that can carry an expression or a body has an explicit arm, and
+/// a body counts as a reader whenever it can run BEFORE the statement has
+/// written a status of its own. That matters for the do-while (body before
+/// test) and the foreach (the loop runs no command before the body), and
+/// it is why neither form's body may be omitted here: `lastexit_scan_top_
+/// read` feeds the `test_lowering` guard, whose soundness is a theorem
+/// about the SHIPPED predicate — a form handled "because no producer emits
+/// it today" would leave that theorem describing a scan that no longer
+/// exists. The `_ => false` arm therefore covers only forms with no
+/// expression and no body (label/goto/break/continue/require).
 pub(crate) fn ir_stmt_reads_status(stmt: &IrStmt) -> bool {
     match stmt {
         IrStmt::Exec { cmd, args, .. } => {
@@ -1738,9 +1750,27 @@ pub(crate) fn ir_stmt_reads_status(stmt: &IrStmt) -> bool {
                         if matches!(func.as_str(), "and" | "or" | "exit" | "return"))
             }
         },
+        // A branch/while test runs FIRST, so its verdict is its cond alone
+        // (the arms run after the test writes the status).
         IrStmt::While { cond, .. } | IrStmt::If { cond, .. } => ir_expr_reads_status(cond),
-        IrStmt::DoWhile { cond, .. } => ir_expr_reads_status(cond),
-        IrStmt::For { iter, .. } => ir_expr_reads_status(iter),
+        // A do-while runs its BODY before the test: the body's first
+        // command observes the status the statement was ENTERED with.
+        // Omitting the body let a `$?` read in a do-while body look
+        // unread, so the enclosing condition's status was reported dead
+        // and the `test_lowering` guard lowered a condition that body
+        // prints. No shell lowering constructs this node today; that is
+        // not a justification, so the scan is body-inclusive either way.
+        IrStmt::DoWhile { body, cond, .. } => {
+            ir_expr_reads_status(cond) || ir_stmts_read_status(body)
+        }
+        // A foreach evaluates its iterable and then runs the body from the
+        // INHERITED status — the loop itself executes no command, so
+        // `for i in a; do echo "$?"; done` prints the status BEFORE the
+        // loop. Both sides are reads. (This shape IS reachable from bash,
+        // which is how the omission showed up.)
+        IrStmt::For { iter, body, .. } => {
+            ir_expr_reads_status(iter) || ir_stmts_read_status(body)
+        }
         IrStmt::Assign { expr, .. } => ir_expr_reads_status(expr),
         IrStmt::Declare { init, .. } => init.as_ref().map(ir_expr_reads_status).unwrap_or(false),
         IrStmt::Output { value, .. } => ir_expr_reads_status(value),
@@ -1759,12 +1789,31 @@ pub(crate) fn ir_stmt_reads_status(stmt: &IrStmt) -> bool {
         // that its `echo "post0=$?"` read).
         IrStmt::Block(body) => ir_stmts_read_status(body),
         IrStmt::Pipeline { stages, .. } => stages.iter().any(|s| ir_stmts_read_status(s)),
-        IrStmt::ForInit { init, step, body, .. } => {
+        // C-style for: init, then cond, then step/body — every part can
+        // run from a status this statement did not write (an empty init
+        // leaves the cond reading the entry status).
+        IrStmt::ForInit { init, cond, step, body } => {
             ir_stmts_read_status(init)
+                || ir_expr_reads_status(cond)
                 || ir_stmts_read_status(step)
                 || ir_stmts_read_status(body)
         }
-        IrStmt::Case { clauses, .. } => clauses.iter().any(|c| ir_stmts_read_status(&c.body)),
+        // `case $? in …` reads the status in the DISCRIMINANT.
+        IrStmt::Case { discriminant, clauses } => {
+            ir_expr_reads_status(discriminant)
+                || clauses.iter().any(|c| ir_stmts_read_status(&c.body))
+        }
+        // A message expression can embed `$?` (`die "failed with $?"`).
+        IrStmt::Die { expr, .. } | IrStmt::Warn { expr, .. } => ir_expr_reads_status(expr),
+        // `$CHILD_ERROR = $? >> 8`-style writes consume the status as input.
+        IrStmt::SetChildError(expr) => ir_expr_reads_status(expr),
+        IrStmt::DeclareArray { elements, .. } => elements.iter().any(ir_expr_reads_status),
+        // The autoshader body is emitted for offload, so it is never a
+        // status reader in practice; counted anyway so no body-bearing form
+        // is silently exempt.
+        IrStmt::Shaderize { body, .. } => ir_stmts_read_status(body),
+        // Inline asm operands are C values, never a shell status spelling.
+        IrStmt::Asm { .. } => false,
         IrStmt::Select { clauses } => clauses.iter().any(|c| ir_stmts_read_status(&c.body)),
         IrStmt::Try {
             body,
@@ -1811,6 +1860,11 @@ pub(crate) fn ir_stmt_reads_status(stmt: &IrStmt) -> bool {
         // predicate); the Ext's OWN write stays unkeyed (`writes_lastexit`
         // has no Ext arm either), so nothing new becomes strippable.
         IrStmt::Ext(_) => true,
+        // Everything below carries no expression and no body, so there is
+        // nothing that could read `$?`: `Continue`, `Break`, `Require`,
+        // `Label`, `Goto`. (`Die`/`Warn`/`SetChildError`/`DeclareArray`/
+        // `Case`/`Shaderize` have their own arms above; the compiler keeps
+        // this arm exhaustive over the rest.)
         _ => false,
     }
 }
@@ -3059,10 +3113,14 @@ pub(crate) fn lastexit_scan_top_read(stmts: &[IrStmt], end_live: bool) -> bool {
 /// own consumer — when the run arm has NO lastExit writer of its own,
 /// the consumer observes the cond's write as the arm's final status
 /// (the same scan with `end_live = self_live` — a writer-free arm passes
-/// the consumer's read through to the top). Only If/While: DoWhile never
-/// reaches the ESTree emitter (the renderer's catch-all refuses it); the
-/// cond must be a direct `test` Call (a `!`/`&&`/`||`-wrapped cond keeps
-/// the statused form — its value/status flow is chain-shaped).
+/// the consumer's read through to the top). The cond must be a direct
+/// `test` Call (a `!`/`&&`/`||`-wrapped cond keeps the statused form — its
+/// value/status flow is chain-shaped). Marking is an OPTIMISATION: a form
+/// this function does not mark (it handles If/While, the two sites the
+/// ESTree emitter renders as a stripped test) simply keeps its status
+/// write, which is always sound — no verdict here feeds the
+/// `lastexit_scan_top_read` guard, and that guard's totality is held by
+/// `ir_stmt_reads_status`, not by which callers exist.
 /// A condition that is a pure chain of `[ ]`-style tests: an `And`/`Or`
 /// tree whose leaves are all `test` calls (a test's VALUE equals its exit
 /// status, so a native JS `&&`/`||` on the test values matches bash — the
@@ -3952,10 +4010,13 @@ fn loop_in_async_region(stmt: &IrStmt) -> bool {
 }
 
 /// Mark every `IrStmt::While` whose final status write is unread (not in
-/// the Plan 4 live set). Only WHILE loops: the runtime `forLoopSync` never
-/// writes lastExit itself (its status is the body's leftover — the native
-/// for-of preserves that exactly), and `do/while` never reaches the ESTree
-/// path (parsed as `IrStmt::While` with a negated cond).
+/// the Plan 4 live set). Only WHILE loops are marked: the runtime
+/// `forLoopSync` never writes lastExit itself (its status is the body's
+/// leftover — the native for-of preserves that exactly), and DoWhile is
+/// not a form the ESTree emitter renders. Both are choices about
+/// STRIPPING, not about soundness: a loop this function does not mark
+/// keeps its write, so no statement form is excluded from correctness by
+/// the set of producers that exist today.
 /// The arith-operator subset the true64 wrapper lowers soundly (its
 /// production set): add/sub/mul (exact i64 wrap), div/mod (via the
 /// runtime's BigInt-aware idiv/imod), comparisons, unary minus,

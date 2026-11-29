@@ -516,7 +516,7 @@ impl An {
                 self.recs[ri].kind_ok = true;
                 self.recs[ri].is_loop = true;
                 hu |= self.list(init, addr, Some(0));
-                let mut ev = self.expr(cond, addr);
+                let ev = self.expr(cond, addr);
                 hu |= self.list(step, addr, Some(1));
                 hu |= self.list(body, addr, Some(2));
                 self.note_read(&ev, ord, addr);

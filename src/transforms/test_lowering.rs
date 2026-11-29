@@ -1019,6 +1019,23 @@ mod tests {
     }
 
     #[test]
+    fn read_after_writer_in_the_arm_still_lowers() {
+        // The backward liveness scan clears at the arm's own status writer,
+        // so a `$?` read AFTER it observes the WRITER's status, not the
+        // condition's — the condition's status is dead and the test lowers.
+        // Witness for the statement model's head rule
+        // (`pin_read_after_writer_is_covered`); the earlier "no `$?` read
+        // anywhere in the arms" premise refused exactly this shape.
+        let json = lower(
+            "f() { local t=\"$1\"; if [ -n \"$t\" ]; then true; echo \"$?\"; fi; }; f",
+        );
+        assert!(
+            !json.contains("\"test\""),
+            "dead-status cond with a read after the writer must lower: {json}"
+        );
+    }
+
+    #[test]
     fn numeric_compare_tests_lower_to_binop() {
         // `-ge` with a plain var and an integer literal → a typed BinOp
         // (rendered natively by every backend — no test-string re-parse).

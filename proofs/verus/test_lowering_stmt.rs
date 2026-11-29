@@ -35,13 +35,18 @@
 //     writes one (operands are plain reads or literals; the operand gate
 //     refuses `$()` / `${…}` / `$?`).
 //   - The guard: `cond_status_observable` refuses when a `$?` read can
-//     observe the condition's status. The model's `clean_*` predicates
-//     are the structural sufficient condition "no `$?` read anywhere in
-//     the arms" (strictly stronger than the real scan, which admits a
-//     read after an arm's own status writer). The theorem is therefore
-//     about a SUBSET of the shipped firings — conservative in the safe
-//     direction — and the guard is proved load-bearing by the
-//     divergence pin below.
+//     observe the condition's status, and it computes that with
+//     `lastexit_scan_top_read` — a BACKWARD scan where each statement's
+//     status write clears the pending read. The model's `guarded_*` /
+//     `head_ok` predicates are that scan, restricted to this calculus:
+//     because every command here writes a status, the scan reduces to
+//     "the ARM'S HEAD does not read `$?`", so a read AFTER a writer is
+//     admitted exactly as the pass admits it — witnessed by the pin
+//     `pin_read_after_writer_is_covered` and, in the live pass, by
+//     `read_after_writer_in_the_arm_still_lowers`. The chain rule is the
+//     strict expression scan instead
+//     (`ir_expr_reads_status`), so a chain's rhs must be read-free. The
+//     guard is proved load-bearing by the divergence pin below.
 //   - Bash's branch/status rules as encoded by `exec_stmt`/`exec_while`:
 //     an if runs the taken branch and reports its last status, and
 //     reports 0 when nothing is taken; a loop reports its body's last
@@ -220,45 +225,129 @@ pub open spec fn wf_stmt(st: Stmt) -> bool
     }
 }
 
-// ---- The guard (a structural over-approximation of `lastexit_scan`) ----
-
-// No `$?` read anywhere in the arms: the condition's status write can
-// never be observed. (The real scan additionally admits a read after an
-// arm's own writer; modelling the stronger rule can only shrink the
-// firing set.)
-pub open spec fn clean_cmd(c: Cmd) -> bool {
+// ---- The guard, stated as the pass computes it ----------------------
+//
+// The shipped predicate is `lastexit_scan_top_read(arms, self_live)` in
+// `shir.rs`: a BACKWARD scan in which every statement's status write
+// CLEARS `read_pending` and every `$?` read SETS it. So the condition's
+// status is observable when some arm statement reads `$?` with no writer
+// before it — a read AFTER a writer observes that writer's own status on
+// both faces, and the pass admits it. The first version of this model
+// stated the stronger "no `$?` read anywhere in the arms", which refuses
+// arms the shipped pass really lowers (`if [ -n "$x" ]; then true;
+// echo "$?"; fi` is rewritten — measured on the binary), so the
+// predicates below are the scan's, restricted to this calculus.
+//
+// Every command here writes a definite status (Run→0, Fail→1, ReadQ→0),
+// which is what makes the backward scan reduce to its HEAD: the first
+// statement always clears `read_pending`, so the verdict is exactly "the
+// head of the arm does not read `$?`". Commands that leave the status
+// alone (an assignment in the real IR) are outside this calculus, which
+// is why the theorem is stated over commands and not over stores.
+pub open spec fn reads_cmd(c: Cmd) -> bool {
     match c {
-        Cmd::ReadQ => false,
-        _ => true,
+        Cmd::ReadQ => true,
+        _ => false,
     }
 }
 
+pub open spec fn reads_list(l: Seq<Stmt>) -> bool
+    decreases l,
+{
+    if l.len() == 0 {
+        false
+    } else {
+        reads_stmt(l[0]) || reads_list(l.drop_first())
+    }
+}
+
+// `ir_stmt_reads_status`, restricted to this calculus: a branch/while is
+// a reader only through its CONDITION (the condition runs first,
+// overwrites the status, and only then do the arms run — which is why
+// `shir` scans `cond` and not the arms), a DO-WHILE runs its body BEFORE
+// the test, so its body is a reader exactly as the shipped scan counts
+// it, a statement-position `&&`/`||` chain is always counted as a
+// reader, and `ForInit`'s init, step and body are all scanned (its cond
+// cannot read a status in this calculus: a model condition is a literal
+// test or an opaque value, never a `$?` read).
+pub open spec fn reads_stmt(st: Stmt) -> bool
+    decreases st,
+{
+    match st {
+        Stmt::Run(c) => reads_cmd(c),
+        Stmt::While { .. } | Stmt::If { .. } => false,
+        // body-before-test: the body's head observes the ENTRY status
+        Stmt::DoWhile { body, .. } => reads_list(body),
+        Stmt::Chain { .. } => true,
+        Stmt::ForInit { init, step, body, .. } => {
+            reads_list(init) || reads_list(step) || reads_list(body)
+        }
+    }
+}
+
+// The scan's verdict on an arm with no consumer liveness: unobservable
+// exactly when the arm's head does not read the status.
+pub open spec fn head_ok(l: Seq<Stmt>) -> bool {
+    l.len() == 0 || !reads_stmt(l[0])
+}
+
+// Every guard site the pass checks (`stmt_pass`), over the whole tree: at
+// each node the arms satisfy the head rule, and the recursion covers every
+// nested statement. A chain's own guard is the strict expression scan
+// (`ir_expr_reads_status`), so its rhs must be read-free entirely — that
+// is why the chain arm below is stronger than the head rule.
+pub open spec fn guarded_list(l: Seq<Stmt>) -> bool
+    decreases l,
+{
+    if l.len() == 0 {
+        true
+    } else {
+        guarded_stmt(l[0]) && guarded_list(l.drop_first())
+    }
+}
+
+pub open spec fn guarded_stmt(st: Stmt) -> bool
+    decreases st,
+{
+    match st {
+        Stmt::While { body, .. } => head_ok(body) && guarded_list(body),
+        Stmt::DoWhile { body, .. } => head_ok(body) && guarded_list(body),
+        Stmt::ForInit { init, step, body, .. } => {
+            head_ok(body) && guarded_list(init) && guarded_list(step) && guarded_list(body)
+        }
+        Stmt::If { then_b, els_b, .. } => {
+            head_ok(then_b) && head_ok(els_b) && guarded_list(then_b) && guarded_list(els_b)
+        }
+        Stmt::Chain { rhs, .. } => !reads_list(rhs) && guarded_list(rhs),
+        Stmt::Run(_) => true,
+    }
+}
+
+// A statement whose run cannot depend on the status it is entered with:
+// guarded, and not a status reader at all. This is the premise the
+// blindness lemmas consume for the HEAD of a list; every later statement
+// runs from the head's own status, so it needs no such premise.
+pub open spec fn clean_stmt(st: Stmt) -> bool
+    decreases st,
+{
+    guarded_stmt(st) && !reads_stmt(st)
+}
+
+// The premise at a rewrite site: the arm's head is status-blind (so the
+// arm's whole run is) and every nested statement is guarded.
 pub open spec fn clean_list(l: Seq<Stmt>) -> bool
     decreases l,
 {
     if l.len() == 0 {
         true
     } else {
-        clean_stmt(l[0]) && clean_list(l.drop_first())
+        clean_stmt(l[0]) && guarded_list(l.drop_first())
     }
 }
 
-pub open spec fn clean_stmt(st: Stmt) -> bool
-    decreases st,
-{
-    match st {
-        Stmt::While { body, .. } => clean_list(body),
-        Stmt::DoWhile { body, .. } => clean_list(body),
-        Stmt::ForInit { init, step, body, .. } => clean_list(init) && clean_list(step) && clean_list(body),
-        Stmt::If { then_b, els_b, .. } => clean_list(then_b) && clean_list(els_b),
-        // The chain guard: nothing in the chain may READ `$?` (the rhs
-        // runs after the leaf, so a read there would observe the test
-        // call's status write directly). The short-circuit status is the
-        // chain's value on both faces, which is why no further premise is
-        // needed here.
-        Stmt::Chain { rhs, .. } => clean_list(rhs),
-        Stmt::Run(c) => clean_cmd(c),
-    }
+// The chain guard's per-command form (kept for the pins' vocabulary).
+pub open spec fn clean_cmd(c: Cmd) -> bool {
+    !reads_cmd(c)
 }
 
 // ---- The rewrite (mirrors rewrite_cond / rewrite_test_chain) ----
@@ -300,8 +389,12 @@ pub open spec fn rewrite_stmt(st: Stmt) -> Stmt
                 Stmt::DoWhile { cond, body: rewrite_list(body) }
             }
         },
+        // The shipped pass scans the BODY only (`cond_status_observable(
+        // body, &[], &[], self_live)`), so the init and the step do not
+        // gate the rewrite here either — they run before the condition and
+        // after a body write respectively, so neither can observe it.
         Stmt::ForInit { init, cond, step, body } => {
-            if clean_list(init) && clean_list(step) && clean_list(body) {
+            if clean_list(body) {
                 Stmt::ForInit {
                     init: rewrite_list(init),
                     cond: rewrite_cond(cond),
@@ -732,6 +825,30 @@ proof fn unfold_chain(
 // non-empty clean list's run does not depend on the status it starts
 // from. This is exactly what the guard buys, and it is the only premise
 // the statement proof needs beyond the condition values.
+// The head rule implies the rewrite-site premise: `clean_list` is the
+// arm's verdict (head clean) plus whole-subtree guardedness.
+proof fn guarded_head_is_clean(l: Seq<Stmt>)
+    requires guarded_list(l), head_ok(l),
+    ensures clean_list(l),
+{
+    reveal_with_fuel(guarded_list, 2);
+}
+
+// A read-free list is blind, so it satisfies the rewrite-site premise too:
+// its head cannot be a reader.
+proof fn reads_free_is_clean(l: Seq<Stmt>)
+    requires guarded_list(l), !reads_list(l),
+    ensures clean_list(l),
+{
+    if l.len() == 0 {
+    } else {
+        reveal_with_fuel(reads_list, 2);
+        assert(!reads_stmt(l[0]));
+        assert(head_ok(l));
+        guarded_head_is_clean(l);
+    }
+}
+
 proof fn clean_list_blind(l: Seq<Stmt>, s1: int, s2: int, f: nat)
     requires
         clean_list(l),
@@ -744,11 +861,15 @@ proof fn clean_list_blind(l: Seq<Stmt>, s1: int, s2: int, f: nat)
     let t = l.drop_first();
     list_cons(h, t, s1, f);
     list_cons(h, t, s2, f);
+    assert(clean_stmt(h));
     clean_stmt_blind(h, s1, s2, f);
-    assert(exec_stmt(h, s1, f) == exec_stmt(h, s2, f));
-    if t.len() > 0 {
-        clean_list_blind(t, exec_stmt(h, s1, f).0, exec_stmt(h, s2, f).0, f);
-    }
+    let h1 = exec_stmt(h, s1, f);
+    let h2 = exec_stmt(h, s2, f);
+    assert(h1 == h2);
+    // Both faces run the tail from the SAME status now, so the two
+    // `exec_list` terms are identical — the tail needs no premise. This is
+    // exactly the strength the shipped scan buys: a `$?` read later in the
+    // arm is harmless.
 }
 
 proof fn clean_stmt_blind(st: Stmt, s1: int, s2: int, f: nat)
@@ -772,7 +893,12 @@ proof fn clean_stmt_blind(st: Stmt, s1: int, s2: int, f: nat)
             unfold_if(cond, then_b, els_b, s2, f);
             // both conditions are silent; the decision is the same
             reveal_with_fuel(wf_stmt, 2);
+            reveal_with_fuel(guarded_stmt, 2);
             assert(then_b.len() > 0);
+            assert(head_ok(then_b) && head_ok(els_b));
+            assert(guarded_list(then_b) && guarded_list(els_b));
+            guarded_head_is_clean(then_b);
+            guarded_head_is_clean(els_b);
             assert(exec_cond(cond, s1).1 == exec_cond(cond, s2).1);
             if decide(cond) {
                 clean_list_blind(then_b, exec_cond(cond, s1).0, exec_cond(cond, s2).0, f);
@@ -784,23 +910,44 @@ proof fn clean_stmt_blind(st: Stmt, s1: int, s2: int, f: nat)
         },
         Stmt::While { cond, body } => {
             reveal_with_fuel(wf_stmt, 2);
+            reveal_with_fuel(guarded_stmt, 2);
             assert(body.len() > 0);
+            assert(head_ok(body) && guarded_list(body));
+            guarded_head_is_clean(body);
             clean_while_blind(cond, body, s1, s2, 0, 0, false, f);
         },
         Stmt::DoWhile { cond, body } => {
             reveal_with_fuel(wf_stmt, 2);
+            reveal_with_fuel(guarded_stmt, 2);
             assert(body.len() > 0);
+            assert(head_ok(body) && guarded_list(body));
+            guarded_head_is_clean(body);
             dowhile_blind(cond, body, s1, s2, f);
         },
         Stmt::ForInit { init, cond, step, body } => {
             reveal_with_fuel(wf_stmt, 2);
+            reveal_with_fuel(guarded_stmt, 2);
+            reveal_with_fuel(reads_stmt, 2);
             assert(body.len() > 0);
+            assert(head_ok(body) && guarded_list(body));
+            guarded_head_is_clean(body);
+            // `!reads_stmt(ForInit)` is exactly `init`, `step` and `body`
+            // being read-free, which is what makes the init and the step
+            // blind as well.
+            assert(!reads_stmt(st));
+            assert(!reads_list(init) && !reads_list(step) && !reads_list(body));
+            reads_free_is_clean(init);
+            reads_free_is_clean(step);
             forinit_blind(init, cond, step, body, s1, s2, f);
         },
-        Stmt::Chain { op, cond, rhs } => {
-            reveal_with_fuel(wf_stmt, 2);
-            assert(rhs.len() > 0);
-            chain_blind(op, cond, rhs, s1, s2, f);
+        // `reads_stmt` counts a statement-position chain as a reader always
+        // (the shipped scan does), so a chain can never be the blind head of
+        // a list: this case is vacuous, and the premise says so.
+        Stmt::Chain { .. } => {
+            reveal_with_fuel(reads_stmt, 2);
+            reveal_with_fuel(guarded_stmt, 2);
+            assert(!reads_stmt(st));
+            assert(reads_stmt(st));
         },
     }
 }
@@ -1027,7 +1174,10 @@ proof fn fori_sound_any(
         clean_list(b),
         wf_list(b),
         b.len() > 0,
-        clean_list(stp),
+        // The STEP runs from the body's last status, which is identical on
+        // both faces once the body is blind — so the step needs only to be
+        // guarded (rewritten soundly), not blind.
+        guarded_list(stp),
         wf_list(stp),
     ensures exec_fori(rewrite_cond(c), rewrite_list(b), rewrite_list(stp), s1, bl, rn, f) == exec_fori(
         c,
@@ -1053,9 +1203,6 @@ proof fn fori_sound_any(
             let be2 = exec_list(b, ce2.0, (f - 1) as nat);
             assert(be1 == be2);
             exec_list_sound(stp, be1.0, (f - 1) as nat);
-            if stp.len() > 0 {
-                clean_list_blind(stp, be1.0, be2.0, (f - 1) as nat);
-            }
             let se1 = exec_list(rewrite_list(stp), be1.0, (f - 1) as nat);
             let se2 = exec_list(stp, be2.0, (f - 1) as nat);
             assert(se1 == se2);
@@ -1064,37 +1211,38 @@ proof fn fori_sound_any(
     }
 }
 
-proof fn forinit_sound_any(
+// `for (; cond ;) { body; step }` with an init list. Both faces enter the
+// statement from the SAME status (`s`), so the init only has to be
+// rewritten soundly — it runs from `s` on both faces and needs no
+// blindness premise. The shipped guard scans only the BODY, which is why
+// the init/step are `guarded` here rather than `clean`.
+proof fn forinit_sound(
     init: Seq<Stmt>,
     c: Cond,
     stp: Seq<Stmt>,
     b: Seq<Stmt>,
-    s1: int,
-    s2: int,
+    s: int,
     f: nat,
 )
     requires
-        clean_list(init),
+        guarded_list(init),
         wf_list(init),
-        clean_list(stp),
+        guarded_list(stp),
         wf_list(stp),
         clean_list(b),
         wf_list(b),
         b.len() > 0,
-    ensures exec_forinit(rewrite_list(init), rewrite_cond(c), rewrite_list(stp), rewrite_list(b), s1, f)
-        == exec_forinit(init, c, stp, b, s2, f),
+    ensures exec_forinit(rewrite_list(init), rewrite_cond(c), rewrite_list(stp), rewrite_list(b), s, f)
+        == exec_forinit(init, c, stp, b, s, f),
     decreases f, list_size(init), list_size(b), list_size(stp),
 {
-    unfold_forinit(rewrite_list(init), rewrite_cond(c), rewrite_list(stp), rewrite_list(b), s1, f);
-    unfold_forinit(init, c, stp, b, s2, f);
+    unfold_forinit(rewrite_list(init), rewrite_cond(c), rewrite_list(stp), rewrite_list(b), s, f);
+    unfold_forinit(init, c, stp, b, s, f);
     if f > 0 {
-        exec_list_sound(init, s1, (f - 1) as nat);
-        if init.len() > 0 {
-            clean_list_blind(init, s1, s2, (f - 1) as nat);
-        }
-        let ie1 = exec_list(rewrite_list(init), s1, (f - 1) as nat);
-        let ie2 = exec_list(init, s2, (f - 1) as nat);
-        assert(ie1.1 == ie2.1);
+        exec_list_sound(init, s, (f - 1) as nat);
+        let ie1 = exec_list(rewrite_list(init), s, (f - 1) as nat);
+        let ie2 = exec_list(init, s, (f - 1) as nat);
+        assert(ie1 == ie2);
         fori_sound_any(c, b, stp, ie1.0, ie2.0, 0, false, (f - 1) as nat);
     }
 }
@@ -1130,12 +1278,15 @@ proof fn chain_sound(op: ChainOp, c: Cond, rhs: Seq<Stmt>, s: int, f: nat)
 }
 
 proof fn exec_stmt_sound(st: Stmt, s: int, f: nat)
-    requires clean_stmt(st), wf_stmt(st),
+    requires guarded_stmt(st), wf_stmt(st),
     ensures exec_stmt(rewrite_stmt(st), s, f) == exec_stmt(st, s, f),
     decreases f, stmt_size(st),
 {
     match st {
         Stmt::While { cond, body } => {
+            reveal_with_fuel(guarded_stmt, 2);
+            assert(head_ok(body) && guarded_list(body));
+            guarded_head_is_clean(body);
             assert(clean_list(body));
             reveal_with_fuel(rewrite_stmt, 2);
             assert(rewrite_stmt(st) == Stmt::While {
@@ -1145,6 +1296,9 @@ proof fn exec_stmt_sound(st: Stmt, s: int, f: nat)
             while_sound_gen(cond, body, s, s, false, f);
         },
         Stmt::DoWhile { cond, body } => {
+            reveal_with_fuel(guarded_stmt, 2);
+            assert(head_ok(body) && guarded_list(body));
+            guarded_head_is_clean(body);
             assert(clean_list(body));
             reveal_with_fuel(rewrite_stmt, 2);
             assert(rewrite_stmt(st) == Stmt::DoWhile {
@@ -1154,7 +1308,11 @@ proof fn exec_stmt_sound(st: Stmt, s: int, f: nat)
             dowhile_sound_any(cond, body, s, s, f);
         },
         Stmt::ForInit { init, cond, step, body } => {
-            assert(clean_list(init) && clean_list(step) && clean_list(body));
+            reveal_with_fuel(guarded_stmt, 2);
+            assert(head_ok(body) && guarded_list(body));
+            assert(guarded_list(init) && guarded_list(step));
+            guarded_head_is_clean(body);
+            assert(clean_list(body));
             reveal_with_fuel(rewrite_stmt, 2);
             assert(rewrite_stmt(st) == Stmt::ForInit {
                 init: rewrite_list(init),
@@ -1162,9 +1320,12 @@ proof fn exec_stmt_sound(st: Stmt, s: int, f: nat)
                 step: rewrite_list(step),
                 body: rewrite_list(body),
             });
-            forinit_sound_any(init, cond, step, body, s, s, f);
+            forinit_sound(init, cond, step, body, s, f);
         },
         Stmt::Chain { op, cond, rhs } => {
+            reveal_with_fuel(guarded_stmt, 2);
+            assert(!reads_list(rhs) && guarded_list(rhs));
+            reads_free_is_clean(rhs);
             assert(clean_list(rhs));
             reveal_with_fuel(rewrite_stmt, 2);
             assert(rewrite_stmt(st) == Stmt::Chain {
@@ -1178,6 +1339,11 @@ proof fn exec_stmt_sound(st: Stmt, s: int, f: nat)
         // and the arms are clean (the guard), so the taken branch
         // produces the same status and trace from either entry status.
         Stmt::If { cond, then_b, els_b } => {
+            reveal_with_fuel(guarded_stmt, 2);
+            assert(head_ok(then_b) && head_ok(els_b));
+            assert(guarded_list(then_b) && guarded_list(els_b));
+            guarded_head_is_clean(then_b);
+            guarded_head_is_clean(els_b);
             assert(clean_list(then_b) && clean_list(els_b));
             reveal_with_fuel(rewrite_stmt, 2);
             assert(rewrite_stmt(st) == Stmt::If {
@@ -1211,7 +1377,7 @@ proof fn exec_stmt_sound(st: Stmt, s: int, f: nat)
 }
 
 proof fn exec_list_sound(l: Seq<Stmt>, s: int, f: nat)
-    requires clean_list(l), wf_list(l),
+    requires guarded_list(l), wf_list(l),
     ensures exec_list(rewrite_list(l), s, f) == exec_list(l, s, f),
     decreases f, list_size(l),
 {
@@ -1233,7 +1399,7 @@ proof fn exec_list_sound(l: Seq<Stmt>, s: int, f: nat)
 // THE TOP-LEVEL OBLIGATION: a program whose test conditions are all in
 // a dead-status position runs identically after the rewrite.
 proof fn rewrite_sound(p: Seq<Stmt>, s: int, f: nat)
-    requires clean_list(p), wf_list(p),
+    requires guarded_list(p), wf_list(p),
     ensures exec_list(rewrite_list(p), s, f) == exec_list(p, s, f),
 {
     exec_list_sound(p, s, f);
@@ -1257,6 +1423,18 @@ pub open spec fn readq_if() -> Stmt {
     }
 }
 
+// An arm that writes a status and THEN reads it: the shape the shipped
+// backward scan admits (the writer clears the pending read) while the
+// earlier "no `$?` read anywhere in the arms" hypothesis refused it.
+pub open spec fn writer_then_read_if() -> Stmt {
+    Stmt::If {
+        cond: Cond::Test(true),
+        then_b: seq![Stmt::Run(Cmd::Run(1)), Stmt::Run(Cmd::ReadQ)],
+        els_b: Seq::empty(),
+    }
+}
+
+
 // A dead-status test condition is lowered (the rule).
 proof fn pin_dead_status_lowers_the_test()
     ensures rewrite_stmt(true_if()) == (Stmt::If {
@@ -1266,7 +1444,6 @@ proof fn pin_dead_status_lowers_the_test()
     }),
 {
     assert(clean_list(seq![Stmt::Run(Cmd::Run(1))])) by {
-        reveal_with_fuel(clean_list, 4);
     };
     reveal_with_fuel(rewrite_stmt, 4);
 }
@@ -1281,9 +1458,45 @@ proof fn pin_live_status_keeps_the_test()
     }),
 {
     assert(!clean_list(seq![Stmt::Run(Cmd::ReadQ)])) by {
-        reveal_with_fuel(clean_list, 4);
     };
     reveal_with_fuel(rewrite_stmt, 4);
+}
+
+// THE SHAPE THE HEAD RULE BUYS, and the earlier "no `$?` read anywhere"
+// hypothesis refused: an arm that reads `$?` AFTER its own writer. The
+// shipped `lastexit_scan_top_read` clears at `Run(1)`, so the pass really
+// lowers this condition — and the run is preserved because the writer
+// overwrites the test's status before the read prints it.
+proof fn pin_read_after_writer_is_covered()
+    ensures
+        reads_list(seq![Stmt::Run(Cmd::Run(1)), Stmt::Run(Cmd::ReadQ)]),
+        head_ok(seq![Stmt::Run(Cmd::Run(1)), Stmt::Run(Cmd::ReadQ)]),
+        // the lowered condition is the typed boolean: the pass fires
+        match rewrite_stmt(writer_then_read_if()) {
+            Stmt::If { cond, .. } => cond == Cond::Bool(true),
+            _ => false,
+        },
+{
+    let st = writer_then_read_if();
+    let b = seq![Stmt::Run(Cmd::Run(1)), Stmt::Run(Cmd::ReadQ)];
+    reveal_with_fuel(reads_list, 4);
+    reveal_with_fuel(reads_stmt, 2);
+    assert(clean_list(b)) by {
+        reveal_with_fuel(guarded_list, 4);
+    };
+    assert(guarded_stmt(st)) by {
+        reveal_with_fuel(guarded_stmt, 3);
+        reveal_with_fuel(guarded_list, 4);
+        reveal_with_fuel(reads_stmt, 2);
+    };
+    assert(wf_stmt(st)) by {
+        reveal_with_fuel(wf_stmt, 3);
+        reveal_with_fuel(wf_list, 8);
+        reveal_with_fuel(reads_stmt, 2);
+    };
+    exec_stmt_sound(st, 7, 6);
+    reveal_with_fuel(rewrite_stmt, 4);
+    reveal_with_fuel(rewrite_list, 6);
 }
 
 // The condition swap is value-preserving by construction: Test(t) and
@@ -1307,7 +1520,6 @@ proof fn pin_other_cond_untouched()
         }) == (Stmt::While { cond: Cond::Other, body: seq![Stmt::Run(Cmd::Run(1))] }),
 {
     assert(clean_list(seq![Stmt::Run(Cmd::Run(1))])) by {
-        reveal_with_fuel(clean_list, 4);
     };
     reveal_with_fuel(rewrite_stmt, 4);
 }
@@ -1355,7 +1567,6 @@ proof fn pin_while_lowered_agrees()
     }, 0, 4),
 {
     assert(clean_list(seq![Stmt::Run(Cmd::Run(1))])) by {
-        reveal_with_fuel(clean_list, 4);
     };
     assert(wf_list(seq![Stmt::Run(Cmd::Run(1))])) by {
         reveal_with_fuel(wf_list, 4);
@@ -1409,7 +1620,9 @@ proof fn pin_clean_run_list_is_blind()
     ),
 {
     assert(clean_list(seq![Stmt::Run(Cmd::Run(1)), Stmt::Run(Cmd::Fail(2))])) by {
-        reveal_with_fuel(clean_list, 6);
+        reveal_with_fuel(guarded_list, 6);
+        reveal_with_fuel(guarded_stmt, 6);
+        reveal_with_fuel(reads_stmt, 6);
     };
     assert(wf_list(seq![Stmt::Run(Cmd::Run(1)), Stmt::Run(Cmd::Fail(2))])) by {
         reveal_with_fuel(wf_list, 6);
@@ -1470,7 +1683,6 @@ proof fn pin_dowhile_lowered_agrees()
     }, 5, 4),
 {
     assert(clean_list(seq![Stmt::Run(Cmd::Run(1))])) by {
-        reveal_with_fuel(clean_list, 4);
     };
     assert(wf_list(seq![Stmt::Run(Cmd::Run(1))])) by {
         reveal_with_fuel(wf_list, 4);
@@ -1507,30 +1719,33 @@ proof fn pin_forinit_lowered_agrees()
         body: seq![Stmt::Run(Cmd::Run(1))],
     }, 5, 3),
 {
-    assert(clean_list(seq![Stmt::Run(Cmd::Run(3))])) by {
-        reveal_with_fuel(clean_list, 4);
+    assert(guarded_list(seq![Stmt::Run(Cmd::Run(3))])) by {
+        reveal_with_fuel(guarded_list, 4);
+        reveal_with_fuel(guarded_stmt, 4);
     };
     assert(wf_list(seq![Stmt::Run(Cmd::Run(3))])) by {
         reveal_with_fuel(wf_list, 4);
     };
-    assert(clean_list(seq![Stmt::Run(Cmd::Fail(4))])) by {
-        reveal_with_fuel(clean_list, 4);
+    assert(guarded_list(seq![Stmt::Run(Cmd::Fail(4))])) by {
+        reveal_with_fuel(guarded_list, 4);
+        reveal_with_fuel(guarded_stmt, 4);
     };
     assert(wf_list(seq![Stmt::Run(Cmd::Fail(4))])) by {
         reveal_with_fuel(wf_list, 4);
     };
     assert(clean_list(seq![Stmt::Run(Cmd::Run(1))])) by {
-        reveal_with_fuel(clean_list, 4);
+        reveal_with_fuel(guarded_stmt, 4);
+        reveal_with_fuel(guarded_list, 4);
+        reveal_with_fuel(reads_stmt, 4);
     };
     assert(wf_list(seq![Stmt::Run(Cmd::Run(1))])) by {
         reveal_with_fuel(wf_list, 4);
     };
-    forinit_sound_any(
+    forinit_sound(
         seq![Stmt::Run(Cmd::Run(3))],
         Cond::Test(false),
         seq![Stmt::Run(Cmd::Fail(4))],
         seq![Stmt::Run(Cmd::Run(1))],
-        5,
         5,
         3,
     );
@@ -1575,7 +1790,6 @@ proof fn pin_chain_lowered_agrees()
         }, 5, 3),
 {
     assert(clean_list(seq![Stmt::Run(Cmd::Fail(2))])) by {
-        reveal_with_fuel(clean_list, 4);
     };
     assert(wf_list(seq![Stmt::Run(Cmd::Fail(2))])) by {
         reveal_with_fuel(wf_list, 4);
@@ -1584,7 +1798,6 @@ proof fn pin_chain_lowered_agrees()
     reveal_with_fuel(rewrite_stmt, 4);
     reveal_with_fuel(exec_stmt, 4);
     assert(clean_list(seq![Stmt::Run(Cmd::Run(2))])) by {
-        reveal_with_fuel(clean_list, 4);
     };
     assert(wf_list(seq![Stmt::Run(Cmd::Run(2))])) by {
         reveal_with_fuel(wf_list, 4);

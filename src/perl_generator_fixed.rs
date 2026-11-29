@@ -2109,7 +2109,7 @@ fn declared_symbols(src: &str) -> std::collections::HashSet<String> {
                 let rest = &line[from..];
                 let binding_end = rest
                     .char_indices()
-                    .find(|(i, c)| *c == '=' || *c == ';')
+                    .find(|(_, c)| *c == '=' || *c == ';')
                     .map(|(i, _)| i)
                     .unwrap_or(rest.len());
                 for name in declared_names_in(&rest[..binding_end]) {
@@ -4902,7 +4902,7 @@ fn fix_expr(e: &IrExpr) -> IrExpr {
             op: op.clone(),
             rhs: Box::new(fix_expr(rhs)),
         },
-        IrExpr::Call { func, args } => {
+        IrExpr::Call { func: _, args: _ } => {
             // The correction applies to THIS call first, then to its
             // arguments: a `param` operand can itself contain a `param`
             // (`${s/${a}/b}`), and the outer unquoting must not hide the
@@ -5051,7 +5051,7 @@ fn fix_stmt(s: &IrStmt, fns: &std::collections::HashSet<String>) -> IrStmt {
         // Fix 8 — a redirect stage INSIDE a pipeline is lifted out to an outer
         // `Redirect` statement, so the renderer reaches its `Redirect` arm
         // instead of the bare `redirect` call path that refuses.
-        IrStmt::Expr(IrExpr::Call { func, args }) if func == "pipeline" => {
+        IrStmt::Expr(IrExpr::Call { func, args: _ }) if func == "pipeline" => {
             match fix_pipeline_redirect_stage(s, fns) {
                 Some(rebuilt) => rebuilt,
                 None => s.clone(),
@@ -6767,7 +6767,7 @@ fn fix_ps_status_blocks(stmts: &[IrStmt]) -> Vec<IrStmt> {
 fn ps_consumer_position(
     body: &[IrStmt],
     rm_cleanup: &dyn Fn(&IrStmt) -> Option<Vec<String>>,
-    is_ps_tmp: &dyn Fn(&IrExpr) -> bool,
+    _is_ps_tmp: &dyn Fn(&IrExpr) -> bool,
 ) -> Option<(usize, Vec<String>, String)> {
     let rm_at = body.len().checked_sub(1)?;
     let tmps = rm_cleanup(&body[rm_at])?;

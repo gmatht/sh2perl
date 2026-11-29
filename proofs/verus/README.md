@@ -431,9 +431,12 @@ operands:
 
 i.e. each lowered leaf evaluates to the same boolean as the source
 test text, from any closed store, plus the numeric arm over i64-range
-ints. This is the Tier-1 carve-out P5 names: the full pass obligation
-needs statement semantics (status liveness, cond position), but each
-leaf rewrite is pure value preservation. Eight fidelity pins mirror
+ints. This is only the leaf half: statement semantics — status liveness
+and cond position — are proved in the companion
+`test_lowering_stmt.rs` (63 verified), which shows every rewrite site
+(If/elsif, While, DoWhile, ForInit, statement-position `&&`/`||` chains)
+preserves the run, status and trace, under the shipped
+`lastexit_scan_top_read` guard stated as a hypothesis. Eight fidelity pins mirror
 the transform's own tests (nonempty var/empty/zero-negation, string
 Eq-as-Not(Ne) true+false, Ne-direct, numeric `-ge`, the four affix
 shapes, negated affix).

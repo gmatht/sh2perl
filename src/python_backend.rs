@@ -3284,7 +3284,7 @@ impl Render {
             s
         } else {
             let mut bits = Vec::new();
-            for p in parts.clone() {
+            for p in parts {
                 match p {
                     InterpPart::Lit(t) => bits.push(Self::py_str(&t)),
                     InterpPart::Expr(x) => {

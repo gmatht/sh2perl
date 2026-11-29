@@ -36,6 +36,13 @@ both-mode parity gate for the perl arm as a runtime/tests script.
 This doc captures the design; §10 records what is implemented and its
 green status.
 
+**Benchmarks:** `BASH_BENCH.md` §5 (workspace root) is the inventory —
+`benchmarks/uu-ffi/` times one invocation at a time (`bench.c`) and the
+capture/threaded conventions (`bench-concurrency.c`), and
+`benchmarks/uu-conventions/` takes the same conventions end-to-end through
+the transpiler. The conventions a transpiled program actually reaches, and
+which it cannot, are tabulated there (§5.1).
+
 ## 0. tl;dr
 
 Backends today lower *external* commands (`sort`, `sed`, `grep`, `wc`,

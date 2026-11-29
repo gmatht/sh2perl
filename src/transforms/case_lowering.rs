@@ -133,11 +133,7 @@ fn no(reason: &str) -> Option<IrStmt> {
     None
 }
 
-/// Fresh temp names for impure-subject binding: `(probe, next_index)`.
-/// Reset at every `transform()` entry with the whole statement tree
-/// Debug-formatted, so the probe both guards against any pre-existing
-/// source/transform name AND — on a re-run — against names this pass
-/// allocated earlier (they are in the tree by then).
+// Fresh temp names for impure-subject binding: `(probe, next_index)`, reset each transform().
 thread_local! {
     static FRESH: std::cell::RefCell<(String, usize)> =
         std::cell::RefCell::new((String::new(), 0));

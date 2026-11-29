@@ -130,7 +130,7 @@ fn census(prog: &IrProgram) -> (std::collections::HashMap<String, Census>, bool)
     // walk the main body with the statement index of the enclosing
     // TOP-LEVEL statement, so "mention before the assignment" is decidable.
     for (idx, st) in prog.stmts.iter().enumerate() {
-        let assign_here = match st {
+        let _assign_here = match st {
             IrStmt::Assign { targets, .. } if targets.len() == 1 => targets
                 .iter()
                 .find(|t| t.indices.is_empty())
