@@ -428,11 +428,13 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// count is a deterministic function of the committed sources: there is no
 /// run-to-run or machine-to-machine variation to leave slack for, so any drop
 /// is a real loss of the borrowed form and must be explained, not absorbed.
-/// 165 -> 176 when `62_printf_literal_fields` joined: the fixture's nine
-/// literal-format printf sites each emit a borrowed word list (`&[&[…]]`), and
-/// its `__sh_printf_conv` calls take `&str` — eleven new borrowed sites for one
-/// new program, per-program average unchanged.
-const WBV_MIN: usize = 176;
+/// 165 -> 176 when `62_printf_literal_fields` joined (eleven borrowed sites:
+/// its literal-format word lists and the `&str` arguments of the baked
+/// `__sh_printf_conv` calls), then 176 -> 181 for `63_promote_shapes`, whose
+/// five borrowed sites are the promoted bindings' own uses — the promotion
+/// emits a `let` and the read IS the borrow, so this is the promotion paying
+/// off, not new waste.
+const WBV_MIN: usize = 181;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -558,13 +560,12 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// (`57_printf_v`), but the pin was set before that fix and kept the old
 /// number. It follows the measurement down: the count is deterministic over
 /// the committed corpus, so no slack is justified.
-/// 125 -> 130 when `62_printf_literal_fields` joined: the program is the first
-/// to ship `__sh_printf_conv` (two `.to_string()` calls in its body: the
-/// integer digits and `%u`), and its `read -r`/`%#08x` line adds the store's
-/// string path plus the capture text. No printf CALL SITE gained one — every
-/// literal format is still folded to `format!` or a baked conv call — so the
-/// rise is the helper body and the one dynamic read, not new call-site waste.
-const TOS_MAX: usize = 130;
+/// 125 -> 130 when `62_printf_literal_fields` joined (the `__sh_printf_conv`
+/// body plus its one dynamic `read -r`), then 130 -> 136 for the two promotion
+/// fixtures: 3 each, and none of them at a promoted use site — `63`'s three
+/// are the store lines it still keeps and `64`'s three are the store's own
+/// text path (all-store by construction). So promotion adds no string copy.
+const TOS_MAX: usize = 136;
 
 /// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
 /// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
@@ -620,12 +621,13 @@ const STATICS_MAX: usize = 6;
 /// program the maximum did NOT move (still 6), which is the check that this
 /// is corpus growth rather than a new per-program fan-out.
 ///
-/// 154 -> 159 when `62_printf_literal_fields` joined: the program carries the
-/// redirect sink (`__SH_OUTFILE_TL`), the fine-grained `__SHV_*` cells its
-/// values live in, the arithmetic-word flag the `%d`/`%u` parse needs, and the
-/// merged `__SH_STATE` — five statics for one program, and the per-program pin
-/// did NOT move (still 6), so this is corpus growth, not a per-program fan-out.
-const STATICS_TOTAL: usize = 159;
+/// 154 -> 159 when `62_printf_literal_fields` joined, then 159 -> 166 for the
+/// two promotion fixtures (5 + 2): `63` still carries the redirect/state/sink
+/// cells its pipeline and store lines need, and `64` — all-store by
+/// construction — carries the merged `__SH_VARS` and its status cell. The
+/// per-program pin did NOT move (6), so this is corpus growth, not fan-out;
+/// note what promotion does NOT do here: it never adds a static per name.
+const STATICS_TOTAL: usize = 166;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -1173,6 +1175,20 @@ const PROMOTION_EXPECT: &[(&str, &[&str], &[&str])] = &[
     ("32_promote_nameref", &[], &["target"]),
     // `read` — the name is an argument, not a statement target.
     ("33_promote_read", &[], &["l"]),
+    // `\${!name}` — the name is computed at run time, so the WHOLE program is
+    // refused (the same bail `eval` takes) and all three names keep the store.
+    ("55_indirect_expand", &[], &["a", "b", "ref"]),
+    // The promoted SHAPES: wrapping arithmetic, numeric coercion, and a
+    // binding read after a loop / after a pipeline inside a function.
+    ("63_promote_shapes", &["c", "q", "s", "t", "w"], &[]),
+    // DYNAMIC SCOPING: a name written in a function and in main, a caller's
+    // `local` read by a callee, and a conditional write read as unset. Bash
+    // resolves these in the caller's frame, so a `let` cannot serve them.
+    (
+        "64_promote_dynamic_scope",
+        &[],
+        &["inner", "n", "u"],
+    ),
 ];
 
 /// The strict idiom set: the idiomatic-vs-ugly idioms the generated Rust is

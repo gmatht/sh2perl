@@ -50,6 +50,24 @@ The three "detected, not refusing" rows are reported so they cannot silently
 disappear, but the test table pins them with that classification and the reason
 above; `export` is what actually reaches a child process, and it refuses.
 
+## Reads before a write, and one whole-program refusal
+
+A name whose first mention is not a top-level write may be READ while still
+unset (bash runs statements in order, so only a top-level write is guaranteed
+to have happened). bash reads such a name as the empty string. The store's int
+getter answers `0` for a missing entry, so the **string** read of such a name
+takes the store's text view (`__sh_v_s`, "" when missing, digits when set)
+while an **arithmetic** read keeps the numeric one (`__sh_v_i`, unset = 0, as
+bash's `$(( ))` does). `read_before_assignment_is_empty_but_arithmetic_still_
+reads_zero` pins that pair, and `64_promote_dynamic_scope` pins it end to end
+(`u` is written only inside a branch that does not run).
+
+A pipeline whose stage carries an output REDIRECT (`echo hi | cat > /dev/null`)
+refuses the WHOLE program: every name is demoted, not just the stage's. That is
+measured rather than assumed (`63_promote_shapes` uses an unredirected stage
+for its promoted read-after-pipeline shape and says so in the script). Narrow
+it only with a fixture that shows the parent's promotion surviving the sink.
+
 ## Store isolation at a subshell boundary
 
 bash runs every pipeline element and every `$( … )` / backtick body in a

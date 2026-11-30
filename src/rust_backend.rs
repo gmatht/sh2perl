@@ -328,6 +328,11 @@ pub struct Render {
     /// Int-typed vars that ALSO receive string values (captures,
     /// pipelines) — bash stores the TEXT; the TLS must be a String
     str_forced: BTreeSet<String>,
+    /// Names bash can READ before any write has run (their first mention is
+    /// not a top-level write of their scope): `$name` is "" there, while the
+    /// store's int getter answers 0 for a missing entry. The STRING read of
+    /// such a name takes the store's text view instead of `read_num`.
+    maybe_unset: BTreeSet<String>,
     /// `typeset -l` vars (lowercase attribute)
     lower_vars: BTreeSet<String>,
     /// `typeset -u` vars (uppercase attribute)
@@ -926,6 +931,21 @@ fn int_index_arrays(prog: &IrProgram) -> BTreeSet<String> {
 /// Vars the type analysis calls Int but that receive a string value
 /// somewhere (a capture/pipeline assignment or a `local x=$(…)`): bash
 /// stores the TEXT, so the var's TLS must be a String, not an int cell.
+/// Names whose FIRST mention is not a top-level write of their scope.
+///
+/// bash runs a script's top-level statements in order, so a name whose first
+/// mention IS a top-level write is assigned before every later read. Any
+/// other name (a write inside an `if`/loop body that may not execute, or a
+/// read-only name) can be READ while still unset — and bash reads that as the
+/// empty string, where the store's int getter answers 0 for a missing entry.
+fn maybe_unset_names(prog: &IrProgram) -> BTreeSet<String> {
+    crate::shir_passes::list_profile::use_scopes(prog)
+        .into_iter()
+        .filter(|(_, us)| !us.first().map(|u| u.write && u.top).unwrap_or(false))
+        .map(|(name, _)| name)
+        .collect()
+}
+
 fn str_forced_vars(prog: &IrProgram) -> BTreeSet<String> {
     fn walk(out: &mut BTreeSet<String>, stmts: &[IrStmt], types: &[(String, IrType)]) {
         let t = |n: &str| types.iter().find(|(k, _)| k == n).map(|(_, v)| *v);
@@ -6404,6 +6424,7 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     let mut r = Render::default();
     r.var_types = prog.var_types.iter().cloned().collect();
     r.str_forced = str_forced_vars(&prog);
+    r.maybe_unset = maybe_unset_names(&prog);
     // The shared pipeline verdict: does this program need the shell
     // runtime at all? (`false` = straight-line host code — no redirects,
     // captures, pipelines, shell-outs.) Decided BEFORE rendering so the
@@ -8638,7 +8659,15 @@ impl Render {
             } else if self.is_array(name) {
                 self.array_elem(name, "0")
             } else if self.is_num(name) {
-                format!("{}.to_string()", self.read_num(name))
+                // A name bash may read before it is ever written: the text
+                // view is "" for a missing entry, where `read_num` would say
+                // 0 (`echo "[$u]"` with `u=1` inside a branch that did not
+                // run). Assigned names keep the numeric fast path.
+                if self.maybe_unset.contains(name) {
+                    self.v_s(name)
+                } else {
+                    format!("{}.to_string()", self.read_num(name))
+                }
             } else {
                 self.read_str(name)
             }
@@ -8783,6 +8812,19 @@ impl Render {
     }
 
     // ── typed expressions ────────────────────────────────────────────
+
+    /// Is this expression a bare READ of a name bash may reach before any
+    /// write (`maybe_unset`)? Such a read must use the store's text view, not
+    /// the int getter (which answers 0 for a missing entry).
+    fn maybe_unset_expr(&self, e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Var(name, _) => self.maybe_unset.contains(name),
+            IrExpr::Call { func, args } if func == "getVar" => {
+                matches!(args.first(), Some(IrExpr::Str(name, _)) if self.maybe_unset.contains(name))
+            }
+            _ => false,
+        }
+    }
 
     /// Statically-numeric check (for comparison typing).
     fn static_num(&self, e: &IrExpr) -> bool {
@@ -9690,7 +9732,12 @@ impl Render {
                     // directly, so the `.to_string()` `expr_any` would add
                     // is a redundant allocation (t69's
                     // `format!("value={}", x.to_string())`).
-                    let arg = if self.word_is_numeric(x) {
+                    // A name bash can read before it is ever written must
+                    // NOT take the i64 fast path: a missing store entry
+                    // answers 0, where bash reads "" (`echo "[$u]"` with
+                    // `u=1` inside a branch that never ran). The text read
+                    // is "" for a missing key and the digits otherwise.
+                    let arg = if self.word_is_numeric(x) && !self.maybe_unset_expr(x) {
                         self.expr_num(x)
                     } else {
                         self.expr_any(x)
@@ -29756,6 +29803,26 @@ mod promotion_poison_tests {
         ("x=1\nbash -c 'echo hi'\n", Poison::BashC, None, false),
         ("f() { local v=1; echo \"$v\"; }\nf\n", Poison::FunctionLocal, None, false),
     ];
+
+    /// A name whose first mention is NOT a top-level write can be READ while
+    /// unset. bash reads it as "": the STRING read takes the store's text
+    /// view, while an ARITHMETIC read keeps the numeric one (bash's `$(( ))`
+    /// treats unset as 0). Both in one program, because a fix that made the
+    /// text read empty by way of the getter would break the arithmetic half.
+    #[test]
+    fn read_before_assignment_is_empty_but_arithmetic_still_reads_zero() {
+        let code = shir_to_rust(&prog(
+            "n=0\nif [ \"$n\" -gt 5 ]; then u=1; fi\necho \"u=[$u] a=$((u + 1))\"\n",
+        ));
+        assert!(
+            code.contains("__sh_v_s(\"u\")"),
+            "the string read of a maybe-unset name must take the text view:\n{code}"
+        );
+        assert!(
+            code.contains("__sh_v_i(\"u\")"),
+            "the arithmetic read must keep the numeric view (unset = 0):\n{code}"
+        );
+    }
 
     #[test]
     fn every_poison_category_is_detected_and_refused() {

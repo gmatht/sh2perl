@@ -235,7 +235,7 @@ fn generate(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(56) {
+        match rng.below(59) {
             // `local` shadow + restore: the caller's value must survive the call.
             // NOT named `lf`: arm 14 guards on `f() {` and `lf() {` contains it.
             45 => {
@@ -609,6 +609,36 @@ fn generate(rng: &mut Rng) -> String {
                     _ => ("2", "10"),
                 };
                 s.push_str(&format!("pa={base}\npe={exp}\necho \"pw=$((pa ** pe))\"\n"));
+            }
+            // a PROMOTED variable: one scope, first mention a write, read
+            // after. If the binding turns into a store round-trip the OUTPUT
+            // is still right, so this is the shape whose correctness the net
+            // can only judge through the value it prints.
+            56 => s.push_str("pz=\"$b/two\"\npz=\"$pz!\"\necho \"pz=$pz\"\n"),
+            // a PROMOTED arithmetic binding that WRAPS: bash wraps at i64::MAX,
+            // so a resolved-to-`+` render would panic a debug build (the net
+            // runs both) instead of printing the negative value.
+            // (built with shifts: a decimal i64::MAX in the SCRIPT would be
+            // copied into the Rust as one 19-digit literal, which clippy's
+            // `unreadable_literal` fails under the gate — the value, not the
+            // spelling, is what this case is about)
+            57 => {
+                s.push_str(
+                    "wv=1\nwv=$((wv << 63))\nwv=$((wv - 1))\nwv=$((wv + 1))\necho \"wv=$wv\"\n",
+                );
+            }
+            // DYNAMIC SCOPING through the store, the shape a wrong promotion
+            // changes the OUTPUT of: `sv` is a caller `local` read inside the
+            // callee, and also a main-level name. Promote any mention of it
+            // and the callee prints "" instead of the caller's value.
+            58 => {
+                if !s.contains("showv() {") {
+                    s.push_str("showv() { echo \"sv=$sv\"; }\n");
+                }
+                if !s.contains("outerv() {") {
+                    s.push_str("outerv() { local sv=inner; showv; }\n");
+                }
+                s.push_str("sv=outer\nouterv\necho \"sv=$sv\"\n");
             }
             // an arithmetic word inside a printed expansion
             _ => s.push_str("echo \"n=$((c + 1))\"\n"),
