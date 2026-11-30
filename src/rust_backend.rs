@@ -162,7 +162,34 @@ fn borrow_word(w: &str) -> String {
     if let Some(lit) = string_literal_word(w) {
         return lit.to_string();
     }
-    format!("&{}", Render::unparen(w))
+    let bare = Render::unparen(w);
+    // a rendered WORD carries its own coercion (`x.clone().into()`,
+    // `"lit".into()`): a `&str` parameter wants neither, so strip the
+    // conversion before deciding what to borrow.
+    let bare = match bare.strip_suffix(".into()") {
+        Some(b) => b.trim(),
+        None => bare,
+    };
+    if let Some(lit) = string_literal_word(bare) {
+        return lit.to_string();
+    }
+    // a bare string literal is already `&'static str`
+    if bare.len() >= 2 && bare.starts_with('"') && bare.ends_with('"') {
+        return bare.to_string();
+    }
+    // `x.clone()` borrows a fresh copy only to hand the callee `&str`: the
+    // clone is the very thing a `&str` param exists to avoid. `x` itself is
+    // what the borrow should name.
+    if let Some(base) = bare.strip_suffix(".clone()") {
+        if !base.is_empty()
+            && base
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return format!("&{base}");
+        }
+    }
+    format!("&{bare}")
 }
 
 /// The bare literal text when a rendered word is `<"…">.to_string()` (the
@@ -6338,6 +6365,124 @@ fn rhs_lit_text(rendered: &str) -> Option<&str> {
     }
 }
 
+/// The single promotion DECISION: a name is either promoted to a real Rust
+/// binding, or refused with the reason a reader can act on. The renderer's
+/// pass-1 (`compute_local_vars`) and [`promoted_names`] are the authority on
+/// WHICH names are promoted; this answers WHY for one name, in the same order
+/// the slice's rules are written in `docs/backend-rust-promotion.md`, so a
+/// fixture can print the refusal instead of asserting a bare set.
+///
+/// `promotion_decision_agrees_with_promoted_names` fails if the two ever
+/// disagree, so this is an explanation of the emission, never a second
+/// opinion about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromotionDecision {
+    Promoted,
+    Refused(&'static str),
+}
+
+impl PromotionDecision {
+    pub fn is_promoted(self) -> bool {
+        matches!(self, PromotionDecision::Promoted)
+    }
+
+    /// The reason, or `"promoted"` — the string a report prints.
+    pub fn describe(self) -> &'static str {
+        match self {
+            PromotionDecision::Promoted => "promoted (a real `let` binding)",
+            PromotionDecision::Refused(why) => why,
+        }
+    }
+}
+
+/// Why `name` is refused, checked in the slice's documented order. The caller
+/// has already established that the name is NOT in
+/// [`promoted_names`], so every branch here is a true refusal; the last arm is
+/// the catch-all for a name the scope analysis never mentions.
+fn refusal_reason(
+    prog: &IrProgram,
+    name: &str,
+    arrays: &BTreeSet<String>,
+    assoc: &BTreeSet<String>,
+    declared: &BTreeSet<String>,
+) -> &'static str {
+    use crate::shir_passes::list_profile::{use_scopes, Scope};
+    // 1. THE POISON LIST, program-scoped first (it refuses every name), then
+    //    the categories that refuse only the names they reach.
+    let report = poison_report(prog);
+    for (cat, names) in &report {
+        let Some(p) = Poison::from_category(cat) else {
+            continue;
+        };
+        if p.is_program_scoped() || names.contains(name) {
+            return p.why();
+        }
+    }
+    if program_binds_nameref(prog) {
+        return Poison::Nameref.why();
+    }
+    // 2. the slice's own conditions, in the doc's order
+    if !declared.contains(name) {
+        return "the name is never assigned, so a `let` would shadow the environment with an empty string";
+    }
+    if is_special_var(name) {
+        return "a shell-special variable ($?, $#, …) has no `let` equivalent";
+    }
+    if arrays.contains(name) {
+        return "an array name is not a scalar binding";
+    }
+    if assoc.contains(name) {
+        return "an associative-array name is not a scalar binding";
+    }
+    let Some(dyns) = dynamic_var_names(prog) else {
+        return "the program reaches a name dynamically, so no name is provable";
+    };
+    if dyns.contains(name) {
+        return "a construct reaches this name by a computed name at run time";
+    }
+    let all = use_scopes(prog);
+    let Some(us) = all.get(name) else {
+        return "the name is never mentioned where a `let` could live";
+    };
+    if !us.first().map(|u| u.write && u.top).unwrap_or(false) {
+        return "its first mention is not a top-level write, so the `let` has no insertion point";
+    }
+    if !us.iter().any(|u| !u.write) {
+        return "the name is written but never read (a dead binding)";
+    }
+    if us.iter().any(|u| u.pin) {
+        return "a mention is pinned (a closure body, a child process or asm), which a `let` cannot serve";
+    }
+    let mut scopes: BTreeSet<Scope> = BTreeSet::new();
+    for u in us.iter() {
+        scopes.insert(u.scope.clone());
+    }
+    if scopes.len() != 1 {
+        return "its mentions span more than one scope, so bash's dynamic scoping could observe it";
+    }
+    "not promoted (a condition in compute_local_vars refused it)"
+}
+
+/// The name-by-name decision for one variable of one program.
+pub fn promotion_decision(prog: &IrProgram, name: &str) -> PromotionDecision {
+    if promoted_names(prog).iter().any(|n| n == name) {
+        return PromotionDecision::Promoted;
+    }
+    let mut prog = prog.clone();
+    prog.var_types = crate::shir::analyze_var_types(&prog);
+    let mut declared: BTreeSet<String> = BTreeSet::new();
+    collect_written(&prog.stmts, &mut declared);
+    let mut arrays: BTreeSet<String> = BTreeSet::new();
+    let mut assoc: BTreeSet<String> = BTreeSet::new();
+    collect_arrays(&prog.stmts, &mut arrays, &mut assoc);
+    declared.extend(arrays.iter().cloned());
+    declared.extend(assoc.iter().cloned());
+    for (n, _) in &prog.var_types {
+        declared.insert(n.clone());
+    }
+    PromotionDecision::Refused(refusal_reason(&prog, name, &arrays, &assoc, &declared))
+}
+
 /// The names this program promotes out of the store (a bare `let` or a
 /// `for … in` binding). This is the same pass-1/pass-2 the renderer runs
 /// (`compute_local_vars` is the same call), so the harness reports a
@@ -8154,10 +8299,14 @@ impl Render {
     /// binding has to become owned, and it is decided by shape, not by name.
     fn owned_word(&self, w: &str) -> String {
         let bare = Self::unparen(w);
+        // a rendered WORD already carries `.into()`; a `String` parameter
+        // takes the owned value, so converting to itself is
+        // `clippy::useless_conversion` (§17, at the call site)
+        let bare = bare.strip_suffix(".into()").map(str::trim).unwrap_or(bare);
         if self.is_bare_read(bare) && !bare.ends_with(".to_string()") {
             return format!("{bare}.to_string()");
         }
-        w.to_string()
+        bare.to_string()
     }
 
     fn read_num_of_str(&mut self, name: &str) -> String {
@@ -8291,8 +8440,15 @@ impl Render {
             // An OWNED slot adopts its value: a bare `&str` read would bind
             // the slot as a SECOND borrow, so the ownership a `String` local
             // promises is materialized at the write instead.
+            // `p0` (a `&str` parameter) is a bare identifier that is NOT a
+            // shell name, so `is_bare_read` does not see it — and binding it
+            // as-is made the local a SECOND borrow (a `let x = p0;` whose
+            // function must then return `String` is a hard E0308).
+            let bare_ident = !e.is_empty()
+                && e.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
             let e = if !self.borrowable_vars.contains(name)
-                && self.is_bare_read(e)
+                && (self.is_bare_read(e) || bare_ident)
                 && !e.trim_end().ends_with(".to_string()")
             {
                 format!("{e}.to_string()")
@@ -8762,7 +8918,11 @@ impl Render {
                 // view is "" for a missing entry, where `read_num` would say
                 // 0 (`echo "[$u]"` with `u=1` inside a branch that did not
                 // run). Assigned names keep the numeric fast path.
-                if self.maybe_unset.contains(name) {
+                if self.maybe_unset.contains(name) && !self.local_vars.contains_key(name) {
+                    // a promoted local IS bound at its `local x=…` declaration
+                    // (the promotion rule requires that declaration to be the
+                    // name's first mention), so there is no "maybe never
+                    // assigned" window to read through the store
                     self.v_s(name)
                 } else {
                     format!("{}.to_string()", self.read_num(name))
@@ -11012,16 +11172,15 @@ impl Render {
                                     _ => IrExpr::Interpolate(tail),
                                 };
                                 if self.is_local(name) {
-                                    let m = self.ident_base(name);
-                                    let init = self.expr_any(&value);
+                                    // ONE write path: `write_str` owns the
+                                    // borrow-vs-owned decision (a `&str` read
+                                    // bound to an OWNED local materializes its
+                                    // `String` there, and the `let`/`let mut`
+                                    // comes from `local_init`).
+                                    let raw = self.expr_any(&value);
+                                    let stmt = self.write_str(&name.to_string(), &raw);
                                     self.mark_written(&name.to_string());
-                                    let kw = if self.local_mut.contains(name) {
-                                        "let mut"
-                                    } else {
-                                        "let"
-                                    };
-                                    self.local_init.remove(name);
-                                    self.emit(&format!("{kw} {m} = {init};"));
+                                    self.emit(&stmt);
                                 } else {
                                     let stmt =
                                         self.assign_stmt_for(&name.to_string(), &value);
@@ -24542,6 +24701,27 @@ impl Poison {
         }
     }
 
+    /// The inverse of [`Poison::category`], for a report key.
+    pub fn from_category(cat: &str) -> Option<Poison> {
+        const ALL: [Poison; 14] = [
+            Poison::Eval,
+            Poison::Source,
+            Poison::Trap,
+            Poison::Export,
+            Poison::Readonly,
+            Poison::PrintfV,
+            Poison::Unset,
+            Poison::ReadInto,
+            Poison::Nameref,
+            Poison::Indirect,
+            Poison::FunctionLocal,
+            Poison::BashC,
+            Poison::Subshell,
+            Poison::Nounset,
+        ];
+        ALL.into_iter().find(|p| p.category() == cat)
+    }
+
     /// Program-scoped entries refuse every name in the program; name-scoped
     /// ones refuse only the names they reach.
     pub fn is_program_scoped(self) -> bool {
@@ -25414,6 +25594,93 @@ fn loop_var_scan_arith(a: &ArithAst, var: &str, u: &mut LoopVarUse) {
     }
 }
 
+/// The names bound by a `local NAME=<value>` (or `declare` inside a
+/// function) whose DECLARATION is the first place the enclosing function
+/// mentions the name.
+///
+/// A `local` declaration is not an assignment statement, so [`use_scopes`]
+/// records it as a mention rather than a top-level write — but it IS the
+/// statement the `let` belongs on, and the emitter's `IrStmt::Declare` arm
+/// already skips a promoted name in the `__sh_local_guard` list and writes the
+/// binding through `write_num`/`write_str` (which emit `let` for a promoted
+/// local). This predicate is what makes such a name part of the safe slice.
+///
+/// Deliberately narrow: only a declaration WITH an initializer (`local x=…`),
+/// because `local x` alone creates no value for the `let` to bind and the
+/// binding would land at a later write, leaving a window where bash reads ""
+/// and Rust has no name. Arrays, flags (`-i`, `-n`) and multi-name forms keep
+/// the store: `local x=1 y=2` is two declarations, and each name is judged on
+/// its own.
+fn local_decl_binding(prog: &IrProgram, name: &str) -> bool {
+    // A mention is ANY appearance of the name in the statement's IR — a
+    // read, a write, a `local` declaration, a `getVar("name")` call, an
+    // interpolated part. The debug text is the whole-tree answer; the
+    // collectors miss shapes (`getVar`, an interpolation part) that this
+    // deliberately over-approximates. Every over-approximation here REFUSES
+    // promotion, which is the safe direction.
+    fn mentions(st: &IrStmt, name: &str) -> bool {
+        format!("{st:?}").contains(&format!("\"{name}\""))
+    }
+    fn declares(st: &IrStmt, name: &str) -> bool {
+        matches!(st, IrStmt::Declare { vars, init: Some(_), local: true }
+            if vars.iter().any(|d| d.name == name))
+    }
+    fn first_in_body(body: &[IrStmt], name: &str) -> bool {
+        for st in body {
+            if declares(st, name) {
+                return true;
+            }
+            if mentions(st, name) {
+                return false;
+            }
+        }
+        false
+    }
+    // A `for NAME in …` also binds the name. Its value comes from the
+    // iterated word (already a binding of its own), so a `local` ahead of it
+    // is not the statement that owns the `let`; leave that shape in the
+    // store rather than guess which of the two bindings is meant.
+    fn for_binds(stmts: &[IrStmt], name: &str) -> bool {
+        stmts.iter().any(|st| match st {
+            IrStmt::For { var, body, .. } => {
+                var == name || for_binds(body, name)
+            }
+            _ => false,
+        })
+    }
+    if for_binds(&prog.stmts, name) {
+        return false;
+    }
+    // ONE scope, or nothing: a name any OTHER top-level statement can see is
+    // a name bash resolves against the caller's frame (a callee reading a
+    // caller's `local`), which a `let` cannot express. `use_scopes` answers
+    // this too, but the declaration binding must be strictly narrower than
+    // "first mention", so it is checked here as well.
+    let mut owning: Option<&str> = None;
+    for st in &prog.stmts {
+        if let IrStmt::Function { name: f, body, .. } = st {
+            if first_in_body(body, name) {
+                owning = Some(f.as_str());
+                break;
+            }
+        }
+    }
+    let Some(owner) = owning else {
+        return false;
+    };
+    for st in &prog.stmts {
+        match st {
+            IrStmt::Function { name: g, .. } if g == owner => {}
+            _ => {
+                if mentions(st, name) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Pass-2 locals: scalar vars whose every mention sits in a single scope
 /// (main, or one user function) and none of whose mentions is PINNED.
 ///
@@ -25492,8 +25759,15 @@ fn compute_local_vars(
         // whose FIRST mention is a top-level write in the owning scope
         // (that is where the `let` lands) which is read at least once
         // (a never-read local would be dead-store dead weight).
+        // The BINDING POINT is either the first mention being a top-level
+        // write, or a `local NAME=<value>` whose declaration is the first
+        // place the function mentions the name: that declaration IS the
+        // statement the `let` occupies, which is why `local` in a function
+        // nothing can reach dynamically is part of the safe slice.
+        let declared_first = us.first().map(|u| u.write && u.top).unwrap_or(false);
+        let local_bound = !declared_first && local_decl_binding(prog, &name);
         if !declared.contains(&name)
-            || !us.first().map(|u| u.write && u.top).unwrap_or(false)
+            || !(declared_first || local_bound)
             || !us.iter().any(|u| !u.write)
             || is_special_var(&name)
             || arrays.contains(&name)
@@ -25502,8 +25776,10 @@ fn compute_local_vars(
         {
             continue;
         }
-        // a local is written more than once => needs `mut`
-        if us.iter().filter(|u| u.write).count() > 1 {
+        // a local is written more than once => needs `mut` (a `local`
+        // declaration with a value is itself the first write)
+        let writes = us.iter().filter(|u| u.write).count() + usize::from(local_bound);
+        if writes > 1 {
             need_mut.insert(name.clone());
         }
         // PINNED (closure body / separate process / asm): a `let` cannot
@@ -26961,6 +27237,50 @@ mod tests {
     }
 
     #[test]
+    fn promotion_decision_agrees_with_the_emission() {
+        // THE INVARIANT: `promotion_decision` is what a reader is told, and
+        // `promoted_names` is what the renderer binds — they can never
+        // disagree, over every shape the slice names.
+        let shapes = [
+            // plain top-level write (no function calls at all)
+            "n=1\necho \"$n\"\n",
+            // the `local`-declaration binding point inside a function
+            "f() { local acc=0; acc=$((acc + 1)); echo \"$acc\"; }\nf\n",
+            // a poison: `printf -v` writes the name as an argument word
+            "f() { local acc=0; printf -v acc '%d' 6; echo \"$acc\"; }\nf\n",
+            // a poison: indirect expansion refuses the whole program
+            "a=1\nb=a\necho \"${!b}\"\n",
+            // a name written in main AND in a function: bash dynamic scope
+            "x=1\nf() { x=2; }\nf\necho \"$x\"\n",
+        ];
+        for src in shapes {
+            let commands = Parser::new(src).parse().expect("parse");
+            let prog = crate::shir::ast_to_ir(&commands);
+            let names = promoted_names(&prog);
+            // every name the program mentions: the decision must agree with
+            // the emitted set for each of them, and a promoted name must be
+            // `Promoted` (its reason is the binding's, not a refusal's).
+            for name in ["n", "acc", "a", "b", "x"] {
+                let decided = promotion_decision(&prog, name).is_promoted();
+                let emitted = names.iter().any(|p| p == name);
+                assert_eq!(
+                    decided, emitted,
+                    "`{name}`: decision {decided} vs emission {emitted} in:\n{src}"
+                );
+            }
+            let out = shir_to_rust(&prog);
+            for name in &names {
+                assert!(
+                    !out.contains(&format!("__sh_v_s(\"{name}\")"))
+                        && !out.contains(&format!("__sh_v_i(\"{name}\")"))
+                        && !out.contains(&format!("__sh_v_set_s(\"{name}\"")),
+                    "promoted `{name}` still reaches the store:\n{out}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_literal_seed_binds_as_a_borrow_and_a_computed_seed_does_not() {
         // ONE literal assignment, never reassigned: the binding IS the
         // `&str` the literal already is, so there is no `.to_string()` at
@@ -28382,10 +28702,21 @@ mod tests {
     /// A parameter the body STORES stays owned — the caller must hand over
     /// a `String` (a `&str` here would not compile: the callee keeps it).
     #[test]
-    fn stored_params_stay_owned() {
+    fn a_string_param_moves_into_the_local_without_a_self_conversion() {
+        // §17: the parameter stays owned (a bare `&str` parameter would make a
+        // local that copies it a SECOND borrow, which a value-returning
+        // function cannot hand back), the local CONSUMES it (`let x = p0;`, so
+        // `needless_pass_by_value` has nothing to fire on), and the call site
+        // passes the owned word without `.into()` — `f(x.clone().into())` was
+        // `clippy::useless_conversion`, a hard `-D warnings` failure.
         let out = render("f() { local x=\"$1\"; echo \"$x\"; }\nf hi\n");
         assert!(out.contains("fn f(p0: String)"), "param not owned:\n{out}");
-        assert!(out.contains("\"hi\".to_string()"), "value not owned:\n{out}");
+        assert!(
+            out.contains("let x = p0;"),
+            "the local did not consume the parameter:\n{out}"
+        );
+        assert!(!out.contains("(p0).to_string()"), "a self-copy survived:\n{out}");
+        assert!(!out.contains(".clone().into()"), "a self-conversion survived:\n{out}");
     }
 
     /// Unanalysable bodies (an opaque `eval`, a positional rebind, an

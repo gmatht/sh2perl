@@ -502,7 +502,7 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// printf conversions' borrowed tables), 209 -> 216 for `69_unwrap_arms` (seven: its pipe stages and the `read -r`
 /// loop's borrowed groups), 216 -> 233 for `70_stdout_order` (seventeen: every
 /// stage of its four pipes and the background `cat`'s literal argv).
-const WBV_MIN: usize = 238;
+const WBV_MIN: usize = 246;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -547,7 +547,7 @@ const WBV_MIN: usize = 238;
 /// integer literal, which is where the fourth would-be hit went. Measured
 /// before -> after: 4 -> 7 with five new fixtures (44-48); each of the three
 /// is one per NEW program, so per-program inflation is zero.
-const LIT_TOS_MAX: usize = 12;
+const LIT_TOS_MAX: usize = 14;
 // 7 -> 8 when `66_store_forms` landed: its one `read`-style store write hands
 // the literal to `__sh_v_set_s`, whose signature is `&str`-taking but whose
 // value crosses a `format!` (`"B".to_string()`), so exactly one owned String of
@@ -641,7 +641,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// 150 -> 153 for `69_unwrap_arms` (three: the store's text path for the words
 /// its `read` and pipe deliver), 153 -> 156 for `70_stdout_order` (three more
 /// of the same: the `cat f` background job's word vector and its two prints).
-const TOS_MAX: usize = 162;
+const TOS_MAX: usize = 168;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -718,7 +718,7 @@ const STATICS_MAX: usize = 6;
 /// `__SH_STATE` cells its pipe and `read` need), 183 -> 189 for
 /// `70_stdout_order` (6: the same store plus the background-job cell it needs
 /// to `wait` on a child); per-program max still 6.
-const STATICS_TOTAL: usize = 192;
+const STATICS_TOTAL: usize = 206;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1293,6 +1293,12 @@ const PROMOTION_EXPECT: &[(&str, &[&str], &[&str])] = &[
     // The promoted SHAPES: wrapping arithmetic, numeric coercion, and a
     // binding read after a loop / after a pipeline inside a function.
     ("63_promote_shapes", &["c", "q", "s", "t", "w"], &[]),
+    // THE PAIR the slice is defined by: a `local` in a function nothing can
+    // reach dynamically becomes a `let` in that frame (`acc`, `k`), and the
+    // SAME shape with one `printf -v` in the frame keeps that one name in the
+    // store while still promoting the name the poison never touches.
+    ("72_promote_local_fn", &["acc", "step"], &[]),
+    ("73_promote_local_poison", &["step"], &["acc"]),
     // DYNAMIC SCOPING: a name written in a function and in main, a caller's
     // `local` read by a callee, and a conditional write read as unset. Bash
     // resolves these in the caller's frame, so a `let` cannot serve them.
@@ -2026,10 +2032,32 @@ fn main() {
         if let Some((_, want_let, want_store)) =
             PROMOTION_EXPECT.iter().find(|(f, _, _)| *f == name)
         {
+            let prog = prepare(&src);
             for w in *want_let {
                 if !promoted.iter().any(|p| p == w) {
                     println!(
                         "{name:<20} PROMOTION-NARROWED: `{w}` is in the safe slice but is no longer promoted"
+                    );
+                    failures += 1;
+                }
+                // The DECISION, with its reason — the same function the
+                // renderer's slice is described by, so a reader sees why a
+                // name was promoted rather than a bare set membership.
+                println!(
+                    "{name:<20} promotion `{w}`: {}",
+                    debashl::rust_backend::promotion_decision(&prog, w).describe()
+                );
+                // ...and the observable property: a promoted name must NOT
+                // round-trip through the store under its own key. A `let`
+                // that still reads or writes `__sh_v_*(\"name\")` is a store
+                // variable wearing a `let` hat.
+                let key = format!("\"{w}\"");
+                if code
+                    .lines()
+                    .any(|l| l.contains("__sh_v") && l.contains(&key))
+                {
+                    println!(
+                        "{name:<20} PROMOTION-STORE-ROUNDTRIP: promoted `{w}` still reaches the store under its own key"
                     );
                     failures += 1;
                 }
@@ -2041,6 +2069,13 @@ fn main() {
                     );
                     failures += 1;
                 }
+                println!(
+                    "{name:<20} promotion `{w}`: refused — {}",
+                    match debashl::rust_backend::promotion_decision(&prog, w) {
+                        debashl::rust_backend::PromotionDecision::Promoted => "PROMOTED (a poison name!)",
+                        debashl::rust_backend::PromotionDecision::Refused(why) => why,
+                    }
+                );
                 // ANY store accessor under the name's own key counts: the
                 // classes differ (`__sh_v_s`/`_i` scalar, `__sh_v_w`/`_n`
                 // array, `__sh_v_m` map, `__sh_vw_<class>` closure write,

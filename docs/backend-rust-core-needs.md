@@ -819,7 +819,20 @@ fn label(p0: String) { … }           // needless_pass_by_value: never consumed
 `clippy` rejects both, so any generated program whose function takes a string
 argument fails the `-D warnings` build — i.e. this is a hard failure, not just
 an idiom. It surfaced while building `71_idiom_census` (the metric named both
-findings by fixture and line); the fixture now stays out of that shape and the
-defect is recorded here rather than fixed in the idiom-metric item, because the
-fix is in function-parameter lowering (a `&str` parameter or a move), which is
-the promotion slice's territory.
+findings by fixture and line) and is FIXED by the promotion slice:
+
+* the call site no longer converts a word to its own type — `owned_word` drops
+  the `.into()` a rendered word already carries, so the argument is the owned
+  `String` itself (`label(out)`), not `label(out.clone().into())`;
+* a `local tag="$1"` COPIES the positional into a local, and that copy now
+  moves the owned parameter (`let tag = p0;`) instead of re-stringifying it
+  (`let tag = (p0).to_string()`), which is what the `needless_pass_by_value`
+  finding was about — the parameter is consumed by the binding.
+
+`74_param_str` is the fixture (both lint families at zero on it). One shape is
+still owned by the parameter and not yet clean: an UNQUOTED `local tag=$1`
+renders the copy as a `String` materialization, so the parameter is only read
+and `clippy::needless_pass_by_value` can still fire there. Moving the parameter
+in that case needs proof that no later `$1` read in the body would then be a
+use-after-move — a decision for the slice that owns positional lowering, so it
+is recorded rather than guessed.

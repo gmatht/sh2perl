@@ -50,6 +50,38 @@ The three "detected, not refusing" rows are reported so they cannot silently
 disappear, but the test table pins them with that classification and the reason
 above; `export` is what actually reaches a child process, and it refuses.
 
+## Where the `let` lands: the binding point
+
+The slice promotes a name only when the statement that owns its `let` is
+provable, and there are exactly two such statements:
+
+* **the first mention is a top-level write** (`n=1` at the top of the scope), or
+* **a `local NAME=<value>` whose declaration is the first place the owning
+  function mentions the name** (`local acc=0`). `local_decl_binding` decides
+  that second shape, and it is deliberately narrow:
+
+  - the declaration must carry a VALUE. `local x` alone creates nothing for a
+    `let` to bind, so the binding would land at a later write with a window in
+    which bash reads `""` and Rust has no name — the store keeps it;
+  - every mention must be inside the declaring function. A callee reading a
+    caller's `local` is bash's dynamic scoping (`64_promote_dynamic_scope`'s
+    `inner`), which no `let` can express;
+  - a name a `for … in` also binds keeps the store: the loop already has a
+    binding of its own, and choosing between the two is a guess.
+
+`IrStmt::Declare` in the emitter then does the rest without a special case: the
+name is filtered out of the `__sh_local_guard` list (a `let` is function-scoped,
+so there is nothing to restore) and the write goes through `write_num`/
+`write_str`, which emit the `let` at that statement. A promoted name is also
+excluded from the `maybe_unset` store-read path in `getvar_str`: a promoted
+binding is created at its declaration, so the "read before it is set" window
+the store view exists for cannot happen.
+
+`72_promote_local_fn` / `73_promote_local_poison` are the pair that proves it:
+both declare `local acc=0` and `local step=1` in a function, and in the second
+one `printf -v acc` refuses `acc` alone (reason: "printf -v writes the name as
+an argument word") while `step` is still promoted.
+
 ## Reads before a write, and one whole-program refusal
 
 A name whose first mention is not a top-level write may be READ while still
