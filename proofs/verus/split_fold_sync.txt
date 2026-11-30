@@ -1,0 +1,42 @@
+# verus-sync-coverage manifest: split_fold
+# RE-PINNED 2026-11-30: source re-baselined to live src/shir_passes/split_fold.rs
+# (clean worktree == committed HEAD blob today); sibling proof
+# proofs/verus/split_fold.rs still Verus 0.2026.10.18.7d82994 41 verified, 0 errors.
+# source sha: split_fold=3003f81a3a4fe55540e0f0fd1b8a45529e12085d95add483654b75508d528de8  proof sha: 4ac8f758edfb  
+
+[pins]
+pin pin_int_var_read_folds -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_unknown_var_kept -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_whitespace_literal_kept -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_spaceless_literal_folds -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_nospace_var_kept -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_empty_literal_kept -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_nonempty_part_folds -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_custom_ifs_gate -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_nested_and_bodies -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_element_carveout_keeps -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_funnel_shapes -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+
+[guards]
+guard split_fold trivial split fold: PRESENT
+guard split_fold custom-IFS gate: PRESENT
+
+[counts]
+proof-fns: 30
+pins: 11
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — re-run verus to measure that.
+
+[exec]
+# no MAPPED rows: this manifest's pins are obligations, not test mirrors.
+exec pin_int_var_read_folds: UNMIRRORED (not executed)
+exec pin_unknown_var_kept: UNMIRRORED (not executed)
+exec pin_whitespace_literal_kept: UNMIRRORED (not executed)
+exec pin_spaceless_literal_folds: UNMIRRORED (not executed)
+exec pin_nospace_var_kept: UNMIRRORED (not executed)
+exec pin_empty_literal_kept: UNMIRRORED (not executed)
+exec pin_nonempty_part_folds: UNMIRRORED (not executed)
+exec pin_custom_ifs_gate: UNMIRRORED (not executed)
+exec pin_nested_and_bodies: UNMIRRORED (not executed)
+exec pin_element_carveout_keeps: UNMIRRORED (not executed)
+exec pin_funnel_shapes: UNMIRRORED (not executed)
