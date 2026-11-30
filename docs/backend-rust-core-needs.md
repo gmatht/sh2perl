@@ -865,11 +865,22 @@ echo after
 
 bash writes `…: 1 / 0: division by 0 (error token is "0")` to stderr, abandons
 THAT command (so no `div=` line appears), continues with `after`, and exits 0.
-The emitted program prints `div=0` and no message. The `__SH_ARITH_ERR` arm that
-nulls an expansion on a div/mod-by-zero error reaches the bare-`$(( ))` and
-assignment shapes but not this one, so the error is swallowed into a `0`.
+The emitted program prints `div=0` and no message, and leaves `$?` at 0.
+
+Measured, the substitution is not one arm but THREE consumers of the single
+`__SH_ARITH_ERR` bit: number formatting (`echo "div={}"`) ignores the flag and
+prints the raw 0; the string boundary swaps it and substitutes `String::new()`
+(a blank argument where bash prints nothing); the assignment path maps it to
+`0`. Because the flag is global, an unconsumed one also blanks the NEXT
+string-boundary expansion in an unrelated command, which is a second, quieter
+divergence. `ZERO.md` at the root of this worktree documents the whole thing —
+bash's `DISCARD`-the-top-level-command semantics, the emitted code for each
+shape, why a value-returning helper cannot express an abort, and the four
+pieces that would close it.
+
 Recorded rather than fixed: the overflow fixture covers every wrap shape and
-deliberately leaves div-by-zero out (`67_arith_overflow` says so in place).
+deliberately leaves div-by-zero out (`67_arith_overflow` says so in place), and
+`src/fuzz_net.rs`'s `KNOWN_GAPS` holds an asserted entry for it.
 
 ## 14. BUG: `${#x}` and `$#` contribute 0 inside arithmetic
 
