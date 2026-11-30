@@ -41,6 +41,12 @@ jobs:
           set -o pipefail
           cargo test 2>&1 | tee cargo_test_output.txt || true
 
+      - name: Run differential harness (bash vs emitted Perl)
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          bash tests/bash-parity.sh --all 2>&1 | tee differential_parity_output.txt
+
       - name: Check the Verus proof manifests
         # proofs/verus/*_sync.txt is EVIDENCE: each manifest claims its proof
         # models a given source, that its pins exist, and that its `exec` rows
