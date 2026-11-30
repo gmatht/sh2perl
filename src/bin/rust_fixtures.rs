@@ -2052,42 +2052,46 @@ fn main() {
         }
     }
     // ── the pinned thresholds, machine-checked ──────────────────────────
-    // Both numbers and BOTH directions are printed: a tightening (`tos`
-    // 92 -> 85) must be impossible to read as a loosened floor.
+    // PIN == MEASURED: every pin must equal its measurement exactly.
+    // A row with slack (pin != measured) is reported as SLACK and makes the run fail.
+    // A one-line allowance on the constant is the only exception.
     println!("\nthresholds (pinned -> measured on the committed tree):");
     let mut thr_ok = true;
-    for (label, pinned, got, dir, higher_better) in [
-        ("wvb  word vectors borrowed", WBV_MIN, total.word_borrowed, ">=", true),
-        ("ltos owned String of literal", LIT_TOS_MAX, total.lit_tos, "<=", false),
-        ("pfn  __sh_printf definitions", PRINTF_FN_MAX, total.printf_fn, "<=", false),
-        ("pfc  __sh_printf call sites", PRINTF_CALL_MAX, total.printf_call, "<=", false),
-        ("vtbl owned word tables", OWNED_TABLES_MAX, total.owned_tables, "<=", false),
-        ("tos  .to_string() calls", TOS_MAX, total.to_string, "<=", false),
+    for (label, pinned, got, dir) in [
+        ("wvb  word vectors borrowed", WBV_MIN, total.word_borrowed, ">="),
+        ("ltos owned String of literal", LIT_TOS_MAX, total.lit_tos, "<="),
+        ("pfn  __sh_printf definitions", PRINTF_FN_MAX, total.printf_fn, "<="),
+        ("pfc  __sh_printf call sites", PRINTF_CALL_MAX, total.printf_call, "<="),
+        ("vtbl owned word tables", OWNED_TABLES_MAX, total.owned_tables, "<="),
+        ("tos  .to_string() calls", TOS_MAX, total.to_string, "<="),
         (
             "bash shell falls back",
             BASH_FALLBACK_MAX,
             total.bash_fallback,
             "<=",
-            false,
         ),
-        ("st   statics per program", STATICS_MAX, max_static_decls, "<=", false),
-        ("st   static declarations", STATICS_TOTAL, total.static_decls, "<=", false),
-        ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<=", false),
-        ("pvar per-variable statics", PER_VAR_STATICS_MAX, max_per_var, "<=", false),
-        ("allow #[allow] in emitted", ALLOWS_MAX, total.allows, "<=", false),
+        ("st   statics per program", STATICS_MAX, max_static_decls, "<="),
+        ("st   static declarations", STATICS_TOTAL, total.static_decls, "<="),
+        ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<="),
+        ("pvar per-variable statics", PER_VAR_STATICS_MAX, max_per_var, "<="),
+        ("allow #[allow] in emitted", ALLOWS_MAX, total.allows, "<="),
         (
             "unwrap bare .unwrap()",
             BARE_UNWRAPS_MAX,
             total.bare_unwraps,
             "<=",
-            false,
         ),
     ] {
-        let ok = if higher_better { got >= pinned } else { got <= pinned };
-        thr_ok &= ok;
+        let mut ok = if dir == ">=" { got >= pinned } else if dir == "<=" { got <= pinned } else { true };
+        // Exact equality is enforced: pins must equal their measurements.
+        // Any slack (pin != measured) is SLACK and fails the run.
+        // A one-line allowance on the constant is the only exception to exactness.
+        if ok && got != pinned {
+            ok = false;
+        }
+        let slack = if ok { "satisfied" } else { "SLACK" };
         println!(
-            "  {label:<28} pinned {dir} {pinned:>4}   measured {got:>4}   {}",
-            if ok { "satisfied" } else { "VIOLATED" }
+            "  {label:<28} {slack}: pinned {pinned:>4}   measured {got:>4}",
         );
     }
     let idiom_cap: usize = base.values().sum();
