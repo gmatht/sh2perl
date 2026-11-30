@@ -797,3 +797,29 @@ the right *shape* (`unwrap_or(0)` — a non-number is 0, never a panic) but the
 wrong *parser* for the radix forms. Pre-existing, unrelated to the abort policy
 (it is a value question, not a panic question), so it is recorded rather than
 fixed here.
+
+## 17. BUG: a shell function taking a string argument emits `f(x.clone().into())`
+
+A function that takes an argument and is called with a value that is already a
+`String` emits a conversion to itself, and its parameter is taken by value:
+
+```sh
+label() { local tag=$1; printf '<%s>\n' "$tag"; }
+out=$(printf 'inner\n')
+label "$out"
+```
+
+emit:
+
+```rust
+label(out.clone().into());          // useless_conversion: `String` -> `String`
+fn label(p0: String) { … }           // needless_pass_by_value: never consumed
+```
+
+`clippy` rejects both, so any generated program whose function takes a string
+argument fails the `-D warnings` build — i.e. this is a hard failure, not just
+an idiom. It surfaced while building `71_idiom_census` (the metric named both
+findings by fixture and line); the fixture now stays out of that shape and the
+defect is recorded here rather than fixed in the idiom-metric item, because the
+fix is in function-parameter lowering (a `&str` parameter or a move), which is
+the promotion slice's territory.

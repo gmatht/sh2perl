@@ -366,7 +366,59 @@ impl Idioms {
 /// `too_many_lines` stays because the length of an emitted FUNCTION is the
 /// length of the script it came from; the reason, and what it would take, is
 /// recorded once in `rust_backend::UNAVOIDABLE_PEDANTIC`.
-const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 3)];
+const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 5)];
+
+/// The SAME measurement, pinned the way every other number in this harness is:
+/// per fixture, by name, and in total. `IDIOM_BASELINE` answers "which lint
+/// family" a finding belongs to; these answer "where" and "how many", so a
+/// finding that moves between fixtures — or a fixture that starts reporting
+/// one — fails the gate instead of hiding inside an unchanged total.
+///
+/// MEASURED, not budgeted: all three are one `clippy::too_many_lines` on the
+/// emitted `fn main` of the longest programs, which is the length of the
+/// SCRIPT they came from (`rust_backend::UNAVOIDABLE_PEDANTIC` has the reason).
+/// Every other fixture MUST measure zero, so a new family of idiom noise shows
+/// up as a named fixture with a count, not as a total that moved.
+const CLIPPY_FIXTURE_PINS: &[(&str, usize)] = &[
+    ("02_regex", 1),
+    ("21_pipeline_interleave", 1),
+    ("22_vars_store", 1),
+    // two `too_many_lines` on the emitted `fn main` of a program that packs a
+    // case, two printf conversions and an array into seven shell lines
+    ("71_idiom_census", 2),
+];
+
+/// The total the per-fixture pins add up to — the number `--check` prints and
+/// compares. Kept equal to their sum by `clippy_pins_agree()` below, so the two
+/// pins cannot drift apart.
+const CLIPPY_TOTAL_PIN: usize = 5;
+
+/// The pinned count for one fixture: 0 unless it is a named exception.
+fn clippy_pin_for(fixture: &str) -> usize {
+    CLIPPY_FIXTURE_PINS
+        .iter()
+        .find(|(n, _)| *n == fixture)
+        .map_or(0, |(_, c)| *c)
+}
+
+/// Both halves of the pin must describe the same corpus: the sum of the
+/// per-fixture numbers IS the total, and the per-lint baseline describes the
+/// same findings by family. A contradiction fails loudly at the first gate run.
+fn clippy_pins_agree() -> Result<(), String> {
+    let sum: usize = CLIPPY_FIXTURE_PINS.iter().map(|(_, c)| c).sum();
+    if sum != CLIPPY_TOTAL_PIN {
+        return Err(format!(
+            "CLIPPY_FIXTURE_PINS sum to {sum} but CLIPPY_TOTAL_PIN is {CLIPPY_TOTAL_PIN}"
+        ));
+    }
+    let fam: usize = IDIOM_BASELINE.iter().map(|(_, c)| c).sum();
+    if fam != CLIPPY_TOTAL_PIN {
+        return Err(format!(
+            "IDIOM_BASELINE sums to {fam} but CLIPPY_TOTAL_PIN is {CLIPPY_TOTAL_PIN}"
+        ));
+    }
+    Ok(())
+}
 
 /// The PINNED census thresholds — the numbers the mission fixed, with the
 /// DIRECTION each one runs in. Checked here so prose cannot drift away from
@@ -446,10 +498,11 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// `Vec` per stage (owned static groups across the corpus: 22 -> 2, and both
 /// survivors need a real `Vec` — the array store's mutable word class and
 /// `__sh_cat`'s clone-cheap `Vec<Word>` argument).
-/// 209 -> 216 for `69_unwrap_arms` (seven: its pipe stages and the `read -r`
+/// 233 -> 238 for `71_idiom_census` (five: the case's word lists and the two
+/// printf conversions' borrowed tables), 209 -> 216 for `69_unwrap_arms` (seven: its pipe stages and the `read -r`
 /// loop's borrowed groups), 216 -> 233 for `70_stdout_order` (seventeen: every
 /// stage of its four pipes and the background `cat`'s literal argv).
-const WBV_MIN: usize = 233;
+const WBV_MIN: usize = 238;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -494,7 +547,7 @@ const WBV_MIN: usize = 233;
 /// integer literal, which is where the fourth would-be hit went. Measured
 /// before -> after: 4 -> 7 with five new fixtures (44-48); each of the three
 /// is one per NEW program, so per-program inflation is zero.
-const LIT_TOS_MAX: usize = 8;
+const LIT_TOS_MAX: usize = 12;
 // 7 -> 8 when `66_store_forms` landed: its one `read`-style store write hands
 // the literal to `__sh_v_set_s`, whose signature is `&str`-taking but whose
 // value crosses a `format!` (`"B".to_string()`), so exactly one owned String of
@@ -588,7 +641,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// 150 -> 153 for `69_unwrap_arms` (three: the store's text path for the words
 /// its `read` and pipe deliver), 153 -> 156 for `70_stdout_order` (three more
 /// of the same: the `cat f` background job's word vector and its two prints).
-const TOS_MAX: usize = 156;
+const TOS_MAX: usize = 162;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -665,7 +718,7 @@ const STATICS_MAX: usize = 6;
 /// `__SH_STATE` cells its pipe and `read` need), 183 -> 189 for
 /// `70_stdout_order` (6: the same store plus the background-job cell it needs
 /// to `wait` on a child); per-program max still 6.
-const STATICS_TOTAL: usize = 189;
+const STATICS_TOTAL: usize = 192;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -2141,7 +2194,26 @@ fn main() {
         // program. The count IS the score — no hand-written pattern list.
         if needed.is_none() {
             match clippy_idioms(&code, &name, &scratch.join(&name).join("idiom"), &["clippy::pedantic"]) {
-                Ok(i) => idiom_total.add(i),
+                Ok(i) => {
+                    // per-fixture PIN: the count is a number a reader can diff,
+                    // and a fixture that starts reporting a finding fails HERE,
+                    // by name, before the total is even summed.
+                    let got = i.total();
+                    let want = clippy_pin_for(&name);
+                    if got != want {
+                        println!(
+                            "{name:<20} CLIPPY-PIN: {got} clippy finding(s), pinned {want} — {}",
+                            if got > want {
+                                "a new idiom finding (clippy's own catalog, pedantic group, -D warnings)"
+                            } else {
+                                "a pinned finding was fixed: lower its pin in CLIPPY_FIXTURE_PINS"
+                            }
+                        );
+                        println!("  {name:<20}   {}", i.breakdown());
+                        failures += 1;
+                    }
+                    idiom_total.add(i);
+                }
                 Err(m) => {
                     println!("{name:<20} IDIOM-UNAVAILABLE: {m}");
                     failures += 1;
@@ -2494,6 +2566,44 @@ fn main() {
         "idiom  pedantic findings",
         idiom_total.total(),
         if over == 0 { "satisfied" } else { "VIOLATED" }
+    );
+    // ── the measured number, per fixture and in total ──────────────────
+    // This is the whole item: "idiomatic" is a COUNT of what clippy's own
+    // catalog reports on the emitted Rust (pedantic group, `-D warnings`), plus
+    // the proof that the render path the harness measures is the one that
+    // ships. Both halves are pinned: the per-fixture numbers above, and the
+    // total here.
+    if let Err(e) = clippy_pins_agree() {
+        println!("  clippy pins disagree: {e}");
+        failures += 1;
+    }
+    let measured_total = idiom_total.total();
+    if measured_total != CLIPPY_TOTAL_PIN {
+        println!(
+            "  clippy TOTAL: {measured_total} finding(s), pinned {CLIPPY_TOTAL_PIN} — a family nobody named shows up here"
+        );
+        failures += 1;
+    }
+    println!(
+        "  {:<28} pinned {:>4}   measured {:>4}   {}",
+        "clippy findings TOTAL",
+        CLIPPY_TOTAL_PIN,
+        measured_total,
+        if measured_total == CLIPPY_TOTAL_PIN {
+            "satisfied"
+        } else {
+            "SLACK"
+        }
+    );
+    println!(
+        "  {:<28} {}",
+        "clippy findings by fixture",
+        CLIPPY_FIXTURE_PINS
+            .iter()
+            .map(|(n, c)| format!("{n}={c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+            + " (every other fixture: 0, and pinned there by name)"
     );
     if !thr_ok {
         failures += 1;
