@@ -178,7 +178,7 @@ const PRELUDE: &str = "a=0\nb=\"seed\"\nc=3\nd=\"w\"\nsp=\"x y\"\n";
 /// argument, and formats only known at run time — so the specialized and the
 /// fallback path are both exercised constantly.
 fn printf_stmt(rng: &mut Rng) -> String {
-    let (fmt, args): (&str, &[&str]) = match rng.below(16) {
+    let (fmt, args): (&str, &[&str]) = match rng.below(19) {
         0 => ("%s\\n", &["$b"]),
         1 => ("%s %s\\n", &["$b", "$d"]),
         2 => ("[%s]", &["$a"]),
@@ -194,7 +194,15 @@ fn printf_stmt(rng: &mut Rng) -> String {
         12 => ("%s\\n", &["$b", "$d"]),
         13 => ("plain\\n", &["$b"]),
         14 => ("%s\\n%s\\n", &["$a", "$b"]),
-        _ => ("{}%s{}\\n", &["$sp"]),
+        15 => ("{}%s{}\\n", &["$sp"]),
+        // LITERAL formats with a FIELD SPEC: width+precision+flags are baked
+        // into `__sh_printf_conv` at render time, so these run the specialized
+        // path. A regression that routed a literal format back through the
+        // interpreter would diverge here (and the fixture gate's
+        // PRINTF-INTERPRETER-SHIPPED check catches it in the hand-written corpus).
+        16 => ("%05d|%5.2s\\n", &["$a", "$b"]),
+        17 => ("%-6d|%#08x|%X|%u\\n", &["$c", "$c", "$c", "$a"]),
+        _ => ("%.3d|%4c|%-6b\\n", &["$a", "$b", "$d"]),
     };
     if args.is_empty() {
         return format!("printf '{fmt}'\n");

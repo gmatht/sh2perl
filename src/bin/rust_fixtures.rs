@@ -428,7 +428,11 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// count is a deterministic function of the committed sources: there is no
 /// run-to-run or machine-to-machine variation to leave slack for, so any drop
 /// is a real loss of the borrowed form and must be explained, not absorbed.
-const WBV_MIN: usize = 165;
+/// 165 -> 176 when `62_printf_literal_fields` joined: the fixture's nine
+/// literal-format printf sites each emit a borrowed word list (`&[&[…]]`), and
+/// its `__sh_printf_conv` calls take `&str` — eleven new borrowed sites for one
+/// new program, per-program average unchanged.
+const WBV_MIN: usize = 176;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -554,7 +558,13 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// (`57_printf_v`), but the pin was set before that fix and kept the old
 /// number. It follows the measurement down: the count is deterministic over
 /// the committed corpus, so no slack is justified.
-const TOS_MAX: usize = 125;
+/// 125 -> 130 when `62_printf_literal_fields` joined: the program is the first
+/// to ship `__sh_printf_conv` (two `.to_string()` calls in its body: the
+/// integer digits and `%u`), and its `read -r`/`%#08x` line adds the store's
+/// string path plus the capture text. No printf CALL SITE gained one — every
+/// literal format is still folded to `format!` or a baked conv call — so the
+/// rise is the helper body and the one dynamic read, not new call-site waste.
+const TOS_MAX: usize = 130;
 
 /// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
 /// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
@@ -609,7 +619,13 @@ const STATICS_MAX: usize = 6;
 /// (`56_pipestatus` 4, `61_fd_file_truncate` 4); 58/59/60 need none. Per
 /// program the maximum did NOT move (still 6), which is the check that this
 /// is corpus growth rather than a new per-program fan-out.
-const STATICS_TOTAL: usize = 154;
+///
+/// 154 -> 159 when `62_printf_literal_fields` joined: the program carries the
+/// redirect sink (`__SH_OUTFILE_TL`), the fine-grained `__SHV_*` cells its
+/// values live in, the arithmetic-word flag the `%d`/`%u` parse needs, and the
+/// merged `__SH_STATE` — five statics for one program, and the per-program pin
+/// did NOT move (still 6), so this is corpus growth, not a per-program fan-out.
+const STATICS_TOTAL: usize = 159;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -2093,6 +2109,9 @@ fn main() {
         // A one-line allowance on the constant is the only exception to exactness.
         if ok && got != pinned {
             ok = false;
+        }
+        if !ok {
+            thr_ok = false;
         }
         let slack = if ok { "satisfied" } else { "SLACK" };
         println!(

@@ -2924,9 +2924,9 @@ fn printf_unescape(fmt: &str) -> Option<String> {
 enum PrintfFallback {
     /// not a Rust string literal — the format is built at run time
     NotLiteral,
-    /// a conversion the specializer does not model exactly (`%u`, `%o`,
-    /// `%x`/`%X`, `%q`, the float conversions, `*` width, an unknown
-    /// directive). `%s`, `%d`/`%i`, `%c`, `%b` and bash's whole field spec
+    /// a conversion the specializer does not model exactly (`%q`, the float
+    /// conversions, `*` width, an unknown directive). `%s`, `%d`/`%i`,
+    /// `%u`/`%o`/`%x`/`%X`, `%c`, `%b` and bash's whole field spec
     /// (`%[flags][width][.precision]`) ARE modelled; arity is not a refusal
     /// (bash repeats the format for extra arguments and pads the last pass).
     Unsupported,
@@ -3023,7 +3023,12 @@ fn classify_printf_format(fmt: &str) -> Result<PrintfPlan, PrintfFallback> {
             // `.` with no digits is a precision of 0, exactly like bash
             prec = Some(pd.parse::<usize>().unwrap_or(0));
         }
-        if !matches!(conv, 's' | 'd' | 'i' | 'c' | 'b') {
+        // The integer conversions `%u`/`%o`/`%x`/`%X` are modelled by the
+        // SAME per-conversion function the interpreter calls, with the spec
+        // baked in, so a literal format using them never needs the
+        // interpreter: `printf '%#08x\n' "$n"` emits a `__sh_printf_conv('
+        // x', "#0", 8, -1, …)` call instead.
+        if !matches!(conv, 's' | 'd' | 'i' | 'c' | 'b' | 'u' | 'o' | 'x' | 'X') {
             return Err(PrintfFallback::Unsupported);
         }
         if !lit.is_empty() {
@@ -3045,9 +3050,9 @@ fn classify_printf_format(fmt: &str) -> Result<PrintfPlan, PrintfFallback> {
 }
 
 /// Constant-argument specialization: `__sh_printf("<literal fmt>", &[…])`
-/// whose format needs nothing but text, `%s`, `%d`/`%i` and `%%` becomes a
-/// `format!` at the call site — or a plain string literal when the
-/// arguments are literals too.
+/// whose format needs nothing but text, `%s`, `%d`/`%i`, `%u`/`%o`/`%x`/`%X`,
+/// `%c`, `%b` and `%%` becomes a `format!` at the call site — or a plain
+/// string literal when the arguments are literals too.
 ///
 /// That is what retires the ~260-line `__sh_printf` interpreter: a program
 /// that only ever formats a literal template (`printf '%s\n' "$x"`) never
@@ -3237,7 +3242,13 @@ fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
     // The field rules apply to the VALUE, so unescape it first — a `%c` over
     // the source text would print a quote.
     let value = printf_str_lit(arg)?;
-    let pad_to = |body: String, sign: &str| -> String {
+    // `zero_ok` is the `0` flag's own rule, exactly as `__sh_printf_conv`
+    // applies it at run time: the flag is IGNORED for `%s`/`%c`/`%b` (bash's
+    // own conversions only pad numbers with zeros) and IGNORED for an integer
+    // conversion once a precision is given (`%08.3d` of 42 is `     042`, not
+    // `00000042`). The fold and the run-time helper must agree or a literal
+    // argument would print different bytes from a dynamic one.
+    let pad_to = |body: String, sign: &str, zero_ok: bool| -> String {
         let Some(w) = c.width else {
             // no width: the sign still belongs to the value (`%.3d` of -7 is
             // `-007`, not `007`)
@@ -3252,7 +3263,7 @@ fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
         let fill = w - len;
         if c.flags.contains('-') {
             format!("{sign}{body}{}", " ".repeat(fill))
-        } else if c.flags.contains('0') {
+        } else if zero_ok && c.flags.contains('0') {
             // zeros go AFTER the sign, exactly as bash pads `-42` to `-0042`
             format!("{sign}{}{body}", "0".repeat(fill))
         } else {
@@ -3266,11 +3277,12 @@ fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
                 Some(p) => value.chars().take(p).collect(),
                 None => value.clone(),
             };
-            Some(pad_to(s, ""))
+            Some(pad_to(s, "", false))
         }
         'c' => Some(pad_to(
             value.chars().next().map(String::from).unwrap_or_default(),
             "",
+            false,
         )),
         'b' => {
             // `%b` re-processes the VALUE's backslashes, then precision
@@ -3286,7 +3298,7 @@ fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
             if let Some(p) = c.prec {
                 s = s.chars().take(p).collect();
             }
-            Some(pad_to(s, ""))
+            Some(pad_to(s, "", false))
         }
         'd' | 'i' => {
             let t = value.trim();
@@ -3314,7 +3326,7 @@ fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
             } else {
                 ""
             };
-            Some(pad_to(body, sign))
+            Some(pad_to(body, sign, c.prec.is_none()))
         }
         _ => None,
     }
@@ -4358,6 +4370,13 @@ fn inline_format_args(text: &str) -> String {
 }
 
 /// Drop the literal `false` `esc` argument from `__sh_print_words` calls.
+///
+/// SETTLED, not carried: `07_redirect` is the fixture that pins this. Its
+/// `echo` never used `-e`, so the renderer picks the two-argument
+/// `print_words_noesc` helper and the calls lose the argument entirely — the
+/// emitted program has no `esc` parameter to pass a dead `false` into, and no
+/// `__sh_echo_esc` dependency to keep alive. A program that DOES use `-e`
+/// keeps the three-argument helper, whose `esc` is a live flag.
 ///
 /// Only used when the program contains no `echo -e`, i.e. when the renderer
 /// chose the two-argument `print_words_noesc` helper — a function that would
@@ -26959,6 +26978,29 @@ mod tests {
         assert_eq!(drop_constant_nl_arg(t), t);
     }
 
+    /// The render-time fold of a LITERAL argument must apply the `0` flag's
+    /// own rules exactly as the run-time `__sh_printf_conv` does: a precision
+    /// disables zero fill for integers, and strings/characters never use it.
+    /// A divergence here prints different bytes for a literal argument than
+    /// for the same value read from a variable.
+    #[test]
+    fn literal_field_fold_applies_the_zero_flag_rules() {
+        fn folded(fmt: &str, arg: &str) -> String {
+            let plan = classify_printf_format(fmt).unwrap();
+            match plan.segs.first().unwrap() {
+                PrintfSeg::Padded(c) => bash_printf_field(c, arg).unwrap(),
+                other => panic!("{fmt}: expected a Padded segment, got {other:?}"),
+            }
+        }
+        // `%08.3d` of 42: bash prints `     042` (precision beats the `0` flag)
+        assert_eq!(folded("%08.3d", "\"42\""), "     042");
+        // `%05d` of 42 with no precision: the flag DOES fill with zeros
+        assert_eq!(folded("%05d", "\"42\""), "00042");
+        // `%05s` / `%05c`: the `0` flag is ignored for non-numeric conversions
+        assert_eq!(folded("%05s", "\"ab\""), "   ab");
+        assert_eq!(folded("%05c", "\"ab\""), "    a");
+    }
+
     #[test]
     fn printf_classification_names_the_fallback() {
         let plan = classify_printf_format("a%s\n").unwrap();
@@ -26993,7 +27035,27 @@ mod tests {
                 PrintfSeg::Int,
             ]
         );
-        assert_eq!(classify_printf_format("%u"), Err(PrintfFallback::Unsupported));
+        // `%u`/`%o`/`%x`/`%X` ARE modelled: the interpreter's own
+        // per-conversion function renders them with the spec baked in, so a
+        // literal format never ships the interpreter for them
+        assert_eq!(
+            classify_printf_format("%u").unwrap().segs,
+            vec![PrintfSeg::Padded(PrintfConv {
+                conv: 'u',
+                flags: String::new(),
+                width: None,
+                prec: None,
+            })]
+        );
+        assert_eq!(
+            classify_printf_format("%#08X").unwrap().segs,
+            vec![PrintfSeg::Padded(PrintfConv {
+                conv: 'X',
+                flags: "#0".to_string(),
+                width: Some(8),
+                prec: None,
+            })]
+        );
         // conversions this pass does not model keep the interpreter
         assert_eq!(classify_printf_format("%f"), Err(PrintfFallback::Unsupported));
         assert_eq!(classify_printf_format("%q"), Err(PrintfFallback::Unsupported));
