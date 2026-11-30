@@ -149,22 +149,36 @@ Until all four exist, `x=$((a / b)) || die` in a translated script reports
 success where bash reports failure, which is the part of this divergence with a
 real consequence for users.
 
-## 6. Two incidental findings made while measuring this
+## 6. Two gate holes the measurement exposed — both now closed
 
-Both are gate holes of the same family (the idiom gate can only see the shapes a
-fixture emits), and neither is about division:
+Both were found by the same `--only` probe that measured the transcripts
+above, and both were holes because no fixture emitted the shape: the idiom
+gate lints the emitted code of the fixtures, so a shape no fixture produces is
+never linted.
 
-- **`(( 1 + 1 ))` does not compile.** It emits
-  `let _ = { let __v = (__sh_add(1, 1)); __SH_RC.store(…); __v };`, and clippy's
-  `unused_parens` (promoted to an error by `-D warnings`) rejects the
-  parenthesised single call: `error: unnecessary parentheses around assigned
-  value … FAIL debug rustc`. Any arithmetic command whose value is one helper
-  call hits it; no fixture covers that shape.
-- **`printf '%s\n' "p=$((2 + 2))"` fails clippy.** It emits
-  `format!("{}\n", format!("p={}", …))` → `clippy::format_in_format_args`,
-  reported as `CLIPPY … pinned 0` for that fixture. Behaviour is correct
-  (`debug=bash release=bash`); only the lint fails, again because no fixture
-  emits this shape.
+- **`(( 1 + 1 ))` used to fail the build.** The arithmetic command lowers to the
+  same `let __v = <expr>` shape as the `let` builtin, and that site wrapped the
+  initializer in the extra pair `let_expr` adds for embedding:
+  `let __v = (__sh_add(1, 1));` → `clippy::unused_parens`, promoted to an error
+  by `-D warnings`. A `let` initializer needs no enclosing pair, so the site
+  now unparens the rendered expression (the same `Self::unparen` the bool arm
+  of `let_expr_bool` already used for exactly this reason).
+- **`printf '%s\n' "p=$((2 + 2))"` used to fail the lint gate.** A `%s` slot
+  whose argument is an INTERPOLATED word is a `format!` of its own, and nesting
+  it in the template produced `format!("{}\n", format!("p={}", x))` →
+  `clippy::format_in_format_args`. The slot assembly now takes the argument's
+  own format APART and splices it into the template literal:
+  `format!("p={}\n", x)` — one format parse instead of two, and the same text.
+  The shape was general, not arithmetic-specific: `"q=$b"`, `"r=${b}x"`,
+  `"r=$(cmd)"` and `"s=${b}x"` all arrived as nested formats and are all
+  spliced now.
+
+Each has a fixture (`75_arith_command`, `76_printf_interp_arg`) so the gate
+builds and lints them in debug and in `-O` on every run, a unit test at the
+renderer (`arithmetic_command_does_not_parenthesize_its_initializer`,
+`printf_splices_an_interpolated_argument`), and byte-identical stdout against
+bash in both profiles. Neither is a `KNOWN_GAPS` entry: those two gaps are the
+`**` negative exponent and division by zero, and neither judgement changed.
 
 ## Reproducer
 

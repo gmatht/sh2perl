@@ -1,0 +1,111 @@
+use std::sync::atomic::Ordering;
+type Word = std::borrow::Cow<'static, str>;
+
+static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
+
+fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
+
+fn __sh_sub(a: i64, b: i64) -> i64 { a.wrapping_sub(b) }
+
+/// One stored value: the shell-visible text plus whichever typed payload
+/// the renderer chose for the name. `text` reads every payload, so the value
+/// type is complete in every program without a dead field.
+#[derive(Clone, Default)]
+struct __ShVal {
+    s: String,
+    int: Option<i64>,
+    words: Option<Vec<Word>>,
+    ints: Option<Vec<i64>>,
+    assoc: Option<std::collections::BTreeMap<String, String>>,
+}
+impl __ShVal {
+    /// The shell-visible text. A string payload is BORROWED â the store hands
+    /// out a `&str` instead of cloning the `String` it owns â while a typed
+    /// payload (int, word list, assoc map) has no text form to borrow and is
+    /// materialized. `Cow` is the honest type for that split, not a
+    /// convenience: the caller decides whether it needs an owned `String`.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(n) = self.int { return std::borrow::Cow::Owned(n.to_string()); }
+        if let Some(v) = &self.ints { return std::borrow::Cow::Owned(v.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(w) = &self.words { return std::borrow::Cow::Owned(w.first().map(ToString::to_string).unwrap_or_default()); }
+        if let Some(m) = &self.assoc { return std::borrow::Cow::Owned(m.get("0").cloned().unwrap_or_default()); }
+        std::borrow::Cow::Borrowed(&self.s)
+    }
+}
+
+/// One store entry: the value plus the two attributes a shell keeps per
+/// name (exported, readonly). The store is the ONE home of every variable
+/// the promotion slice could not turn into a `let`.
+#[derive(Clone)]
+struct __ShVar {
+    val: __ShVal,
+    exported: bool,
+}
+impl __ShVar {
+    fn empty() -> __ShVar {
+        __ShVar { val: __ShVal::default(), exported: false }
+    }
+}
+
+/// The store itself: every unpromoted name plus the one piece of `$?`-adjacent
+/// state a refused write leaves behind. `ro_trip` is consumed by the next
+/// status write, so `$?` is 1 exactly until the next command runs â what bash
+/// reports for a failed assignment (`x=1` on a readonly name).
+#[derive(Clone)]
+struct __ShStore {
+    vars: std::collections::BTreeMap<String, __ShVar>,
+    ro_trip: bool,
+}
+fn __sh_v_get(name: &str) -> Option<__ShVar> {
+    __SH_VARS.with(|s| s.borrow().vars.get(name).cloned())
+}
+
+fn __sh_v_put(name: &str, val: __ShVal) {
+    __SH_VARS.with(|s| {
+        let mut s = s.borrow_mut();
+        let e = s.vars.entry(name.to_string()).or_insert_with(__ShVar::empty);
+        e.val = val;
+        if e.exported {
+            let t = e.val.text();
+            std::env::set_var(name, t.as_ref());
+        }
+    });
+}
+
+fn __sh_v_rc_trip() -> bool {
+    __SH_VARS.with(|s| std::mem::replace(&mut s.borrow_mut().ro_trip, false))
+}
+
+fn __sh_v_i(name: &str) -> i64 {
+    match __sh_v_get(name) {
+        Some(v) => match v.val.int {
+            Some(n) => n,
+            None => v.val.text().trim().parse::<i64>().unwrap_or(0),
+        },
+        None => 0,
+    }
+}
+fn __sh_v_set_i(name: &str, v: i64) {
+    __sh_v_put(name, __ShVal { int: Some(v), ..__ShVal::default() });
+}
+
+fn main() {
+    let _ = { let __v = __sh_add(1, 1); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v };
+    println!("rc={}", __SH_RC.load(Ordering::SeqCst));
+    let _ = { let __v = __sh_sub(2, 2); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v };
+    println!("rc0={}", __SH_RC.load(Ordering::SeqCst));
+    __sh_v_set_i("x", __sh_add(5, 5));
+    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    println!("x={} rc2={}", __sh_v_i("x"), __SH_RC.load(Ordering::SeqCst));
+    let _ = { let __v = __sh_v_i("x"); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v };
+    println!("rc3={}", __SH_RC.load(Ordering::SeqCst));
+    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    let __sh_ok0 = { let __b = __sh_v_i("x") > 3; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b };
+    if __sh_ok0 {
+        println!("gt");
+        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    }
+    std::process::exit(__SH_RC.load(Ordering::SeqCst));
+}

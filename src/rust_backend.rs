@@ -3465,6 +3465,77 @@ fn printf_arg_expr(a: &str) -> String {
     t
 }
 
+/// Split `format!("LIT", a, b)` into the format-string SOURCE (quotes off,
+/// escapes and `{}` placeholders intact) and its positional arguments.
+///
+/// `None` for anything that cannot be spliced into an enclosing format
+/// without changing meaning: a non-literal first argument, a placeholder
+/// carrying a spec (`{:>5}`, `{:?}`), a named argument (`{x}`), or a
+/// placeholder count that does not match the argument count. The callers pass
+/// the result of [`printf_arg_expr`], so the word-list coercion tails are
+/// already gone.
+fn format_call_parts(a: &str) -> Option<(String, Vec<String>)> {
+    let t = a.trim();
+    let open = t.find("format!(")? + "format!".len();
+    if open >= t.len() || !t[open..].starts_with('(') {
+        return None;
+    }
+    if scan_matching(t, open)? + 1 != t.len() {
+        return None;
+    }
+    let region = &t[open + 1..t.len() - 1];
+    let ranges = top_comma_ranges(region);
+    if ranges.is_empty() {
+        return None;
+    }
+    let (ls, le) = ranges[0];
+    let lit_tok = region[ls..le].trim();
+    if !is_str_lit(lit_tok) || !lit_tok.starts_with('"') || !lit_tok.ends_with('"') {
+        return None;
+    }
+    // The literal's format-string SOURCE: drop the quotes, keep the escapes.
+    let lit = lit_tok[1..lit_tok.len() - 1].to_string();
+    let inner: Vec<String> = ranges[1..]
+        .iter()
+        .map(|&(s, e)| region[s..e].trim().to_string())
+        .collect();
+    if inner.iter().any(|a| a.is_empty()) {
+        return None;
+    }
+    if plain_placeholders(&lit)? != inner.len() {
+        return None;
+    }
+    Some((lit, inner))
+}
+
+/// The number of plain `{}` placeholders in a format-string SOURCE, or `None`
+/// when any placeholder carries a spec or a name. `{{`/`}}` are literals.
+fn plain_placeholders(lit: &str) -> Option<usize> {
+    let mut n = 0usize;
+    let mut it = lit.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            it.next();
+            continue;
+        }
+        match c {
+            '{' if it.peek() == Some(&'{') => {
+                it.next();
+            }
+            '}' if it.peek() == Some(&'}') => {
+                it.next();
+            }
+            '{' if it.peek() == Some(&'}') => {
+                it.next();
+                n += 1;
+            }
+            '{' | '}' => return None,
+            _ => {}
+        }
+    }
+    Some(n)
+}
+
 /// The text a literal argument prints for `%s` (its unescaped value), or
 /// `None` when the argument is not a plain string literal.
 fn printf_str_lit(arg: &str) -> Option<String> {
@@ -3586,8 +3657,27 @@ fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
                     }) {
                         Some(t) => fmt_src.push_str(&printf_format_lit(&t)),
                         None => {
-                            fmt_src.push_str("{}");
-                            exprs.push(args.get(ai).cloned().unwrap_or_default());
+                            // A RUN-TIME argument that is itself a `format!`
+                            // is SPLICED into this template, not nested inside
+                            // it: `format!("{}\n", format!("p={}", x))` is
+                            // clippy's `format_in_format_args` (a `-D warnings`
+                            // failure in the emitted program) and costs two
+                            // format parses. `format!("p={}\n", x)` is the
+                            // same output with one. The shape is general —
+                            // `"p=$((2 + 2))"`, `"s=${b}x"` and `"r=$(cmd)"`
+                            // all arrive here — so it is fixed in the slot
+                            // assembly rather than at one interpolation site.
+                            let a = args.get(ai).cloned().unwrap_or_default();
+                            match format_call_parts(&printf_arg_expr(&a)) {
+                                Some((lit, inner)) => {
+                                    fmt_src.push_str(&lit);
+                                    exprs.extend(inner);
+                                }
+                                None => {
+                                    fmt_src.push_str("{}");
+                                    exprs.push(a);
+                                }
+                            }
                         }
                     }
                     ai += 1;
@@ -10732,7 +10822,12 @@ impl Render {
                     .join(" ");
                 if let Some(e) = self.let_expr(&text) {
                     self.emit(&format!(
-                        "let _ = {{ let __v = ({e}); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v }};"
+                        // `let __v = E;` takes any expression, so the
+                        // enclosing pair `let_expr` adds for embedding is
+                        // redundant here and `-D unused-parens` rejects it
+                        // (`(( 1 + 1 ))` emits `(__sh_add(1, 1))`).
+                        "let _ = {{ let __v = {}; __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v }};",
+                        Self::unparen(&e)
                     ));
                 } else {
                     self.mark_todo("let");
@@ -11021,7 +11116,10 @@ impl Render {
                         Self::unparen(&e)
                     )
                 } else {
-                    format!("{{ let __v = ({e}); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v != 0 }}")
+                    format!(
+                        "{{ let __v = {}; __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v != 0 }}",
+                        Self::unparen(&e)
+                    )
                 }
             }
             "test" => {
@@ -29224,6 +29322,43 @@ mod tests {
                 "a plain operator survived on a shell integer: `{plain}`\n{out}"
             );
         }
+    }
+
+    /// `(( expr ))` and the `let` builtin both lower to `let __v = <expr>`,
+    /// and a `let` initializer needs no enclosing pair: `(__sh_add(1, 1))`
+    /// is `clippy::unused_parens`, a `-D warnings` BUILD FAILURE in the
+    /// emitted program. The corpus had no arithmetic command whose value is a
+    /// single helper call, so the gate never saw it.
+    #[test]
+    fn arithmetic_command_does_not_parenthesize_its_initializer() {
+        let out = render("(( 1 + 1 ))\necho \"rc=$?\"\n(( x = 5 + 5 ))\n");
+        assert!(
+            out.contains("let __v = __sh_add(1, 1);"),
+            "the arithmetic command's initializer kept its extra pair:\n{out}"
+        );
+        assert!(
+            !out.contains("let __v = ("),
+            "a redundant parenthesized initializer survived:\n{out}"
+        );
+    }
+
+    /// A `%s` slot whose argument is interpolated takes the argument's own
+    /// format APART into the template: `format!("{}\n", format!("p={}", x))`
+    /// is `clippy::format_in_format_args`, so the splice is the only shape
+    /// the gate accepts.
+    #[test]
+    fn printf_splices_an_interpolated_argument() {
+        let out = render(
+            "b=hi\nprintf '%s\\n' \"p=$((2 + 2))\"\nprintf '%s\\n' \"q=$b\"\nprintf '%s\\n' \"r=${b}x\"\n",
+        );
+        assert!(
+            out.contains(r#"format!("p={}\n", __sh_add(2, 2))"#),
+            "the interpolated argument was not spliced into the template:\n{out}"
+        );
+        assert!(
+            !out.contains(r#"format!("{}\n", format!("#),
+            "a nested format survived (clippy::format_in_format_args):\n{out}"
+        );
     }
 
     /// The store's FOOTPRINT is ONE declaration for N names: four names that

@@ -636,6 +636,15 @@ with the reason per name.
   and `clippy::useless_vec` were all live in the emitted code and are now
   fixed in the emitter (`println!("x")` instead of `print!("x\n")`, one
   `format!` instead of a nested pair, `&[a, b]` instead of `&vec![a, b]`).
+  The nested-pair family has two members and both are closed: the print-macro
+  form (`println!("{}", format!(..))`) and the `%s`-slot form, where an
+  INTERPOLATED argument (`printf '%s\n' "p=$((2 + 2))"`, `"q=$b"`,
+  `"r=${b}x"`) used to nest its own `format!` inside the template. The slot
+  assembly now splices the argument's format into the template literal
+  (`format!("p={}\n", x)`), and `(( expr ))` no longer parenthesizes its `let`
+  initializer (`clippy::unused_parens` was a hard build failure there).
+  `75_arith_command` and `76_printf_interp_arg` are the fixtures that keep both
+  shapes linted in debug and `-O` on every gate run.
 
 #### 5.2c-bis The gate thresholds, with direction
 
