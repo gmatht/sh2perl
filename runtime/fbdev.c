@@ -1140,6 +1140,14 @@ int fb_open(int w, int h) {
      * bounds. (A one-frame-per-process renderer never hits this; a
      * test suite that opens 64x48 then 320x240 hits it immediately.) */
     if (S_px && (S_w != w || S_h != h)) {
+        /* THE DEVICE FRAME IS ITS OWN SIZE. An open GPU runner cannot be
+         * re-targeted — its colour image and read-back buffer are allocated
+         * at open and every readback is size-checked — so the device is
+         * closed here and the next payload opens one at the new size. This
+         * is what makes a display resize (a window drag adopted as the
+         * display size, or the game's own DISPLAY row) actually show a
+         * bigger picture instead of the old size's pixels or none. */
+        fb_gpu_resize(w, h);
         if (!S_px_alias) free(S_px);   /* an aliased surface is the window's */
         S_px = 0;
         S_px_alias = 0;
@@ -2321,6 +2329,22 @@ const char *fb_window_key(void) {
     if (S_fb_map) return k;
     fbwin_key(k, (int)sizeof k);
     return k;
+}
+
+/* THE WINDOW'S MESSAGES — today exactly one: "resize WxH".
+ *
+ * A resize is not a keystroke, so it does not come back from fb_window_key:
+ * a drag would push a burst of keys and a real key would fall off the end of
+ * the queue. "resize 1600x900" means THE DISPLAY SHOULD NOW BE 1600x900 (see
+ * fbwin_msg in fbwin.h); a game resizes its own display to match, which on
+ * this runtime is fb_open() at the new size. Empty when there is nothing to
+ * say, and empty on a headless run, so the caller can poll it every frame. */
+const char *fb_window_msg(void) {
+    static char m[32];
+    m[0] = 0;
+    if (S_fb_map) return m;
+    fbwin_msg(m, (int)sizeof m);
+    return m;
 }
 
 /* Non-zero when the window manager asked the window to close. Returns

@@ -278,6 +278,17 @@ int  fb_window_open(void);
 const char *fb_window_key(void);
 int  fb_window_closed(void);
 
+/* One message FROM the window to the game, or "" when there is none.
+ *
+ * Today there is one kind: "resize WxH" — the user (or the window manager)
+ * changed the window's client area, and the DISPLAY should now be W x H.
+ * The window leads and the display follows, so a game re-opens its surface
+ * at the new size; a display size the GAME picks resizes the window instead,
+ * and the two therefore always converge on one size. A drag is coalesced to
+ * the size the hand stopped on, and the message is delivered once. Empty on
+ * a headless run, so a game may poll it every frame at no cost. */
+const char *fb_window_msg(void);
+
 /* THE HUD LAYER, DRAWN WITHOUT WAITING FOR THE WORLD.
  *
  * fb_hud_layer(1) switches fb_span/fb_blend_px (and therefore every quad,

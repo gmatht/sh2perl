@@ -87,6 +87,16 @@ void fb_gpu_log_counters(void);
 /* Shutdown/release GPU resources (idempotent). */
 void fb_gpu_shutdown(void);
 
+/* The SURFACE is being re-opened at w x h (fb_open with a new size). A host
+ * runner is its frame size — its colour image and its read-back buffer are
+ * fixed at open, and every readback checks the size — so a different size
+ * closes the device here and the next payload opens one at the new size.
+ * A no-op when nothing is initialised or the size is unchanged. Called by
+ * fb_open, so a display resize (the window drag, or the game's own DISPLAY
+ * row) cannot leave the device drawing the previous size into the new
+ * surface. */
+void fb_gpu_resize(int w, int h);
+
 /* ── P3/P4: the emitted host split ───────────────────────────────────
  *
  * The C backend wraps an ACCEPTED draw site as

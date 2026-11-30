@@ -75,9 +75,12 @@ int  fbwin_open(int w, int h);
  * touches the window's — so a present never disturbs the pixels the
  * game is still drawing into.
  *
- * A surface of a size other than the window's is not blitted: a
- * re-map here would steal focus mid-run, and the game's next fb_open
- * is the thing that sizes the window. */
+ * A surface of a size other than the image's is the DISPLAY changing size:
+ * the image (and, when the window is not already that size, the window) is
+ * rebuilt at the surface's size to follow it, and this frame is dropped —
+ * the caller re-binds through fbwin_surface() for the next one. A WINDOW
+ * resize that the game did not ask for (the user dragging an edge) does not
+ * come through here at all: it is announced with fbwin_msg(). */
 int  fbwin_present(const uint32_t *argb, int w, int h);
 
 /* The window's own pixel buffer (SHM or the XImage's), so a caller can
@@ -104,6 +107,22 @@ void fbwin_wait_idle(void);
  * branched on a keycode would be wrong on any other machine, and one
  * that branched on a keysym would need its own copy of the table. */
 int  fbwin_key(char *out, int cap);
+
+/* One message from the WINDOW to the game, or "" when there is none.
+ *
+ * Today there is exactly one: "resize WxH", queued once the user (or the
+ * window manager: maximise, a tiling pass, a keyboard shortcut) has changed
+ * the window's client area and the size has settled. "resize 1600x900"
+ * means THE DISPLAY SHOULD BE 1600x900 — the game re-opens its surface at
+ * that size, so the frame is drawn 1:1 into the window it is shown in and a
+ * bigger window is a higher resolution rather than a stretched small one.
+ *
+ * A drag is coalesced: only the size the hand stopped on is announced, so a
+ * gesture costs one display resize and not one per mouse motion. The message
+ * is delivered ONCE (the call clears it) and is not a keystroke, so it does
+ * not share fbwin_key's queue. A windowless run answers 0 and "", which is
+ * why a game may poll it unconditionally. */
+int  fbwin_msg(char *out, int cap);
 
 /* Non-zero once the window manager's CLOSE has been asked for (the
  * game pressed it, or the WM sent WM_DELETE_WINDOW). A game should end

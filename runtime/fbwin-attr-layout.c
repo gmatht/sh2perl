@@ -1,29 +1,25 @@
-/* fbwin-attr-layout.c — is the hand-declared XSetWindowAttributes in
- * fbwin.c the same struct X11 has?
+/* fbwin-attr-layout.c — are the hand-declared X11 structs in fbwin.c
+ * the same structs X11 has?
  *
- * WHY THIS IS A SEPARATE PROGRAM AND NOT A COMPILE-TIME ASSERTION:
+ * WHY THE COMPARISON IS A SEPARATE PROGRAM:
  * fbwin.c deliberately does NOT include <X11/Xlib.h>, because a
  * framebuffer box has no X11 headers and a device that cannot compile
  * without them is not a fallback. That is the right call, and it has a
- * price: the struct in fbwin.c is maintained by hand, and nothing in an
- * ordinary build can compare it to the real one.
+ * price: the structs in fbwin.c are maintained by hand, and nothing in an
+ * ordinary build can compare them to the real ones.
  *
  * The price is worth naming precisely, because the failure is silent.
- * A struct with a field missing still compiles, still passes to
- * XCreateWindow, and still opens a window. The flag this device's whole
- * design rests on — override_redirect, field 14 — simply lands at the
- * wrong offset, and the window that opens is not the window that was
- * asked for. That is not a theory: the first version of the declaration
- * omitted `event_mask` and put override_redirect at byte 80 where X11
- * puts it at 88. Nothing complained. So this program includes the REAL
- * header and compares every field, and the window test runs it.
- *
- * It is also the test that would have caught the dirty-flag gate and the
- * swapped byte order, had they been written as assertions: both are
- * checked in fbwin-test.c, which is where a behavioural check belongs.
+ * A struct with a field missing still compiles, still passes to Xlib, and
+ * the wrong field simply lands at the wrong offset. That is not a theory:
+ * the first version of XSetWindowAttributes omitted `event_mask` and put
+ * override_redirect at byte 80 where X11 puts it at 88; and XConfigureEvent
+ * once omitted `event`, making width read the client's x (measured:
+ * a 1280x720 window announcing 320x194). Nothing complained. So this
+ * program includes the REAL header and compares every field, and the
+ * window test runs it.
  *
  * Build:  cc -Wall -O1 fbwin-attr-layout.c -o fbwin-attr-layout -lX11
- * Run:    ./fbwin-attr-layout        (exit 0 = the struct matches)
+ * Run:    ./fbwin-attr-layout        (exit 0 = the structs match)
  */
 #include <X11/Xlib.h>
 
@@ -32,6 +28,7 @@
 #include <stdio.h>
 
 typedef uint64_t XID;
+typedef void    *XDisplay;
 
 /* …copied VERBATIM from fbwin.c. Keep the two in step; this file is what
  * proves they are in step with X11. */
@@ -52,6 +49,32 @@ struct XSetWindowAttributesPublic {
     XID           colormap;
     XID           cursor;
 };
+
+/* …copied VERBATIM from fbwin.c. */
+typedef struct {
+    int           type;
+    unsigned long serial;
+    int           send_event;
+    XDisplay      display;
+    XID           event;
+    XID           window;
+    int           x, y;
+    int           width, height;
+    int           border_width;
+    XID           above;
+    int           override_redirect;
+} FbwinXConfigureEvent;
+
+/* …and the same comparison at COMPILE time, so an offset that moves here
+ * fails the build rather than waiting for the run below — and, with the
+ * numeric pins fbwin.c carries, an Xlib.h whose ConfigureNotify is not
+ * where the hand-declared struct puts it cannot go unnoticed either. */
+typedef char layout_x[
+    (offsetof(XConfigureEvent, x) == offsetof(FbwinXConfigureEvent, x)) ? 1 : -1];
+typedef char layout_width[
+    (offsetof(XConfigureEvent, width) == offsetof(FbwinXConfigureEvent, width)) ? 1 : -1];
+typedef char layout_size[
+    (sizeof(XConfigureEvent) == sizeof(FbwinXConfigureEvent)) ? 1 : -1];
 
 static int bad;
 
@@ -97,8 +120,37 @@ int main(void) {
     chk("cursor", offsetof(XSetWindowAttributes, cursor),
         offsetof(struct XSetWindowAttributesPublic, cursor));
 
+    printf("\nfbwin's hand-declared XConfigureEvent vs <X11/Xlib.h>\n");
+    chk("sizeof", sizeof(XConfigureEvent), sizeof(FbwinXConfigureEvent));
+    chk("type", offsetof(XConfigureEvent, type),
+        offsetof(FbwinXConfigureEvent, type));
+    chk("serial", offsetof(XConfigureEvent, serial),
+        offsetof(FbwinXConfigureEvent, serial));
+    chk("send_event", offsetof(XConfigureEvent, send_event),
+        offsetof(FbwinXConfigureEvent, send_event));
+    chk("display", offsetof(XConfigureEvent, display),
+        offsetof(FbwinXConfigureEvent, display));
+    chk("event", offsetof(XConfigureEvent, event),
+        offsetof(FbwinXConfigureEvent, event));
+    chk("window", offsetof(XConfigureEvent, window),
+        offsetof(FbwinXConfigureEvent, window));
+    chk("x", offsetof(XConfigureEvent, x),
+        offsetof(FbwinXConfigureEvent, x));
+    chk("y", offsetof(XConfigureEvent, y),
+        offsetof(FbwinXConfigureEvent, y));
+    chk("width", offsetof(XConfigureEvent, width),
+        offsetof(FbwinXConfigureEvent, width));
+    chk("height", offsetof(XConfigureEvent, height),
+        offsetof(FbwinXConfigureEvent, height));
+    chk("border_width", offsetof(XConfigureEvent, border_width),
+        offsetof(FbwinXConfigureEvent, border_width));
+    chk("above", offsetof(XConfigureEvent, above),
+        offsetof(FbwinXConfigureEvent, above));
+    chk("override_redirect", offsetof(XConfigureEvent, override_redirect),
+        offsetof(FbwinXConfigureEvent, override_redirect));
+
     printf("\n%s\n",
-           bad ? "MISMATCH — fbwin.c's struct is not X11's struct"
-               : "struct matches X11");
+           bad ? "MISMATCH — fbwin.c's structs do not match X11"
+               : "structs match X11");
     return bad;
 }

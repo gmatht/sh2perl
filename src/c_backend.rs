@@ -26041,12 +26041,13 @@ fn param_copy_alias(
             "fb_clear_black" => Some(&[]),
             "fb_present" => Some(&[]),                 // no args
             "fb_dump_ppm" => Some(&['s']),             // path
-            // the WINDOW (runtime/fbwin.h): a game asks these three
+            // the WINDOW (runtime/fbwin.h): a game asks these four
             // things about the display it is drawing to, and each is
             // otherwise a fact the shell would have to know.
             "fb_window_open" => Some(&[]),             // is there a window
             "fb_window_key" => Some(&[]),              // a key pressed IN it
             "fb_window_closed" => Some(&[]),           // was it closed
+            "fb_window_msg" => Some(&[]),              // "resize WxH" or ""
             // the 2D OVERLAY (runtime/fbdev.h): the game's own HUD
             // mini-language, one batched payload per frame, and the
             // flash on its own layer.
@@ -26444,6 +26445,11 @@ fn param_copy_alias(
             // changes. Both return the device's own static buffer,
             // which is the lifetime a capture helper's result has.
             "fb_window_key" => Some(("fb_window_key", 0)),
+            // the window's MESSAGES, captured for the same reason and
+            // with the same arity: `m=$(fb_window_msg)`, and "" means
+            // nothing to do. This is how a window resize reaches the
+            // game's display size at all — as a value, not a keystroke.
+            "fb_window_msg" => Some(("fb_window_msg", 0)),
             // the SURFACE SIZE, as "WxH". fbdev.h documents this as a
             // return string precisely so a caller can capture it
             // (`sz=$(fb_size)`), and MIMEcroft's DISPLAY row does — the

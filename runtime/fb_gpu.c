@@ -84,6 +84,10 @@ static void gpu_log(const char *tag, const char *msg) {
     fclose(f);
 }
 
+/* Defined with the host symbols below (it needs G_device, which fills on
+ * open); declared here because a refusal can happen before any open. */
+static void gpu_refused_print(const char *r);
+
 static void set_reason(const char *r) {
     if (!r) r = "";
     strncpy(G_reason, r, sizeof(G_reason) - 1);
@@ -102,11 +106,7 @@ static void set_reason(const char *r) {
      * explicitly GPU-enabled run (SH2_FB_GPU=1 or SH2_FB_GPU_LOG) prints
      * anything: a plain CPU run of a program that names fb_* stays silent,
      * so this can never change an ordinary run's output. */
-    if (G_verbose) {
-        fprintf(stderr, "fb_gpu: REFUSED: %s\n", G_reason);
-        fprintf(stdout, "fb_gpu: REFUSED: %s\n", G_reason);
-        fflush(stdout);
-    }
+    if (G_verbose) gpu_refused_print(G_reason);
 }
 static void log_step(const char *step, const char *detail) {
     char buf[1024];
@@ -179,6 +179,8 @@ typedef int   (*gpu_atlas_fn)(void *, const unsigned char *, size_t, unsigned, u
 typedef int   (*gpu_stages_fn)(void *, const unsigned char *, unsigned long,
                                const unsigned char *, unsigned long);
 typedef void  (*gpu_err_fn)(char *, size_t);
+typedef int   (*gpu_devinfo_fn)(char *, size_t);
+typedef void  (*gpu_close_fn)(void *);
 /* Batched frame (optional symbols: a host without them keeps the per-draw
  * submit path, so an older libbash_o4.so still works unchanged). */
 typedef int   (*gpu_begin_fn)(void *);
@@ -196,12 +198,30 @@ static gpu_read_fn G_read = NULL;
 static gpu_atlas_fn G_atlas = NULL;
 static gpu_stages_fn G_stages = NULL;
 static gpu_err_fn  G_err = NULL;
+static gpu_devinfo_fn G_devinfo = NULL;
+/* The device the host actually opened ("NVIDIA GeForce ..." type=discrete,
+ * or "llvmpipe ..." type=CPU/software). Every REFUSED line carries it: the
+ * same refusal is a shader bug on a discrete GPU and a wrong-ICD warning on
+ * the software rasterizer, and a refusal that does not say which is
+ * unactionable. Empty until an open succeeds. */
+static char G_device[384] = "";
+
+static void gpu_refused_print(const char *r) {
+    fprintf(stderr, "fb_gpu: REFUSED: %s [device=%s]\n",
+            r, G_device[0] ? G_device : "unknown (no device open)");
+    fprintf(stdout, "fb_gpu: REFUSED: %s [device=%s]\n",
+            r, G_device[0] ? G_device : "unknown (no device open)");
+    fflush(stdout);
+}
 static gpu_begin_fn    G_begin = NULL;
 static gpu_endframe_fn G_endframe = NULL;
 static gpu_endframe_submit_fn  G_endframe_submit = NULL;
 static gpu_endframe_collect_fn G_endframe_collect = NULL;
 static gpu_cancel_fn   G_cancel = NULL;
 static gpu_stats_fn    G_stats = NULL;
+/* Optional: closes a handle so a RESIZE can open a new one. A runner IS its
+ * frame size, so there is no "make it bigger" — see fb_gpu_resize. */
+static gpu_close_fn    G_close = NULL;
 /* Is a batched frame open on the device? One frame = one recording, one
  * submit, one fence wait, one readback. */
 static int G_frame_open = 0;
@@ -245,6 +265,13 @@ static int host_open(int w, int h) {
      * default atlas and the blocks path must stay on the CPU. */
     G_atlas = (gpu_atlas_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_atlas");
     G_err  = (gpu_err_fn)dlsym(G_lib, "bash_o4_fb_gpu_last_error");
+    /* Optional, like the async pair: a host without it leaves G_device empty
+     * and refusals say "unknown (no device open)" instead of guessing. */
+    G_devinfo = (gpu_devinfo_fn)dlsym(G_lib, "bash_o4_fb_gpu_device_name");
+    /* Optional: without it a resize cannot close the old size's handle, so the
+     * resize path keeps the device it has (and the readback's size check keeps
+     * refusing it) rather than leaking an open handle per resize. */
+    G_close   = (gpu_close_fn)dlsym(G_lib, "bash_o4_fb_gpu_close");
     G_begin    = (gpu_begin_fn)dlsym(G_lib, "bash_o4_fb_gpu_begin_frame");
     G_endframe = (gpu_endframe_fn)dlsym(G_lib, "bash_o4_fb_gpu_end_frame_bgrx");
     G_endframe_submit  = (gpu_endframe_submit_fn)dlsym(G_lib, "bash_o4_fb_gpu_end_frame_submit");
@@ -275,6 +302,7 @@ static int host_open(int w, int h) {
         set_reason(buf);
         return 0;
     }
+    if (G_devinfo && G_devinfo(G_device, sizeof G_device) <= 0) G_device[0] = '\0';
     return 1;
 }
 
@@ -342,8 +370,9 @@ int fb_gpu_try_init(int w, int h)
     if (!host_open(w, h)) { G_active = 0; C_fallback++; return 0; }
     G_active = 1;
     {
-        char buf[256];
-        snprintf(buf, sizeof buf, "dispatch ready %dx%d (offscreen draw + readback)", w, h);
+        char buf[384];
+        snprintf(buf, sizeof buf, "dispatch ready %dx%d (offscreen draw + readback) on %s",
+                 w, h, G_device[0] ? G_device : "unknown device");
         log_step("init", buf);
     }
     return 1;
@@ -599,6 +628,56 @@ static void queue_reset(void) {
     G_frame_bad = 0;
     G_stage_drew = 0;
     G_ref_ok = 0;
+}
+
+int _sh_gpu_flush_collect(void);
+
+/* THE SURFACE RESIZED UNDER AN OPEN DEVICE.
+ *
+ * The host allocates its colour target and its read-back buffer at OPEN
+ * time, and every readback is checked against that size (w == G_w && h ==
+ * G_h), so an open device cannot be told a new frame size — there is no
+ * resize entry point on the host either, because a runner IS its frame size.
+ * So the device is closed here, and the next payload opens one at the new
+ * size (fb_gpu_blocks_ready is re-armed for exactly that).
+ *
+ * What it costs is one device open — device, pipelines, atlas upload — on
+ * the frame after a resize. That is affordable because the WINDOW layer
+ * coalesces a drag into ONE announcement before the game resizes at all: a
+ * size per mouse motion would otherwise be a device open per mouse motion.
+ *
+ * The staged atlas SURVIVES on purpose (G_atlas_pending is our own copy), so
+ * the new device gets its textures on the first frame that samples them
+ * instead of drawing the 4x4 grey stub the parity gate would then refuse.
+ */
+void fb_gpu_resize(int w, int h) {
+    if (!G_inited) return;
+    if (G_w == w && G_h == h) return;
+    /* A submitted frame still in flight must be collected before the device
+     * is closed: collect reads back into the old surface, which is still
+     * valid when fb_open calls us (it resizes the device before freeing
+     * S_px). A frame that is only recorded but never submitted is cancelled
+     * instead — there is nothing to read back. Normal resize happens between
+     * frames so both are no-ops, but the guard keeps a mid-frame resize from
+     * closing a device that still owns work. */
+    if (G_frame_pending) _sh_gpu_flush_collect();
+    if (G_frame_open && G_cancel) { G_cancel(G_dev); G_frame_open = 0; }
+    if (G_dev && G_close) G_close(G_dev);
+    G_dev = NULL;
+    G_inited = 0;
+    G_active = 0;
+    G_replaying = 0;
+    G_blocks_tried = 0;
+    G_blocks_ok = 0;
+    G_frame_open = 0;
+    G_frame_pending = 0;
+    G_pending_abandoned = 0;
+    free(G_pending_buf);
+    G_pending_buf = NULL;
+    G_pending_surf_rw = NULL;
+    queue_reset();
+    G_w = G_h = 0;
+    if (G_atlas_pending) G_atlas_dirty = 1;   /* the new device needs its atlas */
 }
 
 int _sh_gpu_blocks(const char *payload) {
@@ -1225,11 +1304,7 @@ int _sh_gpu_flush_collect(void) {
             gpu_log("dispatch", b);
         } else {
             gpu_log("refused", b);
-            if (G_verbose) {
-                fprintf(stderr, "fb_gpu: REFUSED: %s\n", b);
-                fprintf(stdout, "fb_gpu: REFUSED: %s\n", b);
-                fflush(stdout);
-            }
+            if (G_verbose) gpu_refused_print(b);
         }
     }
     C_frame_ops = 0;

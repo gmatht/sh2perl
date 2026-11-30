@@ -45,7 +45,9 @@ for CC in cc tcc; do
     rm -f "/tmp/fbwin-test-$CC-$$" /tmp/fbwin-test-$$.ppm
 done
 
-# THE HAND-DECLARED STRUCT, CHECKED AGAINST X11'S OWN.
+# THE HAND-DECLARED STRUCTS, CHECKED AGAINST X11'S OWN
+# (XSetWindowAttributes, and the ConfigureNotify view whose missing
+# `event` field is what made width read the client's x).
 #
 # fbwin.c cannot include <X11/Xlib.h> — a framebuffer box has no X11
 # headers, and a device that needs one to compile is not a fallback —

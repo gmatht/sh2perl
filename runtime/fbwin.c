@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include "fbwin.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,11 +84,18 @@ typedef struct {
     int           detail;
 } XFocusChangeEvent;
 
+/* The ConfigureNotify EVENT view: it carries TWO windows, `event` (the
+ * window the event was selected on) and `window` (the one that changed),
+ * where every other struct here carries one. Leaving `event` out shifts
+ * every field after it by eight bytes, which is not a compile error and
+ * not a crash: `width`/`height` then read the client's top-left corner
+ * (measured: a 1280x720 window announcing 320x194, its x/y). */
 typedef struct {
     int           type;
     unsigned long serial;
     int           send_event;
     XDisplay      display;
+    XID           event;
     XID           window;
     int           x, y;
     int           width, height;
@@ -95,6 +103,18 @@ typedef struct {
     XID           above;
     int           override_redirect;
 } XConfigureEvent;
+
+/* THE LAYOUT IS PINNED AT COMPILE TIME. A missing field shifts every later
+ * field by its size, compiles clean, and misreads silently (above: width
+ * reading the client's x). These two are the fields the ConfigureNotify
+ * path actually reads, at the offsets X11's LP64 ABI puts them; delete a
+ * field and the array size goes negative, which is a build failure. The
+ * matching check against the REAL <X11/Xlib.h> — the one that would catch
+ * an offset Xlib moves — cannot live here, because this file must build on
+ * a box with no X11 headers at all: fbwin-attr-layout.c includes the
+ * header and compares every field, and fbwin-test.sh runs it. */
+typedef char FbwinXConfigure_x_off[(offsetof(XConfigureEvent, x) == 48) ? 1 : -1];
+typedef char FbwinXConfigure_w_off[(offsetof(XConfigureEvent, width) == 56) ? 1 : -1];
 
 typedef struct {
     int           type;
@@ -269,6 +289,7 @@ struct FbwinApi {
                                 int, int, const unsigned char *, int);
     int      (*XMapWindow)(XDisplay, XID);
     int      (*XMoveWindow)(XDisplay, XID, int, int);
+    int      (*XResizeWindow)(XDisplay, XID, unsigned int, unsigned int);
     int      (*XDisplayWidth)(XDisplay, int);
     int      (*XDisplayHeight)(XDisplay, int);
     int      (*XUnmapWindow)(XDisplay, XID);
@@ -334,7 +355,26 @@ static XGC            X_gc;
 static XImage         X_img;
 static unsigned char *X_data;
 static int            X_data_owned;   /* the data buffer is OURS, not Xlib's */
-static int            X_w, X_h;
+static int            X_w, X_h;         /* the IMAGE, i.e. the game surface */
+/* THE WINDOW'S CLIENT SIZE, which is allowed to differ from X_w/X_h: the
+ * window manager can resize the window between two frames, and that arrives
+ * as a ConfigureNotify. It is recorded here, announced to the game as
+ * "resize WxH", and the game is what re-opens its display — so the window
+ * leads and the display follows. The other direction (the game's own DISPLAY
+ * row) resizes the WINDOW instead; see x_resize_surface. */
+static int            X_geom_w, X_geom_h;
+/* A DRAG IS ONE RESIZE, NOT ONE PER PIXEL. A dragged edge sends a
+ * ConfigureNotify per mouse motion, and re-opening a display for each of
+ * them is fifty display resizes (and fifty device re-opens on the GPU path)
+ * for one gesture. So the newest size (X_pen_*) is announced only after a
+ * whole drain has passed without it changing (X_seen_*), and only when it
+ * differs from the size announced last (X_ann_*). A drag announces once, when
+ * the hand stops; a single request (a maximise, xdotool windowsize) announces
+ * on the next frame. */
+static int            X_pen_w, X_pen_h;
+static int            X_seen_w, X_seen_h;
+static int            X_ann_w, X_ann_h;
+static char           X_msg[32];        /* one pending message: "resize WxH" */
 static int            X_open;
 static int            X_dirty = 1;      /* the window needs a redraw */
 static int            X_quit;          /* the window was closed */
@@ -411,6 +451,7 @@ static int x_resolve(void) {
     XGET(XChangeProperty,     "XChangeProperty");
     XGET(XMapWindow,          "XMapWindow");
     XGET(XMoveWindow,         "XMoveWindow");
+    XGET(XResizeWindow,       "XResizeWindow");
     XGET(XDisplayWidth,       "XDisplayWidth");
     XGET(XDisplayHeight,      "XDisplayHeight");
     XGET(XUnmapWindow,        "XUnmapWindow");
@@ -802,13 +843,39 @@ static void x_event(FbwinEvent *ev) {
         return;
     }
     if (ev->type == FBWIN_CONFIGURE) {
-        /* A resize is a redraw request, and a resize the server made
-         * (maximise, move between monitors) leaves this window's
-         * requested size intact — the game keeps drawing at its own
-         * resolution and the WM scales. That is deliberate: a game
-         * that re-opens the surface on every CONFIGURE would
-         * thrash, and MIMEcroft's 320x240 is its own contract. */
+        /* THE CLIENT AREA CHANGED SIZE, so the picture must too — but not
+         * from here. This records the new size and asks for a redraw; the
+         * announcement is made once the size has SETTLED (x_msg_settle), and
+         * the GAME is what re-opens its display, because the display size is
+         * the game's to choose.
+         *
+         * THE GAME'S OWN RESIZE COMES BACK AS NOTHING. When the game changes
+         * its display size (its DISPLAY row), fbwin_present and
+         * x_resize_surface ask the window manager for that exact size and
+         * record it in X_geom_w/X_geom_h BEFORE the request, so the
+         * ConfigureNotify the server answers with matches what this file
+         * already knows and announces nothing. Only a ConfigureNotify that
+         * CHANGES the size — a dragged edge, a maximise, a tiling pass — gets
+         * past that test.
+         *
+         * The old comment here argued that a resized window keeps the game's
+         * own resolution and the window manager scales it. That was a
+         * different design, and it is the one the user asked to replace: a
+         * bigger window is a bigger display, not a stretched small one. */
+        int nw = ev->xconfigure.width;
+        int nh = ev->xconfigure.height;
+        if (getenv("FBWIN_TRACE")) {
+            fprintf(stderr, "fbwin: configure %dx%d at %d,%d (img %dx%d geom %dx%d)\n",
+                    nw, nh, ev->xconfigure.x, ev->xconfigure.y,
+                    X_w, X_h, X_geom_w, X_geom_h);
+        }
         X_dirty = 1;
+        if (nw > 0 && nh > 0 && (nw != X_geom_w || nh != X_geom_h)) {
+            X_geom_w = nw;
+            X_geom_h = nh;
+            X_pen_w = nw;
+            X_pen_h = nh;
+        }
         return;
     }
     if (ev->type == FBWIN_CLIENT_MSG && X_del &&
@@ -835,6 +902,32 @@ static void x_event(FbwinEvent *ev) {
     }
 }
 
+/* ANNOUNCE A SETTLED RESIZE.
+ *
+ * Called at the end of every drain, so it runs at least twice per frame (the
+ * key poll and the present). A size is announced once it has survived a whole
+ * drain unchanged — that is what turns a drag into one display resize instead
+ * of one per mouse motion (see X_pen_w above) — and never twice for the same
+ * size, and never for the size the surface already has.
+ *
+ * The message is ONE SLOT on purpose: the game reads at most one per frame,
+ * and the only size worth acting on is the latest.
+ */
+static void x_msg_settle(void) {
+    if (X_pen_w == X_seen_w && X_pen_h == X_seen_h &&
+        X_pen_w > 0 && X_pen_h > 0 &&
+        (X_pen_w != X_ann_w || X_pen_h != X_ann_h) &&
+        (X_pen_w != X_w || X_pen_h != X_h)) {
+        snprintf(X_msg, sizeof X_msg, "resize %dx%d", X_pen_w, X_pen_h);
+        X_ann_w = X_pen_w;
+        X_ann_h = X_pen_h;
+        if (getenv("FBWIN_TRACE"))
+            fprintf(stderr, "fbwin: %s\n", X_msg);
+    }
+    X_seen_w = X_pen_w;
+    X_seen_h = X_pen_h;
+}
+
 /* Drain the X queue into the window's own state (expose/configure/close)
  * and, when a key is wanted, pop one key. Keys are NEVER discarded here:
  * a drain with out == NULL (a present) still queues them, so a key that
@@ -848,6 +941,7 @@ static int x_drain(char *out, int cap) {
         X.XNextEvent(X_dpy, &ev);
         x_event(&ev);
     }
+    x_msg_settle();
     if (!out || cap < 2) return 0;
     return x_kq_pop(out, cap);
 }
@@ -905,10 +999,14 @@ void fbwin_wait_idle(void) {
  * XSetWMHints each take a struct this build deliberately does not have):
  *
  *   WM_CLASS            instance "mimecroft", class "MIMEcroft"
- *   WM_NORMAL_HINTS     PMinSize|PMaxSize = w x h, so no frame, no
- *                       corner drag and no "maximise" can ask for a size
- *                       this client has no scaler for — the picture stays
- *                       w x h inside whatever frame the WM builds
+ *   WM_NORMAL_HINTS     PMinSize = 64 x 48 and NO maximum, so the window
+ *                       manager may resize this window by any of its own
+ *                       paths: drag an edge, maximise, a keyboard
+ *                       shortcut. Each of those arrives as a
+ *                       ConfigureNotify and becomes the "resize WxH"
+ *                       message the game reads with fb_window_msg — the
+ *                       window is what the user drags, so the window
+ *                       leads and the display follows it
  *   WM_HINTS            InputHint + input=True: this window takes the
  *                       keyboard, which is what a WM reads to decide a
  *                       click should move focus here
@@ -920,6 +1018,23 @@ void fbwin_wait_idle(void) {
  * The atom NUMBERS are the protocol's XA_ constants (ATOM 4, CARDINAL 6,
  * STRING 31, WM_HINTS 35, WM_SIZE_HINTS 41); they are fixed values in the
  * X protocol, not per-server allocations. */
+/* The smallest client area the window manager may drag this window down to.
+ * Not 1x1: a window that small is a window its owner cannot find again, and
+ * the runtime's own surface clamp (the game's rb_resize) starts at 8x8, so
+ * every legitimate size is above this floor. */
+#define FBWIN_MIN_W 64
+#define FBWIN_MIN_H 48
+
+/* Is this client size the whole screen? The undecorated, pinned-at-0,0,
+ * EWMH-fullscreen treatment below is for exactly that case and nothing else;
+ * every other size is a normal decorated window, which is what makes it
+ * resizable by hand. */
+static int x_screen_sized(int w, int h) {
+    if (!X.XDisplayWidth || !X.XDisplayHeight) return 0;
+    return w == X.XDisplayWidth(X_dpy, X_screen) &&
+           h == X.XDisplayHeight(X_dpy, X_screen);
+}
+
 static void x_set_wm_props(int w, int h) {
     static const char wm_class[] = "mimecroft\0MIMEcroft\0";
     unsigned long a;
@@ -931,10 +1046,19 @@ static void x_set_wm_props(int w, int h) {
 
     {
         long sh[18];
+        (void)w; (void)h;
         memset(sh, 0, sizeof sh);
-        sh[0] = 16L | 32L;          /* PMinSize | PMaxSize */
-        sh[5] = w; sh[6] = h;       /* min_width, min_height */
-        sh[7] = w; sh[8] = h;       /* max_width, max_height */
+        /* PMinSize ONLY — NO PMaxSize. A maximum equal to the current size
+         * (what this said) is a window the window manager will not let
+         * anyone resize, which is the behaviour the user asked to remove.
+         * The minimum is a floor, not a policy: a 1x1 window is a window its
+         * owner cannot find again, and the game's own surface clamp starts at
+         * 8x8 anyway. PBaseSize is deliberately NOT set — with no base, ICCCM
+         * gives increments from 0, so a size read back is the client size
+         * rather than one offset by the minimum. */
+        sh[0] = 16L;                /* PMinSize */
+        sh[5] = FBWIN_MIN_W;        /* min_width */
+        sh[6] = FBWIN_MIN_H;        /* min_height */
         X.XChangeProperty(X_dpy, X_win,
                           X.XInternAtom(X_dpy, "WM_NORMAL_HINTS", 0),
                           41u /* WM_SIZE_HINTS */, 32, 0,
@@ -971,6 +1095,7 @@ static void x_set_wm_props(int w, int h) {
 
 int fbwin_open(int w, int h) {
     const char *want = getenv("FBWIN");
+    int full;
     if (want && want[0] == '0') return 0;   /* explicitly windowless */
     if (w <= 0) w = 320;
     if (h <= 0) h = 240;
@@ -986,8 +1111,15 @@ int fbwin_open(int w, int h) {
     X_screen = X.XDefaultScreen(X_dpy, 0);
     X_w = w;
     X_h = h;
+    /* The window opens at the surface size, and nothing is pending: every
+     * resize this file announces from here on is a CHANGE from this one. */
+    X_geom_w = w; X_geom_h = h;
+    X_pen_w = X_seen_w = X_ann_w = w;
+    X_pen_h = X_seen_h = X_ann_h = h;
+    X_msg[0] = 0;
     X_quit = 0;
     X_err_count = 0;
+    full = x_screen_sized(w, h);
 
     /* OVERRIDE_REDIRECT: a game window is not a document.
      *
@@ -1116,17 +1248,24 @@ int fbwin_open(int w, int h) {
     X_gc = X.XCreateGC(X_dpy, X_win, 0, 0);
     if (!X_gc) { fbwin_close(); return 0; }
 
-    /* UNDECORATED, STILL MANAGED (_MOTIF_WM_HINTS decorations=0). The client
-     * must sit at absolute 0,0 with a 1920x1080 client area, and a DECORATED
-     * managed toplevel cannot: kwin reserves 28px for the title bar and keeps
-     * the frame on screen, so a 1920x1080 client lands at 0,28 and both
-     * XMoveWindow and an external move request are refused (measured). With
-     * no decorations there is no frame to keep on screen, so the client is
-     * placed at 0,0. This is the WM-side mechanism, not override-redirect:
+    /* UNDECORATED ONLY AT FULL SCREEN (_MOTIF_WM_HINTS decorations=0). The
+     * client must sit at absolute 0,0 with a 1920x1080 client area, and a
+     * DECORATED managed toplevel cannot: kwin reserves 28px for the title bar
+     * and keeps the frame on screen, so a 1920x1080 client lands at 0,28 and
+     * both XMoveWindow and an external move request are refused (measured).
+     * With no decorations there is no frame to keep on screen, so the client
+     * is placed at 0,0. This is the WM-side mechanism, not override-redirect:
      * the window stays MANAGED, so WM_DELETE_WINDOW still arrives on a close
      * and fb_window_closed() ends the run. The surface is untouched — same
-     * 1920x1080 pixels, presented 1:1, 28px higher. */
-    {
+     * 1920x1080 pixels, presented 1:1, 28px higher.
+     *
+     * ANY OTHER SIZE KEEPS ITS DECORATIONS, and that IS the resize story: a
+     * frame is what a person drags. An undecorated window has no edge to grab,
+     * so "allow the user to resize the window" would be a hint the WM honours
+     * and a user cannot act on. With the frame, every WM resize path — a
+     * dragged edge, a corner, maximise, a keyboard shortcut — arrives as a
+     * ConfigureNotify and becomes the "resize WxH" message (x_event). */
+    if (full) {
         unsigned long ma = X.XInternAtom(X_dpy, "_MOTIF_WM_HINTS", 0);
         unsigned long mv[5];
         mv[0] = 2; /* MWM_HINTS_DECORATIONS */
@@ -1137,16 +1276,21 @@ int fbwin_open(int w, int h) {
     }
     X.XMapWindow(X_dpy, X_win);
     X.XFlush(X_dpy);
-    /* PIN THE CLIENT AT ABSOLUTE 0,0. A managed toplevel is placed by the
-     * window manager, and kwin puts a decorated 1920x1080 client at 0,28:
-     * 28px of the monitor go to the title bar, so the game does not get
-     * the whole 1920x1080 it is rendering for. Asking for 0,0 moves the
-     * CLIENT (the WM slides the frame up so the client lands where asked),
-     * which is exactly the geometry xwininfo reports, and the window stays
-     * a MANAGED toplevel — a close still arrives as Unmap/WM_DELETE, so
-     * fb_window_closed() and the quit path are untouched. If a WM insists
-     * on its own placement this call is simply ignored. */
-    if (X.XMoveWindow) {
+    /* PIN THE CLIENT AT ABSOLUTE 0,0 — full screen only, for the 28px title
+     * bar above. A managed toplevel is placed by the window manager, and kwin
+     * puts a decorated 1920x1080 client at 0,28: 28px of the monitor go to the
+     * title bar, so the game does not get the whole 1920x1080 it is rendering
+     * for. Asking for 0,0 moves the CLIENT (the WM slides the frame up so the
+     * client lands where asked), which is exactly the geometry xwininfo
+     * reports, and the window stays a MANAGED toplevel — a close still arrives
+     * as Unmap/WM_DELETE, so fb_window_closed() and the quit path are
+     * untouched. If a WM insists on its own placement this call is simply
+     * ignored.
+     *
+     * A smaller window is NOT moved: at 0,0 with a title bar it would hang
+     * its frame off the top of the screen, and where a normal window sits is
+     * the window manager's business. */
+    if (full && X.XMoveWindow) {
         X.XMoveWindow(X_dpy, X_win, 0, 0);
         X.XFlush(X_dpy);
     }
@@ -1168,9 +1312,7 @@ int fbwin_open(int w, int h) {
      * sits 28px higher. The window stays MANAGED, so a close still arrives
      * as Unmap/WM_DELETE and fb_window_closed() ends the run as before.
      * A WM without EWMH ignores the property and the move below applies. */
-    if (X.XDisplayWidth && X.XDisplayHeight &&
-        w == X.XDisplayWidth(X_dpy, X_screen) &&
-        h == X.XDisplayHeight(X_dpy, X_screen)) {
+    if (full) {
         unsigned long st = X.XInternAtom(X_dpy, "_NET_WM_STATE", 0);
         unsigned long fs = X.XInternAtom(X_dpy, "_NET_WM_STATE_FULLSCREEN", 0);
         if (st && fs)
@@ -1217,23 +1359,86 @@ const uint32_t *fbwin_surface(int *w, int *h) {
     return (const uint32_t *)X_data;
 }
 
+/* FOLLOW THE SURFACE: re-size the image, and the window with it, to w x h.
+ *
+ * This is the GAME's direction of the resize handshake — its DISPLAY row, or
+ * its adoption of a "resize WxH" the user's drag produced. The surface is
+ * what the game draws, so it is the size that must be 1:1 on screen: the
+ * image is rebuilt at w x h and the window is asked for the same, which the
+ * ConfigureNotify then confirms without a second announcement (x_event).
+ *
+ * A caller that aliases its surface onto the old image (fbwin_surface) is
+ * left holding a pointer into a freed or unmapped buffer, and THAT is
+ * deliberate: fbdev re-binds through fbwin_surface() after every present, so
+ * the next frame draws into the new one. The frame in flight is dropped by
+ * the caller (fbwin_present returns 0), never packed from stale pixels.
+ */
+static int x_resize_surface(int w, int h) {
+    if (!X_open || w <= 0 || h <= 0) return 0;
+    if (X_shm_on) {
+        /* The server may still be reading the segment: wait for it to say
+         * otherwise before detaching, exactly as a present does. */
+        (void)x_shm_settle();
+        if (!X_open) return 0;          /* the window died under us */
+        x_shm_release();
+    } else {
+        if (X_img) { X.XFree(X_img); X_img = 0; }
+        if (X_data_owned) free(X_data);
+        X_data = 0;
+        X_data_owned = 0;
+    }
+    X_w = w;
+    X_h = h;
+    /* THE WINDOW IS ASKED FOR THE NEW SIZE ONLY WHEN IT IS NOT ALREADY THAT
+     * SIZE. During a user drag it already is (that is how the game learned
+     * the size), and asking again would move the window back to where the
+     * game's request lands instead of leaving the user's gesture alone. */
+    if (w != X_geom_w || h != X_geom_h) {
+        X_geom_w = w;
+        X_geom_h = h;
+        if (X.XResizeWindow)
+            X.XResizeWindow(X_dpy, X_win, (unsigned int)w, (unsigned int)h);
+        X.XFlush(X_dpy);
+    }
+    /* The requested size is the announced size: the game knows it, and a
+     * ConfigureNotify confirming it must not become a message back. */
+    X_pen_w = X_seen_w = X_ann_w = w;
+    X_pen_h = X_seen_h = X_ann_h = h;
+    if (!x_make_shm_image(w, h) && !x_make_image(w, h)) {
+        X_open = 0;
+        return 0;
+    }
+    X_dirty = 1;
+    if (getenv("FBWIN_TRACE"))
+        fprintf(stderr, "fbwin: window %dx%d (display resized)\n", w, h);
+    return 1;
+}
+
 int fbwin_present(const uint32_t *argb, int w, int h) {
     int x, y, bps;
     const char *argb_buf;
     if (!X_open || !argb) return 0;
-    /* A surface whose size differs from the window is NOT blitted.
-     * Re-mapping here would steal focus mid-run, and dropping is the
-     * honest answer: the game's next fb_open sizes the window. */
-    if (w != X_w || h != X_h) return 0;
 
     /* Pump EXPOSE/CONFIGURE/close AND QUEUE any keys that arrived since
      * the last poll — a present must never be the place a keystroke
-     * dies (see the key queue above). */
+     * dies (see the key queue above). This is also what settles a resize
+     * announcement (x_msg_settle), so it runs before the size test below. */
     x_drain(NULL, 0);
     /* The drain above may have just seen the window go away. Presenting
      * into a destroyed window is the SIGSEGV this guard exists for (see
      * FBWIN_DESTROY in x_event). */
     if (X_quit) return 0;
+    /* THE SURFACE CHANGED SIZE: the image and the window follow it, and this
+     * frame is dropped ON PURPOSE. The caller's buffer is the one just
+     * declared stale (see x_resize_surface), and fbdev re-binds through
+     * fbwin_surface() after every present, so the next frame draws into the
+     * new buffer. Blitting the old one would pack from freed or unmapped
+     * memory — the torn frame and the SIGSEGV this file already pays a settle
+     * to avoid. */
+    if (w != X_w || h != X_h) {
+        (void)x_resize_surface(w, h);
+        return 0;
+    }
     /* THE SERVER MAY STILL BE READING THE SHARED SEGMENT from the last
      * present, so this frame's pack waits for it to say otherwise. Before
      * the pack, not after: the pack IS the overwrite. (A caller that aliases
@@ -1399,6 +1604,33 @@ int fbwin_key(char *out, int cap) {
     return got;
 }
 
+/* One message from the window to the game, or "" when there is none.
+ *
+ * The window is an INPUT to the game in two ways, and they are deliberately
+ * different queues: keys are events the game consumes one at a time, and a
+ * resize is a STATE ("the display should be this size now") for which only
+ * the latest value matters. Sharing the key queue would deliver a drag as a
+ * burst of pushes and let a key fall off the end of it.
+ *
+ * The caller drains and clears: the message is delivered once. A second call
+ * with nothing new returns 0 and "" — which is also the answer on a
+ * windowless run, so a script can poll it unconditionally.
+ */
+int fbwin_msg(char *out, int cap) {
+    size_t n;
+    if (!out || cap < 1) return 0;
+    out[0] = 0;
+    if (!X_open) return 0;
+    x_drain(NULL, 0);
+    if (!X_msg[0]) return 0;
+    n = strlen(X_msg);
+    if (n + 1 > (size_t)cap) n = (size_t)cap - 1;
+    memcpy(out, X_msg, n);
+    out[n] = 0;
+    X_msg[0] = 0;
+    return 1;
+}
+
 void fbwin_close(void) {
     if (X_dpy) {
         if (X_open) X.XUnmapWindow(X_dpy, X_win);
@@ -1428,4 +1660,9 @@ void fbwin_close(void) {
     X_open = 0;
     X_w = 0;
     X_h = 0;
+    X_geom_w = X_geom_h = 0;
+    X_pen_w = X_pen_h = 0;
+    X_seen_w = X_seen_h = 0;
+    X_ann_w = X_ann_h = 0;
+    X_msg[0] = 0;
 }
