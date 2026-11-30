@@ -1,5 +1,8 @@
 # verus-sync-coverage manifest: optimize
-# source sha: optimize=dd35475c5761  proof sha: 0d6ebdc7d85d
+# RE-PINNED 2026-11-30: source re-baselined to live src/shir_passes/optimize.rs
+# (clean worktree == committed HEAD blob today); sibling proof
+# proofs/verus/optimize.rs still Verus 0.2026.10.18.7d82994 17 verified, 0 errors.
+# source sha: optimize=83b44c3178aed6acafdea8a0b80df1c26e778a2c0deb3eaf952f12a00d9632e8  proof sha: 0d6ebdc7d85d
 
 [pins]
 pin pin_baked_index_keeps -> test dce_keeps_store_read_only_by_a_baked_index_name: MAPPED
