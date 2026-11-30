@@ -4,8 +4,11 @@
 # (or is a sign/truncation corner) and the values are computed at RUN time, so
 # nothing can be folded away at compile time — which is also why the two end
 # values are DERIVED rather than written out: `-9223372036854775808` is not a
-# representable i64 literal (it is unary minus on 2^63) and writing the long
-# literals out would put the program in the BigInt domain, which does not wrap.
+# representable i64 literal (it is unary minus on 2^63). The BigInt domain (a
+# shell variable holding more digits than an i64, or a value tainted by one)
+# reduces to 64-bit two's complement at every operator boundary too, so long
+# literals there would be correct — this fixture still derives them to stay on
+# the i64 path, and `08_bigint`/`67_arith_overflow` cover the edges.
 half=$(( 1 << 62 ))
 max=$(( half + half - 1 ))
 min=$(( 0 - max - 1 ))

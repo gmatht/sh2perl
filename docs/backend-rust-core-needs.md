@@ -706,3 +706,41 @@ this shape prints the line without the `line N:` part where bash prints it, and
 the fuzz net's grammar does not generate the combination (a `readonly` refusal
 after a file-reading multi-stage pipeline), because it is the front end's
 statement identity that is missing, not the backend's rendering.
+
+## 12. BUG: an array-element write is dropped before another write to it
+
+Two consecutive writes to the SAME element lose the first one, even when the
+second READS the element (or a variable read from it). Minimal reproducer:
+
+```sh
+arr[0]=7
+arr[0]=$((arr[0] + 1))
+echo "${arr[0]}"
+```
+
+bash prints `8`; the emitted program prints `1`, because the seed store never
+appears in the generated Rust — with an `echo` between the two writes it does.
+Same for a large seed (`arr[0]=9223372036854775807`) and for a second array, so
+it is the statement pair, not the value. This is a dropped store, i.e. a
+correctness bug in an emitted-text rewrite, and it predates the arithmetic work
+(the overflow fixture hit it while forcing an array accumulator and was shaped
+around it: `67_arith_overflow` reads the seed before the accumulating write).
+
+The differential net does not cover it because no arm writes the same element
+twice; adding one would make `rust_fuzz` report a divergence, so it is recorded
+here instead of being asserted.
+
+## 13. BUG: division by zero inside a quoted expansion prints a value where bash prints none
+
+```sh
+echo "div=$((1 / 0))"
+echo after
+```
+
+bash writes `…: 1 / 0: division by 0 (error token is "0")` to stderr, abandons
+THAT command (so no `div=` line appears), continues with `after`, and exits 0.
+The emitted program prints `div=0` and no message. The `__SH_ARITH_ERR` arm that
+nulls an expansion on a div/mod-by-zero error reaches the bare-`$(( ))` and
+assignment shapes but not this one, so the error is swallowed into a `0`.
+Recorded rather than fixed: the overflow fixture covers every wrap shape and
+deliberately leaves div-by-zero out (`67_arith_overflow` says so in place).

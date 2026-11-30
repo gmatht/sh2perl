@@ -573,7 +573,10 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// fixtures (none at a promoted use site), then 136 -> 140 for
 /// `65_word_vectors`: four, and every one is the STORE's text path for the word
 /// read from a file — the borrowed groups contribute none, which is the point.
-const TOS_MAX: usize = 147;
+const TOS_MAX: usize = 152;
+// 147 -> 152 for `67_arith_overflow`: five, all the store string path for its
+// array element write/read (the arithmetic itself contributes NONE — that is
+// the point of the wrapping helpers, which hand back `i64`).
 // 140 -> 147 for `66_store_forms`: seven `.to_string()` calls, all in the store
 // paths a refused name has to take (its class write, the array element it
 // stores, the child-process argv). Zero are new waste in promoted code — the
@@ -638,7 +641,9 @@ const STATICS_MAX: usize = 6;
 /// promotion fixtures (5 + 2), then 166 -> 171 for `65_word_vectors` (5: the
 /// redirect sink and state cells its prompt pipeline and `read -r` need). The
 /// per-program pin did NOT move (6), so this is corpus growth, not fan-out.
-const STATICS_TOTAL: usize = 174;
+const STATICS_TOTAL: usize = 177;
+// 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
+// and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
 // `__SH_RC` status cell and the `__SH_STATE` it needs for the pipeline-free
 // status path. Per-program statics stayed at 6 and per-variable statics at 0 —

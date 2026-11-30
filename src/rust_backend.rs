@@ -8254,12 +8254,25 @@ impl Render {
             // the arith renderer had to suffix each literal operand. Pinning
             // the type here lets those suffixes go, and is what makes
             // `x = x + 1` compile whether or not a store widened it first.
-            let ty = if self.is_num(name)
-                && (!self.i64_omittable.contains(name) || has_wide_int_literal(&e))
+            let numeric = self.is_num(name)
+                && (!self.i64_omittable.contains(name) || has_wide_int_literal(&e));
+            let ty = if numeric { ": i64" } else { "" };
+            // A plain integer initializer is grouped (`9_223_372_036_854_775_807`):
+            // an ungrouped long literal is `clippy::unreadable_literal`, i.e. an
+            // error under `-D warnings` in the generated program (found by
+            // `67_arith_overflow`). `group_digits` only touches 5+ digit
+            // integers, so short literals keep their text.
+            let e = if numeric
+                && !e.is_empty()
+                && e
+                    .strip_prefix('-')
+                    .unwrap_or(&e)
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
             {
-                ": i64"
+                group_digits(&e)
             } else {
-                ""
+                e
             };
             return format!("{kw} {m}{ty} = {e};");
         }
@@ -8521,7 +8534,10 @@ impl Render {
             return format!("__sh_ps_word({key}).to_string()");
         }
         let m = self.tls(name);
-        format!("__sh_v_w_at({m}, {key} as usize).to_string()")
+        // `index_usize`: a literal index needs no `as usize` cast (clippy's
+        // `unnecessary_cast` under `-D warnings`), a computed one gets the
+        // total `TryFrom` form.
+        format!("__sh_v_w_at({m}, {}).to_string()", Self::index_usize(key))
     }
 
     /// Array element write (index arrays; grows as needed). The value is
@@ -8566,8 +8582,11 @@ impl Render {
             // an integer literal is already an i64: no parse, no owned String.
             // The word arrives as `("20".to_string())`, so the literal is
             // unwrapped from its quoting AND its `to_string()` before the test.
+            // `group_digits`: a bare 9223372036854775807 in the emitted text
+            // is `clippy::unreadable_literal`, i.e. an error under `-D
+            // warnings` (found by `67_arith_overflow`).
             let num = Self::int_literal_of(val)
-                .map(|n| n.to_string())
+                .map(|n| group_digits(&n.to_string()))
                 .unwrap_or_else(|| format!("({val}).trim().parse::<i64>().unwrap_or(0)"));
             return format!(
                 "{{ let __val = {num}; __sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); let i: usize = {idx}; \
@@ -9154,6 +9173,27 @@ impl Render {
         self.arith_bigint_inner(a)
     }
 
+    /// Reduce a BigInt expression to the 64-bit two's complement value bash
+    /// would have. This domain exists for values a shell variable can hold as
+    /// TEXT (digits beyond i64, `2**64+1`) and for tainted variables, so the
+    /// arithmetic is done exactly and then brought back into range at every
+    /// OPERATOR boundary — bash does not compute exact maths and print it, it
+    /// converts to `intmax_t` and wraps: `x=99999999999999999999;
+    /// echo $((x))` prints 7766279631452241919 (that value mod 2^64, as two's
+    /// complement), and `$(( 2**64 ))` is 0.
+    ///
+    /// Wrapping per boundary (not once at the end) is what keeps `/`, `%` and
+    /// the comparisons right: they are NOT homomorphic over the reduction, so
+    /// they must see already-wrapped operands. `+ - * **` are, so the result
+    /// wrap is exact and also keeps intermediates inside the range (bash wraps
+    /// each step of `**`).
+    fn bigwrap(&mut self, e: &str) -> String {
+        self.add_helper("bigw64");
+        // one paren layer only: the operands already come wrapped, and
+        // `__sh_w64((a + b))` is `clippy::unused_parens` under `-D warnings`.
+        format!("__sh_w64({})", Self::unparen(e))
+    }
+
     fn arith_bigint_inner(&mut self, a: &ArithAst) -> String {
         match a {
             ArithAst::Num(n) => format!("num_bigint::BigInt::from({}i64)", group_digits(&n.to_string())),
@@ -9161,18 +9201,20 @@ impl Render {
                 // bigint Str var (decimal text) → parse; Int var → from.
                 if self.bigint_vars.contains(n) {
                     let v = self.read_str(n);
-                    format!("({v}.trim().parse::<num_bigint::BigInt>().unwrap_or(num_bigint::BigInt::from(0)))")
+                    let parsed = format!("({v}.trim().parse::<num_bigint::BigInt>().unwrap_or(num_bigint::BigInt::from(0)))");
+                    self.bigwrap(&parsed)
                 } else if self.is_num(n) {
                     format!("num_bigint::BigInt::from({})", self.read_num(n))
                 } else {
                     let v = self.read_str(n);
-                    format!("({v}.trim().parse::<num_bigint::BigInt>().unwrap_or(num_bigint::BigInt::from(0)))")
+                    let parsed = format!("({v}.trim().parse::<num_bigint::BigInt>().unwrap_or(num_bigint::BigInt::from(0)))");
+                    self.bigwrap(&parsed)
                 }
             }
             ArithAst::Bin { op, lhs, rhs } => {
                 let l = self.arith_bigint_inner(lhs);
                 let r = self.arith_bigint_inner(rhs);
-                match op.as_str() {
+                let e = match op.as_str() {
                     "+" => format!("({l} + {r})"),
                     "-" => format!("({l} - {r})"),
                     "*" => format!("({l} * {r})"),
@@ -9184,13 +9226,21 @@ impl Render {
                         // exp as u32 (huge exps infeasible anyway).
                         format!("({l}.pow({r}.to_string().parse::<u32>().unwrap_or(u32::MAX)))")
                     }
+                    // `& | ^ << >>` cannot overflow, and in this domain they
+                    // still take the pre-existing `+` fallback (a separate,
+                    // pre-existing gap in the BigInt renderer); wrapping them
+                    // would not make them right.
                     _ => format!("({l} + {r})"),
-                }
+                };
+                self.bigwrap(&e)
             }
             ArithAst::Un { op, arg } => {
                 let v = self.arith_bigint_inner(arg);
                 match op.as_str() {
-                    "-" => format!("(-{v})"),
+                    "-" => {
+                        let e = format!("(-{v})");
+                        self.bigwrap(&e)
+                    }
                     _ => v,
                 }
             }
@@ -9491,7 +9541,16 @@ impl Render {
             IrExpr::Call { func, args } if func == "arith" => {
                 let text = str_arg(args, 0).unwrap_or("").replace(GLOB_SENTINEL, "");
                 if let Some(e) = self.arith_text_bool(&text) {
-                    format!("{{ let __b = ({e}); __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}")
+                    // Strip ONE fully-wrapping paren pair: a comparison renders
+                    // as `(l op r)` for safe embedding, but in `let __b = …`
+                    // position the layer is redundant and `-D unused-parens`
+                    // rejects it (a `for ((k < 3))` guard is exactly that).
+                    // Only a pair that closes at the very end is removed, so
+                    // `(a) + (b)` keeps both of its own.
+                    format!(
+                        "{{ let __b = {}; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}",
+                        Self::unparen(&e)
+                    )
                 } else if text.contains("$(") {
                     format!("{{ let __v = {}; __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v != 0 }}", self.arith_text_unparsed(&text, true))
                 } else {
@@ -10578,7 +10637,15 @@ impl Render {
                     .join(" ");
                 let (e, is_bool) = self.let_expr_bool(&text);
                 if is_bool {
-                    format!("{{ let __b = {e}; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}")
+                    // `let_expr_bool` renders a comparison as `(l op r)` for
+                    // safe embedding; in `let __b = …` position the layer is
+                    // redundant and `-D unused-parens` rejects it (a `for
+                    // ((k < 3))` guard over a STORE-resident counter is
+                    // exactly that shape).
+                    format!(
+                        "{{ let __b = {}; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b }}",
+                        Self::unparen(&e)
+                    )
                 } else {
                     format!("{{ let __v = ({e}); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v != 0 }}")
                 }
@@ -18458,7 +18525,7 @@ struct IrRedirectInfo {
 const HELPER_ORDER: &[&str] = &[
     // the wrapping arithmetic helpers `Render::num_binop` emits (bash's
     // 64-bit wrap; a plain operator panics in a debug build)
-    "add", "sub", "mul", "neg", "shl", "shr",
+    "add", "sub", "mul", "neg", "shl", "shr", "bigw64",
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
     "cap_bytes", "capture_rc", "spawn", "pipe", "stage", "ps", "run", "run_argv", "readline", "read_fields", "split_ifs",
     "fnmatch", "status", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
@@ -18709,6 +18776,23 @@ fn helper_source(h: &str) -> &'static str {
 }"#,
         "mod" => r#"fn __sh_mod(a: i64, b: i64) -> i64 {
     if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
+}"#,
+        // The BigInt domain's 64-bit reduction (see `Render::bigwrap`): bash
+        // wraps on CONVERSION as well, so a variable holding
+        // 99999999999999999999 is 7766279631452241919 in arithmetic. Exact
+        // maths here would print the number bash never prints — in a debug
+        // AND a release build — so every operator boundary passes through
+        // this. `% m` then `+= m` if negative is a non-negative residue;
+        // subtracting `m` when it reaches 2^63 re-centres it as two's
+        // complement.
+        "bigw64" => r#"fn __sh_w64(v: num_bigint::BigInt) -> num_bigint::BigInt {
+    use num_bigint::BigInt;
+    let m = BigInt::from(1u8) << 64usize;
+    let mut r = v % &m;
+    if r < BigInt::from(0) { r += &m; }
+    let half = BigInt::from(1u8) << 63usize;
+    if r >= half { r -= &m; }
+    r
 }"#,
         // zero-remainder test for huge dividends (t89 `n % i == 0`).
         // Parses via BigInt (correct past i64); small divisors fast
