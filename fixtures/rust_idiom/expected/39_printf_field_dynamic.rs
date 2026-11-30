@@ -251,10 +251,10 @@ fn main() {
     __s
 };
     __sh_print_words::<Word>(&[&[format!("name={}|{}|{}\n", __sh_printf_conv('s', "", 5, -1, &(name)).unwrap_or_default(), __sh_printf_conv('s', "-", 5, -1, &(name)).unwrap_or_default(), __sh_printf_conv('s', "", 0, 2, &(name)).unwrap_or_default()).into()]]);
-    __sh_print_words::<Word>(&[&[format!("{}|{}|{}|{}\n", __sh_printf_conv('d', "0", 5, -1, &(n)).unwrap_or_default(), __sh_printf_conv('d', "", 3, -1, &(n)).unwrap_or_default(), __sh_printf_conv('d', "+", 0, 3, "7").unwrap_or_default(), __sh_printf_conv('d', " 0", 8, -1, &(n)).unwrap_or_default()).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}][{}]\n", __sh_printf_conv('c', "", 3, -1, &(c1)).unwrap_or_default(), __sh_printf_conv('c', "-", 3, -1, "y").unwrap_or_default()).into()]]);
+    __sh_print_words::<Word>(&[&[format!("{}|{}|+007|{}\n", __sh_printf_conv('d', "0", 5, -1, &(n)).unwrap_or_default(), __sh_printf_conv('d', "", 3, -1, &(n)).unwrap_or_default(), __sh_printf_conv('d', " 0", 8, -1, &(n)).unwrap_or_default()).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}][y  ]\n", __sh_printf_conv('c', "", 3, -1, &(c1)).unwrap_or_default()).into()]]);
     __sh_print_words(&[&["a\tb|abc|        ab\n"]]);
     __sh_print_words(&[&["k=7\n"]]);
-    __sh_print_words::<Word>(&[&[format!("{}\n", __sh_printf_conv('s', "", 5, -1, "").unwrap_or_default()).into()]]);
+    __sh_print_words(&[&["     \n"]]);
     __sh_print_words(&[&["[-42][07][ -7][   ab]\n"]]);
 }

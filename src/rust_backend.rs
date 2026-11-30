@@ -3271,9 +3271,12 @@ fn exact_printf_text(plan: &PrintfPlan, args: &[String]) -> Option<String> {
                 PrintfSeg::Padded(c) => {
                     // A literal argument (or bash's "no argument" padding)
                     // formatted with bash's OWN field rules, at render time.
+                    // A slot bash pads because the call ran out of arguments
+                    // is the EMPTY word: foldable, not a reason to keep the
+                    // whole call dynamic (`printf '%5s\n'` prints five spaces).
                     let arg = match args.get(ai) {
                         Some(a) => a.clone(),
-                        None => String::new(),
+                        None => "\"\"".to_string(),
                     };
                     out.push_str(&bash_printf_field(c, &arg)?);
                     ai += 1;
@@ -3382,6 +3385,41 @@ fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
             };
             Some(pad_to(body, sign, c.prec.is_none()))
         }
+        // `%u %o %x %X`: the run-time helper's own arithmetic, done here on a
+        // literal. `%#o`'s leading 0 is a DIGIT (it goes into the body and the
+        // zero fill lands before it); `%#x`'s `0x` is a PREFIX (it goes before
+        // the fill), which is exactly how `__sh_printf_conv` builds the two.
+        'u' | 'o' | 'x' | 'X' => {
+            let n = printf_u64_lit(&value)?;
+            let mut prefix = String::new();
+            let mut body = match c.conv {
+                'o' => {
+                    let mut o = format!("{n:o}");
+                    if c.flags.contains('#') && o != "0" {
+                        o.insert(0, '0');
+                    }
+                    o
+                }
+                'u' => n.to_string(),
+                _ => {
+                    let h = if c.conv == 'x' {
+                        format!("{n:x}")
+                    } else {
+                        format!("{n:X}")
+                    };
+                    if c.flags.contains('#') && h != "0" {
+                        prefix.push_str(if c.conv == 'x' { "0x" } else { "0X" });
+                    }
+                    h
+                }
+            };
+            if let Some(p) = c.prec {
+                while body.len() < p {
+                    body.insert(0, '0');
+                }
+            }
+            Some(pad_to(body, &prefix, c.prec.is_none()))
+        }
         _ => None,
     }
 }
@@ -3452,6 +3490,35 @@ fn printf_int_lit(arg: &str) -> Option<i64> {
     t.parse().ok()
 }
 
+/// The integer `%u`/`%o`/`%x`/`%X` print for a literal argument, or `None`
+/// when the literal is not a shape `__sh_atou` reads exactly.
+///
+/// `__sh_atou` — the run-time parse every integer conversion goes through —
+/// reads a canonical decimal or a `0x` hex literal and yields 0 for everything
+/// else, `-5` included (`u64::parse` has no sign). bash's `%u` of -5 is
+/// 18446744073709551611, so freezing that here would make a LITERAL argument
+/// print different bytes from the same text in a variable. Every shape this
+/// refuses keeps the run-time call, where the two agree by construction.
+/// `arg` here is the argument's TEXT (already unescaped by
+/// [`bash_printf_field`]), not its Rust source.
+fn printf_u64_lit(t: &str) -> Option<u64> {
+    let t = t.trim();
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(h, 16).ok();
+    }
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `010` is octal to bash's `%u` and decimal to `__sh_atou`: refuse
+    if t.len() > 1 && t.starts_with('0') {
+        return None;
+    }
+    t.parse().ok()
+}
+
 /// A raw format fragment written as a `format!` template (a literal brace is
 /// not a specifier, so it is doubled).
 fn printf_format_lit(raw: &str) -> String {
@@ -3491,6 +3558,13 @@ fn printf_int_arg(a: &str) -> String {
 /// literals: the template is replayed once per bash pass, `%d` reads through
 /// the same `__sh_atoi` the interpreter uses, and a slot bash would pad
 /// (`printf '%d %d' 1`) is the empty string / zero.
+///
+/// Every slot whose ARGUMENT is a literal folds to its exact text here, one
+/// slot at a time — a mixed call like `printf '%05d|%s|%5s\n' "$n" "$v" ab`
+/// keeps two run-time slots and prints `ab`'s padding from the template.
+/// The whole-call fold in [`exact_printf_text`] is only the case where every
+/// slot folds; this one is what makes a single literal argument stop paying
+/// for a `__sh_printf_conv` call.
 fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
     let passes = printf_passes(plan, args.len());
     let mut fmt_src = String::new();
@@ -3500,19 +3574,34 @@ fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
         for seg in &plan.segs {
             match seg {
                 PrintfSeg::Lit(t) => fmt_src.push_str(&printf_format_lit(t)),
+                // CONSTANT-ARGUMENT SPECIALIZATION, slot by slot: an argument
+                // that is a LITERAL is text this pass already knows, so it goes
+                // into the template instead of an interpolation slot — even when
+                // a sibling slot in the same call is a run-time value. bash's
+                // "no argument" padding is the same constant (the empty word for
+                // `%s`, zero for `%d`).
                 PrintfSeg::Str => {
-                    fmt_src.push_str("{}");
-                    match args.get(ai) {
-                        Some(a) => exprs.push(a.clone()),
-                        None => exprs.push("\"\"".to_string()),
+                    match args.get(ai).map_or(Some(String::new()), |a| {
+                        printf_str_lit(a)
+                    }) {
+                        Some(t) => fmt_src.push_str(&printf_format_lit(&t)),
+                        None => {
+                            fmt_src.push_str("{}");
+                            exprs.push(args.get(ai).cloned().unwrap_or_default());
+                        }
                     }
                     ai += 1;
                 }
                 PrintfSeg::Int => {
-                    fmt_src.push_str("{}");
-                    match args.get(ai) {
-                        Some(a) => exprs.push(printf_int_arg(a)),
-                        None => exprs.push("0".to_string()),
+                    match args.get(ai).map_or(Some(0), |a| printf_int_lit(a)) {
+                        Some(v) => fmt_src.push_str(&printf_format_lit(&v.to_string())),
+                        None => {
+                            fmt_src.push_str("{}");
+                            exprs.push(match args.get(ai) {
+                                Some(a) => printf_int_arg(a),
+                                None => "0".to_string(),
+                            });
+                        }
                     }
                     ai += 1;
                 }
@@ -3533,6 +3622,18 @@ fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
                         // re-applies the format per element, which a single
                         // field cannot express. Refuse; don't guess.
                         return None;
+                    }
+                    // A literal argument under a render-time-known SPEC is a
+                    // constant too: bash's field rules (width, precision, the
+                    // `0` flag's own limits, `%#o`'s digit vs `%#x`'s prefix,
+                    // `%b`'s escape expansion) run here, not per print.
+                    if let Some(t) = args
+                        .get(ai)
+                        .map_or_else(|| bash_printf_field(c, "\"\""), |a| bash_printf_field(c, a))
+                    {
+                        fmt_src.push_str(&printf_format_lit(&t));
+                        ai += 1;
+                        continue;
                     }
                     fmt_src.push_str("{}");
                     // a string LITERAL is already `&str`: borrowing it again
@@ -30373,13 +30474,61 @@ mod printf_interpreter_tests {
             out.contains("__sh_printf_conv('s', \"\", 5, -1, &(x)).unwrap_or_default()"),
             "the width did not reach the baked call:\n{out}"
         );
+        // The LITERAL arguments in the same call are constants, so they are in
+        // the template — `%05d` of 7 is `00007` and `%.2s` of `ab` is `ab`
+        // computed here, not per print. (This assertion used to accept
+        // `__sh_printf_conv('d', \"0\", 5, -1, \"7\")`: a run-time call for a
+        // constant, which constant-argument specialization removes.)
         assert!(
-            out.contains("__sh_printf_conv('d', \"0\", 5, -1, \"7\")"),
-            "the zero flag / width / literal argument did not bake:\n{out}"
+            out.contains("[{}|00007|ab]\\n"),
+            "the constant arguments were not folded into the template:\n{out}"
         );
         assert!(
-            out.contains("__sh_printf_conv('s', \"\", 0, 2"),
-            "the precision did not bake:\n{out}"
+            !out.contains("__sh_printf_conv('d'"),
+            "a literal `%05d` argument still pays a run-time conversion:\n{out}"
+        );
+        assert!(
+            !out.contains("__sh_printf_conv('s', \"\", 0, 2"),
+            "a literal `%.2s` argument still pays a run-time conversion:\n{out}"
+        );
+    }
+
+    /// CONSTANT-ARGUMENT SPECIALIZATION: a literal argument under a baked field
+    /// spec is a compile-time constant, including the `#` forms — `%#o`'s
+    /// leading 0 is a digit (inside the body, so the zero fill lands before
+    /// it), `%#x`'s `0x` is a prefix (before the fill). A DYNAMIC sibling in
+    /// the same call keeps its baked-spec call, and the two must agree byte for
+    /// byte with bash.
+    #[test]
+    fn literal_argument_under_a_field_spec_is_a_constant() {
+        let out = render("n=$(printf %s 7)\nprintf '%#o|%#08x|%u|%5s|%.3d' 8 255 42 ab 7\nprintf '%#x|%5s' 16 \"$n\"\n");
+        assert!(
+            out.contains("\"010|0x0000ff|42|   ab|007\""),
+            "the constant conversions were not folded with bash's field rules:\n{out}"
+        );
+        for gone in [
+            "__sh_printf_conv('o'",
+            "__sh_printf_conv('u'",
+            "__sh_printf_conv('X'",
+        ] {
+            assert!(
+                !out.contains(gone),
+                "a literal argument still reaches the run-time conversion: {gone}\n{out}"
+            );
+        }
+        // the DYNAMIC value in the second call keeps its baked spec, and the
+        // literal `%#x` of 16 next to it folded to `0x10`
+        assert!(
+            out.contains("__sh_printf_conv('s', \"\", 5, -1, &(n))"),
+            "the dynamic sibling lost its baked spec:\n{out}"
+        );
+        assert!(
+            out.contains("0x10|"),
+            "the literal `%#x` of 16 did not fold:\n{out}"
+        );
+        assert!(
+            !out.contains("fn __sh_printf("),
+            "the interpreter shipped for a literal format:\n{out}"
         );
     }
 

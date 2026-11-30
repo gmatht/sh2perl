@@ -327,7 +327,7 @@ fn main() {
     __sh_print_words(&[&["   42|42   |00042|+42| 42\n"]]);
     __sh_print_words(&[&["042|     042|   ab|    a\n"]]);
     __sh_print_words(&[&["  abc|    a\n"]]);
-    __sh_print_words::<Word>(&[&[format!("{}|{}|{}|{}|{}\n", __sh_printf_conv('o', "#", 0, -1, "8").unwrap_or_default(), __sh_printf_conv('o', "#0", 8, -1, "8").unwrap_or_default(), __sh_printf_conv('x', "#", 0, -1, "255").unwrap_or_default(), __sh_printf_conv('X', "#0", 8, -1, "255").unwrap_or_default(), __sh_printf_conv('u', "", 0, -1, "42").unwrap_or_default()).into()]]);
+    __sh_print_words(&[&["010|00000010|0xff|0X0000FF|42\n"]]);
     {
         let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File::create("num.txt").or_else(|_| std::fs::File::open("/dev/null")).ok());
@@ -349,7 +349,7 @@ __any
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path = __oldinp;
     }
-    __sh_print_words::<Word>(&[&[format!("{}|{}\n", __sh_printf_conv('x', "#0", 8, -1, &(__sh_v_s("v"))).unwrap_or_default(), __sh_printf_conv('s', "", 5, 2, "abc").unwrap_or_default()).into()]]);
+    __sh_print_words::<Word>(&[&[format!("{}|   ab\n", __sh_printf_conv('x', "#0", 8, -1, &(__sh_v_s("v"))).unwrap_or_default()).into()]]);
     __sh_print_words(&[&["[abc] 42 -42\n"]]);
     __sh_print_words(&[&["a\nb\n"]]);
     __sh_print_words(&[&["100%|-42\n"]]);

@@ -318,6 +318,30 @@ with the reason per name.
   slotless `printf '100%%\n'` used to). After: 5 specialized / 1 interpreted
   / 114 lines, all 114 in the dynamic fixture; `20` (235 lines) versus `19`
   (31 lines) is what keeping the interpreter costs.
+- **Constant-argument specialization (measured).** The rule the classification
+  follows is: the format is render-time knowledge, so a slot whose ARGUMENT is
+  also a literal is a constant. `bash_printf_field` computes it with bash's own
+  field rules at render time — width, precision (a minimum digit count for
+  integers, a maximum width for `%s`/`%b`), the sign living in the prefix, the
+  `0` flag ignored for strings/`%c`/`%b` and once a precision is given, `%#o`'s
+  leading 0 as a DIGIT inside the body versus `%#x`'s `0x` as a PREFIX before
+  the fill, and `%b`'s escapes expanded before truncation — and `%u`/`%o`/`%x`/
+  `%X` are folded too, through `printf_u64_lit`, which accepts only the shapes
+  `__sh_atou` reads exactly (a canonical decimal or `0x` hex) so a literal
+  argument can never print different bytes from the same text in a variable.
+  A call is folded SLOT BY SLOT, so one literal argument no longer pays for the
+  whole call: a mixed `printf '%#o|%#08x' 8 "$n"` keeps one run-time conversion
+  and prints the first from the template. `pfv` (`__sh_printf_conv` CALL
+  sites, the interpreter's own body excluded) is the measurement: **14 -> 11**
+  over the 74 fixtures, and no interpreter status moved (`pfn` 3, `pfc` 4
+  before and after; no fixture with a literal format ever shipped it).
+  `39_printf_field_dynamic` 10 -> 7 (its literal `%+.3d`/`%-3c`/`%5s`
+  arguments), `62_printf_literal_fields` 7 -> 1 (its `%#o`/`%#08o`/`%#x`/
+  `%#08X`/`%u`/`%5.2s` constants), and the three dynamic-format fixtures keep
+  exactly the one call inside the interpreter body. `PRINTF_CONV_MAX` pins the
+  total and `PRINTF_CONV_FIXTURES` names the five fixtures allowed a non-zero
+  count with the reason; every other fixture must be 0, so a new program that
+  keeps a constant conversion fails by name.
 - **Fixtures pin both sides**: `19_printf_literal` is the specialized path
   (four literal sites including `%%` and literal braces; zero
   `__sh_printf`, identical output), `20_printf_dynamic` is the fallback (a

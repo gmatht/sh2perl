@@ -145,6 +145,13 @@
 //!   proof (`pfn` 0, `pfi` 0, `__sh_printf_conv` calls only);
 //! * `printf '%s…' "$x"` with no spec becomes a single `format!` with a
 //!   compile-time template.
+//! * a slot whose ARGUMENT is a literal folds to its own bytes even when a
+//!   sibling slot is dynamic: the fold is per slot, so `printf '%#o|%08x' 8 "$n"`
+//!   prints the `010` from the template and only the second slot is a call.
+//!
+//! `pfv` counts emitted `__sh_printf_conv(` CALL sites (the interpreter's own
+//! body excluded) — that is the direct measure of constant-argument
+//! specialization: every remaining one is a slot whose VALUE is dynamic.
 //!
 //! The census families measure how much of that is left: `pfn` counts emitted
 //! `fn __sh_printf` bodies, `pfc` its call sites, `pfi` the interpreter's call
@@ -593,6 +600,37 @@ const OWNED_TABLES_MAX: usize = 0;
 /// genuinely computed at run time. Both counts are taken from emitted TEXT.
 const PRINTF_FN_MAX: usize = 3;
 const PRINTF_CALL_MAX: usize = 4;
+/// Emitted `__sh_printf_conv(` CALL sites. A literal format resolves its field
+/// specs at render time, so the only conversions that may reach this function
+/// are the ones whose ARGUMENT is dynamic: a literal argument under a spec is a
+/// constant this backend computes itself (`bash_printf_field`). Pinned at the
+/// exact measured value (11) so a slot that stops folding — or a fold that
+/// starts refusing a literal it used to freeze — fails the run:
+///   * 3 — the interpreter body itself, once in each of the three fixtures
+///     whose format is computed at run time (`20`, `35`, `36`);
+///   * 7 — `39_printf_field_dynamic`, whose values come out of a capture;
+///   * 1 — `62_printf_literal_fields`, `printf '%#08x' "$v"` after a `read`.
+const PRINTF_CONV_MAX: usize = 11;
+
+/// The only fixtures whose emitted `__sh_printf_conv` CALL count may be
+/// non-zero, and why the calls are not foldable: every other fixture must fold
+/// every literal argument, so a new program that keeps a constant conversion
+/// fails the run by name instead of being absorbed into the total.
+/// The most CALLS (the interpreter body excluded) any one fixture may keep.
+/// `39_printf_field_dynamic` is the measured maximum at 7 — one per dynamic
+/// value under a baked field spec.
+const PRINTF_CONV_PER_FIXTURE_MAX: usize = 7;
+
+const PRINTF_CONV_FIXTURES: &[(&str, &str)] = &[
+    ("20_printf_dynamic", "the interpreter body, format computed at run time"),
+    (
+        "35_printf_computed_fields",
+        "the interpreter body, every spec chosen at run time",
+    ),
+    ("36_printf_fields", "the interpreter body, format pasted together"),
+    ("39_printf_field_dynamic", "every value comes from a capture"),
+    ("62_printf_literal_fields", "one value read from a file at run time"),
+];
 
 /// The ONLY fixture allowed to ship the interpreter, and it must: its format is
 /// assembled at run time (`piece='%s'; fmt="$piece/$piece\n"`). Every other
@@ -978,6 +1016,12 @@ struct Census {
     /// emitted `__sh_printf(` CALL sites (the definition excluded): a program
     /// with only literal formats must have none.
     printf_call: usize,
+    /// emitted `__sh_printf_conv(` CALL sites (the definition excluded) — the
+    /// per-conversion function a literal format with a FIELD SPEC reaches. A
+    /// slot whose ARGUMENT is a literal is a compile-time constant, so it must
+    /// not appear here at all: the count is the direct measure of
+    /// constant-argument specialization. Pinned by [`PRINTF_CONV_MAX`].
+    printf_conv: usize,
     /// emitted `#[allow(…)]` attributes, INCLUDING the crate-level
     /// `#![allow(…)]`. The backend's naming does the job a lint suppression
     /// would do, so the emitted program must carry none. Pinned by
@@ -1014,6 +1058,7 @@ impl Census {
             lit_tos: count("\".to_string()"),
             printf_fn: count("fn __sh_printf("),
             printf_call: count("__sh_printf(") - count("fn __sh_printf("),
+            printf_conv: count("__sh_printf_conv(") - count("fn __sh_printf_conv("),
             allows: code.lines().filter(|l| attr_suppression(l)).count(),
             bare_unwraps: count(".unwrap()"),
             owned_tables: code
@@ -1047,6 +1092,7 @@ impl Census {
         self.lit_tos += o.lit_tos;
         self.printf_fn += o.printf_fn;
         self.printf_call += o.printf_call;
+        self.printf_conv += o.printf_conv;
         self.allows += o.allows;
         self.bare_unwraps += o.bare_unwraps;
         self.owned_tables += o.owned_tables;
@@ -2009,8 +2055,8 @@ fn main() {
         std::process::exit(debashl::fuzz_net::drive(opts));
     }
     println!(
-        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
-        "fixture", "lines", "let", "store", "st", "pfx", "pfi", "pfl", "pfn", "pfc", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
+        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
+        "fixture", "lines", "let", "store", "st", "pfx", "pfi", "pfl", "pfn", "pfc", "pfv", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
     );
     let mut idiom_total = Idioms::default();
     let mut mirror_ok = 0usize;
@@ -2255,6 +2301,35 @@ fn main() {
                 "{name:<20} PRINTF-INTERPRETER-MISSING: this fixture's format is computed at run time, so the interpreter must still be emitted"
             );
             failures += 1;
+        }
+        // Constant-argument specialization, asserted per fixture from emitted
+        // TEXT: a program whose printf arguments are literals must not keep a
+        // run-time `__sh_printf_conv` call, and the fixtures that legitimately
+        // have one must still have it (else this guard proves nothing).
+        let conv_allowed = PRINTF_CONV_FIXTURES.iter().find(|(f, _)| *f == name);
+        match (c.printf_conv, conv_allowed) {
+            (0, None) => {}
+            (0, Some((_, why))) => {
+                println!(
+                    "{name:<20} PRINTF-CONV-MISSING: this fixture's conversions are run-time ({why}), so the baked-spec call must still be emitted"
+                );
+                failures += 1;
+            }
+            (n, Some(_)) => {
+                if n > c.printf_fn && c.printf_conv - c.printf_fn > PRINTF_CONV_PER_FIXTURE_MAX {
+                    println!(
+                        "{name:<20} PRINTF-CONV-UNFOLDED: {n} __sh_printf_conv call(s) for a fixture whose values are dynamic ({})",
+                        c.printf_conv - c.printf_fn
+                    );
+                    failures += 1;
+                }
+            }
+            (n, None) => {
+                println!(
+                    "{name:<20} PRINTF-CONV-UNFOLDED: {n} __sh_printf_conv call(s) in a program whose printf arguments are literals"
+                );
+                failures += 1;
+            }
         }
         max_static_decls = max_static_decls.max(c.static_decls);
         max_vstore = max_vstore.max(c.vstore);
@@ -2533,17 +2608,17 @@ fn main() {
             .filter(|s| s.fixture == name)
             .count();
         println!(
-            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
+            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
             c.lines, c.promoted, c.stored, c.static_decls, c.printf_specialized, c.printf_interpreted,
-            c.printf_lines, c.printf_fn, c.printf_call, c.word_borrowed, c.to_string,
+            c.printf_lines, c.printf_fn, c.printf_call, c.printf_conv, c.word_borrowed, c.to_string,
             c.lit_tos, c.owned_tables, c.wrap, own_idioms
         );
     }
 
     println!(
-        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}",
+        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}",
         "TOTAL", total.lines, total.promoted, total.stored, total.static_decls, total.printf_specialized,
-        total.printf_interpreted, total.printf_lines, total.printf_fn, total.printf_call,
+        total.printf_interpreted, total.printf_lines, total.printf_fn, total.printf_call, total.printf_conv,
         total.word_borrowed, total.to_string, total.lit_tos, total.owned_tables, total.wrap,
         idiom_total.total()
     );
@@ -2608,6 +2683,12 @@ fn main() {
         ("ltos owned String of literal", LIT_TOS_MAX, total.lit_tos, "<="),
         ("pfn  __sh_printf definitions", PRINTF_FN_MAX, total.printf_fn, "<="),
         ("pfc  __sh_printf call sites", PRINTF_CALL_MAX, total.printf_call, "<="),
+        (
+            "pfv  __sh_printf_conv calls",
+            PRINTF_CONV_MAX,
+            total.printf_conv,
+            "<=",
+        ),
         ("vtbl owned word tables", OWNED_TABLES_MAX, total.owned_tables, "<="),
         ("tos  .to_string() calls", TOS_MAX, total.to_string, "<="),
         (
