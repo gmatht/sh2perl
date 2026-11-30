@@ -1601,6 +1601,12 @@ static void draw_cube(double ox, double oy, double oz,
             double gx0 = -1.0, gy0 = -1.0;
             double gx1 = (double)S_w + 1.0, gy1 = (double)S_h + 1.0;
             int np = 0, k;
+            /* Wide boxes (floor/ceiling planes: sx > 1.1 world units) tile
+             * the texture once per world unit in x/z instead of stretching
+             * the 0..1 cube UV across the whole face. Same rule as the bash
+             * painter's rbc_wide / rb_wuv path: world-xz in world units, so
+             * frag_sample's fract() gives one repeat per unit. */
+            int wide_uv = (sx > 1100.0);
 
             /* NEAR-PLANE CLIP, in view space and then in screen space.
              *
@@ -1699,6 +1705,16 @@ static void draw_cube(double ox, double oy, double oz,
                 Vtx a, b2, iv;
                 double s0 = CUBE_SHADE[vi] / 1000.0;
                 double s1 = CUBE_SHADE[vj] / 1000.0;
+                /* the face's two uv corners: world xz for a wide box,
+                 * the cube's own 0..1 uv otherwise */
+                double uu0 = wide_uv ? CUBE_P[vi*3+0] * sx / 1000000.0 + ox
+                                     : fuv[vi*2+0];
+                double vv0 = wide_uv ? CUBE_P[vi*3+2] * sz / 1000000.0 + oz
+                                     : fuv[vi*2+1];
+                double uu1 = wide_uv ? CUBE_P[vj*3+0] * sx / 1000000.0 + ox
+                                     : fuv[vj*2+0];
+                double vv1 = wide_uv ? CUBE_P[vj*3+2] * sz / 1000000.0 + oz
+                                     : fuv[vj*2+1];
                 to_view(CUBE_P[vi*3+0], CUBE_P[vi*3+1], CUBE_P[vi*3+2],
                         ox, oy, oz, sx, sy, sz, &a);
                 to_view(CUBE_P[vj*3+0], CUBE_P[vj*3+1], CUBE_P[vj*3+2],
@@ -1706,8 +1722,8 @@ static void draw_cube(double ox, double oy, double oz,
                 if (a.w > W_NEAR && np < 8) {
                     project(&a, &px[np], &py[np]);
                     sh[np] = s0;
-                    pu[np] = fuv[vi*2+0];
-                    pv[np] = fuv[vi*2+1];
+                    pu[np] = uu0;
+                    pv[np] = vv0;
                     pi[np] = 1.0 / a.w;
                     np++;
                 }
@@ -1716,8 +1732,8 @@ static void draw_cube(double ox, double oy, double oz,
                     lerp_v(&a, &b2, u, &iv);
                     project(&iv, &px[np], &py[np]);
                     sh[np] = s0 + (s1 - s0) * u;
-                    pu[np] = fuv[vi*2+0] + (fuv[vj*2+0] - fuv[vi*2+0]) * u;
-                    pv[np] = fuv[vi*2+1] + (fuv[vj*2+1] - fuv[vi*2+1]) * u;
+                    pu[np] = uu0 + (uu1 - uu0) * u;
+                    pv[np] = vv0 + (vv1 - vv0) * u;
                     /* the crossing point is on the face, so its depth is
                      * 1/(the lerped w), not the lerp of the 1/w's */
                     pi[np] = 1.0 / iv.w;
