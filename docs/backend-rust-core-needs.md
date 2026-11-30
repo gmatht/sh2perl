@@ -96,6 +96,57 @@ mathematical value (`9223372036854775807 + 1` → `9223372036854775808`) where
 bash would print the wrapped `-9223372036854775808`: that is the one
 remaining deliberate divergence, and it is why `08_bigint` is the only
 NEEDS-CRATE fixture left in the gate.
+The PROFILE CONTRACT is therefore explicit and checked, not assumed. The gate
+(`src/bin/rust_fixtures.rs`, `build()`) compiles every fixture twice — **debug**
+(`rustc` with no `-O` plus `-C overflow-checks=on -C debug-assertions=on`) and
+**release** (`-O -C overflow-checks=off`) — and requires each binary to match
+`bash` on stdout, stderr and exit status, so a debug-only panic is a named
+failure rather than an invisible regression: the row reads
+`DEBUG!=bash release=bash` and the failure line carries the fixture name and
+which profile disagreed. Before that flag pair existed the whole corpus had only
+ever been run as one profile, so an emitter that resolved an operator to a plain
+one could pass the gate and still ship a program that aborts at the first
+`INT64_MAX + 1` under `cargo run`.
+
+The shapes are covered by fixtures, not by argument. `67_arith_overflow` walks
+`INT64_MAX+1`, `INT64_MIN-1`, a multiply past the boundary, `i64::MIN / -1`,
+`i64::MIN % -1`, `i64::MIN * -1`, `$(( 1 << -1 ))`, `$(( 8 >> -1 ))` and unary
+minus of the minimum, mixing operands from a promoted `let`, the Vars store and
+helper calls, and it prints bash's values byte for byte in both profiles:
+`add=-9223372036854775808 sub=9223372036854775807 neg=-9223372036854775808
+mul=0 divmin=-9223372036854775808 modmin=0 shneg=-9223372036854775808
+shrneg=0`. Division by zero is deliberately absent: bash reports it and abandons
+the command, and the emitted program's message still differs, which §13 records
+with a reproducer instead of pretending it is asserted.
+
+Two census counters keep the lowering honest, because `rust_fuzz` compares
+*behaviour* and cannot tell a helper call from a plain operator until a value
+happens to overflow:
+
+- `wrap` — call sites of `__sh_add/_sub/_mul/_shl/_shr/_div/_mod/_neg` over the
+  corpus: pinned at **147** total with an exact per-fixture pin map
+  (`WRAP_FIXTURE_PINS`, 29 fixtures; an unpinned fixture must emit zero). A path
+  that starts emitting a plain operator loses a call *and* fails by fixture name
+  (`WRAP-PIN`), so the loss cannot be masked by another fixture gaining one.
+- `ari` — plain `+ - * <<` or unary `-` whose operand is provably a shell
+  integer (a store read, a bash parse, or a promoted numeric local): pinned at
+  **2**, both in `67_arith_overflow`, where the integer-array write's own
+  `usize` index math (`if b.len() <= i { b.resize(i + 1, 0); }`) uses a
+  closure-local `let i: usize` that shadows the shell name. That is the one
+  legitimate case, named with its reason in `ARITH_PLAIN_FIXTURES`; any other
+  fixture with a non-zero count fails as `ARITH-PLAIN` with the count and the
+  sentence that it panics in a debug build where bash wraps.
+
+Both were proven by reverted probes, not by inspection. Making `__sh_add`'s body
+`a + b` while the flags stay put turns `67_arith_overflow` into
+`DEBUG!=bash release=bash` (`dbg → "" rc=101`) with release still matching bash;
+making `num_binop` emit `(l + r)` for `+` turns the same fixture into
+`WRAP-PIN: 14 …, pinned 22` plus `ARITH-PLAIN-PIN: 4 …, pinned 2`. The unit test
+`overflowing_arithmetic_lowers_to_wrapping_helpers` pins the same lowering at
+the emitter — the eight helper calls present, no `min / -1`, `min % -1`,
+`min * -1`, `min - 1`, `min + 1`, `<<` or `>>` left plain — so a change is
+caught in `cargo test --lib` before the corpus is rebuilt.
+
 NaN guard → `str::parse::<i64>()` error → the whole test is false ✓.
 
 ### 5.2b Variable storage: `let` where provable, ONE store elsewhere

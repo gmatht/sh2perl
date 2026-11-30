@@ -29196,6 +29196,36 @@ mod tests {
         assert!(out.contains("__sh_v_set_s(\"i\""), "{out}");
     }
 
+    /// The PROFILE contract, at the emitter: every operation that can overflow
+    /// is a wrapping-helper call, so the emitted program behaves the same with
+    /// `-C overflow-checks=on` (a debug build) as with `-O
+    /// -C overflow-checks=off`. The shapes below are the ones a plain operator
+    /// would either panic on (`MIN / -1`, `MIN % -1`, `MIN * -1`, `MIN - 1`,
+    /// `MAX + 1`) or fail to compile (`1 << -1` needs the count masked first).
+    /// `rust_fixtures` runs every fixture in both profiles; this pins the
+    /// lowering itself, where the census cannot see which operator was chosen.
+    #[test]
+    fn overflowing_arithmetic_lowers_to_wrapping_helpers() {
+        let out = render(
+            "max=9223372036854775807\nmin=$((max + 1))\necho \"$((min / -1)) $((min % -1)) $((min * -1)) $((1 << -1)) $((8 >> -1)) $((max + 1)) $((min - 1)) $((-min))\"\n",
+        );
+        for helper in [
+            "__sh_div(", "__sh_mod(", "__sh_mul(", "__sh_shl(", "__sh_shr(", "__sh_add(",
+            "__sh_sub(", "__sh_neg(",
+        ] {
+            assert!(
+                out.contains(helper),
+                "`{helper}` is missing: an overflowing operator was lowered to a plain one:\n{out}"
+            );
+        }
+        for plain in ["min / ", "min % ", "min * ", "min - 1", "min + 1", " << ", " >> "] {
+            assert!(
+                !out.contains(plain),
+                "a plain operator survived on a shell integer: `{plain}`\n{out}"
+            );
+        }
+    }
+
     /// The store's FOOTPRINT is ONE declaration for N names: four names that
     /// the poison list keeps out of `let` (an `eval`-written one, a
     /// `printf -v` word, a loop body's, and a plain one) all key into the same

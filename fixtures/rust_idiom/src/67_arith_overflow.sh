@@ -52,6 +52,20 @@ done
 echo "cfor=$s"
 sh=1
 echo "shift=$((sh << 65))"
+# The count is also allowed to be NEGATIVE: bash masks it to the low 6 bits, so
+# `1 << -1` is `1 << 63` = i64::MIN and `8 >> -1` is `8 >> 63` = 0. A plain
+# Rust `<<` with a negative count does not even type-check, so this is the
+# shape that proves the emitter used the masking helper.
+echo "shneg=$((sh << -1))"
+echo "shrneg=$((8 >> -1))"
+# Division and modulo at the one value whose quotient does not fit: bash wraps
+# `i64::MIN / -1` back to i64::MIN and `i64::MIN % -1` to 0, while a plain `/`
+# PANICS in a debug build ("attempt to divide with overflow").
+echo "divmin=$((min / -1))"
+echo "modmin=$((min % -1))"
+# Unary minus of the minimum, through a multiply this time, so the `*` path
+# wraps too and not only the `neg` helper.
+echo "mulmin=$((min * -1))"
 # Division by zero is deliberately NOT here: bash reports it and abandons the
 # command, and the emitted program's message differs today — recorded with a
 # reproducer in docs/backend-rust-core-needs.md §13 rather than asserted.

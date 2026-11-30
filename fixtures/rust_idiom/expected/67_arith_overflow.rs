@@ -17,6 +17,16 @@ fn __sh_neg(a: i64) -> i64 { a.wrapping_neg() }
 
 fn __sh_shl(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)) }
 
+fn __sh_shr(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }
+
+fn __sh_div(a: i64, b: i64) -> i64 {
+    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
+}
+
+fn __sh_mod(a: i64, b: i64) -> i64 {
+    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
+}
+
 /// One stored value: the shell-visible text plus whichever typed payload
 /// the renderer chose for the name. `text` reads every payload, so the value
 /// type is complete in every program without a dead field.
@@ -184,5 +194,10 @@ fn main() {
     println!("cfor={s}");
     let sh = 1;
     println!("shift={}", __sh_shl(sh, 65));
+    println!("shneg={}", __sh_shl(sh, __sh_neg(1)));
+    println!("shrneg={}", __sh_shr(8, __sh_neg(1)));
+    println!("divmin={}", __sh_div(min, __sh_neg(1)));
+    println!("modmin={}", __sh_mod(min, __sh_neg(1)));
+    println!("mulmin={}", __sh_mul(min, __sh_neg(1)));
     println!("after");
 }

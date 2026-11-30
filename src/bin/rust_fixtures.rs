@@ -798,6 +798,198 @@ const STATICS_TOTAL: usize = 206;
 // status path. Per-program statics stayed at 6 and per-variable statics at 0 —
 // the count moved because the corpus grew, not because a program fanned out.
 
+/// Shell-value spellings the renderer emits for a bash integer: a store read,
+/// a bash integer parse, or an element of an integer array. A plain Rust
+/// operator touching one of these is the DEBUG-build panic the wrapping
+/// helpers exist to prevent.
+const SHELL_INT_FNS: &[&str] = &[
+    "__sh_v_i(",
+    "__sh_v_n_at(",
+    "__sh_v_len(",
+    "__sh_atoi(",
+    "__sh_atou(",
+    "__sh_num_i64(",
+];
+
+/// True when this slice of emitted text begins with (or is) a shell integer:
+/// a bare promoted-numeric local, or one of [`SHELL_INT_FNS`] applied to
+/// anything.
+fn is_shell_int(chunk: &str, numeric: &std::collections::BTreeSet<String>) -> bool {
+    let t = chunk.trim_start();
+    if SHELL_INT_FNS.iter().any(|f| t.starts_with(f)) {
+        return true;
+    }
+    let end = t
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(t.len());
+    !t.is_empty() && numeric.contains(&t[..end])
+}
+
+/// Plain arithmetic applied to a SHELL value — the shape that panics in a debug
+/// build ("attempt to add with overflow", rc 101 and a stderr bash never
+/// prints) where bash wraps two's-complement. Must be zero: every shell integer
+/// operation is a `__sh_add`/`_sub`/`_mul`/`_shl`/`_shr`/`_div`/`_mod`/`_neg`
+/// call ([`WRAP_HELPERS`]), and those are the only place a `wrapping_*` method
+/// is named.
+///
+/// The scan is deliberately over-eager. It looks at each `+ - * <<` operator
+/// token and at each unary `-`, takes the operand chunk on either side (up to
+/// the nearest `( { , ; =` / `, ; ) }`), and flags the operator when a chunk is
+/// a shell integer: one of [`SHELL_INT_FNS`] or an identifier a `let` bound to
+/// an integer literal (a promoted numeric local keeps its shell name). The
+/// helpers' own `usize` index arithmetic — `stages.len() - 1`, `idx + nk`,
+/// `want - plen` — is not flagged, because none of those operands is a shell
+/// integer; that is why the corpus measures zero rather than a number nobody
+/// could keep at zero.
+fn arith_plain(code: &str) -> usize {
+    use std::collections::BTreeSet;
+    // Only PROGRAM code, never a `__sh_*` helper body: the helpers are the
+    // fixed runtime, their operands are `usize`/`i64` of the helper's own
+    // making, and `wrapping_*` is named there by construction (the `wrap`
+    // census counts the call sites). What this counter must catch is a shell
+    // integer lowered to a plain operator in the emitted program.
+    let mut program = String::new();
+    let mut in_helper = false;
+    for line in code.lines() {
+        if line.starts_with("fn ") {
+            in_helper = line.starts_with("fn __sh_");
+        }
+        if !in_helper {
+            program.push_str(line);
+        }
+        program.push('\n');
+    }
+    // A promoted shell integer keeps its shell name and is seeded by a `let`
+    // with no width annotation (or `: i64`). A `let … : usize = 0` is the
+    // renderer's own index bookkeeping, not a shell value.
+    let mut numeric: BTreeSet<String> = BTreeSet::new();
+    for line in program.lines() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix("let ") else {
+            continue;
+        };
+        let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+        let Some((name, tail)) = rest.split_once(' ') else {
+            continue;
+        };
+        if name.is_empty() || name.starts_with('_') || name.starts_with("__") {
+            continue;
+        }
+        let tail = tail.trim_start();
+        let (annotated_i64, value) = if let Some(after) = tail.strip_prefix(':') {
+            let ty = after.split('=').next().unwrap_or("").trim();
+            (ty == "i64", after.split_once('=').map(|(_, v)| v.trim_start()))
+        } else {
+            (true, tail.strip_prefix('=').map(|v| v.trim_start()))
+        };
+        let Some(v) = value else { continue };
+        let seeded = v.starts_with(|c: char| c.is_ascii_digit())
+            || (v.starts_with('-') && v[1..].starts_with(|c: char| c.is_ascii_digit()));
+        if annotated_i64 && seeded {
+            numeric.insert(name.to_string());
+        }
+    }
+    let text: String = program;
+    // The operand that ends at `at`: a balanced call, an identifier or a number.
+    let operand_before = |at: usize| -> String {
+        let head = &text[..at];
+        let head = head.trim_end();
+        if head.ends_with(')') {
+            let mut depth = 0usize;
+            let mut idx = head.len();
+            for (i, c) in head.char_indices().rev() {
+                if c == ')' {
+                    depth += 1;
+                } else if c == '(' {
+                    depth -= 1;
+                    if depth == 0 {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+            let callee_start = head[..idx]
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(idx);
+            return head[callee_start..].to_string();
+        }
+        let start = head
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(head.len());
+        head[start..].to_string()
+    };
+    let operand_after = |at: usize| -> String {
+        let tail = text[at..].trim_start();
+        let mut depth = 0usize;
+        let mut end = tail.len();
+        for (i, c) in tail.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ',' | ';' | '}' | ' ' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        tail[..end].to_string()
+    };
+    let is_shell = |expr: &str| -> bool {
+        let e = expr.trim();
+        if e.is_empty() {
+            return false;
+        }
+        if SHELL_INT_FNS
+            .iter()
+            .any(|f| e.starts_with(f) && e.ends_with(')'))
+        {
+            return true;
+        }
+        numeric.contains(e)
+    };
+    let mut n = 0usize;
+    for needle in [" + ", " - ", " * ", " << "] {
+        let mut i = 0usize;
+        while let Some(p) = text[i..].find(needle) {
+            let at = i + p;
+            if is_shell(&operand_before(at)) || is_shell(&operand_after(at + needle.len())) {
+                n += 1;
+            }
+            i = at + needle.len();
+        }
+    }
+    // unary minus at an expression start, applied to a shell integer
+    let mut i = 0usize;
+    while let Some(p) = text[i..].find('-') {
+        let at = i + p;
+        let prev = text[..at].trim_end().chars().next_back();
+        let starts_expr = matches!(prev, None | Some('(' | '{' | ',' | ';' | '=' | '&' | '|'));
+        if starts_expr
+            && !text[at + 1..].starts_with(|c: char| c.is_ascii_digit())
+            && is_shell(&operand_after(at + 1))
+        {
+            n += 1;
+        }
+        i = at + 1;
+    }
+    n
+}
+
 /// The DISTINCT names a program addresses in the ONE store: every
 /// `__sh_v…(` accessor whose first argument is a string literal, which is how
 /// the renderer spells a store key. The helper bodies themselves take
@@ -1040,6 +1232,14 @@ struct Census {
     /// keeps, and a program that keeps none declares none. (The per-variable
     /// half of the old mixed count is `statics`, pinned at zero separately.)
     vstore: usize,
+    /// PLAIN arithmetic operators applied to a shell integer in the emitted
+    /// program — the debug-build panic shape (`arith_plain`). Every shell
+    /// integer operation is a wrapping-helper call, so this is zero everywhere
+    /// except the one named artifact in [`ARITH_PLAIN_FIXTURES`]: an integer
+    /// array element write does its own `usize` index math around a
+    /// closure-local `let` that shadows the shell name. Pinned by
+    /// [`ARITH_PLAIN_TOTAL`], per fixture by [`ARITH_PLAIN_FIXTURES`].
+    arith_plain: usize,
     /// DISTINCT store keys this program addresses by name — the number of
     /// shell variables that actually live in the ONE store (the names the
     /// promotion slice must leave alone). Counted from emitted call sites
@@ -1136,6 +1336,7 @@ impl Census {
             printf_fn: count("fn __sh_printf("),
             printf_call: count("__sh_printf(") - count("fn __sh_printf("),
             printf_conv: count("__sh_printf_conv(") - count("fn __sh_printf_conv("),
+            arith_plain: arith_plain(code),
             allows: code.lines().filter(|l| attr_suppression(l)).count(),
             bare_unwraps: count(".unwrap()"),
             owned_tables: code
@@ -1171,6 +1372,7 @@ impl Census {
         self.printf_fn += o.printf_fn;
         self.printf_call += o.printf_call;
         self.printf_conv += o.printf_conv;
+        self.arith_plain += o.arith_plain;
         self.allows += o.allows;
         self.bare_unwraps += o.bare_unwraps;
         self.owned_tables += o.owned_tables;
@@ -1181,6 +1383,77 @@ impl Census {
 /// The wrapping-arithmetic helpers `Render::num_binop` routes integer ops
 /// through; the census counts their CALL SITES.
 const WRAP_HELPERS: &[&str] = &["add", "sub", "mul", "shl", "shr", "neg", "div", "mod"];
+
+/// Wrapping-helper CALL sites over the whole corpus, and per fixture.
+///
+/// This is the positive half of the profile-safety measurement: every shell
+/// integer operation the renderer lowers is a `__sh_add`/`_sub`/`_mul`/`_shl`/
+/// `_shr`/`_div`/`_mod`/`_neg` call, which is the only place `wrapping_*` is
+/// named — so a path that starts emitting a plain `+` *loses* a call here and
+/// the fixture that lost it fails by name. `__sh_pow` is not in this list: it
+/// is the one hand-written wrapping routine and is counted separately.
+const WRAP_TOTAL: usize = 147;
+
+/// Per-fixture `wrap` counts, exact. A fixture not listed must emit no
+/// wrapping-helper call at all; a listed one must emit exactly this many, so
+/// both a lost call and a new one are named failures rather than a total that
+/// could drift while others compensate.
+const WRAP_FIXTURE_PINS: &[(&str, usize)] = &[
+    ("01_assign", 1),
+    ("05_array", 1),
+    ("06_arith_i64", 2),
+    ("11_promote", 2),
+    ("14_capture_pin", 1),
+    ("15_export_poison", 1),
+    ("16_while_loop", 1),
+    ("17_overflow", 23),
+    ("18_eval_poison", 2),
+    ("19_printf_literal", 1),
+    ("24_arith_incr_wrap", 15),
+    ("25_numeric_home", 5),
+    ("26_local_array_index", 1),
+    ("28_promote_safe", 1),
+    ("37_arith_wrap", 36),
+    ("38_arith_oor", 13),
+    ("40_pipeline_store_isolation", 1),
+    ("41_capture_store_isolation", 1),
+    ("42_declare_store_routing", 1),
+    ("43_pipeline_store_forms", 2),
+    ("46_declare_assoc", 1),
+    ("60_dead_store_overwrite", 1),
+    ("63_promote_shapes", 5),
+    ("64_promote_dynamic_scope", 1),
+    ("67_arith_overflow", 22),
+    ("69_unwrap_arms", 1),
+    ("71_idiom_census", 1),
+    ("72_promote_local_fn", 3),
+    ("73_promote_local_poison", 1),
+];
+
+/// Plain arithmetic operators applied to a SHELL integer in emitted program
+/// text (`arith_plain`): the shape that PANICS in a debug build
+/// ("attempt to add with overflow") where bash wraps. Pinned at the exact
+/// measured value, with every non-zero fixture named and justified below.
+///
+/// It is 2, not 0, because of one honest artifact the scan cannot see through:
+/// `67_arith_overflow` writes an INTEGER ARRAY element, and the emitted write
+/// closure does its own `usize` index bookkeeping (`if b.len() <= i {
+/// b.resize(i + 1, 0); }`) around a closure-local `let i: usize = …` that
+/// shadows the shell's promoted `i`. Those operands are Rust indices, provably
+/// non-overflowing (an array length plus one), and the shell value they shadow
+/// is read through `__sh_v_i("arr")`. Every other fixture is zero, including
+/// every fixture whose operands come from a promoted `let`, a store read or a
+/// helper call.
+const ARITH_PLAIN_TOTAL: usize = 2;
+
+/// The only fixtures allowed a non-zero `arith_plain`, with the exact count and
+/// why the operands cannot overflow. A new plain operator anywhere else — or a
+/// changed count here — fails the run by fixture name.
+const ARITH_PLAIN_FIXTURES: &[(&str, usize, &str)] = &[(
+    "67_arith_overflow",
+    2,
+    "the integer-array element write's own `usize` index math (`b.resize(i + 1, 0)`) — its `let i: usize` is a Rust index that shadows the shell name, and the shell value is read as `__sh_v_i(\"arr\")`",
+)];
 
 // ── compile / run ────────────────────────────────────────────────────────
 
@@ -2133,8 +2406,8 @@ fn main() {
         std::process::exit(debashl::fuzz_net::drive(opts));
     }
     println!(
-        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
-        "fixture", "lines", "let", "store", "st", "pfx", "pfi", "pfl", "pfn", "pfc", "pfv", "pkv", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
+        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
+        "fixture", "lines", "let", "store", "st", "pfx", "pfi", "pfl", "pfn", "pfc", "pfv", "pkv", "wvb", "tos", "ltos", "vtbl", "wrap", "ari", "idiom", "status"
     );
     let mut idiom_total = Idioms::default();
     let mut mirror_ok = 0usize;
@@ -2298,6 +2571,44 @@ fn main() {
                 c.stored
             );
             failures += 1;
+        }
+        // PROFILE-SAFE ARITHMETIC, asserted per fixture from emitted text.
+        // Every shell integer operation must be a wrapping-helper call: a
+        // fixture that stops calling one (because its operator became a plain
+        // `+`) fails HERE, by name, instead of only as a debug-run panic.
+        let pinned_wrap = WRAP_FIXTURE_PINS.iter().find(|(f, _)| *f == name);
+        match (c.wrap, pinned_wrap) {
+            (n, Some((_, want))) if n == *want => {}
+            (n, Some((_, want))) => {
+                println!(
+                    "{name:<20} WRAP-PIN: {n} wrapping-arithmetic call(s), pinned {want} — a shell integer operation stopped going through its wrapping helper"
+                );
+                failures += 1;
+            }
+            (n, None) if n > 0 => {
+                println!(
+                    "{name:<20} WRAP-UNPINNED: {n} wrapping-arithmetic call(s) in a fixture with no pin — pin the exact count"
+                );
+                failures += 1;
+            }
+            _ => {}
+        }
+        let pinned_ari = ARITH_PLAIN_FIXTURES.iter().find(|(f, _, _)| *f == name);
+        match (c.arith_plain, pinned_ari) {
+            (n, Some((_, want, _))) if n == *want => {}
+            (n, Some((_, want, why))) => {
+                println!(
+                    "{name:<20} ARITH-PLAIN-PIN: {n} plain operator(s) on a shell value, pinned {want} ({why})"
+                );
+                failures += 1;
+            }
+            (n, None) if n > 0 => {
+                println!(
+                    "{name:<20} ARITH-PLAIN: {n} plain operator(s) applied to a shell integer — that PANICS in a debug build where bash wraps; use the wrapping helper"
+                );
+                failures += 1;
+            }
+            _ => {}
         }
         // The store FOOTPRINT, asserted from both sides. A program whose every
         // name is a `let` must touch the store never (a promoted name that
@@ -2712,19 +3023,19 @@ fn main() {
             .filter(|s| s.fixture == name)
             .count();
         println!(
-            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
+            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
             c.lines, c.promoted, c.stored, c.static_decls, c.printf_specialized, c.printf_interpreted,
             c.printf_lines, c.printf_fn, c.printf_call, c.printf_conv, c.vkeys, c.word_borrowed,
-            c.to_string, c.lit_tos, c.owned_tables, c.wrap, own_idioms
+            c.to_string, c.lit_tos, c.owned_tables, c.wrap, c.arith_plain, own_idioms
         );
     }
 
     println!(
-        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}",
+        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>6}",
         "TOTAL", total.lines, total.promoted, total.stored, total.static_decls, total.printf_specialized,
         total.printf_interpreted, total.printf_lines, total.printf_fn, total.printf_call,
         total.printf_conv, total.vkeys, total.word_borrowed, total.to_string, total.lit_tos,
-        total.owned_tables, total.wrap, idiom_total.total()
+        total.owned_tables, total.wrap, total.arith_plain, idiom_total.total()
     );
 
     // ── the metric: clippy's per-lint counts against the measured baseline ──
@@ -2812,6 +3123,8 @@ fn main() {
         ),
         ("pkv  store keys (distinct)", STORE_KEYS_TOTAL, total.vkeys, "<="),
         ("pvar per-variable statics", PER_VAR_STATICS_MAX, max_per_var, "<="),
+        ("wrap wrapping-arith calls", WRAP_TOTAL, total.wrap, "<="),
+        ("ari  plain arith on shell", ARITH_PLAIN_TOTAL, total.arith_plain, "<="),
         ("allow #[allow] in emitted", ALLOWS_MAX, total.allows, "<="),
         (
             "unwrap bare .unwrap()",
