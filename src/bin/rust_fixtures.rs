@@ -28,7 +28,11 @@
 //!    generated program — every `clippy::*` diagnostic the `pedantic` group
 //!    raises, counted by lint name — not a list of shapes we thought to grep
 //!    for. The totals are printed per run and ratcheted against
-//!    [`IDIOM_BASELINE`]: a lint that grows, or a family that appears, fails
+//!    [`CLIPPY_TOTAL_PIN`]/[`IDIOM_BASELINE`]: a lint that grows, a family
+//!    that appears, or a per-fixture count that moves in EITHER direction
+//!    fails (a pin below its measurement is a stale baseline, not slack); a
+//!    sliced `--only` debug run prints the corpus-wide rows as `partial`
+//!    instead of failing them, so per-fixture pins stay unambiguous
 //!    the gate and names every offending site. Because the lint set comes
 //!    from clippy, a non-idiomatic shape nobody has named yet is caught by
 //!    the same number.
@@ -379,6 +383,17 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 5)];
 /// SCRIPT they came from (`rust_backend::UNAVOIDABLE_PEDANTIC` has the reason).
 /// Every other fixture MUST measure zero, so a new family of idiom noise shows
 /// up as a named fixture with a count, not as a total that moved.
+/// The comparison is EXACT in both directions (`got != want` fails): a fixture
+/// above its pin is a new finding, and a fixture BELOW it is a stale or
+/// loosened pin that must be lowered here. Slack in either direction is how a
+/// gate stops firing, so there is none.
+///
+/// The three promotion fixtures added with the `local`-binding slice are pinned
+/// 0 BY NAME through the default below, and each measures 0: `72_promote_local_fn`
+/// and `73_promote_local_poison` emit plain `let`/store code with no clippy
+/// finding, and `74_param_str` is the §17 shape (`label(out)` instead of
+/// `label(out.clone().into())`) — that fixture is the one that FAILS when the
+/// self-conversion comes back (2 × `clippy::useless_conversion`, pinned 0).
 const CLIPPY_FIXTURE_PINS: &[(&str, usize)] = &[
     ("02_regex", 1),
     ("21_pipeline_interleave", 1),
@@ -1866,6 +1881,11 @@ fn main() {
     // fixtures. The full gate never passes it, so the pins and the coverage
     // check still see the whole corpus.
     let args: Vec<String> = std::env::args().collect();
+    // A sliced run cannot measure a CORPUS-WIDE pin (the totals, the per-family
+    // baseline, the census thresholds): those rows are printed as `partial`
+    // rather than failing, so a real PER-FIXTURE pin failure is never hidden
+    // behind slack noise from pins that describe the whole corpus.
+    let partial_run = args.iter().any(|a| a == "--only");
     if let Some(i) = args.iter().position(|a| a == "--only") {
         if let Some(needle) = args.get(i + 1) {
             files.retain(|p| p.to_string_lossy().contains(needle.as_str()));
@@ -2221,38 +2241,46 @@ fn main() {
         max_vstore = max_vstore.max(c.vstore);
         max_per_var = max_per_var.max(c.statics);
         total.add(c);
-        // A program that names an external crate never compiles, so clippy
-        // cannot score it: that is the documented NEEDS-CRATE exception, not
-        // an idiom gap (the metric and the hard gate both skip it).
+        // A program that names an external crate cannot be built by the
+        // one-file `rustc` pass, so the hard gate reports NEEDS-CRATE for it.
+        // The IDIOM metric still scores it (a real cargo package with that
+        // dependency, resolved offline), so no fixture sits outside the count.
         let needed = needed_crate(&code);
         // ── 5. the idiomatic metric: clippy's own catalog over the emitted
         // program. The count IS the score — no hand-written pattern list.
-        if needed.is_none() {
-            match clippy_idioms(&code, &name, &scratch.join(&name).join("idiom"), &["clippy::pedantic"]) {
-                Ok(i) => {
-                    // per-fixture PIN: the count is a number a reader can diff,
-                    // and a fixture that starts reporting a finding fails HERE,
-                    // by name, before the total is even summed.
-                    let got = i.total();
-                    let want = clippy_pin_for(&name);
-                    if got != want {
-                        println!(
-                            "{name:<20} CLIPPY-PIN: {got} clippy finding(s), pinned {want} — {}",
-                            if got > want {
-                                "a new idiom finding (clippy's own catalog, pedantic group, -D warnings)"
-                            } else {
-                                "a pinned finding was fixed: lower its pin in CLIPPY_FIXTURE_PINS"
-                            }
-                        );
-                        println!("  {name:<20}   {}", i.breakdown());
-                        failures += 1;
-                    }
-                    idiom_total.add(i);
-                }
-                Err(m) => {
-                    println!("{name:<20} IDIOM-UNAVAILABLE: {m}");
+        //
+        // EVERY fixture is scored, including one that names an external crate:
+        // `clippy_idioms` builds a real cargo package with that dependency
+        // (resolved offline), so `08_bigint` is inside the metric rather than
+        // silently outside it. Skipping it left one fixture whose idioms could
+        // regress with the counters still green; only the one-file `rustc`
+        // build is unavailable for it, which is the `NEEDS-CRATE` note above.
+        match clippy_idioms(&code, &name, &scratch.join(&name).join("idiom"), &["clippy::pedantic"]) {
+            Ok(i) => {
+                // per-fixture PIN: the count is a number a reader can diff,
+                // and a fixture that starts reporting a finding fails HERE,
+                // by name, before the total is even summed. EXACT equality:
+                // a count below the pin is a stale/loosened baseline and
+                // fails too, so no pin can sit above what it measures.
+                let got = i.total();
+                let want = clippy_pin_for(&name);
+                if got != want {
+                    println!(
+                        "{name:<20} CLIPPY-PIN: {got} clippy finding(s), pinned {want} — {}",
+                        if got > want {
+                            "a new idiom finding (clippy's own catalog, pedantic group, -D warnings)"
+                        } else {
+                            "a pinned finding was fixed: lower its pin in CLIPPY_FIXTURE_PINS"
+                        }
+                    );
+                    println!("  {name:<20}   {}", i.breakdown());
                     failures += 1;
                 }
+                idiom_total.add(i);
+            }
+            Err(m) => {
+                println!("{name:<20} IDIOM-UNAVAILABLE: {m}");
+                failures += 1;
             }
         }
         for name in &promoted {
@@ -2555,6 +2583,7 @@ fn main() {
     // A one-line allowance on the constant is the only exception.
     println!("\nthresholds (pinned -> measured on the committed tree):");
     let mut thr_ok = true;
+    let mut partial_slack = false;
     for (label, pinned, got, dir) in [
         ("wvb  word vectors borrowed", WBV_MIN, total.word_borrowed, ">="),
         ("ltos owned String of literal", LIT_TOS_MAX, total.lit_tos, "<="),
@@ -2588,9 +2617,19 @@ fn main() {
             ok = false;
         }
         if !ok {
-            thr_ok = false;
+            if partial_run {
+                partial_slack = true;
+            } else {
+                thr_ok = false;
+            }
         }
-        let slack = if ok { "satisfied" } else { "SLACK" };
+        let slack = if ok {
+            "satisfied"
+        } else if partial_run {
+            "partial"
+        } else {
+            "SLACK"
+        };
         println!(
             "  {label:<28} {slack}: pinned {pinned:>4}   measured {got:>4}",
         );
@@ -2613,11 +2652,16 @@ fn main() {
         failures += 1;
     }
     let measured_total = idiom_total.total();
-    if measured_total != CLIPPY_TOTAL_PIN {
+    if measured_total != CLIPPY_TOTAL_PIN && !partial_run {
         println!(
             "  clippy TOTAL: {measured_total} finding(s), pinned {CLIPPY_TOTAL_PIN} — a family nobody named shows up here"
         );
         failures += 1;
+    }
+    if partial_run && (partial_slack || measured_total != CLIPPY_TOTAL_PIN) {
+        println!(
+            "  note  partial run (--only): corpus-wide pins are not enforced; every per-fixture pin still is"
+        );
     }
     println!(
         "  {:<28} pinned {:>4}   measured {:>4}   {}",
