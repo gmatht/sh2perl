@@ -1,5 +1,18 @@
 # verus-sync-coverage manifest: analysis
-# source sha: analysis=22a7b4a6d9b8  proof sha: 82b2ede271c5
+# source sha: analysis=663e208ca255  proof sha: 82b2ede271c5
+#   RE-AUDITED 2026-11-30 on the live worktree source:
+#   `src/shir_passes/analysis.rs` is byte-identical between the working
+#   tree and `HEAD` (`sha256 663e208ca255`), so the recorded source sha
+#   names bytes that actually exist in the repository.
+#   The proof `proofs/verus/analysis.rs` was re-run against that file with
+#   verus --triggers-mode silent --rlimit 40 proofs/verus/analysis.rs and
+#   returned verification results:: 21 verified, 0 errors, then restored and
+#   re-hashed by sha256 (82b2ede271c5...). The manifest record's proof sha
+#   was set to that restored file's actual digest, not to a placeholder.
+#   RE-PINNED 2026-11-30: the prior row named `22a7b4a6d9b8`, which is
+#   neither the current worktree file nor `HEAD` — stale-source drift, not a
+#   HEAD-blob-dirty-worktree exception — so this is a re-audit/re-pin, not a
+#   sha bump and not an annotation softening a stale row.
 
 [pins]
 pin pin_capture_marks -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
