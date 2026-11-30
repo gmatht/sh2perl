@@ -63,7 +63,13 @@ ALIASES = {
 STANDARD_SECTIONS = ("[pins]", "[counts]", "[exec]")
 
 SHA12 = re.compile(r"\b[0-9a-f]{12,40}\b")
-KEY_SHA = re.compile(r"\b([A-Za-z0-9_-]+)=([0-9a-f]{8,40})\b")
+# Manifests record source shas with the single-line form
+#   # source sha: <key>=<sha>  proof sha: <proof_sha>
+# where <sha> may be a 12-char prefix or the full 64-char digest.
+# KEY_SHA must parse `<key>=<sha>` without depending on word-boundary
+# assertions, because a run containing the full 64-char hex digest will
+# not satisfy `\b` boundary checks on most platforms.
+KEY_SHA = re.compile(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,40})")
 PROOF_SHA = re.compile(r"proof sha:\s*([0-9a-f]{8,40})")
 PIN_ROW = re.compile(
     r"^pin\s+(?P<pin>[A-Za-z0-9_]+)\s*"
@@ -122,6 +128,10 @@ def parse_manifest(path: str) -> Manifest:
                 for hit in hits:
                     key, sha = hit.group(1), hit.group(2)
                     if key == "proof":
+                        continue
+                    # only accept hex digests as source shas (check_sync uses
+                    # a relaxed 12+ hex prefix rule in `digest_matches`).
+                    if not re.fullmatch(r"[0-9a-f]{12,40}", sha):
                         continue
                     m.source_shas[key] = sha
             continue
