@@ -28670,6 +28670,41 @@ mod tests {
     }
 
     #[test]
+    fn emitted_text_never_carries_a_lint_suppression() {
+        // The four lint families that used to need an attribute are all
+        // NAMED away: statics are `__SH_*` uppercase (non_upper_case_globals),
+        // a shell variable or function named in CamelCase maps to snake_case
+        // (non_snake_case), a Rust keyword cannot reach an identifier because
+        // a name is a store KEY (a string), and a helper is emitted only when
+        // its use was recorded (dead_code). None of these shapes may produce
+        // `#[allow(`, `#![allow(`, `#[expect(` or a `cfg_attr`-wrapped
+        // suppression — under `-D warnings` that is the difference between a
+        // program that compiles and one that does not.
+        let sup = |l: &str| {
+            (l.contains("#[") || l.contains("#!["))
+                && (l.contains("allow(") || l.contains("expect("))
+        };
+        for src in [
+            "readonly MAX_LEN=10\necho \"$MAX_LEN\"\n",
+            "MyVar=1\necho \"$MyVar\"\n",
+            "type=1\nmatch=2\necho \"$type $match\"\n",
+            "f() { local Local_Name=1; echo \"$Local_Name\"; }\nf\n",
+            "a=(1 2 3)\necho \"${#a[@]}\"\n",
+            "s=$1\necho $(( ${#s} + 1 ))\n",
+        ] {
+            let out = render(src);
+            let bad: Vec<&str> = out.lines().filter(|l| sup(l)).collect();
+            assert!(bad.is_empty(), "suppression in emitted text for {src:?}: {bad:?}\n{out}");
+        }
+        // The gate is not vacuous: it must SEE a suppression when one is there.
+        assert!(sup("#[allow(dead_code)] fn x() {}"), "gate blind to allow");
+        assert!(sup("#![allow(unused)]"), "gate blind to crate allow");
+        assert!(sup("#[expect(unused)] fn x() {}"), "gate blind to expect");
+        assert!(sup("#[cfg_attr(all(), allow(dead_code))] fn x() {}"), "gate blind to cfg_attr");
+        assert!(!sup("println!(\"allow(x)\");"), "gate false-positive on printed text");
+    }
+
+    #[test]
     fn a_shell_integer_is_never_round_tripped_through_text() {
         // A LENGTH is an integer. It binds to an `i64` home and is consumed
         // as a number: no `.to_string()` at the write, no

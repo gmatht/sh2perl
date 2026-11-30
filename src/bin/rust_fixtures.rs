@@ -47,7 +47,8 @@
 //! baseline: for every fixture it renders through the real renderer, proves
 //! the harness's render is byte-identical to `shir_render --target rust` at
 //! RUN TIME (so the mirror cannot rot into agreement with a divergent
-//! harness), refuses any `#[allow]` in the emitted text, and counts the
+//! harness), refuses any suppression attribute (`#[allow]`, `#![allow]`,
+//! `#[expect]`, a `cfg_attr`-wrapped one) in the emitted text, and counts the
 //! [`IDIOM_LINTS`] findings — ownership, borrowing and conversion waste —
 //! with zero tolerance. It prints `fixture  lint  count` rows plus a total,
 //! and one finding, one mirror mismatch, one `#[allow]` or one fixture that
@@ -675,10 +676,24 @@ const VSTORE_MAX: usize = 1;
 /// measured zero, not a zero-by-absence.
 const PER_VAR_STATICS_MAX: usize = 0;
 
-/// `#[allow(…)]` / `#![allow(…)]` attributes in emitted text: ZERO. The
-/// backend pays for its naming at render time (lower-case statics, one store,
-/// pruned helpers) instead of silencing a lint in the shipped program, so an
-/// allow anywhere is a regression of that policy, not a style choice.
+/// Suppression attributes in emitted text — `#[allow(…)`, `#![allow(…)`,
+/// `#[expect(…)`, and a suppression smuggled through `#[cfg_attr(…)]`: ZERO,
+/// measured per fixture by [`attr_suppression`]. The backend pays for its
+/// naming at render time instead of silencing a lint in the shipped program,
+/// so an attribute anywhere is a regression of that policy, not a style
+/// choice. The four families that used to need one, and what replaced it:
+///
+/// * `non_upper_case_globals` — a static is `__SH_*`, UPPERCASE, from a pool
+///   (`__A`, `__B`, …, `__A0`); a user variable's name is a store KEY, never
+///   an identifier, so no user-chosen case reaches a `static`;
+/// * `non_snake_case` — a shell name with uppercase letters (or a function
+///   name) maps to snake_case, with an `all`-keyword (`type`, `match`, `fn`)
+///   never reaching an identifier at all because the name stays a string;
+/// * `unused_assignments` / `unused_mut` — a store that no read reaches is
+///   delimited out of existence, and a binding is `mut` only when a later
+///   assignment to it survives;
+/// * `dead_code` — a helper is emitted only when its USE was recorded and its
+///   fields are written only when some program path reads them.
 const ALLOWS_MAX: usize = 0;
 
 /// Bare `.unwrap()` in emitted text: ZERO. Every fallible helper answers with
@@ -900,7 +915,7 @@ impl Census {
             lit_tos: count("\".to_string()"),
             printf_fn: count("fn __sh_printf("),
             printf_call: count("__sh_printf(") - count("fn __sh_printf("),
-            allows: count("#[allow") + count("#![allow"),
+            allows: code.lines().filter(|l| attr_suppression(l)).count(),
             bare_unwraps: count(".unwrap()"),
             owned_tables: code
                 .lines()
@@ -1300,6 +1315,20 @@ const ABORT_SIGNATURES: &[&str] = &[
     ".unwrap_err(",
 ];
 
+/// Suppression shapes in EMITTED code, matched per LINE and only on a line
+/// that carries an attribute: `#[allow(`, the crate-level `#![allow(`,
+/// `#[expect(`, `#![expect(`, and a suppression smuggled through
+/// `#[cfg_attr(…, allow(…))]` / `cfg_attr(…, expect(…))`.
+///
+/// A plain `allow(` search would be wrong: a shell program can legitimately
+/// `echo "allow(x)"`, and the emitted `format!` argument would then contain
+/// the text without any attribute at all. Requiring `#[` on the same line
+/// keeps the gate about attributes and nothing else.
+fn attr_suppression(line: &str) -> bool {
+    (line.contains("#[") || line.contains("#!["))
+        && (line.contains("allow(") || line.contains("expect("))
+}
+
 const WORD_VEC_EXPECT: &[(&str, &[&str], &[&str])] = &[
     (
         "65_word_vectors",
@@ -1386,12 +1415,20 @@ fn idiom_gate(files: &[PathBuf], scratch: &Path, shir: &Path) -> usize {
                 failures += 1;
             }
         }
-        // (b) no suppression in the emitted text
-        if code.contains("#[allow") || code.contains("#![allow") {
-            println!(
-                "{name:<20} ALLOW-IN-EMITTED-TEXT — the generated program suppresses a lint"
-            );
-            failures += 1;
+        // (b) no suppression in the emitted text: not `#[allow(`, not the
+        // crate-level `#![allow(`, not `#[expect(`, and not a suppression
+        // smuggled through `#[cfg_attr(…, allow(…))]`. Naming the shapes, not
+        // the lint, is the policy — see ATTR_SUPPRESSIONS for why a plain
+        // `allow(` search would be wrong (a shell program may PRINT that text).
+        for (line_no, line) in code.lines().enumerate() {
+            if attr_suppression(line) {
+                println!(
+                    "{name:<20} ATTR-SUPPRESSION at {}: {} — the generated program must compile under `-D warnings` by NAMING things, not by silencing a lint",
+                    line_no + 1,
+                    line.trim()
+                );
+                failures += 1;
+            }
         }
         // (c) the strict pass. A program that names an external crate cannot
         // compile in an offline one-file package, so it has no lint count: it
