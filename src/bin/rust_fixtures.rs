@@ -437,7 +437,9 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// `Vec` per stage (owned static groups across the corpus: 22 -> 2, and both
 /// survivors need a real `Vec` — the array store's mutable word class and
 /// `__sh_cat`'s clone-cheap `Vec<Word>` argument).
-const WBV_MIN: usize = 209;
+/// 209 -> 216 for `69_unwrap_arms` (seven: its pipe stages and the `read -r`
+/// loop's borrowed groups).
+const WBV_MIN: usize = 216;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -573,7 +575,9 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// fixtures (none at a promoted use site), then 136 -> 140 for
 /// `65_word_vectors`: four, and every one is the STORE's text path for the word
 /// read from a file — the borrowed groups contribute none, which is the point.
-const TOS_MAX: usize = 150;
+/// 150 -> 153 for `69_unwrap_arms` (three: the store's text path for the words
+/// its `read` and pipe deliver).
+const TOS_MAX: usize = 153;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -646,7 +650,9 @@ const STATICS_MAX: usize = 6;
 /// promotion fixtures (5 + 2), then 166 -> 171 for `65_word_vectors` (5: the
 /// redirect sink and state cells its prompt pipeline and `read -r` need). The
 /// per-program pin did NOT move (6), so this is corpus growth, not fan-out.
-const STATICS_TOTAL: usize = 178;
+/// 178 -> 183 for `69_unwrap_arms` (5: the ONE store, `__SH_RC` and the
+/// `__SH_STATE` cells its pipe and `read` need); per-program max still 6.
+const STATICS_TOTAL: usize = 183;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1275,6 +1281,23 @@ const NUM_ROUNDTRIP_SIGNATURES: &[&str] = &[
     ".to_string().trim().parse::<i64>()",
     ".len() as i64",
     ".len() as usize",
+];
+
+/// Abort sites in EMITTED code. A generated program must never abort with a
+/// Rust panic where bash either produces a value or fails at the shell level:
+/// every fallible helper has a bash-faithful fallback (`unwrap_or(0)` for a
+/// non-number, `unwrap_or(i64::MAX)` for a length, `PoisonError::into_inner`
+/// for a poisoned lock). So the count is ZERO per program, and a new abort site
+/// has to fail this gate before it can ship.
+const ABORT_SIGNATURES: &[&str] = &[
+    ".unwrap()",
+    ".expect(",
+    "panic!(",
+    "unreachable!(",
+    "todo!(",
+    "unimplemented!(",
+    ".unwrap_unchecked(",
+    ".unwrap_err(",
 ];
 
 const WORD_VEC_EXPECT: &[(&str, &[&str], &[&str])] = &[
@@ -1950,6 +1973,28 @@ fn main() {
             if n > 0 {
                 println!(
                     "{name:<20} NUM-ROUNDTRIP: {n} `{sig}` — a value the emitter holds as an i64 must not be stringified and reparsed (or hand-cast)"
+                );
+                failures += 1;
+            }
+        }
+        // Lock hygiene: every `.lock()` must be followed by the poison-tolerant
+        // accessor. A bare `.lock().unwrap()` would abort the whole program on
+        // a poisoned mutex, where bash would just read the stored value — and
+        // the emitted program is single-threaded, so poisoning is unreachable
+        // by construction and the tolerant form is free.
+        let locks = code.matches(".lock()").count();
+        let tolerant = code.matches("PoisonError::into_inner").count();
+        if locks != tolerant {
+            println!(
+                "{name:<20} LOCK-HYGIENE: {locks} `.lock()` vs {tolerant} `PoisonError::into_inner` — a poisoned lock must yield the store, not abort"
+            );
+            failures += 1;
+        }
+        for sig in ABORT_SIGNATURES {
+            let n = code.matches(sig).count();
+            if n > 0 {
+                println!(
+                    "{name:<20} ABORT-SITE: {n} `{sig}` in emitted code — a generated program must fail the way bash does, not with a Rust panic"
                 );
                 failures += 1;
             }

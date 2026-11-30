@@ -11690,12 +11690,12 @@ impl Render {
                             | Some((b, FnParamTy::StrRef)) => {
                                 format!("{b}.trim().is_empty()")
                             }
-                            // a guard on a numeric param is impossible
-                            // (the probe forces Str) — loud, not wrong
-                            Some((_, FnParamTy::Num)) => {
-                                "unreachable!(\"pass-3: emptiness guard on numeric param\")"
-                                    .to_string()
-                            }
+                            // A guard on a numeric param is impossible (the
+                            // probe forces Str), but even if it were reachable
+                            // the answer is `false`, never an abort: a numeric
+                            // param formats as non-empty text, so bash's
+                            // emptiness re-expansion cannot fail here.
+                            Some((_, FnParamTy::Num)) => "false".to_string(),
                             None => format!("__sh_arg({cj}).trim().is_empty()"),
                         }
                     })

@@ -762,3 +762,38 @@ arithmetic parser that arrive as 0, and `$#` also trips the arithmetic-error
 arm (empty result). Pre-existing and unrelated to the numeric-storage
 conversion (`68_length_as_int` asserts the positional-slice path that DOES work
 and says in place why the arithmetic forms are left out).
+
+## 15. BUG: a literal `printf %d` argument emits `__sh_atoi(&"0x10")`
+
+A literal argument to a `%d` conversion is folded, then still takes its
+address, so the emitted text is `&&str`:
+
+```sh
+printf '[%d]\n' 0x10 7
+```
+
+emits `format!("[{}]\n", __sh_atoi(&"0x10"), __sh_atoi(&"7"))`, and
+`clippy::needless_borrow` rejects that — an error under `-D warnings`, i.e. the
+generated program does not compile. Output is correct (`[16]`, `[7]`) when the
+lint is off. Pre-existing; the idiom metric already counts it
+(`clippy::needless_borrow: 2, baseline 0`), and the fix belongs to the printf
+specialization, which this item may not touch. `69_unwrap_arms` therefore feeds
+its `%d` arguments through variables read from a pipe, which emits the correct
+borrow.
+
+## 16. BUG: arithmetic string coercion is decimal-only (`0x1f` reads as 0)
+
+`__sh_atoi` (printf `%d`) accepts hex; the coercion of a *string variable*
+inside `$(( ))` uses `.trim().parse::<i64>()`, which does not:
+
+```sh
+z=0x1f
+echo $((z + 1))      # bash prints 32; the emitted program prints 1
+```
+
+Bash's arithmetic treats a leading `0x`/`0X` as hex and a leading `0` as octal
+(`echo $((010))` prints 8), and supports `base#digits`. The emitted fallback is
+the right *shape* (`unwrap_or(0)` — a non-number is 0, never a panic) but the
+wrong *parser* for the radix forms. Pre-existing, unrelated to the abort policy
+(it is a value question, not a panic question), so it is recorded rather than
+fixed here.
