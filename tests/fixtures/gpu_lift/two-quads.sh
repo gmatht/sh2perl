@@ -62,14 +62,11 @@ quad_fragment() {
 # parity gap (fb_frag.rs: "not byte-identical yet"), not the stage
 # split's, and a witness for the stage split must not be scored on it.
 draw_two_quads() {
-  echo "0 0 0 1 1 1 1 0 0 0 0" > /dev/fb0/blocks
-  echo "4 0 0 1 1 1 0 1 0 0 0" > /dev/fb0/blocks
+  fb_blocks "0 0 0 1 1 1 1 0 0 0 0"
+  fb_blocks "4 0 0 1 1 1 0 1 0 0 0"
   # Present (C4). `fb_present` is the executor's present/reconcile point:
   # it composites the HUD layer into the frame, which is what makes the
-  # CPU frame the frame the stage pair is compared against. (The literal
-  # `/dev/fb0/call` + `swap` write is the same C4 site in the device's own
-  # protocol, but this backend lowers it to a file write, so it would not
-  # composite anything.)
+  # CPU frame the frame the stage pair is compared against.
   fb_present
 }
 

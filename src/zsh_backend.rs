@@ -1244,55 +1244,6 @@ fn stmt_to_sh(st: &IrStmt, d: usize, out: &mut String) -> Result<(), String> {
             out.push_str(&take_heredoc_bodies());
             Ok(())
         }
-        // ── Ext(GpuOp): the DEVICE WRITE the fbdev-gpu lift replaced ──
-        // `echo … > /dev/fb0/…` was lifted into a GPU-op node so a backend
-        // with a GPU leg can emit a dispatch. The zsh renderer has no GPU leg,
-        // and the pass's own contract (§4.4 "the correctness firewall") says a
-        // renderer without one must render the ORIGINAL write. The A1
-        // ingress runs the transforms with THIS target bound, so the lift
-        // can reach here (mimecroft.sh): before this arm the whole render
-        // refused with "Ext node GpuOp unsupported".
-        IrStmt::Ext(n) if n.tag() == "GpuOp" => {
-            let path = {
-                let g = n
-                    .as_any()
-                    .downcast_ref::<crate::shir_nodes::GpuOp>()
-                    .expect("tag/type agree");
-                if g.slot.is_empty() {
-                    format!("{}/{}", g.device, g.verb)
-                } else {
-                    format!("{}/{}/{}", g.device, g.slot, g.verb)
-                }
-            };
-            let payload = n
-                .as_any()
-                .downcast_ref::<crate::shir_nodes::GpuOp>()
-                .expect("tag/type agree")
-                .payload
-                .clone();
-            stmt_to_sh(
-                &IrStmt::Redirect {
-                    // the ORIGINAL call, spelled the way `ast_to_ir`
-                    // lowers `echo "$p" > dev` (the frontends' lowering) —
-                    // a bare `Call { "echo", [p] }` is not renderable.
-                    inner: vec![IrStmt::Expr(IrExpr::Call {
-                        func: "exec".to_string(),
-                        args: vec![
-                            IrExpr::Str("echo".to_string(), StrStyle::DoubleQuoted),
-                            IrExpr::Array(vec![payload]),
-                        ],
-                    })],
-                    redirects: vec![IrRedirect {
-                        fd: None,
-                        mode: "w".to_string(),
-                        target: IrExpr::Str(path, StrStyle::SingleQuoted),
-                        interpolate: false,
-                    }],
-                },
-                d,
-                out,
-            )
-        }
         IrStmt::Ext(n) => return Err(format!("sh renderer: Ext node unsupported: {}", n.tag())),
         IrStmt::Expr(e) => {
             indent(out, d);

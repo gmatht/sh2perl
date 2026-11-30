@@ -26010,6 +26010,11 @@ fn param_copy_alias(
             "fb_clear" => Some(&['i']),                // packed ARGB
             "fb_set_camera" => Some(&['d'; 5]),        // x, y, z, yaw, shift
             "fb_blocks" => Some(&['s']),               // the batched payload
+            // the whole FRAME written to the device node (`printf ... >
+            // /dev/fb0`): the payload's bytes ARE the pixels. `fb_frame_b`
+            // is the same write after the shell's `printf '%b'` decoding.
+            "fb_frame" => Some(&['s']),
+            "fb_frame_b" => Some(&['s']),
             // the WORLD, drawn and flushed now (GPU when asked): the entry
             // a frame-at-a-time renderer uses so its HUD spans land after
             // the world instead of under the next flush.
@@ -26103,6 +26108,8 @@ fn param_copy_alias(
             "fb_clear"
                 | "fb_clear_black"
                 | "fb_blocks"
+                | "fb_frame"
+                | "fb_frame_b"
                 | "fb_world"
                 | "fb_world_collect"
                 | "fb_sleep_us"
@@ -39030,26 +39037,6 @@ fn param_copy_alias(
             // NEW-CORE NODE: ForEachLine — STREAMING line iteration over
             // a file (O(1) memory; the node doc pins "C getline"). The
             // loop var is STRING-typed by construction.
-            // Ext(GpuOp) — the fbdev-gpu lift replaces a DEVICE WRITE
-            // (`echo … > /dev/webgl/…`) with a GPU-op node so a backend with
-            // a GPU leg can emit a dispatch. C has no GPU leg, so §4.4's
-            // correctness firewall applies: render the ORIGINAL write (the
-            // same text a plain `echo … > device` produces) instead of a
-            // TODO. Must precede the ForEachLine arm's tag filter.
-            IrStmt::Ext(ref node) if node.tag() == "GpuOp" => {
-                if let Some(g) = node.as_any().downcast_ref::<crate::shir_nodes::GpuOp>() {
-                    let path = if g.slot.is_empty() {
-                        format!("{}/{}", g.device.trim_end_matches('/'), g.verb)
-                    } else {
-                        format!("{}/{}/{}", g.device.trim_end_matches('/'), g.slot, g.verb)
-                    };
-                    let c = self.value_c(&g.payload);
-                    let p = self.value_c(&IrExpr::Str(path, crate::ir::StrStyle::DoubleQuoted));
-                    self.emit(&format!(
-                        "{{ FILE *_f = fopen({p}, \"w\"); if (_f) {{ fputs({c}, _f); fclose(_f); }} }}"
-                    ));
-                }
-            }
             IrStmt::Ext(ref node) if node.tag() == "ForEachLine" => {
                 // P1 follow-up: the loop assigns its var (body assigns
                 // are tracked by the Assign hooks as the body renders).

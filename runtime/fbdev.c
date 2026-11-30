@@ -1296,6 +1296,104 @@ void fb_store_px(int x, int y, uint32_t argb) {
     put_px(x, y, argb & 0x00FFFFFFu);
 }
 
+/* ── a whole frame written to the device node ──────────────────────
+ *
+ * `printf ... > /dev/fb0`. The node's own contract, and the only one a
+ * linear framebuffer ever had: the bytes written ARE the frame, four per
+ * pixel in the node's little-endian 0xAARRGGBB layout (B, G, R, X on the
+ * wire). There is no verb — a device is not a directory.
+ *
+ * A short payload paints the top-left rows and leaves the rest of the
+ * surface alone, exactly as a short write leaves the rest of a file node
+ * alone; a long one is truncated at the surface. The frame is PRESENTED
+ * here: a real fb0 scans out continuously, this device only blits on
+ * present. */
+static void frame_bytes(const unsigned char *p, size_t n) {
+    size_t i, px;
+    if (!S_px || S_w <= 0 || S_h <= 0 || !p) return;
+    px = (size_t)S_w * (size_t)S_h;
+    if (n / 4 < px) px = n / 4;
+    for (i = 0; i < px; i++) {
+        const unsigned char *q = p + i * 4;
+        uint32_t argb = (uint32_t)q[0] | ((uint32_t)q[1] << 8)
+                      | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+        put_px((int)(i % (size_t)S_w), (int)(i / (size_t)S_w),
+               argb & 0x00FFFFFFu);
+    }
+    fb_present();
+}
+
+void fb_frame(const char *bytes) {
+    if (!bytes) return;
+    frame_bytes((const unsigned char *)bytes, strlen(bytes));
+}
+
+static int frame_octal(char c) { return c >= '0' && c <= '7'; }
+static int frame_xdigit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+static unsigned frame_digit(char c) {
+    if (c >= '0' && c <= '9') return (unsigned)(c - '0');
+    if (c >= 'a' && c <= 'f') return (unsigned)(c - 'a' + 10);
+    return (unsigned)(c - 'A' + 10);
+}
+
+/* `printf '%b'`: the shell decodes the escapes before the write, so this
+ * entry does too — a bash string cannot hold a NUL, so escapes are the
+ * only way to carry an arbitrary frame. Grammar as printf %b: \0NNN (up
+ * to three octal digits), \xHH (one or two hex), the C escapes, \c stops
+ * the output, and an unknown escape is the character itself. */
+void fb_frame_b(const char *escaped) {
+    size_t n, i, o;
+    unsigned char *buf;
+    if (!escaped) return;
+    n = strlen(escaped);
+    buf = malloc(n + 1);
+    if (!buf) return;
+    o = 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)escaped[i];
+        if (c != '\\' || i + 1 >= n) { buf[o++] = c; continue; }
+        c = (unsigned char)escaped[++i];
+        if (c == '0' || frame_octal((char)c)) {
+            unsigned v = 0;
+            int k = 0;
+            if (c != '0') { v = (unsigned)(c - '0'); k = 1; }
+            while (k < 3 && i + 1 < n && frame_octal(escaped[i + 1])) {
+                v = (v << 3) | (unsigned)(escaped[++i] - '0');
+                k++;
+            }
+            buf[o++] = (unsigned char)v;
+            continue;
+        }
+        if (c == 'x' && i + 1 < n && frame_xdigit(escaped[i + 1])) {
+            unsigned v = frame_digit(escaped[++i]), k = 1;
+            if (i + 1 < n && frame_xdigit(escaped[i + 1]) && k < 2) {
+                v = (v << 4) | frame_digit(escaped[++i]);
+            }
+            buf[o++] = (unsigned char)v;
+            continue;
+        }
+        switch (c) {
+        case 'a': buf[o++] = 7;  break;
+        case 'b': buf[o++] = 8;  break;
+        case 'e': buf[o++] = 27; break;
+        case 'f': buf[o++] = 12; break;
+        case 'n': buf[o++] = 10; break;
+        case 'r': buf[o++] = 13; break;
+        case 't': buf[o++] = 9;  break;
+        case 'v': buf[o++] = 11; break;
+        case '\\': buf[o++] = '\\'; break;
+        case '"': buf[o++] = '"'; break;
+        case '\'': buf[o++] = '\''; break;
+        case 'c': i = n; break;   /* \c: stop, as printf %b does */
+        default:  buf[o++] = c;   break;
+        }
+    }
+    frame_bytes(buf, o);
+    free(buf);
+}
+
 /* ── triangle rasterizer ──────────────────────────────────────────── */
 
 /* Half-plane coverage test, shared by the flat and the shaded paths, so

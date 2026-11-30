@@ -32,7 +32,7 @@
 //! `RepeatStr` (`C x N`, `.repeat()`, `strings.Repeat`, …). The transform is
 //! gated to the `c` target (`transform_applies`), so every other target
 //! keeps the original call statement byte for byte — the fallback is "the
-//! pass does not fire", which is the `fbdev-gpu-calls` precedent.
+//! pass does not fire", the same target gate `fbdev-frame` uses.
 //!
 //! ## REFUSE > GUESS (each refusal keeps the original call)
 //!
@@ -50,15 +50,12 @@
 //! - the call must be a statement `exec(F, [n, unit])` with exactly two
 //!   words (a `$(…)` capture goes through `direct-calls` instead).
 //!
-//! ## Why not a `GpuOp` node
+//! ## Why a value-level rewrite
 //!
-//! `GpuOp` (shir_nodes/gpu_op.node) lifts a device WRITE and its C fallback
-//! IS that write; a producer has no write to fall back to, and a leftover
-//! `IrStmt::Ext` poisons the C backend's program-wide lift map (see the
-//! `has_ext` bail in `c_backend.rs` — that is why `fbdev-gpu-calls` rewrites
-//! every GpuOp back into a plain Call before render). A value-level rewrite
-//! to a node that C already renders is therefore the only shape that keeps
-//! the firewall intact.
+//! A producer has no device write to fall back to, and a leftover
+//! `IrStmt::Ext` poisons the C backend's program-wide lift map (the
+//! `has_ext` bail in `c_backend.rs`). A rewrite to a node that C already
+//! renders is therefore the only shape that keeps the firewall intact.
 //!
 //! ## Kill switch
 //!
@@ -730,7 +727,7 @@ fn bodies_mut(st: &mut IrStmt) -> Vec<&mut Vec<IrStmt>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::IrStmt;
+    use crate::ir::{IrStmt, StrStyle};
 
     fn s(t: &str) -> IrExpr {
         IrExpr::Str(t.to_string(), StrStyle::DoubleQuoted)

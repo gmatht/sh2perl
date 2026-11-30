@@ -84,13 +84,16 @@ pub fn transform_applies(name: &str) -> bool {
                 // the device-side `_sh_repeat_v` dispatch lives (and the
                 // only target whose rasterizer this pass was written for).
                 "fbdev-gpu-hexrun" => matches!(t.as_str(), "c"),
+                // fbdev-frame EMITS fb_frame/fb_frame_b Call nodes; only the
+                // C backend renders those in-process (fb_call_opt).
+                "fbdev-frame" => matches!(t.as_str(), "c"),
                 // not-identity-flip: rust only (the Perl Eq/Ne
                 // asymmetry — not_identity's module doc).
                 "not-identity-flip" => matches!(t.as_str(), "rs" | "rust"),
                 _ => !matches!(
                     (name, t.as_str()),
                     ("text-ops-planner", "sh" | "zsh" | "fish" | "glsl" | "glslv" | "shir")
-                        | ("fbdev-gpu-calls", _)
+                        | ("fbdev-frame", _)
                         | ("split-in-place", _)
                         | ("case-lowering", "sh" | "zsh" | "fish" | "glsl" | "glslv" | "shir")
                 ),
@@ -119,23 +122,22 @@ pub fn transform_applies(name: &str) -> bool {
             None => true,
             Some(t) => crate::transforms::planner::emits_renderable_nodes(&t),
         },
-        // fbdev-gpu-calls EMITS fb_* Call nodes. Only the C backend
-        // renders those in-process (fb_call_opt); every other backend
-        // would route them to a shell-out, worse than the GpuOp
-        // file-write fallback. Explicit `c` target only — the
-        // text-ops-planner precedent (bash-o4/src/pipeline.rs sets it).
-        "fbdev-gpu-calls" => matches!(target().as_deref(), Some("c")),
         // fbdev-gpu-hexrun rewrites the rasterizer's run build into the
         // shared RepeatStr node. C-only (the "hexstring row generation"
         // mission slice): the other backends keep the builder call
         // verbatim, which is this pass's fallback.
         "fbdev-gpu-hexrun" => matches!(target().as_deref(), Some("c")),
+        // fbdev-frame EMITS fb_frame/fb_frame_b Call nodes. Only the C
+        // backend renders those in-process (fb_call_opt); every other
+        // backend would route them to a shell-out, worse than the file
+        // write fallback. Explicit `c` target only.
+        "fbdev-frame" => matches!(target().as_deref(), Some("c")),
         // split-in-place emits Ext(Split{in_place}) — only the C backend
         // consumes the flag today (its for-in-split arm tokenizes the
         // var's own buffer instead of copying). Unset target must NOT run
         // it: the embed/Carp test pins fragment output with the target
         // unset, and the other backends' IR must stay byte-stable (the
-        // PENDING note this replaces; target gating is the fbdev-gpu-calls
+        // PENDING note this replaces; target gating is the fbdev-frame
         // precedent that resolves the regressing test).
         "split-in-place" => matches!(target().as_deref(), Some("c")),
         // str-chop-cursor: the front-chop pair → one O(1) cursor, emitting
@@ -265,11 +267,8 @@ pub mod echo_return; // pure-output "echo a value and return" functions → fnVa
 pub mod loop_return_lift; // echo+return inside a loop → flag+break (makes strContainsAny/line_at echo-return-eligible)
 pub mod unreachable_after_exit; // PROVABLY-32-bit arith annotations
 pub mod split_set; // set[int] → small ∪ big partitions (runtime routing; speed-class, SH2_SPLIT_SETS)
-pub mod fbdev_gpu; // device write → GPU op (the §4.2 stage ② "gpu-prep" pass)
-pub mod fbdev_gpu_batch; // batch consecutive same-verb GpuOps into one dispatch
-pub mod fbdev_gpu_elim; // eliminate redundant GpuOps (exact duplicates)
-pub mod fbdev_gpu_calls; // GpuOp → the fb_* call it names (C target only)
 pub mod fbdev_gpu_hexrun; // run-builder call → RepeatStr (the hexstring row generation; C target only)
+pub mod fbdev_frame; // a whole frame written to /dev/fb0 → fb_frame / fb_frame_b (C target only)
 
 
 pub fn all() -> Vec<(&'static str, TransformFn)> {
@@ -489,10 +488,11 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         // Speed-class — gated by SH2_SPLIT_SETS (set at -O3/-O4 by the
         // CLI, mirroring set_dual_loops).
         ("split-set", split_set::transform),
-        ("fbdev-gpu", fbdev_gpu::transform),
-        ("fbdev-gpu-batch", fbdev_gpu_batch::transform),
-        ("fbdev-gpu-elim", fbdev_gpu_elim::transform),
-        ("fbdev-gpu-calls", fbdev_gpu_calls::transform),
+        // fbdev-frame: the node's own contract — `printf ... > /dev/fb0`
+        // writes the FRAME, so the write becomes the device call that
+        // consumes those bytes. Before the draw lift: a frame write is not
+        // a command and must not be read as one.
+        ("fbdev-frame", fbdev_frame::transform),
         // fbdev-gpu-hexrun: a call of a VERIFIED run-builder (the closed
         // doubling+remainder template) becomes `out = RepeatStr(unit, n)`,
         // the node whose law TextOps#repeat_str_sound already proves. The

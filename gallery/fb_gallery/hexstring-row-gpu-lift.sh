@@ -11,15 +11,14 @@
 #   1. Build an 8-char pixel (a hex ARGB-ish row element).
 #   2. Repeat it N times to form one padded row string, the way the rasterizer
 #      does via the run-builder template (`rb_mkrun`-style doubling + remainder).
-#   3. Write that row into the framebuffer device (fb_blocks payload) so the
-#      C backend's hexpath reaches a real /dev/fb0 write — with the
-#      fb_gpu.h all-or-nothing CPU fallback when the GPU path declines.
+#   3. Submit that row as a blocks payload (`fb_blocks`) so the C backend's
+#      hexpath reaches a real device submission — with the fb_gpu.h
+#      all-or-nothing CPU fallback when the GPU path declines.
 #
 # The SAME payload concept the graphics leg carries (fb_blocks(payload)), and
-# the host-split device write is emitted alongside the _sh_repeat_v fill when
-# need_fb_gpu is set — so the hex row reaches a real /dev/fb0/...write from
-# the hexpath, and the existing hexrun length assertions fire AFTER a device
-# submission (not on a value-level repeat that never writes).
+# the host-split device call is emitted alongside the _sh_repeat_v fill when
+# need_fb_gpu is set, so the existing hexrun length assertions fire AFTER a
+# device submission (not on a value-level repeat that never writes).
 #
 # Frame semantics (the byte-identical correctness firewall):
 #   - RFB_PIX is the int framebuffer; its length is RFBW*RFBH.
@@ -86,9 +85,9 @@ rb_mkrun "$RFBW" "$PX"
 # The row payload is what a real fb0 present path would blit, and the GPU op's
 # WRITE height == the ARGB payload height == RFBW*8 per row. The host split
 # (_sh_gpu_blocks / fb_blocks) is emitted by the C backend alongside the
-# _sh_repeat_v fill, so this write reaches a real /dev/fb0/...write from the
+# _sh_repeat_v fill, so this reaches a real device submission from the
 # hexpath with the all-or-nothing CPU fallback.
-echo "$rb_run" > /dev/fb0/blocks
+fb_blocks "$rb_run"
 
 # ---- present the frame (C4) ----
 fb_present

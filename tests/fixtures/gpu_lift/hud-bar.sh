@@ -42,7 +42,7 @@ bar_fragment() {
 # C1: one cube, well inside the viewport (the blocks leg's fill rule and
 # the GPU's depth resolve agree away from a near-edge-on face).
 draw_bar() {
-  echo "2 0 0 1 1 1 1 0 0 0 0" > /dev/fb0/blocks
+  fb_blocks "2 0 0 1 1 1 1 0 0 0 0"
   fb_present
 }
 

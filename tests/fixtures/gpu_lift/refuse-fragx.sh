@@ -36,7 +36,7 @@ edge_fragment() {
 }
 
 draw_edge() {
-  echo "0 0 0 1 1 1 1 0 0 0 0" > /dev/fb0/blocks
+  fb_blocks "0 0 0 1 1 1 1 0 0 0 0"
   fb_present
 }
 

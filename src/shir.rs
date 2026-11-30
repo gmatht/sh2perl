@@ -41418,60 +41418,6 @@ fn stmt_to_estree(stmt: &IrStmt) -> Option<Stmt> {
             };
             Stmt::ExpressionStatement { expression: call }
         }
-        // ── Ext(GpuOp): the DEVICE WRITE the fbdev-gpu lift replaced ──
-        // `echo … > /dev/webgl/…` (or /dev/fb0/…) was lifted into a GPU-op
-        // node by transforms::fbdev_gpu so a backend with a GPU leg can emit
-        // a dispatch. ESTree has no GPU leg, and the pass's own contract
-        // (§4.4 "the correctness firewall") says a renderer without one must
-        // render the ORIGINAL write — that is what this arm does, rather
-        // than panic. Before it existed, a program with a device write made
-        // the whole estree render trap (mimecroft.sh: "Ext statement node
-        // (GpuOp) reached the ESTree renderer without a handler").
-        //
-        // TAG-GUARDED: the Ext arm further below handles the committed
-        // statement-level Ext renderings (ForEachLine/WalkDir) and refuses
-        // unknown tags loudly. Unguarded, THIS arm matched every Ext node
-        // first — silently, because #![allow(unreachable_patterns)] hides
-        // the shadowing — so ForEachLine fell into the `None =>
-        // unreachable!` below instead of its handler (estree
-        // json_writer_matches_serde panicked on `cat <<EOF`, poisoning a
-        // shared mutex and cascading ~207 collateral test failures).
-        IrStmt::Ext(n) if n.tag() == "GpuOp" => {
-            // The tag guard makes the downcast an invariant (tag/type
-            // agree); the match keeps the loud refusal if that invariant
-            // is ever broken.
-            let g = match crate::shir_nodes::ExtNode::as_any(&**n)
-                .downcast_ref::<crate::shir_nodes::GpuOp>()
-            {
-                Some(g) => g,
-                // an Ext node this renderer has no leg for: the old loud
-                // refusal, now only for nodes nobody has taught ESTree.
-                None => unreachable!(
-                    "Ext statement node ({}) reached the ESTree renderer without a handler",
-                    n.tag()),
-            };
-            let (device, verb, slot, payload) =
-                (g.device.clone(), g.verb.clone(), g.slot.clone(), g.payload.clone());
-            let path = if slot.is_empty() {
-                format!("{}/{}", device.trim_end_matches('/'), verb)
-            } else {
-                format!("{}/{}/{}", device.trim_end_matches('/'), slot, verb)
-            };
-            let write = crate::estree::sh2_call(
-                "fs.writeFile",
-                vec![
-                    Expr::Literal {
-                        value: serde_json::Value::String(path),
-                        raw: None,
-                        regex: None,
-                    },
-                    expr_to_estree(&payload),
-                ],
-            );
-            Stmt::ExpressionStatement {
-                expression: Expr::AwaitExpression { argument: Box::new(write) },
-            }
-        }
         IrStmt::Case {
             discriminant,
             clauses,
@@ -72018,53 +71964,6 @@ mod bare_expansion_split_tests {
             !is_split,
             "Op::None keeps the existing lowering: {ir:?}"
         );
-    }
-}
-
-// ── the Ext(GpuOp) ESTree arm ─────────────────────────────────────────
-// A device write (`echo … > /dev/webgl/…`) lifted by transforms::fbdev_gpu
-// must render as the ORIGINAL write on a backend with no GPU leg (§4.4's
-// correctness firewall). Before the arm existed the whole estree render
-// trapped with "Ext statement node (GpuOp) reached the ESTree renderer
-// without a handler".
-#[cfg(test)]
-mod gpuop_estree_tests {
-    use super::*;
-
-    fn lift(src: &str) -> Vec<IrStmt> {
-        let (cmds, _lines) = crate::Parser::new(src).parse_with_lines().unwrap();
-        let mut prog = crate::shir::ast_to_ir(&cmds);
-        crate::transforms::fbdev_gpu::transform(&mut prog.stmts);
-        prog.stmts
-    }
-
-    #[test]
-    fn gpuop_lifts_and_estree_renders_it() {
-        let stmts = lift("echo 1 > /dev/webgl/call\n");
-        assert!(stmts.iter().any(|s| matches!(s, IrStmt::Ext(n) if n.tag() == "GpuOp")),
-            "the lift did not fire: {stmts:?}");
-        let est = stmt_to_estree(&stmts[0]).expect("GpuOp must render");
-        let js = crate::estree::estree_to_json(&crate::estree::Program {
-            type_: "Program",
-            source_type: "module",
-            body: vec![est],
-        });
-        assert!(js.contains("/dev/webgl/call"), "the original device path must survive: {js}");
-        assert!(!js.contains("GpuOp"), "no IR leak into the ESTree JSON: {js}");
-    }
-
-    #[test]
-    fn gpuop_uniform_slot_path() {
-        let stmts = lift("echo 0.5 > /dev/fb0/uniform/1f/uCamYaw\n");
-        assert!(stmts.iter().any(|s| matches!(s, IrStmt::Ext(n) if n.tag() == "GpuOp")),
-            "the uniform lift did not fire: {stmts:?}");
-        let est = stmt_to_estree(&stmts[0]).expect("GpuOp must render");
-        let js = crate::estree::estree_to_json(&crate::estree::Program {
-            type_: "Program",
-            source_type: "module",
-            body: vec![est],
-        });
-        assert!(js.contains("/dev/fb0/uniform/1f/uCamYaw"), "slot path: {js}");
     }
 }
 

@@ -81,6 +81,22 @@ int fb_hud_replay(void);
  * comparable byte for byte. */
 void fb_store_px(int x, int y, uint32_t argb);
 
+/* A whole frame WRITTEN TO THE DEVICE NODE: `printf ... > /dev/fb0`.
+ * The payload's bytes are the frame — row-major, four per pixel in the
+ * node's little-endian 0xAARRGGBB layout (B, G, R, X on the wire) —
+ * because that is what a linear framebuffer IS: a pixel array, not a
+ * directory of verbs. A short payload paints the top-left rows and
+ * leaves the rest of the surface untouched; a long one is truncated.
+ * The frame is presented here (a real fb0 scans out continuously; this
+ * device only blits on present).
+ *
+ * `fb_frame_b` is the same write after the `printf '%b'` the shell
+ * would have performed: backslash escapes (\0NNN, \xHH, \n, …, \c)
+ * are decoded first, which is the only way a bash string can carry the
+ * bytes of a frame. */
+void fb_frame(const char *bytes);
+void fb_frame_b(const char *escaped);
+
 /* Batched cubes: one "x y z sx sy sz r g b tx dam" record per line of
  * `payload`. Records are drawn in order (painter's algorithm).
  * r/g/b are 0..1; tx is the block-type (texture slot) and dam the

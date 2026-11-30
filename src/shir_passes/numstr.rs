@@ -634,28 +634,14 @@ fn walk(stmts: &[IrStmt], cur: &str, ctx: &mut Ctx) {
             // knows (and refuses the rest loudly), so treat the
             // whole program as unmodelled once one appears: flag it
             // and block every candidate at the end of the walk.
-            //
-            // GpuOp (shir_nodes/gpu_op.node) is the documented
-            // exception: a lifted shell WRITE to a device file —
-            // `echo "$v" > /dev/fb0/blocks` — whose payload is the
-            // written value and whose fields contain no variable
-            // target at all, i.e. an Output to an fd in assign terms.
-            // Walk its payload (the reads and nested call sites still
-            // register) and keep the program modelled.
             IrStmt::Ext(n) => {
-                if let Some(op) =
-                    n.as_any().downcast_ref::<crate::shir_nodes::GpuOp>()
-                {
-                    walk_expr(&op.payload, cur, ctx);
-                } else {
-                    if std::env::var_os("SH2_DEBUG_NUMSTR").is_some() {
-                        eprintln!(
-                            "NUMSTR saw_ext=Ext(tag={}) in {cur:?}",
-                            n.tag()
-                        );
-                    }
-                    *ctx.4 = true;
+                if std::env::var_os("SH2_DEBUG_NUMSTR").is_some() {
+                    eprintln!(
+                        "NUMSTR saw_ext=Ext(tag={}) in {cur:?}",
+                        n.tag()
+                    );
                 }
+                *ctx.4 = true;
             }
             _ => {}
         }

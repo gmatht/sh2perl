@@ -692,15 +692,10 @@ fn device_sites(stmts: &[IrStmt], path: &str, out: &mut Vec<GpuLiftVerdict>) {
                     device_sites(s, path, out);
                 }
             }
-            IrStmt::Ext(node) => {
-                if let Some(op) = node.as_any().downcast_ref::<crate::shir_nodes::GpuOp>() {
-                    note_verb(&op.verb, &op.payload, &format!("{path}/gpu:{}", op.id), out);
-                }
-            }
-            // C1/C4 have a SECOND spelling: the driver's post-transform
-            // program has already rewritten device writes into the
-            // `fb_*` primitives (`fbdev_gpu_calls`), so recognising only
-            // the verb would report nothing for a real compile.
+            // (No Ext arm: the one Ext node that carried C1/C4 verb spellings,
+            // GpuOp, was retired with the `/dev/fb0/<verb>` channel. A device
+            // write is now either a plain write or an `fb_*` call, below.)
+            // C1/C4 are recognised as the `fb_*` primitives the program calls:
             IrStmt::Expr(e) => {
                 let Some((cmd, _)) = command_of(e) else { return };
                 let at = if path.is_empty() {
