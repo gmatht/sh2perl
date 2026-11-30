@@ -1,0 +1,24 @@
+# verus-sync-coverage manifest: c_printf_v
+# RE-PINNED 2026-12-01: c_backend cohort source re-baselined to live src/c_backend.rs
+# (clean worktree == committed HEAD blob today); cohort recorded id 88bbfbdb90cd.
+# source sha: c_backend=1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb  proof sha: 0480326dd086
+
+[pins]
+pin str_face_is_the_identity -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin arith_face_is_atoll_either_way -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin int_face_loses_padding -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+
+[guards]
+guard c_printf_v printf builtin: PRESENT
+
+[counts]
+proof-fns: 16
+pins: 3
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — re-run verus to measure that.
+
+[exec]
+# no MAPPED rows: this manifest's pins are obligations, not test mirrors.
+exec str_face_is_the_identity: UNMIRRORED (not executed)
+exec arith_face_is_atoll_either_way: UNMIRRORED (not executed)
+exec int_face_loses_padding: UNMIRRORED (not executed)

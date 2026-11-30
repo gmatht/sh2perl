@@ -1,0 +1,30 @@
+# verus-sync-coverage manifest: c_vbuf
+# RE-PINNED 2026-12-01: c_backend cohort source re-baselined to live src/c_backend.rs
+# (clean worktree == committed HEAD blob today); cohort recorded id 88bbfbdb90cd.
+# source sha: c_backend=1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb  proof sha: 506a49137107
+
+[pins]
+pin pin_grow_wrap_threshold -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_vgrow_stall -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_raw_wrap_to_zero -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_add_fresh -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_snpr_init -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+
+[guards]
+guard c_vbuf grow helper: PRESENT
+guard c_vbuf append helper: PRESENT
+guard c_vbuf append-char helper: PRESENT
+
+[counts]
+proof-fns: 34
+pins: 5
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — re-run verus to measure that.
+
+[exec]
+# no MAPPED rows: this manifest's pins are obligations, not test mirrors.
+exec pin_grow_wrap_threshold: UNMIRRORED (not executed)
+exec pin_vgrow_stall: UNMIRRORED (not executed)
+exec pin_raw_wrap_to_zero: UNMIRRORED (not executed)
+exec pin_add_fresh: UNMIRRORED (not executed)
+exec pin_snpr_init: UNMIRRORED (not executed)

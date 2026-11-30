@@ -1,0 +1,27 @@
+# verus-sync-coverage manifest: c_width_store
+# RE-PINNED 2026-12-01: c_backend cohort source re-baselined to live src/c_backend.rs
+# (clean worktree == committed HEAD blob today); cohort recorded id 88bbfbdb90cd.
+# source sha: c_backend=1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb  proof sha: 9f0390d9a817
+
+[pins]
+pin pin_shir_width_table -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_c_type_table -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_trunc_shape_detected -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+
+[guards]
+guard c_width_store width of var: PRESENT
+guard c_width_store effective widths: PRESENT
+guard c_width_store range width name: PRESENT
+guard c_width_store width walk: PRESENT
+
+[counts]
+proof-fns: 18
+pins: 3
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — re-run verus to measure that.
+
+[exec]
+# no MAPPED rows: this manifest's pins are obligations, not test mirrors.
+exec pin_shir_width_table: UNMIRRORED (not executed)
+exec pin_c_type_table: UNMIRRORED (not executed)
+exec pin_trunc_shape_detected: UNMIRRORED (not executed)
