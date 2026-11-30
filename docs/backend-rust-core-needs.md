@@ -458,13 +458,16 @@ with the reason per name.
   argument group.
 - **The fallback conditions are named in `PrintfFallback`** so a refusal is
   a decision the census counts: `NotLiteral` (a variable, an interpolation,
-  a capture — nothing to decompose), `Unsupported` (`%d`/`%i`/`%u`/`%o`/
-  `%x`/`%c`/`%q`, widths, precision, `*`, a lone `%`), `BackslashB` (`%b`
-  escapes come from the argument at run time), `StopOutput` (`\c` truncates
-  the output), and `Arity` (fewer/more arguments than `%s` slots — the
-  interpreter pads with empties or repeats the format). When in doubt the
-  site falls back; a wrong specialization is a semantic regression, so the
-  accepted set stays narrow and the guard conservative.
+  a capture — nothing to decompose), `Unsupported` (a `%q` conversion, a
+  FLOAT conversion `%f/%F/%e/%E/%g/%G`, an invalid directive, a lone `%`, a
+  `*` width or `.*` precision whose argument is not a literal), `BackslashB`
+  (`%b` escapes come from the argument at run time), `StopOutput` (`\c`
+  truncates the output), and `Arity` (fewer/more arguments than `%s` slots —
+  the interpreter pads with empties or repeats the format). A word-list
+  argument is refused as well (`printf '%s\n' "$@"`, a glob): bash
+  re-applies the format once per word, which a single `format!` cannot
+  express. When in doubt the site falls back; a wrong specialization is a
+  semantic regression, so the guard stays conservative.
 - **The interpreter is kept, not deleted**, because those shapes still need
   it: `%d`/`%u`/`%c` conversion, `%b`'s run-time escape expansion,
   widths/precision/flags, `\c`, arity padding/repetition, and any format
@@ -510,6 +513,40 @@ with the reason per name.
   total and `PRINTF_CONV_FIXTURES` names the five fixtures allowed a non-zero
   count with the reason; every other fixture must be 0, so a new program that
   keeps a constant conversion fails by name.
+- **Star geometry is render-time knowledge too (`%*d`, `%.*s`).** The width
+  of `%*d` is an ARGUMENT, not format text, so a star spec used to defeat the
+  bare `%d`/`%s` fast path and ship the interpreter for a call that was fully
+  known at render time. `PrintfConv` now carries `star`/`star_prec`,
+  `classify_printf_format` parses both, the bare-slot arm is gated on
+  `!star && !star_prec`, and `resolve_printf_stars` consumes the geometry word
+  from the site's OWN argument list before either fold runs: a literal
+  width/precision is baked into the spec, a NEGATIVE width becomes the `-`
+  flag on its absolute value, a negative precision means "no precision" —
+  bash's rules, settled at render time. Only a genuinely run-time width is
+  left on the interpreter. The gate caught the bare-slot bug this fixes:
+  `printf '[%*d]\n' 6 7` used to fold to `[6]\n[7]` (the width printed as the
+  value) instead of bash's `[     7]`. Measured: `80_printf_star_fields` —
+  ten sites covering `%*d`, `%-*s`, `%.*s`, `%.*d`, a negative width, a
+  negative precision, `%0*d`/`%+*d`, two star slots in one format, a trailing
+  conversion and a `*` width supplied by a PROMOTED local (`w=6`) — emits
+  **0 `__sh_printf` definitions, 0 calls and 0 `pfv`**. Measured A/B on the
+  same fixture: with `src/rust_backend.rs` reverted to this slice's parent it
+  emits 1 definition and 11 call sites (and prints bash's `[     7]` as
+  `[6]\n[7]`, the width as a value); with the star fold it emits neither.
+  Corpus totals did not move: `pfn` 3, `pfc` 4, `pfv` 11, `tos` 177,
+  `ltos` 6.
+- **The interpreter learned `*` instead of being bypassed.** A run-time width
+  is exactly the shape that must stay interpreted, so `__sh_printf` now reads
+  `*`/`.*` geometry from its argument list (negative width = left justify on
+  the absolute value, negative precision = none) and holds width and
+  precision as NUMBERS accumulated with saturating arithmetic — a debug build
+  cannot panic on `%99999999999d`, and the helper adds no `.to_string()` (the
+  corpus `tos` total is the proof: it stayed at 177 across the three
+  interpreter-shipping fixtures). The differential cover for that residual is
+  two `printf` shapes in `rust_fuzz` (`%*d|%-*s`, `%.*s|%0*d` with a
+  run-time `$a`), which is where a negative width/precision is compared
+  against bash for values nobody hand-picked; the hand-written corpus keeps
+  the specialized side (`80_printf_star_fields`).
 - **Fixtures pin both sides**: `19_printf_literal` is the specialized path
   (four literal sites including `%%` and literal braces; zero
   `__sh_printf`, identical output), `20_printf_dynamic` is the fallback (a
@@ -524,8 +561,14 @@ with the reason per name.
 - **No `echo -e` means no `esc` parameter**: the two-argument
   `print_words_noesc` helper is emitted and `drop_esc_arg` removes the
   literal `false` from every call site. `07_redirect` used to pass
-  `, true, false` to a helper that did `let _ = esc;`; it now reads
-  `__sh_print_words(&[…], false)` and still emits 44 lines.
+  `, true, false` to a helper that did `let _ = esc;`; it now emits
+  `__sh_print_words(&[&["done"]], true)` — the one remaining bool is `nl`
+  (the trailing-newline flag), NOT `esc` — against
+  `fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool)`. The comment
+  the emitted helper carries ("no unescape arm and no `__sh_echo_esc`
+  dependency, and no argument to pass for one") is therefore true of the
+  code around it: the fixture contains no `__sh_echo_esc` reference outside
+  that comment, and it ships no `__sh_printf` either.
 - Generated code carries no bare `.unwrap()` and no blanket `#[allow(...)]`
   for the codegen-noise lints (`dead_code`, `non_upper_case_globals`,
   `unused_variables`/`_parameters`/`_imports`, `unused_mut`, needless

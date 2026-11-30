@@ -524,7 +524,10 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// printf conversions' borrowed tables), 209 -> 216 for `69_unwrap_arms` (seven: its pipe stages and the `read -r`
 /// loop's borrowed groups), 216 -> 233 for `70_stdout_order` (seventeen: every
 /// stage of its four pipes and the background `cat`'s literal argv).
-const WBV_MIN: usize = 255;
+// 255 -> 267 for `80_printf_star_fields`: its ten specialized printf lines are
+// ten borrowed `&[&["…"]]` word vectors (one per printed line), the same shape
+// every other folded literal-format site produces.
+const WBV_MIN: usize = 267;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -799,7 +802,10 @@ const STATICS_MAX: usize = 6;
 /// `__SH_STATE` cells its pipe and `read` need), 183 -> 189 for
 /// `70_stdout_order` (6: the same store plus the background-job cell it needs
 /// to `wait` on a child); per-program max still 6.
-const STATICS_TOTAL: usize = 218;
+// 218 -> 221 for `80_printf_star_fields` (3: `__SH_RC`, the arith-error cell and
+// the redirect/output cell its `printf` lines pull in — the same three every
+// other printf fixture pays once). Per-program max did NOT move (6).
+const STATICS_TOTAL: usize = 221;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the

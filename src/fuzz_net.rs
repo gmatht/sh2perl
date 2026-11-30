@@ -185,10 +185,12 @@ const PRELUDE: &str = "a=0\nb=\"seed\"\nc=3\nd=\"w\"\nsp=\"x y\"\n";
 /// A `printf` call site: the generated shell text plus the classes it covers.
 /// Literal formats with 0/1/N `%s` slots, `%%`, escapes, `\c`, braces, `%d`,
 /// `%c`, both arity mismatches, a slotless format that still passes an
-/// argument, and formats only known at run time — so the specialized and the
-/// fallback path are both exercised constantly.
+/// argument, literal field specs, `*` width/precision taken from a run-time
+/// argument, and formats only known at run time — so the specialized path, the
+/// `*` residual (still interpreted) and the run-time-format fallback are all
+/// exercised constantly.
 fn printf_stmt(rng: &mut Rng) -> String {
-    let (fmt, args): (&str, &[&str]) = match rng.below(19) {
+    let (fmt, args): (&str, &[&str]) = match rng.below(21) {
         0 => ("%s\\n", &["$b"]),
         1 => ("%s %s\\n", &["$b", "$d"]),
         2 => ("[%s]", &["$a"]),
@@ -212,7 +214,14 @@ fn printf_stmt(rng: &mut Rng) -> String {
         // PRINTF-INTERPRETER-SHIPPED check catches it in the hand-written corpus).
         16 => ("%05d|%5.2s\\n", &["$a", "$b"]),
         17 => ("%-6d|%#08x|%X|%u\\n", &["$c", "$c", "$c", "$a"]),
-        _ => ("%.3d|%4c|%-6b\\n", &["$a", "$b", "$d"]),
+        18 => ("%.3d|%4c|%-6b\\n", &["$a", "$b", "$d"]),
+        // STAR geometry whose width is a RUN-TIME value: the spec cannot be
+        // baked, so the call keeps the interpreter. This is the residual the
+        // specialization deliberately leaves behind, and it is the only place
+        // a negative width (left justify) and a negative precision (none) are
+        // checked against bash for values nobody hand-picked.
+        19 => ("%*d|%-*s\\n", &["$a", "$a", "$a", "$b"]),
+        _ => ("%.*s|%0*d\\n", &["$a", "$b", "$a", "$a"]),
     };
     if args.is_empty() {
         return format!("printf '{fmt}'\n");

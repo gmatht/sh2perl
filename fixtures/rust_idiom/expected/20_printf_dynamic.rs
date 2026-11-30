@@ -231,14 +231,45 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 let mut jp = i + 1;
                 let mut flags = String::new();
                 while jp < ch.len() && "-+ 0#".contains(ch[jp]) { flags.push(ch[jp]); jp += 1; }
-                let mut width = String::new();
-                while jp < ch.len() && ch[jp].is_ascii_digit() { width.push(ch[jp]); jp += 1; }
-                let mut prec: Option<String> = None;
+                // A width held as a NUMBER: `%*` takes it from the argument
+                // list, a digit run takes it from the format, and a NEGATIVE
+                // width means `-` (left justify) on the absolute value â the
+                // same rules the render-time specialization settles. Wider
+                // than any output, saturating so a silly `%99999999999d` never
+                // panics a debug build.
+                let mut width: i64 = 0;
+                if jp < ch.len() && ch[jp] == '*' {
+                    jp += 1;
+                    let wv = args.get(ai).map(ToString::to_string).unwrap_or_default();
+                    ai += 1;
+                    width = wv.trim().parse().unwrap_or(0);
+                }
+                while jp < ch.len() && ch[jp].is_ascii_digit() {
+                    width = width.saturating_mul(10).saturating_add(ch[jp] as i64 - '0' as i64);
+                    jp += 1;
+                }
+                if width < 0 {
+                    if !flags.contains('-') { flags.push('-'); }
+                    width = -width;
+                }
+                // Precision: -1 is "none", 0 is an explicit `.0`, `.*` reads a
+                // negative value as "no precision".
+                let mut prec: i64 = -1;
                 if jp < ch.len() && ch[jp] == '.' {
                     jp += 1;
-                    let mut p = String::new();
-                    while jp < ch.len() && ch[jp].is_ascii_digit() { p.push(ch[jp]); jp += 1; }
-                    prec = Some(p);
+                    if jp < ch.len() && ch[jp] == '*' {
+                        jp += 1;
+                        let pv = args.get(ai).map(ToString::to_string).unwrap_or_default();
+                        ai += 1;
+                        let pn: i64 = pv.trim().parse().unwrap_or(0);
+                        prec = if pn < 0 { -1 } else { pn };
+                    } else {
+                        prec = 0;
+                        while jp < ch.len() && ch[jp].is_ascii_digit() {
+                            prec = prec.saturating_mul(10).saturating_add(ch[jp] as i64 - '0' as i64);
+                            jp += 1;
+                        }
+                    }
                 }
                 // C LENGTH MODIFIERS (`%lld`, `%zu`, `%hhd`) â skip them:
                 // an unconsumed 'l' leaked into the output verbatim
@@ -250,8 +281,8 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 if conv == '%' { out.push('%'); continue; }
                 let arg = args.get(ai).map(ToString::to_string).unwrap_or_default();
                 ai += 1;
-                let want: usize = width.parse().unwrap_or(0);
-                let p = prec.as_ref().map_or(-1, |s| s.parse().unwrap_or(0));
+                let want: usize = usize::try_from(width).unwrap_or(0);
+                let p = prec;
                 let Some(piece) = __sh_printf_conv(conv, &flags, want, p, &arg) else {
                     // Already documented where it is decided, inside
                     // __sh_printf_conv: bash rejects an unknown directive, and
