@@ -234,6 +234,41 @@ removed store round-trips, and a round-trip was never a `.clone()` site.
 `#[allow(non_upper_case_globals)]` was already 0 before this measurement and
 the census pins it there.
 
+#### 5.2b-ii The word-vector ELEMENT type
+
+A word list is emitted as a borrowed slice of borrowed words, not of `String`s:
+`__sh_print_words::<Word>(&[&["a", "b"]])` (the `wvb` census column counts that
+`&[&[` shape: **255** sites). A word that is literal at render time is a
+`&'static str`: `echo "read=$k"` with a known `k` is `println!("read=…")`, and a
+literal-bound local is `let name = "world";` — not `let name = "world"
+.to_string();`.
+
+Ownership survives only where a borrow cannot serve, and each of the **9**
+remaining literal `.to_string()` sites (`ltos`) is one of these, pinned
+per fixture by `LITERAL_TO_STRING_FIXTURES` in `rust_fixtures` so a tenth site
+fails the run by name:
+
+| fixture | why the word must be owned |
+|---|---|
+| `04_function`, `12_local_fn`, `59_nested_arg_clone` | the argument fills an owned `String` parameter whose body hands the value BACK (a local that copies it, §17), so the callee keeps it |
+| `23_promote_split`, `28_promote_safe` | the promoted binding is REASSIGNED after the literal write |
+| `44_declare_export` | a `${x-default}` default is built inside a block over a temporary (`let __t = …; let __v: &str = __t.as_ref();`); the value has to be owned to outlive the block |
+| `46_declare_assoc` | an associative-array KEY: `HashMap<String, _>` owns its keys |
+| `72_promote_local_fn`, `73_promote_local_poison` | `local step=1` is read as a WORD inside an arithmetic operand (`step.trim().parse::<i64>()`), so the binding is the shell string rather than an `i64` |
+
+Two of those five reasons are not fundamental and are the next reductions, in
+this order: (1) type a numeric-word binding that is only read in arithmetic as
+`i64` (that removes the 72/73 pair and the `.trim().parse()` at every read —
+the "numeric type inference" item), and (2) narrow `analyze_param_use`'s
+owned-parameter exception to a parameter whose copy is actually RETURNED rather
+than only formatted (`echo "hi $who"` returns a `format!` result, so `p0: &str`
+would compile and the call site would pass `"there"` with no allocation —
+removes 04/12/59). Neither is taken here: both change type decisions across the
+whole corpus and deserve their own A/B.
+
+The `.clone()` count is **28** and `#[allow(non_upper_case_globals)]` is **0**;
+neither is touched by this shape.
+
 #### 5.2b-i The one store
 
 Every unpromoted name lives in `__SH_VARS`, a `thread_local!`

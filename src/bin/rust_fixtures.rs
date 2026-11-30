@@ -1450,6 +1450,61 @@ const WRAP_FIXTURE_PINS: &[(&str, usize)] = &[
 /// helper call.
 const ARITH_PLAIN_TOTAL: usize = 2;
 
+/// The fixtures that still carry a LITERAL `.to_string()` in their emitted
+/// text (`ltos`), with the exact count and the reason the word MUST be owned.
+/// A word that is literal at render time is a `&'static str` everywhere else
+/// (the `wvb` column counts the borrowed word-vector slice, 255 of them), so
+/// every entry here is a case where a borrow cannot serve; an eleventh site,
+/// or a moved count, fails the run by fixture name and forces the reason to be
+/// written down instead of drifting in.
+const LITERAL_TO_STRING_FIXTURES: &[(&str, usize, &str)] = &[
+    (
+        "04_function",
+        1,
+        "the argument fills a `String` parameter whose body hands the value BACK (a local that copies it), so the callee keeps it and a `&str` param could not",
+    ),
+    (
+        "12_local_fn",
+        1,
+        "same owned-parameter shape as 04_function",
+    ),
+    (
+        "23_promote_split",
+        1,
+        "the promoted binding is REASSIGNED after the literal write, so it cannot be a `&'static str`",
+    ),
+    (
+        "28_promote_safe",
+        1,
+        "same reassigned binding as 23_promote_split",
+    ),
+    (
+        "44_declare_export",
+        1,
+        "a `${x-default}` expansion builds its default inside a block over a temporary (`let __t = ...; let __v: &str = __t.as_ref();`) — the value must be owned to leave the block alive",
+    ),
+    (
+        "46_declare_assoc",
+        1,
+        "an associative-array KEY: the map is `HashMap<String, _>`, which owns its keys",
+    ),
+    (
+        "59_nested_arg_clone",
+        1,
+        "same owned-parameter shape as 04_function",
+    ),
+    (
+        "72_promote_local_fn",
+        1,
+        "`local step=1` is read as a WORD inside an arithmetic operand (`step.trim().parse::<i64>()`), so the binding is the shell string and the const verdict keeps it owned until numeric inference types it `i64`",
+    ),
+    (
+        "73_promote_local_poison",
+        1,
+        "same numeric-word binding as 72_promote_local_fn",
+    ),
+];
+
 /// The only fixtures allowed a non-zero `arith_plain`, with the exact count and
 /// why the operands cannot overflow. A new plain operator anywhere else — or a
 /// changed count here — fails the run by fixture name.
@@ -2610,6 +2665,28 @@ fn main() {
             (n, None) if n > 0 => {
                 println!(
                     "{name:<20} WRAP-UNPINNED: {n} wrapping-arithmetic call(s) in a fixture with no pin — pin the exact count"
+                );
+                failures += 1;
+            }
+            _ => {}
+        }
+        // A literal `.to_string()` remaining in emitted text must be one of the
+        // named, reasoned cases; a new one fails HERE (by fixture) rather than
+        // only as a total that another fixture could offset.
+        let pinned_lit = LITERAL_TO_STRING_FIXTURES
+            .iter()
+            .find(|(f, _, _)| *f == name);
+        match (c.lit_tos, pinned_lit) {
+            (n, Some((_, want, _))) if n == *want => {}
+            (n, Some((_, want, why))) => {
+                println!(
+                    "{name:<20} LIT-TO_STRING-PIN: {n} literal `.to_string()` site(s), pinned {want} ({why})"
+                );
+                failures += 1;
+            }
+            (n, None) if n > 0 => {
+                println!(
+                    "{name:<20} LIT-TO_STRING: {n} literal `.to_string()` site(s) — a render-time literal word is `&'static str`; if ownership is genuinely required, add the reason to LITERAL_TO_STRING_FIXTURES"
                 );
                 failures += 1;
             }
