@@ -33,6 +33,11 @@
 //!    from clippy, a non-idiomatic shape nobody has named yet is caught by
 //!    the same number.
 //!
+//! `--check` also replays every fixture under `fixtures/rust_fuzz_regressions/`
+//! — the differential net's committed divergences — in both builds, so a
+//! run-time case the 61 hand-written fixtures do not cover (`__sh_pow`
+//! wrapping past the i64 boundary is one) is part of this gate too.
+//!
 //! `--idiom-only` runs the render + census + idiom metric + mirror check
 //! without the rustc/behaviour passes — the ratchet's own fast loop.
 //!
@@ -2103,6 +2108,25 @@ fn main() {
     );
     if !thr_ok {
         failures += 1;
+    }
+    // ── committed fuzz regressions, replayed by the plain gate ──────────
+    // `rust_fuzz` lands every divergence it proves as a fixture under
+    // `fixtures/rust_fuzz_regressions/`. Replaying them here means `--check`
+    // covers the RUN-TIME cases the hand-written fixtures do not — the
+    // `__sh_pow` wrap past the i64 boundary is one — in the same two builds
+    // the net compares: debug (overflow checks ON) and `-O`.
+    if check {
+        let (replayed, regressed) = debashl::fuzz_net::replay_regressions(&["debug", "release"]);
+        println!(
+            "  {:<28} {}/{} matched   {}",
+            "fuzz regressions",
+            replayed - regressed,
+            replayed,
+            if regressed == 0 { "satisfied" } else { "FAILED" }
+        );
+        if regressed > 0 {
+            failures += 1;
+        }
     }
     if let Some(e) = &clippy_err {
         eprintln!(

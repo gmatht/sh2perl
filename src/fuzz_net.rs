@@ -106,9 +106,17 @@
 //! empty string while `${set:+alt}` is the alternate; `exec 3>f` followed by
 //! `>&3` writes the file; `while read -r l < f` and `(exit 3); echo $?`
 //! compile and match bash; `${!ref}`, `printf -v` and `${PIPESTATUS[i]}` are
-//! generated and compared. [`SHAPES`] names the eleven, and a DEFAULT run
+//! generated and compared. [`SHAPES`] names the twelve, and a DEFAULT run
 //! FAILS loudly when any of them was never generated — silence is not
 //! success.
+//!
+//! Two bash semantics this runtime does not reproduce — a NEGATIVE `**`
+//! exponent and `$(( 1 / 0 ))`, both of which bash aborts with a diagnostic on
+//! stderr and rc 1 while the emitted code yields a value — are recorded in
+//! [`KNOWN_GAPS`] with one line each and asserted by a test, so the record
+//! cannot rot. They are not skips in the comparison of a generated program: the
+//! generator does not emit either, and every generated program is still held to
+//! bash byte for byte.
 //!
 //! ## What the grammar deliberately does NOT generate
 //!
@@ -219,7 +227,7 @@ fn generate(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(55) {
+        match rng.below(56) {
             // `local` shadow + restore: the caller's value must survive the call.
             // NOT named `lf`: arm 14 guards on `f() {` and `lf() {` contains it.
             45 => {
@@ -577,6 +585,23 @@ fn generate(rng: &mut Rng) -> String {
                     "hn=3\necho hoist\nhn=3\nwhile [ \"$hn\" -gt 0 ]; do hn=$((hn - 1)); echo \"hn=$hn\"; done\necho \"hn=$hn\"\n",
                 );
             }
+            // POW at RUN time: bash `**` is int64 two's-complement and wraps
+            // (2**200 is 0, 3**100 is negative, (-2)**63 is i64::MIN). The
+            // operands are variables, so no render-time literal fold can answer
+            // it: the run has to call `__sh_pow`, in a DEBUG build too, where a
+            // plain `pow` would panic (rc 101) instead of wrapping. A NEGATIVE
+            // exponent is deliberately not generated — bash refuses it and this
+            // runtime prints no diagnostic; that class is recorded in
+            // [`KNOWN_GAPS`] and asserted by a test.
+            55 => {
+                let (base, exp) = match rng.below(4) {
+                    0 => ("2", "200"),
+                    1 => ("3", "100"),
+                    2 => ("-2", "63"),
+                    _ => ("2", "10"),
+                };
+                s.push_str(&format!("pa={base}\npe={exp}\necho \"pw=$((pa ** pe))\"\n"));
+            }
             // an arithmetic word inside a printed expansion
             _ => s.push_str("echo \"n=$((c + 1))\"\n"),
         }
@@ -864,6 +889,71 @@ fn replay_committed(profiles: &[&'static str]) -> (u64, u64) {
         }
     }
     (files.len() as u64, failed)
+}
+
+/// Replay every committed regression for a caller OUTSIDE this module — the
+/// fixture gate calls it so a plain `rust_fixtures --check` covers the runtime
+/// cases the hand-written fixtures do not (the `__sh_pow` wrap past the i64
+/// boundary is one). Same code path, same two builds, same strictness: any
+/// non-`Matched` outcome counts as a failure.
+pub fn replay_regressions(profiles: &[&'static str]) -> (u64, u64) {
+    replay_committed(profiles)
+}
+
+/// bash-versus-runtime semantics this repo KNOWS differ, recorded instead of
+/// silently skipped. Every generated program is still compared strictly, so
+/// these are not fuzz-only escape hatches: the table is asserted by
+/// `recorded_gaps_still_diverge_exactly_as_recorded`, which fails if the gap is
+/// fixed (delete the entry) or if either side drifts.
+pub const KNOWN_GAPS: [(&str, &str, &str); 2] = [
+    (
+        "negative exponent",
+        "x=$(( 2 ** -1 ))\necho \"x=$x rc=$?\"\n",
+        "bash refuses a negative exponent (`2 ** -1 : exponent less than 0`, value unset, \
+         rc 1); the emitted runtime returns 1 and leaves rc 0 — the diagnostic class \
+         `$(( 1 / 0 ))` shares, recorded rather than half-fixed.",
+    ),
+    (
+        "division by zero",
+        "x=$(( 1 / 0 ))\necho \"x=$x rc=$?\"\n",
+        "bash aborts the expansion with `1 / 0 : division by 0` and rc 1; the emitted \
+         `__sh_div` sets `__SH_ARITH_ERR`, yields 0 and leaves rc 0 — the runtime carries \
+         the flag but not bash's diagnostic.",
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recorded gap must stay EXACTLY as recorded: a fix has to delete the
+    /// entry, and a drift on either side must fail here instead of being
+    /// re-recorded silently.
+    #[test]
+    fn recorded_gaps_still_diverge_exactly_as_recorded() {
+        for (name, src, why) in KNOWN_GAPS {
+            let dir = scratch_root().join("gaps").join(name.replace(' ', "_"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let outcome = check_one(src, &dir, &["debug"]);
+            let _ = std::fs::remove_dir_all(&dir);
+            match outcome {
+                Outcome::Diverged { bash, rust, .. } => {
+                    assert_eq!(
+                        bash.out, "x= rc=1\n",
+                        "{name}: bash's value/status moved — {why}"
+                    );
+                    assert_eq!(bash.rc, 0, "{name}: bash's script status moved — {why}");
+                    assert_eq!(rust.rc, 0, "{name}: the runtime's status moved — {why}");
+                    assert_eq!(rust.err, "", "{name}: the runtime grew a diagnostic — {why}");
+                    assert_ne!(rust.out, bash.out, "{name}: the gap closed — delete the entry");
+                }
+                Outcome::Matched => {
+                    panic!("{name}: no longer diverges — delete the KNOWN_GAPS entry ({why})")
+                }
+                _ => panic!("{name}: no longer a behaviour divergence — re-record it ({why})"),
+            }
+        }
+    }
 }
 
 /// The clippy binary that shares this rustc's sysroot (`cargo clippy` needs
@@ -1284,7 +1374,7 @@ impl Tally {
 /// guards — is still caught by name. The three class counters below
 /// (`readonly_case`/`overflow_case`/`dead_case`) are PRINTED for the same
 /// visibility but deliberately not gated.
-const SHAPES: [(&str, &str); 11] = [
+const SHAPES: [(&str, &str); 12] = [
     ("local restore", "local "),
     ("exec N>f + >&N", "exec 3>"),
     ("(exit N); echo $?", "(exit "),
@@ -1296,6 +1386,7 @@ const SHAPES: [(&str, &str); 11] = [
     ("${PIPESTATUS[i]} read", "ps=${PIPESTATUS[0]}"),
     ("literal spells the ident", "value=$v"),
     ("hoisted counter dead init", "echo hoist"),
+    ("runtime pow wrap", "pw=$((pa ** pe))"),
 ];
 
 #[derive(Default)]
@@ -1304,7 +1395,7 @@ struct Coverage {
     overflow_case: u64,
     dead_case: u64,
     /// Per-shape generation counts, index-aligned with [`SHAPES`].
-    shapes: [u64; 11],
+    shapes: [u64; 12],
 }
 
 impl Coverage {
