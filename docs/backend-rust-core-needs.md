@@ -744,3 +744,21 @@ nulls an expansion on a div/mod-by-zero error reaches the bare-`$(( ))` and
 assignment shapes but not this one, so the error is swallowed into a `0`.
 Recorded rather than fixed: the overflow fixture covers every wrap shape and
 deliberately leaves div-by-zero out (`67_arith_overflow` says so in place).
+
+## 14. BUG: `${#x}` and `$#` contribute 0 inside arithmetic
+
+Inside a `$(( ))`, a length does not resolve to the count:
+
+```sh
+s=hello
+echo "len=$(( ${#s} + 1 ))"     # bash prints len=6; the emitted program prints len=1
+set -- a b c
+echo "params=$(( $# - 1 ))"     # bash prints params=2; the emitted program prints "params="
+```
+
+`${#s}` as a WORD is correct (`__sh_len`), and `${#arr[@]}` in arithmetic is
+correct too (`count=6` matched) — it is the `${#name}`/`$#` forms inside the
+arithmetic parser that arrive as 0, and `$#` also trips the arithmetic-error
+arm (empty result). Pre-existing and unrelated to the numeric-storage
+conversion (`68_length_as_int` asserts the positional-slice path that DOES work
+and says in place why the arithmetic forms are left out).

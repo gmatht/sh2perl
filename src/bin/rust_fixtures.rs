@@ -573,10 +573,15 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// fixtures (none at a promoted use site), then 136 -> 140 for
 /// `65_word_vectors`: four, and every one is the STORE's text path for the word
 /// read from a file — the borrowed groups contribute none, which is the point.
-const TOS_MAX: usize = 152;
-// 147 -> 152 for `67_arith_overflow`: five, all the store string path for its
-// array element write/read (the arithmetic itself contributes NONE — that is
-// the point of the wrapping helpers, which hand back `i64`).
+const TOS_MAX: usize = 150;
+// 152 -> 151 when the int-array element write/read stopped round-tripping
+// through a String: the write had stringified the arith result and parsed it
+// back (one `.to_string()`), and the read inside the arith parsed the word
+// accessor's text. `67_arith_overflow` measures the drop.
+// 147 -> 152 for `67_arith_overflow` (before that fix): five, all the store
+// string path for its array element write/read (the arithmetic itself
+// contributes NONE — that is the point of the wrapping helpers, which hand
+// back `i64`).
 // 140 -> 147 for `66_store_forms`: seven `.to_string()` calls, all in the store
 // paths a refused name has to take (its class write, the array element it
 // stores, the child-process argv). Zero are new waste in promoted code — the
@@ -641,7 +646,7 @@ const STATICS_MAX: usize = 6;
 /// promotion fixtures (5 + 2), then 166 -> 171 for `65_word_vectors` (5: the
 /// redirect sink and state cells its prompt pipeline and `read -r` need). The
 /// per-program pin did NOT move (6), so this is corpus growth, not fan-out.
-const STATICS_TOTAL: usize = 177;
+const STATICS_TOTAL: usize = 178;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1256,6 +1261,21 @@ const STORE_SHAPE_EXPECT: &[(&str, &[&str], &[&str])] = &[(
     ],
     &["static __SHV_", "__sh_vw_n(\"arr\""],
 )];
+
+/// The emitted code signatures that mean a numeric value took the scenic
+/// route: an i64 formatted into a String and parsed back
+/// (`.to_string().trim().parse::<i64>()`), or a length converted to a shell
+/// integer by a hand-written cast (`.len() as i64` / `.len() as usize`) rather
+/// than by the one `__sh_i64` helper. Both must be ZERO in every generated
+/// program; the shapes that legitimately stay string→int conversions (a store
+/// STRING read as a number, `__sh_atoi` on a printf argument, a word-array
+/// element, a shell string variable in an arithmetic context) do not match
+/// these signatures at all.
+const NUM_ROUNDTRIP_SIGNATURES: &[&str] = &[
+    ".to_string().trim().parse::<i64>()",
+    ".len() as i64",
+    ".len() as usize",
+];
 
 const WORD_VEC_EXPECT: &[(&str, &[&str], &[&str])] = &[
     (
@@ -1918,6 +1938,20 @@ fn main() {
                     );
                     failures += 1;
                 }
+            }
+        }
+        // NUMERIC ROUND TRIPS: a value the emitter already holds as an i64
+        // must not be formatted into a String and parsed back, and a length
+        // used as a shell integer must go through `__sh_i64` rather than a
+        // hand-written `as i64`/`as usize`. Both are ASSERTED AT ZERO per
+        // program, by fixture name.
+        for sig in NUM_ROUNDTRIP_SIGNATURES {
+            let n = code.matches(sig).count();
+            if n > 0 {
+                println!(
+                    "{name:<20} NUM-ROUNDTRIP: {n} `{sig}` — a value the emitter holds as an i64 must not be stringified and reparsed (or hand-cast)"
+                );
+                failures += 1;
             }
         }
         // The printf interpreter, asserted from emitted TEXT: a fixture whose

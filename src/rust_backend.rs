@@ -8540,11 +8540,79 @@ impl Render {
         format!("__sh_v_w_at({m}, {}).to_string()", Self::index_usize(key))
     }
 
+    /// Does this expression's value already reach the emitter as an `i64`?
+    ///
+    /// This is the numeric-type inference the round-trip removal rests on:
+    /// `Int` is a literal, an `Arith` whose domain is i64 is rendered by
+    /// [`Self::expr_num`] as an i64 expression (a BigInt-tainted or const-huge
+    /// one is NOT — it renders as a decimal String, so it must keep the
+    /// string→int conversion), and a numeric-homed binding is `i64` by
+    /// construction. Everything else (a shell string variable, a word-array
+    /// element, a command's output) really is text: for those the
+    /// `trim().parse::<i64>()` conversion is the CONTRACT, not noise.
+    fn num_expr_known(&self, e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Int(_) => true,
+            IrExpr::Arith(a) => {
+                use num_bigint::BigInt;
+                !arith_uses_bigint(a, &self.bigint_vars)
+                    && !eval_arith_bigint(a)
+                        .map(|v| v > BigInt::from(i64::MAX) || v < BigInt::from(i64::MIN))
+                        .unwrap_or(false)
+            }
+            IrExpr::Var(n, _) | IrExpr::Ident(n) => self.is_num(n),
+            _ => false,
+        }
+    }
+
     /// Array element write (index arrays; grows as needed). The value is
     /// evaluated BEFORE the borrow (a self-referential read would panic).
     /// An int home stores the value's numeric reading — the same
     /// `trim().parse().unwrap_or(0)` rule every int-safe consumer
     /// applies, so a stored string and its later read agree exactly.
+    /// An element write whose value is ALREADY an i64: no `.to_string()` to
+    /// stringify it, no `trim().parse::<i64>()` to read it back. Same storage
+    /// shapes as [`Self::array_elem_set`], minus the round trip.
+    fn array_elem_store_num(&mut self, name: &str, key: &str, num: &str) -> String {
+        if self.is_local_array(name) {
+            let m = self.ident_base(name);
+            if let Some(k) = Self::const_int_of(key) {
+                let n = self.const_len_arrays.get(name).copied().unwrap_or(0);
+                let idx = if k < 0 { k + i64::try_from(n).unwrap_or(0) } else { k };
+                if idx >= 0 && usize::try_from(idx).map(|u| u < n).unwrap_or(false) {
+                    return format!("{{ {m}[{idx}] = {num}; }}");
+                }
+            }
+            let idx = Self::index_usize(key);
+            return format!("{{ let i: usize = {idx}; {m}[i] = {num}; }}");
+        }
+        let m = self.tls(name);
+        let idx = Self::index_usize(key);
+        format!(
+            "{{ let __val = {num}; __sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); let i: usize = {idx}; \
+             if b.len() <= i {{ b.resize(i + 1, 0); }} b[i] = __val; }}); }}"
+        )
+    }
+
+    /// `arr[i]=v` / `arr[0]=v` with the source expression in hand: when the
+    /// element's home is int and the value is provably an i64, store it
+    /// directly ([`Self::array_elem_store_num`]); otherwise the value is a
+    /// word and goes through [`Self::array_elem_set`]'s numeric reading.
+    fn array_elem_set_from(
+        &mut self,
+        name: &str,
+        key: &str,
+        expr: &IrExpr,
+        val: &str,
+    ) -> String {
+        let int_home = self.is_int_array(name) || self.local_array_is_int(name);
+        if int_home && self.num_expr_known(expr) {
+            let num = self.expr_num(expr);
+            return self.array_elem_store_num(name, key, &num);
+        }
+        self.array_elem_set(name, key, val)
+    }
+
     fn array_elem_set(&mut self, name: &str, key: &str, val: &str) -> String {
         // LOCAL ARRAY: store in place. The verdict proved the key is an
         // in-range constant for this array, so no resize arm is needed.
@@ -8805,11 +8873,12 @@ impl Render {
                 "?" => "__SH_RC.load(Ordering::SeqCst)".to_string(),
                 "$" => "std::process::id() as i64".to_string(),
                 "#" => {
+                    self.add_helper("num_i64");
                     if let Some(n) = self.argv_len() {
-                        return format!("{n} as i64");
+                        return format!("__sh_i64({n})");
                     }
                     self.probe_wild();
-                    "__SH_ARGV.lock().unwrap().len() as i64".to_string()
+                    "__sh_i64(__SH_ARGV.lock().unwrap().len())".to_string()
                 }
                 n if indirect_inner(n).is_some() => {
                     // `${!name}` in a numeric position: the value behind the
@@ -9920,6 +9989,14 @@ impl Render {
             ArithAst::Index { var, key } => {
                 let k = self.arith(key);
                 if (self.is_array(var) || self.is_assoc(var)) && self.declared(var) {
+                    // An INT-homed array element is already an i64: reading it
+                    // through the word accessor and parsing the text back is
+                    // the round trip this item removes. Associative arrays are
+                    // string-keyed (`__sh_v_m`), so they keep the text route.
+                    if self.is_int_array(var) && !self.is_assoc(var) {
+                        let m = self.tls(var);
+                        return format!("__sh_v_n_at({m}, {})", Self::index_usize(&k));
+                    }
                     // arith-index stays forgiving (shell `$((arr[i]))`
                     // uses this path; OOB gives 0 via unwrap_or below).
                     let e = self.array_elem(var, &k);
@@ -10308,8 +10385,9 @@ impl Render {
                 }
                 // pass-3: rebinding argv poisons the signature verdict
                 self.probe_wild();
+                self.add_helper("num_i64");
                 self.emit(&format!(
-                    "{{ let mut __v = __SH_ARGV.lock().unwrap(); let __n = ({n}).min(__v.len() as i64) as usize; __v.drain(0..__n); }}"
+                    "{{ let mut __v = __SH_ARGV.lock().unwrap(); let __n = usize::try_from(({n}).min(__sh_i64(__v.len()))).unwrap_or(0); __v.drain(0..__n); }}"
                 ));
                 self.emit("__SH_RC.store(0, Ordering::SeqCst);");
             }
@@ -11176,7 +11254,7 @@ impl Render {
                             let m = self.tls(&var);
                             let ki = self.key_num_expr(&key);
                             let st = format!(
-                                "__sh_vw_w({m}, |v| {{ let mut b = v.borrow_mut(); let i = {ki} as usize; if i < b.len() {{ b[i] = Word::Borrowed(\"\"); }} }});"
+                                "__sh_vw_w({m}, |v| {{ let mut b = v.borrow_mut(); let i = usize::try_from({ki}).unwrap_or(0); if i < b.len() {{ b[i] = Word::Borrowed(\"\"); }} }});"
                             );
                             self.emit(&st);
                         }
@@ -12077,25 +12155,33 @@ impl Render {
                     Some(IrExpr::Str(s, _)) if s.is_empty() => "i64::MIN".to_string(),
                     Some(x) => self.slice_index_expr(x),
                 };
+                // A LITERAL offset is folded at render time: `(2 - 1).max(0)`
+                // in the emitted text is `clippy::unnecessary_min_or_max`,
+                // i.e. an error under `-D warnings` (found by a `${@:2:2}`
+                // scratch program while adding the length helper).
+                let o_base = match off.trim().parse::<i64>() {
+                    Ok(v) => format!("{}usize", (v - 1).max(0)),
+                    Err(_) => format!("usize::try_from(({off} - 1).max(0)).unwrap_or(0)"),
+                };
                 // whole-argv rewrite: slice the trailing argv param
                 if let Some(b) = self.argv_binding() {
                     if let Some(p) = self.probe.as_mut() {
                         p.argv_read = true;
                     }
+                    self.add_helper("num_i64");
                     return format!(
-                        "{{ let __v = {b}; let __o = (({off} - 1).max(0) as usize).min(__v.len()); \
-                         let __l = if {len} < 0 {{ __v.len().saturating_sub(__o) as i64 }} else {{ {len} }}; \
-                         let __e = ((__o as i64 + __l).max(__o as i64)).min(__v.len() as i64) as usize; \
-                         let __e = __e.max(__o); \
+                        "{{ let __v = {b}; let __o = ({o_base}).min(__v.len()); \
+                         let __l = if {len} < 0 {{ __sh_i64(__v.len().saturating_sub(__o)) }} else {{ {len} }}; \
+                         let __e = usize::try_from(__sh_i64(__o) + __l).unwrap_or(0).max(__o).min(__v.len()); \
                          __v[__o..__e].to_vec() }}"
                     );
                 }
                 self.probe_wild();
+                self.add_helper("num_i64");
                 return format!(
-                    "{{ let __v = __SH_ARGV.lock().unwrap().clone(); let __o = (({off} - 1).max(0) as usize).min(__v.len()); \
-                     let __l = if {len} < 0 {{ __v.len().saturating_sub(__o) as i64 }} else {{ {len} }}; \
-                     let __e = ((__o as i64 + __l).max(__o as i64)).min(__v.len() as i64) as usize; \
-                     let __e = __e.max(__o); \
+                    "{{ let __v = __SH_ARGV.lock().unwrap().clone(); let __o = ({o_base}).min(__v.len()); \
+                     let __l = if {len} < 0 {{ __sh_i64(__v.len().saturating_sub(__o)) }} else {{ {len} }}; \
+                     let __e = usize::try_from(__sh_i64(__o) + __l).unwrap_or(0).max(__o).min(__v.len()); \
                      __v[__o..__e].to_vec() }}"
                 );
             }
@@ -15228,11 +15314,15 @@ impl Render {
                 if name == "@" || name == "*" {
                     // `${@:off:len}` — the positional params (1-based off)
                     self.probe_wild();
+                    self.add_helper("num_i64");
+                    let o_base = match off.trim().parse::<i64>() {
+                        Ok(v) => format!("{}usize", (v - 1).max(0)),
+                        Err(_) => format!("usize::try_from(({off} - 1).max(0)).unwrap_or(0)"),
+                    };
                     return format!(
-                        "{{ let __v = __SH_ARGV.lock().unwrap().clone(); let __o = (({off} - 1).max(0) as usize).min(__v.len()); \
-                         let __l = if {len} < 0 {{ __v.len().saturating_sub(__o) as i64 }} else {{ {len} }}; \
-                         let __e = ((__o as i64 + __l).max(__o as i64)).min(__v.len() as i64) as usize; \
-                         let __e = __e.max(__o); \
+                        "{{ let __v = __SH_ARGV.lock().unwrap().clone(); let __o = ({o_base}).min(__v.len()); \
+                         let __l = if {len} < 0 {{ __sh_i64(__v.len().saturating_sub(__o)) }} else {{ {len} }}; \
+                         let __e = usize::try_from(__sh_i64(__o) + __l).unwrap_or(0).max(__o).min(__v.len()); \
                          __v[__o..__e].join(\" \") }}"
                     );
                 }
@@ -16370,7 +16460,7 @@ impl Render {
                         } else {
                             self.arrays.insert(var.clone());
                             let k = self.key_num_expr(&key);
-                            let st = self.array_elem_set(&var, &k, &rhs);
+                            let st = self.array_elem_set_from(&var, &k, expr, &rhs);
                             self.emit(&st);
                         }
                         if !has_capture {
@@ -16386,7 +16476,7 @@ impl Render {
                         self.mark_written(&t.var);
                         let ks: Vec<String> = t.indices.iter().map(|k| self.expr_num(k)).collect();
                         if ks.len() == 1 {
-                            let st = self.array_elem_set(&t.var, &ks[0], &rhs);
+                            let st = self.array_elem_set_from(&t.var, &ks[0], expr, &rhs);
                             self.emit(&st);
                             if !has_capture {
                                 self.emit("__SH_RC.store(0, Ordering::SeqCst);");
@@ -18526,7 +18616,7 @@ const HELPER_ORDER: &[&str] = &[
     // the wrapping arithmetic helpers `Render::num_binop` emits (bash's
     // 64-bit wrap; a plain operator panics in a debug build)
     "add", "sub", "mul", "neg", "shl", "shr", "bigw64",
-    "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
+    "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "num_i64", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
     "cap_bytes", "capture_rc", "spawn", "pipe", "stage", "ps", "run", "run_argv", "readline", "read_fields", "split_ifs",
     "fnmatch", "status", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
@@ -18632,7 +18722,7 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         // support is compiled out of the helper when no echo used it
         "print_words_noesc" => &[],
         "lines" => &[],
-        "printf" => &["q", "q_printf", "atoi", "atou", "atof"],
+        "printf" => &["q", "q_printf", "num_i64", "atoi", "atou", "atof"],
         // printf's `%b` unescape, split out so a `%s`-only printf does not
         // drag in __sh_echo_esc (the printf body then references only
         // __sh_printf_b, which the helper prune can drop)
@@ -18641,7 +18731,9 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         // render-time-resolved literal field spec (`printf '%5s' "$x"`), a
         // path that does not ship `__sh_printf` at all — so its own
         // dependencies have to be declarable without the interpreter
-        "printf_conv" => &["printf_b", "atoi", "atou"],
+        "printf_conv" => &["printf_b", "num_i64", "atoi", "atou"],
+        // both measure a byte/char count and use it as a shell integer
+        "substr" | "fsize" => &["num_i64"],
         // __sh_capture_rc maps the child's wait status through the status
         // mapper (`ch.wait().map_or(1, __sh_status)`), so the mapper ships
         // with it: a program whose ONLY spawn is a command substitution used
@@ -18844,6 +18936,14 @@ fn helper_source(h: &str) -> &'static str {
         } else { out.push(chars[idx]); idx += 1; }
     }
     out
+}"#,
+        // A length (a `usize` the emitter holds in hand) as a SHELL integer.
+        // One total conversion instead of a scattered `as i64` at every site
+        // that needs `${#x}`-style arithmetic, so the cast — and its
+        // truncation question — exists exactly once in emitted code.
+        "num_i64" => r#"fn __sh_i64(n: usize) -> i64 {
+    use std::convert::TryFrom as _;
+    i64::try_from(n).unwrap_or(i64::MAX)
 }"#,
         "atoi" => r#"fn __sh_atoi(s: &str) -> i64 {
     let t = s.trim();
@@ -20218,7 +20318,7 @@ fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
 }"#,
         "substr" => r#"fn __sh_substr(s: &str, off: i64, len: i64) -> String {
     let ch: Vec<char> = s.chars().collect();
-    let n = ch.len() as i64;
+    let n = __sh_i64(ch.len());
     let mut o = if off < 0 { n + off } else { off };
     if o < 0 { o = 0; }
     if o > n { return String::new(); }
@@ -20554,7 +20654,7 @@ fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
     std::fs::metadata(s).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }"#,
         "fsize" => r#"fn __sh_fsize(s: &str) -> i64 {
-    std::fs::metadata(s).map(|m| m.len() as i64).unwrap_or(0)
+    std::fs::metadata(s).map(|m| __sh_i64(m.len())).unwrap_or(0)
 }"#,
         "aindex" => r#"fn __sh_aindex(v: &[Word], k: i64) -> String {
     v.get(k as usize).map(|w| w.to_string()).unwrap_or_default()

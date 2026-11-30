@@ -110,12 +110,6 @@ fn __sh_v_w(name: &str) -> Vec<Word> {
     }
 }
 
-/// One indexed element (`${a[i]}`): the caller has already applied bash's
-/// bounds rule, so an out-of-range read is the empty word, never a panic.
-fn __sh_v_w_at(name: &str, i: usize) -> Word {
-    __sh_v_w(name).into_iter().nth(i).unwrap_or_else(|| Word::Owned(String::new()))
-}
-
 fn __sh_v_n(name: &str) -> Vec<i64> {
     match __sh_v_get(name) {
         Some(v) => {
@@ -168,7 +162,7 @@ fn main() {
     println!("mul={mul}");
     { let __val = 9_223_372_036_854_775_807; __sh_vw_n("arr", |v| { let mut b = v.borrow_mut(); let i: usize = 0; if b.len() <= i { b.resize(i + 1, 0); } b[i] = __val; }); }
     println!("seed={}", ({ let __k = 0; let __n = __sh_v_len("arr"); let __idx = if __k < 0 { __n + __k } else { __k }; if __idx < 0 || __idx >= __n { std::process::exit(1); } let __i = { use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }; __sh_v_n_at("arr", __i) }));
-    { let __val = ({ let __v = (__sh_add(__sh_v_w_at("arr", 0).to_string().trim().parse::<i64>().unwrap_or(0), 1)).to_string(); let __e = __SH_ARITH_ERR.swap(false, Ordering::SeqCst); __SH_RC.store(i32::from(__e), Ordering::SeqCst); if __e { String::new() } else { __v } }).trim().parse::<i64>().unwrap_or(0); __sh_vw_n("arr", |v| { let mut b = v.borrow_mut(); let i: usize = 0; if b.len() <= i { b.resize(i + 1, 0); } b[i] = __val; }); }
+    { let __val = __sh_add(__sh_v_n_at("arr", 0), 1); __sh_vw_n("arr", |v| { let mut b = v.borrow_mut(); let i: usize = 0; if b.len() <= i { b.resize(i + 1, 0); } b[i] = __val; }); }
     println!("arr={}", ({ let __k = 0; let __n = __sh_v_len("arr"); let __idx = if __k < 0 { __n + __k } else { __k }; if __idx < 0 || __idx >= __n { std::process::exit(1); } let __i = { use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }; __sh_v_n_at("arr", __i) }));
     let mut c: i64 = 9_223_372_036_854_775_807;
     let mut i = 0;
