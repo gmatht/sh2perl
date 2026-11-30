@@ -50,6 +50,8 @@ fn __sh_ps_fifo() -> String {
     let mut n: u32 = 0;
     loop {
         let p = base.join(format!("sh2_ps_{}_{}_{}", std::process::id(), stamp, n));
+        // a child that inherits fd 1 must not overtake buffered stdout
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         let ok = std::process::Command::new("mkfifo")
             .arg(&p)
             .status()
@@ -66,7 +68,7 @@ fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Result<std::process
     for a in &argv[1..] { c.arg(a.as_ref()); }
     let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some()
         || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
-    if !want_out { let _ = std::io::Write::flush(&mut std::io::stdout()); }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     if want_out { c.stdout(std::process::Stdio::piped()); }
     if let Some(p) = stdin_path {
         let f = std::fs::File::open(p).map_err(|_| 1)?;

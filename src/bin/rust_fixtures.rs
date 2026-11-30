@@ -406,11 +406,19 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 3)];
 /// documented temp-file route is exercised ON PURPOSE rather than only
 /// described. Every other fixture must measure zero, so a pipeline or process
 /// substitution routed back through a shell fails the run by name.
-const BASH_FALLBACK_MAX: usize = 3;
+/// 3 -> 5 when `70_stdout_order` joined: it needs TWO children that inherit
+/// fd 1 — a pipeline stage (its `printf | cat` is not one native argv) and a
+/// BACKGROUND external command, the one spawn shape whose child runs while the
+/// program still holds an unterminated `print!`. Both are what the flush
+/// discipline is for, so both are exercised on purpose.
+const BASH_FALLBACK_MAX: usize = 5;
 const BASH_FALLBACK_FIXTURES: &[&str] = &[
     "22_vars_store",
     "31_promote_trap",
     "52_procsub_compound",
+    // a BACKGROUND external command: the ordering fixture needs a child that
+    // inherits fd 1 while the program still holds an unterminated `print!`
+    "70_stdout_order",
 ];
 
 /// Borrowed word-vector tables over the WHOLE corpus (`&[&[…]]` sites), a
@@ -439,8 +447,9 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// survivors need a real `Vec` — the array store's mutable word class and
 /// `__sh_cat`'s clone-cheap `Vec<Word>` argument).
 /// 209 -> 216 for `69_unwrap_arms` (seven: its pipe stages and the `read -r`
-/// loop's borrowed groups).
-const WBV_MIN: usize = 216;
+/// loop's borrowed groups), 216 -> 233 for `70_stdout_order` (seventeen: every
+/// stage of its four pipes and the background `cat`'s literal argv).
+const WBV_MIN: usize = 233;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -577,8 +586,9 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// `65_word_vectors`: four, and every one is the STORE's text path for the word
 /// read from a file — the borrowed groups contribute none, which is the point.
 /// 150 -> 153 for `69_unwrap_arms` (three: the store's text path for the words
-/// its `read` and pipe deliver).
-const TOS_MAX: usize = 153;
+/// its `read` and pipe deliver), 153 -> 156 for `70_stdout_order` (three more
+/// of the same: the `cat f` background job's word vector and its two prints).
+const TOS_MAX: usize = 156;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -652,8 +662,10 @@ const STATICS_MAX: usize = 6;
 /// redirect sink and state cells its prompt pipeline and `read -r` need). The
 /// per-program pin did NOT move (6), so this is corpus growth, not fan-out.
 /// 178 -> 183 for `69_unwrap_arms` (5: the ONE store, `__SH_RC` and the
-/// `__SH_STATE` cells its pipe and `read` need); per-program max still 6.
-const STATICS_TOTAL: usize = 183;
+/// `__SH_STATE` cells its pipe and `read` need), 183 -> 189 for
+/// `70_stdout_order` (6: the same store plus the background-job cell it needs
+/// to `wait` on a child); per-program max still 6.
+const STATICS_TOTAL: usize = 189;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1324,6 +1336,50 @@ const ABORT_SIGNATURES: &[&str] = &[
 /// `echo "allow(x)"`, and the emitted `format!` argument would then contain
 /// the text without any attribute at all. Requiring `#[` on the same line
 /// keeps the gate about attributes and nothing else.
+/// Functions in EMITTED text that spawn a child ("Command::new) without
+/// flushing program-owned stdout first.
+///
+/// Rust's `print!` is line buffered, so `printf 'A1:'` (no trailing newline)
+/// leaves bytes in the writer. A child that INHERITS fd 1 writes immediately,
+/// so without a flush before the fork its bytes overtake the buffered ones —
+/// measured: `printf 'A1:'; cat f & wait; printf 'A2\n'` printed the child's
+/// line first where bash prints `A1:` first. Bash writes its own output before
+/// the fork, so the flush is the faithful behaviour, not a workaround. Every
+/// spawning helper carries one and this gate refuses a NEW site that does not.
+fn spawn_fns_without_flush(code: &str) -> Vec<String> {
+    let mut bad: Vec<String> = Vec::new();
+    let mut cur: Option<(String, bool, bool)> = None; // name, spawns, flushes
+    let mut close = |cur: &mut Option<(String, bool, bool)>, bad: &mut Vec<String>| {
+        if let Some((n, sp, fl)) = cur.take() {
+            if sp && !fl {
+                bad.push(n);
+            }
+        }
+    };
+    for line in code.lines() {
+        let t = line.trim_start();
+        if t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("unsafe fn ") {
+            close(&mut cur, &mut bad);
+            let rest = t.split("fn ").nth(1).unwrap_or("");
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            cur = Some((name, false, false));
+        }
+        if let Some((_, sp, fl)) = cur.as_mut() {
+            if line.contains("Command::new") {
+                *sp = true;
+            }
+            if line.contains("std::io::Write::flush") {
+                *fl = true;
+            }
+        }
+    }
+    close(&mut cur, &mut bad);
+    bad
+}
+
 fn attr_suppression(line: &str) -> bool {
     (line.contains("#[") || line.contains("#!["))
         && (line.contains("allow(") || line.contains("expect("))
@@ -1420,6 +1476,12 @@ fn idiom_gate(files: &[PathBuf], scratch: &Path, shir: &Path) -> usize {
         // smuggled through `#[cfg_attr(…, allow(…))]`. Naming the shapes, not
         // the lint, is the policy — see ATTR_SUPPRESSIONS for why a plain
         // `allow(` search would be wrong (a shell program may PRINT that text).
+        for f in spawn_fns_without_flush(&code) {
+            println!(
+                "{name:<20} SPAWN-NO-FLUSH: `{f}` spawns a child without flushing program-owned stdout — the child inherits fd 1 raw and would overtake buffered `print!` bytes"
+            );
+            failures += 1;
+        }
         for (line_no, line) in code.lines().enumerate() {
             if attr_suppression(line) {
                 println!(
@@ -2035,6 +2097,18 @@ fn main() {
                 );
                 failures += 1;
             }
+        }
+        // STDOUT ORDER: every function that spawns a child must flush
+        // program-owned stdout first. Rust's `print!` is line buffered, so an
+        // unterminated `printf 'A1:'` sits in the writer while the child (which
+        // inherits fd 1 raw) writes immediately; bash writes its own output
+        // before the fork. Without the flush the child's bytes come first —
+        // measured, byte-for-byte, by `70_stdout_order`.
+        for f in spawn_fns_without_flush(&code) {
+            println!(
+                "{name:<20} SPAWN-NO-FLUSH: `{f}` spawns a child without flushing program-owned stdout — the child inherits fd 1 raw and would overtake buffered `print!` bytes"
+            );
+            failures += 1;
         }
         // The printf interpreter, asserted from emitted TEXT: a fixture whose
         // formats are all literals must carry neither the definition nor a

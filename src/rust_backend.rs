@@ -19276,6 +19276,7 @@ impl Drop for __ShLocalGuard {
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
     c.stdin(std::process::Stdio::inherit());
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     match c.output() {
         Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Err(_) => String::new(),
@@ -19286,6 +19287,7 @@ impl Drop for __ShLocalGuard {
     c.arg("-c").arg(cmd);
     c.stdout(std::process::Stdio::piped());
     if input.is_some() { c.stdin(std::process::Stdio::piped()); }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     let Ok(mut ch) = c.spawn() else { return Vec::new() };
     if let Some(data) = input {
         if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, data); }
@@ -19302,6 +19304,7 @@ impl Drop for __ShLocalGuard {
     c.arg("-c").arg(cmd);
     c.stdout(std::process::Stdio::piped());
     c.stdin(std::process::Stdio::inherit());
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
     let mut out = Vec::new();
     if let Some(mut so) = ch.stdout.take() {
@@ -19917,6 +19920,8 @@ fn __sh_ps_word(i: i64) -> Word {
     let mut n: u32 = 0;
     loop {
         let p = base.join(format!("sh2_ps_{}_{}_{}", std::process::id(), stamp, n));
+        // a child that inherits fd 1 must not overtake buffered stdout
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         let ok = std::process::Command::new("mkfifo")
             .arg(&p)
             .status()
@@ -19933,7 +19938,7 @@ fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Result<std::process
     for a in &argv[1..] { c.arg(a.as_ref()); }
     let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some()
         || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
-    if !want_out { let _ = std::io::Write::flush(&mut std::io::stdout()); }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     if want_out { c.stdout(std::process::Stdio::piped()); }
     if let Some(p) = stdin_path {
         let f = std::fs::File::open(p).map_err(|_| 1)?;
@@ -20415,12 +20420,14 @@ fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
 }"#,
         "fowner" => r#"fn __sh_fowner(s: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     let uid = std::process::Command::new("id").arg("-u").output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     std::fs::metadata(s).map(|m| m.uid().to_string() == uid).unwrap_or(false)
 }"#,
         "fgroup" => r#"fn __sh_fgroup(s: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     let gid = std::process::Command::new("id").arg("-g").output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     std::fs::metadata(s).map(|m| m.gid().to_string() == gid).unwrap_or(false)
@@ -20446,6 +20453,7 @@ fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(&cmd).arg("sh").arg(text).arg(pat);
     c.stdout(std::process::Stdio::piped());
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
     let mut out = Vec::new();
     if let Some(mut so) = ch.stdout.take() {
@@ -20464,6 +20472,7 @@ fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
     };
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd).arg("sh").arg(text).arg(pat);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     c.status().map(|s| s.success()).unwrap_or(false)
 }"#,
         "re_ere" => r#"fn __sh_re_ere(text: &str, pat: &str, ci: bool) -> bool {
@@ -20630,13 +20639,17 @@ fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
         "bg" => r#"fn __sh_bg(cmd: &str) {
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
-    match c.spawn() {
-        Ok(ch) => {
-            let pid = ch.id();
-            __SH_BGPID.store(pid as i32, Ordering::SeqCst);
-            __SH_BG.lock().unwrap().push((pid, ch));
-        }
-        Err(_) => {}
+    // The child inherits fd 1 raw and may write while this program still
+    // holds buffered stdout, so a `printf 'x'` (no trailing newline) written
+    // BEFORE the fork must reach fd 1 first. Bash writes its own output
+    // immediately; flushing here is what keeps that order. (Measured: without
+    // it, `printf 'A1:'; cat f & wait; printf 'A2\n'` printed the child's
+    // line first.)
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if let Ok(ch) = c.spawn() {
+        let pid = ch.id();
+        __SH_BGPID.store(i32::try_from(pid).unwrap_or(i32::MAX), Ordering::SeqCst);
+        __SH_BG.lock().unwrap().push((pid, ch));
     }
 }"#,
         "fexists" => r#"fn __sh_fexists(s: &str) -> bool { std::path::Path::new(s).exists() }"#,
