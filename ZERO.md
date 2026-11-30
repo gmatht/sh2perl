@@ -66,6 +66,13 @@ both profiles share.
 `__SH_ARITH_ERR: AtomicBool` and returns 0. There is no way for a value to
 abandon the statement that evaluates it.
 
+The promotion slice does not change any of this. `x=$((1 / 0))` now renders as
+a plain `let x: i64 = __sh_div(1, 0);` instead of a store write, and the same
+three consumers of the flag and the missing `$?` remain: a promoted binding
+still has to hold SOMETHING when the divisor is zero, and that something is 0
+rather than "unassigned". Promotion removed the store round-trip; it did not
+touch the error model.
+
 **b. Three different consumers of one flag, and none of them aborts.**
 - the number-formatting path (`echo "div={}"`) never looks at the flag, so the
   raw 0 is printed;

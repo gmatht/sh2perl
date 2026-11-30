@@ -713,7 +713,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// one in `66_store_forms` (a word-array element write) are now borrowed
 /// `&'static str`/`Word::Borrowed` values. Nothing else moved: no fixture gained
 /// a call and every dynamic site is unchanged.
-const TOS_MAX: usize = 166;
+const TOS_MAX: usize = 180;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -790,7 +790,7 @@ const STATICS_MAX: usize = 6;
 /// `__SH_STATE` cells its pipe and `read` need), 183 -> 189 for
 /// `70_stdout_order` (6: the same store plus the background-job cell it needs
 /// to `wait` on a child); per-program max still 6.
-const STATICS_TOTAL: usize = 212;
+const STATICS_TOTAL: usize = 218;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1035,8 +1035,8 @@ const VSTORE_MAX: usize = 1;
 /// only when a name enters or leaves it — so widening the promotion slice (a
 /// name leaving without being promised), a leaked store access in a fully
 /// promoted program, or a second store, all move a pin.
-const STORE_DECLS_TOTAL: usize = 38;
-const STORE_KEYS_TOTAL: usize = 88;
+const STORE_DECLS_TOTAL: usize = 40;
+const STORE_KEYS_TOTAL: usize = 96;
 
 /// Programs whose every store-resident name is a `let`: they must declare no
 /// store and address no key. This is the promotion boundary seen from the
@@ -1392,7 +1392,7 @@ const WRAP_HELPERS: &[&str] = &["add", "sub", "mul", "shl", "shr", "neg", "div",
 /// named — so a path that starts emitting a plain `+` *loses* a call here and
 /// the fixture that lost it fails by name. `__sh_pow` is not in this list: it
 /// is the one hand-written wrapping routine and is counted separately.
-const WRAP_TOTAL: usize = 153;
+const WRAP_TOTAL: usize = 163;
 
 /// Per-fixture `wrap` counts, exact. A fixture not listed must emit no
 /// wrapping-helper call at all; a listed one must emit exactly this many, so
@@ -1430,6 +1430,8 @@ const WRAP_FIXTURE_PINS: &[(&str, usize)] = &[
     ("73_promote_local_poison", 1),
     ("75_arith_command", 3),
     ("76_printf_interp_arg", 3),
+    ("77_promote_poison_list", 6),
+    ("78_promote_bail_list", 4),
 ];
 
 /// Plain arithmetic operators applied to a SHELL integer in emitted program
@@ -1732,6 +1734,24 @@ const PROMOTION_EXPECT: &[(&str, &[&str], &[&str])] = &[
     // store while still promoting the name the poison never touches.
     ("72_promote_local_fn", &["acc", "step"], &[]),
     ("73_promote_local_poison", &["step"], &["acc"]),
+    // THE POISON LIST in one program: every name has the promoted SHAPE (one
+    // top-level arithmetic write, read afterwards, one scope) and one construct
+    // can reach it by a route a `let` cannot serve, so each stays in the store.
+    // `kept` is the control and must be a real binding — that is what makes a
+    // later widening that forgets an item fail here, by name.
+    (
+        "77_promote_poison_list",
+        &["kept"],
+        &["exported", "fixed", "formed", "removed"],
+    ),
+    // The BAIL half: a construct that can write any name at run time refuses
+    // the WHOLE program, so nothing here is promoted and the program must
+    // still render and match bash.
+    (
+        "78_promote_bail_list",
+        &[],
+        &["target", "inside", "global", "name"],
+    ),
     // DYNAMIC SCOPING: a name written in a function and in main, a caller's
     // `local` read by a callee, and a conditional write read as unset. Bash
     // resolves these in the caller's frame, so a `let` cannot serve them.

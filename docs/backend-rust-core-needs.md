@@ -187,6 +187,53 @@ violated: `value=1; show() { echo "$value"; }` keeps the store entry, and so
 does `$( n=$((n+1)); … )`. Fixtures 11–16 in `fixtures/rust_idiom/` pin both
 directions, and `22_vars_store` pins the store itself.
 
+THE POISON LIST, in one place, next to the slice. Two kinds, and the fixtures
+that pin each:
+
+- per-NAME poisons (the name keeps the store, its neighbours keep promoting):
+  `export` (the environment copy is part of the value), `readonly` (a write is
+  refused at run time), `unset` (the name can be removed, not just rewritten),
+  `printf -v` (the name arrives as an argument word), `read`/`mapfile`/
+  `getopts`/`set` (the same argument-word shape) and `trap` (the body runs
+  later, in this frame). Pinned by `29_promote_poison`, `31_promote_trap`,
+  `33_promote_read` and `73_promote_local_poison`.
+- whole-program BAILS (nothing in the program is promoted): `eval` and
+  `source`/`.` (they can write any name at run time), `${!name}` and any
+  `getVar`/`setVar` whose argument is not a literal, `declare -n` (a nameref
+  aliases storage by a run-time name) and `declare -g` (it writes the GLOBAL
+  frame, which no frame-local `let` can be). Pinned by `30_promote_eval`,
+  `32_promote_nameref`, `55_indirect_expand` and `78_promote_bail_list`.
+- a mention PINNED to another process: a closure body, `( )`, `&`, a pipeline
+  or opaque asm keeps the name in the store even when everything else would
+  promote it — the store is the only thing a child can see.
+
+`77_promote_poison_list` is the guard rail: five poisoned names and one control
+(`kept`) that must be a real binding, in ONE program, so a later widening that
+drops an item from either list changes storage and fails by name, and it has to
+keep matching bash while doing it. With `64_promote_dynamic_scope` (a name in
+two scopes, a `local` read by a callee, a conditional first write) that is the
+"still compiles through the store" side of the slice.
+
+WHAT THE SLICE IS WORTH, measured (A/B on this corpus of 78 fixtures, the second
+column rendered with `compute_local_vars` short-circuited to refuse everything):
+
+| | pre-promotion shape | this tree |
+|---|---|---|
+| `.to_string()` in emitted text | 237 | **180** (-57) |
+| `.clone()` in emitted text | 28 | **28** (unchanged) |
+| `#[allow(non_upper_case_globals)]` | 0 | **0** (unchanged) |
+| store keys (`pkv`) | 184 | **96** (-88) |
+| static declarations (`st`) | 243 | **218** (-25) |
+| literal `.to_string()` (`ltos`) | 5 | 9 (word vectors carry theirs; see 6eb04ca52) |
+| emitted lines | 14886 | **12539** |
+| pedantic idiom findings | 10 | **5** |
+
+`.clone()` is unchanged because every remaining clone is in the RUNTIME (a
+`stdin_path` snapshot, a captured word list), not in a store access: promotion
+removed store round-trips, and a round-trip was never a `.clone()` site.
+`#[allow(non_upper_case_globals)]` was already 0 before this measurement and
+the census pins it there.
+
 #### 5.2b-i The one store
 
 Every unpromoted name lives in `__SH_VARS`, a `thread_local!`
