@@ -1275,6 +1275,15 @@ impl Tally {
 /// overflow or dead-store class shows up here).
 /// The shapes this net exists to prove. Every one must be GENERATED in a
 /// default run — a quiet generator is a failed gate, not a green one.
+///
+/// The gate is PRESENCE (`count > 0`), not this table's exact count, and that
+/// is the one place this repo tolerates slack next to a census pin: the count
+/// is an artifact of where an arm sits in the shared LCG stream, so an exact
+/// pin would fire on every grammar edit (an arm added or reordered shifts all
+/// later draws) while a shape that stops being generated — the regression this
+/// guards — is still caught by name. The three class counters below
+/// (`readonly_case`/`overflow_case`/`dead_case`) are PRINTED for the same
+/// visibility but deliberately not gated.
 const SHAPES: [(&str, &str); 11] = [
     ("local restore", "local "),
     ("exec N>f + >&N", "exec 3>"),

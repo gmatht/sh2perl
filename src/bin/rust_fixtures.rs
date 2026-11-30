@@ -344,7 +344,7 @@ impl Idioms {
 /// — or one that is not here at all — fails the gate and names its sites; a
 /// lint that drops is reported so the baseline comes down with it.
 ///
-/// Measured on this tree with `--idiom-only`: **5 findings over the 22
+/// Measured on this tree with `--idiom-only`: **3 findings over the 61
 /// generated programs, in ONE family**. Thirteen families the metric named
 /// are now 0 in the emitter and gone from this list — 43
 /// `bool_to_int_with_if` status conversions, 118
@@ -366,30 +366,29 @@ const IDIOM_BASELINE: &[(&str, usize)] = &[("clippy::too_many_lines", 3)];
 /// DIRECTION each one runs in. Checked here so prose cannot drift away from
 /// the measurement.
 ///
+/// ## The rule every pin here follows: PIN == MEASURED
+///
+/// No bound may sit above its measurement (upper bounds) or below it (lower
+/// bounds). A row with headroom is a gate that can absorb a regression
+/// silently, so a pin that can be tightened MUST be tightened in the same
+/// change, and a pin that genuinely cannot carries a one-line reason on the
+/// constant. `--check` prints both numbers per row, so slack is visible in
+/// the output, not only in this comment.
+///
 /// The census mixes two directions, and the column headings say which:
 ///
 /// * `wvb` (`word_borrowed`) counts word lists emitted as a borrowed slice of
-///   slices (`&[&[…]]`) — a shape that SHOULD exist, so its pinned **62 is a
-///   MINIMUM** (`wvb >= 62`; higher is better).
+///   slices (`&[&[…]]`) — a shape that SHOULD exist, so its pin is a
+///   **MINIMUM** (higher is better) and it sits exactly on the measurement.
+///   See [`WBV_MIN`].
 /// * `tos` (`to_string`) counts `.to_string()` calls in the emitted program —
 ///   every one is an owned `String` the code around it may not need, so its
-///   pinned value is a **MAXIMUM** (`tos <= 58`; lower is better). The
-///   original bound was 92; each drop is folded back into the number in the
-///   same commit (the ratchet), so headroom cannot silently reappear. The
-///   bound is a TOTAL over the fixture set, so it moves with the set: the 22
-///   fixtures that predate `23_promote_split` measure **52**, strictly below
-///   the **55** they measured before the literal-seed borrow landed, and the
-///   new fixture spends 6 on the split it proves (a borrowed literal seed
-///   beside the `printf -v` store round-trip). Both numbers are checked: the
-///   total against this bound, and the 22-fixture subtotal in the audit row.
+///   pin is a **MAXIMUM** (lower is better). Each drop is folded back into the
+///   number in the same commit (the ratchet), so headroom cannot silently
+///   reappear. See [`TOS_MAX`].
 ///
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
-///
-/// 83 -> 94: `39_printf_field_dynamic` borrows its format text as word
-/// vectors at each `printf` site (`&["name={}|"]`-style literal tables) — it
-/// spends 11 borrowed tables and adds no owned one, which is why the
-/// `vtbl` pin stays at 0.
 /// Shell-fallback sites (`Command::new("bash")`) in emitted code, over the
 /// whole corpus. Before the native-pipeline pass this was 5: the `__sh_pipe`
 /// helper's comment (counted because it spelled the invocation), the
@@ -408,7 +407,23 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
     "52_procsub_compound",
 ];
 
-const WBV_MIN: usize = 94;
+/// Borrowed word-vector tables over the WHOLE corpus (`&[&[…]]` sites), a
+/// MINIMUM: this is the shape the word-vector pass exists to produce, so the
+/// floor may only rise.
+///
+/// 83 -> 94 when `39_printf_field_dynamic` landed: it borrows its format text
+/// as word vectors at each `printf` site (`&["name={}|"]`-style literal
+/// tables), spends 11 borrowed tables and adds no owned one, which is why the
+/// `vtbl` pin stays at 0.
+///
+/// 94 -> 165 (PIN == MEASURED): the corpora above all landed before the pins
+/// were held to the measurement, so this floor carried 71 sites of headroom —
+/// a whole pass could have reverted the borrowed form for nine programs and
+/// the run would still have gone green. The measurement is exact because the
+/// count is a deterministic function of the committed sources: there is no
+/// run-to-run or machine-to-machine variation to leave slack for, so any drop
+/// is a real loss of the borrowed form and must be explained, not absorbed.
+const WBV_MIN: usize = 165;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -529,7 +544,12 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// path each store-bound fixture already paid (`__sh_v_set_s`/`__sh_v_s`);
 /// the rest are the status mapper's text for PIPESTATUS. No existing fixture
 /// gained one: per program the count is unchanged.
-const TOS_MAX: usize = 126;
+/// 126 -> 125 (PIN == MEASURED): the `expr_owns_string` fix in the same pass
+/// removed the last `format!(…).to_string()` from emitted text
+/// (`57_printf_v`), but the pin was set before that fix and kept the old
+/// number. It follows the measurement down: the count is deterministic over
+/// the committed corpus, so no slack is justified.
+const TOS_MAX: usize = 125;
 
 /// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
 /// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
