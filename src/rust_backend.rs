@@ -29196,6 +29196,47 @@ mod tests {
         assert!(out.contains("__sh_v_set_s(\"i\""), "{out}");
     }
 
+    /// The store's FOOTPRINT is ONE declaration for N names: four names that
+    /// the poison list keeps out of `let` (an `eval`-written one, a
+    /// `printf -v` word, a loop body's, and a plain one) all key into the same
+    /// `__SH_VARS`, with no per-name static. The census pins this shape over
+    /// the corpus (`vst` 1 per program, `pkv` distinct keys); here it is exact.
+    #[test]
+    fn one_store_serves_every_stored_name() {
+        let out = render(
+            "x=hi\neval 'y=1'\nprintf -v t '%s' there\nfor n in a b; do eval \"z=$n\"; done\necho \"$x $y $t $z\"\n",
+        );
+        assert_eq!(
+            out.matches("static __SH_VARS").count(),
+            1,
+            "four stored names need one store:\n{out}"
+        );
+        assert_eq!(
+            out.matches("static __SHV_").count(),
+            0,
+            "a per-name static came back:\n{out}"
+        );
+        for name in ["x", "y", "t", "z"] {
+            assert!(
+                out.contains(&format!("__sh_v_s(\"{name}\")"))
+                    || out.contains(&format!("__sh_v_set_s(\"{name}\",")) || out.contains(&format!("__sh_v_s(\"{name}\")")),
+                "`{name}` is not addressed in the one store:\n{out}"
+            );
+        }
+        // A `let`-bound name is exactly one that is NOT store-addressed, so
+        // the assertions above already say nothing here was promoted — and the
+        // count makes it exact rather than textual.
+        let addressed = ["x", "y", "t", "z"]
+            .iter()
+            .filter(|n| {
+                let read = format!("__sh_v_s(\"{n}\")");
+                let written = format!("__sh_v_set_s(\"{n}\",");
+                out.contains(&read) || out.contains(&written)
+            })
+            .count();
+        assert_eq!(addressed, 4, "a stored name left the one store:\n{out}");
+    }
+
     #[test]
     fn stored_names_share_one_variables_store() {
         // `eval` makes every name dynamically addressable, so nothing

@@ -252,6 +252,34 @@ emitted lines went **1371 → 2682** over the 21 pre-existing fixtures. The per-
 replaced was one line each, so this is a shape/robustness win, not a line-count
 one; the census prints both numbers so the trade stays visible.
 
+#### The census footprint of the one store (final Tier A numbers)
+
+The store shape is asserted per fixture and pinned over the corpus, so "one
+store, not N statics" is a measurement rather than a claim:
+
+* `vst` — emitted `static __SH_VARS:` declarations. One per program is the end
+  state (`VSTORE_MAX` 1, the maximum over 74 programs), and the corpus total is
+  pinned at **37**: thirty-seven programs keep a name in the store, the other
+  thirty-seven have none.
+* `pkv` — DISTINCT store keys a program addresses by name (`__sh_v_s("x")`,
+  `__sh_v_set_s("x", …)`, `__sh_vw_n("n", …)`; helper bodies take `name: &str`
+  and contribute nothing). Corpus total pinned at **87**, the widest being
+  `22_vars_store` with nine names in its single `BTreeMap`.
+* `pvar` — per-variable statics (`static __SHV_<name>`): **0**, and each fixture
+  fails by name (`PER-VARIABLE-STATIC`) if one comes back.
+* `STORE_FREE_FIXTURES` names the programs whose every name is a `let`
+  (`72_promote_local_fn`): they must declare no store and address no key, so a
+  promoted name that starts round-tripping fails by name (`STORE-LEAK`).
+* `STORE_RESIDENT_FIXTURES` names the programs whose names the poison list
+  owns (`printf -v`, `eval`, `trap`, `declare -n`, `${!name}`, the
+  dynamic-scope fixtures) with each reason: every one must still address at
+  least one key (`STORE-RETIRED`), so the store cannot be "retired" by
+  promoting a name that cannot be promoted.
+
+Re-proved by injection, then reverted: forcing a store write into every
+program makes `72_promote_local_fn` report
+`STORE-LEAK: … declares 0 store(s) and addresses 1 key(s)`, and emitting a
+`static __SHV_ACC` makes `22_vars_store` report `PER-VARIABLE-STATIC: 1`.
 #### Promotion is a refusal, not a heuristic
 
 `compute_local_vars` promotes a name only when every one of these fails to

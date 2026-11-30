@@ -798,6 +798,31 @@ const STATICS_TOTAL: usize = 206;
 // status path. Per-program statics stayed at 6 and per-variable statics at 0 —
 // the count moved because the corpus grew, not because a program fanned out.
 
+/// The DISTINCT names a program addresses in the ONE store: every
+/// `__sh_v…(` accessor whose first argument is a string literal, which is how
+/// the renderer spells a store key. The helper bodies themselves take
+/// `name: &str`, so they contribute nothing — this is the program's key set,
+/// not the helper size, and it is the number of shell variables the store
+/// actually holds.
+fn store_keys(code: &str) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let mut i = 0usize;
+    while let Some(p) = code[i..].find("__sh_v") {
+        let at = i + p;
+        let rest = &code[at..];
+        if let Some(open) = rest.find('(') {
+            let after = rest[open + 1..].trim_start();
+            if let Some(tail) = after.strip_prefix('"') {
+                if let Some(end) = tail.find('"') {
+                    keys.insert(tail[..end].to_string());
+                }
+            }
+        }
+        i = at + "__sh_v".len();
+    }
+    keys
+}
+
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -805,6 +830,47 @@ const STATICS_TOTAL: usize = 206;
 /// per-variable fan-out is back, and the per-variable half is separately
 /// pinned at zero by `statics` above (`__SHV_` count).
 const VSTORE_MAX: usize = 1;
+
+/// Emitted `static __SH_VARS:` declarations over the whole corpus, and the
+/// DISTINCT store keys those declarations serve.
+///
+/// `37 / 87`: thirty-seven of the seventy-four programs keep at least one name
+/// in the store, and those programs address eighty-seven distinct keys between
+/// them — one store per program (never one per name), and the widest is
+/// `22_vars_store` with nine names in its single map. Both numbers are the
+/// measured composition of the ONE store, pinned exactly: the declaration total
+/// moves only when a program starts or stops using the store, and the key total
+/// only when a name enters or leaves it — so widening the promotion slice (a
+/// name leaving without being promised), a leaked store access in a fully
+/// promoted program, or a second store, all move a pin.
+const STORE_DECLS_TOTAL: usize = 37;
+const STORE_KEYS_TOTAL: usize = 87;
+
+/// Programs whose every store-resident name is a `let`: they must declare no
+/// store and address no key. This is the promotion boundary seen from the
+/// store's side — `72_promote_local_fn` is the fixture that proves a promoted
+/// `local` never round-trips, so a store access here means the store came back.
+const STORE_FREE_FIXTURES: &[&str] = &["72_promote_local_fn"];
+
+/// Programs that MUST keep their names in the store, with the reason from the
+/// poison list: a name written by word (`printf -v`), resolved through the
+/// environment (`eval`, `trap`), registered by reference (`declare -n`) or read
+/// indirectly (`${!name}`) cannot be a `let`, and the dynamic-scoping fixtures
+/// show the same for a function-frame name. Each must still address at least
+/// one key, so the slice cannot "fix" one by promoting it.
+const STORE_RESIDENT_FIXTURES: &[(&str, &str)] = &[
+    ("15_export_poison", "export hands the name to the environment"),
+    ("18_eval_poison", "eval resolves names at run time"),
+    ("29_promote_poison", "the whole poison list in one frame"),
+    ("30_promote_eval", "eval writes the name"),
+    ("31_promote_trap", "a trap handler runs in another frame"),
+    ("32_promote_nameref", "declare -n registers the name by reference"),
+    ("33_promote_read", "the name is read through the environment"),
+    ("55_indirect_expand", "${!name} picks the name at run time"),
+    ("57_printf_v", "printf -v writes the name as a word"),
+    ("64_promote_dynamic_scope", "a callee sees the caller's frame"),
+    ("73_promote_local_poison", "printf -v writes `acc` by word"),
+];
 
 /// Per-variable statics (`thread_local! { static __SHV_<name> }`) in one
 /// program: the exact shape the one store replaced. Must be ZERO — a single
@@ -969,10 +1035,20 @@ struct Census {
     /// a fan-out (one static per variable, or per state cell) cannot come
     /// back unnoticed.
     static_decls: usize,
-    /// VARIABLE-STORAGE statics in this program: the one shared store
-    /// (`__SH_VARS`) plus any per-variable `__SHV_<name>` left. Pinned by
-    /// [`VSTORE_MAX`] at 1: the store is per PROGRAM, never per variable.
+    /// Emitted `static __SH_VARS:` DECLARATIONS — the one Vars store. Pinned by
+    /// [`VSTORE_MAX`] at 1: a program gets one store, however many variables it
+    /// keeps, and a program that keeps none declares none. (The per-variable
+    /// half of the old mixed count is `statics`, pinned at zero separately.)
     vstore: usize,
+    /// DISTINCT store keys this program addresses by name — the number of
+    /// shell variables that actually live in the ONE store (the names the
+    /// promotion slice must leave alone). Counted from emitted call sites
+    /// (`__sh_v_s("x")`, `__sh_v_set_w("arr", …)`, `__sh_vw_n("n", …)`), not
+    /// from the renderer's own bookkeeping. Pinned over the corpus by
+    /// [`STORE_KEYS_TOTAL`], and asserted per fixture by
+    /// [`STORE_FREE_FIXTURES`] (a fully promoted program must have zero) and
+    /// [`STORE_RESIDENT_FIXTURES`] (the poison names must keep theirs).
+    vkeys: usize,
     /// vars emitted as a bare `let` (promoted out of the store)
     promoted: usize,
     /// store accesses in the emitted body: call sites that name a store key
@@ -1040,6 +1116,7 @@ impl Census {
             lines: code.lines().count(),
             statics: count("thread_local! { ") + count("static __SHV_"),
             vstore: 0,
+            vkeys: 0,
             static_decls: code
                 .lines()
                 .filter(|l| {
@@ -1081,6 +1158,7 @@ impl Census {
         self.statics += o.statics;
         self.static_decls += o.static_decls;
         self.vstore += o.vstore;
+        self.vkeys += o.vkeys;
         self.promoted += o.promoted;
         self.stored += o.stored;
         self.printf_specialized += o.printf_specialized;
@@ -2055,8 +2133,8 @@ fn main() {
         std::process::exit(debashl::fuzz_net::drive(opts));
     }
     println!(
-        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
-        "fixture", "lines", "let", "store", "st", "pfx", "pfi", "pfl", "pfn", "pfc", "pfv", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
+        "{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6} {:>7}",
+        "fixture", "lines", "let", "store", "st", "pfx", "pfi", "pfl", "pfn", "pfc", "pfv", "pkv", "wvb", "tos", "ltos", "vtbl", "wrap", "idiom", "status"
     );
     let mut idiom_total = Idioms::default();
     let mut mirror_ok = 0usize;
@@ -2183,8 +2261,12 @@ fn main() {
         // name a key (a helper BODY takes `name: &str`, so it does not
         // count — this is call traffic, not helper size).
         c.statics = code.matches("static __SHV_").count();
-        // variable-STORAGE statics: the shared store plus any per-variable one
-        c.vstore = c.statics + code.matches("static __SH_VARS:").count();
+        // variable-STORAGE statics: the shared store's DECLARATION count. The
+        // per-variable half is `statics` above — a program with one store and
+        // zero `__SHV_` statics is the end state, and the two halves are now
+        // measured separately so neither can hide behind the other.
+        c.vstore = code.matches("static __SH_VARS:").count();
+        c.vkeys = store_keys(&code).len();
         c.stored = store_accesses(&code);
         // The STORE SHAPE, asserted per program: ONE definition site for every
         // store-resident variable. `__SH_VARS` is a thread_local `RefCell`
@@ -2216,6 +2298,28 @@ fn main() {
                 c.stored
             );
             failures += 1;
+        }
+        // The store FOOTPRINT, asserted from both sides. A program whose every
+        // name is a `let` must touch the store never (a promoted name that
+        // round-trips is the regression the promotion slice exists to prevent),
+        // and a program whose names the poison list owns must still address at
+        // least one key (the store cannot be "retired" by promoting a name that
+        // cannot be promoted).
+        if STORE_FREE_FIXTURES.contains(&name.as_str()) {
+            if store_defs > 0 || c.vkeys > 0 {
+                println!(
+                    "{name:<20} STORE-LEAK: a fully promoted program still declares {store_defs} store(s) and addresses {} key(s)",
+                    c.vkeys
+                );
+                failures += 1;
+            }
+        } else if let Some((_, why)) = STORE_RESIDENT_FIXTURES.iter().find(|(f, _)| *f == name) {
+            if c.vkeys == 0 {
+                println!(
+                    "{name:<20} STORE-RETIRED: no store key is addressed, but this name must stay in the store ({why})"
+                );
+                failures += 1;
+            }
         }
         if let Some((_, must, must_not)) = STORE_SHAPE_EXPECT.iter().find(|(f, _, _)| *f == name) {
             for s in *must {
@@ -2608,19 +2712,19 @@ fn main() {
             .filter(|s| s.fixture == name)
             .count();
         println!(
-            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
+            "{name:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {status}",
             c.lines, c.promoted, c.stored, c.static_decls, c.printf_specialized, c.printf_interpreted,
-            c.printf_lines, c.printf_fn, c.printf_call, c.printf_conv, c.word_borrowed, c.to_string,
-            c.lit_tos, c.owned_tables, c.wrap, own_idioms
+            c.printf_lines, c.printf_fn, c.printf_call, c.printf_conv, c.vkeys, c.word_borrowed,
+            c.to_string, c.lit_tos, c.owned_tables, c.wrap, own_idioms
         );
     }
 
     println!(
-        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}",
+        "\n{:<20} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}",
         "TOTAL", total.lines, total.promoted, total.stored, total.static_decls, total.printf_specialized,
-        total.printf_interpreted, total.printf_lines, total.printf_fn, total.printf_call, total.printf_conv,
-        total.word_borrowed, total.to_string, total.lit_tos, total.owned_tables, total.wrap,
-        idiom_total.total()
+        total.printf_interpreted, total.printf_lines, total.printf_fn, total.printf_call,
+        total.printf_conv, total.vkeys, total.word_borrowed, total.to_string, total.lit_tos,
+        total.owned_tables, total.wrap, idiom_total.total()
     );
 
     // ── the metric: clippy's per-lint counts against the measured baseline ──
@@ -2700,6 +2804,13 @@ fn main() {
         ("st   statics per program", STATICS_MAX, max_static_decls, "<="),
         ("st   static declarations", STATICS_TOTAL, total.static_decls, "<="),
         ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<="),
+        (
+            "vst  store declarations",
+            STORE_DECLS_TOTAL,
+            total.vstore,
+            "<=",
+        ),
+        ("pkv  store keys (distinct)", STORE_KEYS_TOTAL, total.vkeys, "<="),
         ("pvar per-variable statics", PER_VAR_STATICS_MAX, max_per_var, "<="),
         ("allow #[allow] in emitted", ALLOWS_MAX, total.allows, "<="),
         (
