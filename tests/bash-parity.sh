@@ -91,6 +91,13 @@ if [ "${full_sweep:-0}" = 0 ] && [ "${#examples[@]}" -eq 0 ]; then
         examples/000__04d_system_utilities.sh
         examples/000__04h_complex_examples.sh
         examples/012_test_const_read.sh
+        # the set/unset boundary matrix: assigned, assigned-empty, unset,
+        # `$1` present/absent, and the six `+ :+ - :- = :=` forms — the
+        # permanent proof of the undef=unset representation
+        examples/set-unset-boundary.sh
+        # the same three states across an `eval` / subshell / pipeline /
+        # command-substitution boundary (child-environment set-ness)
+        examples/set-unset-eval-boundary.sh
         # really reads stdin (`cat -`), fed from tests/stdin/
         examples/cat-dash-stdin.sh
         # loop exit status: zero iterations, last body command, break,
@@ -233,10 +240,10 @@ for f in "${examples[@]}"; do
     while IFS= read -r line; do
         [ -n "$line" ] && must_not+=("$line")
     done < <(sed -n 's/^#.*PERL_MUST_NOT_CONTAIN[[:space:]]\+//p' "$f")
-    grep -vE '^[[:space:]]*#' "$pl" >"$tmp/$name.code.pl"
+    grep -a -vE '^[[:space:]]*#' "$pl" >"$tmp/$name.code.pl"
     bad=""
     for pat in "${must_not[@]}"; do
-        if grep -qF -- "$pat" "$tmp/$name.code.pl"; then bad="$bad [$pat]"; fi
+        if grep -qaF -- "$pat" "$tmp/$name.code.pl"; then bad="$bad [$pat]"; fi
     done
     if [ -n "$bad" ]; then
         echo "FAIL $name: MUST_NOT_CONTAIN$bad"
@@ -255,7 +262,7 @@ for f in "${examples[@]}"; do
     done < <(sed -n 's/^#.*PERL_MUST_CONTAIN[[:space:]]\+//p' "$f")
     missing=""
     for pat in "${must_contain[@]}"; do
-        if ! grep -qF -- "$pat" "$tmp/$name.code.pl"; then missing="$missing [$pat]"; fi
+        if ! grep -qaF -- "$pat" "$tmp/$name.code.pl"; then missing="$missing [$pat]"; fi
     done
     if [ -n "$missing" ]; then
         echo "FAIL $name: MUST_CONTAIN$missing"

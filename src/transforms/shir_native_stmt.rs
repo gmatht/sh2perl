@@ -1226,7 +1226,7 @@ fn native_test_chain(st: &mut IrStmt) -> bool {
         let [IrExpr::Str(cmd, _), IrExpr::Array(words)] = args.as_slice() else { return false; };
         if cmd != "test" && cmd != "[" { return false; };
         let cond_words: Vec<&IrExpr> = words.iter().collect();
-        let cond = render_test_words(&cond_words);
+        let Some(cond) = render_test_words(&cond_words) else { return false; };
         // `test COND || echo B` runs B when COND is FALSE — negate. The
         // rendered COND can be a full comparison (`-n X` → `length(X) ne 0`),
         // so the `!` must wrap the WHOLE expression: `(!length(X) ne 0)`
@@ -1253,7 +1253,7 @@ fn native_test_chain(st: &mut IrStmt) -> bool {
         let [IrExpr::Str(cmd, _), IrExpr::Array(words)] = args.as_slice() else { return false; };
         if cmd != "test" && cmd != "[" { return false; };
         let cond_words: Vec<&IrExpr> = words.iter().collect();
-        let cond = render_test_words(&cond_words);
+        let Some(cond) = render_test_words(&cond_words) else { return false; };
         let Some(then_) = single_always_true_exec(rhs) else { return false; };
         *st = IrStmt::If {
             cond,
@@ -1354,7 +1354,21 @@ fn eval_assign_parts(word: &IrExpr) -> Option<(String, IrExpr)> {
     }
 }
 
-fn render_test_words(words: &[&IrExpr]) -> IrExpr {
+fn render_test_words(words: &[&IrExpr]) -> Option<IrExpr> {
+    // A single `${v+word}` / `${v-word}` / `${v:-word}` word whose OPERAND is
+    // a literal with no whitespace expands to ZERO words (operand not
+    // selected) or ONE word (the operand, or the variable's value). `test`
+    // on zero words is false; on one word it is "non-empty". The generic
+    // text path below cannot express either at runtime (the operand is not
+    // a literal), and it used to answer `false` for ALL inputs — the
+    // compile-time `if (0)` that made `v=$1; test ${v+set} && echo y` print
+    // nothing where bash prints y. Refuse the text conversion and lower the
+    // one-word case as a runtime length test instead.
+    if words.len() == 1 {
+        if let Some(runtime) = single_word_param_test(words[0]) {
+            return Some(runtime);
+        }
+    }
     let parts: Vec<String> = words.iter().filter_map(|w| {
         match w {
             // An EMPTY literal operand (`test -n ""`, `[ -z '' ]`) is a real
@@ -1486,9 +1500,66 @@ fn render_test_words(words: &[&IrExpr]) -> IrExpr {
             _ => None,
         }
     }).collect();
-    if parts.is_empty() { return IrExpr::Bool(false); }
+    // REFUSE, never invent: a test word this text path cannot render used
+    // to become Bool(false), so `test ${unknown-shape}` silently took the
+    // failure branch on EVERY input. None keeps the caller's original test
+    // command (and its runtime status) instead.
+    if parts.is_empty() { return None; }
     let text = parts.join(" ");
-    render_test_text(text)
+    Some(render_test_text(text))
+}
+
+/// `test ${v+WORD}` (one word, unquoted or quoted): bash's one-operand test
+/// is `WORD is non-empty`, and the word is empty exactly when the expansion
+/// selected nothing — i.e. when the runtime `${v+WORD}` value is the empty
+/// string. Only fires for a `param` whose operand is a literal with no
+/// whitespace and no glob character, where "selected" is exactly one word;
+/// anything else keeps the generic (refusing) path.
+fn single_word_param_test(w: &IrExpr) -> Option<IrExpr> {
+    let inner = match w {
+        IrExpr::Call { func, args } if func == "split" => args.first()?,
+        // A quoted word (`test "${v+set}"`) arrives as an Interpolate with
+        // one Expr part and no literal text. Treated as generic text, the
+        // param was rendered to its PERL expression and then quoted as a
+        // literal operand (`length('((defined($v) ? "set" : \'\'))')` — a
+        // double single-quote, a compile error).
+        IrExpr::Interpolate(parts) => {
+            let mut only = None;
+            for p in parts {
+                match p {
+                    crate::ir::InterpPart::Lit(_) => {}
+                    crate::ir::InterpPart::Expr(e) if only.is_none() => only = Some(e.as_ref()),
+                    _ => return None,
+                }
+            }
+            only?
+        }
+        other => other,
+    };
+    let IrExpr::Call { func, args } = inner else { return None };
+    if func != "param" {
+        return None;
+    }
+    let op = args.first().and_then(crate::ir::call_arg_str)?;
+    if !matches!(op.as_str(), "+" | ":+" | "-" | ":-" | "=" | ":=") {
+        return None;
+    }
+    let name = args.get(1).and_then(crate::ir::call_arg_str)?;
+    // `${arr[@]+x}` and positional/special names are multi-word or have
+    // their own shapes — leave them to the generic path.
+    if name.contains('[') || name.is_empty() || name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let operand = args.get(2).and_then(crate::ir::call_arg_str).unwrap_or_default();
+    if operand.chars().any(|c| c.is_whitespace() || matches!(c, '*' | '?' | '[')) {
+        return None;
+    }
+    let value = crate::ir::ir_expr_to_perl(inner);
+    Some(IrExpr::BinOp {
+        op: crate::ir::BinOpKind::Ne,
+        lhs: Box::new(IrExpr::Str(format!("length({value})"), crate::ir::StrStyle::Raw)),
+        rhs: Box::new(IrExpr::Int(0)),
+    })
 }
 
 /// Render one test-string (already word-joined). Compound conds
@@ -4514,7 +4585,7 @@ fn native_echo_or_chain(st: &mut IrStmt) -> bool {
                 else {
                     return false;
                 };
-                let cond = render_test_words(&cond_words);
+                let Some(cond) = render_test_words(&cond_words) else { return false; };
                 let (Some(ta), Some(fb)) = (
                     literal_echo_output(and_rhs.as_ref()),
                     literal_echo_output(rhs.as_ref()),
@@ -6038,8 +6109,7 @@ fn native_if_test_cond(st: &mut IrStmt) -> bool {
         // eq-string-num-var loop iteration that fails its test must leave
         // `$?` = 1 for the `[ "$?" = 0 ]` read after the loop).
         let native_cond = if let Some(cond_words) = extract_test_words(lhs) {
-            let new_cond = render_test_words(&cond_words);
-            Some(crate::ir::ir_expr_to_perl(&new_cond))
+            render_test_words(&cond_words).map(|new_cond| crate::ir::ir_expr_to_perl(&new_cond))
         } else if crate::shir::is_pure_bool(lhs) {
             // Pure (side-effect-free) per the predicate, so re-evaluating
             // it in the `if` after the write is value-identical — the
@@ -6069,7 +6139,8 @@ fn native_if_test_cond(st: &mut IrStmt) -> bool {
     }
     let IrStmt::If { cond, .. } = st else { return false; };
     let Some(cond_words) = extract_test_words(cond) else { return false; };
-    *cond = render_test_words(&cond_words);
+    let Some(rendered) = render_test_words(&cond_words) else { return false; };
+    *cond = rendered;
     true
 }
 
@@ -6082,7 +6153,8 @@ fn native_if_test_cond(st: &mut IrStmt) -> bool {
 fn native_while_test_cond(st: &mut IrStmt) -> bool {
     let IrStmt::While { cond, .. } = st else { return false; };
     let Some(cond_words) = extract_test_words(cond) else { return false; };
-    *cond = render_test_words(&cond_words);
+    let Some(rendered) = render_test_words(&cond_words) else { return false; };
+    *cond = rendered;
     true
 }
 
@@ -6132,7 +6204,7 @@ fn native_test_exit_stmt(st: &mut IrStmt) -> bool {
         let Ok(v) = t.parse() else { return false; };
         code_n = v;
     }
-    let cond = render_test_words(&cond_words);
+    let Some(cond) = render_test_words(&cond_words) else { return false; };
     let cond_p = crate::ir::ir_expr_to_perl(&cond);
     let code = format!(
         r#"do {{ unless ({cond_p}) {{ exit {code_n}; }} }}; $main_exit_code = $CHILD_ERROR = 0;"#
@@ -6249,7 +6321,7 @@ fn native_while_multi_cond(st: &mut IrStmt) -> bool {
         _ => None,
     };
     let Some(cond_words) = cond_words else { return false; };
-    let rendered = render_test_words(&cond_words);
+    let Some(rendered) = render_test_words(&cond_words) else { return false; };
     // build: while (1) { echo...; last unless COND; BODY }
     let mut new_body: Vec<IrStmt> = prefix_echoes;
     new_body.push(IrStmt::If {
@@ -7260,10 +7332,10 @@ mod tests {
         // variable as TEXT, and an unset one is the empty string in bash
         // (Perl's undef warns in `-f`/`-r`, which bash never printed).
         for (text, want) in [
-            (r#"-r "$dev" [["#, "-r __sh_str($dev)"),
-            (r#"-w "$out" [["#, "-w __sh_str($out)"),
-            (r#"-x "$bin" [["#, "-x __sh_str($bin)"),
-            (r#"-e "$cfg" [["#, "-e __sh_str($cfg)"),
+            (r#"-r "$dev" [["#, "-r __sh_str(($dev // ''))"),
+            (r#"-w "$out" [["#, "-w __sh_str(($out // ''))"),
+            (r#"-x "$bin" [["#, "-x __sh_str(($bin // ''))"),
+            (r#"-e "$cfg" [["#, "-e __sh_str(($cfg // ''))"),
         ] {
             let got = raw(render_test_tokens(text));
             assert_eq!(got, want, "`{text}` must render the actual file test");

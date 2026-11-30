@@ -630,8 +630,15 @@ fn census_expr(
                     | "memLoad" | "memAdvance" | "memFree"
             ) {
                 let idx = if func == "param" { 1 } else { 0 };
-                if let Some(IrExpr::Str(n, _)) = args.get(idx) {
-                    reads.insert(n.clone());
+                if let Some(IrExpr::Str(raw_n, _)) = args.get(idx) {
+                    // `${!name[@]}` / `${#name}` carry a leading `!`/`#`
+                    // operator in the name slot; the underlying variable is
+                    // `name`. Record it under its real name so its stores stay
+                    // live (otherwise a scalar `s` set and probed via
+                    // `${!s[@]}` looked never-read and was culled).
+                    let n = raw_n.trim_start_matches(['!', '#']);
+                    let base = n.split(['[', '*']).next().unwrap_or(n).trim();
+                    reads.insert(base.to_string());
                     // A trailing SINGLE-CHAR case operator baked into
                     // the name slot is still a read of the plain
                     // variable: the parser spells `${v,}` / `${v^}` as

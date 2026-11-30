@@ -41,6 +41,9 @@ const EXAMPLE_GOLDENS: &[&str] = &[
     "test-expression-backslash-continuation",
     "unclosed-param-expansion",
     "native_capture",
+    "set-unset-boundary",
+    "set-unset-eval-boundary",
+    "indirect-expansion",
 ];
 
 fn examples_dir() -> String {

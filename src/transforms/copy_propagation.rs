@@ -615,6 +615,21 @@ fn count_expr_assigns(
                     site(counts, values, n, &IrExpr::Bool(false), false);
                 }
             }
+            // `${v=word}` / `${v:=word}` ASSIGN v when it is unset (or
+            // empty), so it is a hidden second write. Uncounted, a name
+            // with one ordinary literal def still looked like a constant:
+            // `e=; echo "${e:=ET}"; echo "$e"` folded the trailing read to
+            // the old empty literal and printed '' where bash prints ET.
+            if func == "param"
+                && matches!(
+                    args.first().and_then(crate::ir::call_arg_str).as_deref(),
+                    Some("=") | Some(":=")
+                )
+            {
+                if let Some(n) = args.get(1).and_then(crate::ir::call_arg_str) {
+                    site(counts, values, &n, &IrExpr::Bool(false), false);
+                }
+            }
             if matches!(func.as_str(), "exec" | "builtin") {
                 // shape: [cmd, Array(arg_list)]
                 if let Some(IrExpr::Array(arg_list)) = args.get(1) {

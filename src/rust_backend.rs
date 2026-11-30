@@ -258,6 +258,11 @@ pub struct Render {
     /// Locals whose first write is definitely reached and is not loop-carried:
     /// declared `let mut x: T;` and initialised by that write.
     local_safe_deinit: BTreeSet<String>,
+    /// Entry declarations of the body being rendered: (ident, Rust type, the
+    /// emitted `let` line). `defer_dead_entry_inits` rewrites the line to the
+    /// uninitialised form when the rendered body proves the default is never
+    /// read.
+    entry_decl_pending: Vec<(String, String, String)>,
     /// pass-3 signatures: fn name -> fixed-arity typed signature (filled
     /// by the probe loop before main renders, so call sites know them)
     fn_sigs: HashMap<String, FnSig>,
@@ -1341,9 +1346,13 @@ fn strip_str_lit_refs(text: &str) -> String {
 ///
 /// Three guards, each one measured rather than assumed:
 ///
-/// * **Depth 0 only.** In `println!("{}", greet("x".to_string()))` the
-///   literal is `greet`'s argument and `greet` takes a `String`, so folding
-///   it is `E0308` — a first version without this guard broke 19 renders.
+/// * **Depth 0 of the nearest formatting macro.** In
+///   `println!("{}", greet("x".to_string()))` the literal is `greet`'s
+///   argument and `greet` takes a `String`, so folding it is `E0308` — a
+///   first version without this guard broke 19 renders. A nested *formatting
+///   macro* is not that case: its own `{}` arguments are Display-fed, so the
+///   scan re-enters a macro's parens and folds them under the same rule
+///   (`format!("{} > {}", format!("{} < {}", "a".to_string(), q), r)`).
 /// * **The call must END the argument** (`,` or the macro's `)`). A receiver
 ///   (`"x".to_string().len()`) and a concatenation
 ///   (`"x".to_string() + &y`) keep the call.
@@ -1366,8 +1375,16 @@ fn fold_lit_to_string_in_fmt_args(text: String) -> String {
         "format", "print", "println", "eprint", "eprintln", "write", "writeln", "panic",
         "assert", "assert_eq", "assert_ne", "unreachable",
     ];
-    // Callees whose every parameter there is `impl AsRef<..>` or `From<&str>`.
-    const CALLEES: &[&str] = &[];
+    // Callees whose every parameter there is `impl AsRef<..>` or `From<&str>`:
+    // `write` is `AsRef<Path>`+`AsRef<[u8]>`, `File::create` is
+    // `AsRef<Path>`, `set_var` is `AsRef<OsStr>` twice, and `String::from`
+    // is the blanket `From<T> for T` (which yields the same `String`).
+    const CALLEES: &[&str] = &[
+        "String::from",
+        "std::env::set_var",
+        "std::fs::File::create",
+        "std::fs::write",
+    ];
     const SUF: &str = ".to_string()";
     let b = text.as_bytes();
     let n = b.len();
@@ -1422,99 +1439,27 @@ fn fold_lit_to_string_in_fmt_args(text: String) -> String {
             }
         }
         let word_start = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-        if name_len == 0 || !word_start {
-            // an allowlisted callee instead of a macro
-            let mut callee_len = 0;
-            if word_start {
+        // The token that opens the argument list: a formatting macro (`name!`)
+        // or a callee whose every parameter takes `&str`/`AsRef<_>`. Anything
+        // else opens no fold, so the scan just moves on.
+        let mut opener = 0usize;
+        if word_start {
+            if name_len > 0 {
+                opener = name_len + 1;
+            } else {
                 for c in CALLEES {
-                    let cb = c.as_bytes();
-                    if b[i..].starts_with(cb) {
-                        callee_len = cb.len();
+                    if b[i..].starts_with(c.as_bytes()) {
+                        opener = c.len();
                         break;
                     }
                 }
             }
-            if callee_len == 0 {
-                i += 1;
-                continue;
-            }
-            let mut j = i + callee_len;
-            while j < n && (b[j] == b' ' || b[j] == b'\t') {
-                j += 1;
-            }
-            if j >= n || b[j] != b'(' {
-                i += 1;
-                continue;
-            }
-            // the callee's whole argument list, folded by the same depth-0 rule
-            let mut depth = 0usize;
-            let mut k = j;
-            let mut close = None;
-            while k < n {
-                if in_lit[k] {
-                    k += 1;
-                    continue;
-                }
-                if b[k] == b'(' {
-                    depth += 1;
-                } else if b[k] == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(k);
-                        break;
-                    }
-                }
-                k += 1;
-            }
-            let Some(close) = close else {
-                i = j;
-                continue;
-            };
-            let mut d = 0i32;
-            let mut p = j + 1;
-            while p < close {
-                let c = b[p];
-                if c == b'"' {
-                    let mut e = p + 1;
-                    while e < close {
-                        if b[e] == b'\\' {
-                            e += 2;
-                            continue;
-                        }
-                        if b[e] == b'"' {
-                            e += 1;
-                            break;
-                        }
-                        e += 1;
-                    }
-                    let borrowed = p > 0 && b[p - 1] == b'&';
-                    if d == 0 && !borrowed && e <= n && b[e.min(n)..].starts_with(SUF.as_bytes())
-                    {
-                        let after = e + SUF.len();
-                        let mut q = after;
-                        while q < n && (b[q] == b' ' || b[q] == b'\t') {
-                            q += 1;
-                        }
-                        if q == close || b[q] == b',' || b[q] == b')' {
-                            cut.push((e, after));
-                            p = after;
-                            continue;
-                        }
-                    }
-                    p = e;
-                    continue;
-                }
-                match c {
-                    b'(' | b'[' | b'{' => d += 1,
-                    b')' | b']' | b'}' => d -= 1,
-                    _ => {}
-                }
-                p += 1;
-            }
-            i = close + 1;
+        }
+        if opener == 0 {
+            i += 1;
             continue;
         }
-        let mut j = i + name_len + 1;
+        let mut j = i + opener;
         while j < n && (b[j] == b' ' || b[j] == b'\t') {
             j += 1;
         }
@@ -1546,7 +1491,7 @@ fn fold_lit_to_string_in_fmt_args(text: String) -> String {
             i = j;
             continue;
         };
-        // the macro's OWN arguments: depth 0 within its parens
+        // the call's OWN arguments: depth 0 within its parens
         let mut d = 0i32;
         let mut p = j + 1;
         while p < close {
@@ -1587,14 +1532,27 @@ fn fold_lit_to_string_in_fmt_args(text: String) -> String {
             }
             p += 1;
         }
-        i = close + 1;
+        // Re-enter the parens instead of skipping past them: a formatting
+        // macro nested in these arguments is a call of its own, so its direct
+        // `{}` arguments fold too. The depth-0 rule is per-call, so a plain
+        // function call's argument (the 19-render `E0308` case) stays.
+        i = j + 1;
     }
     if cut.is_empty() {
         return text;
     }
+    // Re-entering a macro means an inner call's arguments are recorded
+    // BEFORE the outer call's later ones, so the spans arrive out of order;
+    // sorting (and dropping a span already covered by a previous cut) is what
+    // keeps the splice monotone — 15 renders panicked on `begin <= end`
+    // without it.
+    cut.sort_unstable();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for (s, e) in cut {
+        if s < last {
+            continue;
+        }
         out.push_str(&text[last..s]);
         last = e;
     }
@@ -1701,7 +1659,17 @@ fn inline_simple_helpers(
 
         // __sh_print_words(&[vec![EXPR]], true, false) → println!("{}", EXPR)
         // __sh_print_words(&[vec![EXPR]], false, false) → print!("{}", EXPR)
-        inline_print_words(&mut out);
+        inline_print_words(&mut out, true);
+    } else if !out.contains("__SH_ARITH_WORD_FAIL.store(true") {
+        // The file captures or redirects SOMEWHERE, so the whole-file test
+        // vetoed the fold — but a capture block sets the sink, uses it, and
+        // restores the value it saved INSIDE one lexical block, so a print at
+        // `main`'s top level still runs with the sink dead. Fold those sites
+        // per-site; every print inside a region (and every helper body, which
+        // can be reached from inside one) keeps the routing helper. The
+        // arith-word-fail guard is global: one `.store(true` anywhere means
+        // the helper's early return is observable at every site.
+        inline_print_words(&mut out, false);
     }
 
     // Simplify `if { let __sh_buf = EXPR;  __sh_buf }` → `if EXPR`
@@ -1826,14 +1794,55 @@ fn inline_str_arg_helper(text: &mut String, name: &str, expand: impl Fn(&str) ->
 /// The `echo -n` sites are exactly what used to keep the helper (and its
 /// `__sh_echo_esc`/`__sh_q_printf` dependency chain) alive in sinks-dead
 /// programs: 56 corpus sites across ~40 files.
-fn inline_print_words(text: &mut String) {
+///
+/// Two admission modes, because "the sink is dead" has two granularities:
+///
+///  * `all_sites` — the whole-file test passed (`runtime_free`, or no
+///    `= Some(…)` store appears at all), so every site folds;
+///  * per-site — the file captures or redirects SOMEWHERE, which vetoes the
+///    whole-file test, yet a capture/redirect block saves the sink, sets it,
+///    does its work, and restores the saved value INSIDE one brace block. So
+///    a print in `main`'s own body still runs with the sink dead, while a
+///    print inside such a block (or inside a helper body, which can be
+///    reached from inside one) must keep routing to the sink. Admission is
+///    lexical: a site folds only inside `main`'s body and outside every block
+///    that touches a sink ([`sink_live_ranges`]).
+///
+/// Counting sink markers in text order is NOT a sound substitute for that
+/// test, and the corpus proved it: a capture block saves with `…take()` and
+/// restores with `= __cap_oldout`, so a counted restore in one block can
+/// cancel a neighbouring block's `= Some(…)` and admit a print the capture
+/// buffer needed — 7 fail-rs equivalences broke (`hithere` printed as
+/// `therehi`) before the test became brace-scoped.
+///
+/// The `__SH_ARITH_WORD_FAIL` early return stays a whole-file veto in both
+/// modes: its flag is process-wide, so one `.store(true` anywhere makes the
+/// helper's silence observable at every site, folded or not.
+fn inline_print_words(text: &mut String, all_sites: bool) {
     let pat = "__sh_print_words(&[vec![";
+    // Per-site admission is confined to `main`'s body: a helper or user
+    // function can be entered with a live sink (a capture block calls it),
+    // which no text-local test can rule out — that needs the call graph.
+    let body = main_body_range(text);
+    let live = if all_sites {
+        Vec::new()
+    } else {
+        match body {
+            Some(_) => sink_live_ranges(text),
+            None => return,
+        }
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut emit_from = 0usize; // text[..emit_from] is already in `out`
     let mut search_from = 0usize;
     loop {
         let at = match text[search_from..].find(pat) {
             Some(a) => search_from + a,
             None => break,
         };
+        let allowed = all_sites
+            || (body.map_or(false, |(o, c)| at > o && at < c)
+                && !live.iter().any(|(s, e)| at >= *s && at <= *e));
         let start = at + pat.len();
         // Scan forward tracking depth to find the matching `]` that closes
         // the `vec![`.  We start at depth 1 (one unclosed `[`).
@@ -1914,6 +1923,12 @@ fn inline_print_words(text: &mut String) {
                 || expr.contains("let __sh_text: String = \"\".to_string();"));
         // end = position after the `)` of the matched flags
         let end = bracket2_pos + 1 + j + flags.len();
+        if !allowed {
+            // The sink may be live here: leave the call for the helper.
+            // Resume past the pattern so the loop always advances.
+            search_from = at + pat.len();
+            continue;
+        }
         let replacement = if zero_lines {
             format!(
                 "{{ let __sh_pv = {expr}; if !__sh_pv.is_empty() {{ println!(\"{{}}\", __sh_pv); }} }}"
@@ -1921,11 +1936,149 @@ fn inline_print_words(text: &mut String) {
         } else {
             format!("{}(\"{{}}\", {})", mac, expr)
         };
-        text.replace_range(at..end, &replacement);
-        // The replacement may itself contain `pat`-adjacent text; resume the
-        // scan at the end of what we just wrote so the loop always advances.
-        search_from = at + replacement.len();
+        out.push_str(&text[emit_from..at]);
+        out.push_str(&replacement);
+        emit_from = end;
+        search_from = end;
     }
+    out.push_str(&text[emit_from..]);
+    *text = out;
+}
+
+/// Byte range of `fn main`'s body (the braces themselves), string-literal
+/// aware. `None` when the render has no `main` — the per-site fold then
+/// declines rather than guessing.
+fn main_body_range(text: &str) -> Option<(usize, usize)> {
+    let at = text.find("fn main(")?;
+    let open = at + text[at..].find('{')?;
+    let bytes = text.as_bytes();
+    let mut depth: i32 = 0;
+    let mut i = open;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((open, i));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Byte ranges of `main` where a sink may be LIVE — the per-site
+/// `print_words` fold admits a site only outside all of them. Two shapes:
+///
+///  * a brace block below `main`'s own body that assigns either sink static.
+///    A capture/redirect block saves the sink, stores `= Some(…)`, does its
+///    work and restores — all inside that block — so every print inside it,
+///    and inside any block nested in it, must keep routing to the sink. The
+///    block's whole range is recorded, which covers its descendants;
+///  * a top-level store in `main` that is not closed again (`exec >file`
+///    leaves the file sink open for the rest of the program): the span from
+///    the store to its top-level close (or to the end of `main`).
+///
+/// Blocks are the unit, not marker order: a block saves with `…take()` and
+/// restores with `= __cap_oldout`, so a *counted* restore in one block can
+/// cancel a neighbouring block's store — the unsound counting rule that broke
+/// 7 corpus equivalences. A `.take()` is deliberately not a marker: on its own
+/// it only moves a sink toward `None`, so a block that takes without storing
+/// is safe to fold in.
+fn sink_live_ranges(text: &str) -> Vec<(usize, usize)> {
+    const ASSIGNS: [&str; 2] = [
+        "__SH_OUT.lock().unwrap() = ",
+        "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = ",
+    ];
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let (open, close) = match main_body_range(text) {
+        Some(r) => r,
+        None => return ranges,
+    };
+    let mut markers: Vec<usize> = ASSIGNS
+        .iter()
+        .flat_map(|a| text.match_indices(a).map(|(i, _)| i))
+        .collect();
+    markers.sort_unstable();
+    let is_set = |off: usize| {
+        ASSIGNS
+            .iter()
+            .any(|a| text[off..].starts_with(a) && text[off + a.len()..].starts_with("Some("))
+    };
+    let bytes = text.as_bytes();
+    // (offset of `{`, did this block assign a sink directly?)
+    let mut stack: Vec<(usize, bool)> = vec![(open, false)];
+    let mut top_store: Option<usize> = None;
+    let mut m = 0usize;
+    let mut i = open + 1;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < close {
+        let c = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        while m < markers.len() && markers[m] < i {
+            m += 1;
+        }
+        if m < markers.len() && markers[m] == i && c != b'"' {
+            if stack.len() == 1 {
+                if is_set(i) {
+                    if top_store.is_none() {
+                        top_store = Some(i);
+                    }
+                } else if let Some(s) = top_store.take() {
+                    ranges.push((s, i));
+                }
+            } else if let Some(last) = stack.last_mut() {
+                last.1 = true;
+            }
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' => stack.push((i, false)),
+            b'}' => {
+                let (o, marked) = stack.pop().unwrap_or((i, false));
+                // A nested block that touches a sink makes its whole range
+                // live; `main`'s own body is handled by `top_store` above.
+                if marked && !stack.is_empty() && o > open {
+                    ranges.push((o, i));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(s) = top_store {
+        ranges.push((s, close));
+    }
+    ranges
 }
 
 /// Collapse `println!("{}", format!("F", a, b))` → `println!("F", a, b)`
@@ -8288,7 +8441,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         std::io::ErrorKind::AlreadyExists => "File exists".into(),
         std::io::ErrorKind::IsADirectory => "Is a directory".into(),
         std::io::ErrorKind::NotADirectory => "Not a directory".into(),
-        _ => format!("{}", __e) } };
+        _ => format!("{__e}") } };
     for __sh_path in &@ARGV@ {
         match std::fs::symlink_metadata(__sh_path) {
             Ok(__sh_mapped) => {
@@ -8316,7 +8469,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         std::io::ErrorKind::PermissionDenied => "Permission denied".into(),
         std::io::ErrorKind::NotADirectory => "Not a directory".into(),
         std::io::ErrorKind::DirectoryNotEmpty => "Directory not empty".to_string(),
-        _ => format!("{}", __e) } };
+        _ => format!("{__e}") } };
     for __sh_path in &@ARGV@ {
         if let Err(__sh_err) = std::fs::remove_dir(__sh_path) {
             eprintln!("rmdir: failed to remove '{}': {}", __sh_path, err_text(&__sh_err));
@@ -8329,15 +8482,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             "mkdir" => {
                 let parents = flags.contains(&'p');
                 let verbose = flags.contains(&'v');
+                // No `err_text` closure here: this arm spells its own
+                // measured diagnostics, so the closure was emitted unused
+                // (rustc: `unused variable: err_text`, 10 corpus-wide).
                 r#"{
     let mut __sh_status: i32 = 0;
-    let err_text = |__e: &std::io::Error| -> String { match __e.kind() {
-        std::io::ErrorKind::NotFound => "No such file or directory".into(),
-        std::io::ErrorKind::PermissionDenied => "Permission denied".into(),
-        std::io::ErrorKind::AlreadyExists => "File exists".into(),
-        std::io::ErrorKind::IsADirectory => "Is a directory".into(),
-        std::io::ErrorKind::NotADirectory => "Not a directory".into(),
-        _ => format!("{}", __e) } };
     for __sh_path in &@ARGV@ {
         let __sh_res = if @PARENTS@ { std::fs::create_dir_all(__sh_path) } else { std::fs::create_dir(__sh_path) };
         match __sh_res {
@@ -8375,7 +8524,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         std::io::ErrorKind::AlreadyExists => "File exists".into(),
         std::io::ErrorKind::IsADirectory => "Is a directory".into(),
         std::io::ErrorKind::NotADirectory => "Not a directory".into(),
-        _ => format!("{}", __e) } };
+        _ => format!("{__e}") } };
     for __sh_path in &@ARGV@ {
         match std::fs::OpenOptions::new().create(true).append(true).open(__sh_path) {
             Ok(__sh_field) => { let _ = __sh_field.set_modified(std::time::SystemTime::now()); }
@@ -12845,7 +12994,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 // count, so it is the clamped walk inline. No `__sh_substr`
                 // helper and no dead helper definition: the literal-pair
                 // post-pass this used to rely on is now a no-op for new
-                // renders.
+                // renders. The walk counts chars and then SKIPS AND TAKES
+                // them: the `Vec<char>` snapshot it used to build is a
+                // second O(n) allocation per evaluation, and the clamped
+                // `__sh_st`/`__sh_cn` are exactly `skip`/`take` arguments.
                 let len_lit = if len == "i64::MIN" {
                     Some(i64::MIN)
                 } else {
@@ -12863,8 +13015,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     ),
                     _ => format!(
                         "{{ let __sh_s = &{v}; let __sh_o = {off}; let __sh_l = {len}; \
-                         let __sh_ch: Vec<char> = __sh_s.chars().collect(); \
-                         let __sh_n = __sh_ch.len() as i64; \
+                         let __sh_n = __sh_s.chars().count() as i64; \
                          let mut __sh_st = if __sh_o < 0 {{ __sh_n + __sh_o }} else {{ __sh_o }}; \
                          if __sh_st < 0 {{ __sh_st = 0; }} \
                          if __sh_st > __sh_n {{ String::new() }} else {{ \
@@ -12872,7 +13023,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                          else if __sh_l < 0 {{ __sh_n + __sh_l - __sh_st }} else {{ __sh_l }}; \
                          if __sh_cn < 0 {{ __sh_cn = 0; }} \
                          if __sh_st + __sh_cn > __sh_n {{ __sh_cn = __sh_n - __sh_st; }} \
-                         __sh_ch[__sh_st as usize..(__sh_st + __sh_cn) as usize].iter().collect::<String>() }} }}",
+                         __sh_s.chars().skip(__sh_st as usize).take(__sh_cn as usize).collect::<String>() }} }}",
                         v = var_expr,
                         off = off,
                         len = len
@@ -13538,6 +13689,13 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 continue;
             }
             let tail = &after[name.len()..];
+            // Only a *binding* can be renamed. `let Ok(md) = ..` names the
+            // pattern's constructor, not a variable: renaming `Ok` would emit
+            // `let _ok(md)` (invalid Rust), so require a binding continuation.
+            let next = tail.trim_start().chars().next();
+            if !matches!(next, Some(':') | Some('=') | Some(';') | Some('@')) {
+                continue;
+            }
             let array_literal = tail.trim_start().starts_with("= [");
             let uses = ident_uses(src, &name);
             let single_use = uses == 1;
@@ -13590,25 +13748,180 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             let m = self.var_ident(&n);
             let init = if self.is_num(&n) { "0i64" } else { "String::new()" };
             let mut attr = String::new();
+            if m.chars().any(|c| c.is_ascii_uppercase()) {
+                attr.push_str("#[allow(non_snake_case)] ");
+            }
+            let kw = if self.local_mut.contains(&n) { "let mut" } else { "let" };
             if self.local_safe_deinit.contains(&n) {
                 // Proven definite assignment: the first write supplies the
                 // value, so no default is emitted and none can be read.
                 let ty = if self.is_num(&n) { "i64" } else { "String" };
-                out.push(format!("let mut {m}: {ty};"));
+                out.push(format!("{attr}{kw} {m}: {ty};"));
                 continue;
             }
-            if m.chars().any(|c| c.is_ascii_uppercase()) {
-                attr.push_str("#[allow(non_snake_case)] ");
-            }
-            // `local_mut` is "written more than once" (the entry decl counts
-            // as the first write), so a name absent from it is never written
-            // again and must NOT be declared `mut` — rustc says
-            // `variable does not need to be mutable` otherwise (19 corpus-wide
-            // before this).
-            let kw = if self.local_mut.contains(&n) { "let mut" } else { "let" };
-            out.push(format!("{attr}{kw} {m} = {init};"));
+            let line = format!("{attr}{kw} {m} = {init};");
+            // Kept for `defer_dead_entry_inits`: once the body is rendered it
+            // can prove this default is never read and rewrite the line.
+            let ty = if self.is_num(&n) { "i64" } else { "String" };
+            self.entry_decl_pending.push((m, ty.to_string(), line.clone()));
+            out.push(line);
         }
         out
+    }
+
+    /// Post-render rewrite of the entry declarations (`let [mut] x = …;`),
+    /// from evidence the RENDERED body supplies. Three verdicts, all taken on
+    /// the emitted text on purpose — that is exactly what rustc compiles, so
+    /// no IR shape (a `getVar` name argument, a muted self-read, a store
+    /// inside an `&&` operand) can make them wrong:
+    ///
+    /// * DEAD DEFAULT: the first mention is an assignment to the binding,
+    ///   alone on its line, at the declaration's own indentation, whose
+    ///   right-hand side does not read it. `let x = String::new();` becomes
+    ///   `let x: String;` (`let mut` when a second assignment exists). These
+    ///   were 43 of the corpus's `value assigned to … is never read`.
+    /// * UNREACHABLE: the identifier appears nowhere else in the body, so no
+    ///   statement can read the binding and the whole line goes away.
+    /// * SHADOWED BEFORE ANY READ: the first mention is a `let` binding of the
+    ///   same name in a NESTED block — the hoisted twin of a `local` the
+    ///   script declares inside a branch — and every later mention still lies
+    ///   inside that block. No read can resolve to the outer binding, so the
+    ///   line goes away; dropping only its `mut` would trade the warning for
+    ///   `unused variable`, and keeping it is what rustc reports as
+    ///   `variable does not need to be mutable`.
+    fn defer_dead_entry_inits(&mut self) {
+        enum Act {
+            Rewrite(usize, String),
+            Delete(usize),
+        }
+        impl Act {
+            fn index(&self) -> usize {
+                match self {
+                    Act::Rewrite(i, _) | Act::Delete(i) => *i,
+                }
+            }
+        }
+        let pending: Vec<(String, String, String)> =
+            std::mem::take(&mut self.entry_decl_pending);
+        let mut acts: Vec<Act> = Vec::new();
+        for (m, ty, decl) in pending {
+            // `entry_decls` is spliced in at the body's depth, so the emitted
+            // line carries indentation the recorded one does not.
+            let Some(idx) = self.out.iter().position(|l| l.trim_start() == decl) else {
+                continue;
+            };
+            let decl = self.out[idx].clone();
+            let trimmed = decl.trim_start().to_string();
+            let indent = &decl[..decl.len() - trimmed.len()];
+            let Some(j) = (idx + 1..self.out.len()).find(|j| mentions_ident(&self.out[*j], &m))
+            else {
+                acts.push(Act::Delete(idx)); // never mentioned: unreachable
+                continue;
+            };
+            let line = self.out[j].clone();
+            let t = line.trim_start().to_string();
+            let jindent = line.len() - t.len();
+            if jindent == indent.len() {
+                let target = format!("{m} = ");
+                if !t.starts_with(&target) || mentions_ident(&t[target.len()..], &m) {
+                    continue; // not an assignment, or it reads the old value
+                }
+                // a second assignment means the binding is mutated after all
+                let later = self.out[j + 1..]
+                    .iter()
+                    .any(|l| l.trim_start().starts_with(&target));
+                let attr = if trimmed.starts_with("#[allow(non_snake_case)] ") {
+                    "#[allow(non_snake_case)] "
+                } else {
+                    ""
+                };
+                let kw = if later { "let mut" } else { "let" };
+                acts.push(Act::Rewrite(idx, format!("{indent}{attr}{kw} {m}: {ty};")));
+                continue;
+            }
+            if jindent > indent.len()
+                && let_binding_end(&t, &m).is_some_and(|end| !mentions_ident(&t[end..], &m))
+            {
+                // the nested `let` must keep shadowing the name for its whole
+                // scope: a dedent below its indentation ENDS that block, so a
+                // mention after one would read this declaration after all
+                let mut outside = false;
+                let mut used_outside = false;
+                for l in &self.out[j + 1..] {
+                    let lt = l.trim_start();
+                    if l.len() - lt.len() < jindent {
+                        outside = true;
+                    }
+                    if outside && mentions_ident(l, &m) {
+                        used_outside = true;
+                        break;
+                    }
+                }
+                if !used_outside {
+                    acts.push(Act::Delete(idx));
+                }
+            }
+        }
+        // apply from the back, so a deletion cannot shift a later index
+        acts.sort_by_key(|a| std::cmp::Reverse(a.index()));
+        for a in acts {
+            match a {
+                Act::Rewrite(i, text) => self.out[i] = text,
+                Act::Delete(i) => {
+                    self.out.remove(i);
+                }
+            }
+        }
+    }
+
+    /// Drop `mut` from a binding the body never mutates, decided on the
+    /// RENDERED text — the same evidence the entry-declaration rewrite uses,
+    /// and exactly what rustc reports as `variable does not need to be
+    /// mutable`.
+    ///
+    /// `let mut NAME …` becomes `let NAME …` only when the whole output has
+    /// exactly ONE `let` binding of NAME (so no shadowing can hide a store
+    /// behind it) and every other mention of NAME is a read. Anything
+    /// unrecognised keeps the `mut`, so a wrong verdict can only leave a
+    /// warning in place, never a compile error (E0384, or E0381 from a
+    /// deferred declaration). Mentions outside this body only ever make the
+    /// check stricter: they are counted as extra bindings or extra reads.
+    fn drop_needless_mut(&mut self) {
+        let mut rewrites: Vec<(usize, String)> = Vec::new();
+        for (idx, line) in self.out.iter().enumerate() {
+            let t = line.trim_start();
+            let body = t.strip_prefix("#[allow(non_snake_case)] ").unwrap_or(t);
+            let Some(rest) = body.strip_prefix("let mut ") else {
+                continue;
+            };
+            let name_len = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .count();
+            let name = &rest[..name_len];
+            if name.is_empty() {
+                continue;
+            }
+            if self
+                .out
+                .iter()
+                .filter(|l| let_binding_end(l.trim_start(), name).is_some())
+                .count()
+                != 1
+            {
+                continue;
+            }
+            let mutated = self.out.iter().enumerate().any(|(k, l)| {
+                k != idx && mentions_ident(l, name) && !mentions_are_reads(l, name)
+            });
+            if mutated {
+                continue;
+            }
+            rewrites.push((idx, line.replacen("let mut ", "let ", 1)));
+        }
+        for (idx, text) in rewrites {
+            self.out[idx] = text;
+        }
     }
 
     /// Does this expression ALWAYS divert? `break`/`continue`/`return` are
@@ -16263,8 +16576,15 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             for st in body {
                 self.stmt(st);
             }
-            // restore any `local` slots (idempotent via take()).
-            self.emit_local_restores();
+            self.defer_dead_entry_inits();
+            self.drop_needless_mut();
+            // restore any `local` slots (idempotent via take()) — but not
+            // after an unconditional divert: `return` already restored them
+            // on the way out, so the function-end block is dead code (rustc:
+            // `unreachable statement`, 7 corpus-wide).
+            if !body.last().map(Self::stmt_diverges).unwrap_or(false) {
+                self.emit_local_restores();
+            }
             self.num_param_cache.clear();
             self.active_fn = None;
             self.body_fn = None;
@@ -16368,6 +16688,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             }
             self.depth = 0;
             self.out.extend(body_out.iter().cloned());
+            self.defer_dead_entry_inits();
+            self.drop_needless_mut();
             self.emit("}");
         } else {
             self.depth = 0;
@@ -16382,6 +16704,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             // the body was rendered at depth 1, which is exactly right
             // for statements inside `fn main() {` — splice it in as-is
             self.out.extend(body_out.into_iter());
+            self.defer_dead_entry_inits();
+            self.drop_needless_mut();
             self.out.push("}".to_string());
         }
         if !fn_out.is_empty() {
@@ -16719,13 +17043,35 @@ fn helper_source(h: &str) -> &'static str {
         "cat" => r#"fn __sh_cat(ws: &[Vec<String>]) -> Vec<String> {
     ws.concat()
 }"#,
-        // bash rejects a negative exponent (`2**-1` is an arithmetic
-        // error), and the old counting loop fell through to 1 — which is
-        // exactly what clamping to 0 gives on that arm, so the std form is
-        // the same answer on every input that can reach here. `clamp`
-        // rather than `u32::try_from`: the emitted files compile under
-        // rustc's DEFAULT edition, where `TryFrom` is not in the prelude.
+        // A NEGATIVE exponent is an ARITHMETIC ERROR in bash, not a value.
+        // Measured on this box: `echo $((2**-1))` prints NOTHING and the
+        // command's status is 1 ("2 ** -1: exponent less than 0"), in every
+        // `$(( ))` context — an assignment (`x=$((2**-1))` leaves x empty),
+        // a `[ … ]` test, a function body. bash then CONTINUES: only the
+        // command whose word failed is suppressed (`echo before; echo
+        // $((2**-1)); echo after` prints before/after). The old counting
+        // loop fell through to 1 on that arm and the clamp reproduced it,
+        // so the emitter printed a bogus `1` and reported success — the bug
+        // this arm fixes.
+        //
+        // Suppressing just the enclosing command is not something a VALUE
+        // helper can do (the flags this file has for it, `__SH_ARITH_ERR`
+        // and `__SH_ARITH_WORD_FAIL`, are read by the ASSIGNMENT and
+        // `__sh_print_words` paths, and `echo $((…))` renders as a bare
+        // `println!` with no reader), so the error takes the Fatal shape
+        // this backend already uses for a shell error — `${var:?msg}` and an
+        // out-of-range array index — which is exact whenever the failing
+        // command is the program's last one and stops a script that would
+        // have continued (`std::process::exit` runs rustc's cleanup, so
+        // output printed before the error still stands, as in bash).
+        //
+        // The non-negative arm is unchanged: `b.clamp(0, u32::MAX as i64)`
+        // rather than `u32::try_from` because the emitted files compile
+        // under rustc's DEFAULT edition, where `TryFrom` is not in the
+        // prelude — and it keeps `b as u32` from turning -1 into
+        // 4_294_967_295 if this guard is ever relaxed.
         "pow" => r#"fn __sh_pow(a: i64, b: i64) -> i64 {
+    if b < 0 { eprintln!("sh2: {} ** {}: exponent less than 0", a, b); std::process::exit(1); }
     a.wrapping_pow(b.clamp(0, u32::MAX as i64) as u32)
 }"#,
         "div" => r#"fn __sh_div(a: i64, b: i64) -> i64 {
@@ -17016,7 +17362,7 @@ fn helper_source(h: &str) -> &'static str {
                     std::io::ErrorKind::NotFound => "No such file or directory".into(),
                     std::io::ErrorKind::PermissionDenied => "Permission denied".into(),
                     std::io::ErrorKind::IsADirectory => "Is a directory".into(),
-                    _ => format!("{}", e),
+                    _ => format!("{e}"),
                 };
                 eprintln!("cat: {}: {}", p, m);
                 rc = 1;
@@ -17266,19 +17612,20 @@ fn helper_source(h: &str) -> &'static str {
     let _ = ch.wait();
     out
 }"#,
+        // (No `c.stdin(…inherit())` here, unlike `capture` above: `spawn`
+        // inherits stdin by default, while `output` does NOT — it nulls it,
+        // which is why `capture` has to say so explicitly.)
         "capture_rc" => r#"fn __sh_capture_rc(cmd: &str) -> (String, i32) {
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
     c.stdout(std::process::Stdio::piped());
-    c.stdin(std::process::Stdio::inherit());
     let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
     let mut out = Vec::new();
     if let Some(mut so) = ch.stdout.take() {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
     let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-    let mut s = String::from_utf8_lossy(&out).to_string();
-    while s.ends_with('\n') { s.pop(); }
+    let s = String::from_utf8_lossy(&out).trim_end_matches('\n').to_string();
     (s, rc)
 }"#,
         "spawn_argv" => r#"fn __sh_spawn_argv(argv: &[&str], input: Option<&[u8]>) -> i32 {
@@ -17299,11 +17646,9 @@ fn helper_source(h: &str) -> &'static str {
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
     if want_out { c.stdout(std::process::Stdio::piped()); }
-    if input.is_none() {
-        if let Some(p) = &stdin_path {
-            if let Ok(f) = std::fs::File::open(p) {
-                c.stdin(std::process::Stdio::from(f));
-            }
+    if let (None, Some(p)) = (&input, &stdin_path) {
+        if let Ok(f) = std::fs::File::open(p) {
+            c.stdin(std::process::Stdio::from(f));
         }
     }
     if input.is_some() { c.stdin(std::process::Stdio::piped()); }
@@ -17327,18 +17672,17 @@ fn helper_source(h: &str) -> &'static str {
     let mut c = std::process::Command::new(argv[0]);
     c.args(&argv[1..]);
     c.stdout(std::process::Stdio::piped());
-    c.stdin(std::process::Stdio::inherit());
     let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
     let mut out = Vec::new();
     if let Some(mut so) = ch.stdout.take() {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
     }
     let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-    let mut s = String::from_utf8_lossy(&out).to_string();
-    while s.ends_with('\n') { s.pop(); }
+    let s = String::from_utf8_lossy(&out).trim_end_matches('\n').to_string();
     (s, rc)
 }"#,
         "spawn" => r#"fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
+    use std::process::Stdio;
     // a shell-out inside a native stage inherits the stage's stdin
     // (`echo x | grep -f <(…)` — the grep reads the echo's buffer)
     let mut input = input.map(|d| d.to_vec());
@@ -17358,17 +17702,17 @@ fn helper_source(h: &str) -> &'static str {
         // first so prints BEFORE the child hit the pipe first
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
-    if want_out { c.stdout(std::process::Stdio::piped()); }
-    if input.is_none() {
-        if let Some(p) = &stdin_path {
-            // the child must see the REAL device fd (`tty < /dev/pts/5`
-            // needs isatty, which a byte pipe lacks)
-            if let Ok(f) = std::fs::File::open(p) {
-                c.stdin(std::process::Stdio::from(f));
-            }
+    // one expression instead of an `if` over the builder: `inherit` IS the
+    // builder's default, so the arms differ only in whether stdout is a pipe
+    c.stdout(if want_out { Stdio::piped() } else { Stdio::inherit() });
+    // the child must see the REAL device fd (`tty < /dev/pts/5` needs
+    // isatty, which a byte pipe lacks)
+    if let (None, Some(p)) = (&input, &stdin_path) {
+        if let Ok(f) = std::fs::File::open(p) {
+            c.stdin(Stdio::from(f));
         }
     }
-    if input.is_some() { c.stdin(std::process::Stdio::piped()); }
+    if input.is_some() { c.stdin(Stdio::piped()); }
     let Ok(mut ch) = c.spawn() else { return 1 };
     if let Some(data) = input {
         if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
@@ -17720,7 +18064,7 @@ fn helper_source(h: &str) -> &'static str {
     __SH_ARGV.lock().unwrap().get(i).cloned().unwrap_or_default()
 }"#,
         "glob" => r#"fn __sh_glob(pat: &str) -> Vec<String> {
-    let cmd = format!("printf '%s\\n' {}", pat);
+    let cmd = format!("printf '%s\\n' {pat}");
     let out = __sh_cap_bytes(&cmd, None);
     let s = String::from_utf8_lossy(&out);
     let v: Vec<String> = s.lines().map(|x| x.to_string()).collect();
@@ -17769,7 +18113,7 @@ fn helper_source(h: &str) -> &'static str {
     // CLASS, not `open()` — a directory is writable without being openable
     // for write, and opening a FIFO would block forever.
     use std::os::unix::fs::MetadataExt;
-    let md = match std::fs::metadata(p) { Ok(m) => m, Err(_) => return false };
+    let Ok(md) = std::fs::metadata(p) else { return false };
     if __sh_uid() == 0 {
         // root: read/write always allowed; execute needs SOME execute bit.
         return want & 1 == 0 || md.mode() & 0o111 != 0;
@@ -17897,7 +18241,7 @@ fn helper_source(h: &str) -> &'static str {
         // shell error (status 2, never a match), so failing to build the
         // regex is `false` here rather than a panic.
         "regex" => r#"fn __sh_regex(text: &str, pat: &str, flags: &str) -> Option<bool> {
-    let pat = if flags.contains('i') { format!("(?i){}", pat) } else { pat.to_string() };
+    let pat = if flags.contains('i') { format!("(?i){pat}") } else { pat.to_string() };
     match regex::Regex::new(&pat) {
         Ok(re) => Some(re.is_match(text)),
         Err(_) => None,
@@ -20780,6 +21124,117 @@ fn reads_before_write(stmts: &[IrStmt], var: &str) -> bool {
     walk(stmts, var, false)
 }
 
+/// Methods this renderer calls on a local that take `&self` on every type it
+/// emits for one (`String`, `&str`, `Vec`, `BTreeMap`): they only read the
+/// receiver. A call to any other method counts as a possible mutation and
+/// keeps `mut`.
+const READ_ONLY_METHODS: &[&str] = &[
+    "clone",
+    "len",
+    "is_empty",
+    "to_string",
+    "as_str",
+    "trim",
+    "trim_start",
+    "trim_end",
+    "trim_matches",
+    "chars",
+    "split",
+    "split_whitespace",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "find",
+    "parse",
+    "get",
+    "iter",
+    "keys",
+    "values",
+    "to_uppercase",
+    "to_lowercase",
+    "repeat",
+];
+
+/// Byte spans of every whole-identifier occurrence of `name` in `line`.
+fn ident_spans(line: &str, name: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if name.is_empty() {
+        return out;
+    }
+    let bound = |c: char| !(c.is_alphanumeric() || c == '_');
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(name) {
+        let s = from + rel;
+        let e = s + name.len();
+        let before_ok = line[..s].chars().next_back().map(bound).unwrap_or(true);
+        let after_ok = line[e..].chars().next().map(bound).unwrap_or(true);
+        if before_ok && after_ok {
+            out.push((s, e));
+        }
+        from = e;
+    }
+    out
+}
+
+/// True when EVERY mention of `name` on this line READS the binding: a value
+/// position, or the receiver of a method that takes `&self`. A plain or
+/// compound assignment, an index or field access, `&mut`, a `match` pattern
+/// binding, or a call to any other method is not a read.
+fn mentions_are_reads(line: &str, name: &str) -> bool {
+    for (s, e) in ident_spans(line, name) {
+        let before = line[..s].trim_end();
+        if before.ends_with("&mut") {
+            return false;
+        }
+        let rest = line[e..].trim_start();
+        if rest.starts_with('=') && !rest.starts_with("==") {
+            return false;
+        }
+        if ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]
+            .iter()
+            .any(|op| rest.starts_with(op))
+        {
+            return false;
+        }
+        if rest.starts_with('[') {
+            return false;
+        }
+        if let Some(r) = rest.strip_prefix('.') {
+            let mlen = r
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .count();
+            let after = r[mlen..].trim_start();
+            // a field (`x.field`) or a non-whitelisted method may mutate
+            if !after.starts_with('(') || !READ_ONLY_METHODS.contains(&&r[..mlen]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `Some(byte offset just past the bound name)` when this trimmed emitted line
+/// starts a `let` that binds `name` — `let x`, `let mut x`, `let x: T`, and
+/// with the non-snake-case attribute in front. `None` for anything else, which
+/// is what keeps the shadow verdict from firing on a line that merely reads
+/// the name.
+fn let_binding_end(line: &str, name: &str) -> Option<usize> {
+    let t = line.strip_prefix("#[allow(non_snake_case)] ").unwrap_or(line);
+    let rest = t.strip_prefix("let ")?;
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let after = rest.strip_prefix(name)?;
+    if after
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_alphanumeric() || c == '_')
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(line.len() - after.len())
+}
+
 /// Does this body contain a loop? A write inside a loop body is reached on
 /// every iteration but the binding there is loop-carried, and the deferred
 /// declaration then belongs to a different emission scope than the loop's
@@ -22629,7 +23084,6 @@ fn compute_local_vars(
         // real second store even though `use_scopes` sees an argument.
         let builtin_write = builtin_written.contains(&name);
         let us_write_count = us.iter().filter(|u| u.write).count() + usize::from(builtin_write);
-        let us_writes = us_write_count > 0;
         let first_is_top_write = us.first().map(|u| u.write && u.top).unwrap_or(false);
         // A DECLARATION carries its own `let`, at any nesting depth (the
         // backend's owned-init pass descends blocks to find it), so a name
@@ -22706,7 +23160,7 @@ fn compute_local_vars(
             if !builtin_owns_decl {
                 entry_decl.insert(name.clone());
             }
-            if us_writes {
+            if us_write_count > 0 {
                 need_mut.insert(name.clone());
             }
             // Soundness: defer only when the FIRST mention is a top-level
@@ -22715,31 +23169,18 @@ fn compute_local_vars(
             // does not prove the binding is assigned on every path — deferring
             // those emitted `let mut x: T;` read before any write (E0381).
             if first_is_top_write {
-                let body: &[IrStmt] = match &scope {
-                    Scope::Main => &prog.stmts,
-                    Scope::Func(f) => prog
-                        .subs
-                        .iter()
-                        .find(|sb| &sb.name == f)
-                        .map(|sb| sb.body.as_slice())
-                        .unwrap_or(&prog.stmts),
-                };
+                let body: &[IrStmt] = scan_body;
                 // `let mut x;` is sound when no path reads before the first
                 // write AND that write is not loop-carried: a write inside a
                 // loop is reached on every iteration but the deferred
                 // declaration would have to be emitted in a different scope
-                // than the loop's use sites.
-                // Soundness: a scope whose body contains a loop can reach the
-                // deferred use sites on an iteration where the write has not
-                // run yet (the first write is top-level but later paths are
-                // conditional), so it keeps the initialised declaration.
-                // A loop only defeats deferral when some path can reach a
-                // read before the write. When the ordered walk's FIRST event
-                // is a store, every pass reaches that store before any read,
-                // so the default initialiser's value is dead and the
-                // declaration can be deferred even inside a loop.
+                // than the loop's use sites. The initialiser is also kept
+                // when the renderer drops the last store (`local_dead_store`
+                // emits `let _ = …`), because then nothing assigns the
+                // binding at all.
                 if reads_before_write(body, &name)
                     || (body_has_loop(body) && !entry_default_dead(body, &name))
+                    || dead_store.contains_key(&name)
                 {
                     dead_init.insert(name.clone());
                 } else {
@@ -25079,10 +25520,10 @@ mod tests {
         // FIRST mention is a read is still a plain local — declared at the
         // top of main instead of at a write it does not have.
         let out = render("echo \"[$x]\"\nx=hi\necho \"$x\"\n");
-        assert!(
-            out.contains("let mut x = String::new();"),
-            "no entry declaration:\n{out}"
-        );
+        // `x` is written exactly once, so the declaration needs no `mut`
+        // (`drop_needless_mut` strips it from the rendered text).
+        assert!(out.contains("let x = String::new();"), "no entry declaration:\n{out}");
+        assert!(!out.contains("let mut x"), "stray `mut`:\n{out}");
         assert!(!out.contains("__SHV_x"), "thread-local kept:\n{out}");
         assert!(!out.contains("borrow()"), "borrow kept:\n{out}");
     }
@@ -25091,24 +25532,26 @@ mod tests {
     fn nested_first_write_local_gets_a_scope_entry_let() {
         // the first write sits inside a block, so the `let` cannot ride on
         // it: it goes to the top of the owning scope and the block write
-        // is a plain assignment (never a second, shadowing `let`)
+        // is a plain assignment (never a second, shadowing `let`). The
+        // declaration carries NO default: the block write is the only path
+        // that can reach a read, so `0i64` would be a dead store.
         let out = render("{ n=1; }\necho \"$n\"\n");
-        assert!(
-            out.contains("let mut n = 0i64;"),
-            "no entry declaration:\n{out}"
-        );
+        assert!(out.contains("let n: i64;"), "no entry declaration:\n{out}");
         assert!(!out.contains("__SHV_n"), "thread-local kept:\n{out}");
-        assert_eq!(out.matches("let mut n").count(), 1, "duplicate decl:\n{out}");
+        assert_eq!(out.matches("let ").count(), 1, "duplicate decl:\n{out}");
     }
 
     #[test]
     fn numeric_read_first_local_initialises_to_zero() {
         // an unset name in arithmetic is 0, not ""
         let out = render("echo $((n + 1))\nn=5\necho \"$n\"\n");
+        // `n` is written exactly once, so the declaration needs no `mut`
+        // (`drop_needless_mut` strips it from the rendered text).
         assert!(
-            out.contains("let mut n = 0i64;"),
+            out.contains("let n = 0i64;"),
             "no numeric entry declaration:\n{out}"
         );
+        assert!(!out.contains("let mut n"), "stray `mut`:\n{out}");
         assert!(!out.contains("__SHV_n"), "thread-local kept:\n{out}");
     }
 
@@ -25781,6 +26224,77 @@ mod tests {
         out
     }
 
+    /// `**` with a NEGATIVE exponent follows bash's ARITHMETIC ERROR path:
+    /// nothing is printed and the status is 1 (measured on bash:
+    /// `echo $((2**-1))` → empty stdout, rc 1). The old counting loop fell
+    /// through to 1 on that arm and the clamp reproduced it, so the emitted
+    /// program printed `1` and reported success. The pin is behavioural, not
+    /// textual: the render is compiled AND run, and bash computes the
+    /// reference in the same test. The clamp is still load-bearing on the
+    /// non-negative arm — `b as u32` alone would turn -1 into 4_294_967_295
+    /// before the guard could see it.
+    ///
+    /// LIMIT: bash suppresses only the failing command and continues; a
+    /// value helper cannot (see the note in the helper body), so a script
+    /// with code after the error stops here. The single-command shape is the
+    /// one pinned, and it is exact.
+    #[test]
+    fn pow_negative_exponent_takes_bashs_arithmetic_error_path() {
+        let src = "echo $((2 ** -1))\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("if b < 0 { eprintln!("),
+            "the negative-exponent error arm dropped out of the helper:\n{out}"
+        );
+        assert!(
+            out.contains("std::process::exit(1);"),
+            "the error arm must exit non-zero, not fall through to a value:\n{out}"
+        );
+        assert!(
+            out.contains("a.wrapping_pow(b.clamp(0, u32::MAX as i64) as u32)"),
+            "the non-negative arm lost its clamp:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_pow(2,-1)"),
+            "a negative exponent must still route through the helper:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("pow_neg_exp", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            rs_out, sh_out,
+            "the error path must print NOTHING (bash does):\n{out}"
+        );
+        assert_eq!(
+            rs_rc, sh_rc,
+            "status must match bash's 1, not a successful run:\n{out}"
+        );
+        assert_eq!(rs_rc, Some(1), "bash's exponent error exits 1:\n{out}");
+    }
+
+    /// `rename_caps_bindings` renames a CAPS shell binding that the file uses
+    /// once (`let FILE = ..` → `let _file = ..`). It scanned the `let` line
+    /// for an identifier, so `let Ok(md) = ..` looked like a binding called
+    /// `Ok` and became `let _ok(md) = ..` — invalid Rust in exactly the files
+    /// where `Ok` appears once (a second appearance made `uses > 1` and hid
+    /// it). The pattern's heading ident is a constructor, not a binding, so
+    /// the pass now requires a binding continuation (`:`/`=`/`;`/`@`).
+    #[test]
+    fn a_single_use_pattern_constructor_is_not_renamed_as_a_caps_binding() {
+        let src = "f=/etc/passwd\nif [ -r \"$f\" ]; then echo readable; fi\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("let Ok(md) = std::fs::metadata(p) else { return false };"),
+            "a single-use `let Ok(..)` must survive the caps-binding rename:\n{out}"
+        );
+        assert!(
+            !out.contains("let _ok(") && !out.contains(" _ok("),
+            "the pattern constructor was renamed to a binding:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("caps_letelse", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!((rs_out, rs_rc), (sh_out, sh_rc), "render must agree with bash:\n{out}");
+    }
+
     // ── class 8: the structural idioms ─────────────────────────────────
 
     /// (b) `__SH_RC`: the register is bash's status of the last command,
@@ -26034,6 +26548,49 @@ mod tests {
         assert!(
             f(r#"std::fs::write(p, greet("x".to_string()));"#)
                 .contains(r#"greet("x".to_string())"#)
+        );
+        // a formatting macro inside an allowlisted callee is re-entered, not
+        // skipped with the callee's span
+        assert!(
+            f(r#"std::fs::write(p, format!("{}", "x".to_string()));"#)
+                .contains(r#"format!("{}", "x")"#)
+        );
+        // the allowlisted set is narrow: a `String`-taking std call keeps it
+        assert!(
+            f(r#"String::push_str(&mut s, "x".to_string());"#)
+                .contains(r#""x".to_string()"#)
+        );
+    }
+
+    /// The nested-macro half of the same pass. The outer scan used to skip a
+    /// macro's whole paren span, so a `format!` nested inside another
+    /// `format!` never folded its own `{}` arguments — 80 emitted sites in the
+    /// corpus (`format!("{} > {}", format!("{} < {}", "lit".to_string(), …))`).
+    /// The rule stays depth-0 *per macro*: a plain call's argument is still
+    /// `String`-typed and must keep its allocation.
+    #[test]
+    fn lit_to_string_folds_inside_a_nested_format_macro() {
+        let f = |s: &str| super::fold_lit_to_string_in_fmt_args(s.to_string());
+        assert!(
+            f(r#"format!("{} > {}", format!("{} < {}", "a".to_string(), q), r)"#)
+                .contains(r#"format!("{} < {}", "a", q)"#)
+        );
+        // a plain call inside the nested macro keeps its own argument
+        assert!(
+            f(r#"format!("{}", format!("{}", greet("x".to_string())))"#)
+                .contains(r#"greet("x".to_string())"#)
+        );
+        // and a borrow inside the nested macro is still strip_str_lit_refs's
+        assert!(
+            f(r#"format!("{}", format!("{}", &"x".to_string()))"#)
+                .contains(r#"&"x".to_string()"#)
+        );
+        // two cuts in one call, the INNER one recorded first: the spans
+        // arrive out of order, and the splice must still be monotone (this is
+        // the shape that panicked on `begin <= end` in 15 renders)
+        assert!(
+            f(r#"format!("{} {}", format!("{}", "a".to_string()), "b".to_string())"#)
+                .contains(r#"format!("{} {}", format!("{}", "a"), "b")"#)
         );
     }
 
@@ -28162,6 +28719,530 @@ mod tests {
         );
         // and the store the node reads is still a real binding
         assert!(out.contains("let v = \"abcdef\""), "dead-stored source:\n{out}");
+    }
+
+    /// `mktemp` is emitted ONCE, as the `__sh_mktemp` helper. The
+    /// uniqueness loop used to be spelled inline at every call site too —
+    /// ~30 lines in the middle of `main()` (166 corpus sites, `'__sh_mkloop`)
+    /// — which gave one loop two places to drift; the call site keeps the
+    /// same `__SH_RC` store, so a failed `mktemp` still reports 1.
+    #[test]
+    fn mktemp_emits_one_helper_and_no_inline_loop() {
+        let out = render_rs("a=$(mktemp)\nb=$(mktemp -d)\n");
+        assert_eq!(
+            out.matches("fn __sh_mktemp(").count(),
+            1,
+            "helper not emitted exactly once:\n{out}"
+        );
+        assert_eq!(
+            out.matches("create_new(true)").count(),
+            1,
+            "the uniqueness loop is spelled inline as well:\n{out}"
+        );
+        assert_eq!(
+            out.matches("__sh_mktemp(").count(),
+            3,
+            "one helper plus two call sites:\n{out}"
+        );
+        assert!(!out.contains("__sh_mkloop"), "inline loop marker came back:\n{out}");
+        assert!(out.contains("__sh_mktemp(false, \"\")"), "plain call site changed:\n{out}");
+        assert!(out.contains("__sh_mktemp(true, \"\")"), "-d call site changed:\n{out}");
+        assert_eq!(
+            out.matches("__SH_RC.store(if __sh_ch.is_empty() { 1 } else { 0 }")
+                .count(),
+            2,
+            "the call-site status store is gone:\n{out}"
+        );
+    }
+
+    /// A `$(…)` anywhere used to veto the WHOLE file's `print_words` fold, so
+    /// every dynamic echo kept the `&[vec![…]]` wrapper and its helper. The
+    /// sink is dead at `main`'s own top level, though: a capture block saves
+    /// it, sets it, and restores it inside ONE brace block. The fold is now
+    /// per site — and a print INSIDE the capture block keeps the helper,
+    /// because that is what routes its bytes into the capture buffer.
+    ///
+    /// This is the pin for the bug the first version had: counting sink
+    /// markers instead of looking at blocks let a restore whose save was a
+    /// `take()` cancel a neighbouring block's store, folding the captured
+    /// print out of the sink (7 corpus equivalences broke: `hithere` came out
+    /// as `therehi`).
+    #[test]
+    fn print_words_folds_outside_a_capture_but_never_inside_one() {
+        let src = "v=there\nx=$(echo \"$v\")\necho \"x=$x\"\n";
+        let out = render_rs(src);
+        assert_eq!(
+            out.matches("__sh_print_words(&[vec![").count(),
+            1,
+            "expected exactly the captured echo to keep the helper:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_print_words(&[vec![__SHV_v.with(|v| v.borrow().clone())]], true, false)"),
+            "the captured echo lost its sink routing:\n{out}"
+        );
+        assert!(
+            out.contains("println!(\"x={}\", x.clone());"),
+            "the top-level echo did not fold:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("print_words_capture_scope", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "capture output drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// `${v//pat/repl}` with a GLOB pattern is the `__sh_replace` helper (a
+    /// plain literal pattern folds through `inline_sh_replace` instead). The
+    /// body scans char boundaries and probes with a BORROWED `&s[a..b]`, so
+    /// no probe allocates; the results must be exactly the old loop's.
+    #[test]
+    fn replace_helper_matches_bash_without_a_per_probe_string() {
+        let src = "input='a b!c'\necho \"${input//[^a-zA-Z0-9]/_}\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_replace("),
+            "helper not emitted:\n{out}"
+        );
+        assert!(
+            out.contains("(i..=n).find(|&e| __sh_fnmatch(pat, &s[b[i]..b[e]]))\n"),
+            "the probe is no longer a borrowed char-boundary slice:\n{out}"
+        );
+        assert!(
+            !out.contains(".iter().collect::<String>()"),
+            "a per-probe String came back:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("replace_helper", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "replace result drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+
+        // Every shape the body distinguishes, on the helper path: all vs
+        // first, `#`/`%` anchoring, no match, an empty replacement, a char
+        // class that must not match a literal dot, and multi-byte text (the
+        // char_indices rewrite walks CHARACTER offsets, so a byte-sliced
+        // version would split `ä`).
+        let src2 = "v=\"aXaX bYbY\"\n\
+echo \"${v//[a-z]/_}\"\n\
+echo \"${v/[a-z]/_}\"\n\
+echo \"${v/#[a-z]/Q}\"\n\
+echo \"${v/%[a-z]/Q}\"\n\
+echo \"${v//XYZ/nope}\"\n\
+echo \"${v//[a-z]/}\"\n\
+u=\"\u{e4}\u{f6}\u{fc}\u{df}\"\n\
+echo \"${u//[\u{e4}\u{f6}]/X}\"\n\
+w=\"a.b.c\"\n\
+echo \"${w//[.]/-}\"\n";
+        let out2 = render_rs(src2);
+        assert!(
+            out2.matches("__sh_replace(").count() >= 8,
+            "the shapes did not route through the helper:\n{out2}"
+        );
+        let (rs2, rc2) = compile_and_run("replace_shapes", &out2);
+        let (sh2, sh2_rc) = run_bash(src2);
+        assert_eq!(
+            String::from_utf8_lossy(&rs2),
+            String::from_utf8_lossy(&sh2),
+            "replace shapes drifted from bash:\n{out2}"
+        );
+        assert_eq!(rc2, sh2_rc, "status drifted from bash:\n{out2}");
+    }
+
+    /// The `substr` polyfill is unreachable from the renderer (`${v:off:len}`
+    /// renders as an inline `chars().skip(…).take(…)`, and nothing calls
+    /// `add_helper("substr")`), so its body cannot be pinned through a
+    /// render. Pin it directly: it keeps the clamping, lost the `Vec<char>`
+    /// snapshot, and its results still equal bash's `${s:off:len}` on the
+    /// offsets bash defines (0/positive, omitted length, negative offset,
+    /// negative length, out of range).
+    #[test]
+    fn substr_helper_keeps_the_clamped_char_walk() {
+        let body = helper_source("substr");
+        assert!(
+            body.contains("s.chars().skip(o as usize).take(l.clamp(0, n - o) as usize).collect()"),
+            "the skip/take body changed:\n{body}"
+        );
+        assert!(
+            !body.contains("Vec<char>"),
+            "the per-call char snapshot came back:\n{body}"
+        );
+        let prog = format!(
+            "{body}\nfn main() {{\n    for (o, l) in [(0i64, 3i64), (2, i64::MAX), (-2, 2), (1, -1), (9, 1)] {{\n        print!(\"[{{}}]\", __sh_substr(\"abcdef\", o, l));\n    }}\n    println!();\n}}\n"
+        );
+        let (out, _rc) = compile_and_run("substr_helper", &prog);
+        // bash: ${s:0:3}=abc  ${s:2}=cdef  ${s: -2:2}=ef  ${s:1:-1}=bcde  ${s:9:1}=
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "[abc][cdef][ef][bcde][]\n",
+            "substring results drifted from bash:\n{prog}"
+        );
+    }
+
+    // ── helper batteries: every polyfill this round touched is COMPILED and
+    // RUN against bash, including the branches no corpus program takes. The
+    // program text is `helper_source(key)` — the exact emitted body — so the
+    // thing executed is the thing that ships.
+
+    /// Compile `prog` and run it with `stdin` piped in (the spawn tests need
+    /// to prove the child inherits the parent's stdin).
+    fn compile_and_run_stdin(case: &str, prog: &str, stdin: &[u8]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
+        use std::io::Write;
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sh2_stdin_{}_{}_{}",
+            std::process::id(),
+            case,
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let src = dir.join("main.rs");
+        let bin = dir.join("main");
+        std::fs::write(&src, prog).expect("write render");
+        let build = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "-A", "warnings", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .output()
+            .expect("rustc");
+        assert!(
+            build.status.success(),
+            "{case}: rustc rejected the render:\n{}\n--- program ---\n{prog}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let mut ch = std::process::Command::new(&bin)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run render");
+        ch.stdin.as_mut().unwrap().write_all(stdin).expect("stdin");
+        let run = ch.wait_with_output().expect("wait");
+        let _ = std::fs::remove_dir_all(&dir);
+        (run.stdout, run.stderr, run.status.code())
+    }
+
+    /// The same battery for the bash side: `bash -c prog` with `stdin` piped.
+    fn run_bash_stdin(prog: &str, stdin: &[u8]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
+        use std::io::Write;
+        let mut ch = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(prog)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("bash");
+        ch.stdin.as_mut().unwrap().write_all(stdin).expect("stdin");
+        let out = ch.wait_with_output().expect("wait");
+        (out.stdout, out.stderr, out.status.code())
+    }
+
+    /// `__sh_q` exists to be embedded in a shell command, so the test does
+    /// exactly that: bash EVALUATES each quoted form (`x=<quoted>`) and must
+    /// hand back the original string, byte for byte. That is bash's own
+    /// verdict on the escaping, not a re-implementation of it in the test.
+    #[test]
+    fn q_helper_quotes_so_bash_round_trips_every_string() {
+        let samples = [
+            "", "plain", "a b", "it's", "'quoted'", "a'b\"c", "x$y`z\\", "line\nbreak",
+            "*"];
+        let mut prog = String::from(helper_source("q"));
+        prog.push_str("\nfn main() {\n");
+        for s in samples {
+            prog.push_str(&format!("    print!(\"{{}}\\u{{1}}\", __sh_q({s:?}));\n"));
+        }
+        prog.push_str("}\n");
+        let (rs_out, rs_rc) = compile_and_run("q_helper", &prog);
+        assert_eq!(rs_rc, Some(0), "q battery crashed:\n{prog}");
+        let text = String::from_utf8_lossy(&rs_out).to_string();
+        let quoted: Vec<&str> = text.split('\u{1}').collect();
+        assert_eq!(quoted.len(), samples.len() + 1, "battery shape:\n{text}");
+        for (s, q) in samples.iter().zip(quoted.iter()) {
+            let script = format!("x={q}; printf '%s' \"$x\"");
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .expect("bash");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                *s,
+                "bash re-read {q:?} as something else (script: {script})"
+            );
+        }
+    }
+
+    /// The non-negative arm of `__sh_pow` is `wrapping_pow` behind a clamp;
+    /// bash's `$(( a ** b ))` is the reference for every pair here (0**0 = 1,
+    /// 7**1 = 7, and the wrap at the top of the exponent range).
+    #[test]
+    fn pow_helper_matches_bash_on_the_non_negative_arm() {
+        let mut prog = String::from(
+            "use std::sync::atomic::Ordering;\n\
+static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n\
+static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n",
+        );
+        prog.push_str(helper_source("pow"));
+        prog.push_str(
+            "\nfn main() {\n    for (a, b) in [(2i64, 0i64), (2, 10), (3, 5), (0, 0), (7, 1), (10, 18)] {\n        print!(\"{}\\u{1}\", __sh_pow(a, b));\n    }\n}\n",
+        );
+        let (rs_out, rs_err, rs_rc) = compile_and_run_full("pow_helper", &prog);
+        let mut expected = String::new();
+        for (a, b) in [(2, 0), (2, 10), (3, 5), (0, 0), (7, 1), (10, 18)] {
+            let (o, _r) = run_bash(&format!("echo $(({a} ** {b}))"));
+            expected.push_str(String::from_utf8_lossy(&o).trim_end());
+            expected.push('\u{1}');
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            expected,
+            "pow drifted from bash (rust stderr: {}):\n{prog}",
+            String::from_utf8_lossy(&rs_err)
+        );
+        assert_eq!(rs_rc, Some(0));
+    }
+
+    /// The folded `mktemp` is the single implementation: no `__sh_mkloop`
+    /// block may come back, and the three observable shapes (default dir,
+    /// `-d`, explicit template) must agree with mktemp(1) — existence, type
+    /// and the template prefix — checked by RUNNING both programs.
+    #[test]
+    fn mktemp_helper_matches_bash_for_default_dir_dir_flag_and_template() {
+        let src = "t=$(mktemp) || exit 8\n\
+[ -f \"$t\" ] && echo file-ok\n\
+case \"${t##*/}\" in tmp.*) echo prefix-ok;; *) echo prefix-bad;; esac\n\
+rm -f \"$t\"\n\
+d=$(mktemp -d) || exit 9\n\
+[ -d \"$d\" ] && echo dir-ok\n\
+rmdir \"$d\"\n\
+tm=$(mktemp /tmp/sh2tstpl.XXXXXX) || exit 10\n\
+[ -f \"$tm\" ] && echo tmpl-ok\n\
+case \"$tm\" in /tmp/sh2tstpl.*) echo tmplprefix-ok;; *) echo tmplprefix-bad;; esac\n\
+rm -f \"$tm\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_mktemp(") && out.contains("__sh_mktemp(false, \"\")"),
+            "the capture did not route through the registry helper:\n{out}"
+        );
+        assert!(
+            !out.contains("__sh_mkloop"),
+            "the inline uniqueness loop is back:\n{out}"
+        );
+        assert_eq!(
+            out.matches("create_new(true)").count(),
+            1,
+            "more than one creator: the helper must be the only one:\n{out}"
+        );
+        let (rs_out, rs_err, rs_rc) = compile_and_run_full("mktemp_shapes", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        let rs_s = String::from_utf8_lossy(&rs_out).to_string();
+        assert_eq!(
+            rs_s,
+            String::from_utf8_lossy(&sh_out),
+            "mktemp shapes drifted from bash:\n{out}\nstderr:\n{}",
+            String::from_utf8_lossy(&rs_err)
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+        assert_eq!(
+            rs_s,
+            "file-ok\nprefix-ok\ndir-ok\ntmpl-ok\ntmplprefix-ok\n",
+            "a shape did not hold:\n{out}"
+        );
+    }
+
+    /// The uniqueness loop is only reachable through a collision. Drive it
+    /// directly: with a two-X template the pool is 62², so filling all but
+    /// one name forces the loop to draw and lose many times before the one
+    /// free name; filling every name must exhaust and return `""` (the caller
+    /// then reports status 1) instead of overwriting an existing file.
+    ///
+    /// GNU mktemp rejects fewer than three X's, so this contract cannot be
+    /// compared against `mktemp(1)` — the ≥3-X contract is covered by the
+    /// render-level test above. This one proves the retry loop itself.
+    #[test]
+    fn mktemp_helper_retries_on_a_collision_and_fails_only_when_every_name_is_taken() {
+        let prog = format!(
+            "{}\nfn main() {{\n    let dir = std::env::temp_dir().join(format!(\"sh2pool_{}\", std::process::id()));\n    let _ = std::fs::remove_dir_all(&dir);\n    std::fs::create_dir_all(&dir).unwrap();\n    let tmpl = format!(\"{{}}/p.XX\", dir.display());\n    let cs: &[u8] = b\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\";\n    let mut names: Vec<String> = Vec::new();\n    for &a in cs {{\n        for &b in cs {{\n            names.push(format!(\"{{}}/p.{{}}{{}}\", dir.display(), a as char, b as char));\n        }}\n    }}\n    let free = names.last().unwrap().clone();\n    for n in &names[..names.len() - 1] {{\n        std::fs::File::create(n).unwrap();\n    }}\n    let got = __sh_mktemp(false, &tmpl);\n    println!(\"got_matches_free={{}}\", got == free);\n    println!(\"got_exists={{}}\", std::path::Path::new(&got).exists());\n    let _ = std::fs::File::create(&free).unwrap();\n    let none = __sh_mktemp(false, &tmpl);\n    println!(\"exhausted_empty={{}}\", none.is_empty());\n    for n in &names {{\n        let _ = std::fs::remove_file(n);\n    }}\n    let _ = std::fs::remove_dir(&dir);\n}}\n",
+            helper_source("mktemp"),
+            "{}"
+        );
+        let (out, err, rc) = compile_and_run_full("mktemp_retry", &prog);
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert_eq!(rc, Some(0), "retry battery failed:\n{text}\n{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            text,
+            "got_matches_free=true\ngot_exists=true\nexhausted_empty=true\n",
+            "the collision path drifted:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    /// `__sh_spawn` has two stdout modes: captured (a `$()`/redirect sink is
+    /// active) and inherited (nothing is being collected). Both run here; the
+    /// captured one also carries a failing status, because the exit code is
+    /// the other half of what the helper reports.
+    #[test]
+    fn spawn_helper_captures_and_inherits_stdout_like_bash() {
+        // `$(printf …)` folds to a literal, so the captured case has to be a
+        // command the renderer cannot fold (`od`): that is the `capture_rc`
+        // path (piped stdout, collected, status reported).
+        let src = "out=$(od -c /dev/null)\n\
+printf 'cap=[%s]\\n' \"$out\"\n\
+od -c /dev/null\n\
+ls /definitely-not-here-sh2 2>/dev/null\n\
+echo rc=$?\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_spawn(")
+                && out.contains("fn __sh_capture_rc_argv(")
+                && out.contains("__sh_capture_rc_argv(&[\"od\""),
+            "the capture did not route through the registry helpers:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("spawn_modes", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "spawn stdout modes drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// The three stdin shapes of `__sh_spawn_argv`: inherited (no redirect —
+    /// the child must read the parent's stdin, which is what the dropped
+    /// `c.stdin(inherit())` was about), piped (`printf | sort`, the helper
+    /// writes the bytes in), and redirected from a file (`wc -l < file`,
+    /// the `Stdio::from(f)` arm).
+    #[test]
+    fn spawn_argv_helper_inherits_pipes_and_redirects_stdin_like_bash() {
+        let src = "sort\n\
+printf 'b\\na\\n' | sort\n\
+printf 'f1\\nf2\\n' > /tmp/sh2_stdin_battery.txt\n\
+wc -l < /tmp/sh2_stdin_battery.txt\n\
+rm -f /tmp/sh2_stdin_battery.txt\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_spawn_argv(") && out.contains("Stdio::from(f)"),
+            "the redirected-stdin arm is gone:\n{out}"
+        );
+        let stdin = b"z\ny\n";
+        let (rs_out, rs_rc) = {
+            let (o, _e, c) = compile_and_run_stdin("spawn_stdin", &out, stdin);
+            (o, c)
+        };
+        let (sh_out, sh_err, sh_rc) = run_bash_stdin(src, stdin);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "stdin routing drifted from bash (bash stderr: {}):\n{out}",
+            String::from_utf8_lossy(&sh_err)
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// `__sh_puts` is the constant-echo path for a program that has a sink
+    /// somewhere: the second `echo second` sits inside a capture, so its
+    /// bytes must reach the capture, not the terminal.
+    #[test]
+    fn puts_helper_routes_a_constant_echo_into_the_active_capture() {
+        let src = "g=hi\nx=$(echo \"$g\"; echo second)\necho \"$x\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_puts(") && out.contains("__sh_puts(\"second\\n\")"),
+            "the constant echo did not route through __sh_puts:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("puts_capture", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "puts routing drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// `__sh_out_bytes` maps the U+F800..=F8FF marker range back to raw bytes
+    /// (1:1) and writes them without any UTF-8 re-encoding — the only way a
+    /// non-UTF-8 source byte survives. bash's `printf '\377\0'` is the
+    /// reference for the same bytes.
+    #[test]
+    fn out_bytes_helper_writes_raw_marker_bytes_verbatim() {
+        let prog = format!(
+            "{}\nfn main() {{ __sh_out_bytes(\"a\\u{{F8FF}}b\\u{{F800}}\n\"); }}\n",
+            helper_source("outbytes")
+        );
+        let (rs_out, rs_rc) = compile_and_run("out_bytes", &prog);
+        let (sh_out, sh_rc) = run_bash("printf 'a\\377b\\0\\n'");
+        assert_eq!(rs_out, sh_out, "raw bytes drifted from bash:\n{prog}");
+        assert_eq!(rs_rc, sh_rc);
+        assert_eq!(rs_out, b"a\xffb\x00\n".to_vec(), "unexpected byte layout");
+    }
+
+    /// `__sh_printf` is the fallback for a format the renderer cannot fold, so
+    /// no corpus program emits it — force it out with `helper_source` and run
+    /// the argument-reuse and padding shapes against bash's `printf`.
+    #[test]
+    fn printf_helper_matches_bash_on_the_formats_it_supports() {
+        let cases: [(&str, &[&str]); 4] = [
+            ("%s|%d\n", &["abc", "7"]),
+            ("%s %s\n", &["a", "b", "c"]),
+            ("plain\n", &[]),
+            ("%05.2f\n", &["3.14159"]),
+        ];
+        // The body calls the argument converters (`%b` unescape, `%q` quoting,
+        // `%d` atoi), so the battery carries their emitted bodies too.
+        let mut prog = String::new();
+        for dep in ["echo_esc", "q_printf", "atoi", "atou", "atof", "printf"] {
+            prog.push_str(helper_source(dep));
+            prog.push('\n');
+        }
+        prog.push_str("\nfn main() {\n");
+        for (fmt, args) in cases {
+            prog.push_str(&format!("    print!(\"{{}}\", __sh_printf({fmt:?}, &[{}]));\n", args
+                .iter()
+                .map(|a| format!("{a:?}.to_string()"))
+                .collect::<Vec<_>>()
+                .join(", ")));
+        }
+        prog.push_str("}\n");
+        let (rs_out, rs_err, rs_rc) = compile_and_run_full("printf_helper", &prog);
+        let mut bash_src = String::new();
+        for (fmt, args) in cases {
+            bash_src.push_str(&format!("printf {fmt:?}\n"));
+            if !args.is_empty() {
+                bash_src.push_str(&format!("printf {fmt:?} {}\n", args.join(" ")));
+            }
+        }
+        let (sh_out, sh_rc) = run_bash(&bash_src);
+        // The battery prints each case exactly once; the bash side prints the
+        // same format with no args first, so compare only the with-args runs.
+        let mut bash_expected = String::new();
+        for (fmt, args) in cases {
+            if args.is_empty() {
+                bash_expected.push_str(fmt);
+            } else {
+                let src = format!("printf {fmt:?} {}\n", args.join(" "));
+                let (o, _r) = run_bash(&src);
+                bash_expected.push_str(&String::from_utf8_lossy(&o));
+            }
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            bash_expected,
+            "printf drifted from bash (rust stderr: {}):\n{prog}",
+            String::from_utf8_lossy(&rs_err)
+        );
+        assert_eq!(rs_rc, Some(0));
+        assert_eq!(sh_rc, Some(0), "bash reference program failed");
     }
 
     /// `x=$(… | wc -l)` counts newlines in place and the assignment keeps

@@ -1022,6 +1022,14 @@ fn printf_const_eval(fmt: &str, args: &[String]) -> Option<String> {
                 }
                 let arg = args.get(ai).cloned().unwrap_or_default();
                 ai += 1;
+                // Refuse the fold for an invalid numeric operand so the
+                // statement stays on the runtime path, which tracks the
+                // failing status and prints the diagnostic.
+                if matches!(conv, 'd' | 'i' | 'u' | 'o' | 'x' | 'X')
+                    && !crate::ir::printf_int_is_valid(&arg)
+                {
+                    return None;
+                }
                 let w: usize = width.parse().unwrap_or(0);
                 let left = flags.contains('-');
                 let zero = flags.contains('0');

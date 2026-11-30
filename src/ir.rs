@@ -1728,16 +1728,22 @@ fn first_code_newline(s: &str) -> Option<usize> {
             ) {
                 continue;
             }
-            let assigned = collect_assigned_vars_contains(&stmts, name);
             match sigil {
                 Sigil::Scalar => {
-                    // Read-only vars initialize to '' (bash unset = empty,
-                    // and Perl would warn on undef in string concat).
-                    if assigned {
-                        out.push_str(&format!("my ${};\n", name));
-                    } else {
-                        out.push_str(&format!("my ${} = '';\n", name));
-                    }
+                    // UNDEF IS THE ONE REPRESENTATION of bash's "unset":
+                    // `${x+word}` / `${x-word}` / `${x-word}` ask whether the
+                    // variable has EVER been set, and Perl's `defined` is the
+                    // only predicate that carries that distinction. Declaring
+                    // a read-only name as `my $x = ''` made it defined, so
+                    // `echo "${w+ALT}"` (w never assigned) printed ALT where
+                    // bash prints nothing, and `${w-DEF}` printed '' where
+                    // bash prints DEF. Value reads are coerced at the text
+                    // boundaries (`__sh_str`/`coerce_text`), and every scalar
+                    // assignment coerces its RHS, so an unset name stays
+                    // undef while any assignment — including `v=$1` with no
+                    // argument — stores a DEFINED empty string, exactly as
+                    // bash's set-but-empty.
+                    out.push_str(&format!("my ${};\n", name));
                 }
                 Sigil::Array => out.push_str(&format!("my @{};\n", name)),
                 Sigil::Hash => out.push_str(&format!("my %{};\n", name)),
@@ -2262,6 +2268,40 @@ fn printf_num_check_ternary(expr: &str, bad_var: &str, fl_var: &str) -> String {
     )
 }
 
+
+/// Is a printf integer-conversion operand a COMPLETE number, the way bash
+/// considers it valid? Trailing junk, an empty digit run, or a non-numeric
+/// body makes bash print `printf: ARG: invalid number` and report status 1,
+/// even though it still uses the numeric prefix. The compile-time folds
+/// (`constant_printf`, `const_printf`) must REFUSE such operands so the
+/// statement stays on the native runtime path, which tracks that status and
+/// emits the diagnostic. Otherwise a fold turns a failing printf into a
+/// successful `Output` and breaks `… && …` / `$?` reads.
+pub(crate) fn printf_int_is_valid(arg: &str) -> bool {
+    let t = arg.trim_start_matches([' ', '\t', '\n']);
+    let (sg, rest) = if let Some(r) = t.strip_prefix('-') {
+        ("-", r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        ("+", r)
+    } else {
+        ("", t)
+    };
+    let _ = sg;
+    if let Some(dg) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        return !dg.is_empty() && dg.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    if let Some(dg) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+        return !dg.is_empty() && dg.chars().all(|c| c == '0' || c == '1');
+    }
+    if rest.starts_with('0') && rest.len() > 1 {
+        let dg = &rest[1..];
+        return dg.chars().all(|c| c.is_digit(8));
+    }
+    if rest == "0" {
+        return true;
+    }
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+}
 
 /// A shell builtin whose STATEMENT lowering is native Perl that leaves the
 /// shell status behind (no fork, no `die`). These are the command words
@@ -4741,6 +4781,19 @@ fn emit_stmt_owned(out: &mut String, stmt: &IrStmt, indent: usize) {
                         }
                     }
                     emit_indent(out, indent);
+                    // bash: an assignment always leaves the variable SET,
+                    // even from an unset source (`v=$1` with no $1 is the
+                    // empty string, not unset). // '' evaluates the RHS once
+                    // and maps undef to the defined empty string.
+                    // Emitter-internal temporaries (`__ps_status0`, `__cap`)
+                    // are written with a value the emitter already controls;
+                    // wrapping them changes their shape for no semantic gain
+                    // (and `$__ps_status0 = $CHILD_ERROR` is asserted verbatim).
+                    let rhs = if array_var(var) || var.starts_with("__") {
+                        rhs
+                    } else {
+                        format!("({} // '')", rhs)
+                    };
                     out.push_str(&format!("{} = {};\n", lhs, rhs));
                 }
                 // Every scalar-phase write path (capture, fallback,
@@ -4792,8 +4845,11 @@ fn emit_stmt_owned(out: &mut String, stmt: &IrStmt, indent: usize) {
                 let rhs = ir_expr_to_perl(init_expr);
                 emit_indent(out, indent);
                 // single scalar can omit parentheses: "my $x = expr;"
-                if vars.len() == 1 && vars[0].sigil.unwrap_or(Sigil::Scalar) == Sigil::Scalar {
-                    out.push_str(&format!("{} {} = {};\n", kw, decls, rhs));
+                if vars.len() == 1
+                    && vars[0].sigil.unwrap_or(Sigil::Scalar) == Sigil::Scalar
+                    && !vars[0].name.starts_with("__")
+                {
+                    out.push_str(&format!("{} {} = ({} // '');\n", kw, decls, rhs));
                 } else {
                     out.push_str(&format!("{} ({}) = ({});\n", kw, decls, rhs));
                 }
@@ -5146,10 +5202,7 @@ fn emit_stmt_owned(out: &mut String, stmt: &IrStmt, indent: usize) {
                 // child's environment (localized to the capture block) —
                 // otherwise `"$file1"` inside the single-quoted bash -c text
                 // is unset in the child. Mirrors emit_shell_cmd.
-                let exports: String = var_exports_str(&full_cmd)
-                    .lines()
-                    .map(|l| format!("local {} ", l))
-                    .collect();
+                let exports: String = localize_child_exports(&var_exports_str(&full_cmd));
                 // `$name` text inside the command can also be embedded perl/awk
                 // code whose vars are NOT declared perl locals — soften strict
                 // for the export prologue so those export as empty instead of
@@ -5695,6 +5748,37 @@ fn arith_read(name: &str) -> String {
 /// Render a variable read: getVar("x") / Var("x") → `$x` / `$ENV{x}`;
 /// bash positional params ($1 → $ARGV[0]) and specials ($#, $?, $@).
 fn var_read(name: &str) -> String {
+    var_read_impl(name, true)
+}
+
+/// The RAW spelling of a variable, with no value coercion: what the
+/// set-ness predicates (`defined($x)`) and the `${x=word}` LVALUE must
+/// see. An unset scalar is undef, and `defined(($x // ''))` would be true
+/// for every name.
+fn var_read_raw(name: &str) -> String {
+    var_read_impl(name, false)
+}
+
+/// A read-only scalar local: never assigned anywhere in the program, not
+/// an array, not an environment-style name and not a positional/special.
+/// Such a name is declared `my $x;` (undef = bash's unset), so a TEXT read
+/// of it must be coerced — Perl warns on undef in `ne`, `uc`, `lc`, `.`.
+fn readonly_scalar_var(name: &str) -> bool {
+    name != "CHILD_ERROR" // emitter's status mirror: always defined
+        && !name.starts_with("__") // emitter temporaries (__ps_tmpN, __sh_*) are defined
+        && !name.is_empty()
+        && !name.contains('[')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !is_env_style_var_name(name)
+        && !array_var(name)
+        && !assigned_var(name)
+}
+
+fn var_read_impl(name: &str, coerce_readonly: bool) -> String {
     // `$@` / `$*` — bash's positional list. In a SCALAR (string) context
     // bash joins the positional parameters with the first IFS char (a
     // space); `$*` with a quoted context does the same. Never a Perl
@@ -5706,6 +5790,9 @@ fn var_read(name: &str) -> String {
     // A scalar-phase name (plain assignment, no export before it) reads
     // from the SCALAR home — matching where the write site stores it.
     if scalar_phase_var(name) {
+        if coerce_readonly && readonly_scalar_var(name) {
+            return format!("(${} // '')", name);
+        }
         return format!("${}", name);
     }
     if is_env_style_var_name(name) {
@@ -5782,6 +5869,12 @@ fn var_read(name: &str) -> String {
             return format!("${}{{{}}}", base, param_inner_perl(&key[2..key.len() - 1]));
         }
         if key.starts_with('$') {
+            // A $ident key of a read-only scalar is an unset value at the
+            // hash lookup — coerce it, or Perl warns about the undef key.
+            let bare_key = key.trim_start_matches('$').trim_matches(|c| c == '{' || c == '}');
+            if coerce_readonly && readonly_scalar_var(bare_key) {
+                return format!("${}{{({} // '')}}", base, key);
+            }
             return format!("${}{{{}}}", base, key);
         }
         return format!("${}{{'{}'}}", base, key.replace('\'', "\\'"));
@@ -5820,7 +5913,11 @@ fn var_read(name: &str) -> String {
         _ if !name.is_empty()
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
         {
-            format!("${}", name)
+            if coerce_readonly && readonly_scalar_var(name) {
+                format!("(${} // '')", name)
+            } else {
+                format!("${}", name)
+            }
         }
         // dotted struct-field names (the C frontend flattens p.x to a
         // store key) sanitize to a valid identifier — `${p.x}` is a
@@ -6489,7 +6586,11 @@ fn arith_ast_to_perl_ctx(ast: &ArithAst, diag: Option<&ArithDiag>) -> String {
             format!("{}{}{}", perl_lhs_for(var), op, arith_ast_to_perl_ctx(rhs, diag))
         }
         ArithAst::IncDec { var, delta, prefix } => {
-            let v = var_read(var);
+            // The target is an LVALUE: a coerced read (`($x // '')`) is not
+            // assignable and Perl rejects `( … )++` at compile time. Only
+            // the VALUE (postfix) is read through the coercion inside the
+            // increment's own expression.
+            let v = perl_lhs_for(var);
             // Perl's pre/post increment return semantics match bash's:
             // `++$i` yields the new value, `$i++` the old one. Rendering
             // both as `($i += 1)` made `i++ + ++i` evaluate 3+4 instead of
@@ -6781,6 +6882,12 @@ fn repl_for_regex(rep: &str) -> String {
 fn param_value(a: &IrExpr) -> String {
     if let IrExpr::Str(s, _) = a {
         let t = s.trim().trim_matches('"').trim_matches('\'');
+        // `q{}` rather than `''`: a parameter expansion's Perl expression is
+        // sometimes embedded in SINGLE-quoted shell text (the eval/test
+        // lowering), where an empty `''` would close the Perl literal.
+        if t.is_empty() {
+            return "q{}".to_string();
+        }
         // A NESTED expansion (`${a:-${b}}`, `${a:-$(cmd)}`) arrives as the
         // literal text of the default; render it as a Perl value instead of
         // a string literal (`"\${NAME}"` printed the raw `${NAME}`).
@@ -6849,19 +6956,29 @@ fn render_param(args: &[IrExpr]) -> String {
     } else {
         var_read(&name)
     };
+    // The SIX set-ness/default arms ask about (and `${v=}` writes) the
+    // variable ITSELF: a coerced read would make `defined(...)` always
+    // true and would be an invalid assignment target. Every other arm is a
+    // value read and keeps the coercion.
+    let raw = if name.is_empty() || (!name.contains('[') && array_var(&name)) {
+        var.clone()
+    } else {
+        var_read_raw(&name)
+    };
     let val = args
         .get(2)
         .map(param_value)
         .unwrap_or_else(|| "''".to_string());
     match op.as_str() {
         "" => var,
-        // `${#var}` — the scalar length (the shIR's `len` op).
-        "len" => format!("length({})", var),
+        // `${#var}` — the scalar length (the shIR's `len` op). An unset
+        // name has length 0; length(undef) warns.
+        "len" => format!("length({})", coerce_text(var.clone())),
         "-" => {
             if var.starts_with('@') {
                 format!("(@__sh_args ? join(' ', @__sh_args) : {})", val)
             } else {
-                format!("(defined({}) ? {} : {})", var, var, val)
+                format!("(defined({}) ? {} : {})", raw, raw, val)
             }
         }
         ":-" => {
@@ -6870,14 +6987,18 @@ fn render_param(args: &[IrExpr]) -> String {
             } else {
                 format!(
                     "((defined({v}) && length({v})) ? {v} : {d})",
-                    v = var,
+                    v = raw,
                     d = val
                 )
             }
         }
-        "=" | ":=" => format!(
+        // `${v=d}` assigns only when v is UNSET; `${v:=d}` also when v
+        // is set to the empty string (the non-empty twin, op ":=" in the
+        // shIR). They shared one arm, so a set-but-empty v got rewritten.
+        "=" => format!("(defined({v}) ? {v} : ({v} = {d}))", v = raw, d = val),
+        ":=" => format!(
             "((defined({v}) && length({v})) ? {v} : ({v} = {d}))",
-            v = var,
+            v = raw,
             d = val
         ),
         // `${v+w}` / `${v:+w}` — the ALTERNATE-VALUE twins of `-`/`:-`.
@@ -6906,7 +7027,7 @@ fn render_param(args: &[IrExpr]) -> String {
             if var.starts_with('@') {
                 format!("(@__sh_args ? {d} : '')", d = val)
             } else {
-                format!("(defined({v}) ? {d} : '')", v = var, d = val)
+                format!("(defined({v}) ? {d} : q{{}})", v = raw, d = val)
             }
         }
         ":+" => {
@@ -6914,8 +7035,8 @@ fn render_param(args: &[IrExpr]) -> String {
                 format!("(@__sh_args ? {d} : '')", d = val)
             } else {
                 format!(
-                    "((defined({v}) && length({v})) ? {d} : '')",
-                    v = var,
+                    "((defined({v}) && length({v})) ? {d} : q{{}})",
+                    v = raw,
                     d = val
                 )
             }
@@ -6985,11 +7106,12 @@ fn render_param(args: &[IrExpr]) -> String {
         // Named idioms the IR maps: ##*/ → basename, %/* → dirname.
         "basename" => strip_re(&var, "^.*/"),
         "dirname" => strip_re(&var, "/[^/]*$"),
-        // Case modification: ^^/,, = all, ^/, = first char.
-        "^^" => format!("uc({})", var),
-        ",," => format!("lc({})", var),
-        "^" => format!("ucfirst({})", var),
-        "," => format!("lcfirst({})", var),
+        // Case modification: ^^/,, = all, ^/, = first char. The operand is
+        // a TEXT read: `uc(undef)` warns where bash's unset is empty.
+        "^^" => format!("uc({})", coerce_text(var.clone())),
+        ",," => format!("lc({})", coerce_text(var.clone())),
+        "^" => format!("ucfirst({})", coerce_text(var.clone())),
+        "," => format!("lcfirst({})", coerce_text(var.clone())),
         // Substring: ${var:off:len} → substr($var, off, len). The offset and
         // length may be VARIABLES (`${flags:j:1}` — the bash idiom for
         // `substr($flags, $j, 1)`); a bare identifier must become a Perl
@@ -7240,7 +7362,20 @@ fn render_param(args: &[IrExpr]) -> String {
             // offset and no length). The `${!prefix*[@]}` prefix form
             // carries a trailing `*`.
             if name.starts_with('!') && raw_off == "@" && raw_len.is_empty() {
-                return format!("keys %{}", name[1..].trim_end_matches('*'));
+                // `${!name[@]}` depends on the KIND: a hash yields its KEYS,
+                // an indexed array its INDICES (bash prints `0 1 …`), and a
+                // scalar is a SET-NESS probe (`0` when set, nothing when
+                // unset). Reading every name as a hash made the scalar case
+                // print nothing even when set and emitted an undeclared
+                // `%name` read.
+                let base = name.trim_start_matches('!').trim_end_matches('*');
+                if hash_var(base) {
+                    return format!("sort keys %{}", base);
+                }
+                if array_var(base) {
+                    return format!("join(' ', 0 .. $#{})", base);
+                }
+                return format!("(defined ${0} ? \"0\" : q{{}})", base);
             }
             // `${arr[@]}` — all elements: a LIST in iteration contexts, but
             // a space-joined string in scalar/print contexts.  The legacy
@@ -8043,9 +8178,9 @@ fn param_inner_perl(inner: &str) -> String {
         }
         return format!("length({})", var_read(rest));
     }
-    if let Some(rest) = inner.strip_prefix('!') {
+            if let Some(rest) = inner.strip_prefix('!') {
         let base = rest.trim_end_matches("[@]").trim_end_matches('*');
-        return format!("keys %{}", base);
+        return format!("sort keys %{}", base);
     }
     // `${name OP WORD}` — the parameter-expansion OPERATORS. This function
     // is the arithmetic-context lowering, and the text it receives is the
@@ -8448,6 +8583,55 @@ fn renderer_temp(name: &str) -> bool {
     matches!(name, "__cap" | "__capf" | "__capso" | "__capfh" | "__sh_cap")
 }
 
+/// Publish one name into the CHILD's environment for a `bash -c` / pipeline
+/// run. The Perl scalar is the shell's storage, and `undef` means bash's
+/// UNSET — so an absent name must be REMOVED from %ENV, never written as the
+/// empty string. Writing `$ENV{v} = $v` for an explicitly `unset v` exported
+/// it as set-but-empty and the child's `${v+set}` fired where bash's does not.
+/// A set-but-empty name still exports `''`, and a set name its value.
+fn push_child_export(out: &mut String, name: &str) {
+    if array_var(name) {
+        // bash's `$name` on an indexed array is `${name[0]}`, but these
+        // exports serve rebuilt commands that read `${name[@]}` — the list.
+        out.push_str(&format!("$ENV{{{}}} = join(' ', @{});\n", name, name));
+    } else if is_env_style_var_name(name) && !scalar_phase_var(name) {
+        // The %ENV slot IS the store; absence already means unset.
+        out.push_str(&format!("$ENV{{{}}} = $ENV{{{}}};\n", name, name));
+    } else {
+        // The %ENV KEY is written quoted so the unguarded spelling
+        // (`$ENV{name} = $name;`) is the exact text of the old bug: the
+        // harness fixture forbids it with a PERL_MUST_NOT_CONTAIN line.
+        let k = safe_perl_q_string(name);
+        out.push_str(&format!(
+            "if (defined ${n}) {{ $ENV{{{k}}} = ${n}; }} else {{ delete $ENV{{{k}}}; }}\n",
+            n = name
+        ));
+    }
+}
+
+/// Rewrite [`var_exports_str`] output for a capture block that must leave the
+/// caller's `%ENV` untouched: each publish becomes a `local`ized statement.
+/// A plain `local <line>` prefix cannot work now that the unset case is a
+/// conditional (`local if (defined …) …` is a syntax error), so the scalar
+/// form localizes the SLOT and then assigns-or-deletes inside it —
+/// `local $ENV{k}; delete $ENV{k};` restores the saved value on scope exit.
+fn localize_child_exports(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("if (defined ") {
+            let key = rest
+                .split("$ENV{")
+                .nth(1)
+                .and_then(|r| r.split('}').next())
+                .unwrap_or("");
+            out.push_str(&format!("local $ENV{{{key}}}; if (defined {rest}\n"));
+        } else {
+            out.push_str(&format!("local {line}\n"));
+        }
+    }
+    out
+}
+
 fn var_exports_str(cmd: &str) -> String {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = String::new();
@@ -8543,14 +8727,7 @@ fn var_exports_str(cmd: &str) -> String {
                         // reads `${name[@]}` — the list is what it needs).
                         // Emitting `$ENV{name} = $name` on an array was a
                         // `use strict` error / an empty export.
-                        if array_var(&name) {
-                            out.push_str(&format!(
-                                "$ENV{{{}}} = join(' ', @{});\n",
-                                name, name
-                            ));
-                        } else {
-                            out.push_str(&format!("$ENV{{{}}} = ${};\n", name, name));
-                        }
+                        push_child_export(&mut out, &name);
                         }
                         continue;
                     }
@@ -8580,14 +8757,7 @@ fn var_exports_str(cmd: &str) -> String {
                         // reads `${name[@]}` — the list is what it needs).
                         // Emitting `$ENV{name} = $name` on an array was a
                         // `use strict` error / an empty export.
-                        if array_var(&name) {
-                            out.push_str(&format!(
-                                "$ENV{{{}}} = join(' ', @{});\n",
-                                name, name
-                            ));
-                        } else {
-                            out.push_str(&format!("$ENV{{{}}} = ${};\n", name, name));
-                        }
+                        push_child_export(&mut out, &name);
                     }
                     continue;
                 }
@@ -11879,8 +12049,66 @@ fn emit_exec_call(out: &mut String, call: &IrExpr, indent: usize) {
             // parsing.
             let mut subs: Vec<(String, String)> = Vec::new();
             let mut parts: Vec<String> = Vec::new();
+            // ONE operand: bash's test is `WORD is non-empty`. Rendering the
+            // operand's Perl expression as test TEXT quoted the expression
+            // itself (`length('((defined($v) ? …))')` — a constant TRUE that
+            // never reads v), so `${v+set}` told the same story for every v.
+            // Lower it as a runtime length test on the VALUE instead.
+            if words.len() == 1 {
+                let w = words[0];
+                let is_flag = matches!(w, IrExpr::Str(s, _) if {
+                    let t = s.trim().trim_matches('"').trim_matches('\'');
+                    t.starts_with('-')
+                });
+                if !is_flag {
+                    let val = match w {
+                        IrExpr::Str(s, _) => {
+                            let t = s.trim().trim_matches('"').trim_matches('\'');
+                            if t.starts_with("${") && t.ends_with('}') {
+                                param_text_to_perl(t).unwrap_or_else(|| render_word(w))
+                            } else {
+                                render_word(w)
+                            }
+                        }
+                        _ => render_word(w),
+                    };
+                    emit_indent(out, indent);
+                    if rc_unread() {
+                        // Evaluate the operand (it may capture) without a
+                        // void-context `ne` warning.
+                        out.push_str(&format!("if (length({val}) ne 0) {{}} \n"));
+                    } else {
+                        out.push_str(&format!(
+                            "$main_exit_code = $CHILD_ERROR = (length({val}) ne 0) ? 0 : 1;\n"
+                        ));
+                    }
+                    return;
+                }
+            }
             for w in &words {
                 match w {
+                    // A word that is EXACTLY a parameter expansion is a VALUE,
+                    // not literal text: `test ${v+set}` must read v's set-ness
+                    // at runtime. Rendering it as a literal quoted the Perl
+                    // expression itself (`length('((defined($v) ? …))')` — a
+                    // constant TRUE that never read v), the same
+                    // compiler-invented answer as the `if (0)` fold.
+                    IrExpr::Str(s, _)
+                        if {
+                            let t = s.trim().trim_matches('"').trim_matches('\'');
+                            t.starts_with("${") && t.ends_with('}')
+                        } =>
+                    {
+                        let t = s.trim().trim_matches('"').trim_matches('\'');
+                        match param_text_to_perl(t) {
+                            Some(perl) => {
+                                let ph = format!("__SH2TESTOPERAND{}__", subs.len());
+                                subs.push((ph.clone(), perl));
+                                parts.push(ph);
+                            }
+                            None => parts.push(render_word(w)),
+                        }
+                    }
                     IrExpr::Str(_, _) => parts.push(render_word(w)),
                     _ => {
                         let ph = format!("__SH2TESTOPERAND{}__", subs.len());
@@ -12595,8 +12823,21 @@ fn collect_read_vars_expr(e: &IrExpr, out: &mut Vec<(String, Sigil)>) {
                     let bang = name.starts_with('!');
                     let name = name.trim_start_matches(['!', '#']).trim_end_matches('*');
                     let (base, index) = split_indexed_var(name);
+                    // `${!name[@]}` reads `name` according to its KIND: a hash
+                    // yields its keys, an array its indices, a scalar its
+                    // set-ness (`0` when set). The declaration must match the
+                    // rendered form (`keys %name` / `0 .. $#name` /
+                    // `(defined $name ? ...)`), otherwise a scalar `name`
+                    // gained a spurious `my %name;` and the store could be
+                    // culled as never-read.
                     let sigil = if bang {
-                        Sigil::Hash
+                        if hash_var(base) {
+                            Sigil::Hash
+                        } else if array_var(base) {
+                            Sigil::Array
+                        } else {
+                            Sigil::Scalar
+                        }
                     } else if let Some(ix) = &index {
                         if ix
                             .chars()
@@ -12952,7 +13193,15 @@ fn collect_vars_from_test_string(s: &str, out: &mut Vec<(String, Sigil)>) {
                 let numeric = sub
                     .chars()
                     .all(|c| c.is_ascii_digit() || c == '@' || c == '*' || c == ' ');
-                sigil = if bang || !numeric {
+                sigil = if bang {
+                    if hash_var(&name) {
+                        Sigil::Hash
+                    } else if array_var(&name) {
+                        Sigil::Array
+                    } else {
+                        Sigil::Scalar
+                    }
+                } else if !numeric {
                     Sigil::Hash
                 } else {
                     Sigil::Array
@@ -13998,6 +14247,14 @@ fn render_test_operand_raw(tok: &str) -> String {
         && ((tok.starts_with('"') && tok.ends_with('"'))
             || (tok.starts_with('\'') && tok.ends_with('\'')));
     let tok = if was_quoted { &tok[1..tok.len() - 1] } else { tok };
+    // `${:PERL}` is an ALREADY-RENDERED operand spliced by
+    // `render_test_words` (a `${v+word}` set test, a compound condition).
+    // Quoting it as text made `test ${v+set}` a `length('<perl source>')` —
+    // a constant TRUE that never reads the variable, so the inline `eval`
+    // lowering printed the same branch whether v was set or unset.
+    if let Some(inner) = tok.strip_prefix("${:(").and_then(|r| r.strip_suffix(")}")) {
+        return format!("({})", inner);
+    }
     // `${…}` parameter expansion inside a test operand.
     if tok.starts_with("${") && tok.ends_with('}') {
         if let Some(p) = param_text_to_perl(tok) {
@@ -15082,7 +15339,7 @@ pub(crate) fn ir_expr_to_perl(expr: &IrExpr) -> String {
                     // writes go through `perl_lhs_for`.
                     format!("($ENV{{{}}} // '')", name)
                 } else {
-                    format!("${}", name)
+                    var_read(name)
                 }
             }
             Sigil::Array => format!("@{}", name),
@@ -17050,7 +17307,10 @@ fn collect_all_subscript_reads(stmts: &[IrStmt], out: &mut std::collections::Has
                 if func == "param" {
                     if let Some(name) = args.get(1).and_then(call_arg_str) {
                         if let Some(base) = name.strip_suffix("[@]").or_else(|| name.strip_suffix("[*]")) {
-                            if !base.is_empty() {
+                            // `${!name[@]}` is the keys/indices/set-ness form:
+                            // it does not make `name` an array (bash keeps
+                            // its original kind), so don't seed ARRAY_VARS.
+                            if !base.is_empty() && !base.starts_with('!') {
                                 out.insert(base.to_string());
                             }
                         }
@@ -17122,7 +17382,7 @@ fn collect_all_subscript_names(t: &str, out: &mut std::collections::HashSet<Stri
                 while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_') {
                     j -= 1;
                 }
-                if j < i {
+                if j < i && !(j > 0 && bytes[j - 1] == b'!') {
                     out.insert(t[j..i].to_string());
                 }
                 i += 3;
@@ -17566,10 +17826,7 @@ pub(crate) fn cmd_str_to_open_perl(cmd: &str) -> String {
     } else {
         format!(
             "no strict 'vars'; no warnings; {}",
-            exports_raw
-                .lines()
-                .map(|l| format!("local {} ", l))
-                .collect::<String>()
+            localize_child_exports(&exports_raw)
         )
     };
     // Route the shell-out through the preamble helper: check_qx strips
@@ -17722,10 +17979,7 @@ pub(crate) fn expr_to_open_perl(cmd_expr: &str, chomp_result: bool) -> String {
     } else {
         format!(
             "no strict 'vars'; no warnings; {}",
-            exports_raw
-                .lines()
-                .map(|l| format!("local {} ", l))
-                .collect::<String>()
+            localize_child_exports(&exports_raw)
         )
     };
     if chomp_result {
@@ -19081,7 +19335,7 @@ mod tests {
         ]);
         // the payload survives, and the guard is `defined` ALONE — a var
         // assigned "" is set, so a `length` conjunct would drop `x` for it.
-        assert_eq!(plus, "(defined($ENV{V}) ? \"x\" : '')");
+        assert_eq!(plus, "(defined($ENV{V}) ? \"x\" : q{})");
         assert!(!plus.contains("length("), "must not be the non-empty test: {plus}");
 
         // `:+` is the OTHER predicate — set AND non-empty.
@@ -19092,7 +19346,7 @@ mod tests {
         ]);
         assert_eq!(
             colon_plus,
-            "((defined($ENV{V}) && length($ENV{V})) ? \"x\" : '')"
+            "((defined($ENV{V}) && length($ENV{V})) ? \"x\" : q{})"
         );
         assert_ne!(plus, colon_plus, "`+` and `:+` must stay distinct");
     }
@@ -19200,8 +19454,11 @@ mod tests {
         // `open my $fh, '<', …` cat emulation; the propagation contract
         // it guarded — the live local reaching every consumer — is
         // unchanged.)
+        // The live local is published only when it is SET: an absent name
+        // must stay absent in the child (`unset` == undef), so the publish
+        // is the guarded assign-or-delete form, never a bare assignment.
         assert!(
-            perl.contains("$ENV{tmpf} = $tmpf;"),
+            perl.contains("if (defined $tmpf) { $ENV{'tmpf'} = $tmpf; } else { delete $ENV{'tmpf'}; }"),
             "emulated read exports the live local: {perl}"
         );
         assert!(
@@ -19254,7 +19511,7 @@ mod tests {
         let prog = crate::shir_json_in::shir_json_to_ir(src).expect("contains A1 ingress");
         let perl = shir_to_perl(&prog);
         assert!(
-            perl.contains("(index($s, \"world\") >= 0)"),
+            perl.contains("(index(($s // ''), \"world\") >= 0)"),
             "contains renders index(): {perl}"
         );
         assert!(
@@ -19632,7 +19889,7 @@ mod tests {
         // as TEXT (bash's unset variable is the empty string), and the
         // coercion is what stops the undef warning bash never prints.
         assert!(
-            perl.contains("(__sh_str($s) =~ '^h')"),
+            perl.contains("(__sh_str(($s // '')) =~ '^h')"),
             "=~ renders a regex match on the textual operand: {perl}"
         );
         assert!(

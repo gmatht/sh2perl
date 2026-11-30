@@ -614,7 +614,9 @@ fn call_reads_var(func: &str, args: &[IrExpr], var: &str) -> bool {
     }
     if func == "param" {
         if let Some(IrExpr::Str(n, _)) = args.get(1) {
-            return n == var;
+            let clean = n.trim_start_matches(['!', '#']);
+            let base = clean.split(['[', '*']).next().unwrap_or(clean).trim();
+            return base == var;
         }
     }
     if matches!(func, "arith" | "test" | "caseMatch") {
@@ -637,7 +639,9 @@ fn call_read_set(func: &str, args: &[IrExpr], out: &mut HashSet<String>) {
     }
     if func == "param" {
         if let Some(IrExpr::Str(n, _)) = args.get(1) {
-            out.insert(n.clone());
+            let clean = n.trim_start_matches(['!', '#']);
+            let base = clean.split(['[', '*']).next().unwrap_or(clean).trim();
+            out.insert(base.to_string());
         }
     }
     if matches!(func, "arith" | "test" | "caseMatch") {

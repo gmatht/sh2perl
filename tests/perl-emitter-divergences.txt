@@ -378,6 +378,8 @@ examples/rmdir-standalone.sh	output-idiom	render-eq+bash-eq	2
 examples/samefile-operator.sh	output-idiom	render-eq+bash-eq	2
 examples/sed-backtick.sh	output-idiom,runtime-seam	render-eq+bash-eq	2
 examples/sed-redirect-to-qx.sh	output-idiom	render-eq+bash-eq	2
+examples/set-unset-boundary.sh	output-idiom	render-eq+bash-eq	10
+examples/set-unset-eval-boundary.sh	output-idiom	render-eq+bash-eq	16
 examples/shopt-quiet-flag.sh	output-idiom	render-eq+bash-eq	2
 examples/single-quote-escape.sh	output-idiom	render-eq+bash-eq	2
 examples/sqs-overlap-multiline-awk.sh	output-idiom,runtime-seam	render-eq+bash-eq	2

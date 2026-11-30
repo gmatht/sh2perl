@@ -2899,13 +2899,20 @@ fn parse_variable_expansion_inner(lexer: &mut Lexer) -> Result<Word, ParserError
                 }
             } else if let Some(plus_pos) = braced_content.find('+') {
                 // ${var+alt} or ${var+alt_value} - use alt if var is SET
+                // (including set-to-empty). The unquoted path used to map
+                // this to DefaultValue, i.e. read `${v+}` as `${v:-}` and
+                // substitute the VARIABLE; the quoted path already used
+                // UseAlternative.
                 if plus_pos > 0 {
                     let var_name = &braced_content[..plus_pos];
                     let alt_val = &braced_content[plus_pos + 1..];
                     Ok(Word::ParameterExpansion(
                         ParameterExpansion {
                             variable: var_name.to_string(),
-                            operator: ParameterExpansionOperator::DefaultValue(alt_val.to_string()),
+                            operator: ParameterExpansionOperator::UseAlternative(
+                                alt_val.to_string(),
+                                false,
+                            ),
                             is_mutable: true,
                         },
                         None,
@@ -3567,7 +3574,12 @@ fn unescape_value_operand(s: &str, in_dqs: bool) -> String {
 fn unescape_expansion_operands(pe: &mut crate::ast::ParameterExpansion, in_dqs: bool) {
     use crate::ast::ParameterExpansionOperator as Op;
     match &mut pe.operator {
-        Op::DefaultValue(v) | Op::AssignDefault(v) | Op::ErrorIfUnset(v) => {
+        Op::DefaultValue(v)
+        | Op::DefaultValueNonEmpty(v)
+        | Op::AssignDefault(v)
+        | Op::AssignDefaultNonEmpty(v)
+        | Op::UseAlternative(v, _)
+        | Op::ErrorIfUnset(v) => {
             *v = unescape_value_operand(v, in_dqs);
         }
         _ => {}
@@ -4383,10 +4395,10 @@ fn split_colon_operator(content: &str) -> Option<(&str, &'static str, &str)> {
 /// A1 unable to distinguish `${x:+y}` from `${x:-y}` in every backend.
 fn colon_operator_expansion(var: &str, op: &str, operand: &str) -> ParameterExpansion {
     let operator = match op {
-        ":=" => ParameterExpansionOperator::AssignDefault(operand.to_string()),
+        ":=" => ParameterExpansionOperator::AssignDefaultNonEmpty(operand.to_string()),
         ":+" => ParameterExpansionOperator::UseAlternative(operand.to_string(), true),
         ":?" => ParameterExpansionOperator::ErrorIfUnset(operand.to_string()),
-        _ => ParameterExpansionOperator::DefaultValue(operand.to_string()),
+        _ => ParameterExpansionOperator::DefaultValueNonEmpty(operand.to_string()),
     };
     ParameterExpansion {
         variable: var.to_string(),
@@ -4930,6 +4942,27 @@ fn parse_parameter_expansion_content_inner(
             Ok(ParameterExpansion {
                 variable: parts[0].to_string(),
                 operator: ParameterExpansionOperator::AssignDefault(parts[1].to_string()),
+                is_mutable: true,
+            })
+        } else {
+            Ok(ParameterExpansion {
+                variable: content.to_string(),
+                operator: ParameterExpansionOperator::None,
+                is_mutable: true,
+            })
+        }
+    } else if let Some(eq_pos) = content.find('=') {
+        // `${var=default}` — assign the default only when var is UNSET.
+        // The QUOTED path was missing this branch entirely, so the whole
+        // `v=default` text became the variable NAME and the renderer
+        // emitted the shell syntax verbatim (`(${v=VD})`, a Perl compile
+        // error). `${var:=default}` is the colon twin, handled above.
+        if eq_pos > 0 {
+            let var_name = &content[..eq_pos];
+            let default_val = &content[eq_pos + 1..];
+            Ok(ParameterExpansion {
+                variable: var_name.to_string(),
+                operator: ParameterExpansionOperator::AssignDefault(default_val.to_string()),
                 is_mutable: true,
             })
         } else {
@@ -6095,7 +6128,7 @@ mod backslash_operand_tests {
     #[test]
     fn a_default_value_follows_the_quoting_context() {
         let dqs = |body: &str| match params(body).operator {
-            Op::DefaultValue(v) => v,
+            Op::DefaultValueNonEmpty(v) => v,
             other => panic!("expected a :- default, got {other:?}"),
         };
         assert_eq!(dqs(r"u:-\c"), r"\c", "double-quoted `\\c` keeps it");
@@ -6109,7 +6142,7 @@ mod backslash_operand_tests {
             .expect("parses")
         {
             crate::ast::Word::ParameterExpansion(pe, _) => match pe.operator {
-                Op::DefaultValue(v) => v,
+                Op::DefaultValueNonEmpty(v) => v,
                 other => panic!("expected a :- default, got {other:?}"),
             },
             other => panic!("expected a parameter expansion, got {other:?}"),
@@ -6176,7 +6209,7 @@ mod backslash_operand_tests {
         assert_eq!(parts.len(), 1, "{parts:?}");
         match &parts[0] {
             StringPart::ParameterExpansion(pe) => match &pe.operator {
-                Op::DefaultValue(v) => assert_eq!(v, "x"),
+                Op::DefaultValueNonEmpty(v) => assert_eq!(v, "x"),
                 other => panic!("expected a :- default, got {other:?}"),
             },
             other => panic!("expected a parameter expansion, got {other:?}"),
@@ -6220,10 +6253,11 @@ mod colon_operator_tests {
             }
             other => panic!("expected UseAlternative, got {other:?}"),
         }
-        // The plain `:-` must stay DefaultValue (the control).
+        // `:-` is the NON-EMPTY twin of the bare `-` (DefaultValue): a
+        // set-but-empty x takes the default, so the two stay distinct.
         match params("x:-y").operator {
-            Op::DefaultValue(v) => assert_eq!(v, "y"),
-            other => panic!("expected DefaultValue, got {other:?}"),
+            Op::DefaultValueNonEmpty(v) => assert_eq!(v, "y"),
+            other => panic!("expected DefaultValueNonEmpty, got {other:?}"),
         }
     }
 
@@ -6282,8 +6316,8 @@ mod colon_operator_tests {
             other => panic!("expected a slice, got {other:?}"),
         }
         match params("v:-d").operator {
-            Op::DefaultValue(d) => assert_eq!(d, "d"),
-            other => panic!("expected DefaultValue, got {other:?}"),
+            Op::DefaultValueNonEmpty(d) => assert_eq!(d, "d"),
+            other => panic!("expected DefaultValueNonEmpty, got {other:?}"),
         }
         match params("v:+a").operator {
             Op::UseAlternative(w, true) => assert_eq!(w, "a"),
@@ -6317,8 +6351,8 @@ mod colon_operator_tests {
         // A genuine `:-` whose default contains a colon still splits at the
         // FIRST colon only.
         match params("x:-a:b").operator {
-            Op::DefaultValue(v) => assert_eq!(v, "a:b"),
-            other => panic!("expected DefaultValue, got {other:?}"),
+            Op::DefaultValueNonEmpty(v) => assert_eq!(v, "a:b"),
+            other => panic!("expected DefaultValueNonEmpty, got {other:?}"),
         }
     }
 

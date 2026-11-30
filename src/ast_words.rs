@@ -32,9 +32,15 @@ impl std::fmt::Display for ParameterExpansion {
                 write!(f, "${{{0}//{1}/{2}}}", self.variable, pattern, replacement)
             }
             ParameterExpansionOperator::DefaultValue(default) => {
+                write!(f, "${{{0}-{1}}}", self.variable, default)
+            }
+            ParameterExpansionOperator::DefaultValueNonEmpty(default) => {
                 write!(f, "${{{0}:-{1}}}", self.variable, default)
             }
             ParameterExpansionOperator::AssignDefault(default) => {
+                write!(f, "${{{0}={1}}}", self.variable, default)
+            }
+            ParameterExpansionOperator::AssignDefaultNonEmpty(default) => {
                 write!(f, "${{{0}:={1}}}", self.variable, default)
             }
             ParameterExpansionOperator::ErrorIfUnset(error) => {
@@ -93,10 +99,15 @@ pub enum ParameterExpansionOperator {
     SubstituteFirst(String, String), // /pattern/replacement (first match)
     SubstituteAll(String, String),  // //pattern/replacement
 
-    // Default values
-    DefaultValue(String),  // :-default
-    AssignDefault(String), // :=default
-    ErrorIfUnset(String),  // :?error / ?error
+    // Default values. The bare and colon forms are DISTINCT: `${v-d}`
+    // substitutes d only when v is UNSET, `${v:-d}` also when v is set to
+    // the empty string. The parser used to map both to `DefaultValue`, so
+    // a set-but-empty v took the default in every backend.
+    DefaultValue(String),         // -default
+    DefaultValueNonEmpty(String), // :-default
+    AssignDefault(String),         // =default
+    AssignDefaultNonEmpty(String), // :=default
+    ErrorIfUnset(String),          // :?error / ?error
 
     // The "is it set" test, whose result is a WORD rather than the
     // variable's value: `${v+w}` substitutes `w` when `v` is SET, and
@@ -341,9 +352,15 @@ impl std::fmt::Display for Word {
                                 ))
                             }
                             ParameterExpansionOperator::DefaultValue(default) => {
+                                result.push_str(&format!("${{{}}}-{}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::DefaultValueNonEmpty(default) => {
                                 result.push_str(&format!("${{{}}}:-{}", pe.variable, default))
                             }
                             ParameterExpansionOperator::AssignDefault(default) => {
+                                result.push_str(&format!("${{{}}}={}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::AssignDefaultNonEmpty(default) => {
                                 result.push_str(&format!("${{{}}}:={}", pe.variable, default))
                             }
                             ParameterExpansionOperator::ErrorIfUnset(error) => {
@@ -552,9 +569,15 @@ impl Word {
                     format!("${{{}}}//{}/{}", pe.variable, pattern, replacement)
                 }
                 ParameterExpansionOperator::DefaultValue(default) => {
+                    format!("${{{}}}-{}", pe.variable, default)
+                }
+                ParameterExpansionOperator::DefaultValueNonEmpty(default) => {
                     format!("${{{}}}:-{}", pe.variable, default)
                 }
                 ParameterExpansionOperator::AssignDefault(default) => {
+                    format!("${{{}}}={}", pe.variable, default)
+                }
+                ParameterExpansionOperator::AssignDefaultNonEmpty(default) => {
                     format!("${{{}}}:={}", pe.variable, default)
                 }
                 ParameterExpansionOperator::ErrorIfUnset(error) => {
@@ -687,9 +710,15 @@ impl Word {
                                 ))
                             }
                             ParameterExpansionOperator::DefaultValue(default) => {
+                                result.push_str(&format!("${{{}}}-{}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::DefaultValueNonEmpty(default) => {
                                 result.push_str(&format!("${{{}}}:-{}", pe.variable, default))
                             }
                             ParameterExpansionOperator::AssignDefault(default) => {
+                                result.push_str(&format!("${{{}}}={}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::AssignDefaultNonEmpty(default) => {
                                 result.push_str(&format!("${{{}}}:={}", pe.variable, default))
                             }
                             ParameterExpansionOperator::ErrorIfUnset(error) => {

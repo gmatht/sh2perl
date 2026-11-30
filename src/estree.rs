@@ -5101,6 +5101,30 @@ pub(crate) fn normalize_functions(mut prog: Program) -> Program {
                             }
                         }
                     }
+                    // `sh2.vars.X ?? ""` (and its `String(...)` /
+                    // `Number(...)` wrappers, rewritten through their inner
+                    // argument) — the shape a declared local's OTHER reads
+                    // take: `.is_empty()`, `format!` captures, index and
+                    // template reads. Without it a name the pass has made
+                    // binding-backed is written through the binding (`push`,
+                    // `assign_stmt`) but read through the store, so every
+                    // such read sees stale data. General: keyed only on
+                    // "declared local", like the bare member rule above.
+                    if let Expr::LogicalExpression { operator, left, right, .. } = n {
+                        if operator == "??"
+                            && is_sh2_vars(left)
+                            && matches!(&**right, Expr::Literal { value, .. } if value == "")
+                        {
+                            if let Expr::MemberExpression { property, .. } = &**left {
+                                if let Expr::Identifier { name } = &**property {
+                                    if locals.contains(name) {
+                                        *n = Expr::Identifier { name: name.clone() };
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // sh2.vars.X ?? (process.env.X ?? "") → X
                     if let Expr::LogicalExpression { operator, left, right, .. } = n {
                         if operator == "??" && is_sh2_vars(left) {

@@ -20552,8 +20552,10 @@ fn param_ir(pe: &ParameterExpansion) -> IrExpr {
         ParameterExpansionOperator::RemoveShortestSuffix(p) => ("%".into(), vec![st(p)]),
         ParameterExpansionOperator::SubstituteFirst(p, r) => ("/".into(), vec![st(p), st(r)]),
         ParameterExpansionOperator::SubstituteAll(p, r) => ("//".into(), vec![st(p), st(r)]),
-        ParameterExpansionOperator::DefaultValue(d) => (":-".into(), vec![st(d)]),
-        ParameterExpansionOperator::AssignDefault(d) => (":=".into(), vec![st(d)]),
+        ParameterExpansionOperator::DefaultValue(d) => ("-".into(), vec![st(d)]),
+        ParameterExpansionOperator::DefaultValueNonEmpty(d) => (":-".into(), vec![st(d)]),
+        ParameterExpansionOperator::AssignDefault(d) => ("=".into(), vec![st(d)]),
+        ParameterExpansionOperator::AssignDefaultNonEmpty(d) => (":=".into(), vec![st(d)]),
         ParameterExpansionOperator::ErrorIfUnset(e) => (":?".into(), vec![st(e)]),
         ParameterExpansionOperator::UseAlternative(w, need_nonempty) => (
             if *need_nonempty { ":+" } else { "+" }.into(),
@@ -68685,8 +68687,15 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = ast_to_ir(&cmds);
         let perl = crate::ir::shir_to_perl(&prog);
+        // The undef must be DIRECT (`undef $maybe`): `undef ${'maybe'}` is
+        // a symbolic reference to the package slot and cannot clear the
+        // `my $maybe` this renderer declares, so the name stayed set in the
+        // shell and was still exported to children.
         assert!(
-            perl.contains("no strict 'refs'") && !perl.contains("system('bash'"),
+            perl.contains("undef $maybe;")
+                && perl.contains("delete $ENV{maybe}")
+                && !perl.contains("undef ${'maybe'}")
+                && !perl.contains("system('bash'"),
             "unset should be a native undef, not a shell-out: {perl}"
         );
     }

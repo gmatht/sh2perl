@@ -86,6 +86,9 @@ const EXAMPLES: &[&str] = &[
     "021_ansi_quoting_escape",
     "unclosed-param-expansion",
     "native_capture",
+    "set-unset-boundary",
+    "set-unset-eval-boundary",
+    "indirect-expansion",
 ];
 
 fn corpus() -> Vec<Entry> {

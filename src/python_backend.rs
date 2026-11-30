@@ -65,6 +65,12 @@ pub struct Render {
     /// user-defined function names (so `exec("f")` renders as a python
     /// function call `f(...)` rather than `__sh_exec(["f"])`)
     fn_names: std::collections::HashSet<String>,
+    /// Functions the echo-return lift rewrote into native value returns
+    /// (`return <text>`, and no stdout of their own). This is the
+    /// printed-bytes/returned-value CHANNEL: for a callee listed here a
+    /// `fnValue` call needs no stdout sink at all — its return value IS
+    /// the bytes bash printed at that call site.
+    value_fns: HashSet<String>,
     /// needs `import fnmatch` (case-statement glob patterns)
     need_fnmatch: bool,
     /// needs `__sh_glob_match` — bash anchored glob compare that reads
@@ -89,8 +95,6 @@ pub struct Render {
     need_aslice: bool,
     /// a function call in condition position is its STATUS (`__sh_ok_status`).
     need_ok_status: bool,
-    /// a statement-level `fnValue` call (`__sh_fn_stmt`).
-    need_fn_stmt: bool,
     /// `${!a[@]}` dict keys / array indices (`__sh_keys`).
     need_keys: bool,
     /// `${a[*]}` joined with IFS's first character (`__sh_ifs_join`).
@@ -118,6 +122,12 @@ pub struct Render {
     /// `__sh_cap_fd`: capture a command's stdout with an optional stderr
     /// file (`$( "${cmd[@]}" 2>err )`, realpath-cmdsub).
     need_cap_fd: bool,
+    /// `$(cmd < file)`: run the argv with the file as fd 0 (`__sh_cap_file`).
+    need_cap_file: bool,
+    /// a static pipeline's stages chained as real pipes (`__sh_pipe_in`).
+    need_pipe_in: bool,
+    /// `cmd <<'EOF'` with a literal body fed on stdin (`__sh_here`).
+    need_here: bool,
 
     /// `__sh_which`: `command -v` name resolution.
     need_which: bool,
@@ -935,6 +945,13 @@ impl Render {
         ("__sh_ps_run", &["__sh_bash"]),
         ("__sh_arith_dollar", &["__sh_bash"]),
         ("__sh_cap", &[]),
+        // `$(cmd < file)`: one argv + one stdin path, no shell — but it
+        // builds the child env, so it needs `__sh_env`.
+        ("__sh_cap_file", &[]),
+        // static pipeline: real pipes, no shell, but the child env is here
+        ("__sh_pipe_in", &[]),
+        // `cmd <<'EOF'`: the body IS the argv's stdin — no shell needed
+        ("__sh_here", &[]),
         ("__sh_declare_parse", &[]),
         ("__sh_source", &["__sh_declare_parse"]),
         ("__sh_eval", &["__sh_declare_parse"]),
@@ -1151,6 +1168,11 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     }
     let mut r = Render::default();
     r.var_types = prog.var_types.iter().cloned().collect();
+    // The echo-return lift's value channel, as the emitted IR shows it: the
+    // functions whose bodies now RETURN their echoes instead of printing
+    // them. Computed before rendering so a `fnValue` call site can tell
+    // "the callee returned these bytes" from "the callee printed them".
+    r.value_fns = value_returning_fns(&prog.stmts);
     r.collect_writes(&prog.stmts);
     r.program(&prog);
     let src = r.out.join("\n");
@@ -1754,38 +1776,11 @@ impl Render {
     /// text into one `bash -c`. Emits the reconstruction; returns false
     /// when the shape is not covered (the caller keeps the old fallback).
     fn pipeline_native_head(&mut self, stages: &[Vec<IrStmt>]) -> Option<()> {
-        let [head, rest @ ..] = stages else {
-            return None;
-        };
-        if rest.is_empty() || head.is_empty() {
-            return None;
-        }
-        let rest_text = self.pipeline_rest_text(rest)?;
-        let n = self.cap_counter;
-        self.cap_counter += 1;
-        let mut scratch = Vec::new();
-        std::mem::swap(&mut self.out, &mut scratch);
-        self.depth += 1;
-        for st in head {
-            self.stmt(st);
-        }
-        self.depth -= 1;
-        std::mem::swap(&mut self.out, &mut scratch);
-        if Self::head_forks(&scratch) {
-            return None;
-        }
-        self.need_subprocess = true;
-        let (env, pos) = (self.bash_env(), self.bash_pos());
-        self.emit("import io as _io, contextlib as _ctl");
-        self.emit(&format!("__sh_cb{n} = _io.StringIO()"));
-        self.emit(&format!("with _ctl.redirect_stdout(__sh_cb{n}):"));
-        self.out.extend(scratch);
-        self.emit(&format!(
-            "__sh_pr = __sh_bash_in({}, {pos}, {env}, __sh_cb{n}.getvalue())",
-            Self::py_str(&rest_text)
-        ));
-        self.emit("sys.stdout.write(__sh_pr.stdout.decode())");
-        self.emit("__sh_rc = __sh_pr.returncode");
+        // LOUD statement pipeline: same run, then its captured stdout is
+        // written in order and its status becomes `$?`.
+        let pv = self.pipeline_native_head_run(stages)?;
+        self.emit(&format!("sys.stdout.write({pv}.stdout.decode())"));
+        self.emit(&format!("__sh_rc = {pv}.returncode"));
         Some(())
     }
 
@@ -1848,11 +1843,92 @@ impl Render {
         self.emit(&format!("__sh_cb{n} = _io.StringIO()"));
         self.emit(&format!("with _ctl.redirect_stdout(__sh_cb{n}):"));
         self.out.extend(scratch);
-        self.emit(&format!(
-            "__sh_pv{n} = __sh_bash_in({}, {pos}, {env}, __sh_cb{n}.getvalue())",
-            Self::py_str(&rest_text)
-        ));
+        let stage_lit = self.pipeline_rest_argvs(rest).map(|a| Self::argv_lists_lit(&a));
+        match stage_lit {
+            // every rest stage is a plain command: chain real pipes, the
+            // head's bytes on stdin — no shell to re-enter
+            Some(lit) => {
+                self.need_pipe_in = true;
+                let _ = (env, pos);
+                self.emit(&format!(
+                    "__sh_pv{n} = __sh_pipe_in(__sh_cb{n}.getvalue(), {lit})"
+                ));
+            }
+            None => self.emit(&format!(
+                "__sh_pv{n} = __sh_bash_in({}, {pos}, {env}, __sh_cb{n}.getvalue())",
+                Self::py_str(&rest_text)
+            )),
+        }
         Some(format!("__sh_pv{n}"))
+    }
+
+    /// The rest stages as ARGV lists when each one is a plain command
+    /// (`grep -v pat | cut -d: -f1 | sort | head -5`). A static pipeline
+    /// needs no shell: `__sh_pipe_in` chains real pipes instead of handing
+    /// the whole line to `bash -c`. None when a stage carries redirects or
+    /// is not a single command — those keep the shell-text path.
+    fn pipeline_rest_argvs(&mut self, rest: &[Vec<IrStmt>]) -> Option<Vec<Vec<String>>> {
+        // an empty stage list is not a pipeline (`__sh_pipe_in(text, [])`
+        // would spawn nothing and report success)
+        if rest.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for stage in rest {
+            let [IrStmt::Expr(IrExpr::Call { func, args })] = stage.as_slice() else {
+                return None;
+            };
+            if func != "exec" && func != "builtin" {
+                return None;
+            }
+            let argv = self.build_argv(args);
+            if argv.is_empty() {
+                return None;
+            }
+            out.push(argv);
+        }
+        Some(out)
+    }
+
+    /// Is the pipeline's HEAD a shell builtin (whose pipeline behaviour the
+    /// shell itself supplies: `echo -e` escape handling, `printf` formats,
+    /// `read`'s line splitting)? Those are never exec'd as programs — the
+    /// native-head path renders them, or bash keeps the line.
+    ///
+    /// The table is the ONE measured `compgen -A builtin` list
+    /// (`type_query::is_bash_builtin`, drift-tested against the running
+    /// bash) plus `[[`, a reserved word rather than a builtin. The local
+    /// copy this replaced had drifted: `pwd`, `readonly`, `shopt`,
+    /// `builtin` and `exec` were missing, so those heads were exec'd as
+    /// programs (there is no `builtin` binary at all).
+    fn pipeline_head_is_builtin(stages: &[Vec<IrStmt>]) -> bool {
+        let Some([IrStmt::Expr(IrExpr::Call { func, args })]) =
+            stages.first().map(|s| s.as_slice())
+        else {
+            return false;
+        };
+        if func != "exec" && func != "builtin" {
+            return true;
+        }
+        match args.first() {
+            Some(IrExpr::Str(c, _)) => {
+                c == "[[" || crate::transforms::type_query::is_bash_builtin(c)
+            }
+            // a dynamic command word cannot be exec'd natively either
+            _ => true,
+        }
+    }
+
+    /// `[["grep", "-v", "x"], ["wc", "-l"]]` — a python list-of-lists of
+    /// already-rendered argv words.
+    fn argv_lists_lit(v: &[Vec<String>]) -> String {
+        format!(
+            "[{}]",
+            v.iter()
+                .map(|a| format!("[{}]", a.join(", ")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     }
 
     /// `${a[@]}` / `${a[*]}` / `arrayItems(a)` spliced into a python list
@@ -2379,6 +2455,74 @@ impl Render {
                 if let IrExpr::Arrow(body) = expr {
                     if let Some(v) = self.buffered_body_value(body) {
                         return v;
+                    }
+                }
+                // `$(cmd < file)` as an `IrStmt::Redirect` body (the
+                // statement dialect — `[[ $(wc -l < f) == 3 ]]` arrives
+                // this way): the argv IS the command, so no shell is needed
+                // to wire one stdin pipe.
+                if let IrExpr::Arrow(body) = expr {
+                    if let [IrStmt::Redirect { inner, redirects }] = body.as_slice() {
+                        if redirects.len() == 1 {
+                            let r = &redirects[0];
+                            // `$(cat <<'EOF' … EOF)`: the value is the body
+                            // itself (bash strips the trailing newlines) —
+                            // no process, no shell.
+                            if r.fd == Some(0)
+                                && (r.mode == "heredoc" || r.mode == "heredoc-tabs")
+                            {
+                                if let Some(content) = Self::redirect_target_lit(&r.target) {
+                                    let is_cat = matches!(inner.as_slice(),
+                                        [IrStmt::Expr(IrExpr::Call { func, args })]
+                                            if matches!(func.as_str(), "exec" | "builtin")
+                                                && matches!(args.as_slice(),
+                                                    [IrExpr::Str(c, _)] if c == "cat"));
+                                    if is_cat {
+                                        return Self::py_str(content.trim_end_matches('\n'));
+                                    }
+                                }
+                            }
+                            if r.fd.unwrap_or(0) == 0 && r.mode == "r" {
+                                if let Some(path) = Self::redirect_target_lit(&r.target) {
+                                    if let [IrStmt::Expr(IrExpr::Call {
+                                        func,
+                                        args: eargs,
+                                    })] = inner.as_slice()
+                                    {
+                                        if matches!(func.as_str(), "exec" | "builtin")
+                                            && matches!(eargs.first(), Some(IrExpr::Str(..)))
+                                        {
+                                            let argv = self.build_argv(eargs);
+                                            self.need_cap_file = true;
+                                            self.need_subprocess = true;
+                                            return format!(
+                                                "__sh_cap_file([{}], {})",
+                                                argv.join(", "),
+                                                Self::py_str(&path)
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // `$(cmd && cmd)` / `$(cmd || cmd)` where every leaf is an
+                // EXTERNAL command: nothing needs shell TEXT — the operands'
+                // own lowerings already carry the `&&`/`||` status chaining —
+                // and __sh_fork_capture gives the run its own fd 1, which the
+                // redirect_stdout buffer cannot (a child writes to the fd, not
+                // to sys.stdout). `cp a b && echo "Copy successful"` lived in
+                // a backtick capture in 000__03/000__04e.
+                if let IrExpr::Arrow(body) = expr {
+                    if let [IrStmt::Expr(e @ IrExpr::BinOp { op, .. })] = body.as_slice() {
+                        if matches!(op, crate::ir::BinOpKind::And | crate::ir::BinOpKind::Or)
+                            && Self::chain_is_exec(e)
+                        {
+                            if let Some(v) = self.subcap_source_value(body) {
+                                return v;
+                            }
+                        }
                     }
                 }
                 // last resort: the body's shell text through one `bash -c`
@@ -3626,23 +3770,7 @@ impl Render {
                             // interprets backslash escapes, -E disables
                             // them (the default).
                             let mut rest = &items[..];
-                            let mut no_nl = false;
-                            let mut esc = false;
-                            while let Some(IrExpr::Str(s, _)) = rest.first() {
-                                if s == "-n" {
-                                    no_nl = true;
-                                } else if s == "-e" {
-                                    esc = true;
-                                } else if s == "-E" {
-                                    esc = false;
-                                } else if s == "-en" || s == "-ne" {
-                                    no_nl = true;
-                                    esc = true;
-                                } else {
-                                    break;
-                                }
-                                rest = &rest[1..];
-                            }
+                            let (esc, no_nl, rest) = Self::echo_flags(rest);
                             let rendered: Vec<String> = rest
                                 .iter()
                                 .map(|i| match i {
@@ -3666,26 +3794,31 @@ impl Render {
                             if esc {
                                 // backslash-escape interpretation through
                                 // a tiny runtime helper (unicode_escape
-                                // would mangle non-ASCII bytes).
+                                // would mangle non-ASCII bytes). The words
+                                // are joined FIRST: bash interprets per
+                                // word, but only `\c` differs, and it stops
+                                // the joined text at the same place. The
+                                // helper owns the trailing newline, because
+                                // `\c` suppresses it too.
                                 self.need_echo_e = true;
                                 let parts: Vec<String> = rendered
                                     .iter()
                                     .map(|r| match r.strip_prefix('*') {
-                                        // spliced word list: join first,
-                                        // then interpret escapes over the
-                                        // joined text (same per-word result)
-                                        Some(e) => format!("__sh_echo_e(\" \".join({e}))"),
-                                        None => format!("__sh_echo_e({r})"),
+                                        // spliced word list: join it first
+                                        Some(e) => format!("\" \".join({e})"),
+                                        None => r.clone(),
                                     })
                                     .collect();
-                                if no_nl {
-                                    self.need_sys = true;
-                                    return format!(
-                                        "sys.stdout.write({})",
-                                        parts.join(" + \" \" + ")
-                                    );
-                                }
-                                return format!("print({})", parts.join(", "));
+                                self.need_sys = true;
+                                let text = if parts.is_empty() {
+                                    "\"\"".to_string()
+                                } else {
+                                    format!("\" \".join([{}])", parts.join(", "))
+                                };
+                                return format!(
+                                    "sys.stdout.write(__sh_echo_e({text}, {}))",
+                                    if no_nl { "False" } else { "True" }
+                                );
                             }
                             if rendered.is_empty() {
                                 if no_nl {
@@ -4396,6 +4529,33 @@ impl Render {
                         }
                         _ => {}
                     }
+                    // A DYNAMIC name the frontend could not lift into an
+                    // `Index` node: a parameter expansion whose NAME carries
+                    // the subscript text — `${array[${index}]}`,
+                    // `${args[i+1]}`. bash reads that ELEMENT; the store has
+                    // no entry under the literal text, so the read returned
+                    // "" for every such access (a silent wrong answer: 063_09
+                    // read `true` instead of the option's value). Lower it to
+                    // a real element read.
+                    if let Some((base, sub)) = Self::split_dynamic_subscript(name) {
+                        if Self::is_plain_name(&base) {
+                            let container = if self.var_types.contains_key(&base)
+                                || self.written.contains(&base)
+                            {
+                                self.py_ident(&base)
+                            } else if self.store_written.contains(&base) {
+                                self.sh2_calls.insert("getVar".into());
+                                format!("sh2_getVar({})", Self::py_str(&base))
+                            } else {
+                                // an unset in-script array has no elements:
+                                // bash reads "" for any subscript
+                                return "\"\"".into();
+                            };
+                            let key = self.element_key(&base, &sub);
+                            self.need_elem = true;
+                            return format!("__sh_elem({container}, {key})");
+                        }
+                    }
                     // store residency wins: a name written via setVar
                     // anywhere reads back through the store — consistent
                     // with the write side (the C frontend's outparam
@@ -4988,62 +5148,7 @@ impl Render {
                                         "\" \".join(str(_k) for _k in ({vb}.keys() if isinstance({vb}, dict) else range(len({vb}))))"
                                     );
                                 }
-                                let k = if let Some(v) = sub.strip_prefix('$') {
-                                    // `${m[$k]}` — the key is a variable.
-                                    // (A "0 when not in `written`" guess broke
-                                    // associative reads: LOOP variables are
-                                    // never in `written`, so `for k in …; do
-                                    // ${m[$k]}` lost every value.) The name
-                                    // can also be UNBOUND (`${words[$c]}` at
-                                    // top level raised NameError), so ask the
-                                    // running scope: a local (`dir()`) or a
-                                    // module global counts, anything else is
-                                    // bash's unset-arithmetic 0.
-                                    // NOT numerified: an associative key is
-                                    // text, and `__sh_atoi("name")` is 0
-                                    // (029_arrays_associative lost every
-                                    // value). `__sh_elem` handles a numeric
-                                    // index.
-                                    format!(
-                                        "({n} if ({q} in dir() or {q} in globals()) else 0)",
-                                        n = self.py_ident(v),
-                                        q = Self::py_str(v)
-                                    )
-                                } else if self.assoc.contains(base) {
-                                    // an associative key is always a string
-                                    Self::py_str(sub)
-                                } else if !sub.is_empty()
-                                    && sub.chars().all(|c| c.is_ascii_digit())
-                                {
-                                    sub.to_string()
-                                } else if !sub.is_empty()
-                                    && sub
-                                        .chars()
-                                        .all(|c| c.is_alphanumeric() || c == '_')
-                                    && !sub.starts_with(|c: char| c.is_ascii_digit())
-                                {
-                                    // `${a[i]}` — an indexed subscript is an
-                                    // arithmetic variable name. An unwritten
-                                    // one is UNSET in bash, so it must not
-                                    // become a bare python name: bash reads
-                                    // it as 0 (parse-redirect-in-case-pattern
-                                    // never assigns `counter`, and the bare
-                                    // name raised NameError).
-                                    // `written` is a STATIC guess and can
-                                    // name a variable this scope never bound
-                                    // (`${words[$counter]}` at top level read
-                                    // a bare `counter` and raised NameError).
-                                    // `dir()` asks the running scope instead:
-                                    // the binding if there is one, else 0.
-                                    self.need_atoi = true;
-                                    format!(
-                                        "(__sh_atoi({n}) if ({q} in dir() or {q} in globals()) else 0)",
-                                        n = self.py_ident(sub),
-                                        q = Self::py_str(sub)
-                                    )
-                                } else {
-                                    Self::py_str(sub)
-                                };
+                                let k = self.element_key(base, sub);
                                 self.need_elem = true;
                                 return format!("__sh_elem({b}, {k})");
                             }
@@ -5292,21 +5397,49 @@ impl Render {
                 }
                 self.sh2_stub("line", args, "line")
             }
-            // `fnValue(name, [args])` — a function call whose VALUE the
-            // frontend models as its captured stdout (a body ending in
-            // `echo` lowers to `return <text>`). At STATEMENT position bash
-            // prints those echoes; the runtime helper returns them, so the
-            // statement driver prints a non-empty result.
+            // `fnValue(name, [args])` — the echo-return lift's value
+            // channel (CROSS_BACKEND_RUNTIME.md §8.3). The lift rewrites a
+            // pure "echo a value and return" body so every `echo <v>`
+            // becomes `return <v>`, which makes the call site ambiguous
+            // unless the two byte channels are told apart: what the callee
+            // WROTE to stdout, and what it RETURNED. `value_fns` is that
+            // channel — a callee on it writes no stdout at all, so its
+            // return value IS the bytes bash printed here (`echo <v>` at
+            // the call site, or a `$(…)` capture). Render the direct call
+            // and let the surrounding statement/assignment print or store
+            // the value: `print(f(x))`, `y = f(x)`.
+            //
+            // A callee OUTSIDE the set is print-style (a runtime polyfill,
+            // or another frontend's native value call): its bytes went out
+            // through its own stdout, so the sink-capturing `sh2_fnValue`
+            // stays the only faithful reading.
             "fnValue" => {
-                // Statement-level call whose VALUE the frontend models as the
-                // callee's captured stdout. Driving the call through the
-                // runtime helper and printing a non-empty result makes
-                // 063_09 match, but it prints an EXTRA line in 13 corpus
-                // examples whose function body already printed its echoes
-                // (002_control_flow, mul_xy, the pattern-matching family) —
-                // their statement-level `fnValue` must stay silent, so the
-                // stub's shape is kept. See the note in the turn report.
-                self.sh2_stub("fnValue", args, "fnValue")
+                if let Some(IrExpr::Str(name, _)) = args.first() {
+                    if self.value_fns.contains(name) {
+                        let f = self.py_ident(name);
+                        // The call's argv: positional words when they are
+                        // plain, and the spread the runtime helper performs
+                        // when a word SPLICES an array (`${a[@]}`). No stdout
+                        // sink either way — the callee writes none.
+                        let argv = match args.get(1) {
+                            Some(IrExpr::Array(items)) => {
+                                let mut rendered = Vec::with_capacity(items.len());
+                                for a in items {
+                                    rendered.push(self.expr(a));
+                                }
+                                if rendered.iter().any(|e| e.trim_start().starts_with('*')) {
+                                    format!("*(list([{}]))", rendered.join(", "))
+                                } else {
+                                    rendered.join(", ")
+                                }
+                            }
+                            Some(a) => format!("*(list({}))", self.expr(a)),
+                            None => String::new(),
+                        };
+                        return format!("{f}({argv})");
+                    }
+                }
+                self.sh2_call("fnValue", args)
             }
             "test" => {
                 if let Some(IrExpr::Str(s, _)) = args.first() {
@@ -5532,17 +5665,85 @@ impl Render {
             Some(IrExpr::Array(items)) => items,
             _ => return None,
         };
-        // skip a literal -n/-e flag head (echo's own flags, not data)
-        let eitems: &[IrExpr] = match eitems.first() {
-            Some(IrExpr::Str(s, _)) if s == "-n" || s == "-e" || s == "-E" => &eitems[1..],
-            _ => eitems,
-        };
+        // `-e` interprets backslash escapes (`echo -e "a\nb" | grep` fed
+        // grep the literal text `a\\nb`, so the whole line matched once) and
+        // `-n` drops the trailing newline.
+        let (esc, no_nl, eitems) = Self::echo_flags(eitems);
         let rest_text = self.pipeline_rest_text(rest)?;
-        let vals: Vec<String> = eitems
-            .iter()
-            .map(|i| format!("str({})", self.expr(i)))
-            .collect();
-        Some((format!("({} + chr(10))", vals.join(" + \" \" + ")), rest_text))
+        let mut vals: Vec<String> = Vec::new();
+        for i in eitems {
+            // a GLOB word stands for several argv words and a spliced word
+            // list (globs, `$@`, captureWords' field splitting) is not one
+            // string: feeding the rest of the pipeline the literal pattern
+            // or a python list repr would be wrong, so bash keeps the line.
+            if matches!(i, IrExpr::Call { func, .. } if func == "captureWords") {
+                return None;
+            }
+            let r = match i {
+                IrExpr::Str(s, _) => self.glob_item(s),
+                _ => None,
+            };
+            let word = match r {
+                Some(g) => g,
+                None => format!("str({})", self.expr(i)),
+            };
+            if word.trim_start().starts_with('*') {
+                return None;
+            }
+            vals.push(word);
+        }
+        // `echo` with no words prints just the newline — an empty join
+        // would emit the invalid `( + chr(10))`
+        let body = if vals.is_empty() {
+            "\"\"".to_string()
+        } else {
+            vals.join(" + \" \" + ")
+        };
+        Some((
+            if esc {
+                // the helper also owns the newline (`\c` suppresses it)
+                self.need_echo_e = true;
+                format!(
+                    "__sh_echo_e({body}, {})",
+                    if no_nl { "False" } else { "True" }
+                )
+            } else if no_nl {
+                format!("({body})")
+            } else {
+                format!("({body} + chr(10))")
+            },
+            rest_text,
+        ))
+    }
+
+    /// `echo`'s own leading options: `-n`, `-e`, `-E`, and any combination of
+    /// them (`-en`, `-neE`). bash reads them left to right — a later `-E`
+    /// turns escape interpretation back OFF (`echo -e -E '\n'` prints a
+    /// literal backslash-n) — and stops at the first word that is not made
+    /// only of n/e/E (`echo -ne x -e '\n'` prints `x -e` and a newline from
+    /// the LAST word's own escape). Returns (esc, no_nl, remaining words).
+    fn echo_flags(items: &[IrExpr]) -> (bool, bool, &[IrExpr]) {
+        let mut esc = false;
+        let mut no_nl = false;
+        let mut k = 0usize;
+        while let Some(IrExpr::Str(s, _)) = items.get(k) {
+            if s.len() < 2
+                || !s.starts_with('-')
+                || !s[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
+            {
+                break;
+            }
+            for c in s[1..].chars() {
+                match c {
+                    'e' => esc = true,
+                    'E' => esc = false,
+                    'n' => no_nl = true,
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+        (esc, no_nl, &items[k..])
     }
 
     /// Shell text for a pipeline's stages after the native-rendered head,
@@ -5796,6 +5997,101 @@ impl Render {
         walk(stmts, out);
     }
 
+    /// The KEY expression of an element read `base[sub]`, where `sub` is the
+    /// raw shell subscript TEXT the parser kept in the name string. ONE
+    /// definition for every element-read arm (the `${a[…]}` param arm and the
+    /// dynamic-name `getVar` arm): the two used to disagree, and each was
+    /// wrong in its own way — `${a[${i}]}` read the key as the literal text
+    /// `{i}` (always 0) and `${a[i+1]}` as the literal string `"i+1"`.
+    fn element_key(&mut self, base: &str, sub: &str) -> String {
+        // `${m[$k]}` / `${a[${i}]}` — the key is a variable's value. (A "0
+        // when not in `written`" guess broke associative reads: LOOP
+        // variables are never in `written`, so `for k in …; do ${m[$k]}` lost
+        // every value.) The name can also be UNBOUND (`${words[$c]}` at top
+        // level raised NameError), so ask the running scope: a local
+        // (`dir()`) or a module global counts, anything else is bash's
+        // unset-arithmetic 0. NOT numerified: an associative key is TEXT,
+        // and `__sh_atoi("name")` is 0 (029_arrays_associative lost every
+        // value); `__sh_elem` coerces a numeric index itself.
+        if let Some(v) = sub.strip_prefix('$') {
+            let v = v
+                .strip_prefix('{')
+                .and_then(|t| t.strip_suffix('}'))
+                .unwrap_or(v);
+            if Self::is_plain_name(v) {
+                return format!(
+                    "({n} if ({q} in dir() or {q} in globals()) else 0)",
+                    n = self.py_ident(v),
+                    q = Self::py_str(v)
+                );
+            }
+        }
+        // an associative array's subscript is always a string
+        if self.assoc.contains(base) {
+            return Self::py_str(sub);
+        }
+        if !sub.is_empty() && sub.chars().all(|c| c.is_ascii_digit()) {
+            return sub.to_string();
+        }
+        if !sub.is_empty()
+            && sub.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !sub.starts_with(|c: char| c.is_ascii_digit())
+        {
+            // `${a[i]}` — an indexed subscript is an arithmetic variable
+            // name. An unwritten one is UNSET in bash, so it must not become
+            // a bare python name (parse-redirect-in-case-pattern never
+            // assigns `counter`, and the bare name raised NameError).
+            self.need_atoi = true;
+            return format!(
+                "(__sh_atoi({n}) if ({q} in dir() or {q} in globals()) else 0)",
+                n = self.py_ident(sub),
+                q = Self::py_str(sub)
+            );
+        }
+        // arithmetic text (`${a[i+1]}`, `${a[i*2]}`): evaluate the subscript,
+        // never key by the literal text
+        self.arith_index(sub)
+    }
+
+    /// Split a dynamic name of the form `base[subscript]` — the text a
+    /// parameter expansion leaves behind when its NAME carries the subscript
+    /// (`${array[${index}]}`, `${args[i+1]}`). `None` for a plain name and for
+    /// the whole-array forms (`${a[@]}`, `${a[*]}`), which are not an element
+    /// read.
+    fn split_dynamic_subscript(name: &str) -> Option<(String, String)> {
+        let inner = name.strip_suffix(']')?;
+        let (base, sub) = inner.split_once('[')?;
+        if base.is_empty() || sub.is_empty() || sub == "@" || sub == "*" {
+            return None;
+        }
+        if base.contains('[') || base.contains('$') {
+            return None;
+        }
+        Some((base.to_string(), sub.to_string()))
+    }
+
+    /// The NAME a subscript text reads (`${name}` / `$name` / a bare name),
+    /// when it is one — as opposed to arithmetic text (`i+1`) or a substring
+    /// expansion (`${s:0:2}`).
+    fn dynamic_subscript_name(sub: &str) -> Option<String> {
+        if let Some(inner) = sub.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+            if Self::is_plain_name(inner) {
+                return Some(inner.to_string());
+            }
+            return None;
+        }
+        if let Some(n) = sub.strip_prefix('$') {
+            if Self::is_plain_name(n) {
+                return Some(n.to_string());
+            }
+            return None;
+        }
+        if Self::is_plain_name(sub) {
+            return Some(sub.to_string());
+        }
+        None
+    }
+
     /// An array-index STRING as a python int expression: normalize
     /// `$refs` to bare idents and lower through the Arith walker
     /// (`${arr[(2*$i)-1]}`); anything unparseable coerces via __sh_atoi
@@ -5995,6 +6291,41 @@ impl Render {
         };
         let norm = self.norm_stages(stages);
         let stages = &norm;
+        let stage_vecs: Option<Vec<Vec<IrStmt>>> = stages
+            .iter()
+            .map(|st| match st {
+                IrExpr::Arrow(body) => Some(body.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        // NO-SHELL path: every stage is a plain command, so the stages chain
+        // as real pipes (`__sh_pipe_in`). A pipeline headed by a shell
+        // BUILTIN is not exec'd (bash's `echo -e` interprets escapes, its
+        // `printf` formats) — those take the native-head path just below.
+        if let Some(sv) = &stage_vecs {
+            if let Some(argvs) = self.pipeline_rest_argvs(sv) {
+                if !Self::pipeline_head_is_builtin(sv) {
+                    self.need_pipe_in = true;
+                    self.need_subprocess = true;
+                    return Some(format!(
+                        "__sh_pipe_in(None, {})",
+                        Self::argv_lists_lit(&argvs)
+                    ));
+                }
+            }
+            // native echo/printf head + plain-command stages: the head's
+            // bytes (a python value) feed real pipes.
+            if let Some((feed, _)) = self.pipeline_head_value(sv) {
+                if let Some(argvs) = self.pipeline_rest_argvs(&sv[1..]) {
+                    self.need_pipe_in = true;
+                    self.need_subprocess = true;
+                    return Some(format!(
+                        "__sh_pipe_in({feed}, {})",
+                        Self::argv_lists_lit(&argvs)
+                    ));
+                }
+            }
+        }
         // fast path: every stage is shell-textable — one bash -c.
         // A stage may carry redirects (`wc -c < "$file"`): unwrap the
         // Redirect to its inner call and re-attach the redirect text.
@@ -6146,17 +6477,19 @@ impl Render {
         }
         // mixed path: a natively-renderable echo head feeds shell-textable
         // rest stages (062_05's `echo … | tr | grep`).
-        let stage_vecs: Option<Vec<Vec<IrStmt>>> = stages
-            .iter()
-            .map(|st| match st {
-                IrExpr::Arrow(body) => Some(body.clone()),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>();
         if let Some(stage_vecs) = stage_vecs {
             if let Some((feed, rest)) = self.pipeline_head_value(&stage_vecs) {
                 self.need_subprocess = true;
                 let (env, pos) = (self.bash_env(), self.bash_pos());
+                // every rest stage a plain command? then the head's bytes
+                // feed real pipes and the shell is not needed at all
+                if let Some(argvs) = self.pipeline_rest_argvs(&stage_vecs[1..]) {
+                    self.need_pipe_in = true;
+                    return Some(format!(
+                        "__sh_pipe_in({feed}, {})",
+                        Self::argv_lists_lit(&argvs)
+                    ));
+                }
                 return Some(format!(
                     "__sh_bash_in({}, {pos}, {env}, {feed})",
                     Self::py_str(&rest)
@@ -7006,6 +7339,64 @@ impl Render {
                 }
             }
         }
+        // `$(wc -l < file)` — a STATIC command whose only redirect is its
+        // STDIN. The shell-text form is `( 'wc' '-l' ) <'/tmp/f'`, which
+        // re-enters bash once per call site for a single pipe; run the argv
+        // directly with the file as fd 0 instead (same command, same argv,
+        // same bytes — no shell).
+        if let [IrStmt::Expr(IrExpr::Call {
+            func,
+            args: eargs,
+        })] = flat.as_slice()
+        {
+            let static_cmd = matches!(func.as_str(), "exec" | "builtin")
+                && matches!(eargs.first(), Some(IrExpr::Str(c, _)) if !c.is_empty());
+            if static_cmd {
+                let mut stdin_path: Option<String> = None;
+                let mut ok = true;
+                for r in redirs {
+                    let IrExpr::Object(props) = r else {
+                        ok = false;
+                        break;
+                    };
+                    let (mut fd, mut mode, mut target) = (1i64, String::new(), None);
+                    for (k, v) in props {
+                        match (k.as_str(), v) {
+                            ("fd", IrExpr::Int(n)) => fd = *n,
+                            ("mode", IrExpr::Str(m, _)) => mode = m.clone(),
+                            ("target", t) => target = Some(t.clone()),
+                            _ => {}
+                        }
+                    }
+                    // ONLY a single input redirect; stdout/stderr routing (and
+                    // a dynamic path) keep the shell-text fallback.
+                    let lit = if fd == 0 && mode == "r" && stdin_path.is_none() {
+                        target.as_ref().and_then(Self::redirect_target_lit)
+                    } else {
+                        None
+                    };
+                    match lit {
+                        Some(p) => stdin_path = Some(p),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Some(path) = stdin_path {
+                        let argv = self.build_argv(eargs);
+                        self.need_cap_file = true;
+                        self.need_subprocess = true;
+                        return Some(format!(
+                            "__sh_cap_file([{}], {})",
+                            argv.join(", "),
+                            Self::py_str(&path)
+                        ));
+                    }
+                }
+            }
+        }
         let inner = self.body_shell_text(&flat)?;
         // A heredoc body is NOT one-line shell text, so
         // `redirect_shell_text` refuses it and the whole capture used to
@@ -7048,10 +7439,20 @@ impl Render {
             }
             let content = Self::redirect_target_lit(target?)?;
             let open = if interp { "__HEREDOC__" } else { "'__HEREDOC__'" };
-            Some(format!("{inner} <<{open}\n{content}__HEREDOC__"))
+            Some((format!("{inner} <<{open}\n{content}__HEREDOC__"), content, interp))
         });
+        // `$(cat <<EOF … EOF)` where the body is FINAL text: the captured
+        // value is the body itself (bash strips its trailing newlines), so
+        // neither a process nor a shell is involved. An unquoted delimiter
+        // interpolates, but the frontend has already expanded the body, so a
+        // body with no `$`/backtick/backslash left needs no shell either.
+        if let Some((_t, content, interp)) = &heredoc {
+            if inner == "'cat'" && (!*interp || !content.contains(['$', '`', '\\'])) {
+                return Some(Self::py_str(content.trim_end_matches('\n')));
+            }
+        }
         let text = match heredoc {
-            Some(t) => t,
+            Some((t, _, _)) => t,
             None => {
                 let mut t = format!("( {inner} )");
                 for r in redirs {
@@ -7516,8 +7917,43 @@ impl Render {
     /// comparison here.
     fn test_render(&mut self, s: &str, dbl: bool) -> Option<String> {
         let toks: Vec<String> = Self::test_tokens(s);
+        // A PARENTHESIZED group is one operand for precedence: `\( … \)`
+        // (escaped, in `[ ]`) or `( … )` (in `[[ ]]`). Strip a balanced
+        // outer pair before the `-a`/`-o` split, which would otherwise see
+        // the group's own `-a` as the top-level operator
+        // (parse-complex-test-parens).
+        if toks.first().map(|t| t.as_str()) == Some("(") {
+            let mut depth = 0usize;
+            let mut close = None;
+            for (i, t) in toks.iter().enumerate() {
+                match t.as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if close == Some(toks.len() - 1) && toks.len() > 2 {
+                let inner = toks[1..toks.len() - 1].join(" ");
+                return self.test_render(&inner, dbl);
+            }
+        }
+        // `-a`/`-o` split FIRST: bash's `!` binds to a single PRIMARY, so
+        // in `! A -a B` it negates only A — negating the whole remainder
+        // inverted parse-complex-test-parens' `\( ! -h … -a -d … \)`.
         if let Some(r) = self.test_compound(&toks) {
             return Some(r);
+        }
+        // `! test` — bash negation of one primary (`[[ ! -e /x ]]`,
+        // `[[ ! -z $v ]]`, and a compound leaf `! A`).
+        if toks.first().map(|t| t.as_str()) == Some("!") && toks.len() > 1 {
+            let rest = toks[1..].join(" ");
+            return self.test_render(&rest, dbl).map(|r| format!("(not {r})"));
         }
         match toks.as_slice() {
             [a, op, b] if op == "=~" => {
@@ -7544,6 +7980,11 @@ impl Render {
                     "-le" => "<=",
                     "-eq" | "=" | "==" => "==",
                     "-ne" | "!=" => "!=",
+                    // `[[ "a" < "b" ]]` and, escaped, `[ "a" \< "b" ]`:
+                    // LEXICOGRAPHIC string comparison (bash's `>`/`<` in a
+                    // test is strcoll, never numeric).
+                    "<" => "<",
+                    ">" => ">",
                     _ => return None,
                 };
                 // `==`/`!=` with a glob metachar on ONE side is pattern
@@ -7612,13 +8053,37 @@ impl Render {
             }
             [flag, v] if flag == "-n" => Some(format!("({})", self.test_value(v))),
             [flag, v] if flag == "-z" => Some(format!("(not {})", self.test_value(v))),
-            [flag, v] if matches!(flag.as_str(), "-f" | "-d" | "-e" | "-s") => {
+            [flag, v]
+                if matches!(
+                    flag.as_str(),
+                    "-f" | "-d" | "-e" | "-s" | "-r" | "-w" | "-x" | "-L" | "-h" | "-t"
+                        | "-b" | "-c" | "-p" | "-S" | "-u" | "-g" | "-k"
+                ) =>
+            {
                 let p = self.test_value(v);
                 match flag.as_str() {
                     "-f" => Some(format!("os.path.isfile({p})")),
                     "-d" => Some(format!("os.path.isdir({p})")),
                     "-e" => Some(format!("os.path.exists({p})")),
                     "-s" => Some(format!("os.path.getsize({p}) > 0")),
+                    // `-r`/`-w`/`-x` are ACCESS checks (as the invoking user),
+                    // not mode-bit reads — root reads a 000 file.
+                    "-r" => Some(format!("os.access({p}, os.R_OK)")),
+                    "-w" => Some(format!("os.access({p}, os.W_OK)")),
+                    "-x" => Some(format!("os.access({p}, os.X_OK)")),
+                    "-L" | "-h" => Some(format!("os.path.islink({p})")),
+                    // `-t` — the fd is a terminal (`[ -t 1 ]`)
+                    "-t" => Some(format!("os.isatty(int({p} or 0))")),
+                    // File-TYPE and mode-bit tests: the answer is the file
+                    // type field of st_mode (or a mode bit). A missing file
+                    // is false in bash, and `os.stat` would raise.
+                    "-b" => Some(Self::stat_type_test(&p, "0o060000")),
+                    "-c" => Some(Self::stat_type_test(&p, "0o020000")),
+                    "-p" => Some(Self::stat_type_test(&p, "0o010000")),
+                    "-S" => Some(Self::stat_type_test(&p, "0o140000")),
+                    "-u" => Some(Self::stat_bit_test(&p, "0o4000")),
+                    "-g" => Some(Self::stat_bit_test(&p, "0o2000")),
+                    "-k" => Some(Self::stat_bit_test(&p, "0o1000")),
                     _ => None,
                 }
             }
@@ -7722,6 +8187,35 @@ impl Render {
             }
             _ => false,
         })
+    }
+
+    /// Every leaf of a `&&`/`||` chain is an external command (or the
+    /// `builtin` dialect of one), so the chain renders natively — no shell
+    /// TEXT is needed to spell it.
+    fn chain_is_exec(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::BinOp { op, lhs, rhs } => {
+                matches!(op, crate::ir::BinOpKind::And | crate::ir::BinOpKind::Or)
+                    && Self::chain_is_exec(lhs)
+                    && Self::chain_is_exec(rhs)
+            }
+            IrExpr::Call { func, args } => {
+                matches!(func.as_str(), "exec" | "builtin")
+                    && matches!(args.first(), Some(IrExpr::Str(..)))
+            }
+            _ => false,
+        }
+    }
+
+    /// `[ -b f ]`/`-c`/`-p`/`-S`: the file-type field of st_mode. A path
+    /// that does not exist is FALSE in bash (not an error).
+    fn stat_type_test(p: &str, ty: &str) -> String {
+        format!("(os.path.exists({p}) and (os.stat({p}).st_mode & 0o170000) == {ty})")
+    }
+
+    /// `[ -u f ]`/`-g`/`-k`: one mode bit (setuid/setgid/sticky).
+    fn stat_bit_test(p: &str, bit: &str) -> String {
+        format!("(os.path.exists({p}) and (os.stat({p}).st_mode & {bit}) != 0)")
     }
 
     /// True when an expression is one of the native command lowerings that
@@ -8965,7 +9459,52 @@ impl Render {
         let mut toks: Vec<String> = Vec::new();
         let mut word = String::new();
         let mut chars = s.chars().peekable();
+        // A PARAMETER EXPANSION or command substitution is ONE operand even
+        // when its text contains spaces: `[ ${MAXWAIT% *} -gt ${MAXWAIT#* } ]`
+        // is a 3-token numeric test, and `[[ $(uname -r) == 5.4.* ]]` a
+        // 3-token glob compare. Splitting `${MAXWAIT%` / `*}` produced
+        // unparseable tests, so both fell back to a `__sh_bash` re-entry.
+        // `nest` counts the braces/parens opened since `$`; quotes hold
+        // their content whole.
+        let mut nest = 0usize;
+        let mut quote: Option<char> = None;
         while let Some(c) = chars.next() {
+            if let Some(q) = quote {
+                word.push(c);
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(n) = chars.next() {
+                        word.push(n);
+                    }
+                }
+                continue;
+            }
+            if nest > 0 {
+                word.push(c);
+                match c {
+                    '{' | '(' => nest += 1,
+                    '}' | ')' => nest -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if c == '$' {
+                if let Some(&n) = chars.peek() {
+                    if n == '{' || n == '(' {
+                        chars.next();
+                        word.push('$');
+                        word.push(n);
+                        nest = 1;
+                        continue;
+                    }
+                }
+            }
+            if c == '"' || c == '\'' {
+                quote = Some(c);
+                word.push(c);
+                continue;
+            }
             match c {
                 '=' => {
                     if chars.peek() == Some(&'=') {
@@ -9014,6 +9553,20 @@ impl Render {
                     }
                     toks.push(c.to_string());
                 }
+                // An ESCAPED grouping/operator char is that operator: the
+                // backslash is what makes `<`/`>` a comparison inside `[ ]`
+                // rather than a redirect, and `\(`/`\)` group a compound
+                // test. Any other escape stays in the word (`\[`).
+                '\\' => match chars.peek().copied() {
+                    Some(n @ ('(' | ')' | '<' | '>')) => {
+                        chars.next();
+                        if !word.is_empty() {
+                            toks.push(std::mem::take(&mut word));
+                        }
+                        toks.push(n.to_string());
+                    }
+                    _ => word.push('\\'),
+                },
                 c if c.is_whitespace() => {
                     if !word.is_empty() {
                         toks.push(std::mem::take(&mut word));
@@ -10771,7 +11324,16 @@ impl Render {
                         .unwrap_or_else(|| "None".into());
                     self.emit(&format!("return {x}"));
                 } else {
-                    self.mark_todo("top-level return");
+                    // `return` at the top level of an EXECUTED script is
+                    // bash's "can only `return' from a function or sourced
+                    // script" ERROR: it writes a diagnostic on stderr, sets
+                    // `$?` to 2, and execution CONTINUES (measured: `return
+                    // 0`, `return 3`, `return abc` all leave 2 and the next
+                    // statement runs — only a SOURCED file returns). So the
+                    // status channel is the faithful lowering; the old
+                    // `pass` skipped the store and then let `sys.exit(0)`
+                    // report success.
+                    self.rc_set("__sh_rc = 2");
                 }
             }
             IrStmt::Exec {
@@ -11057,6 +11619,74 @@ impl Render {
                         if content.is_empty() && inner_text == "cat" {
                             // `cat <<''` (empty heredoc) → no output
                             return;
+                        }
+                        // A QUOTED delimiter (`<<'EOF'`) makes the body
+                        // LITERAL, so the text can be handed straight to the
+                        // command: no shell is needed to spell `cmd <<…`.
+                        // `cat` with no options becomes a plain write (no
+                        // process at all); every other static argv goes
+                        // through `__sh_here(argv, text)`.
+                        let only_out = redirects.iter().all(|x| {
+                            x.fd == Some(0)
+                                || (x.fd.unwrap_or(1) == 1
+                                    && (x.mode == "w" || x.mode == "a"))
+                        });
+                        let argv = match inner.as_slice() {
+                            [IrStmt::Expr(IrExpr::Call { func, args })]
+                                if matches!(func.as_str(), "exec" | "builtin")
+                                    && matches!(args.first(), Some(IrExpr::Str(..))) =>
+                            {
+                                Some(self.build_argv(args))
+                            }
+                            _ => None,
+                        };
+                        // An UNQUOTED delimiter normally interpolates, but the
+                        // frontend has ALREADY expanded the body (`Hello
+                        // $name` arrives as `Hello world`), so a body with no
+                        // `$`/backtick/backslash left is final text too.
+                        let static_body = !r.interpolate
+                            || !content.contains(['$', '`', '\\']);
+                        if static_body && only_out {
+                            let text = Self::py_str(&content);
+                            let out = redirects.iter().find(|x| {
+                                x.fd.unwrap_or(1) == 1 && (x.mode == "w" || x.mode == "a")
+                            });
+                            let is_cat = matches!(&argv, Some(v) if v.len() == 1 && v[0] == "\"cat\"");
+                            if is_cat {
+                                match out {
+                                    Some(fr) => {
+                                        let p = self.expr(&fr.target);
+                                        let mode =
+                                            if fr.mode == "a" { "\"a\"" } else { "\"w\"" };
+                                        self.emit(&format!("open({p}, {mode}).write({text})"));
+                                    }
+                                    None => {
+                                        self.need_io = true;
+                                        self.emit(&format!("sys.stdout.write({text})"));
+                                    }
+                                }
+                                self.rc_reset();
+                                return;
+                            }
+                            if let Some(a) = &argv {
+                                self.need_here = true;
+                                let call = match out {
+                                    Some(fr) => {
+                                        let p = self.expr(&fr.target);
+                                        let mode =
+                                            if fr.mode == "a" { "\"a\"" } else { "\"w\"" };
+                                        format!(
+                                            "__sh_here([{}], {text}, __out=open({p}, {mode}))",
+                                            a.join(", ")
+                                        )
+                                    }
+                                    None => {
+                                        format!("__sh_here([{}], {text})", a.join(", "))
+                                    }
+                                };
+                                self.rc_effect(&call);
+                                return;
+                            }
                         }
                         self.need_subprocess = true;
                         let (env, pos) = (self.bash_env(), self.bash_pos());
@@ -11889,16 +12519,6 @@ impl Render {
             self.emit("        return []");
             self.emit("");
         }
-        if self.need_fn_stmt {
-            // A statement-level `fnValue` call: the callee's body returns
-            // the text its `echo`s lowered to, so print it (an empty
-            // result must not print a blank line).
-            self.emit("def __sh_fn_stmt(name, args):");
-            self.emit("    t = sh2_fnValue(name, args)");
-            self.emit("    globals()[\"__sh_rc\"] = 0");
-            self.emit("    return (str(t) + \"\\n\") if t else \"\"");
-            self.emit("");
-        }
         if self.need_ok_status {
             // A shell function's value is its EXIT STATUS: 0 is success.
             // Its python body returns the last printed text, which is
@@ -12414,6 +13034,95 @@ impl Render {
             self.emit("    return __r.stdout.decode(errors='replace').rstrip(chr(10))");
             self.emit("");
         }
+        if self.need_pipe_in {
+            // `echo … | grep … | wc -l` with plain-command stages: the head's
+            // bytes (a python value) feed the stages through real pipes, so
+            // no `bash -c` is needed to spell the line. Returns a
+            // CompletedProcess, the shape the pipeline call sites read
+            // (`.stdout` / `.returncode`).
+            // Real pipes, not buffered stages: an UNBOUNDED producer
+            // (`yes | head -3`) has to die of SIGPIPE when the consumer
+            // exits. Buffering each stage's whole stdout first deadlocked
+            // that shape (the gate timed out).
+            self.emit("def __sh_pipe_in(text, stages):");
+            self.emit("    import subprocess, threading");
+            // The head's bytes are fed from a THREAD: writing them inline
+            // deadlocks whenever the consumer's own output is bigger than
+            // the pipe buffer and we are not reading it yet — the consumer
+            // blocks writing, stops reading, and the writer blocks forever
+            // (`printf '%s\n' {1..50000} | head -1` hung for exactly this).
+            self.emit("    def __feed(__p, __data):");
+            self.emit("        try:");
+            self.emit("            __p.stdin.write(__data.encode()); __p.stdin.close()");
+            self.emit("        except (BrokenPipeError, OSError):");
+            self.emit("            pass");
+            self.emit("    __procs = []");
+            self.emit("    __prev = None");
+            self.emit("    __feeder = None");
+            self.emit("    __rc = 0");
+            self.emit("    for __i, __argv in enumerate(stages):");
+            self.emit("        __argv = [str(_x) for _a in __argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
+            self.emit("        try:");
+            self.emit("            if __i == 0 and text is not None:");
+            // No env= override: these argv words are already-expanded python
+            // values and a real exec'd child of bash sees only EXPORTED
+            // variables, which `export` puts in os.environ. Passing
+            // __sh_env() here also leaked every unexported shell scalar into
+            // the child (a divergence from bash) and dragged the ~25-line
+            // helper into programs that otherwise need no subprocess text.
+            self.emit("                __p = subprocess.Popen(__argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)");
+            self.emit("                __feeder = threading.Thread(target=__feed, args=(__p, str(text)), daemon=True)");
+            self.emit("                __feeder.start()");
+            self.emit("            else:");
+            self.emit("                __p = subprocess.Popen(__argv, stdin=__prev, stdout=subprocess.PIPE)");
+            self.emit("        except OSError:");
+            self.emit("            if __prev is not None:");
+            self.emit("                __prev.close()");
+            self.emit("            for __q in __procs:");
+            self.emit("                __q.wait()");
+            self.emit("            return subprocess.CompletedProcess([], 127, b\"\")");
+            self.emit("        if __prev is not None:");
+            self.emit("            __prev.close()");
+            self.emit("        __procs.append(__p)");
+            self.emit("        __prev = __p.stdout");
+            self.emit("    __out = __prev.read() if __prev is not None else b\"\"");
+            self.emit("    if __prev is not None:");
+            self.emit("        __prev.close()");
+            self.emit("    if __feeder is not None:");
+            self.emit("        __feeder.join()");
+            self.emit("    for __q in __procs:");
+            self.emit("        __rc = __q.wait()");
+            self.emit("    return subprocess.CompletedProcess([], __rc, __out)");
+            self.emit("");
+        }
+        if self.need_here {
+            // `cmd <<'EOF'` with a LITERAL body: the text is the argv's
+            // stdin, so one subprocess call replaces `bash -c "cmd <<…"`.
+            // (`cat` takes the no-process path at the call site.)
+            self.emit("def __sh_here(argv, text, __out=None):");
+            self.emit("    import subprocess, sys");
+            self.emit("    sys.stdout.flush()");
+            self.emit("    try:");
+            self.emit("        return subprocess.run(argv, input=str(text).encode(), stdout=__out).returncode");
+            self.emit("    except OSError:");
+            self.emit("        return 127");
+            self.emit("");
+        }
+        if self.need_cap_file {
+            // `$(wc -l < file)`: the argv IS the command, so no shell is
+            // needed to wire one stdin pipe. Returns the captured text; the
+            // status is the caller's business, exactly like `__sh_bash`.
+            self.emit("def __sh_cap_file(argv, path):");
+            self.emit("    import subprocess");
+            self.emit("    argv = [str(_x) for _a in argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
+            self.emit("    try:");
+            self.emit("        with open(path, \"rb\") as _f:");
+            self.emit("            __r = subprocess.run(argv, stdin=_f, stdout=subprocess.PIPE)");
+            self.emit("    except OSError:");
+            self.emit("        return \"\"");
+            self.emit("    return __r.stdout.decode(errors=\"replace\").rstrip(chr(10))");
+            self.emit("");
+        }
         if self.need_read_lines {
             self.emit("def __sh_read_lines(p):");
             self.emit("    try:");
@@ -12886,7 +13595,11 @@ impl Render {
             // `echo -e` backslash escapes (bash echo semantics — only
             // these; `\\xHH`/`\\0ooo`/`\\c` handled too since the corpus
             // uses them; unknown escapes keep the backslash).
-            self.emit("def __sh_echo_e(s):");
+            // `echo -e`: the escapes bash's own echo interprets, plus the
+            // trailing newline — which `-n` removes and `\c` also removes
+            // (bash: `echo -e 'a\cb'` prints `a` with NO newline), so the
+            // helper owns it instead of the caller.
+            self.emit("def __sh_echo_e(s, __nl=True):");
             self.emit("    s = str(s)");
             self.emit("    out = []");
             self.emit("    i = 0");
@@ -12900,19 +13613,29 @@ impl Render {
             self.emit("            out.append(esc[n]); i += 2");
             self.emit("        elif n == chr(92):");
             self.emit("            out.append(chr(92)); i += 2");
-            self.emit("        elif n == 'x' and i + 3 < len(s):");
-            self.emit("            try: out.append(chr(int(s[i+2:i+4], 16))); i += 4");
-            self.emit("            except ValueError: out.append(c); i += 1");
+            // `\xHH` takes ONE OR TWO hex digits (`\x4` is chr(4)); a hex
+            // escape without digits is the literal text
+            self.emit("        elif n == 'x':");
+            self.emit("            j = i + 2");
+            self.emit("            while j < len(s) and j < i + 4 and s[j] in '0123456789abcdefABCDEF': j += 1");
+            self.emit("            if j > i + 2: out.append(chr(int(s[i+2:j], 16))); i = j");
+            self.emit("            else: out.append(c); i += 1");
+            // `\uHHHH` / `\UHHHHHHHH`
+            self.emit("        elif n in 'uU':");
+            self.emit("            w = 4 if n == 'u' else 8; h = s[i+2:i+2+w]");
+            self.emit("            if len(h) == w and all(ch in '0123456789abcdefABCDEF' for ch in h): out.append(chr(int(h, 16))); i += 2 + w");
+            self.emit("            else: out.append(c); i += 1");
             self.emit("        elif n == '0':");
             self.emit("            j = i + 1");
             self.emit("            while j < len(s) and s[j] in '01234567' and j < i + 4: j += 1");
             self.emit("            try: out.append(chr(int(s[i+1:j] or '0', 8))); i = j");
             self.emit("            except ValueError: out.append(c); i += 1");
             self.emit("        elif n == 'c':");
+            self.emit("            __nl = False");
             self.emit("            break");
             self.emit("        else:");
             self.emit("            out.append(c); i += 1");
-            self.emit("    return ''.join(out)");
+            self.emit("    return ''.join(out) + (chr(10) if __nl else '')");
             self.emit("");
         }
         if self.need_num {
@@ -13376,6 +14099,94 @@ fn collect_vars(stmts: &[IrStmt], out: &mut BTreeSet<String>) {
     }
 }
 
+/// Every user function the echo-return lift turned into a native
+/// value-returning one (`CROSS_BACKEND_RUNTIME.md` §8.3): the function's
+/// `echo <v>` arms are now `return <v>`, so calling it produces a VALUE and
+/// no stdout. This is the printed-bytes/returned-value channel the `fnValue`
+/// arm reads.
+///
+/// The recognizer lives in the transform that owns the convention
+/// (`echo_return::is_value_returning`), so the call-site decision and the
+/// body rewrite cannot drift apart. The fixpoint is the same one pass 1
+/// runs: a body that CAPTURES another value-returning function is itself
+/// value-returning once that callee is (wcLines' `r=$(strCount …)`).
+fn value_returning_fns(stmts: &[IrStmt]) -> HashSet<String> {
+    let mut fns: Vec<(String, &[IrStmt])> = Vec::new();
+    collect_fn_bodies(stmts, &mut fns);
+    let mut eligible: HashSet<String> = HashSet::new();
+    loop {
+        let mut grew = false;
+        for (name, body) in &fns {
+            if !eligible.contains(name)
+                && crate::transforms::echo_return::is_value_returning(body, &eligible)
+            {
+                eligible.insert(name.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    eligible
+}
+
+/// Function definitions anywhere in the tree (a definition nested in a
+/// block or an `if` arm still defines the name for later calls).
+fn collect_fn_bodies<'a>(stmts: &'a [IrStmt], out: &mut Vec<(String, &'a [IrStmt])>) {
+    for s in stmts {
+        match s {
+            IrStmt::Function { name, body, .. } => {
+                out.push((name.clone(), body));
+                collect_fn_bodies(body, out);
+            }
+            IrStmt::If {
+                then,
+                elsifs,
+                else_,
+                ..
+            } => {
+                collect_fn_bodies(then, out);
+                for (_, b) in elsifs {
+                    collect_fn_bodies(b, out);
+                }
+                collect_fn_bodies(else_, out);
+            }
+            IrStmt::For { body, .. }
+            | IrStmt::While { body, .. }
+            | IrStmt::DoWhile { body, .. }
+            | IrStmt::Block(body)
+            | IrStmt::Shaderize { body, .. } => collect_fn_bodies(body, out),
+            IrStmt::ForInit {
+                init, step, body, ..
+            } => {
+                collect_fn_bodies(init, out);
+                collect_fn_bodies(step, out);
+                collect_fn_bodies(body, out);
+            }
+            IrStmt::Case { clauses, .. } => {
+                for c in clauses {
+                    collect_fn_bodies(&c.body, out);
+                }
+            }
+            IrStmt::Try {
+                body,
+                excepts,
+                else_body,
+                finally_body,
+            } => {
+                collect_fn_bodies(body, out);
+                for e in excepts {
+                    collect_fn_bodies(&e.body, out);
+                }
+                collect_fn_bodies(else_body, out);
+                collect_fn_bodies(finally_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn collect_vars_expr(e: &IrExpr, out: &mut BTreeSet<String>) {
     match e {
         IrExpr::Var(name, _) => {
@@ -13753,6 +14564,77 @@ mod tests {
         assert!(num.contains("__sh_atoi(10)"), "{num}");
     }
 
+    /// A parameter expansion or command substitution is ONE operand in a
+    /// `[ ]`/`[[ ]]` test even when its text contains SPACES. Splitting on
+    /// every space turned `${MAXWAIT% *}` into `${MAXWAIT%` + `*}` and
+    /// `$(uname -r)` into two words, so `test_render` returned None and the
+    /// whole test fell back to `__sh_bash` — 34 of the 421 re-entries were
+    /// this shape. Pinned as tokens (the exact failure) and end to end
+    /// (every one of them must render without the seam).
+    #[test]
+    fn test_tokens_keep_expansion_operands_whole() {
+        assert_eq!(
+            Render::test_tokens("${MAXWAIT% *} -gt ${MAXWAIT#* }"),
+            vec!["${MAXWAIT% *}", "-gt", "${MAXWAIT#* }"],
+            "a parameter expansion with a pattern-removal operand must survive its space"
+        );
+        assert_eq!(
+            Render::test_tokens("$(uname -r) == 5.4.*"),
+            vec!["$(uname -r)", "==", "5.4.*"],
+            "a command substitution with an option word must survive its space"
+        );
+        // nested expansions, arithmetic substitution, and quotes hold theirs
+        assert_eq!(
+            Render::test_tokens("${a:-$(echo b c)} = \"x y\""),
+            vec!["${a:-$(echo b c)}", "=", "\"x y\""]
+        );
+        assert_eq!(
+            Render::test_tokens("$((1 + 2)) -eq 3"),
+            vec!["$((1 + 2))", "-eq", "3"]
+        );
+        // whitespace-only separators still split, and an empty expansion
+        // does not swallow its neighbour
+        assert_eq!(Render::test_tokens("  a   b  "), vec!["a", "b"]);
+
+        let mut r = Render::default();
+        for s in [
+            "${MAXWAIT% *} -gt 10",
+            "${MAXWAIT#* } -le 10",
+            "$(uname -r) == 5.4.*",
+            "$((1 + 2)) -eq 3",
+        ] {
+            let out = r.test_render(s, true).unwrap_or_else(|| panic!("no render for {s}"));
+            assert!(!out.contains("__sh_bash"), "{s} re-entered bash: {out}");
+        }
+    }
+
+    /// `echo`'s option words, shared by the statement renderer and the
+    /// pipeline head: read left to right (`-e -E` turns escapes back OFF),
+    /// any combination in one word (`-en`), and parsing stops at the first
+    /// word that is not made only of n/e/E (`echo -ne x -e` prints `-e`).
+    #[test]
+    fn echo_flags_read_left_to_right() {
+        let words = vec![st("-e"), st("-E"), st("a\\nb")];
+        let (esc, nl, rest) = Render::echo_flags(&words);
+        assert!(!esc && !nl, "a later -E turns escapes off");
+        assert_eq!(rest.len(), 1);
+
+        let w2 = vec![st("-E"), st("-e"), st("x")];
+        let (esc, nl, rest) = Render::echo_flags(&w2);
+        assert!(esc && !nl, "a later -e turns them back ON");
+        assert_eq!(rest.len(), 1);
+
+        let w3 = vec![st("-ne"), st("x"), st("-n")];
+        let (esc, nl, rest) = Render::echo_flags(&w3);
+        assert!(esc && nl, "-ne sets both");
+        assert_eq!(rest.len(), 2, "the trailing -n is a word, not an option");
+
+        let w4 = vec![st("-"), st("-x")];
+        let (esc, nl, rest) = Render::echo_flags(&w4);
+        assert!(!esc && !nl, "a bare - and -x are words");
+        assert_eq!(rest.len(), 2);
+    }
+
     /// `$(cat <<'EOF' … EOF)` captures the BODY, not the empty string the
     /// refused one-line redirect used to leave behind.
     #[test]
@@ -13772,10 +14654,31 @@ mod tests {
             IrExpr::Array(vec![obj]),
         ];
         let out = r.capture_redirect(&args).expect("heredoc capture");
-        // literal body → quoted opening delimiter, bare closer
-        assert!(out.contains("<<'__HEREDOC__'" ), "{out}");
+        // a LITERAL body fed to a bare `cat` IS the value: the capture is
+        // the body text itself, with no process and no shell seam
+        assert!(!out.contains("__sh_bash"), "{out}");
         assert!(out.contains("it's fine"), "{out}");
-        assert!(r.need_subprocess, "the capture must run through the seam");
+        assert!(!out.contains("\\n"), "trailing newlines are stripped: {out}");
+        assert!(!r.need_subprocess, "no shell seam needed for `cat <<'EOF'`");
+
+        // a body that still needs expansion keeps the shell seam
+        let mut x = Render::default();
+        let obj_x = IrExpr::Object(vec![
+            ("fd".to_string(), IrExpr::Int(0)),
+            ("mode".to_string(), st("heredoc")),
+            ("target".to_string(), st("Hello $name\n")),
+            ("interpolate".to_string(), IrExpr::Bool(true)),
+        ]);
+        let args_x = vec![
+            IrExpr::Arrow(vec![IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: ex("cat", vec![]),
+            })]),
+            IrExpr::Array(vec![obj_x]),
+        ];
+        let out_x = x.capture_redirect(&args_x).expect("expanding heredoc");
+        assert!(out_x.contains("__sh_bash"), "{out_x}");
+        assert!(x.need_subprocess, "an expanding body still re-enters");
     }
 
     /// `$(compound)` — a body the `bash -c` TEXT path cannot render and a

@@ -390,6 +390,14 @@ fn const_printf(_cmd: &str, words: Vec<String>) -> Option<String> {
         }
         let arg = argv.get(ai)?; // fewer args than conversions → refuse
         ai += 1;
+        // An invalid numeric operand makes bash print a diagnostic and
+        // report status 1; the compile-time fold must not swallow that
+        // (it would turn a failing printf into a successful Output).
+        if matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X' | 'o')
+            && !crate::ir::printf_int_is_valid(arg)
+        {
+            return None;
+        }
         match conv {
             's' => out.push_str(arg),
             'd' | 'i' => out.push_str(&fmt_int(arg, 10, true)?.to_string()),
