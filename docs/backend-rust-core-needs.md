@@ -243,28 +243,35 @@ A word list is emitted as a borrowed slice of borrowed words, not of `String`s:
 literal-bound local is `let name = "world";` — not `let name = "world"
 .to_string();`.
 
-Ownership survives only where a borrow cannot serve, and each of the **9**
-remaining literal `.to_string()` sites (`ltos`) is one of these, pinned
-per fixture by `LITERAL_TO_STRING_FIXTURES` in `rust_fixtures` so a tenth site
-fails the run by name:
+Ownership survives only where a borrow cannot serve. A PARAMETER is the same
+question at the call boundary: `analyze_param_use` hands it over as an owned
+`String` only when the value's *bare* reference lands in a position that
+outlives the call frame — returned, stored into a collection or the
+environment, put in a child argument list, captured by a background body or a
+nested definition — or when the copy target is written more than once. A copy
+into a local that the body only formats or tests (`local who="$1"; echo "hi
+$who"`) dies with the frame, so the parameter is a `&str`, the local consumes
+the borrow (`let who = p0;`), and the caller passes its literal unallocated:
+`greet("there")`, not `greet("there".to_string())`. An INTERPOLATION
+(`"hi $who"`) copies characters into a new string and is therefore a read, not
+a hand-over; a lone `$x` in a retaining position is the hand-over.
+
+Each of the **6** remaining literal `.to_string()` sites (`ltos`) is one of
+these, pinned per fixture by `LITERAL_TO_STRING_FIXTURES` in `rust_fixtures` so
+a new site fails the run by name:
 
 | fixture | why the word must be owned |
 |---|---|
-| `04_function`, `12_local_fn`, `59_nested_arg_clone` | the argument fills an owned `String` parameter whose body hands the value BACK (a local that copies it, §17), so the callee keeps it |
 | `23_promote_split`, `28_promote_safe` | the promoted binding is REASSIGNED after the literal write |
 | `44_declare_export` | a `${x-default}` default is built inside a block over a temporary (`let __t = …; let __v: &str = __t.as_ref();`); the value has to be owned to outlive the block |
 | `46_declare_assoc` | an associative-array KEY: `HashMap<String, _>` owns its keys |
 | `72_promote_local_fn`, `73_promote_local_poison` | `local step=1` is read as a WORD inside an arithmetic operand (`step.trim().parse::<i64>()`), so the binding is the shell string rather than an `i64` |
 
-Two of those five reasons are not fundamental and are the next reductions, in
-this order: (1) type a numeric-word binding that is only read in arithmetic as
-`i64` (that removes the 72/73 pair and the `.trim().parse()` at every read —
-the "numeric type inference" item), and (2) narrow `analyze_param_use`'s
-owned-parameter exception to a parameter whose copy is actually RETURNED rather
-than only formatted (`echo "hi $who"` returns a `format!` result, so `p0: &str`
-would compile and the call site would pass `"there"` with no allocation —
-removes 04/12/59). Neither is taken here: both change type decisions across the
-whole corpus and deserve their own A/B.
+One of those reasons is not fundamental and is the next reduction: type a
+numeric-word binding that is only read in arithmetic as `i64`. That removes the
+72/73 pair and the `.trim().parse()` at every read (the "numeric type
+inference" item), and it changes type decisions across the whole corpus, so it
+deserves its own A/B.
 
 The `.clone()` count is **28** and `#[allow(non_upper_case_globals)]` is **0**;
 neither is touched by this shape.

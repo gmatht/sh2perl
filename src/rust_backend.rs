@@ -6837,11 +6837,40 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
             }
         }
         find_bindings(&prog.stmts, &mut bindings);
+        // A local bound to a BORROWED parameter (`let who = p0;` after
+        // `local who="$1"`) is a borrow for exactly the reason the parameter
+        // is — `analyze_param_use` already proved the value stays inside the
+        // frame. The positional has to be a borrow in EVERY function that has
+        // a verdict, because `bindings` is program-wide and the same name can
+        // appear in a function whose parameter is owned.
+        let mut owned_idx: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut borrowed_idx: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for uses in crate::shir::analyze_param_use(&prog).values() {
+            for (i, u) in uses.iter().enumerate() {
+                match u {
+                    crate::shir::ParamUse::Own => {
+                        owned_idx.insert(i);
+                    }
+                    crate::shir::ParamUse::Borrow => {
+                        borrowed_idx.insert(i);
+                    }
+                }
+            }
+        }
+        borrowed_idx.retain(|i| !owned_idx.contains(i));
         let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
         for name in &r.borrowable_vars {
             if let Some(kind) = bindings.get(name) {
                 if kind == "literal" {
                     keep.insert(name.clone());
+                } else if let Some(rest) = kind.strip_prefix("var:") {
+                    // `local who="$1"`: a borrow of a borrowed parameter.
+                    let idx = rest.parse::<usize>().ok().filter(|_| {
+                        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                    });
+                    if idx.is_some_and(|n| n >= 1 && borrowed_idx.contains(&(n - 1))) {
+                        keep.insert(name.clone());
+                    }
                 }
                 if kind.starts_with("var:") {
                     // a read of another borrowable local — keep it when
@@ -29112,8 +29141,8 @@ mod tests {
     #[test]
     fn borrowed_params_take_str() {
         // `test -n "$1"` reads the parameter only to test it — a pure
-        // borrow (an `echo "$1"` body would be the echo-RETURN shape,
-        // which hands the value back to the caller and so stays owned).
+        // borrow. (`echo "$1"` is a borrow too: the interpolation copies the
+        // characters into the returned string, so nothing escapes.)
         let out = render("f() { test -n \"$1\"; }\nf hello\n");
         assert!(out.contains("fn f(p0: &str)"), "no &str param:\n{out}");
         assert!(!out.contains("p0.clone()"), "param cloned:\n{out}");
@@ -29127,24 +29156,46 @@ mod tests {
         );
     }
 
-    /// A parameter the body STORES stays owned — the caller must hand over
-    /// a `String` (a `&str` here would not compile: the callee keeps it).
+    /// A parameter copied into a local the body only FORMATS stays a borrow:
+    /// the copy dies with the frame, so the caller passes its literal with no
+    /// allocation. The local consumes the borrow (`let x = p0;`) — no
+    /// self-conversion, no `clippy::useless_conversion`.
     #[test]
-    fn a_string_param_moves_into_the_local_without_a_self_conversion() {
-        // §17: the parameter stays owned (a bare `&str` parameter would make a
-        // local that copies it a SECOND borrow, which a value-returning
-        // function cannot hand back), the local CONSUMES it (`let x = p0;`, so
-        // `needless_pass_by_value` has nothing to fire on), and the call site
-        // passes the owned word without `.into()` — `f(x.clone().into())` was
-        // `clippy::useless_conversion`, a hard `-D warnings` failure.
-        let out = render("f() { local x=\"$1\"; echo \"$x\"; }\nf hi\n");
-        assert!(out.contains("fn f(p0: String)"), "param not owned:\n{out}");
+    fn a_param_copied_into_a_frame_local_stays_a_borrow() {
+        let out = render("f() { local x=\"$1\"; echo \"hi $x\"; }\nf hi\n");
+        assert!(out.contains("fn f(p0: &str)"), "param not borrowed:\n{out}");
         assert!(
             out.contains("let x = p0;"),
-            "the local did not consume the parameter:\n{out}"
+            "the local did not take the borrow:\n{out}"
         );
+        assert!(out.contains("f(\"hi\")"), "literal not passed bare:\n{out}");
+        assert!(!out.contains("\"hi\".to_string()"), "allocation kept:\n{out}");
         assert!(!out.contains("(p0).to_string()"), "a self-copy survived:\n{out}");
         assert!(!out.contains(".clone().into()"), "a self-conversion survived:\n{out}");
+    }
+
+    /// …but when that local HANDS THE VALUE OUT (`return "$x"`, an array
+    /// store, an `export`) the parameter is retained, the caller hands over a
+    /// `String`, and the call site allocates. This is the direction that must
+    /// never be over-borrowed — a `&str` there would not compile.
+    #[test]
+    fn a_param_stored_for_later_stays_owned() {
+        for src in [
+            "f() { local x=\"$1\"; return \"$x\"; }\nf hi\n",
+            "f() { local x=\"$1\"; a=(\"$x\"); }\nf hi\n",
+            "f() { export X=\"$1\"; }\nf hi\n",
+            "f() { local x=\"$1\"; x=\"$x$1\"; echo \"$x\"; }\nf hi\n",
+        ] {
+            let out = render(src);
+            assert!(
+                out.contains("p0: String"),
+                "escaping param borrowed ({src}):\n{out}"
+            );
+            assert!(
+                out.contains("\"hi\".to_string()"),
+                "owned call site lost its allocation ({src}):\n{out}"
+            );
+        }
     }
 
     /// Unanalysable bodies (an opaque `eval`, a positional rebind, an

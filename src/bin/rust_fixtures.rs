@@ -569,7 +569,13 @@ const WBV_MIN: usize = 255;
 /// integer literal, which is where the fourth would-be hit went. Measured
 /// before -> after: 4 -> 7 with five new fixtures (44-48); each of the three
 /// is one per NEW program, so per-program inflation is zero.
-const LIT_TOS_MAX: usize = 9;
+// 12 -> 9 when the `&'static str` word-vector slice landed; 9 -> 6 for the
+// parameter-borrow verdict: `04_function`, `12_local_fn` and
+// `59_nested_arg_clone` passed `greet("there".to_string())` into an owned
+// `p0: String` only because a copy into a formatted local counted as a
+// hand-over. Those three now emit `p0: &str` and pass the literal bare, and
+// the table above names every remaining site with its reason.
+const LIT_TOS_MAX: usize = 6;
 // 7 -> 8 when `66_store_forms` landed: its one element write into a WORD array
 // built `"B".to_string()` only for `.into()` to wrap it as `Word::Owned`.
 // 14 -> 9 for the `&'static str` word-vector slice: that element write now hands
@@ -713,7 +719,10 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// one in `66_store_forms` (a word-array element write) are now borrowed
 /// `&'static str`/`Word::Borrowed` values. Nothing else moved: no fixture gained
 /// a call and every dynamic site is unchanged.
-const TOS_MAX: usize = 180;
+// 180 -> 177 in the same change: only the three call-site allocations above
+// disappeared (each fixture's own `ltos` went 1 -> 0), so the drop is exactly
+// the parameter sites and nothing else moved.
+const TOS_MAX: usize = 177;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -1454,20 +1463,13 @@ const ARITH_PLAIN_TOTAL: usize = 2;
 /// text (`ltos`), with the exact count and the reason the word MUST be owned.
 /// A word that is literal at render time is a `&'static str` everywhere else
 /// (the `wvb` column counts the borrowed word-vector slice, 255 of them), so
-/// every entry here is a case where a borrow cannot serve; an eleventh site,
-/// or a moved count, fails the run by fixture name and forces the reason to be
-/// written down instead of drifting in.
+/// every entry here is a case where a borrow cannot serve; a new site, or a
+/// moved count, fails the run by fixture name and forces the reason to be
+/// written down instead of drifting in. The three function-argument sites
+/// (`04_function`, `12_local_fn`, `59_nested_arg_clone`) left this table when
+/// the parameter verdict stopped treating a copy into a formatted local as a
+/// hand-over: those calls now pass their literal unallocated.
 const LITERAL_TO_STRING_FIXTURES: &[(&str, usize, &str)] = &[
-    (
-        "04_function",
-        1,
-        "the argument fills a `String` parameter whose body hands the value BACK (a local that copies it), so the callee keeps it and a `&str` param could not",
-    ),
-    (
-        "12_local_fn",
-        1,
-        "same owned-parameter shape as 04_function",
-    ),
     (
         "23_promote_split",
         1,
@@ -1487,11 +1489,6 @@ const LITERAL_TO_STRING_FIXTURES: &[(&str, usize, &str)] = &[
         "46_declare_assoc",
         1,
         "an associative-array KEY: the map is `HashMap<String, _>`, which owns its keys",
-    ),
-    (
-        "59_nested_arg_clone",
-        1,
-        "same owned-parameter shape as 04_function",
     ),
     (
         "72_promote_local_fn",

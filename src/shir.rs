@@ -12769,6 +12769,15 @@ pub fn analyze_param_use(prog: &IrProgram) -> HashMap<String, Vec<ParamUse>> {
     struct Acc {
         /// parameter index -> usage (grows as reads are seen)
         uses: Vec<ParamUse>,
+        /// Locals whose value leaves the call frame (see `escaped_names`).
+        /// A `local x="$1"` into a name that is NOT here is a BORROW of the
+        /// parameter, not a hand-over: the local renders as a `&str`, dies
+        /// with the frame, and the caller need not allocate.
+        escaped: HashSet<String>,
+        /// Every local the body reads at all. A name nobody reads is not a
+        /// hand-over channel worth typing as a borrow (and an unused `&str`
+        /// binding would be a dead binding).
+        reads: HashSet<String>,
         /// the body rebinds the positional list (`set --` / `shift`) or
         /// does something opaque — no verdict at all
         veto: bool,
@@ -12797,6 +12806,399 @@ pub fn analyze_param_use(prog: &IrProgram) -> HashMap<String, Vec<ParamUse>> {
         // `$0` is the script name, not a parameter
         let n: usize = name.parse().ok()?;
         (n >= 1).then(|| n - 1)
+    }
+
+    /// Names whose VALUE leaves the frame: they appear as a BARE reference in
+    /// a retaining position (`return "$x"`, `arr=("$x")`, `setVar(n, x)`, a
+    /// background/closure body). An INTERPOLATED mention (`"hi $x"`) is not
+    /// retention: the destination builds its own text from the characters, so
+    /// the source only has to be alive where it is read. This is the narrow
+    /// property `local who="$1"; echo "hi $who"` needs — the copy of `$1` dies
+    /// with the frame, so the caller can pass a borrow.
+    fn escape_info(
+        body: &[IrStmt],
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) {
+        use std::collections::HashSet;
+        let mut escaped: HashSet<String> = HashSet::new();
+        let mut reads: HashSet<String> = HashSet::new();
+
+        fn bare(e: &IrExpr) -> Option<&str> {
+            match e {
+                IrExpr::Var(n, _) => Some(n.as_str()),
+                // the A1 read form: getVar("name")
+                IrExpr::Call { func, args } if func == "getVar" => match args.first() {
+                    Some(IrExpr::Str(n, _)) if !n.is_empty() => Some(n.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        /// record every name the expression mentions (bare or baked into a
+        /// test/text string) as a READ
+        fn note_reads(e: &IrExpr, out: &mut HashSet<String>) {
+            walk_expr_generic(e, &mut |x| {
+                if let Some(n) = bare(x) {
+                    out.insert(n.to_string());
+                }
+                if let IrExpr::Str(t, _) = x {
+                    for v in crate::shir_passes::list_profile::scopes::dollar_vars(t) {
+                        out.insert(v);
+                    }
+                }
+            });
+        }
+        /// A declaration call (`builtin("local", ["x=", value])`, the `exec`
+        /// spelling, `export`/`readonly`/`declare`): the declared NAME is a
+        /// read of that name's storage, and `export`/`readonly`/a flagged decl
+        /// also ESCAPE it. The value words are reads of what they mention.
+        fn decl_call(
+            e: &IrExpr,
+            escaped: &mut HashSet<String>,
+            reads_out: &mut HashSet<String>,
+        ) -> bool {
+            let IrExpr::Call { func, args } = e else {
+                return false;
+            };
+            if !matches!(func.as_str(), "builtin" | "exec") {
+                return false;
+            }
+            let Some(IrExpr::Str(head, _)) = args.first() else {
+                return false;
+            };
+            let decl = matches!(
+                head.as_str(),
+                "export" | "readonly" | "declare" | "typeset" | "local"
+            );
+            if !decl {
+                return false;
+            }
+            let Some(IrExpr::Array(words)) = args.get(1) else {
+                return true;
+            };
+            let flagged = words
+                .iter()
+                .any(|w| matches!(w, IrExpr::Str(t, _) if t.starts_with('-')));
+            let wide = flagged || matches!(head.as_str(), "export" | "readonly");
+            for w in words {
+                if let IrExpr::Str(t, _) = w {
+                    if t.contains('=') {
+                        if let Some(name) =
+                            t.split('=').next().filter(|n| !n.is_empty() && !n.starts_with('-'))
+                        {
+                            // a declaration is not a READ of the name; only a
+                            // mention elsewhere makes it one
+                            if wide {
+                                escaped.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+                note_reads(w, reads_out);
+            }
+            true
+        }
+
+        /// A destination that chooses its OWN element type (a collection
+        /// store, a file write, `setVar`): any name the value mentions escapes,
+        /// interpolated or not — the copy protects the value, not the source's
+        /// storage, and the renderer is free to store an owned element.
+        fn retains_hard(e: &IrExpr, escaped: &mut HashSet<String>, reads_out: &mut HashSet<String>) {
+            note_reads(e, reads_out);
+            let mut all = HashSet::new();
+            note_reads(e, &mut all);
+            escaped.extend(all);
+        }
+
+        /// the value of `e` is handed to a place that outlives the frame
+        fn retains(e: &IrExpr, escaped: &mut HashSet<String>, reads_out: &mut HashSet<String>) {
+            if let Some(n) = bare(e) {
+                escaped.insert(n.to_string());
+                reads_out.insert(n.to_string());
+                return;
+            }
+            match e {
+                // an interpolation BUILDS a new string from the characters of
+                // its parts: every part is a read, never a hand-over
+                IrExpr::Interpolate(parts) => {
+                    for p in parts {
+                        if let InterpPart::Expr(x) = p {
+                            note_reads(x, reads_out);
+                        }
+                    }
+                }
+                IrExpr::Call { func, args } if func == "setVar" => {
+                    if let Some(v) = args.get(1) {
+                        retains_hard(v, escaped, reads_out);
+                    }
+                }
+                IrExpr::Array(items) => {
+                    for i in items {
+                        retains(i, escaped, reads_out);
+                    }
+                }
+                other => note_reads(other, reads_out),
+            }
+        }
+        fn walk(
+            list: &[IrStmt],
+            escaped: &mut HashSet<String>,
+            reads_out: &mut HashSet<String>,
+        ) {
+            for s in list {
+                match s {
+                    IrStmt::Return(Some(e)) | IrStmt::Exit(Some(e)) => {
+                        retains(e, escaped, reads_out)
+                    }
+                    IrStmt::DeclareArray { elements, .. } => {
+                        for e in elements {
+                            retains_hard(e, escaped, reads_out);
+                        }
+                    }
+                    IrStmt::WriteFile { content, .. } => {
+                        retains_hard(content, escaped, reads_out)
+                    }
+                    // `a=("$x")` — an ARRAY literal RHS stores owned
+                    // elements, so every name it mentions escapes.
+                    IrStmt::Assign { expr: IrExpr::Array(items), .. } => {
+                        for i in items {
+                            retains_hard(i, escaped, reads_out);
+                        }
+                    }
+                    // a collection store in the write-builtin spelling:
+                    // `Assign{a, setArray("a", [x])}` owns its elements
+                    IrStmt::Assign { expr: IrExpr::Call { func, args }, .. }
+                        if matches!(func.as_str(), "setArray" | "setArrayAppend" | "setVar") =>
+                    {
+                        for a in args {
+                            retains_hard(a, escaped, reads_out);
+                        }
+                    }
+                    IrStmt::Assign { expr, .. } => note_reads(expr, reads_out),
+                    IrStmt::Declare { init, .. } => {
+                        if let Some(i) = init {
+                            note_reads(i, reads_out);
+                        }
+                    }
+                    IrStmt::Output { value, .. } => note_reads(value, reads_out),
+                    IrStmt::Expr(e) => {
+                        if !decl_call(e, escaped, reads_out) {
+                            note_reads(e, reads_out);
+                        }
+                    }
+                    // a background body or a nested definition may run after
+                    // this frame returns: everything it mentions escapes
+                    IrStmt::Background(b) => {
+                        for st in b {
+                            if let IrStmt::Expr(e) | IrStmt::Assign { expr: e, .. } = st {
+                                note_reads(e, reads_out);
+                                let mut all = HashSet::new();
+                                note_reads(e, &mut all);
+                                escaped.extend(all);
+                            }
+                        }
+                    }
+                    IrStmt::Function { body, named_blocks, .. } => {
+                        for st in body.iter().chain(named_blocks.iter().flat_map(|(_, b)| b.iter())) {
+                            if let IrStmt::Expr(e) | IrStmt::Assign { expr: e, .. } = st {
+                                note_reads(e, reads_out);
+                                let mut all = HashSet::new();
+                                note_reads(e, &mut all);
+                                escaped.extend(all);
+                            }
+                        }
+                    }
+                    // recurse into the bodies that still run in this frame
+                    IrStmt::If { cond, then, elsifs, else_, .. } => {
+                        note_reads(cond, reads_out);
+                        walk(then, escaped, reads_out);
+                        for (c, b) in elsifs {
+                            note_reads(c, reads_out);
+                            walk(b, escaped, reads_out);
+                        }
+                        walk(else_, escaped, reads_out);
+                    }
+                    IrStmt::While { cond, body, .. } | IrStmt::DoWhile { cond, body, .. } => {
+                        note_reads(cond, reads_out);
+                        walk(body, escaped, reads_out);
+                    }
+                    IrStmt::For { iter, body, .. } => {
+                        note_reads(iter, reads_out);
+                        walk(body, escaped, reads_out);
+                    }
+                    IrStmt::ForInit { init, cond, step, body } => {
+                        walk(init, escaped, reads_out);
+                        note_reads(cond, reads_out);
+                        walk(step, escaped, reads_out);
+                        walk(body, escaped, reads_out);
+                    }
+                    IrStmt::Block(b) | IrStmt::Subshell(b) => walk(b, escaped, reads_out),
+                    IrStmt::Case { discriminant, clauses } => {
+                        note_reads(discriminant, reads_out);
+                        for c in clauses {
+                            walk(&c.body, escaped, reads_out);
+                        }
+                    }
+                    IrStmt::Try { body, excepts, else_body, finally_body } => {
+                        walk(body, escaped, reads_out);
+                        for e in excepts {
+                            walk(&e.body, escaped, reads_out);
+                        }
+                        walk(else_body, escaped, reads_out);
+                        walk(finally_body, escaped, reads_out);
+                    }
+                    IrStmt::Redirect { inner, redirects } => {
+                        for r in redirects {
+                            note_reads(&r.target, reads_out);
+                        }
+                        walk(inner, escaped, reads_out);
+                    }
+                    IrStmt::Pipeline { stages, .. } => {
+                        for st in stages {
+                            walk(st, escaped, reads_out);
+                        }
+                    }
+                    // The `Exec` statement form of a builtin (`local x=`,
+                    // `export x=`): the only shape where a stored value can
+                    // stay a borrow.
+                    IrStmt::Exec { cmd, args, .. } => {
+                        let head = match cmd {
+                            IrExpr::Str(h, _) | IrExpr::Ident(h) => h.as_str(),
+                            _ => "",
+                        };
+                        let decl = matches!(
+                            head,
+                            "export" | "readonly" | "declare" | "typeset" | "local"
+                        );
+                        if decl {
+                            let flagged = args.iter().any(|w| {
+                                matches!(w, IrExpr::Str(t, _) if t.starts_with('-'))
+                            });
+                            let wide = flagged || matches!(head, "export" | "readonly");
+                            let mut i = 0;
+                            while i < args.len() {
+                                if let IrExpr::Str(w, _) = &args[i] {
+                                    if let Some(name) =
+                                        w.strip_suffix('=').filter(|n| !n.is_empty())
+                                    {
+                                        if wide {
+                                            escaped.insert(name.to_string());
+                                        }
+                                        note_reads(&args[i], reads_out);
+                                        if let Some(v) = args.get(i + 1) {
+                                            note_reads(v, reads_out);
+                                        }
+                                        i += 2;
+                                        continue;
+                                    }
+                                }
+                                note_reads(&args[i], reads_out);
+                                i += 1;
+                            }
+                        } else {
+                            note_reads(cmd, reads_out);
+                            for a in args {
+                                note_reads(a, reads_out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk(body, &mut escaped, &mut reads);
+
+        // A name ASSIGNED more than once is not a single handed-over copy: the
+        // second write could outlive the first read, so it stays owned.
+        fn count_writes(list: &[IrStmt], counts: &mut std::collections::HashMap<String, usize>) {
+            for s in list {
+                match s {
+                    IrStmt::Assign { targets, .. } => {
+                        for t in targets {
+                            if t.indices.is_empty() {
+                                *counts.entry(t.var.clone()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    IrStmt::Declare { vars, .. } => {
+                        for v in vars {
+                            *counts.entry(v.name.clone()).or_insert(0) += 1;
+                        }
+                    }
+                    IrStmt::Expr(IrExpr::Call { func, args })
+                        if matches!(func.as_str(), "builtin" | "exec") =>
+                    {
+                        if let Some(IrExpr::Array(words)) = args.get(1) {
+                            for w in words {
+                                if let IrExpr::Str(t, _) = w {
+                                    let name = t.split('=').next().unwrap_or("");
+                                    if t.contains('=') && !name.is_empty() {
+                                        *counts.entry(name.to_string()).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    IrStmt::Exec { args, .. } => {
+                        for w in args {
+                            if let IrExpr::Str(t, _) = w {
+                                let name = t.split('=').next().unwrap_or("");
+                                if t.contains('=') && !name.is_empty() {
+                                    *counts.entry(name.to_string()).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
+                    IrStmt::If { then, elsifs, else_, .. } => {
+                        count_writes(then, counts);
+                        for (_, b) in elsifs {
+                            count_writes(b, counts);
+                        }
+                        count_writes(else_, counts);
+                    }
+                    IrStmt::While { body, .. }
+                    | IrStmt::For { body, .. }
+                    | IrStmt::DoWhile { body, .. }
+                    | IrStmt::Block(body)
+                    | IrStmt::Subshell(body)
+                    | IrStmt::Redirect { inner: body, .. } => count_writes(body, counts),
+                    IrStmt::ForInit { init, step, body, .. } => {
+                        count_writes(init, counts);
+                        count_writes(step, counts);
+                        count_writes(body, counts);
+                    }
+                    IrStmt::Case { clauses, .. } => {
+                        for c in clauses {
+                            count_writes(&c.body, counts);
+                        }
+                    }
+                    IrStmt::Try { body, excepts, else_body, finally_body } => {
+                        count_writes(body, counts);
+                        for e in excepts {
+                            count_writes(&e.body, counts);
+                        }
+                        count_writes(else_body, counts);
+                        count_writes(finally_body, counts);
+                    }
+                    IrStmt::Pipeline { stages, .. } => {
+                        for st in stages {
+                            count_writes(st, counts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        count_writes(body, &mut counts);
+        for (n, c) in counts {
+            if c > 1 {
+                escaped.insert(n);
+            }
+        }
+        (escaped, reads)
     }
 
     /// Does this expression CONTAIN a positional read (any position)?
@@ -12884,6 +13286,26 @@ pub fn analyze_param_use(prog: &IrProgram) -> HashMap<String, Vec<ParamUse>> {
                 self.mark(i, ParamUse::Own);
             }
         }
+        /// Storing `e` into `target` retains a positional ONLY when that
+        /// target can outlive the call frame. `local who="$1"` inside a
+        /// function that only formats `who` keeps the value in the frame (the
+        /// local is a `&str`), so the parameter stays a borrow and the caller
+        /// passes its literal without a `.to_string()`. A target that is not a
+        /// frame local — reassigned, returned, put into a collection, captured,
+        /// stored in the environment — retains the value as before. An
+        /// expression that merely CONTAINS a positional (`"$1-x"`, `$(…$1…)`)
+        /// is always retained: the store builds a new owned value.
+        fn store_from(&mut self, e: &IrExpr, target: Option<&str>) {
+            let bare = positional_index(e).is_some();
+            let stays = target
+                .is_some_and(|t| !self.escaped.contains(t) && self.reads.contains(t));
+            if bare && stays {
+                self.mark_borrowed_in(e);
+            } else {
+                self.mark_owned_in(e);
+            }
+        }
+
         /// Every positional mentioned in `e` is merely borrowed.
         fn mark_borrowed_in(&mut self, e: &IrExpr) {
             let mut hits: Vec<usize> = Vec::new();
@@ -12911,10 +13333,20 @@ pub fn analyze_param_use(prog: &IrProgram) -> HashMap<String, Vec<ParamUse>> {
         match s {
             // STORING a positional (or anything derived from one) retains
             // the value: `local x="$1"`, `arr=("$1")`, `x=$1`.
-            IrStmt::Assign { expr, .. } => acc.mark_owned_in(expr),
-            IrStmt::Declare { init, .. } => {
+            IrStmt::Assign { targets, expr, .. } => {
+                let target = match targets.as_slice() {
+                    [t] if t.indices.is_empty() => Some(t.var.as_str()),
+                    _ => None,
+                };
+                acc.store_from(expr, target);
+            }
+            IrStmt::Declare { vars, init, .. } => {
                 if let Some(i) = init {
-                    acc.mark_owned_in(i);
+                    let target = match vars.as_slice() {
+                        [v] => Some(v.name.as_str()),
+                        _ => None,
+                    };
+                    acc.store_from(i, target);
                 }
             }
             IrStmt::DeclareArray { elements, .. } => {
@@ -12955,25 +13387,38 @@ pub fn analyze_param_use(prog: &IrProgram) -> HashMap<String, Vec<ParamUse>> {
                     "local" | "declare" | "typeset" | "export" | "readonly"
                         | "read" | "mapfile" | "readarray"
                 );
-                for a in args.iter().skip(1) {
-                    if retains {
-                        // a decl word `name=` (its VALUE word follows) or a
-                        // `name=value` literal: the assignment stores into
-                        // the variable, so the value is retained
-                        acc.mark_owned_in(a);
-                        // `local x=` + a separate value word: the word after
-                        // an empty `name=` is the stored value
-                        if let IrExpr::Str(n, _) = a {
-                            if n.ends_with('=') {
-                                // the FOLLOWING array element is the value
-                                // (handled by the flat mark above for the
-                                // `name=value` form; an empty `name=` is
-                                // followed by the value word in the same
-                                // array, which the mark above already covers
-                                // because the whole array is walked)
-                                let _ = n;
+                // `local x=` + the following word is the ONE shape where the
+                // value can stay a borrow (the target decides, see
+                // `store_from`); every other decl word retains.
+                let mut paired: std::collections::HashSet<usize> =
+                    std::collections::HashSet::new();
+                if retains {
+                    if let Some(IrExpr::Array(words)) = args.get(1) {
+                        let mut i = 0;
+                        while i < words.len() {
+                            let name = match &words[i] {
+                                IrExpr::Str(w, _) => w
+                                    .strip_suffix('=')
+                                    .filter(|n| !n.is_empty() && !n.contains('='))
+                                    .map(|n| n.to_string()),
+                                _ => None,
+                            };
+                            if let (Some(n), Some(v)) = (name, words.get(i + 1)) {
+                                acc.store_from(v, Some(&n));
+                                paired.insert(i + 1);
+                                i += 2;
+                                continue;
                             }
+                            i += 1;
                         }
+                    }
+                }
+                for (idx, a) in args.iter().enumerate().skip(1) {
+                    if retains {
+                        if paired.contains(&idx) {
+                            continue;
+                        }
+                        acc.mark_owned_in(a);
                     } else {
                         walk_expr_borrowed(a, acc);
                     }
@@ -13283,8 +13728,11 @@ pub fn analyze_param_use(prog: &IrProgram) -> HashMap<String, Vec<ParamUse>> {
         if ambiguous.contains(&name) {
             continue;
         }
+        let (escaped, reads) = escape_info(body);
         let mut acc = Acc {
             uses: Vec::new(),
+            escaped,
+            reads,
             veto: false,
             wild: false,
         };
@@ -13358,18 +13806,47 @@ fn ternary_targets(s: &IrStmt, out: &mut Vec<String>) {
 }
 
 pub fn analyze_var_borrowable(prog: &IrProgram) -> std::collections::HashSet<String> {
-    use crate::ir::{InterpPart, IrExpr, IrStmt, VarKind};
-    use std::collections::HashSet;
+    use crate::ir::VarKind;
 
     // ── 1. immutability: exactly the const verdict ────────────────────
-    let immutable: HashSet<String> = analyze_var_const(prog)
+    let immutable: std::collections::HashSet<String> = analyze_var_const(prog)
         .into_iter()
         .filter(|(_, k)| *k == VarKind::Const)
         .map(|(n, _)| n)
         .collect();
     if immutable.is_empty() {
-        return HashSet::new();
+        return std::collections::HashSet::new();
     }
+
+    // ── 2. every read of the value is a borrow ────────────────────────
+    let Some((read, retained)) = analyze_borrow_scan(prog) else {
+        // an unclassifiable construct anywhere: withhold the whole verdict
+        // rather than risk a dangling borrow
+        return std::collections::HashSet::new();
+    };
+    immutable
+        .into_iter()
+        .filter(|n| read.contains(n) && !retained.contains(n))
+        .collect()
+}
+
+/// The read/retain half of [`analyze_var_borrowable`]: every variable READ
+/// anywhere in the program, and the subset read in a position that RETAINS the
+/// value (a return, a collection store, an environment write, a closure or
+/// background body that outlives the frame). `None` means the program contains
+/// a construct the walk cannot classify, so no name has a verdict.
+///
+/// A name in `read` but not in `retained` provably does not leave its frame —
+/// the property both the variable verdict and [`analyze_param_use`]'s
+/// hand-over test need.
+pub fn analyze_borrow_scan(
+    prog: &IrProgram,
+) -> Option<(
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+)> {
+    use crate::ir::{InterpPart, IrExpr, IrStmt};
+    use std::collections::HashSet;
 
     // ── 2. every read of the value is a borrow ────────────────────────
     // `retained` collects names read in a retaining position; `read`
@@ -13717,12 +14194,9 @@ pub fn analyze_var_borrowable(prog: &IrProgram) -> std::collections::HashSet<Str
     if acc.veto {
         // an unclassifiable construct anywhere: withhold the whole verdict
         // rather than risk a dangling borrow
-        return HashSet::new();
+        return None;
     }
-    immutable
-        .into_iter()
-        .filter(|n| acc.read.contains(n) && !acc.retained.contains(n))
-        .collect()
+    Some((acc.read, acc.retained))
 }
 
 pub fn analyze_shift_offsets(prog: &IrProgram) -> HashMap<String, usize> {

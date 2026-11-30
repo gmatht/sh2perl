@@ -77,12 +77,12 @@ fn main() {
     while __s.ends_with('\n') { __s.pop(); }
     __s
 };
-    label(out);
-    label(other);
+    label(&out);
+    label(&other);
     std::process::exit(__SH_RC.load(Ordering::SeqCst));
 }
 
-fn label(p0: String) {
+fn label(p0: &str) {
     let tag = p0;
     __sh_print_words::<Word>(&[&[format!("<{tag}>\n").into()]]);
     __SH_RC.store(0, Ordering::SeqCst);
