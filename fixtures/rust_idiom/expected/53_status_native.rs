@@ -261,12 +261,12 @@ fn main() {
     __SH_RC.store(__sh_run_argv(&["nosuch_xyz".into()], 9), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("lone-missing rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["nosuch_xyz".into()].as_slice(), vec!["cat".into()].as_slice()], None, None, 11), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["nosuch_xyz"], &["cat"]], None, None, 11), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("pipe-missing rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
     __SH_RC.store(__sh_run_argv(&["./noexec.sh".into()], 13), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("lone-noexec rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["./noexec.sh".into()].as_slice(), vec!["cat".into()].as_slice()], None, None, 15), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["./noexec.sh"], &["cat"]], None, None, 15), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("pipe-noexec rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
     __SH_RC.store(0, Ordering::SeqCst);
 }

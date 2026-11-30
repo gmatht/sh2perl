@@ -256,7 +256,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout3);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["wc".into(), "-l".into()].as_slice()], Some(&__sh_pbuf2), None, 0), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["wc", "-l"]], Some(&__sh_pbuf2), None, 0), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("ps2={}-{}", __sh_ps_word(0), __sh_ps_word(1)).into()]], true);
     __SH_RC.store(0, Ordering::SeqCst);
 }

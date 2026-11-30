@@ -208,7 +208,7 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["ls".into(), "-1".into()].as_slice(), vec!["wc".into(), "-l".into()].as_slice()], None, None, 2), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["ls", "-1"], &["wc", "-l"]], None, None, 2), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;

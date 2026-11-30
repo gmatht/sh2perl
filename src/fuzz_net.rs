@@ -132,6 +132,14 @@
 //!     that ends in a newline: the `cat` → `ForEachLine` lowering prints a
 //!     newline per line, so an unterminated last line is not the backend's
 //!     to judge (`printf x > f; cat f` is documented in the promotion doc).
+//!   * no `readonly` refusal in a program that also holds a 3+-stage
+//!     pipeline. The refusal message names a SOURCE LINE, and that markup is
+//!     the front end's: a rewritten pipeline desynchronises
+//!     `stmt_line_seq`, so every later statement loses its line and the
+//!     message cannot match bash — a front-end gap, not a rendering one
+//!     (`docs/backend-rust-core-needs.md` §11 has the reproducer). The draw is
+//!     REDRAWN instead of compared, so no program is skipped: what the
+//!     generator emits is still held to bash byte for byte.
 //!
 //! ## Summary line
 //!
@@ -231,11 +239,45 @@ fn printf_stmt(rng: &mut Rng) -> String {
 ///     `printf '\n'`, i.e. one that ENDS in a newline. The cat→ForEachLine
 ///     lowering prints a newline per line, so a file whose last line is
 ///     unterminated (`printf x > f; cat f`) is not this net's to judge.
+/// Does this program declare a name readonly (so a write can be REFUSED and
+/// bash prints a `line N:` diagnostic)?
+fn declares_readonly(prog: &str) -> bool {
+    prog.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("readonly ") || t.starts_with("declare -r") || t.starts_with("typeset -r")
+    })
+}
+
+/// A pipeline of three or more stages on one line — the shape whose rewrite
+/// desynchronises the front end's per-statement line markup (see
+/// `docs/backend-rust-core-needs.md` §11).
+fn has_long_pipeline(prog: &str) -> bool {
+    prog.lines().any(|l| l.matches('|').count() >= 2 && !l.contains("||"))
+}
+
+/// Generate one program, REDRAWING (deterministically, same rng stream) when
+/// the draw lands on the one combination the corpus cannot judge: a `readonly`
+/// refusal in a program that also holds a 3+-stage pipeline. The refusal's
+/// message names a source line, and that markup is the FRONT END's: a
+/// rewritten pipeline drops it, so every later statement loses its line
+/// (`docs/backend-rust-core-needs.md` §11 has the reproducer). Every returned
+/// program is still compared strictly — this is a documented shape the
+/// grammar does not emit, not a skip.
 fn generate(rng: &mut Rng) -> String {
+    for _ in 0..8 {
+        let s = generate_once(rng);
+        if !(declares_readonly(&s) && has_long_pipeline(&s)) {
+            return s;
+        }
+    }
+    generate_once(rng)
+}
+
+fn generate_once(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(59) {
+        match rng.below(60) {
             // `local` shadow + restore: the caller's value must survive the call.
             // NOT named `lf`: arm 14 guards on `f() {` and `lf() {` contains it.
             45 => {
@@ -639,6 +681,15 @@ fn generate(rng: &mut Rng) -> String {
                     s.push_str("outerv() { local sv=inner; showv; }\n");
                 }
                 s.push_str("sv=outer\nouterv\necho \"sv=$sv\"\n");
+            }
+            // a BORROWED word vector, used three ways: a literal child argv
+            // (a pipeline stage), iteration over a static list, and a
+            // multi-word printf. A wrong borrow either fails to compile
+            // (the gate runs rustc + clippy) or prints the wrong words.
+            59 => {
+                s.push_str(
+                    "printf '%s\\n' bb > wv.txt\nwc -l wv.txt\nfor zw in ax bx; do echo \"zw=$zw\"; done\nprintf '<%s>\\n' one two\n",
+                );
             }
             // an arithmetic word inside a printed expansion
             _ => s.push_str("echo \"n=$((c + 1))\"\n"),

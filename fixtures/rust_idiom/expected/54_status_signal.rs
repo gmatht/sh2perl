@@ -229,7 +229,7 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
 });
 fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sh".into(), "-c".into(), "kill -TERM $$".into()].as_slice(), vec!["cat".into()].as_slice()], None, None, 6), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["sh", "-c", "kill -TERM $$"], &["cat"]], None, None, 6), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("sig rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]]);
     __SH_RC.store(0, Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
@@ -244,7 +244,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout2);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sh".into(), "-c".into(), "kill -TERM $$".into()].as_slice(), vec!["cat".into()].as_slice()], Some(&__sh_pbuf1), None, 8), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["sh", "-c", "kill -TERM $$"], &["cat"]], Some(&__sh_pbuf1), None, 8), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("mid-sig rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]]);
     __SH_RC.store(0, Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
@@ -259,7 +259,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout4);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["nosuch_xyz".into()].as_slice(), vec!["cat".into()].as_slice()], Some(&__sh_pbuf3), None, 10), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["nosuch_xyz"], &["cat"]], Some(&__sh_pbuf3), None, 10), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("mid-missing rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]]);
     __SH_RC.store(0, Ordering::SeqCst);
 }

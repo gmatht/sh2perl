@@ -430,11 +430,14 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// is a real loss of the borrowed form and must be explained, not absorbed.
 /// 165 -> 176 when `62_printf_literal_fields` joined (eleven borrowed sites:
 /// its literal-format word lists and the `&str` arguments of the baked
-/// `__sh_printf_conv` calls), then 176 -> 181 for `63_promote_shapes`, whose
-/// five borrowed sites are the promoted bindings' own uses — the promotion
-/// emits a `let` and the read IS the borrow, so this is the promotion paying
-/// off, not new waste.
-const WBV_MIN: usize = 181;
+/// `__sh_printf_conv` calls), 176 -> 181 for `63_promote_shapes` (the promoted
+/// bindings' own uses: the `let` is the borrow), then 181 -> 209 when the
+/// word-vector pass learned to classify a `vec![literal…].as_slice()` group:
+/// every literal PIPELINE STAGE became `&[&["ls", "-1"]]` instead of a heap
+/// `Vec` per stage (owned static groups across the corpus: 22 -> 2, and both
+/// survivors need a real `Vec` — the array store's mutable word class and
+/// `__sh_cat`'s clone-cheap `Vec<Word>` argument).
+const WBV_MIN: usize = 209;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -561,11 +564,11 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// number. It follows the measurement down: the count is deterministic over
 /// the committed corpus, so no slack is justified.
 /// 125 -> 130 when `62_printf_literal_fields` joined (the `__sh_printf_conv`
-/// body plus its one dynamic `read -r`), then 130 -> 136 for the two promotion
-/// fixtures: 3 each, and none of them at a promoted use site — `63`'s three
-/// are the store lines it still keeps and `64`'s three are the store's own
-/// text path (all-store by construction). So promotion adds no string copy.
-const TOS_MAX: usize = 136;
+/// body plus its one dynamic `read -r`), 130 -> 136 for the two promotion
+/// fixtures (none at a promoted use site), then 136 -> 140 for
+/// `65_word_vectors`: four, and every one is the STORE's text path for the word
+/// read from a file — the borrowed groups contribute none, which is the point.
+const TOS_MAX: usize = 140;
 
 /// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
 /// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
@@ -621,13 +624,11 @@ const STATICS_MAX: usize = 6;
 /// program the maximum did NOT move (still 6), which is the check that this
 /// is corpus growth rather than a new per-program fan-out.
 ///
-/// 154 -> 159 when `62_printf_literal_fields` joined, then 159 -> 166 for the
-/// two promotion fixtures (5 + 2): `63` still carries the redirect/state/sink
-/// cells its pipeline and store lines need, and `64` — all-store by
-/// construction — carries the merged `__SH_VARS` and its status cell. The
-/// per-program pin did NOT move (6), so this is corpus growth, not fan-out;
-/// note what promotion does NOT do here: it never adds a static per name.
-const STATICS_TOTAL: usize = 166;
+/// 154 -> 159 when `62_printf_literal_fields` joined, 159 -> 166 for the two
+/// promotion fixtures (5 + 2), then 166 -> 171 for `65_word_vectors` (5: the
+/// redirect sink and state cells its prompt pipeline and `read -r` need). The
+/// per-program pin did NOT move (6), so this is corpus growth, not fan-out.
+const STATICS_TOTAL: usize = 171;
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -1191,6 +1192,42 @@ const PROMOTION_EXPECT: &[(&str, &[&str], &[&str])] = &[
     ),
 ];
 
+/// Fixtures that PIN the word-vector representation decision, both ways.
+///
+/// `must` are the BORROWED forms: a word list whose words are all known at
+/// render time is a static slice of `&'static str` (`&[&["done"]]`) at its
+/// construction site and at every consumer. `must_not` are the owning shapes
+/// that would come back if the classification regressed — the gate fails on a
+/// `vec!["lit"…` word list, which is exactly `&[vec!["done".to_string()]]`
+/// after the per-word allocation is removed.
+///
+/// The third column is the DYNAMIC side pinned positively: a word that is only
+/// known at run time keeps its `Cow` element (and the turbofish that pins the
+/// element type) even though the GROUP is still a borrowed slice — so a
+/// "borrow everything" rewrite fails here instead of silently allocating.
+const WORD_VEC_EXPECT: &[(&str, &[&str], &[&str])] = &[
+    (
+        "65_word_vectors",
+        &[
+            // echo of a literal word
+            "__sh_print_words(&[&[\"done\"]]",
+            // a child process whose argv is all literal
+            "__sh_pipe(&[&[\"wc\", \"-l\"]]",
+            // a static loop list
+            "for w in [\"alpha\", \"beta\"]",
+            // the runtime word keeps a Cow element in a borrowed group
+            "__sh_print_words::<Word>(&[&[__sh_v_s(\"line\").into()]",
+        ],
+        &["vec![\"done\"", "vec![\"wc\"", "vec![\"alpha\""],
+    ),
+    // every stage of a two-stage pipeline is a literal argv
+    (
+        "03_capture",
+        &["__sh_pipe(&[&[\"ls\", \"-1\"], &[\"wc\", \"-l\"]]"],
+        &["vec![\"ls\"", "vec![\"wc\""],
+    ),
+];
+
 /// The strict idiom set: the idiomatic-vs-ugly idioms the generated Rust is
 /// expected to satisfy, named one by one so a reader can diff the measurement.
 /// This is a set of IDIOMS — ownership, borrowing and conversion waste — not a
@@ -1718,6 +1755,27 @@ fn main() {
         // The promotion boundary, asserted from the emitted text on both sides:
         // a promoted name must be bound by a `let`, a poison name must still
         // reach the store under its own literal key.
+        // The word-vector representation, asserted from emitted TEXT: a
+        // render-time-literal group must be `&[&["…"]]` (never a `vec!`), and
+        // a runtime word must still be a `Cow` element inside a borrowed group.
+        if let Some((_, must, must_not)) = WORD_VEC_EXPECT.iter().find(|(f, _, _)| *f == name) {
+            for s in *must {
+                if !code.contains(s) {
+                    println!(
+                        "{name:<20} WORD-VEC-MISSING: `{s}` — a render-time-literal word vector must stay a static slice"
+                    );
+                    failures += 1;
+                }
+            }
+            for s in *must_not {
+                if code.contains(s) {
+                    println!(
+                        "{name:<20} WORD-VEC-OWNED: `{s}` regressed to an owning word vector"
+                    );
+                    failures += 1;
+                }
+            }
+        }
         if let Some((_, want_let, want_store)) =
             PROMOTION_EXPECT.iter().find(|(f, _, _)| *f == name)
         {

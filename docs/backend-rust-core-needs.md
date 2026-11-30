@@ -665,3 +665,44 @@ The reference static backend — Zig's sibling (same native semantics,
 comptime→types), C's successor (safety + the same POSIX model), and the
 author of the A1 serializer every other backend consumes. The wasm
 registry (Plan 12) is shared with JS/Zig/Lua/Java.
+
+## 11. CORE REQUEST: per-statement line markup is dropped after a pipeline
+
+Found by the differential net (`rust_fuzz`), not by a fixture. A program that
+combines a **multi-stage pipeline whose stages read files** with a later
+`readonly` write loses its per-statement line markup from the pipeline on, so
+the Rust backend cannot name the offending line the way bash does:
+
+```sh
+b="seed"
+readonly R="$b"
+printf '%s\n' "$b" > pa.txt
+printf '%s\n' zz "$b" > pb.txt
+cat pa.txt pb.txt | tr a-z A-Z | wc -l
+R="main"
+echo "r=$R rc=$?"
+rn() { R="$b-y"; echo "rn-after"; }
+rn
+echo "rn=$R rc=$?"
+```
+
+bash names lines 13/16; the emitter renders the function-body write with the
+line of an EARLIER statement because `IrProgram::stmt_line_seq` is zeroed from
+the pipeline onward (`[1,2,3,4,5,6,7,7,8,8,0,0,0,38,0,…]`). The re-key in
+`ast_to_ir_with_lines` pairs the lowering's post-order record with the lowered
+tree by STATEMENT EQUALITY; the pipeline's rewritten statement/children do not
+match their pre-images, the cursor desynchronises, and every later statement
+gets 0 (or, worse, a line belonging to another statement).
+
+Backend side, done here: a statement with no markup now renders with `cur_line`
+CLEARED, so a refusal inside it prints the bare `<prog>:` prefix instead of a
+different statement's line (the contract the code already documented).
+
+What the core needs: a per-statement line that survives a rewrite — either a
+line field on `IrStmt` (so transforms carry it), or re-keying that does not
+depend on structural equality (e.g. keeping a `(pre_stmt_id, line)` table and
+giving synthesized statements their parent's line). Until then, a program of
+this shape prints the line without the `line N:` part where bash prints it, and
+the fuzz net's grammar does not generate the combination (a `readonly` refusal
+after a file-reading multi-stage pipeline), because it is the front end's
+statement identity that is missing, not the backend's rendering.

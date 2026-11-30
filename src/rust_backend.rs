@@ -3864,11 +3864,17 @@ fn word_slice_pass(t: &str) -> String {
                     return Some(call);
                 }
                 let inner = list.strip_prefix("&[")?.strip_suffix(']')?;
-                // a group that is not a plain `vec![…]` is a runtime `Vec`
-                // (`.as_slice()`): the list is already in its borrowed form,
-                // so keep it verbatim and pin the element type
+                // A group is CLASSIFIABLE when its words are spelled as a
+                // `vec![…]` — with or without the `.as_slice()` the pipeline
+                // emitter appends. `.as_slice()` alone does not make a group
+                // run-time: `vec!["ls".into()].as_slice()` is a literal vec,
+                // and leaving it as a `Vec` would allocate a heap vector per
+                // pipeline stage for words that are all `&'static str`. A
+                // Vec-valued expression (`__ws.as_slice()`) has no `vec![`
+                // head and still lands in the mixed branch below.
                 let all_vec = split_args(inner).iter().all(|g| {
                     let g = g.trim();
+                    let g = g.strip_suffix(".as_slice()").unwrap_or(g);
                     g.starts_with("vec![") && g.ends_with(']')
                 });
                 if !all_vec {
@@ -3897,6 +3903,8 @@ fn word_slice_pass(t: &str) -> String {
                 let mut all_literal = true;
                 let mut any_elem = false;
                 for g in split_args(inner) {
+                    let g = g.trim();
+                    let g = g.strip_suffix(".as_slice()").unwrap_or(g);
                     let elems_src = g.strip_prefix("vec![")?.strip_suffix(']')?;
                     let elems = split_args(elems_src);
                     if !elems.is_empty() && !elems.iter().all(|e| e.is_empty()) {
@@ -15792,6 +15800,16 @@ impl Render {
             .get(&(s as *const IrStmt as usize))
             .copied()
         else {
+            // No markup for THIS statement: a synthesized or rewritten one
+            // (the front end re-keys lines by statement equality, so a
+            // rewrite loses its pre-image). It inherits the enclosing
+            // statement's line, which is what a synthesized statement should
+            // name — three corpus fixtures depend on that (`03_capture`,
+            // `21_pipeline_interleave`, the 3+-stage pipeline shapes). A
+            // program whose markup is DROPPED rather than merely sparse still
+            // cannot name bash's line: that is the front-end gap in
+            // `docs/backend-rust-core-needs.md` §11, not something inheritance
+            // can fix.
             self.stmt_body(s);
             return;
         };
@@ -26835,9 +26853,17 @@ mod tests {
             borrow_word_vecs(r#"__sh_print_words(&[__ws.as_slice()], true)"#),
             r#"__sh_print_words::<Word>(&[__ws.as_slice()], true)"#
         );
+        // the pipeline emitter appends `.as_slice()` to every stage; a
+        // LITERAL stage is still a static slice, not a heap vector
         assert_eq!(
             borrow_word_vecs(r#"__sh_pipe(&[vec!["ls".into()].as_slice()], None, None)"#),
-            r#"__sh_pipe::<Word>(&[vec!["ls".into()].as_slice()], None, None)"#
+            r#"__sh_pipe(&[&["ls"]], None, None)"#
+        );
+        // a stage with a runtime word keeps `Cow` elements (and the
+        // turbofish that pins the element type)
+        assert_eq!(
+            borrow_word_vecs(r#"__sh_pipe(&[vec!["ls".into(), d].as_slice()], None, None)"#),
+            r#"__sh_pipe::<Word>(&[&["ls".into(), d]], None, None)"#
         );
         // every stage of a pipeline is a literal argv
         assert_eq!(

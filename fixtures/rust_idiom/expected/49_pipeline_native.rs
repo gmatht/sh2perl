@@ -246,7 +246,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout1);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["sort".into()].as_slice()], Some(&__sh_pbuf0), None, 6), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["sort"]], Some(&__sh_pbuf0), None, 6), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf2: Vec<u8> = Vec::new();
     {
@@ -260,7 +260,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout3);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["head".into(), "-1".into()].as_slice(), vec!["tr".into(), "x".into(), "X".into()].as_slice()], Some(&__sh_pbuf2), None, 7), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["head", "-1"], &["tr", "x", "X"]], Some(&__sh_pbuf2), None, 7), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf4: Vec<u8> = Vec::new();
     {
@@ -273,7 +273,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout5);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["grep".into(), "one".into()].as_slice()], Some(&__sh_pbuf4), None, 0), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["grep", "one"]], Some(&__sh_pbuf4), None, 0), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf6: Vec<u8> = Vec::new();
     {
@@ -286,7 +286,7 @@ fn main() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout7);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["grep".into(), "zzz".into()].as_slice()], Some(&__sh_pbuf6), None, 0), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["grep", "zzz"]], Some(&__sh_pbuf6), None, 0), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("fail-rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
     {
         let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
@@ -300,7 +300,7 @@ fn main() {
     __SH_RC.store(__sh_stage(&["grep".into(), "-h".into(), ".".into(), "pipe_in.txt".into()], None, None, Some("pipe_out.txt"), false, 13), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
     __sh_pbuf8.clear();
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["wc".into(), "-c".into()].as_slice()], Some(&__sh_pbuf8), None, 13), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["wc", "-c"]], Some(&__sh_pbuf8), None, 13), Ordering::SeqCst);
     __SH_RC.store(__sh_stage(&["wc".into(), "-l".into()], None, Some("pipe_out.txt"), None, false, 14), Ordering::SeqCst);
     std::process::exit(__SH_RC.load(Ordering::SeqCst));
 }

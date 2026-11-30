@@ -321,7 +321,7 @@ fn fn_pipe() {
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout7);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe::<Word>(&[vec!["cat".into()].as_slice()], Some(&__sh_pbuf6), None, 0), Ordering::SeqCst);
+    __SH_RC.store(__sh_pipe(&[&["cat"]], Some(&__sh_pbuf6), None, 0), Ordering::SeqCst);
     println!("q={q}");
     __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }
