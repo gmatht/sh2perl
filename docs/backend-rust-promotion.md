@@ -398,3 +398,38 @@ cargo run --bin rust_fixtures -- --score   # idiomatic counts, per family
 cargo test --lib promotion_poison_tests    # one case per poison category
 cargo test --lib rust_backend::            # emitter tests
 ```
+
+## The store: ONE per program, not one per variable
+
+Everything promotion refuses shares a single store. It is one
+`thread_local! { static __SH_VARS: RefCell<__ShStore> }` per program —
+`__ShStore { vars: BTreeMap<String, __ShVar>, ro_trip, unwind }`, where
+`__ShVar { val: __ShVal, readonly, exported }` and `__ShVal` is the class
+(`Str`/`Int`/`Words`/`Ints`/`Map`). There is no `static __SHV_<name>`
+anywhere: twelve stored variables in `22_vars_store` are one static, and the
+harness pins both halves — `VSTORE_MAX = 1` (store statics per program) and
+`PER_VAR_STATICS_MAX = 0` (per-variable statics), plus a per-fixture
+`PER-VARIABLE-STATIC` / `STORE-FANOUT` / `STORE-MISSING` assertion that names
+the program the corpus maximum could not.
+
+Consumers, all through the one store under the variable's own key:
+
+| consumer | emitted form |
+|---|---|
+| scalar read / write | `__sh_v_s("n")`, `__sh_v_set_s("n", …)` (`_i` for integers) |
+| substring / length | `__sh_v_len("n")`, the `__sh_v_s` path then slicing |
+| array element read / write / length | `__sh_v_w_at("arr", i)`, `__sh_vw_w("arr", \|v\| …)`, `__sh_v_len("arr")` |
+| map entry | `__sh_v_m`/`__sh_vw_m`, `__sh_v_put`/`__sh_v_unset` |
+| `readonly` / refused write | `__sh_v_rc_trip()` + `__sh_v_at(line)` for the message |
+| `local` on a stored name | `let __sh_local1 = __sh_local_guard(&["n"]);` — save and restore in the same store |
+| `export`ed value a child reads | `__sh_v_export("exported")`, then the child's env sync |
+
+`66_store_forms` is the fixture that exercises every row of that table at once
+(cross-scope write and read, a promoted `local` shadowing a stored name, an
+exported value read by a child process, and an array element write/read/length),
+and `STORE_SHAPE_EXPECT` asserts those exact shapes in its emitted text, so a
+wrong store shape fails on text rather than surviving because the output
+happened to match. It also found a real bug: a WORD array's element write
+emitted the int array's closure accessor `__sh_vw_n`, a helper the program never
+registers — the word class's `__sh_vw_w` is the right one, and fuzz arm 60 keeps
+that shape in the net.

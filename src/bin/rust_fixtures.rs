@@ -482,7 +482,12 @@ const WBV_MIN: usize = 209;
 /// integer literal, which is where the fourth would-be hit went. Measured
 /// before -> after: 4 -> 7 with five new fixtures (44-48); each of the three
 /// is one per NEW program, so per-program inflation is zero.
-const LIT_TOS_MAX: usize = 7;
+const LIT_TOS_MAX: usize = 8;
+// 7 -> 8 when `66_store_forms` landed: its one `read`-style store write hands
+// the literal to `__sh_v_set_s`, whose signature is `&str`-taking but whose
+// value crosses a `format!` (`"B".to_string()`), so exactly one owned String of
+// a literal remains — inside the ONE store, where the class decides.
+
 
 /// All-literal word TABLES emitted as `vec!["…".to_string()]` — a
 /// `Vec<String>` per table where `&[&["done"]]` is the borrowed form the
@@ -568,7 +573,12 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// fixtures (none at a promoted use site), then 136 -> 140 for
 /// `65_word_vectors`: four, and every one is the STORE's text path for the word
 /// read from a file — the borrowed groups contribute none, which is the point.
-const TOS_MAX: usize = 140;
+const TOS_MAX: usize = 147;
+// 140 -> 147 for `66_store_forms`: seven `.to_string()` calls, all in the store
+// paths a refused name has to take (its class write, the array element it
+// stores, the child-process argv). Zero are new waste in promoted code — the
+// fixture promotes nothing by construction, which is the point.
+
 
 /// Static DECLARATIONS in the busiest emitted program: `__SH_RC`, the
 /// `__SH_OUTFILE_TL` sink, the ONE `__SH_VARS` store, the two arithmetic
@@ -628,7 +638,12 @@ const STATICS_MAX: usize = 6;
 /// promotion fixtures (5 + 2), then 166 -> 171 for `65_word_vectors` (5: the
 /// redirect sink and state cells its prompt pipeline and `read -r` need). The
 /// per-program pin did NOT move (6), so this is corpus growth, not fan-out.
-const STATICS_TOTAL: usize = 171;
+const STATICS_TOTAL: usize = 174;
+// 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
+// `__SH_RC` status cell and the `__SH_STATE` it needs for the pipeline-free
+// status path. Per-program statics stayed at 6 and per-variable statics at 0 —
+// the count moved because the corpus grew, not because a program fanned out.
+
 /// Variable-STORAGE statics in one program: the one shared store
 /// (`thread_local! { static __SH_VARS: RefCell<__ShStore> }`) plus any
 /// per-variable `__SHV_<name>` left over. Twelve stored variables in
@@ -1190,6 +1205,10 @@ const PROMOTION_EXPECT: &[(&str, &[&str], &[&str])] = &[
         &[],
         &["inner", "n", "u"],
     ),
+    // THE STORE's hard shapes: a cross-scope name, a promoted `local` that
+    // shadows it, an exported name a child process reads, and an array whose
+    // element and length both go through the one store.
+    ("66_store_forms", &[], &["arr", "exported", "n"]),
 ];
 
 /// Fixtures that PIN the word-vector representation decision, both ways.
@@ -1205,6 +1224,34 @@ const PROMOTION_EXPECT: &[(&str, &[&str], &[&str])] = &[
 /// known at run time keeps its `Cow` element (and the turbofish that pins the
 /// element type) even though the GROUP is still a borrowed slice — so a
 /// "borrow everything" rewrite fails here instead of silently allocating.
+/// The store's SHAPE, asserted from the emitted text of the fixture that
+/// exercises every hard consumer of it. Each entry is (fixture, must contain,
+/// must NOT contain).
+///
+/// `66_store_forms` stores all four of its names (none is promotable), so its
+/// emitted `main` is the whole store API in one place: a key written in `main`
+/// and read inside two functions (one store, two frames), a `local` that must
+/// save and restore the SAME key, an exported value a child process reads, and
+/// an array whose element write, element read and length all name `"arr"`.
+/// The forbidden side pins the class: `arr` is a WORD array, so its element
+/// write must use the word class's closure accessor — naming the int array's
+/// `__sh_vw_n` emitted a call to a helper the program never registers (a real
+/// pre-existing bug this fixture found).
+const STORE_SHAPE_EXPECT: &[(&str, &[&str], &[&str])] = &[(
+    "66_store_forms",
+    &[
+        "thread_local! { static __SH_VARS:",
+        "__sh_v_set_s(\"n\", \"outer\")",
+        "__sh_v_s(\"n\")",
+        "__sh_local_guard(&[\"n\"])",
+        "__sh_v_export(\"exported\")",
+        "__sh_vw_w(\"arr\"",
+        "__sh_v_w_at(\"arr\"",
+        "__sh_v_len(\"arr\")",
+    ],
+    &["static __SHV_", "__sh_vw_n(\"arr\""],
+)];
+
 const WORD_VEC_EXPECT: &[(&str, &[&str], &[&str])] = &[
     (
         "65_word_vectors",
@@ -1794,10 +1841,15 @@ fn main() {
                     );
                     failures += 1;
                 }
+                // ANY store accessor under the name's own key counts: the
+                // classes differ (`__sh_v_s`/`_i` scalar, `__sh_v_w`/`_n`
+                // array, `__sh_v_m` map, `__sh_vw_<class>` closure write,
+                // `__sh_v_set_*`, `__sh_v_len`), and a poison name must reach
+                // the ONE store whichever class it lives in.
                 let key = format!("\"{w}\"");
-                let reaches_store = code.contains(&format!("__sh_v_s({key})"))
-                    || code.contains(&format!("__sh_v_set_s({key}"))
-                    || code.contains(&format!("__sh_v_set_i({key}"));
+                let reaches_store = code
+                    .lines()
+                    .any(|l| l.contains("__sh_v") && l.contains(&key));
                 if !reaches_store {
                     println!(
                         "{name:<20} STORE-LOST: poison name `{w}` no longer reaches the store"
@@ -1814,6 +1866,55 @@ fn main() {
         // variable-STORAGE statics: the shared store plus any per-variable one
         c.vstore = c.statics + code.matches("static __SH_VARS:").count();
         c.stored = store_accesses(&code);
+        // The STORE SHAPE, asserted per program: ONE definition site for every
+        // store-resident variable. `__SH_VARS` is a thread_local `RefCell`
+        // around one `__ShStore` (a `BTreeMap<String, __ShVar>` plus the
+        // readonly/unwind state), and every consumer — scalar read/write,
+        // substring and length, array element and map entry, `readonly`/unset,
+        // the exported-value sync a child process reads — goes through a
+        // `__sh_v_*` accessor naming its key. A `static __SHV_<name>` (the
+        // per-variable shape this replaced) or a second store fails HERE, by
+        // fixture name; the corpus pins (`VSTORE_MAX`, `PER_VAR_STATICS_MAX`)
+        // only see the maximum and could not say which program regressed.
+        let store_defs = code.matches("static __SH_VARS:").count();
+        if c.statics > 0 {
+            println!(
+                "{name:<20} PER-VARIABLE-STATIC: {} `static __SHV_` — store-resident variables must share the ONE `__SH_VARS`",
+                c.statics
+            );
+            failures += 1;
+        }
+        if store_defs > 1 {
+            println!(
+                "{name:<20} STORE-FANOUT: {store_defs} `__SH_VARS` definitions — a program gets one store, however many variables it keeps"
+            );
+            failures += 1;
+        }
+        if c.stored > 0 && store_defs == 0 {
+            println!(
+                "{name:<20} STORE-MISSING: {} store access(es) but no `__SH_VARS` definition",
+                c.stored
+            );
+            failures += 1;
+        }
+        if let Some((_, must, must_not)) = STORE_SHAPE_EXPECT.iter().find(|(f, _, _)| *f == name) {
+            for s in *must {
+                if !code.contains(s) {
+                    println!(
+                        "{name:<20} STORE-SHAPE-MISSING: `{s}` — the store's access path for this consumer is gone"
+                    );
+                    failures += 1;
+                }
+            }
+            for s in *must_not {
+                if code.contains(s) {
+                    println!(
+                        "{name:<20} STORE-SHAPE-WRONG: `{s}` is the wrong class's accessor for this variable"
+                    );
+                    failures += 1;
+                }
+            }
+        }
         // The printf interpreter, asserted from emitted TEXT: a fixture whose
         // formats are all literals must carry neither the definition nor a
         // call, and the one fixture with a run-time format must still carry

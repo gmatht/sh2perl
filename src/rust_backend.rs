@@ -8574,8 +8574,12 @@ impl Render {
                  if b.len() <= i {{ b.resize(i + 1, 0); }} b[i] = __val; }}); }}"
             );
         }
+        // A WORD array (`arr=(a b); arr[1]=B`): the closure accessor is the
+        // word class's, not the int array's — naming `__sh_vw_n` here emitted a
+        // call to a helper the program never registers (and, if it had, would
+        // have stored an i64 in a `Vec<Word>`). Found by `66_store_forms`.
         format!(
-            "{{ let __val = {val}; __sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); let i: usize = {idx}; \
+            "{{ let __val = {val}; __sh_vw_w({m}, |v| {{ let mut b = v.borrow_mut(); let i: usize = {idx}; \
              if b.len() <= i {{ b.resize(i + 1, Word::Borrowed(\"\")); }} b[i] = __val.into(); }}); }}"
         )
     }

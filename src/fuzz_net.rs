@@ -277,7 +277,7 @@ fn generate_once(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(60) {
+        match rng.below(61) {
             // `local` shadow + restore: the caller's value must survive the call.
             // NOT named `lf`: arm 14 guards on `f() {` and `lf() {` contains it.
             45 => {
@@ -689,6 +689,15 @@ fn generate_once(rng: &mut Rng) -> String {
             59 => {
                 s.push_str(
                     "printf '%s\\n' bb > wv.txt\nwc -l wv.txt\nfor zw in ax bx; do echo \"zw=$zw\"; done\nprintf '<%s>\\n' one two\n",
+                );
+            }
+            // an ARRAY ELEMENT write, then element reads and the length: every
+            // one of those is a store accessor under the SAME key, and no other
+            // arm wrote an element before — which is how a word array taking
+            // the int array's closure accessor (`__sh_vw_n`) shipped undefined.
+            60 => {
+                s.push_str(
+                    "axq=(a b)\naxq[1]=B\necho \"axq=${axq[0]}/${axq[1]}/${#axq[@]}\"\n",
                 );
             }
             // an arithmetic word inside a printed expansion
