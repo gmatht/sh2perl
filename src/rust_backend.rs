@@ -5346,6 +5346,16 @@ fn enclosing_fn_range(t: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// The name of the function whose body starts at `fs` (the index
+/// [`enclosing_fn_range`] returns), e.g. `__sh_v_w` for a runtime helper.
+fn enclosing_fn_name(t: &str, fs: usize) -> Option<&str> {
+    let rest = t[fs..].strip_prefix("fn ")?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
 /// Count whole-identifier occurrences of `name` in `t` — in CODE: a name that
 /// only appears inside a string literal is not a use (see [`code_only`]).
 fn count_ident(t: &str, name: &str) -> usize {
@@ -5425,6 +5435,17 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
         // in a runtime helper (`for x in w` in `__sh_print_words`) says
         // nothing about this one.
         let (fs, fe) = enclosing_fn_range(t, at);
+        // A RUNTIME HELPER's own binding is never the program's variable, even
+        // when the names collide: `promoted_locals` is program-wide, so a
+        // program local named `x` used to make the helper's single-use closure
+        // parameter `|x| Word::Owned(x.clone())` look like that local's last
+        // use. The clone there is not a redundant copy — without it the closure
+        // moves a `&String` into `Word::Owned(String)` (E0308). The net found
+        // it as seed 4 case 0015 / seed 7 case 0031, and both are committed
+        // regressions now.
+        if enclosing_fn_name(t, fs).is_some_and(|n| n.starts_with("__sh_")) {
+            continue;
+        }
         let count = count_ident(&t[fs..fe], name);
         let after = at + ".clone()".len();
         // (i) bound once, read once — the original rule.

@@ -692,8 +692,10 @@ with the reason per name.
   assertions survive as hard failures — zero `#[allow(`, zero
   `.unwrap()`/`.expect(`/`panic!`/`unreachable!`, zero per-variable store
   static) plus the
-  differential net `cargo run --bin rust_fuzz` (seeded; 60 generated programs
-  by default, each run under `bash` and under the rendered+compiled Rust in
+  differential net `cargo run --release --bin rust_fuzz` (seeded; **288**
+  generated programs by default — 8 seeds x 36 — measured at 9m48s on the
+  committed tree, see §5.2e for the seed policy and the report format; each run
+  under `bash` and under the rendered+compiled Rust in
   BOTH a debug and a `-O` build, comparing stdout, stderr and the exit status,
   and **linted at the fixture gate's strictness** — a pedantic finding is a
   `CLIPPY-FAIL` counted in `clippy_fail`, so the net cannot disagree with the
@@ -750,7 +752,7 @@ pinned numbers, and the harness prints the direction next to the measurement:
 | idiom findings | `<= 5` (from `<= 66`) | maximum | 5 | satisfied |
 | `#[allow(` / `.unwrap()` / panic macros / per-variable statics in emitted text | `0` | maximum | 0 | satisfied |
 | render mirror | `22/22` | equality | 22/22 | satisfied |
-| fuzz `diverged`/`render_fail`/`rustc_fail`/`clippy_fail` | `0` | maximum | 0 on seeds 1 and 7 | satisfied |
+| fuzz `diverged`/`render_fail`/`rustc_fail`/`clippy_fail` | `0` | maximum | 0 on the full 288-program gate (plus 23 replayed regressions) | satisfied |
 | NEEDS-CRATE | `1` (`08_bigint`) | equality | 1 | satisfied |
 
 **`tos` is an UPPER bound.** It counts `.to_string()` call sites — each one an
@@ -813,6 +815,82 @@ a `__SH_RC.store(...)`, on the assumption that the payload was side-effect
 free. It is not for `__SH_RC.store(__sh_pipe(…))` — collapsing it deleted the
 pipeline itself. The collapse now requires a call-free payload
 (`rc_store_payload_pure`).
+
+### 5.2e The differential fuzz net (the safety net under the text passes)
+
+Eight of the passes that make the emitted file idiomatic rewrite EMITTED TEXT
+after it is rendered (`compound_assign`, `drop_single_use_clones`,
+`drop_dead_literal_lets`, the `__sh_cat` flattening, the literal-`printf`
+specialization, `drop_esc_arg`, the helper pruner). Several decide a rewrite by
+classifying or counting identifiers in a string, which no hand-written fixture
+can prove safe. The net compiles a generated program and runs it against
+`bash` on the same bytes.
+
+```
+cargo run --release --bin rust_fuzz
+```
+
+That one command is the gate, and it runs two things in order:
+
+1. the committed regressions in `fixtures/rust_fuzz_regressions/` — every
+   program this net has ever proved divergent, replayed first, so a fixed bug
+   can never quietly come back;
+2. `DEFAULT_SEEDS = [1, 2, 3, 4, 6, 7, 8, 9]` × `DEFAULT_CASES = 36` = **288
+   generated programs**.
+
+**Seed policy.** The generator is a seeded LCG, and the program text is a pure
+function of `(seed, case index)`: the same command produces the same 288
+programs byte for byte on every run and on every machine, so a failure is
+reproducible from one number. `--seed N` runs a single set, `--cases M` widens
+it (`--seed 7 --cases 120`), and neither changes what a failure MEANS. Both
+axes are free of wall-clock or environment input: no clock, no `$RANDOM`, no
+directory listing.
+
+**What is compared.** For each program, the file is rendered, compiled twice
+(plain `rustc`, with debug assertions and overflow checks on, and `rustc -O`),
+and linted twice with `clippy-driver` at the fixture gate's strictness
+(`-W clippy::pedantic -A <UNAVOIDABLE_PEDANTIC> -D warnings`). Then the program
+is executed three ways — `bash`, the debug build, the `-O` build — and stdout,
+stderr, the exit status AND the files left in the working directory must all
+match. A generated-code panic is a divergence by construction (it writes to
+stderr and exits 101), which is how a resolved-to-plain-operator `+` that wraps
+in bash but panics in debug is caught rather than excused.
+
+**No silent skips.** The generator only draws shapes the renderer claims to
+handle; a shape it cannot handle surfaces as `render_fail`/`rustc_fail`/
+`clippy_fail`, which are FAILURES, not skips. Two further assertions make
+silence impossible: `executed == generated` (a program generated and never run
+is red), and a default run must generate all twelve [`SHAPES`] — a generator
+change that stops covering a surface fails the gate by name instead of passing
+quietly.
+
+**What a divergence report contains.** The seed and case index (`seed 3 case
+0007`), the program text, which profile diverged and both sides of the
+comparison (exit status and the stdout/stderr diff), a one-line reproducer
+(`cargo run --release --bin rust_fuzz -- --script <case.sh> --seed 3`), the
+greedily minimised program that still fails, and the committed regression
+fixture the case landed as
+(`fixtures/rust_fuzz_regressions/seed3_case0007_<cause>.sh`), which replays on
+every later run and in `cargo test --test fuzz_net`. The command exits nonzero
+on any divergence.
+
+**What it has found.** Widening the gate from 96 to 288 programs found a
+compile break no fixture could: `drop_single_use_clones` decides by COUNTING
+identifier occurrences, and `promoted_locals` is program-wide, so a program
+local named `x` made the runtime helper's `|x| Word::Owned(x.clone())` look
+like that local's last use. The pass dropped the clone and the emitted program
+failed to compile (`Word::Owned` takes a `String`, the closure had a
+`&String`). The pass now refuses any rewrite inside a `__sh_*` runtime helper,
+where the name can never be the program's binding. Both cases (seed 4 case
+0015, seed 7 case 0031) are committed regressions in
+`fixtures/rust_fuzz_regressions/` and replay on every run.
+
+**Measured cost** on the committed tree (release binary already built,
+2026-12-01): **9m48s** for the 288 programs. The three counters
+below the summary (`readonly_case`, `overflow_case`, `dead_case`) are printed
+for visibility and deliberately not pinned; the twelve [`SHAPES`] counts are
+gated on presence only, because an exact pin would fire on every grammar edit
+while a shape that disappears is still caught by name.
 
 ### 5.3 Hygiene + hoisting
 Rust keywords: `fn/let/mut/if/else/while/for/loop/match/struct/enum/

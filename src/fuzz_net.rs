@@ -1,7 +1,7 @@
 //! Differential fuzz net for the Rust backend: bash vs the emitted Rust.
 //!
 //! ```text
-//! cargo run --release --bin rust_fuzz             # the gate: 8 seeds x 12 = 96 programs
+//! cargo run --release --bin rust_fuzz             # the gate: 8 seeds x 36 = 288 programs
 //! cargo run --release --bin rust_fuzz -- --cases 120 --seed 7
 //! cargo run --release --bin rust_fuzz -- --regress          # committed fixtures only
 //! cargo run --release --bin rust_fuzz -- --script case.sh   # replay one program
@@ -27,9 +27,11 @@
 //! configuration error rather than a green run), as is a default run that
 //! never generated one of [`SHAPES`].
 //!
-//! The default run is the GATE: eight seeded program sets of twelve, 96
-//! programs in all, bounded so a full check fits in a few minutes (each
-//! program costs two `rustc` builds, two clippy runs and three executions).
+//! The default run is the GATE: eight seeded program sets of thirty-six, 288
+//! programs in all (each program costs two `rustc` builds, two clippy runs and
+//! three executions, so the gate is a fifteen-minute-class run — the measured
+//! wall clock for this exact command is in `docs/backend-rust-core-needs.md`
+//! §5.2d).
 //! `--seed` selects one seed and `--cases` widens it; neither changes what a
 //! failure means. The seeds are [`DEFAULT_SEEDS`]; widening the net is
 //! `--cases` (and `--seed` for one set on its own).
@@ -1413,9 +1415,14 @@ fn show(case: &str, src: &str, outcome: &Outcome) {
 /// a failure means.
 const DEFAULT_SEEDS: [u64; 8] = [1, 2, 3, 4, 6, 7, 8, 9];
 
-/// Programs generated per seed when `--cases` is not given. Small enough that
-/// the whole default gate (8 seeds × this) fits in a normal check run.
-pub const DEFAULT_CASES: u64 = 12;
+/// Programs generated per seed when `--cases` is not given. The gate is meant
+/// to be wide enough that a pass means something: 8 seeds × 36 = 288 generated
+/// programs, every one of them rendered, built in BOTH profiles, linted with
+/// clippy at the fixture gate's strictness, and executed three ways (bash, the
+/// debug build, the `-O` build). Measured on the committed tree: see
+/// `docs/backend-rust-core-needs.md` §5.2d for the wall clock of this exact
+/// command.
+pub const DEFAULT_CASES: u64 = 36;
 
 /// How many statements the minimiser may try to delete before it stops.
 const MINIMISE_ATTEMPTS: usize = 16;
