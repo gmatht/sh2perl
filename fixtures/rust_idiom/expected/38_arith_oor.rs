@@ -16,9 +16,16 @@ fn __sh_shl(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_
 fn __sh_shr(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }
 
 fn __sh_pow(a: i64, b: i64) -> i64 {
+    if b <= 0 { return 1; }
+    if let Ok(e) = u32::try_from(b) { return a.wrapping_pow(e); }
     let mut r: i64 = 1;
-    let mut i = 0;
-    while i < b { r = r.wrapping_mul(a); i += 1; }
+    let mut base = a;
+    let mut e = b;
+    while e > 0 {
+        if e & 1 == 1 { r = r.wrapping_mul(base); }
+        e >>= 1;
+        if e > 0 { base = base.wrapping_mul(base); }
+    }
     r
 }
 

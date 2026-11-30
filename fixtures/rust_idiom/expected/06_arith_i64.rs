@@ -2,9 +2,16 @@ use std::sync::atomic::Ordering;
 static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_pow(a: i64, b: i64) -> i64 {
+    if b <= 0 { return 1; }
+    if let Ok(e) = u32::try_from(b) { return a.wrapping_pow(e); }
     let mut r: i64 = 1;
-    let mut i = 0;
-    while i < b { r = r.wrapping_mul(a); i += 1; }
+    let mut base = a;
+    let mut e = b;
+    while e > 0 {
+        if e & 1 == 1 { r = r.wrapping_mul(base); }
+        e >>= 1;
+        if e > 0 { base = base.wrapping_mul(base); }
+    }
     r
 }
 

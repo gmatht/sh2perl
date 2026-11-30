@@ -18581,10 +18581,24 @@ fn helper_source(h: &str) -> &'static str {
     for w in ws { o.extend(w.iter().cloned()); }
     o
 }"#,
+        // bash `**` is int64 two's-complement: the product wraps mod 2^64.
+        // `wrapping_pow` is that same product (exponentiation by squaring)
+        // and stays total in a DEBUG build, where a plain `pow` would panic
+        // on overflow (rc 101) instead of wrapping. Exponents past `u32`
+        // cannot be handed to `wrapping_pow`; bash would need billions of
+        // multiplies for those anyway, and repeated squaring is the exact
+        // same product mod 2^64, so the tail keeps bash's answer.
         "pow" => r#"fn __sh_pow(a: i64, b: i64) -> i64 {
+    if b <= 0 { return 1; }
+    if let Ok(e) = u32::try_from(b) { return a.wrapping_pow(e); }
     let mut r: i64 = 1;
-    let mut i = 0;
-    while i < b { r = r.wrapping_mul(a); i += 1; }
+    let mut base = a;
+    let mut e = b;
+    while e > 0 {
+        if e & 1 == 1 { r = r.wrapping_mul(base); }
+        e >>= 1;
+        if e > 0 { base = base.wrapping_mul(base); }
+    }
     r
 }"#,
         // ── integer arithmetic: bash's 64-bit wrap (see Render::num_binop) ─
