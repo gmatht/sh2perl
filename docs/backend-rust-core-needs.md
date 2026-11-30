@@ -415,6 +415,29 @@ with the reason per name.
   (the rest is the store's own text and helpers that return `String`),
   `vec![` word groups **72 → 20** (all 20 at the two owning helpers), 62 call
   sites on the borrowed form (`wvb` in the census).
+- The same borrowing rule now reaches the three construction sites that still
+  built an owned `String` from a literal, each behind its own proof:
+  * a constant-length text array whose every element is a plain literal and
+    whose ONLY write is the declaration homes as `[&'static str; N]`
+    (`all_str_literal_arrays` in `src/rust_backend.rs`, the twin of
+    `all_int_literal_arrays`): `let arr = ["one", "two", "three"];`, with
+    element reads emitted as the bare `&str` (`arr[0]`, and the negative-index
+    form without its `.to_string()`). Any second write, or an element that is
+    not a literal, keeps the `[String; N]`/store form.
+  * a `case` subject that is a literal stays a `&'static str` temp
+    (`let __sh_case0 = "alpha";`): the temp exists only so the arms share one
+    value, and each arm passes it as `dg` (a `&str`, not `&dg` — the reference
+    would be `clippy::needless_borrow`).
+  * a literal written into a WORD array element is handed over as the literal:
+    the element type is `Word` (`Cow<'static, str>`), so `b[i] = "B".into()`
+    is `Word::Borrowed` where `"B".to_string()…into()` was `Word::Owned` —
+    one allocation per such write, gone.
+  Measured: `ltos` (`.to_string()` on a literal) **14 → 9** and `tos` **168 →
+  163** over the 74 fixtures, `wvb` 246 and `vtbl` 0 unchanged. The nine that
+  remain are shapes a borrow cannot serve and are listed at `LIT_TOS_MAX`:
+  an owned-`String` parameter, a seed that is mutated later, one arm of a
+  ternary whose other arm is owned, a `BTreeMap<String, String>` key, and a
+  promoted local read as a number.
 - Numbers stay numbers. A value the source compares or does arithmetic with
   is carried as `i64` in the emitted program: a numeric-comparison operand
   (`[ "$c" -gt 0 ]`, `-eq … -ge`) resolves to the number when its home is

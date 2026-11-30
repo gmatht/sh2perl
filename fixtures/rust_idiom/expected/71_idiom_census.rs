@@ -171,13 +171,13 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
 type Word = std::borrow::Cow<'static, str>;
 
 fn main() {
-    let __sh_case0 = "alpha".to_string();
-    if __sh_fnmatch("al*", &__sh_case0) {
+    let __sh_case0 = "alpha";
+    if __sh_fnmatch("al*", __sh_case0) {
         __sh_print_words(&[&["[alpha]\n"]]);
     } else if true {
         __sh_print_words(&[&["other\n"]]);
     }
-    let arr = ["one".to_string(), "two".to_string(), "three".to_string()];
+    let arr = ["one", "two", "three"];
     __sh_print_words::<Word>(&[&[format!("n={} first={}\n", __sh_atoi(&(3i64).to_string()), arr[0]).into()]]);
     __sh_print_words::<Word>(&[&[format!("sum={} last={}\n", __sh_atoi(&__sh_add(3i64, 1).to_string()), arr[2]).into()]]);
 }

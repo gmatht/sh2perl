@@ -562,11 +562,24 @@ const WBV_MIN: usize = 246;
 /// integer literal, which is where the fourth would-be hit went. Measured
 /// before -> after: 4 -> 7 with five new fixtures (44-48); each of the three
 /// is one per NEW program, so per-program inflation is zero.
-const LIT_TOS_MAX: usize = 14;
-// 7 -> 8 when `66_store_forms` landed: its one `read`-style store write hands
-// the literal to `__sh_v_set_s`, whose signature is `&str`-taking but whose
-// value crosses a `format!` (`"B".to_string()`), so exactly one owned String of
-// a literal remains — inside the ONE store, where the class decides.
+const LIT_TOS_MAX: usize = 9;
+// 7 -> 8 when `66_store_forms` landed: its one element write into a WORD array
+// built `"B".to_string()` only for `.into()` to wrap it as `Word::Owned`.
+// 14 -> 9 for the `&'static str` word-vector slice: that element write now hands
+// the literal over as `Word::Borrowed` (`b[i] = "B".into()`, no allocation),
+// a constant text array binds as `[&'static str; N]`
+// (`let arr = ["one", "two", "three"];` with element reads as `&str`), and a
+// literal `case` discriminant stops materializing a `String` temp. The nine
+// survivors are the shapes a borrow genuinely cannot serve:
+//   * `greet("there".to_string())` / `f("seed".to_string())` — an owned `String`
+//     parameter (04_function, 12_local_fn, 59_nested_arg_clone);
+//   * `let mut name = "hello".to_string()` and `greeting` — a seed that is
+//     MUTATED later (23_promote_split, 28_promote_safe);
+//   * `"none".to_string()` — one arm of a ternary whose other arm is an owned
+//     `String` (44_declare_export);
+//   * `"0".to_string()` — a `BTreeMap<String, String>` KEY (46_declare_assoc);
+//   * `let step = "1".to_string()` (72/73) — a promoted local read as a NUMBER
+//     through `read_num_of_str`, so it keeps the owned text home.
 
 
 /// All-literal word TABLES emitted as `vec!["…".to_string()]` — a
@@ -656,7 +669,13 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// 150 -> 153 for `69_unwrap_arms` (three: the store's text path for the words
 /// its `read` and pipe deliver), 153 -> 156 for `70_stdout_order` (three more
 /// of the same: the `cat f` background job's word vector and its two prints).
-const TOS_MAX: usize = 168;
+/// 168 -> 163 for the `&'static str` word-vector slice, with `ltos` 14 -> 9 in
+/// the same change: the four literal allocations in `71_idiom_census` (a
+/// constant text array's three elements and its literal `case` subject) and the
+/// one in `66_store_forms` (a word-array element write) are now borrowed
+/// `&'static str`/`Word::Borrowed` values. Nothing else moved: no fixture gained
+/// a call and every dynamic site is unchanged.
+const TOS_MAX: usize = 163;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word

@@ -534,6 +534,13 @@ pub struct Render {
     /// (which requires an int *consumer*) fired. One source of truth for
     /// the element type across init, element read, and iteration.
     local_int_lits: std::collections::HashSet<String>,
+    /// The local arrays whose literal init is ALL string constants AND whose
+    /// only write is that declaration, so the binding can be a borrowed
+    /// `[&'static str; N]` instead of `[String; N]`: no per-element
+    /// allocation, no `.to_string()` at the declaration and none at a read
+    /// (`arr[0]` is a `&str`, which every consumer of a word already takes).
+    /// See [`all_str_literal_arrays`] for the exact shape.
+    local_str_lits: std::collections::HashSet<String>,
     /// LOOP-VAR ESCAPE VERDICT (shared `analyze_loop_var_escapes`): per
     /// pre-order `For` position, whether the loop variable is read
     /// outside that loop. When not, the per-iteration write-back is
@@ -6748,6 +6755,13 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     };
     r.local_array_mut = element_written_vars(&prog, &r.const_len_arrays) .into_iter().collect();
     r.local_int_lits = all_int_literal_arrays(&prog, &r.const_len_arrays).into_iter().collect();
+    r.local_str_lits = all_str_literal_arrays(
+        &prog,
+        &r.const_len_arrays,
+        &element_written_vars(&prog, &r.const_len_arrays),
+    )
+    .into_iter()
+    .collect();
     // Run the shared constant-echo lowering here too: this entry point
     // renders from IR without running `Pipeline::canonical`, so the
     // transform is applied directly (it is cheap and idempotent). A
@@ -8001,8 +8015,12 @@ impl Render {
     /// indexes without a `String` round-trip). Anything else is text
     /// (shell arrays are textual), rendered with the usual `String`
     /// literal form; the `.to_string()` is applied ONCE (the literal
-    /// helper already returns an owned `String`).
-    fn local_array_lits(&mut self, items: &[IrExpr]) -> Vec<String> {
+    /// helper already returns an owned `String`). The exception is
+    /// `borrowed`: an all-literal text array whose only write is this
+    /// declaration is `[&'static str; N]`, so its elements are the bare
+    /// literals and its reads are the `&str` elements
+    /// ([`all_str_literal_arrays`]).
+    fn local_array_lits(&mut self, items: &[IrExpr], borrowed: bool) -> Vec<String> {
         fn int_lit(e: &IrExpr) -> Option<String> {
             match e {
                 IrExpr::Int(n) => Some(n.to_string()),
@@ -8016,6 +8034,17 @@ impl Render {
         }
         if items.iter().all(|i| int_lit(i).is_some()) {
             return items.iter().map(|i| int_lit(i).unwrap()).collect();
+        }
+        if borrowed {
+            // all-literal text array (`[&'static str; N]`): the element IS the
+            // literal, so no per-element `String` is built
+            return items
+                .iter()
+                .map(|i| {
+                    let e = self.expr_str(i);
+                    Self::strip_lit_to_string(&e).to_string()
+                })
+                .collect();
         }
         items.iter().map(|i| self.expr_str(i)).collect()
     }
@@ -8821,6 +8850,12 @@ impl Render {
         // word class's, not the int array's — naming `__sh_vw_n` here emitted a
         // call to a helper the program never registers (and, if it had, would
         // have stored an i64 in a `Vec<Word>`). Found by `66_store_forms`.
+        //
+        // The element is a `Word` (`Cow<'static, str>`), so a LITERAL value
+        // needs no allocation at all: `"B".to_string()` built a `String` the
+        // `.into()` then wraps as `Word::Owned`, where `"B"` wraps as
+        // `Word::Borrowed` for free. Dynamic values are still owned.
+        let val = Self::strip_lit_to_string(&val).to_string();
         format!(
             "{{ let __val = {val}; __sh_vw_w({m}, |v| {{ let mut b = v.borrow_mut(); let i: usize = {idx}; \
              if b.len() <= i {{ b.resize(i + 1, Word::Borrowed(\"\")); }} b[i] = __val.into(); }}); }}"
@@ -12461,13 +12496,26 @@ impl Render {
     /// This is the ONE place the accessor choice is made for a String
     /// context; `array_index_strict` owns the `${name[key]}` form.
     fn local_array_elem_str(&mut self, name: &str, key: &str) -> String {
+        let borrowed = self.local_str_lits.contains(name);
         let m = self.ident_base(name);
         let n = self.const_len_arrays.get(name).copied().unwrap_or(0);
         if let Some(k) = Self::const_int_of(key) {
             let idx = if k < 0 { k + n as i64 } else { k };
             if idx >= 0 && (idx as usize) < n {
-                return format!("{m}[{idx}].to_string()");
+                return if borrowed {
+                    format!("{m}[{idx}]")
+                } else {
+                    format!("{m}[{idx}].to_string()")
+                };
             }
+        }
+        if borrowed {
+            return format!(
+                "{{ let k = {key}; let n = {n}; \
+                   let i = if k < 0 {{ n + k }} else {{ k }}; \
+                   if i < 0 || i >= n {{ std::process::exit(1); }} \
+                   {m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}] }}"
+            );
         }
         format!(
             "{{ let k = {key}; let n = {n}; \
@@ -14596,7 +14644,7 @@ impl Render {
         // `let` (the write helpers must not see it as a bound static).
         if self.is_local_array(name) {
             if let Some(IrExpr::Array(items)) = args.get(1) {
-                let lits = self.local_array_lits(items);
+                let lits = self.local_array_lits(items, self.local_str_lits.contains(name));
                 let m = self.ident_base(name);
                 self.mark_written(name);
                 let mutkw = if self.local_array_mut.contains(name) { "let mut" } else { "let" };
@@ -16426,7 +16474,10 @@ impl Render {
                                 (lname.as_deref(), args.get(1))
                             {
                                 if self.is_local_array(n) {
-                                    let lits = self.local_array_lits(items);
+                                    let lits = self.local_array_lits(
+                                        items,
+                                        self.local_str_lits.contains(n),
+                                    );
                                     self.mark_written(n);
                                     let m = self.ident_base(n);
                                     let mutkw = if self.local_array_mut.contains(n) { "let mut" } else { "let" };
@@ -17617,7 +17668,17 @@ impl Render {
                 // `&str` read would make it a second borrow, so ownership is
                 // materialized here (it is read through `&` below).
                 let d = self.expr_str(discriminant);
-                let d = self.owned_word(&d);
+                // A LITERAL discriminant is already a `&'static str`; the temp
+                // exists only so the arms share one value, and every use is
+                // `&temp` (a deref coercion at the call), so materializing a
+                // `String` from the literal is an allocation nothing reads.
+                let literal = Self::strip_lit_to_string(&d);
+                let dg_borrowed = is_str_lit(literal);
+                let d = if dg_borrowed {
+                    literal.to_string()
+                } else {
+                    self.owned_word(&d)
+                };
                 let dg = self.gensym("__sh_case");
                 self.emit(&format!("let {dg} = {d};"));
                 let mut first = true;
@@ -17660,9 +17721,16 @@ impl Render {
                         self.add_helper("fnmatch");
                         // pats are already fnmatch ARG expressions — a
                         // quoted literal or a runtime-evaluated `&(expr)`
+                        // a borrowed temp IS a `&str`, so `&dg` would be a
+                        // reference the compiler immediately dereferences
+                        let arg = if dg_borrowed {
+                            dg.clone()
+                        } else {
+                            format!("&{dg}")
+                        };
                         let alts = pats
                             .iter()
-                            .map(|p| format!("__sh_fnmatch({p}, &{dg})"))
+                            .map(|p| format!("__sh_fnmatch({p}, {arg})"))
                             .collect::<Vec<_>>()
                             .join(" || ");
                         format!("({alts})")
@@ -26123,6 +26191,160 @@ fn element_written_vars(
 /// and iteration all consult it): the shared int verdict requires an int
 /// *consumer*, so an iterated-only int list would otherwise be typed by
 /// inference in one place and by the verdict in another.
+/// The local arrays whose elements are ALL string constants and whose only
+/// write is the declaration itself — the borrowed form of a literal word
+/// vector (`let arr = ["one", "two", "three"];`, `[&'static str; 3]`).
+///
+/// This is the array half of `borrow_word_vecs`: a word list that is known at
+/// render time must not build one `String` per element. The soundness
+/// conditions are the same as a borrowable scalar seed:
+///
+///   * every element is a plain quoted literal (escape-free, so the text IS a
+///     `&'static str` and needs no materialization);
+///   * the array is written exactly ONCE (a second whole-array store would
+///     have to overwrite a `&'static str` binding with owned data);
+///   * no element is written (`element_written_vars`), for the same reason.
+///
+/// Everything else keeps `[String; N]` and its reads keep the `.to_string()`
+/// the owned element type requires.
+fn all_str_literal_arrays(
+    prog: &IrProgram,
+    arrays: &std::collections::HashMap<String, usize>,
+    element_written: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    use crate::ir::{IrExpr, IrStmt};
+
+    /// The literal element list of a write RHS (a bare Array, or the
+    /// frontend's `setArray(name, Array[…])`).
+    fn elems_of(e: &IrExpr) -> Option<&Vec<IrExpr>> {
+        match e {
+            IrExpr::Array(items) => Some(items),
+            IrExpr::Call { func, args } if func == "setArray" && args.len() >= 2 => {
+                match args.get(1) {
+                    Some(IrExpr::Array(items)) => Some(items),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn name_arg(e: &IrExpr) -> Option<String> {
+        match e {
+            IrExpr::Str(s, _) if is_ident(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// Every element is a string constant whose rendered form is a bare
+    /// literal (`borrowable_binding_rhs` rejects escapes and quoting).
+    fn all_borrowable_lits(items: &[IrExpr]) -> bool {
+        !items.is_empty()
+            && items.iter().all(|e| match e {
+                // a plain quoted literal: no inner quote, so the `&'static
+                // str` the binding would take is exactly this text
+                IrExpr::Str(t, _) => is_str_lit(&rust_str_lit(t)),
+                _ => false,
+            })
+    }
+
+    #[derive(Default)]
+    struct Acc {
+        writes: std::collections::HashMap<String, usize>,
+        good: std::collections::HashSet<String>,
+        bad: std::collections::HashSet<String>,
+    }
+
+    fn note(acc: &mut Acc, name: &str, rhs: &IrExpr) {
+        *acc.writes.entry(name.to_string()).or_insert(0) += 1;
+        match elems_of(rhs) {
+            Some(items) if all_borrowable_lits(items) => {
+                acc.good.insert(name.to_string());
+            }
+            _ => {
+                acc.bad.insert(name.to_string());
+            }
+        }
+    }
+
+    fn walk(stmts: &[IrStmt], acc: &mut Acc) {
+        for s in stmts {
+            match s {
+                IrStmt::Assign { targets, expr, .. } => {
+                    for t in targets {
+                        if t.indices.is_empty() && is_ident(&t.var) {
+                            note(acc, &t.var, expr);
+                        }
+                    }
+                }
+                IrStmt::DeclareArray { var, elements, .. } => {
+                    let arr = IrExpr::Array(elements.clone());
+                    note(acc, var, &arr);
+                }
+                IrStmt::Expr(IrExpr::Call { func, args })
+                    if func == "setArray" && args.len() >= 2 =>
+                {
+                    if let Some(n) = name_arg(&args[0]) {
+                        note(acc, &n, &args[1]);
+                    }
+                }
+                IrStmt::If { then, elsifs, else_, .. } => {
+                    walk(then, acc);
+                    for (_, b) in elsifs {
+                        walk(b, acc);
+                    }
+                    walk(else_, acc);
+                }
+                IrStmt::For { body, .. }
+                | IrStmt::ForInit { body, .. }
+                | IrStmt::While { body, .. }
+                | IrStmt::DoWhile { body, .. }
+                | IrStmt::Block(body)
+                | IrStmt::Subshell(body)
+                | IrStmt::Background(body) => walk(body, acc),
+                IrStmt::Redirect { inner, .. } => walk(inner, acc),
+                IrStmt::Pipeline { stages, .. } => {
+                    for st in stages {
+                        walk(st, acc);
+                    }
+                }
+                IrStmt::Try { body, excepts, else_body, finally_body } => {
+                    walk(body, acc);
+                    for e in excepts {
+                        walk(&e.body, acc);
+                    }
+                    walk(else_body, acc);
+                    walk(finally_body, acc);
+                }
+                IrStmt::Case { clauses, .. } => {
+                    for c in clauses {
+                        walk(&c.body, acc);
+                    }
+                }
+                IrStmt::Function { body, named_blocks, .. } => {
+                    walk(body, acc);
+                    for (_, b) in named_blocks {
+                        walk(b, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut acc = Acc::default();
+    walk(&prog.stmts, &mut acc);
+    acc.good
+        .into_iter()
+        .filter(|n| {
+            arrays.contains_key(n)
+                && !element_written.contains(n)
+                && acc.writes.get(n).copied().unwrap_or(0) == 1
+                && !acc.bad.contains(n)
+        })
+        .collect()
+}
+
 fn all_int_literal_arrays(
     prog: &IrProgram,
     arrays: &std::collections::HashMap<String, usize>,
@@ -28224,9 +28446,16 @@ mod tests {
         // `xs` is a plain `let` local array, so the loop iterates THAT
         // (no duplicated literal list). Verified by execution — the
         // rendered program prints `a\nb\nc`, byte-identical to bash.
+        // ... and every element is BORROWED: an all-literal text array whose
+        // only write is this declaration homes as `[&'static str; 3]`, so the
+        // init allocates nothing and element reads are `&str`s.
         assert!(
-            out.contains("let xs = [\"a\".to_string(), \"b\".to_string(), \"c\".to_string()];"),
-            "array init not a literal local:\n{out}"
+            out.contains("let xs = [\"a\", \"b\", \"c\"];"),
+            "array init not a borrowed literal local:\n{out}"
+        );
+        assert!(
+            !out.contains(".to_string(), \"b\""),
+            "a literal array element still allocates an owned String:\n{out}"
         );
         assert!(
             out.contains("for x in xs"),
