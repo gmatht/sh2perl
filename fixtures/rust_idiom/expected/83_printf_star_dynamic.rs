@@ -148,12 +148,44 @@ fn __sh_printf_conv(conv: char, flags: &str, want: usize, p: i64, arg: &str) -> 
     Some(piece)
 }
 
+/// bash's arithmetic coercion of a shell VALUE (base 0, like `strtol`):
+/// surrounding blanks are ignored, an optional sign is honoured, `0x`/`0X`
+/// selects hex, a leading `0` selects octal, everything else is decimal, and
+/// a value that does not fit an `i64` WRAPS (bash is two's complement, not
+/// saturating: `v=99999999999999999999` is 7766279631452241919). The empty
+/// string is 0. Text bash would reject outright (`08`, `12abc`) is 0 here:
+/// bash prints "value too great for base" and abandons the command, the one
+/// divergence this helper keeps (it is the sibling of the division-by-zero
+/// message, Â§13).
 fn __sh_atoi(s: &str) -> i64 {
     let t = s.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i64::from_str_radix(h, 16).unwrap_or(0);
+    let (neg, body) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        (16u32, h)
+    } else if body.len() > 1 && body.starts_with('0') {
+        (8u32, &body[1..])
+    } else {
+        (10u32, body)
+    };
+    let mut acc: i64 = 0;
+    let mut any = false;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(radix) else { return 0 };
+        acc = acc.wrapping_mul(i64::from(radix)).wrapping_add(i64::from(d));
+        any = true;
     }
-    t.parse::<i64>().unwrap_or(0)
+    if !any {
+        return 0;
+    }
+    if neg {
+        acc.wrapping_neg()
+    } else {
+        acc
+    }
 }
 
 fn __sh_atou(s: &str) -> u64 {
@@ -308,23 +340,23 @@ fn main() {
     __sh_v_export("p");
     __sh_v_set_s("pneg", "-2");
     __sh_v_export("pneg");
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('d', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "7").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('s', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "ab").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('s', "-", usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "ab").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("neg")).trim().parse().unwrap_or(0); __sh_printf_conv('d', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "7").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('d', if __sh_star_w < 0 { "-0" } else { "0" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "42").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('d', if __sh_star_w < 0 { "-+" } else { "+" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "42").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}|{}|{}|{}|{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('x', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "255").unwrap_or_default() }, { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('X', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "255").unwrap_or_default() }, { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('o', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "8").unwrap_or_default() }, { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('u', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "42").unwrap_or_default() }, { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('i', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "-7").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('c', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "z").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('b', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "a\\tb").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_p: i64 = (__sh_v_s("p")).trim().parse().unwrap_or(0); __sh_printf_conv('s', "", 0, if __sh_star_p < 0 { -1 } else { __sh_star_p }, "abcdef").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_p: i64 = (__sh_v_s("p")).trim().parse().unwrap_or(0); __sh_printf_conv('d', "", 0, if __sh_star_p < 0 { -1 } else { __sh_star_p }, "7").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_p: i64 = (__sh_v_s("pneg")).trim().parse().unwrap_or(0); __sh_printf_conv('s', "", 0, if __sh_star_p < 0 { -1 } else { __sh_star_p }, "abcdef").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); let __sh_star_p: i64 = (__sh_v_s("p")).trim().parse().unwrap_or(0); __sh_printf_conv('s', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), if __sh_star_p < 0 { -1 } else { __sh_star_p }, "abcdef").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("[{}][  2]", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('d', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "1").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('d', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "7").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('s', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "ab").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('s', "-", usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "ab").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("neg"))); __sh_printf_conv('d', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "7").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('d', if __sh_star_w < 0 { "-0" } else { "0" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "42").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('d', if __sh_star_w < 0 { "-+" } else { "+" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "42").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}|{}|{}|{}|{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('x', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "255").unwrap_or_default() }, { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('X', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "255").unwrap_or_default() }, { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('o', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "8").unwrap_or_default() }, { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('u', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "42").unwrap_or_default() }, { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('i', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "-7").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('c', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "z").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('b', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "a\\tb").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_p: i64 = __sh_atoi(&(__sh_v_s("p"))); __sh_printf_conv('s', "", 0, if __sh_star_p < 0 { -1 } else { __sh_star_p }, "abcdef").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_p: i64 = __sh_atoi(&(__sh_v_s("p"))); __sh_printf_conv('d', "", 0, if __sh_star_p < 0 { -1 } else { __sh_star_p }, "7").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_p: i64 = __sh_atoi(&(__sh_v_s("pneg"))); __sh_printf_conv('s', "", 0, if __sh_star_p < 0 { -1 } else { __sh_star_p }, "abcdef").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}]\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); let __sh_star_p: i64 = __sh_atoi(&(__sh_v_s("p"))); __sh_printf_conv('s', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), if __sh_star_p < 0 { -1 } else { __sh_star_p }, "abcdef").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("[{}][  2]", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('d', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "1").unwrap_or_default() }).into()]]);
     __sh_print_words(&[&["\n"]]);
-    __sh_print_words::<Word>(&[&[format!("<{}>", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('d', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("<{}>", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('d', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "").unwrap_or_default() }).into()]]);
     __sh_print_words(&[&["\n"]]);
-    __sh_print_words::<Word>(&[&[format!("x\t{}|AA\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('s', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "y").unwrap_or_default() }).into()]]);
-    __sh_print_words::<Word>(&[&[format!("{}|\n", { let __sh_star_w: i64 = (__sh_v_s("w")).trim().parse().unwrap_or(0); __sh_printf_conv('b', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "c\\nd").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("x\t{}|AA\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('s', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "y").unwrap_or_default() }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("{}|\n", { let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s("w"))); __sh_printf_conv('b', if __sh_star_w < 0 { "-" } else { "" }, usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0), -1, "c\\nd").unwrap_or_default() }).into()]]);
 }

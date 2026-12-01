@@ -2291,6 +2291,113 @@ fn prune_unused_ordering_import(text: String) -> String {
     s
 }
 
+/// `__sh_atoi(&x)` where `x` is ALREADY a `&str` is a needless borrow, and the
+/// gate denies the warning. The renderer's own text temporaries are the case
+/// that arises: `let __v = __val.trim_matches(…)` binds a `&str`, and the
+/// arith path then parses `&__v`. Drop the `&` for a binding whose initializer
+/// is a string SLICE (`.trim()`/`.trim_matches(…)`/`.as_str()`/a strip), and
+/// for a literal (`__sh_atoi(&"012")`). Everything else keeps its borrow: an
+/// owned `String`/`Cow` must not be moved by a parse.
+fn drop_atoi_needless_borrow(text: &str) -> String {
+    use std::collections::BTreeSet;
+    let mut sliced: BTreeSet<String> = BTreeSet::new();
+    for line in text.lines() {
+        // a binding may sit anywhere on the line: the emitter nests whole
+        // statements inside `if`/`match` arms, so scan every `let `
+        let mut cursor = 0usize;
+        while let Some(p) = line[cursor..].find("let ") {
+            let at = cursor + p + "let ".len();
+            let rest = &line[at..];
+            let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+            cursor = at;
+            let Some((head, tail)) = rest.split_once('=') else { continue };
+            let name = head.split(':').next().unwrap_or("").trim();
+        if name.is_empty() || name.starts_with("__SH") || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let val = tail.trim().trim_end_matches(';').trim_end();
+        let slice = [
+            ".trim()",
+            ".as_str()",
+            ".trim_matches(",
+            ".strip_prefix(",
+            ".strip_suffix(",
+            ".trim_start()",
+            ".trim_end()",
+        ]
+        .iter()
+        .any(|m| val.contains(m));
+        if slice {
+            sliced.insert(name.to_string());
+        }
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while let Some(p) = text[i..].find("__sh_atoi(&") {
+        let at = i + p;
+        out.push_str(&text[i..at]);
+        let after = &text[at + "__sh_atoi(&".len()..];
+        // the operand: a bare identifier, or a quoted literal
+        if let Some(lit) = after.strip_prefix('"') {
+            if let Some(end) = lit.find('"') {
+                let val = &lit[..end];
+                if !val.contains('\\') && lit[end + 1..].starts_with(')') {
+                    out.push_str(&format!("__sh_atoi(\"{val}\""));
+                    i = at + "__sh_atoi(&".len() + end + 2;
+                    continue;
+                }
+            }
+        }
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() && sliced.contains(&name) && after[name.len()..].starts_with(')') {
+            out.push_str(&format!("__sh_atoi({name}"));
+            i = at + "__sh_atoi(&".len() + name.len();
+            continue;
+        }
+        out.push_str("__sh_atoi(&");
+        i = at + "__sh_atoi(&".len();
+    }
+    out.push_str(&text[i..]);
+    out
+}
+/// A helper the finished text NAMES but never DEFINES is a compile error, and
+/// the emitter's "which helpers does this program need" bookkeeping is decided
+/// while the body is still being written — a later pass that introduces a call
+/// (the arith text rewrite, the status rewrite) can outrun it. This is the
+/// safety net: for every helper in [`HELPER_ORDER`], if `fn NAME(` is absent
+/// while `NAME(` appears, the helper text is appended. Pruning then removes
+/// anything still unreferenced, so this can only add a helper the program
+/// actually calls.
+fn append_named_helpers(mut text: String) -> String {
+    for h in HELPER_ORDER {
+        let src = helper_source(h);
+        let Some(rest) = src.lines().find_map(|l| l.strip_prefix("fn ")) else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() || !name.starts_with("__sh_") {
+            continue;
+        }
+        let mentioned = text.contains(&format!("{name}("));
+        // a generic definition spells `fn NAME<…>(`, so both shapes count
+        let defined =
+            text.contains(&format!("fn {name}(")) || text.contains(&format!("fn {name}<"));
+        if mentioned && !defined {
+            text.push('\n');
+            text.push_str(&src);
+            text.push('\n');
+        }
+    }
+    text
+}
+
 fn prune_unused_helpers(text: String) -> String {
     // EVERY registered helper, by its RENDERED `fn __sh_*` name — derived
     // from the registry itself (`HELPER_ORDER` × `helper_source`), so a
@@ -3964,12 +4071,48 @@ fn printf_format_lit(raw: &str) -> String {
 /// keeps the interpreter's own parse.
 fn printf_int_arg(a: &str, i64_fns: &std::collections::BTreeSet<String>) -> String {
     let a = a.trim();
+    // `$((…))` renders as the arith TEXT wrapper (`arith_str`), i.e. the
+    // decimal text of an integer the renderer already holds as `i64`. For a
+    // `%d` slot that text would be parsed straight back (`__sh_atoi(&{ … })`)
+    // — the round trip this census removes. The same wrapper, with the
+    // payload kept an integer, is exactly `%d`: one evaluation, the same
+    // error-guard side effect, and the error arm answers 0 because `%d` of
+    // the empty string is 0 in bash.
+    if let Some(i) = arith_text_as_int(a) {
+        return i;
+    }
     if let Some(base) = a.strip_suffix(".to_string()") {
         if is_typed_i64_text(base, i64_fns) {
             return base.trim().to_string();
         }
     }
+    // a plain literal goes in bare: `__sh_atoi(&"012")` is a needless borrow
+    if is_str_lit(a) {
+        return format!("__sh_atoi({a})");
+    }
     format!("__sh_atoi(&{a})")
+}
+
+/// `arith_str`'s wrapper — `{ let __v = (X).to_string(); if
+/// <ERR>.swap(false, Ordering::SeqCst) { String::new() } else { __v } }` —
+/// re-read as the INTEGER it was built from. `Some` only for that exact
+/// shape (REFUSE over guess: anything else stays the interpreter's own parse),
+/// and the `<ERR>` token is carried through verbatim so the later static
+/// rewrite sees what it saw before.
+fn arith_text_as_int(a: &str) -> Option<String> {
+    const SEP: &str = ").to_string(); if ";
+    const ARMS: &str = "{ String::new() } else { __v } }";
+    let rest = a.trim().strip_prefix("{ let __v = (")?;
+    let cut = rest.find(SEP)?;
+    let x = &rest[..cut];
+    let tail = &rest[cut + SEP.len()..];
+    let (err, arms) = tail.split_once(".swap(false, Ordering::SeqCst) ")?;
+    if arms.trim() != ARMS || x.trim().is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{{ let __v = {x}; if {err}.swap(false, Ordering::SeqCst) {{ 0i64 }} else {{ __v }} }}"
+    ))
 }
 
 /// Is this rendered expression an `i64` VALUE at render time?
@@ -4135,7 +4278,7 @@ fn printf_format_call(
                         let flags = match &c.star_w {
                             Some(w) => {
                                 lets.push_str(&format!(
-                                    "let __sh_star_w: i64 = ({w}).trim().parse().unwrap_or(0); "
+                                    "let __sh_star_w: i64 = __sh_atoi(&({w})); "
                                 ));
                                 if c.flags.contains('-') {
                                     // already left-justified: the sign of the
@@ -4160,7 +4303,7 @@ fn printf_format_call(
                         let prec = match &c.star_p {
                             Some(p) => {
                                 lets.push_str(&format!(
-                                    "let __sh_star_p: i64 = ({p}).trim().parse().unwrap_or(0); "
+                                    "let __sh_star_p: i64 = __sh_atoi(&({p})); "
                                 ));
                                 "if __sh_star_p < 0 { -1 } else { __sh_star_p }".to_string()
                             }
@@ -6429,6 +6572,12 @@ fn collect_int_writes(
             }
             IrExpr::Call { func, args } => match func.as_str() {
                 "arrayLen" => matches!(args.first(), Some(IrExpr::Str(..))),
+                // `${#x}` is a LENGTH: an integer whatever `x` holds, so a
+                // home whose only writes are lengths is an `i64`. (It used to
+                // stay text, which stringified the count at the write and
+                // parsed it back at every numeric read — `len=${#n}` then
+                // `printf '%d' "$len"` round-tripped through the store.)
+                "len" => true,
                 "param" => matches!(str_arg(args, 0), Some("len")),
                 // `$(( … ))` with an expansion inside arrives as the raw
                 // arithmetic text the renderer evaluates
@@ -7944,7 +8093,7 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // constant, not a runtime parameter — bake it and drop the argument. A
     // program that mixes `echo` and `echo -n` keeps the parameter.
     let text = drop_constant_nl_arg(&text);
-    let text = prune_unused_helpers(text);
+    let text = prune_unused_helpers(append_named_helpers(text));
     let text = prune_unused_statics(text);
     // The statics/helpers above may have been the only `Ordering` users; an
     // unused import is a `-D warnings` failure in the generated program.
@@ -7975,7 +8124,7 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     let text = drop_dead_local_stores(&text, &promoted_stores);
     // A dropped store can orphan the helper or the store static it was the
     // only caller of, so the prunes run once more (they are idempotent).
-    let text = prune_unused_helpers(text);
+    let text = prune_unused_helpers(append_named_helpers(text));
     let text = prune_unused_statics(text);
     let text = prune_unused_ordering_import(text);
     let text = prune_store_block(text);
@@ -7996,6 +8145,7 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // one (see `merge_sink_into_store` — the single decision point).
     let text = merge_sink_into_store(&text);
     let text = unwrap_policy(&text);
+    let text = drop_atoi_needless_borrow(&text);
     // `-Oz` golf: strip comments/whitespace and shorten every
     // renderer-owned identifier. Runs LAST (after all pruning passes,
     // so only live names enter the short pool).
@@ -8074,6 +8224,11 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
             );
         }
     }
+    // FINAL repair: every pass has run, so a call introduced by the LAST of
+    // them (the arith text rewrite, the status rewrite) can no longer outrun
+    // the helper bookkeeping — a named-but-undefined helper is a compile error
+    // and this appends the text of any that is missing.
+    let text = append_named_helpers(text);
     let defined = if text.contains("\nfn __sh_printf(") { 1 } else { 0 };
     RustEmit {
         printf_interpreted: text.matches("__sh_printf(").count().saturating_sub(defined),
@@ -9336,12 +9491,16 @@ impl Render {
             self.probe_num(ci);
             match self.fn_param(ci) {
                 Some((b, FnParamTy::Num)) => return b,
+                // a text parameter is bash TEXT: ONE parser, `__sh_atoi`,
+                // which knows bash's bases (`0x1f` hex, `012` octal) and wraps
+                // an out-of-range decimal the way bash does. The hand-rolled
+                // `parse::<i64>` here disagreed with all three.
                 Some((b, FnParamTy::Str)) | Some((b, FnParamTy::StrRef)) => {
-                    return format!("{b}.trim().parse::<i64>().unwrap_or(0)")
+                    return format!("__sh_atoi(&{b})")
                 }
                 None => {}
             }
-            return format!("__sh_arg({ci}).trim().parse::<i64>().unwrap_or(0)");
+            return format!("__sh_atoi(&__sh_arg({ci}))");
         }
         if self.local_vars.contains_key(name) {
             return self.var_ident(name);
@@ -9485,7 +9644,7 @@ impl Render {
             && !self.active_loop.iter().any(|(v, _, k)| v == name && *k == LoopBind::Str);
         if plain_local {
             return format!(
-                "{}.trim().parse::<i64>().unwrap_or(0)",
+                "__sh_atoi(&{})",
                 self.var_ident(name)
             );
         }
@@ -9500,7 +9659,17 @@ impl Render {
         {
             return self.v_i(name);
         }
-        format!("{}.trim().parse::<i64>().unwrap_or(0)", self.read_str(name))
+        // A loop binding is a Rust REFERENCE (`for x in [...]` binds `&str`),
+        // so it parses without a `&`: `__sh_atoi(&x)` is a needless borrow,
+        // which the gate denies.
+        if self
+            .active_loop
+            .iter()
+            .any(|(v, b, k)| v == name && *k == LoopBind::Str && b.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+        {
+            return format!("__sh_atoi({})", self.read_str(name));
+        }
+        format!("__sh_atoi(&{})", self.read_str(name))
     }
 
     fn read_arr(&mut self, name: &str) -> String {
@@ -9659,7 +9828,7 @@ impl Render {
         );
         if self.is_int_array(name) {
             let body = format!(
-                "v.borrow_mut().push(({}).trim().parse::<i64>().unwrap_or(0));",
+                "v.borrow_mut().push(__sh_atoi(&({})));",
                 Self::unparen(e)
             );
             return self.vw(name, &body);
@@ -9951,7 +10120,7 @@ impl Render {
                 if idx >= 0 && (idx as usize) < n {
                     if self.local_array_is_int(name) {
                         return format!(
-                            "{{ let v = ({val}).trim().parse::<i64>().unwrap_or(0); {m}[{idx}] = v; }}"
+                            "{{ let v = __sh_atoi(&({val})); {m}[{idx}] = v; }}"
                         );
                     }
                     return format!("{m}[{idx}] = ({val}).into();");
@@ -9960,7 +10129,7 @@ impl Render {
             let idx = Self::index_usize(key);
             if self.local_array_is_int(name) {
                 return format!(
-                    "{{ let v = ({val}).trim().parse::<i64>().unwrap_or(0); let i: usize = {idx}; {m}[i] = v; }}"
+                    "{{ let v = __sh_atoi(&({val})); let i: usize = {idx}; {m}[i] = v; }}"
                 );
             }
             return format!("{{ let i: usize = {idx}; {m}[i] = ({val}).into(); }}");
@@ -9976,7 +10145,7 @@ impl Render {
             // warnings` (found by `67_arith_overflow`).
             let num = Self::int_literal_of(val)
                 .map(|n| group_digits(&n.to_string()))
-                .unwrap_or_else(|| format!("({val}).trim().parse::<i64>().unwrap_or(0)"));
+                .unwrap_or_else(|| format!("__sh_atoi(&({val}))"));
             return format!(
                 "{{ let __val = {num}; __sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); let i: usize = {idx}; \
                  if b.len() <= i {{ b.resize(i + 1, 0); }} b[i] = __val; }}); }}"
@@ -10184,7 +10353,7 @@ impl Render {
             return if self.is_num(name) {
                 l.clone()
             } else {
-                format!("{l}.trim().parse::<i64>().unwrap_or(0)")
+                format!("__sh_atoi(&{l})")
             };
         }
         if self.declared(name) {
@@ -10194,7 +10363,7 @@ impl Render {
                 if self.is_local_array(name) {
                     self.local_array_elem_num(name, "0")
                 } else {
-                    format!("{}.trim().parse::<i64>().unwrap_or(0)", self.array_elem(name, "0"))
+                    format!("__sh_atoi(&{})", self.array_elem(name, "0"))
                 }
             } else {
                 self.read_num_of_str(name)
@@ -10217,7 +10386,7 @@ impl Render {
                     // trim/parse route as any other text home.
                     let inner = indirect_inner(n).unwrap_or_default();
                     let key = self.v_s(inner);
-                    format!("__sh_v_s(&{key}).trim().parse::<i64>().unwrap_or(0)")
+                    format!("__sh_atoi(&__sh_v_s(&{key}))")
                 }
                 n if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
                     self.add_helper("arg");
@@ -10227,16 +10396,16 @@ impl Render {
                     match self.fn_param(ci) {
                         Some((b, FnParamTy::Num)) => b,
                         Some((b, FnParamTy::Str)) | Some((b, FnParamTy::StrRef)) => {
-                            format!("{b}.trim().parse::<i64>().unwrap_or(0)")
+                            format!("__sh_atoi(&{b})")
                         }
                         None => {
-                            format!("__sh_arg({ci}).trim().parse::<i64>().unwrap_or(0)")
+                            format!("__sh_atoi(&__sh_arg({ci}))")
                         }
                     }
                 }
                 _ => {
                     self.add_helper("env");
-                    format!("__sh_env({}).trim().parse::<i64>().unwrap_or(0)", Self::rust_str(name))
+                    format!("__sh_atoi(&__sh_env({}))", Self::rust_str(name))
                 }
             }
         }
@@ -10280,7 +10449,7 @@ impl Render {
         let inner = Self::rust_str(text);
         let cap = format!("__sh_capture_rc(&format!(\"echo \\\"$(( {{}} ))\\\"\", {inner}))");
         if as_num {
-            format!("{cap}.0.trim().parse::<i64>().unwrap_or(0)")
+            format!("__sh_atoi(&{cap}.0)")
         } else {
             format!("{cap}.0.trim().to_string()")
         }
@@ -10294,7 +10463,15 @@ impl Render {
                 if let Ok(n) = s.trim().parse::<i64>() {
                     n.to_string()
                 } else {
-                    format!("{}.trim().parse::<i64>().unwrap_or(0)", Self::rust_str_expr(s))
+                    // a plain literal goes in bare: `__sh_atoi(&"012")` is a
+                    // needless borrow once the `.to_string()` folds away, and
+                    // the gate denies that warning
+                    let lit = Self::rust_str(s);
+                    if is_str_lit(&lit) {
+                        format!("__sh_atoi({lit})")
+                    } else {
+                        format!("__sh_atoi(&{}.to_string())", lit)
+                    }
                 }
             }
             IrExpr::Var(name, _) | IrExpr::Ident(name) => {
@@ -10389,15 +10566,23 @@ impl Render {
                     let name = str_arg(args, 1).unwrap_or("");
                     if !name.is_empty() {
                         self.add_helper("len");
-                        // `__sh_len` takes `&str`; a borrowable local IS a
-                        // `&str` already, so hand it over without a
-                        // `.to_string()` round-trip.
-                        let s = self.read_str(name);
+                        // `__sh_len` takes `&str`; a borrowable TEXT local
+                        // IS a `&str` already, so hand it over without a
+                        // `.to_string()` round-trip. A numeric home is the
+                        // other case: its shell text is the DECIMAL TEXT of
+                        // the integer (`${#n}` of -10 is 3 — the sign counts),
+                        // so the `i64` is stringified for the measurement and
+                        // never parsed back.
+                        let s = if self.is_num(name) {
+                            format!("{}.to_string()", self.read_num(name))
+                        } else {
+                            self.read_str(name)
+                        };
                         return format!("__sh_len(&{})", Render::unparen(&s));
                     }
                 }
                 let s = self.expr_str(&IrExpr::Call { func: func.clone(), args: args.to_vec() });
-                format!("{s}.trim().parse::<i64>().unwrap_or(0)")
+                format!("__sh_atoi(&{s})")
             }
             // numeric reductions (t98 `s += min(xs)`; empty max/min → 0,
             // Python raises — documented gap, no test covers it).
@@ -10417,11 +10602,11 @@ impl Render {
                             }
                         }
                         if func == "sum" {
-                            format!("{{ let __vv = __sh_v_w({m}); __vv.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).sum::<i64>() }}")
+                            format!("{{ let __vv = __sh_v_w({m}); __vv.iter().map(|s| __sh_atoi(&s)).sum::<i64>() }}")
                         } else if func == "max" {
-                            format!("{{ let __vv = __sh_v_w({m}); __vv.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).max().unwrap_or(0) }}")
+                            format!("{{ let __vv = __sh_v_w({m}); __vv.iter().map(|s| __sh_atoi(&s)).max().unwrap_or(0) }}")
                         } else {
-                            format!("{{ let __vv = __sh_v_w({m}); __vv.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).min().unwrap_or(0) }}")
+                            format!("{{ let __vv = __sh_v_w({m}); __vv.iter().map(|s| __sh_atoi(&s)).min().unwrap_or(0) }}")
                         }
                     }
                     None => "0".to_string(),
@@ -10449,7 +10634,7 @@ impl Render {
                 }
             }
             IrExpr::Call { func, args } if func == "assign" => self.assign_call_num(args),
-            other => format!("{}.trim().parse::<i64>().unwrap_or(0)", self.expr_str(other)),
+            other => format!("__sh_atoi(&{})", self.expr_str(other)),
         }
     }
 
@@ -11332,7 +11517,7 @@ impl Render {
                     // arith-index stays forgiving (shell `$((arr[i]))`
                     // uses this path; OOB gives 0 via unwrap_or below).
                     let e = self.array_elem(var, &k);
-                    format!("{e}.trim().parse::<i64>().unwrap_or(0)")
+                    format!("__sh_atoi(&{e})")
                 } else {
                     // an undeclared (never-written) array element is 0 in
                     // arithmetic (e.g. `${array[i]:-0}` inside an eval text)
@@ -11907,7 +12092,7 @@ impl Render {
                         let v = self.dollar_interp(rest);
                         self.mark_written(name);
                         let st = if self.is_num(name) {
-                            self.write_num(name, &format!("{v}.trim().parse::<i64>().unwrap_or(0)"))
+                            self.write_num(name, &format!("__sh_atoi(&{v})"))
                         } else if self.is_array(name) {
                             self.array_elem_set(name, "0", &v)
                         } else {
@@ -11951,7 +12136,7 @@ impl Render {
                     let m = self.tls(v);
                     let st = if self.is_num(v) {
                         format!(
-                            "__sh_v_set_i({m}, __v.trim().parse::<i64>().unwrap_or(0))"
+                            "__sh_v_set_i({m}, __sh_atoi(&__v))"
                         )
                     } else {
                         format!("__sh_v_set_s({m}, __v.trim())")
@@ -12747,7 +12932,7 @@ impl Render {
                         };
                         let m = self.var_ident(name);
                         let val = if self.is_num(name) {
-                            format!("{get}.trim().parse::<i64>().unwrap_or(0)")
+                            format!("__sh_atoi(&{get})")
                         } else {
                             get.clone()
                         };
@@ -12755,7 +12940,7 @@ impl Render {
                     } else {
                         let m = self.var_ident(name);
                         let val = if self.is_num(name) {
-                            format!("{get}.trim().parse::<i64>().unwrap_or(0)")
+                            format!("__sh_atoi(&{get})")
                         } else {
                             get.clone()
                         };
@@ -12764,7 +12949,7 @@ impl Render {
                 } else if self.is_num(name) {
                     let m = self.tls(name);
                     lines.push(format!(
-                        "__sh_v_set_i({m}, {get_word}.trim().parse::<i64>().unwrap_or(0));"
+                        "__sh_v_set_i({m}, __sh_atoi(&{get_word}));"
                     ));
                 } else {
                     let m = self.tls(name);
@@ -13447,10 +13632,10 @@ impl Render {
                             return s;
                         }
                         s.push_str(".with(|v| v.borrow().clone()); ");
-                        s.push_str("__sv.sort_by_key(|s| s.trim().parse::<i64>().unwrap_or(0)); ");
+                        s.push_str("__sv.sort_by_key(|s| __sh_atoi(&s)); ");
                         // set semantics: dedupe (numeric equality; t88 sqrt
                         // pushes i and n//i twice when equal).
-                        s.push_str("__sv.dedup_by(|a, b| a.trim().parse::<i64>().unwrap_or(0) == b.trim().parse::<i64>().unwrap_or(0)); ");
+                        s.push_str("__sv.dedup_by(|a, b| __sh_atoi(&a) == __sh_atoi(&b)); ");
                         s.push_str("__sv.join(\", \") }] ");
                         s
                     }
@@ -13715,7 +13900,7 @@ impl Render {
             if int_home {
                 format!("{m}[{idx}]")
             } else {
-                format!("{m}[{idx}].trim().parse::<i64>().unwrap_or(0)")
+                format!("__sh_atoi(&{m}[{idx}])")
             }
         };
         if let Some(k) = Self::const_int_of(key) {
@@ -13736,7 +13921,7 @@ impl Render {
                 "{{ let k = {key}; let n = {n}; \
                    let i = if k < 0 {{ n + k }} else {{ k }}; \
                    if i < 0 || i >= n {{ std::process::exit(1); }} \
-                   {m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}].trim().parse::<i64>().unwrap_or(0) }}"
+                   __sh_atoi(&{m}[{{ use std::convert::TryFrom as _; usize::try_from(i).unwrap_or(0) }}]) }}"
             )
         }
     }
@@ -15617,7 +15802,7 @@ impl Render {
                             // the param is i64: the word is a String expr — the
                             // callee's signature forces a parse at the boundary
                             FnParamTy::Num => {
-                                format!("({w}).trim().parse::<i64>().unwrap_or(0)")
+                                format!("__sh_atoi(&({w}))")
                             }
                         }
                     })
@@ -15675,7 +15860,7 @@ impl Render {
                             FnParamTy::Str => self.owned_word(w),
                             FnParamTy::StrRef => borrow_word(w),
                             FnParamTy::Num => {
-                                format!("({w}).trim().parse::<i64>().unwrap_or(0)")
+                                format!("__sh_atoi(&({w}))")
                             }
                         }
                     })
@@ -15731,7 +15916,7 @@ impl Render {
                         format!("__a.get({i}).map(|s| s.as_str()).unwrap_or(\"\")")
                     }
                     FnParamTy::Num => format!(
-                        "__a.get({i}).map(|s| s.trim().parse::<i64>().unwrap_or(0)).unwrap_or(0)"
+                        "__a.get({i}).map(|s| __sh_atoi(&s)).unwrap_or(0)"
                     ),
                 }
             })
@@ -16002,7 +16187,7 @@ impl Render {
         if self.is_int_array(name) {
             // int home: parse each pushed word once, on the way in
             self.emit(&format!(
-                "__sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); for __w in __sh_cat(&[{}]) {{ b.push(__w.trim().parse::<i64>().unwrap_or(0)); }} }});",
+                "__sh_vw_n({m}, |v| {{ let mut b = v.borrow_mut(); for __w in __sh_cat(&[{}]) {{ b.push(__sh_atoi(&__w)); }} }});",
                 items.join(", ")
             ));
             return;
@@ -16469,7 +16654,7 @@ impl Render {
         if let Some(t) = target {
             self.mark_written(&t);
             if self.is_num(&t) {
-                let st = self.write_num(&t, &format!("{call}.trim().parse::<i64>().unwrap_or(0)"));
+                let st = self.write_num(&t, &format!("__sh_atoi(&{call})"));
                 self.emit(&st);
             } else {
                 let st = self.write_str(&t, &call);
@@ -16952,7 +17137,7 @@ impl Render {
                         if self.is_int_array(name) {
                             return format!("{{ let mut __sv = __sh_v_n({m}); __sv.sort_unstable(); __sv.dedup(); __sv.iter().map(|n| n.to_string()).collect::<Vec<String>>().join(\", \") }}");
                         }
-                        format!("{{ let mut __sv = __sh_v_w({m}); __sv.sort_by_key(|s| s.trim().parse::<i64>().unwrap_or(0)); __sv.dedup_by(|a, b| a.trim().parse::<i64>().unwrap_or(0) == b.trim().parse::<i64>().unwrap_or(0));  __sv.join(\", \") }}")
+                        format!("{{ let mut __sv = __sh_v_w({m}); __sv.sort_by_key(|s| __sh_atoi(&s)); __sv.dedup_by(|a, b| __sh_atoi(&a) == __sh_atoi(&b));  __sv.join(\", \") }}")
                     }
                     None => "String::new()".to_string(),
                 }
@@ -17781,7 +17966,7 @@ impl Render {
                                 if is_i64 {
                                     self.write_num(&tvar, &v)
                                 } else {
-                                    self.write_num(&tvar, &format!("({v}).trim().parse::<i64>().unwrap_or(0)"))
+                                    self.write_num(&tvar, &format!("__sh_atoi(&({v}))"))
                                 }
                             } else {
                                 self.write_str(&tvar, &format!("{v}.clone()"))
@@ -17803,7 +17988,7 @@ impl Render {
                         ));
                     } else {
                         self.emit(&format!(
-                            "let _ = {{ let __v = {v}; let __n = __v.trim().parse::<i64>().unwrap_or(0); __SH_RC.store(i32::from(__n == 0), Ordering::SeqCst); __v }};"
+                            "let _ = {{ let __v = {v}; let __n = __sh_atoi(&__v); __SH_RC.store(i32::from(__n == 0), Ordering::SeqCst); __v }};"
                         ));
                     }
                     return;
@@ -18694,7 +18879,10 @@ impl Render {
                                     self.emit(&format!("for {b} in {iter} {{"))
                                 }
                                 (Some(b), true) => self.emit(&format!(
-                                    "for {b} in {iter}.iter().map(|__s| __s.trim().parse::<i64>().unwrap_or(0)) {{"
+                                    // `.iter()` yields a REFERENCE, so no `&`
+                                    // here: `__sh_atoi(&__s)` is a needless
+                                    // borrow (and a denied warning)
+                                    "for {b} in {iter}.iter().map(|__s| __sh_atoi(__s)) {{"
                                 )),
                                 (Some(b), false) => {
                                     self.emit(&format!("for {b} in {iter} {{"))
@@ -18707,7 +18895,8 @@ impl Render {
                             // the value handed to the shell variable's
                             // storage (only needed when it escapes)
                             let elem_expr = if is_num {
-                                format!("{elem_g}.trim().parse::<i64>().unwrap_or(0)")
+                                // the loop binding is already a reference
+                                format!("__sh_atoi({elem_g})")
                             } else {
                                 format!("{elem_g}.to_string()")
                             };
@@ -18781,7 +18970,7 @@ impl Render {
                         self.loop_depth += 1;
                         self.depth += 1;
                         if self.is_num(var) {
-                            let st = self.write_num(var, &format!("{items_g}[{idx_g}].trim().parse::<i64>().unwrap_or(0)"));
+                            let st = self.write_num(var, &format!("__sh_atoi(&{items_g}[{idx_g}])"));
                             self.emit(&st);
                         } else {
                             // the item list is `Vec<Word>`; indexing yields a
@@ -19759,7 +19948,7 @@ impl Render {
                     let i = n.parse::<usize>().unwrap_or(1).saturating_sub(1);
                     self.add_helper("arg");
                     self.emit(&format!(
-                        "let __pn_{n} = __sh_arg({i}).trim().parse::<i64>().unwrap_or(0);"
+                        "let __pn_{n} = __sh_atoi(&__sh_arg({i}));"
                     ));
                 }
             }
@@ -19913,6 +20102,10 @@ impl Render {
                 // flushes stdout before the process leaves (bash has already
                 // written its bytes at that point).
                 ("__sh_exit(", "exit"),
+                // Every text->number coercion in the body is `__sh_atoi`, the
+                // ONE parser that knows bash's bases, so a program that only
+                // coerces (no printf, no interpreter) still carries it.
+                ("__sh_atoi(", "atoi"),
             ] {
                 if body_text.contains(pat) {
                     self.add_helper(h);
@@ -21606,8 +21799,8 @@ impl<'a, 'r> TestParser<'a, 'r> {
                     "-gt" => ">",
                     _ => ">=",
                 };
-                let l = if lhs_num { lhs.to_string() } else { format!("{lhs}.trim().parse::<i64>().unwrap_or(0)") };
-                let r = if rhs_num { rhs.to_string() } else { format!("{rhs}.trim().parse::<i64>().unwrap_or(0)") };
+                let l = if lhs_num { lhs.to_string() } else { format!("__sh_atoi(&{lhs})") };
+                let r = if rhs_num { rhs.to_string() } else { format!("__sh_atoi(&{rhs})") };
                 format!("({l} {rs} {r})")
             }
             "=" | "==" | "!=" => {
@@ -22442,7 +22635,7 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                 self.pos += 1;
                 self.render.add_helper("capture_rc");
                 Some(format!(
-                    "__sh_capture_rc(&{}).0.trim().parse::<i64>().unwrap_or(0)",
+                    "__sh_atoi(&__sh_capture_rc(&{}).0)",
                     Render::rust_str(inner)
                 ))
             }
@@ -22510,7 +22703,7 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                             return Some(self.render.local_array_elem_num(name, &k));
                         }
                         let e = self.render.array_elem(name, &k);
-                        return Some(format!("{e}.trim().parse::<i64>().unwrap_or(0)"));
+                        return Some(format!("__sh_atoi(&{e})"));
                     }
                     // an undeclared (never-written) array element is 0 in
                     // arithmetic — emitting a read would reference an
@@ -29049,7 +29242,7 @@ mod tests {
         // time — never captured through a `bash -c`, never a text parse of
         // the whole element
         let out = render("a=(1 2 3)\ni=1\necho ${a[$(( $i + 1 ))]}\n");
-        assert!(out.contains("__sh_add(i.trim().parse::<i64>().unwrap_or(0), 1)"), "arith index:\n{out}");
+        assert!(out.contains("__sh_add(__sh_atoi(&i), 1)"), "arith index:\n{out}");
         assert!(!out.contains("__sh_capture_rc"), "runtime capture for an index:\n{out}");
         assert!(!out.contains("__sh_v_w_at("), "store accessor for a local array:\n{out}");
 
@@ -29063,7 +29256,7 @@ mod tests {
         // an int-homed write of an element read is typed from the element,
         // not stringified and parsed back
         let out = render("a=(10 20 30)\ni=1\nn=${a[$(( $i + 1 ))]}\necho \"$n\"\n");
-        assert!(out.contains("let n: i64 = { let k = __sh_add(i.trim().parse::<i64>().unwrap_or(0), 1);"), "int home for an element read:\n{out}");
+        assert!(out.contains("let n: i64 = { let k = __sh_add(__sh_atoi(&i), 1);"), "int home for an element read:\n{out}");
         assert!(!out.contains("a[i as usize].to_string() }.trim()"), "element stringified for the parse:\n{out}");
 
         // a zero-length constant array binds NOTHING (`let e = [];` is

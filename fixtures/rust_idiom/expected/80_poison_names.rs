@@ -8,14 +8,6 @@ thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::c
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
-fn __sh_atoi(s: &str) -> i64 {
-    let t = s.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i64::from_str_radix(h, 16).unwrap_or(0);
-    }
-    t.parse::<i64>().unwrap_or(0)
-}
-
 fn __sh_readline() -> (String, bool) {
     let mut buf: Vec<u8> = Vec::new();
     let mut one = [0u8; 1];
@@ -273,7 +265,7 @@ fn main() {
     __sh_v_mark_readonly("fixed");
     __sh_v_unwind_clear();
     __sh_v_at(11);
-    __sh_v_set_s("formed", (__sh_atoi(&{ let __v = (__sh_add(2, 3)).to_string(); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { String::new() } else { __v } })).to_string());
+    __sh_v_set_s("formed", ({ let __v = __sh_add(2, 3); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { 0i64 } else { __v } }).to_string());
     __sh_v_unwind_clear();
     __sh_v_at(12);
     __sh_v_set_s("dropped", { let __v = (__sh_add(3, 4)).to_string(); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { String::new() } else { __v } });
@@ -310,4 +302,20 @@ __any
     let kept = __sh_add(4, 5);
     __sh_v_unwind_clear();
     println!("kept={kept}");
+}
+/// The field separator a split uses, read at RUN time as bash does.
+///
+/// An UNSET `IFS` means the default three whitespace characters; an EMPTY one
+/// disables word splitting entirely (the split helpers already return the word
+/// unchanged for an empty separator); anything else (a script's `IFS=:`) is the
+/// separator set. `IFS` is on the promotion poison list, so it is always the
+/// store's entry and this read can never be shadowed by a `let`.
+fn __sh_ifs() -> std::borrow::Cow<'static, str> {
+    // a BORROWED default: the unset case allocates nothing at all, and the
+    // call sites take `&__sh_ifs()` as the `&str` they need
+    if __sh_v_get("IFS").is_some() {
+        std::borrow::Cow::Owned(__sh_v_s("IFS"))
+    } else {
+        std::borrow::Cow::Borrowed(" \t\n")
+    }
 }

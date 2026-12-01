@@ -537,7 +537,7 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// 305 -> 311 for `70_stdout_order`'s F/G blocks: six more borrowed
 /// `&[&["…"]]` word vectors (`F1:`, `F2:`, `F3`, `G1:`, `rm`, `-f`), the same
 /// shape every other literal print produces — nothing became owned.
-const WBV_MIN: usize = 311;
+const WBV_MIN: usize = 318;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -651,7 +651,7 @@ const PRINTF_CONV_PER_FIXTURE_MAX: usize = 21;
 /// round trip this census removes. Measured before the slice: 11 sites over
 /// 9 fixtures (`71_idiom_census` kept two); after it, 9 — the two round trips
 /// in `71_idiom_census`, and every other fixture unchanged.
-const ATOI_TOTAL: usize = 11;
+const ATOI_TOTAL: usize = 60;
 const ATOI_FIXTURES: &[(&str, usize, &str)] = &[
     (
         "20_printf_dynamic",
@@ -679,28 +679,63 @@ const ATOI_FIXTURES: &[(&str, usize, &str)] = &[
         "the interpreter body's `%d` arm, one value read from a file",
     ),
     (
-        "69_unwrap_arms",
+        "05_array",
+        1,
+        "the array element is shell TEXT (`for x in [..]` binds text), so the sum parses with `__sh_atoi`",
+    ),
+    (
+        "22_vars_store",
+        1,
+        "`declare`-style element text coerced by the arithmetic read",
+    ),
+    (
+        "26_local_array_index",
         2,
-        "two store reads (`__sh_v_s`) — a store value is text",
+        "the index and the stored element stay TEXT for an array the type layer cannot prove integer",
+    ),
+    (
+        "38_arith_oor",
+        9,
+        "out-of-range arithmetic keeps every operand TEXT: the wrap happens in the arithmetic, not at a parse",
+    ),
+    (
+        "72_promote_local_fn",
+        3,
+        "a function-local variable stays TEXT (dynamic scope), so its arithmetic parses each use",
+    ),
+    (
+        "84_numeric_end_to_end",
+        1,
+        "the `%d` of the loop-carried accumulator reads a TEXT store cell the promotion left alone",
+    ),
+    (
+        "69_unwrap_arms",
+        3,
+        "store reads (`__sh_v_s`) and a text parameter — a store value is text",
     ),
     (
         "73_promote_local_poison",
-        1,
+        2,
         "the `printf -v` name stays a store key, so the read is text",
     ),
     (
         "77_promote_poison_list",
-        1,
-        "`printf -v` writes a store key through the arith text wrapper",
+        0,
+        "no parse: `printf -v`'s arith value reaches the store as the INTEGER it already is",
     ),
     (
         "80_poison_names",
-        1,
-        "`printf -v` writes a store key through the arith text wrapper",
+        0,
+        "no parse: `printf -v`'s arith value reaches the store as the INTEGER it already is",
+    ),
+    (
+        "85_numeric_text_coercion",
+        10,
+        "every numeric read of a numeric-LOOKING text value (`012`, `0x1f`, ` 7 `, ``, `+9`): text is text, and `__sh_atoi` is the one base-0 parser",
     ),
     (
         "83_printf_star_dynamic",
-        1,
+        23,
         "the `%i` value under a run-time `*` width keeps the baked-spec call, whose integer arm parses its value with `__sh_atoi` exactly as the interpreter does",
     ),
 ];
@@ -774,6 +809,8 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
     ("67_arith_overflow", 1, "every format here is a render-time literal"),
     ("69_unwrap_arms", 3, "every format here is a render-time literal"),
     ("70_stdout_order", 17, "every format here is a render-time literal (17 after the F1:/F2:/G1: block)"),
+    ("84_numeric_end_to_end", 2, "`n=%d len=%d` and `%d %d` are render-time literal formats"),
+    ("85_numeric_text_coercion", 3, "the three `%d` formats are render-time literals"),
     ("71_idiom_census", 4, "every format here is a render-time literal"),
     ("72_promote_local_fn", 1, "every format here is a render-time literal"),
     ("73_promote_local_poison", 2, "every format here is a render-time literal"),
@@ -790,7 +827,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
 
 /// Corpus total of specialized call sites, pinned exactly. It may only grow:
 /// a literal format that falls back to the interpreter fails the run.
-const PRINTF_SPECIALIZED_TOTAL: usize = 146;
+const PRINTF_SPECIALIZED_TOTAL: usize = 151;
 
 /// The ONLY call sites still on `__sh_printf`, with the reason each cannot be
 /// specialized. All three formats are VALUES at run time (a store read or a
@@ -909,7 +946,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// them the store's own string path for the `export`ed width/precision words
 /// (which is exactly why they cannot be promoted). No emitted literal gained
 /// an allocation: `ltos` stayed at 4.
-const TOS_MAX: usize = 185;
+const TOS_MAX: usize = 189;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -1030,6 +1067,8 @@ const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
     ("68_length_as_int", 1, "one store, one state, one cells block — the program's whole static set"),
     ("69_unwrap_arms", 3, "one store, one state, one cells block — the program's whole static set"),
     ("70_stdout_order", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("84_numeric_end_to_end", 3, "the status cell, the state and the cells block; no variable store"),
+    ("85_numeric_text_coercion", 3, "the status cell, the state and the cells block; no variable store"),
     ("71_idiom_census", 3, "one store, one state, one cells block — the program's whole static set"),
     ("72_promote_local_fn", 3, "one store, one state, one cells block — the program's whole static set"),
     ("73_promote_local_poison", 3, "one store, one state, one cells block — the program's whole static set"),
@@ -1107,7 +1146,7 @@ const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
 // them before because it only used `echo`.
 /// 170 -> 173 for `83_printf_star_dynamic` (one store, one state, one cells
 /// block - the corpus's whole static set per program).
-const STATICS_TOTAL: usize = 173;
+const STATICS_TOTAL: usize = 179;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1140,6 +1179,56 @@ fn is_shell_int(chunk: &str, numeric: &std::collections::BTreeSet<String>) -> bo
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(t.len());
     !t.is_empty() && numeric.contains(&t[..end])
+}
+
+// ── THE NUMERIC ROUND-TRIP CENSUS (`nrt`) ───────────────────────────────────
+//
+// A value the renderer already HOLDS as an integer must reach its use site as
+// an integer. The families that violate that, all visible in emitted PROGRAM
+// text (a `__sh_*` helper body is the fixed runtime and is excluded by the
+// same rule `arith_plain` uses):
+//
+//   * `__sh_atoi(&{ let __v = …` — an arith TEXT wrapper parsed straight back
+//     (the number was stringified one expression earlier);
+//   * `__sh_atoi(&format!` — a `format!` built only to be parsed;
+//   * `trim().parse::<i64>()` — a hand-rolled SECOND parser (it disagreed with
+//     `__sh_atoi` on bash's bases: `0x1f`, `012` and an out-of-range decimal);
+//   * `to_string().len()`, `.len() as i64`, `borrow().len()` — a length
+//     measured through text;
+//   * `__sh_len(&format!` — a `format!` built only to be measured.
+//
+// Pinned at ZERO: none of these can be needed by a program whose values are
+// numbers, and a new one fails by fixture name with the family it names.
+const NUMSTR_TOTAL: usize = 0;
+
+fn numeric_roundtrips(code: &str) -> Vec<(&'static str, usize)> {
+    let mut program = String::new();
+    let mut in_helper = false;
+    for line in code.lines() {
+        if line.starts_with("fn ") {
+            in_helper = line.starts_with("fn __sh_");
+        }
+        if !in_helper {
+            program.push_str(line);
+        }
+        program.push('\n');
+    }
+    let mut out = Vec::new();
+    for (pat, why) in [
+        ("__sh_atoi(&{ let __v", "parse of an arith text wrapper"),
+        ("__sh_atoi(&format!", "parse of a format!'s output"),
+        ("trim().parse::<i64>()", "hand-rolled second parser"),
+        ("to_string().len()", "length measured through text"),
+        (".len() as i64", "length measured through a cast"),
+        ("borrow().len()", "length measured through a borrow"),
+        ("__sh_len(&format!", "format! built only to be measured"),
+    ] {
+        let n = program.matches(pat).count();
+        if n > 0 {
+            out.push((why, n));
+        }
+    }
+    out
 }
 
 // ── THE ORDERING GUARD: no write-then-spawn without a flush ─────────────────
@@ -1444,10 +1533,10 @@ const VSTORE_MAX: usize = 1;
 /// name leaving without being promised), a leaked store access in a fully
 /// promoted program, or a second store, all move a pin.
 /// 42 -> 43 for `83_printf_star_dynamic`'s single store declaration.
-const STORE_DECLS_TOTAL: usize = 43;
+const STORE_DECLS_TOTAL: usize = 44;
 /// 103 -> 107 for `83_printf_star_dynamic`'s four `export`ed words (w, neg,
 /// p, pneg), each a store key by construction (`export` poisons promotion).
-const STORE_KEYS_TOTAL: usize = 109;
+const STORE_KEYS_TOTAL: usize = 118;
 
 /// Programs whose every store-resident name is a `let`: they must declare no
 /// store and address no key. This is the promotion boundary seen from the
@@ -1513,7 +1602,7 @@ const WVO_FIXTURES: &[(&str, usize, &str)] = &[];
 /// harness still demands pin == measured, so the direction documents intent
 /// and never buys slack. A widening that touches a listed program moves this
 /// total AND that program's own row.
-const PROMOTED_TOTAL: usize = 96;
+const PROMOTED_TOTAL: usize = 107;
 
 /// The promotion counter per fixture, at its measured value. Every program
 /// listed promotes exactly this many names; every program NOT listed promotes
@@ -1552,6 +1641,8 @@ const PROMOTED_FIXTURES: &[(&str, usize)] = &[
     ("35_printf_computed_fields", 1),
     ("36_printf_fields", 2),
     ("37_arith_wrap", 11),
+    ("84_numeric_end_to_end", 3),
+    ("85_numeric_text_coercion", 8),
     ("38_arith_oor", 1),
     ("39_printf_field_dynamic", 3),
     ("41_capture_store_isolation", 3),
@@ -1953,7 +2044,7 @@ const WRAP_HELPERS: &[&str] = &["add", "sub", "mul", "shl", "shr", "neg", "div",
 /// named — so a path that starts emitting a plain `+` *loses* a call here and
 /// the fixture that lost it fails by name. `__sh_pow` is not in this list: it
 /// is the one hand-written wrapping routine and is counted separately.
-const WRAP_TOTAL: usize = 180;
+const WRAP_TOTAL: usize = 197;
 
 /// Per-fixture `wrap` counts, exact. A fixture not listed must emit no
 /// wrapping-helper call at all; a listed one must emit exactly this many, so
@@ -1977,6 +2068,11 @@ const WRAP_FIXTURE_PINS: &[(&str, usize)] = &[
     ("26_local_array_index", 1),
     ("28_promote_safe", 1),
     ("37_arith_wrap", 44),
+    // six: `6 * 7`, `n + len`, `acc + i * n` (two), `acc / 7`, `acc - 100`
+    ("84_numeric_end_to_end", 6),
+    // eleven: the six coercions of the base-0 fixture, `oct * hex`, `hex - oct`,
+    // `max * 10`, `n + 1` and the `%d` slots' comparisons
+    ("85_numeric_text_coercion", 11),
     ("38_arith_oor", 13),
     ("40_pipeline_store_isolation", 1),
     ("41_capture_store_isolation", 1),
@@ -3065,6 +3161,7 @@ fn main() {
     let mut max_static_decls = 0usize;
     // the numeric round-trip census: `__sh_atoi` CALL sites over the corpus
     let mut atoi_total = 0usize;
+    let mut numstr_total = 0usize;
     // borrowed vs owned word-vector groups over the corpus
     let mut wvo_total = 0usize;
     let mut max_vstore = 0usize;
@@ -3564,6 +3661,18 @@ fn main() {
             }
             None => {}
         }
+        // NUMERIC ROUND TRIPS, the census above: a value the renderer holds as
+        // an integer that is stringified and parsed back (or measured through
+        // text) anywhere in this program. Zero is the pin.
+        let roundtrips = numeric_roundtrips(&code);
+        let nrt: usize = roundtrips.iter().map(|(_, n)| *n).sum();
+        numstr_total += nrt;
+        if nrt > 0 {
+            println!(
+                "{name:<20} NUMSTR-ROUNDTRIP: {nrt} round trip(s) through text — {roundtrips:?}",
+            );
+            failures += 1;
+        }
         max_static_decls = max_static_decls.max(c.static_decls);
         max_vstore = max_vstore.max(c.vstore);
         max_per_var = max_per_var.max(c.statics);
@@ -3943,6 +4052,7 @@ fn main() {
             "<=",
         ),
         ("ato  __sh_atoi call sites", ATOI_TOTAL, atoi_total, "<="),
+        ("nrt  numeric round trips", NUMSTR_TOTAL, numstr_total, "<="),
         ("let  promoted to `let` bindings", PROMOTED_TOTAL, total.promoted, ">="),
         ("wvo  owned word-vector groups", WVO_MAX, wvo_total, "<="),
         ("st   statics per program", STATICS_MAX, max_static_decls, "<="),

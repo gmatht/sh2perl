@@ -168,3 +168,19 @@ __any
     }
     println!("l={}", __sh_v_s("l"));
 }
+/// The field separator a split uses, read at RUN time as bash does.
+///
+/// An UNSET `IFS` means the default three whitespace characters; an EMPTY one
+/// disables word splitting entirely (the split helpers already return the word
+/// unchanged for an empty separator); anything else (a script's `IFS=:`) is the
+/// separator set. `IFS` is on the promotion poison list, so it is always the
+/// store's entry and this read can never be shadowed by a `let`.
+fn __sh_ifs() -> std::borrow::Cow<'static, str> {
+    // a BORROWED default: the unset case allocates nothing at all, and the
+    // call sites take `&__sh_ifs()` as the `&str` they need
+    if __sh_v_get("IFS").is_some() {
+        std::borrow::Cow::Owned(__sh_v_s("IFS"))
+    } else {
+        std::borrow::Cow::Borrowed(" \t\n")
+    }
+}

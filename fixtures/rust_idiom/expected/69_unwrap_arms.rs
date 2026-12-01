@@ -9,12 +9,44 @@ thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::Ref
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
+/// bash's arithmetic coercion of a shell VALUE (base 0, like `strtol`):
+/// surrounding blanks are ignored, an optional sign is honoured, `0x`/`0X`
+/// selects hex, a leading `0` selects octal, everything else is decimal, and
+/// a value that does not fit an `i64` WRAPS (bash is two's complement, not
+/// saturating: `v=99999999999999999999` is 7766279631452241919). The empty
+/// string is 0. Text bash would reject outright (`08`, `12abc`) is 0 here:
+/// bash prints "value too great for base" and abandons the command, the one
+/// divergence this helper keeps (it is the sibling of the division-by-zero
+/// message, Â§13).
 fn __sh_atoi(s: &str) -> i64 {
     let t = s.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i64::from_str_radix(h, 16).unwrap_or(0);
+    let (neg, body) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        (16u32, h)
+    } else if body.len() > 1 && body.starts_with('0') {
+        (8u32, &body[1..])
+    } else {
+        (10u32, body)
+    };
+    let mut acc: i64 = 0;
+    let mut any = false;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(radix) else { return 0 };
+        acc = acc.wrapping_mul(i64::from(radix)).wrapping_add(i64::from(d));
+        any = true;
     }
-    t.parse::<i64>().unwrap_or(0)
+    if !any {
+        return 0;
+    }
+    if neg {
+        acc.wrapping_neg()
+    } else {
+        acc
+    }
 }
 
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
@@ -213,7 +245,7 @@ static __SH_CELLS: __ShCells = __ShCells {
 fn main() {
     let x = "abc";
     __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
-    __sh_print_words::<Word>(&[&[format!("nonnum={}", __sh_add(x.trim().parse::<i64>().unwrap_or(0), 1)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("nonnum={}", __sh_add(__sh_atoi(x), 1)).into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf0: Vec<u8> = Vec::new();
     {
@@ -299,4 +331,20 @@ __any
 __sh_v_restore(__sh_vsnap5);
 }
     std::process::exit(__SH_CELLS.rc.load(Ordering::SeqCst));
+}
+/// The field separator a split uses, read at RUN time as bash does.
+///
+/// An UNSET `IFS` means the default three whitespace characters; an EMPTY one
+/// disables word splitting entirely (the split helpers already return the word
+/// unchanged for an empty separator); anything else (a script's `IFS=:`) is the
+/// separator set. `IFS` is on the promotion poison list, so it is always the
+/// store's entry and this read can never be shadowed by a `let`.
+fn __sh_ifs() -> std::borrow::Cow<'static, str> {
+    // a BORROWED default: the unset case allocates nothing at all, and the
+    // call sites take `&__sh_ifs()` as the `&str` they need
+    if __sh_v_get("IFS").is_some() {
+        std::borrow::Cow::Owned(__sh_v_s("IFS"))
+    } else {
+        std::borrow::Cow::Borrowed(" \t\n")
+    }
 }

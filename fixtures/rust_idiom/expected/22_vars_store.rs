@@ -821,7 +821,7 @@ __any
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps.push("TRAPPED=9".into());
     __sh_v_unwind_clear();
     __sh_v_at(124);
-    { let __src = std::fs::read_to_string("/dev/null").unwrap_or_default(); for __line in __src.lines() { if let Some((__n, __val)) = __line.trim().split_once('=') { if __n == "GREETING" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("GREETING", __v.trim()); } else if __n == "LIMIT" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("LIMIT", __v.trim()); } else if __n == "NAMEREF_ALIAS" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_ALIAS", __v.trim()); } else if __n == "NAMEREF_TARGET" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_TARGET", __v.trim()); } else if __n == "POSARG" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("POSARG", __v.trim()); } else if __n == "TRAPPED" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_i("TRAPPED", __v.trim().parse::<i64>().unwrap_or(0)); } else if __n == "i" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("i", __v.trim()); } else if __n == "n" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("n", __v.trim()); } else if __n == "w" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("w", __v.trim()); } else { std::env::set_var(__n, __val.trim()); } } } }
+    { let __src = std::fs::read_to_string("/dev/null").unwrap_or_default(); for __line in __src.lines() { if let Some((__n, __val)) = __line.trim().split_once('=') { if __n == "GREETING" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("GREETING", __v.trim()); } else if __n == "LIMIT" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("LIMIT", __v.trim()); } else if __n == "NAMEREF_ALIAS" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_ALIAS", __v.trim()); } else if __n == "NAMEREF_TARGET" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("NAMEREF_TARGET", __v.trim()); } else if __n == "POSARG" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("POSARG", __v.trim()); } else if __n == "TRAPPED" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_i("TRAPPED", __sh_atoi(__v)); } else if __n == "i" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("i", __v.trim()); } else if __n == "n" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("n", __v.trim()); } else if __n == "w" { let __v = __val.trim_matches(|c| c == '\'' || c == '\"'); __sh_v_set_s("w", __v.trim()); } else { std::env::set_var(__n, __val.trim()); } } } }
     __sh_v_unwind_clear();
     __sh_v_at(126);
     __sh_v_set_s("NAMEREF_TARGET", "1");
@@ -871,4 +871,44 @@ fn unset_refuse_fn() {
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return; }
     println!("unset-fn-after rc={}", __SH_CELLS.rc.load(Ordering::SeqCst));
     __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+}
+
+/// bash's arithmetic coercion of a shell VALUE (base 0, like `strtol`):
+/// surrounding blanks are ignored, an optional sign is honoured, `0x`/`0X`
+/// selects hex, a leading `0` selects octal, everything else is decimal, and
+/// a value that does not fit an `i64` WRAPS (bash is two's complement, not
+/// saturating: `v=99999999999999999999` is 7766279631452241919). The empty
+/// string is 0. Text bash would reject outright (`08`, `12abc`) is 0 here:
+/// bash prints "value too great for base" and abandons the command, the one
+/// divergence this helper keeps (it is the sibling of the division-by-zero
+/// message, §13).
+fn __sh_atoi(s: &str) -> i64 {
+    let t = s.trim();
+    let (neg, body) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        (16u32, h)
+    } else if body.len() > 1 && body.starts_with('0') {
+        (8u32, &body[1..])
+    } else {
+        (10u32, body)
+    };
+    let mut acc: i64 = 0;
+    let mut any = false;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(radix) else { return 0 };
+        acc = acc.wrapping_mul(i64::from(radix)).wrapping_add(i64::from(d));
+        any = true;
+    }
+    if !any {
+        return 0;
+    }
+    if neg {
+        acc.wrapping_neg()
+    } else {
+        acc
+    }
 }

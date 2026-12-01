@@ -1197,6 +1197,51 @@ both halves: `03_capture`, `cat … | tr … | wc -l`, `printf … | sort | head
 and pipeline-into-`$()` shapes render with no `bash -c`, while the
 redirection-stage shape still does and still matches bash byte-for-byte.
 
+Numeric type inference (POLICY: a value the renderer holds as an integer reaches
+its use site as an integer). Three rules, all checked:
+
+* **Writes.** A name whose EVERY write is an integer-valued expression
+  (`$((…))`, `${#…}`, `${#a[@]}`, an integer literal, an element read of an
+  integer array) is stored as `i64` (`collect_int_writes`); ONE write the
+  renderer cannot prove numeric — `read`, `printf -v`, a capture, an array
+  element write, a `for` variable, `unset` — disqualifies it and it stays
+  TEXT, exactly what bash stores.
+* **Coercion.** When a shell TEXT value is used as a number, there is ONE
+  parser, `__sh_atoi`, and it implements bash's base-0 rule: blanks ignored,
+  optional sign, `0x`/`0X` hex, a leading `0` octal, everything else decimal,
+  an out-of-range decimal WRAPS (`max*10` is -10, `99999999999999999999` is
+  7766279631452241919), and the empty string is 0. `printf '%d' 010` is 8, not
+  10, which is what the old `parse::<i64>` answered. Every former hand-rolled
+  `x.trim().parse::<i64>().unwrap_or(0)` — positional parameters, `$1` inside
+  `$((…))`, captures, `*` widths and precisions, array elements — now calls
+  `__sh_atoi`, so a text value coerces the same way wherever it is read.
+  (Text bash rejects outright — `08`, `12abc` — is 0 here; bash prints
+  "value too great for base" and abandons the command, the same documented
+  class of divergence as the division-by-zero message in §13.)
+* **No detour back.** A `%d`/`%i` slot whose argument is already an integer at
+  render time hands the integer to `format!` (`format!("{}", i)` IS bash's
+  `%d`), and the arith TEXT wrapper `{ let __v = (X).to_string(); if
+  <ERR>.swap(…) { … } }` is re-read as the integer it was built from
+  (`{ let __v = X; if <ERR>.swap(…) { 0i64 } else { __v } }`) instead of being
+  parsed back with `__sh_atoi`.
+
+The census `nrt` (`numeric_roundtrips` in `src/bin/rust_fixtures.rs`) counts
+the detour families in PROGRAM text — `__sh_atoi(&{ let __v`, `__sh_atoi(&format!`,
+a hand-rolled `trim().parse::<i64>()`, `to_string().len()`, `.len() as i64`,
+`borrow().len()`, `__sh_len(&format!` — and is pinned at **0**, failing by
+fixture name (`NUMSTR-ROUNDTRIP`) with the family it names. `ato` stays the
+other half of the pair: `__sh_atoi` call SITES, pinned per fixture with the
+reason each one is genuinely TEXT at run time (a store read, the interpreter's
+`%d` arm, a `printf -v` key).
+
+`84_numeric_end_to_end` is the fixture that proves the first rule end to end:
+arithmetic, `${#…}` lengths, a comparison, a `%d` field and a loop accumulator,
+with `ato = 0` and `nrt = 0` in its emitted text. `85_numeric_text_coercion` is
+the mirror: `012` (octal 10), `0x1f` (31), `" 7 "` (7), the empty value (0),
+`-5`, `+9` and a wrapping `max * 10`, every one printed byte-for-byte as bash
+does in both profiles, because the names stay TEXT and every numeric read goes
+through `__sh_atoi`.
+
 Interleaving discipline (POLICY: flush before handing off inherited stdout, in
 every profile). shell output goes out through `print!`/`println!` (Rust's
 line-buffered stdout), so a child that inherits fd 1 is preceded by an explicit

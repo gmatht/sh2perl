@@ -7,14 +7,6 @@ thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::c
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
-fn __sh_atoi(s: &str) -> i64 {
-    let t = s.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i64::from_str_radix(h, 16).unwrap_or(0);
-    }
-    t.parse::<i64>().unwrap_or(0)
-}
-
 /// One stored value: the shell-visible text plus whichever typed payload
 /// the renderer chose for the name. `text` reads every payload, so the value
 /// type is complete in every program without a dead field.
@@ -207,7 +199,7 @@ fn main() {
     println!("fixed={}", __sh_v_s("fixed"));
     __sh_v_unwind_clear();
     __sh_v_at(11);
-    __sh_v_set_s("formed", (__sh_atoi(&{ let __v = (__sh_add(2, 3)).to_string(); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { String::new() } else { __v } })).to_string());
+    __sh_v_set_s("formed", ({ let __v = __sh_add(2, 3); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { 0i64 } else { __v } }).to_string());
     __sh_v_unwind_clear();
     println!("formed={}", __sh_v_s("formed"));
     __sh_v_unwind_clear();
