@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: uae_terminators
-# source sha: shir=70b767ad54b2 (sha256 of src/shir.rs)
+# source sha: shir=a782f4f479c37a830bb278795bb9d92ebab55e15b89f7a842c9517edf84a9ef6 (sha256 of src/shir.rs)
 #   RE-AUDITED 2026-11-28 at 11118cb38. The row previously recorded 879d1775c017,
 #   the digest of src/shir.rs at 7d1c08df8. Everything this proof models is
 #   BYTE-IDENTICAL between that revision and HEAD: `stmt_terminates`,

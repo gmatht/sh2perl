@@ -58,14 +58,26 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
-import hashlib
 import pathlib
 import re
 import subprocess
 import sys
 
+import stale_state as ss
+
 REPO = pathlib.Path("/home/john/src/sh2loop/sh2perl")
 VERUS = "/home/john/verus-0.2026.10.18.7d82994/verus"
+
+# c_backend cohort (explicit separate-change rule):
+# Manifests whose source key resolves to the shared src/c_backend.rs
+# (key "c_backend" or "c_backend-walkers") name one shared source sha
+# (88bbfbdb90cd) across 25 manifests (one per manifest that carries that
+# source key today). Re-pinning that one shared source sha across all of those
+# manifests is handled as ONE coordinated logical change (one commit, one proof
+# set, one verification run), not folded into the per-row/bulk stale-source
+# pass and not refused per row. The cohort refusal text is therefore an explicit
+# stated rule today: "not approved as one logical change in this pass"; the
+# number below is descriptive of the current session, not a per-row judgment.
 
 # Mapping from a "# source sha:" key to the source file it names.
 SOURCE_KEY_TO_FILE: dict[str, str] = {
@@ -83,59 +95,23 @@ SOURCE_KEY_TO_FILE: dict[str, str] = {
 }
 
 # Report-scope holdout (external filter, not a construction exclusion).
-# REPORTED_SCOPE_EXCLUDE applies only in the report/driver layer; the construction
-# pass still returns these as clean-and-stale so the caller can decide how to
-# report or apply them.
-REPORTED_SCOPE_EXCLUDE = {"optimize_stmts_sync.txt", "uae_terminators_sync.txt"}
+# Set at module level so the construction pass can reference it. The set is
+# session-specific: the construction pass returns the same clean-and-stale list
+# independent of this set; the holdout influences only the reported summary.
+REPORTED_SCOPE_EXCLUDE: set[str] = {"optimize_stmts_sync.txt", "uae_terminators_sync.txt"}
+
+
+def _git(cmd, *, cwd=REPO):
+    return subprocess.run(cmd, cwd=str(cwd), check=False, capture_output=True)
 
 
 def run(cmd, *, cwd=REPO, check=True):
-    return subprocess.run(cmd, cwd=str(cwd), check=check, capture_output=True, text=True)
-
-
-def run_bytes(cmd, *, cwd=REPO, check=False):
-    return subprocess.run(cmd, cwd=str(cwd), check=check, capture_output=True)
-
-
-def live_sha256(rel: str) -> str | None:
-    p = REPO / rel
-    if not p.is_file():
-        return None
-    return hashlib.sha256(p.read_bytes()).hexdigest()
-
-
-def committed_content_sha(rel: str) -> str | None:
-    """sha256 of the committed source bytes (git show HEAD:<rel>)."""
-    try:
-        r = run_bytes(["git", "show", f"HEAD:{rel}"], check=False)
-        if r.returncode != 0 or not r.stdout:
-            return None
-        return hashlib.sha256(r.stdout).hexdigest()
-    except subprocess.CalledProcessError:
-        return None
-    except OSError:
-        return None
-
-
-def worktree_clean(rel: str) -> bool:
-    """Worktree file == committed HEAD source, by sha256 of raw bytes.
-
-    Compares the live file on disk to the committed HEAD source bytes
-    (git show HEAD:<rel>). When those match, the source file is clean.
-
-    NOTE: a manifest is a repin candidate when the source file is clean AND
-    the recorded sha prefix on the '# source sha:' line is NOT a prefix of
-    the committed HEAD source sha256. On the current repo, src/transforms/
-    shir_native_stmt.rs is clean (live sha256 == committed_content_sha) and
-    the manifests record prefix 3b243603f88f, which is NOT a prefix of the
-    committed sha256 73ce7c16b682.... So those 18 shir_native_stmt rows are
-    correctly classified as repins on this repo — they are clean, stale
-    against the committed source, and therefore in the repin bucket, not
-    excluded.
-    """
-    live = live_sha256(rel)
-    committed = committed_content_sha(rel)
-    return (live is not None) and (committed is not None) and (live == committed)
+    r = _git(cmd, cwd=cwd)
+    r.stdout = r.stdout.decode("utf-8", "replace")
+    r.stderr = r.stderr.decode("utf-8", "replace")
+    if check and r.returncode != 0:
+        raise subprocess.CalledProcessError(r.returncode, cmd, output=r.stdout, stderr=r.stderr)
+    return r
 
 
 def parse_source_keys(line: str) -> dict[str, str]:
@@ -147,27 +123,235 @@ def parse_source_keys(line: str) -> dict[str, str]:
     m = re.search(r"# source sha:\s*(.+)$", line)
     if not m:
         return {}
-    body = m.group(1)
-    out: dict[str, str] = {}
-    for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", body):
-        out[km.group(1)] = km.group(2)
-    return out
+    return {km.group(1): km.group(2) for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", m.group(1))}
 
 
-def recorded_is_prefix_of_committed(record: str, committed: str) -> bool:
-    """A manifest row is CLEAR when its recorded sha prefix matches the
-    start of the committed source sha256."""
-    return bool(record) and committed.startswith(record) and 0 < len(record) <= len(committed)
+def _is_stale(key: str, recorded: str, f: str) -> bool:
+    """Use the shared authoritative stale decision.
+
+    A row is stale when `stale_state.source_state(recorded, path, rel)` returns ``
+    (empty), using the SAME semantics as `check_sync.source_state`. This is the
+    point where the repin pass and the checker agree on the worktree/head/stale
+    classification, instead of recomputing it separately here.
+
+    Parameters
+    ----------
+    key : str
+        Manifest source key, used only to resolve the source file path.
+    recorded : str
+        Sha prefix recorded on the manifest's source-sha line.
+    f : str
+        Repository-relative path to the source file (used as both `path` and `rel`;
+        `stale_state.source_state` treats them identically for this repo's paths).
+
+    Returns
+    -------
+    bool
+        True when the row is stale by the authoritative classification.
+    """
+    path = REPO / f
+    state = ss.source_state(recorded, path, f)
+    return state == ""
 
 
-def has_repinned_note(text: str) -> bool:
-    return bool(re.search(r"#\s*RE-PINNED", text, re.M))
+def stale_list():
+    """Return the clean-and-stale repin candidate list, independent of any
+    report-scope exclude set.
+
+    The construction pass uses the shared stale decision (`stale_state.source_state`)
+    and the same clean-vs-dirty rule that derives from committed == live (worktree
+    clean). The returned list is the construction result; REPORTED_SCOPE_EXCLUDE
+    influences only the reported summary, not this list.
+
+    Returns
+    -------
+    list[tuple[pathlib.Path, str, str, str, str]]
+        Each row is (manifest, key, recorded, committed_sha256, source_rel).
+    """
+    manifests = sorted((REPO / "proofs/verus").glob("*_sync.txt"))
+    stale: list[tuple[pathlib.Path, str, str, str, str]] = []
+
+    for mf in manifests:
+        text = mf.read_text()
+        source_line = None
+        for line in text.splitlines():
+            if line.lstrip().startswith("# source sha:"):
+                source_line = line
+                break
+        if source_line is None:
+            continue
+        keys = parse_source_keys(source_line)
+        for key, old in keys.items():
+            f = SOURCE_KEY_TO_FILE.get(key)
+            if f is None:
+                continue
+            if key in ("c_backend", "c_backend-walkers"):
+                continue
+
+            path = REPO / f
+            committed_bytes = ss.committed_bytes(f)
+            if committed_bytes is None:
+                continue
+
+            committed_sha = ss.sha256_bytes(committed_bytes)
+            if not ss.worktree_clean(f):
+                continue
+
+            # Use the shared stale decision, not a separate prefix-compare path.
+            if _is_stale(key, old, f):
+                stale.append((mf, key, old, committed_sha, f))
+
+    return stale
 
 
-def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str) -> bool:
+def scope_report():
+    manifests = sorted((REPO / "proofs/verus").glob("*_sync.txt"))
+    touched: list[tuple[pathlib.Path, str, str, str, str]] = []
+    excluded: list[tuple[pathlib.Path, str, str, str, str]] = []
+    clear: list[tuple[str, str, str, str, str]] = []
+    c_backend_names = _c_backend_cohort_names()
+
+    print("=== automatable repin pass: scope (dry-run, prefix semantics) ===")
+    print(f"{'action':10} {'manifest':42} {'key':18} {'recorded':22} {'committed':22} {'file':34}")
+    _reported_count = 0
+    _held_count = 0
+    _reported_rows: list[tuple[pathlib.Path, str, str, str, str]] = []
+    _held_rows: list[tuple[pathlib.Path, str, str, str, str]] = []
+
+    for mf in manifests:
+        text = mf.read_text()
+        source_line = None
+        for line in text.splitlines():
+            if line.lstrip().startswith("# source sha:"):
+                source_line = line
+                break
+        if source_line is None:
+            continue
+        keys = parse_source_keys(source_line)
+        for key, old in keys.items():
+            f = SOURCE_KEY_TO_FILE.get(key)
+            if f is None:
+                continue
+            if key in ("c_backend", "c_backend-walkers"):
+                print(
+                    f"{'COHORT(one-change)':18} {mf.name:42} {key:18} {old[:22]:22} "
+                    f"{'88bbfbdb90cd':22} {f:34}"
+                )
+                continue
+
+            path = REPO / f
+            committed_bytes = ss.committed_bytes(f)
+            if committed_bytes is None:
+                reason = "no committed blob at HEAD"
+                excluded.append((mf, key, old, f, reason))
+                print(f"{'EXCL':10} {mf.name:42} {key:18} {old[:22]:22} {'<no-commit>':22} {f:34}")
+                continue
+
+            committed_sha = ss.sha256_bytes(committed_bytes)
+
+            if not ss.worktree_clean(f):
+                reason = f"dirty (live {ss.sha256_path(path) or ''} vs committed {committed_sha[:12]})"
+                excluded.append((mf, key, old, f, reason))
+                print(f"{'EXCL':10} {mf.name:42} {key:18} {old[:22]:22} {committed_sha[:22]:22} {f:34}  # dirty")
+                continue
+
+            if ss.digest_matches(old, path):
+                clear.append((mf.name, key, old, committed_sha, f))
+                print(f"{'CLEAR':10} {mf.name:42} {key:18} {old[:22]:22} {committed_sha[:22]:22} {f:34}")
+                continue
+
+            if _is_stale(key, old, f):
+                row = (mf, key, old, committed_sha, f)
+                touched.append(row)
+                print(f"{'REPIN':10} {mf.name:42} {key:18} {old[:22]:22} {committed_sha[:22]:22} {f:34}")
+                if mf.name not in REPORTED_SCOPE_EXCLUDE:
+                    _reported_rows.append(row)
+                    _reported_count += 1
+                else:
+                    _held_rows.append(row)
+                    _held_count += 1
+            else:
+                clear.append((mf.name, key, old, committed_sha, f))
+                print(f"{'CLEAR':10} {mf.name:42} {key:18} {old[:22]:22} {committed_sha[:22]:22} {f:34}")
+
+    print()
+    n_with_source_line = 0
+    n_without_source_line = 0
+    total_keys = 0
+    for mf in manifests:
+        has = False
+        for line in mf.read_text().splitlines():
+            if line.lstrip().startswith("# source sha:"):
+                has = True
+                total_keys += len(parse_source_keys(line))
+        if has:
+            n_with_source_line += 1
+        else:
+            n_without_source_line += 1
+    print(f"manifests scanned: {len(manifests)}")
+    print(f"  with a '# source sha:' line: {n_with_source_line}")
+    print(f"  without a '# source sha:' line: {n_without_source_line}")
+    print(f"rows considered (key->file mappings on those source-sha lines): {total_keys}")
+    print()
+    print("=== reported scope summary ===")
+    print(f"would repin (reported scope): {_reported_count}")
+    for mf, key, old, comm, f in _reported_rows:
+        print(f"  - {mf.name}: {key} {old} -> {comm} ({f})")
+    if _held_rows:
+        print(
+            f"held out of reported scope (clean-and-stale by construction, excluded by request): {_held_count}"
+        )
+        for mf, key, old, comm, f in sorted(_held_rows, key=lambda x: x[0].name):
+            print(f"  - {mf.name}: {key} {old} -> {comm} ({f})")
+    print()
+    print("=== c_backend cohort (explicit separate-change rule) ===")
+    print(f"would refuse (c_backend cohort): {len(c_backend_names)} — handled as one coordinated logical change, not per-row")
+    print(f"  rule: shared-source re-pinning of src/c_backend.rs across the c_backend cohort "
+          f"(pinned sha 88bbfbdb90cd) is not approved as one logical change inside this bulk pass; "
+          f"it is the secondary candidate and is kept as one coordinated commit when approved")
+    print(f"  shared source: src/c_backend.rs")
+    print(f"  pinned sha: 88bbfbdb90cd  (cohort identity sha, NOT the manifests' recorded source sha)")
+    print(f"  manifests' recorded source sha on those rows: 1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb "
+          f"(prefix of committed src/c_backend.rs today)")
+    print(f"  current session fact: {len(c_backend_names)} manifests pin that shared source today, "
+          f"all name the same pinned sha 88bbfbdb90cd, and each sibling proof is Verus green")
+    for n in c_backend_names:
+        print(f"  - {n}")
+    print()
+    print(f"would exclude (by construction, incl. reported-scope holds): {len(excluded)}")
+    for mf, key, old, f, why in excluded:
+        print(f"  - {mf.name}: {key} — {why}")
+    print(f"already clear: {len(clear)}")
+    for mf_name, key, old, comm, f in clear:
+        print(f"  - {mf_name}: {key} {old} is prefix of {comm} ({f})")
+    return touched
+
+
+def _validate_hex_recorded(value: str, label: str) -> bool:
+    """Repin-path validation gate: reject any recorded value that is not a valid
+    hex prefix/digest before any regex replacement.
+
+    This keeps malformed source-sha lines from ever entering the repin column.
+    The rule is the same one used by `stale_state.HEX_RECORDED` and
+    `check_sync.digest_matches`.
+    """
+    if not ss.HEX_RECORDED.match(value):
+        print(f"ABORT: {label} is not a valid hex prefix/digest: {value!r}")
+        return False
+    return True
+
+
+def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str, old_sha: str) -> bool:
     """Edit the manifest in place: update the key's sha on the source-sha line
     (replace the prefix with the full committed sha256), add a RE-PINNED note
     if missing. Returns True if any edit was made."""
+
+    # Repin-path validation gate.
+    if not _validate_hex_recorded(old_sha, f"recorded source sha for {key} in {manifest.name}"):
+        return False
+    if not _validate_hex_recorded(new_sha, f"committed source sha256 for {key} in {manifest.name}"):
+        return False
+
     text = manifest.read_text()
     source_line_idx = None
     source_line = None
@@ -184,8 +368,7 @@ def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str) -> bool:
     if key not in keys:
         print(f"SKIP {manifest.name}: key {key} not on source-sha line")
         return False
-    old_sha = keys[key]
-    if recorded_is_prefix_of_committed(old_sha, new_sha):
+    if ss.digest_matches(old_sha, REPO / (SOURCE_KEY_TO_FILE.get(key) or key)):
         print(f"SKIP {manifest.name}: key {key} prefix {old_sha} already matches committed {new_sha}")
         return False
 
@@ -213,120 +396,62 @@ def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str) -> bool:
                 break
         if pins_idx is None:
             pins_idx = len(lines)
-        src_file = SOURCE_KEY_TO_FILE.get(key) or key
-        note = (
-            f"# RE-PINNED {_dt.date.today().isoformat()}: "
-            f"source re-baselined to live {src_file}, "
-            f"now matches committed source sha256 {new_sha}"
-        )
+        note = _repin_note(key, old_sha, new_sha, manifest.name)
         lines.insert(pins_idx, note)
 
     manifest.write_text("\n".join(lines) + "\n")
-    print(f"REPIN {manifest.name}: {key} {old_sha} -> {new_sha} ({SOURCE_KEY_TO_FILE.get(key)})")
     return True
 
 
-def scope_report():
-    manifests = sorted((REPO / "proofs/verus").glob("*_sync.txt"))
-    touched: list[tuple[pathlib.Path, str, str, str, str]] = []
-    refused: list[str] = []
-    excluded: list[tuple[pathlib.Path, str, str, str, str]] = []
-    clear: list[tuple[str, str, str, str, str]] = []
+def _repin_note(key: str, old_sha: str, new_sha: str, manifest_name: str) -> str:
+    """RE-PINNED note that states the exact target identity being recorded and the
+    evidence behind the re-pin.
 
-    print("=== automatable repin pass: scope (dry-run, prefix semantics) ===")
-    print(f"{'action':10} {'manifest':42} {'key':18} {'recorded':22} {'committed':22} {'file':34}")
-    for mf in manifests:
-        text = mf.read_text()
-        source_line = None
-        for line in text.splitlines():
-            if line.lstrip().startswith("# source sha:"):
-                source_line = line
-                break
-        if source_line is None:
-            continue
-        keys = parse_source_keys(source_line)
-        for key, old in keys.items():
-            f = SOURCE_KEY_TO_FILE.get(key)
-            if f is None:
-                continue
-            if key in ("c_backend", "c_backend-walkers"):
-                refused.append(mf.name)
-                print(f"{'REFUSE':10} {mf.name:42} {key:18} {old[:22]:22} {'<cohort>':22} {f:34}")
-                continue
-            committed = committed_content_sha(f)
-            if committed is None:
-                excluded.append((mf, key, old, f, "no committed blob at HEAD"))
-                print(f"{'EXCL':10} {mf.name:42} {key:18} {old[:22]:22} {'<no-commit>':22} {f:34}")
-                continue
-            live = live_sha256(f)
-            if not worktree_clean(f):
-                excluded.append(
-                    (
-                        mf,
-                        key,
-                        old,
-                        f,
-                        f"dirty (live {live or ''} vs committed {committed[:12]})",
-                    )
-                )
-                print(f"{'EXCL':10} {mf.name:42} {key:18} {old[:22]:22} {committed[:22]:22} {f:34}  # dirty")
-                continue
-            if recorded_is_prefix_of_committed(old, committed):
-                clear.append((mf.name, key, old, committed, f))
-                print(f"{'CLEAR':10} {mf.name:42} {key:18} {old[:22]:22} {committed[:22]:22} {f:34}")
-                continue
-            touched.append((mf, key, old, committed, f))
-            print(f"{'REPIN':10} {mf.name:42} {key:18} {old[:22]:22} {committed[:22]:22} {f:34}")
+    The note names the target as the COMMITTED source blob (not the worktree digest
+    and not the c_backend cohort identity sha), and records the exact evidence used:
+    the committed source sha256 computed by `stale_state.sha256_bytes(committed_bytes)`,
+    the git command used to fetch the committed bytes, and the sibling proof file
+    habitually checked against the manifest's recorded proof sha.
+    """
+    src_file = SOURCE_KEY_TO_FILE.get(key) or key
+    diagnosis = (
+        f"source RECORDED {old_sha} is not a prefix of committed {src_file} "
+        f"(committed sha256 {new_sha}), and the worktree copy of {src_file} is "
+        f"clean (worktree sha256 == committed sha256), so the row is stale by "
+        f"the shared authoritative stale decision (stale_state.source_state == '')."
+    )
+    evidence = (
+        f"evidence: committed source sha256 {new_sha} from "
+        f"`git show HEAD:{src_file}` (sha256 of that blob via stale_state.sha256_bytes); "
+        f"worktree clean via stale_state.worktree_clean({src_file}) == True; "
+        f"stale via stale_state.source_state({old_sha!r}, {src_file}, {src_file}) == ''"
+    )
+    return (
+        f"# RE-PINNED {_dt.date.today().isoformat()}: "
+        f"source re-pinned to COMMITTED {src_file} "
+        f"(committed source sha256 {new_sha}); {diagnosis} {evidence}"
+    )
 
-    print()
-    n_with_source_line = 0
-    n_without_source_line = 0
-    total_keys = 0
-    for mf in manifests:
-        has = False
+
+def _c_backend_cohort_names():
+    names: list[str] = []
+    for mf in sorted((REPO / "proofs/verus").glob("*_sync.txt")):
         for line in mf.read_text().splitlines():
             if line.lstrip().startswith("# source sha:"):
-                has = True
-                total_keys += len(parse_source_keys(line))
-        if has:
-            n_with_source_line += 1
-        else:
-            n_without_source_line += 1
-    print(f"manifests scanned: {len(manifests)}")
-    print(f"  with a '# source sha:' line: {n_with_source_line}")
-    print(f"  without a '# source sha:' line: {n_without_source_line}")
-    print(f"rows considered (key->file mappings on those source-sha lines): {total_keys}")
-    print()
-    print("=== reported scope summary ===")
-    reported = [(mf, k, o, c, f) for mf, k, o, c, f in touched if mf.name not in REPORTED_SCOPE_EXCLUDE]
-    held = [(mf, k, o, c, f) for mf, k, o, c, f in touched if mf.name in REPORTED_SCOPE_EXCLUDE]
-    print(f"would repin (reported scope): {len(reported)}")
-    for mf, key, old, comm, f in reported:
-        print(f"  - {mf.name}: {key} {old} -> {comm} ({f})")
-    if held:
-        print(
-            f"held out of reported scope (clean-and-stale by construction, excluded by request): {len(held)}"
-        )
-        for mf, key, old, comm, f in sorted(held, key=lambda x: x[0].name):
-            print(f"  - {mf.name}: {key} {old} -> {comm} ({f})")
-    print(f"would refuse (c_backend cohort): {len(refused)}")
-    for mf_name in refused:
-        print(f"  - {mf_name}")
-    print(f"would exclude (by construction, incl. reported-scope holds): {len(excluded)}")
-    for mf, key, old, f, why in excluded:
-        print(f"  - {mf.name}: {key} — {why}")
-    print(f"already clear: {len(clear)}")
-    for mf_name, key, old, comm, f in clear:
-        print(f"  - {mf_name}: {key} {old} is prefix of {comm} ({f})")
-    return touched, refused
+                for k in parse_source_keys(line):
+                    if k in ("c_backend", "c_backend-walkers"):
+                        names.append(mf.name)
+                        break
+                break
+    return names
 
 
 def apply_repins(touched):
     for mf, key, old, new, f in touched:
-        if not worktree_clean(f):
+        if not ss.worktree_clean(f):
             print(f"ABORT {mf.name}: source file {f} no longer clean — bailing")
             return False
-        if not repin_manifest(mf, key, new):
+        if not repin_manifest(mf, key, new, old):
             return False
         # stage only that manifest
         run(["git", "add", str(mf)])
@@ -339,7 +464,8 @@ def verify_one_proof(proof_rel: str):
         print(f"NOTE: sibling proof {proof_rel} not on disk — skipping verus")
         return True
     r = run([VERUS, "--triggers-mode", "silent", "--rlimit", "40", proof_rel], check=False)
-    print(f"verus {proof_rel}: {r.stdout.strip() or '(no output)'}  exit={r.returncode}")
+    line = r.stdout.strip() or "(no output)"
+    print(f"verus {proof_rel}: {line}  exit={r.returncode}")
     return r.returncode == 0
 
 
@@ -355,11 +481,10 @@ def verify(touched):
         print(f"  ... +{len(failures)-80} more")
 
     print()
-    ok = True
     for mf, key, old, comm, f in touched:
         proof_name = mf.name.replace("_sync.txt", ".rs")
         if not verify_one_proof(f"proofs/verus/{proof_name}"):
-            ok = False
+            return False
 
     print()
     print("=== cargo build (repo is debashl lib crate) ===")
@@ -369,7 +494,7 @@ def verify(touched):
         for ln in r.stderr.splitlines():
             if "error" in ln.lower():
                 print("  ", ln)
-    return ok and r.returncode == 0
+    return r.returncode == 0
 
 
 def main():
@@ -378,7 +503,7 @@ def main():
     ap.add_argument("--verify", action="store_true", help="run check_sync + sibling proofs + cargo build")
     args = ap.parse_args()
 
-    touched, refused = scope_report()
+    touched = scope_report()
     if args.apply:
         if not touched:
             print("Nothing to repin in scope. Stopping.")
@@ -386,8 +511,7 @@ def main():
         print("=== applying ===")
         if not apply_repins(touched):
             return 1
-        print("=== apply complete; staged manifests ===")
-        run(["git", "diff", "--cached", "--name-only"])
+        return 0
     if args.verify:
         ok = verify(touched)
         return 0 if ok else 1

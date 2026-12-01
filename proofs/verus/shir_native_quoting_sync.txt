@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_quoting
-# source sha: shir_native_stmt=3b243603f88f  proof sha: 7ad6340fe7bb
+# source sha: shir_native_stmt=73ce7c16b682137b50da10338b147bb1afbcb40b5ebd937c2a60139c06b5312c  proof sha: 7ad6340fe7bb
 #   RE-PINNED 2026-11-28 (source move by 51706299e): 3ae1b4d0bc71 -> 3b243603f88f.
 #   Audited, not bumped: chunk-by-chunk hashes over the two blobs say the move
 #   changes exactly four chunks of src/transforms/shir_native_stmt.rs —

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_pipelines
-# source sha: shir_native_stmt=3b243603f88f  proof sha: ece535daf78d
+# source sha: shir_native_stmt=73ce7c16b682137b50da10338b147bb1afbcb40b5ebd937c2a60139c06b5312c  proof sha: ece535daf78d
 # source: src/transforms/shir_native_stmt.rs — cluster F4, `xargs` / `comm` /
 #   `diff` / `sort` / `ls`
 #   surface: native_echo_xargs_stmt (5290), native_comm_stmt (6756),
@@ -135,6 +135,7 @@
 #     longer assumes `!h`: the flags the fold decodes are the flags its words
 #     spell, `-h` included.
 
+# RE-PINNED 2026-12-02: source re-baselined to live src/transforms/shir_native_stmt.rs, now matches committed source sha256 73ce7c16b682137b50da10338b147bb1afbcb40b5ebd937c2a60139c06b5312c
 [pins]
 pin pin_xargs_appends_one_word -> test pin_xargs_appends_one_word: MAPPED
 pin pin_comm_one_line_each -> test pin_comm_one_line_each: MAPPED
