@@ -1619,6 +1619,61 @@ fn store_accesses(code: &str) -> usize {
     n
 }
 
+/// Every `static` NAME one generated program declares, in source order:
+/// `static NAME:` and `thread_local! { static NAME:` both count (the name is
+/// what follows `static ` up to the `:`).
+///
+/// This is the guard the per-variable census could not give: `static __SHV_`
+/// only catches the OLD spelling of a per-variable store, so a per-variable
+/// static under any other name would have passed every pin. The set of names a
+/// program may declare is CLOSED (see [`EMITTED_STATICS`]).
+fn static_names(code: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in code.lines() {
+        let t = line.trim_start();
+        let t = t.strip_prefix("thread_local! { ").unwrap_or(t);
+        let Some(rest) = t.strip_prefix("static ") else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// THE CLOSED SET of statics a generated Rust program may declare. This is the
+/// "one Vars store instead of N statics" item as an assertion rather than a
+/// description: every shell VARIABLE lives in the single `__SH_VARS` map
+/// (`__ShStore { vars: BTreeMap<String, __ShVar> }`, one entry per name holding
+/// the value plus its `exported`/`readonly` flags), and what is left is state
+/// that has no name to key on.
+///
+/// A static NOT in this table fails the run by fixture name, so the item cannot
+/// rot back one variable at a time under a new spelling.
+const EMITTED_STATICS: &[(&str, &str)] = &[
+    (
+        "__SH_VARS",
+        "THE variable store: one `__ShStore` per program, a name->`__ShVar` map (value, exported, readonly) plus the readonly/unwind trip the shell's `$?` needs; every unpromoted name shares it, and the promotion slice is what leaves names out of it",
+    ),
+    (
+        "__SH_STATE",
+        "non-variable shell state, merged from what used to be up to seven statics: positional params, the captured-output buffer, the inherited stdin handle, PIPESTATUS, the trap table, background jobs, and the function return string - none of them keyed by a variable name",
+    ),
+    (
+        "__SH_CELLS",
+        "the atomics: `$?`, the last background pid, and the two arithmetic error flags. Atomics rather than a Mutex so a signal-ish read never blocks, and single-word so they need no merge with the store",
+    ),
+    (
+        "__SH_OUTFILE_TL",
+        "the redirect sink: the open file the current statement's `>`/`>>` writes through. One per program by construction (a redirect is scoped to one command), so it is state, not a store",
+    ),
+];
+
 // ── the idiom census ─────────────────────────────────────────────────────
 
 /// Structural shape of the emitted program. These are facts about the
@@ -2920,6 +2975,12 @@ fn main() {
     let mut wvo_total = 0usize;
     let mut max_vstore = 0usize;
     let mut max_per_var = 0usize;
+    // which of the closed-set statics the corpus actually declares, and how
+    // many programs declare each (a name that stops being declared anywhere is
+    // a measurement that silently left, not a win)
+    let mut static_use: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut store_access_total = 0usize;
     for f in &files {
         let name = f.file_stem().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(f).expect("read fixture");
@@ -3072,6 +3133,20 @@ fn main() {
                 c.stored
             );
             failures += 1;
+        }
+        // ... and the CLOSED SET: a program declares the one variable store
+        // plus the documented non-variable state, nothing else. A per-variable
+        // static under a name the old `static __SHV_` census never looked for
+        // fails HERE, by fixture name and by the offending static.
+        store_access_total += c.stored;
+        for st in static_names(&code) {
+            *static_use.entry(st.clone()).or_insert(0) += 1;
+            if !EMITTED_STATICS.iter().any(|(n, _)| *n == st) {
+                println!(
+                    "{name:<20} STATIC-UNKNOWN: `static {st}` - a generated program declares one variable store (`__SH_VARS`) and the three documented non-variable state pieces; a per-variable static is exactly what this item removed, whatever it is named"
+                );
+                failures += 1;
+            }
         }
         // PROFILE-SAFE ARITHMETIC, asserted per fixture from emitted text.
         // Every shell integer operation must be a wrapping-helper call: a
@@ -3901,6 +3976,32 @@ fn main() {
         eprintln!("install it with `rustup component add clippy` and re-run");
         std::process::exit(2);
     }
+    // THE CLOSED SET, corpus-wide: measured here, pinned in [`EMITTED_STATICS`].
+    // Every declared static is named, with the reason it is not a variable
+    // store entry; a name that leaves the corpus entirely fails too, so the
+    // table cannot quietly become a description of nothing.
+    println!("\nemitted statics (the closed set; `__SH_VARS` is the ONE variable store):");
+    for (n, why) in EMITTED_STATICS {
+        let used = static_use.get(*n).copied().unwrap_or(0);
+        println!("  {n:<16} {used:>3} program(s)  {why}");
+        if used == 0 && !partial_run {
+            println!("    STORE-UNUSED: no fixture declares `{n}` — the closed set has a name nothing emits");
+            failures += 1;
+        }
+    }
+    let unknown: Vec<&String> = static_use
+        .keys()
+        .filter(|k| !EMITTED_STATICS.iter().any(|(n, _)| n == k))
+        .collect();
+    if !unknown.is_empty() {
+        println!("  STATIC-OUTSIDE-THE-SET: {unknown:?}");
+        failures += 1;
+    }
+    println!(
+        "  {:<16} {:>3} over the corpus (one per program that needs it; the per-program maximum is pinned as `st`)",
+        "store accesses", store_access_total
+    );
+
     if let Err(e) = &shir_bin {
         eprintln!("\nHARD GAP: shir_render did not run, so the render mirror is unverified ({e})");
         std::process::exit(2);

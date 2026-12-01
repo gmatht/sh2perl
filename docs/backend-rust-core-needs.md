@@ -488,13 +488,15 @@ The store shape is asserted per fixture and pinned over the corpus, so "one
 store, not N statics" is a measurement rather than a claim:
 
 * `vst` — emitted `static __SH_VARS:` declarations. One per program is the end
-  state (`VSTORE_MAX` 1, the maximum over 74 programs), and the corpus total is
-  pinned at **37**: thirty-seven programs keep a name in the store, the other
-  thirty-seven have none.
+  state (`VSTORE_MAX` 1), and measured over the current 84-fixture corpus
+  **43** programs declare it (41 have no store at all: every name they use is
+  either a promoted `let` or never stored).
 * `pkv` — DISTINCT store keys a program addresses by name (`__sh_v_s("x")`,
   `__sh_v_set_s("x", …)`, `__sh_vw_n("n", …)`; helper bodies take `name: &str`
-  and contribute nothing). Corpus total pinned at **87**, the widest being
-  `22_vars_store` with nine names in its single `BTreeMap`.
+  and contribute nothing). Corpus total pinned at **107**, the widest being
+  `22_vars_store` with nine names in its single `BTreeMap`; the corpus total of
+  store ACCESSES (every `__sh_v*(` naming a key) is **392**, printed by the
+  run next to the closed-set table.
 * `pvar` — per-variable statics (`static __SHV_<name>`): **0**, and each fixture
   fails by name (`PER-VARIABLE-STATIC`) if one comes back.
 * `STORE_FREE_FIXTURES` names the programs whose every name is a `let`
@@ -505,6 +507,43 @@ store, not N statics" is a measurement rather than a claim:
   dynamic-scope fixtures) with each reason: every one must still address at
   least one key (`STORE-RETIRED`), so the store cannot be "retired" by
   promoting a name that cannot be promoted.
+
+#### The set of statics a program may declare is CLOSED
+
+`pvar` and `PER-VARIABLE-STATIC` only recognise the OLD spelling
+(`static __SHV_<name>`), so a per-variable static under any other name would
+have passed every pin. The harness now reads the actual `static` NAMES out of
+each rendered program (`static_names`, which also sees through
+`thread_local! { static … }`) and requires the set to be a subset of
+`EMITTED_STATICS`, a table of four names each with the reason it is not a
+variable-store entry; a name outside it fails the run BY FIXTURE AND BY NAME
+(`STATIC-UNKNOWN`). The corpus-wide report prints, per name, how many programs
+declare it (a name nothing emits fails too, so the table cannot become a
+description of nothing) plus the total count of store accesses. Measured on the
+committed tree: `__SH_VARS` **43** programs, `__SH_STATE` **46**, `__SH_CELLS`
+**64**, `__SH_OUTFILE_TL` **20**, and **392** store accesses in total.
+
+Before/after on programs that keep variables in the store — the per-variable
+statics are gone and the single-purpose state statics are merged:
+
+| program | statics before (`efa9976b6^`) | statics now | store accesses now |
+| --- | --- | --- | --- |
+| `05_array` | `__SHV_ARR` (+ the cells) | `__SH_VARS` | 11 |
+| `13_dynamic_scope` | `__SHV_VALUE` | `__SH_VARS` | 12 |
+| `21_pipeline_interleave` | 7 state statics + `__SHV_TWO` | `__SH_VARS`, `__SH_STATE`, `__SH_CELLS` | 31 |
+| `03_capture` | 7 state statics | `__SH_STATE`, `__SH_CELLS` (no variable, so no store) | 0 |
+| `66_store_forms` | per-variable statics per name | `__SH_VARS`, `__SH_STATE`, `__SH_CELLS` | 16 |
+
+The variable classes that stay in the single store are the ones the promotion
+slice deliberately will not own, and each is proved by a fixture that must
+still address a key (`STORE-RESIDENT_FIXTURES`): `export`ed names (a child
+process copies them, so a `let` would hide the write), `printf -v` / `eval` /
+`trap` / `declare -n` / `${!name}` (the name arrives as a word), the
+dynamic-scope fixtures (a mention spanning scopes could observe a `let`), and
+anything read through the arith text wrapper. Their values, their `exported`
+and `readonly` flags, and every typed payload (int, word list, int list, assoc
+map) are fields of the ONE `__ShVar` entry, so a store-resident name costs no
+declaration at all.
 
 #### 5.2b-ii The scalar runtime cells are one declaration too
 
