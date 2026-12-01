@@ -1,13 +1,11 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
 
-static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
@@ -17,7 +15,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
-    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
+    if __SH_CELLS.arith_word_fail.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
     let mut first = true;
     for w in ws {
@@ -210,9 +208,24 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
     stdin: None,
     pipestatus: Vec::new(),
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+    arith_word_fail: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+    arith_word_fail: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     __sh_v_set_i("w", 1);
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf0: Vec<u8> = Vec::new();
     {
@@ -220,11 +233,11 @@ fn main() {
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     __sh_print_words(&[&["a\nb\n"]], false);
-    __SH_RC.store(0, Ordering::SeqCst);
+    __SH_CELLS.rc.store(0, Ordering::SeqCst);
     __sh_pbuf0 = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout1);
-    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
 }
     {
 let __sh_vsnap4 = __sh_v_fork();
@@ -236,22 +249,22 @@ let __sh_vsnap4 = __sh_v_fork();
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
 __sh_v_set_s("line", __f.first().cloned().unwrap_or_default());
-__SH_RC.store(i32::from(!__any), Ordering::SeqCst);
+__SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
         __sh_while_ran2 = true;
         __sh_v_set_i("w", __sh_add(__sh_v_i("w"), 1));
-        __SH_RC.store(0, Ordering::SeqCst);
-        __sh_while_last3 = __SH_RC.load(Ordering::SeqCst);
+        __SH_CELLS.rc.store(0, Ordering::SeqCst);
+        __sh_while_last3 = __SH_CELLS.rc.load(Ordering::SeqCst);
     }
-    if __sh_while_ran2 { __SH_RC.store(__sh_while_last3, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
+    if __sh_while_ran2 { __SH_CELLS.rc.store(__sh_while_last3, Ordering::SeqCst); } else { __SH_CELLS.rc.store(0, Ordering::SeqCst); }
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
-    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
 __sh_v_restore(__sh_vsnap4);
 }
     __sh_print_words::<Word>(&[&[format!("printf={}", __sh_v_i("w")).into()]], true);
     let mut n: i64 = 1;
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     {
         let __oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = Some(Box::new(std::io::Cursor::new(Vec::from("x\ny\n"))));
@@ -259,7 +272,7 @@ __sh_v_restore(__sh_vsnap4);
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
 __sh_v_set_s("line", __f.first().cloned().unwrap_or_default());
-__SH_RC.store(i32::from(!__any), Ordering::SeqCst);
+__SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
             n = __sh_add(n, 1);
@@ -273,5 +286,5 @@ __any
     __sh_print_words::<Word>(&[&[format!("in={}", __sh_v_s("s")).into()]], true);
     __sh_v_restore_one("s", __sh_sv7);
     __sh_print_words::<Word>(&[&[format!("sub={}", __sh_v_s("s")).into()]], true);
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }

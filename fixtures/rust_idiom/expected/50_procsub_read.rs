@@ -1,13 +1,11 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new() }) }; }
 
-static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
@@ -15,7 +13,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
-    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
+    if __SH_CELLS.arith_word_fail.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
     let mut first = true;
     for w in ws {
@@ -219,6 +217,21 @@ struct __ShState {
 static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
     out: None,
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+    arith_word_fail: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+    arith_word_fail: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     let __sh_ps_path0 = __sh_ps_fifo();
     __sh_v_set_s("__ps_tmp0", __sh_ps_path0);
@@ -233,7 +246,7 @@ fn main() {
  }));
     }
     for __sh_ps_join in __sh_ps_joins1 { let _ = __sh_ps_join.join(); }
-    __SH_RC.store(__sh_ps_wait(__sh_ps_child), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_ps_wait(__sh_ps_child), Ordering::SeqCst);
     let _ = std::fs::remove_file(__sh_v_s("__ps_tmp0"));
     let __sh_ps_path4 = __sh_ps_fifo();
     __sh_v_set_s("__ps_tmp1", __sh_ps_path4);
@@ -256,10 +269,10 @@ fn main() {
  }));
     }
     for __sh_ps_join in __sh_ps_joins6 { let _ = __sh_ps_join.join(); }
-    __SH_RC.store(__sh_ps_wait(__sh_ps_child), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_ps_wait(__sh_ps_child), Ordering::SeqCst);
     let _ = std::fs::remove_file(__sh_v_s("__ps_tmp1"));
     let _ = std::fs::remove_file(__sh_v_s("__ps_tmp2"));
-    __sh_print_words::<Word>(&[&[format!("diff-rc={}", __SH_RC.load(Ordering::SeqCst)).into()]], true);
+    __sh_print_words::<Word>(&[&[format!("diff-rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]], true);
     let __sh_ps_path11 = __sh_ps_fifo();
     __sh_v_set_s("__ps_tmp3", __sh_ps_path11);
     let __sh_ps_path11 = __sh_v_s("__ps_tmp3");
@@ -273,7 +286,7 @@ fn main() {
  }));
     }
     for __sh_ps_join in __sh_ps_joins12 { let _ = __sh_ps_join.join(); }
-    __SH_RC.store(__sh_ps_wait(__sh_ps_child), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_ps_wait(__sh_ps_child), Ordering::SeqCst);
     let _ = std::fs::remove_file(__sh_v_s("__ps_tmp3"));
-    std::process::exit(__SH_RC.load(Ordering::SeqCst));
+    std::process::exit(__SH_CELLS.rc.load(Ordering::SeqCst));
 }

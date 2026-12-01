@@ -1,7 +1,6 @@
 use std::sync::atomic::Ordering;
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
-static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
@@ -19,7 +18,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
-    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
+    if __SH_CELLS.arith_word_fail.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
     let mut first = true;
     for w in ws {
@@ -168,6 +167,19 @@ struct __ShState {
 static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
     out: None,
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    arith_word_fail: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    arith_word_fail: std::sync::atomic::AtomicBool::new(false),
+};
 type Word = std::borrow::Cow<'static, str>;
 
 fn main() {

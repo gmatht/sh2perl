@@ -1,14 +1,11 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
 
-static __SH_BGPID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_wq(ws: &[Word]) -> String {
     let mut o = String::new();
@@ -29,7 +26,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
-    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
+    if __SH_CELLS.arith_word_fail.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
     let mut first = true;
     for w in ws {
@@ -301,7 +298,7 @@ fn __sh_bg(cmd: &str) {
     let _ = std::io::Write::flush(&mut std::io::stdout());
     if let Ok(ch) = c.spawn() {
         let pid = ch.id();
-        __SH_BGPID.store(i32::try_from(pid).unwrap_or(i32::MAX), Ordering::SeqCst);
+        __SH_CELLS.bgpid.store(i32::try_from(pid).unwrap_or(i32::MAX), Ordering::SeqCst);
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bg.push((pid, ch));
     }
 }
@@ -401,6 +398,23 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
     bg: Vec::new(),
     bgthreads: Vec::new(),
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+    bgpid: std::sync::atomic::AtomicI32,
+    arith_word_fail: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+    bgpid: std::sync::atomic::AtomicI32::new(0),
+    arith_word_fail: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     {
         let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
@@ -417,10 +431,10 @@ fn main() {
             for __cl1 in std::io::BufRead::lines(std::io::BufReader::new(__sh_f)).map_while(std::result::Result::ok) {
                 __sh_v_set_s("__cl1", __cl1);
                 __sh_print_words::<Word>(&[&[__sh_v_s("__cl1").into()]], true);
-                __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+                __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             }
         }
-        Err(_) => { __SH_RC.store(1, Ordering::SeqCst); }
+        Err(_) => { __SH_CELLS.rc.store(1, Ordering::SeqCst); }
     }
     __sh_print_words(&[&["B1:"]], false);
     __sh_print_words(&[&["B2\n"]], false);
@@ -435,9 +449,9 @@ fn main() {
     __sh_pbuf0 = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout1);
-    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
 }
-    __SH_RC.store(__sh_pipe(&[&["cat"]], Some(&__sh_pbuf0), None, 0), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_pipe(&[&["cat"]], Some(&__sh_pbuf0), None, 0), Ordering::SeqCst);
     __sh_print_words(&[&["C2\n"]], false);
     __sh_print_words(&[&["D1:"]], false);
     __sh_v_set_s("v", {
@@ -446,7 +460,7 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
     __sh_print_words(&[&["sub\n"]], false);
-    __SH_RC.store(0, Ordering::SeqCst);
+    __SH_CELLS.rc.store(0, Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
@@ -457,8 +471,8 @@ fn main() {
 });
     __sh_print_words::<Word>(&[&[format!("D2:{}\n", __sh_v_s("v")).into()]], false);
     __sh_print_words(&[&["E1:"]], false);
-    __SH_RC.store(__sh_spawn(&format!("{} 2>&{}", __sh_wq(&["cat".into(), "no_such_file".into()]), 1), None, 27), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_spawn(&format!("{} 2>&{}", __sh_wq(&["cat".into(), "no_such_file".into()]), 1), None, 27), Ordering::SeqCst);
     __sh_print_words(&[&["E2\n"]], false);
-    __SH_RC.store(__sh_run_argv(&["rm".into(), "-f".into(), "f.txt".into()], 29), Ordering::SeqCst);
-    std::process::exit(__SH_RC.load(Ordering::SeqCst));
+    __SH_CELLS.rc.store(__sh_run_argv(&["rm".into(), "-f".into(), "f.txt".into()], 29), Ordering::SeqCst);
+    std::process::exit(__SH_CELLS.rc.load(Ordering::SeqCst));
 }

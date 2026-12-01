@@ -1,12 +1,10 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
 
-static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
@@ -14,7 +12,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
-    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
+    if __SH_CELLS.arith_word_fail.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
     let mut first = true;
     for w in ws {
@@ -250,23 +248,38 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
     stdin_path: None,
     pipestatus: Vec::new(),
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+    arith_word_fail: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+    arith_word_fail: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     {
         let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File::create("noexec.sh").or_else(|_| std::fs::File::open("/dev/null")).ok());
         __sh_print_words(&[&["#!/bin/sh\necho hi\n"]], false);
-        __SH_RC.store(0, Ordering::SeqCst);
+        __SH_CELLS.rc.store(0, Ordering::SeqCst);
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __oldout);
     }
-    __SH_RC.store(__sh_run_argv(&["nosuch_xyz".into()], 9), Ordering::SeqCst);
-    __sh_print_words::<Word>(&[&[format!("lone-missing rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
+    __SH_CELLS.rc.store(__sh_run_argv(&["nosuch_xyz".into()], 9), Ordering::SeqCst);
+    __sh_print_words::<Word>(&[&[format!("lone-missing rc={} ps={} ps0={}", __SH_CELLS.rc.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe(&[&["nosuch_xyz"], &["cat"]], None, None, 11), Ordering::SeqCst);
-    __sh_print_words::<Word>(&[&[format!("pipe-missing rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
-    __SH_RC.store(__sh_run_argv(&["./noexec.sh".into()], 13), Ordering::SeqCst);
-    __sh_print_words::<Word>(&[&[format!("lone-noexec rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
+    __SH_CELLS.rc.store(__sh_pipe(&[&["nosuch_xyz"], &["cat"]], None, None, 11), Ordering::SeqCst);
+    __sh_print_words::<Word>(&[&[format!("pipe-missing rc={} ps={} ps0={}", __SH_CELLS.rc.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
+    __SH_CELLS.rc.store(__sh_run_argv(&["./noexec.sh".into()], 13), Ordering::SeqCst);
+    __sh_print_words::<Word>(&[&[format!("lone-noexec rc={} ps={} ps0={}", __SH_CELLS.rc.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
-    __SH_RC.store(__sh_pipe(&[&["./noexec.sh"], &["cat"]], None, None, 15), Ordering::SeqCst);
-    __sh_print_words::<Word>(&[&[format!("pipe-noexec rc={} ps={} ps0={}", __SH_RC.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
-    __SH_RC.store(0, Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_pipe(&[&["./noexec.sh"], &["cat"]], None, None, 15), Ordering::SeqCst);
+    __sh_print_words::<Word>(&[&[format!("pipe-noexec rc={} ps={} ps0={}", __SH_CELLS.rc.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
+    __SH_CELLS.rc.store(0, Ordering::SeqCst);
 }

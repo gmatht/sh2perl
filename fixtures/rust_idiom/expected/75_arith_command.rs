@@ -1,7 +1,6 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
 
@@ -91,21 +90,34 @@ fn __sh_v_set_i(name: &str, v: i64) {
     __sh_v_put(name, __ShVal { int: Some(v), ..__ShVal::default() });
 }
 
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+};
 fn main() {
-    let _ = { let __v = __sh_add(1, 1); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v };
-    println!("rc={}", __SH_RC.load(Ordering::SeqCst));
-    let _ = { let __v = __sh_sub(2, 2); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v };
-    println!("rc0={}", __SH_RC.load(Ordering::SeqCst));
+    let _ = { let __v = __sh_add(1, 1); __SH_CELLS.rc.store(i32::from(__v == 0), Ordering::SeqCst); __v };
+    println!("rc={}", __SH_CELLS.rc.load(Ordering::SeqCst));
+    let _ = { let __v = __sh_sub(2, 2); __SH_CELLS.rc.store(i32::from(__v == 0), Ordering::SeqCst); __v };
+    println!("rc0={}", __SH_CELLS.rc.load(Ordering::SeqCst));
     __sh_v_set_i("x", __sh_add(5, 5));
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
-    println!("x={} rc2={}", __sh_v_i("x"), __SH_RC.load(Ordering::SeqCst));
-    let _ = { let __v = __sh_v_i("x"); __SH_RC.store(i32::from(__v == 0), Ordering::SeqCst); __v };
-    println!("rc3={}", __SH_RC.load(Ordering::SeqCst));
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
-    let __sh_ok0 = { let __b = __sh_v_i("x") > 3; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b };
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    println!("x={} rc2={}", __sh_v_i("x"), __SH_CELLS.rc.load(Ordering::SeqCst));
+    let _ = { let __v = __sh_v_i("x"); __SH_CELLS.rc.store(i32::from(__v == 0), Ordering::SeqCst); __v };
+    println!("rc3={}", __SH_CELLS.rc.load(Ordering::SeqCst));
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    let __sh_ok0 = { let __b = __sh_v_i("x") > 3; __SH_CELLS.rc.store(i32::from(!__b), Ordering::SeqCst); __b };
     if __sh_ok0 {
         println!("gt");
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
-    std::process::exit(__SH_RC.load(Ordering::SeqCst));
+    std::process::exit(__SH_CELLS.rc.load(Ordering::SeqCst));
 }

@@ -4013,6 +4013,96 @@ fn merge_state_stores(t: &str) -> String {
     s
 }
 
+/// Collapse the four scalar RUNTIME CELLS into one static.
+///
+/// `__SH_RC` (the `$?` register), `__SH_BGPID`, `__SH_ARITH_ERR` and
+/// `__SH_ARITH_WORD_FAIL` were one `static` each. They cannot join the
+/// `__SH_STATE` lock — a status read happens on paths that must never take a
+/// lock (and a helper may already hold it), and the arithmetic flags are read
+/// from expressions that can already hold the variable store's `RefCell`
+/// borrow, so a second borrow would panic rather than block. They also cannot
+/// join `__ShStore`, which is CLONED for a subshell snapshot: these cells are
+/// process-wide and must not travel with it.
+///
+/// What they can do is share ONE declaration. Atomic fields of a plain
+/// `static` are still const-initialised, still lock-free, still process-wide
+/// and still outside the snapshot — the only thing that changes is that a
+/// program declares `__SH_CELLS` once instead of one static per cell. Only the
+/// fields the program uses are emitted: an unused atomic field is a real
+/// `dead_code` error under `-D warnings`, and this pass is not allowed to buy
+/// tidiness with an attribute.
+fn merge_atomic_cells(t: &str) -> String {
+    // (static name, struct field, atomic type, const initialiser)
+    const CELLS: [(&str, &str, &str, &str); 4] = [
+        ("__SH_RC", "rc", "std::sync::atomic::AtomicI32", "std::sync::atomic::AtomicI32::new(0)"),
+        (
+            "__SH_BGPID",
+            "bgpid",
+            "std::sync::atomic::AtomicI32",
+            "std::sync::atomic::AtomicI32::new(0)",
+        ),
+        (
+            "__SH_ARITH_ERR",
+            "arith_err",
+            "std::sync::atomic::AtomicBool",
+            "std::sync::atomic::AtomicBool::new(false)",
+        ),
+        (
+            "__SH_ARITH_WORD_FAIL",
+            "arith_word_fail",
+            "std::sync::atomic::AtomicBool",
+            "std::sync::atomic::AtomicBool::new(false)",
+        ),
+    ];
+    let mut s = t.to_string();
+    // 1. drop the per-cell declaration (the pruning passes have already
+    //    removed any that no surviving helper names)
+    for (name, _, ty, init) in CELLS {
+        let decl = format!("static {name}: {ty} = {init};\n");
+        s = s.replace(&decl, "");
+    }
+    // 2. point every read/write at the field. The atomic METHOD calls
+    //    (`.store(..)`, `.load(..)`, `.swap(..)`, `.fetch_add(..)`) are left
+    //    exactly as they were: the `Ordering` argument and the memory order
+    //    are unchanged, so this is a rename, not a re-design.
+    for (name, field, _, _) in CELLS {
+        s = s.replace(name, &format!("__SH_CELLS.{field}"));
+    }
+    // 3. one declaration, holding only the fields this program names
+    let mut fields: Vec<(&str, &str, &str)> = Vec::new();
+    for (_, field, ty, init) in CELLS {
+        if s.contains(&format!("__SH_CELLS.{field}")) {
+            fields.push((field, ty, init));
+        }
+    }
+    if fields.is_empty() {
+        return s;
+    }
+    let mut decl = String::from(
+        "\n/// Every scalar runtime cell this program uses, in ONE static: the\n\
+         /// status register (`$?`), the background pid and the arithmetic flags.\n\
+         /// They are ATOMICS on purpose: a status read must never take a lock,\n\
+         /// and an arith flag is read from expressions that may already hold the\n\
+         /// variable store's borrow - so this cell is lock-free and process-wide,\n\
+         /// and deliberately NOT part of the subshell snapshot.\n\
+         struct __ShCells {\n",
+    );
+    for (field, ty, _) in &fields {
+        decl.push_str(&format!("    {field}: {ty},\n"));
+    }
+    decl.push_str("}\nstatic __SH_CELLS: __ShCells = __ShCells {\n");
+    for (field, _, init) in &fields {
+        decl.push_str(&format!("    {field}: {init},\n"));
+    }
+    decl.push_str("};\n");
+    // the anchor is `fn main`, for the same reason `__ShState` uses it
+    match s.find("\nfn main(") {
+        Some(at) => s.insert_str(at + 1, &decl),
+        None => s = format!("{decl}{s}"),
+    }
+    s
+}
+
 fn unwrap_policy(t: &str) -> String {
     let mut s = t.replace(".lock().unwrap()", ".lock().unwrap_or_else(std::sync::PoisonError::into_inner)");
     s = s.replace(".take().unwrap()", ".take().unwrap_or_default()");
@@ -7233,6 +7323,9 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // the capture slot defaults to the empty buffer, a non-hex digit is 0 —
     // the byte loop already checked `is_ascii_hexdigit`).
     let text = merge_state_stores(&text);
+    // The scalar cells the atomics hold, collapsed to ONE declaration: the same
+    // lock-free semantics, one static per program instead of four.
+    let text = merge_atomic_cells(&text);
     let text = unwrap_policy(&text);
     // `-Oz` golf: strip comments/whitespace and shorten every
     // renderer-owned identifier. Runs LAST (after all pruning passes,
@@ -28468,15 +28561,15 @@ mod tests {
     #[test]
     fn status_wrapper_stripped_in_condition_position() {
         // the `{ let __b = E; __SH_RC.store(..); __b }` wrapper exists to
-        // land the test's status in `$?`; an `if` resets __SH_RC itself,
+        // land the test's status in `$?`; an `if` resets the cell itself,
         // so in condition position the store is dead and the wrapper goes.
         let _opt = crate::shir::size_opt_scope(false);
         let out = render("if [ \"$x\" = \"hi\" ]; then echo y; fi\n");
         assert!(!out.contains("let __b"), "dead status wrapper kept:\n{out}");
-        assert!(!out.contains("__SH_RC"), "dead rc register kept:\n{out}");
+        assert!(!out.contains("__SH_CELLS.rc"), "dead rc register kept:\n{out}");
         // ...but the status IS observable after a bare test, so it stays.
         let out = render("[ \"a\" = \"b\" ]\necho \"$?\"\n");
-        assert!(out.contains("__SH_RC"), "observable status dropped:\n{out}");
+        assert!(out.contains("__SH_CELLS.rc"), "observable status dropped:\n{out}");
     }
 
     #[test]
@@ -28489,7 +28582,7 @@ mod tests {
         assert!(!out.contains("__SH_BG"), "unused static kept:\n{out}");
         assert!(!out.contains("__SH_TRAPS"), "unused static kept:\n{out}");
         assert!(!out.contains("__SH_OUT"), "dead sink static kept:\n{out}");
-        assert!(!out.contains("__SH_RC"), "dead rc static kept:\n{out}");
+        assert!(!out.contains("__SH_CELLS.rc"), "dead rc static kept:\n{out}");
     }
 
     /// Registering a trap must not add a SECOND state static: the handler
@@ -28633,9 +28726,9 @@ mod tests {
     fn dead_status_store_dropped() {
         // No `$?` read anywhere and the final statement's status is the
         // only observable one: the earlier `echo`/assignment status
-        // writes are provably unread and carry no `__SH_RC.store`.
+        // writes are provably unread and carry no `__SH_CELLS.rc.store`.
         let out = render("x=1\necho hi\necho there\n");
-        let n = out.matches("__SH_RC.store(0, Ordering::SeqCst);").count();
+        let n = out.matches("__SH_CELLS.rc.store(0, Ordering::SeqCst);").count();
         assert!(n <= 1, "dead status stores kept ({n}):\n{out}");
     }
 
@@ -28645,7 +28738,7 @@ mod tests {
         // stay, so the register is not elided wholesale.
         let out = render("false\necho \"rc=$?\"\n");
         assert!(
-            out.contains("__SH_RC.store(") && out.contains("__SH_RC.load"),
+            out.contains("__SH_CELLS.rc.store(") && out.contains("__SH_CELLS.rc.load"),
             "status read lost:\n{out}"
         );
     }
@@ -28740,11 +28833,11 @@ mod tests {
     #[test]
     fn exit_epilogue_elided_when_rc_zero() {
         // a constant echo leaves status 0, so the whole epilogue
-        // (__SH_RC store + process::exit) is dropped and main falls off
+        // (cell store + process::exit) is dropped and main falls off
         // the end
         let out = render("echo \"hi\"\n");
         assert!(!out.contains("process::exit"), "{out}");
-        assert!(!out.contains("__SH_RC"), "dead rc store kept:\n{out}");
+        assert!(!out.contains("__SH_CELLS.rc"), "dead rc store kept:\n{out}");
     }
 
     #[test]
@@ -28796,7 +28889,7 @@ mod tests {
             stmt_line_seq: vec![],
         };
         let out = shir_to_rust(&prog);
-        assert!(!out.contains("__SH_RC"), "dead rc kept:\n{out}");
+        assert!(!out.contains("__SH_CELLS.rc"), "dead rc kept:\n{out}");
         assert!(!out.contains("process::exit"), "epilogue kept:\n{out}");
         assert!(out.contains("one"), "body lost:\n{out}");
     }
@@ -29094,15 +29187,15 @@ mod tests {
         // `false` stores 1 and can be the final status, so the register
         // and the exit epilogue must survive even with no `$?` read.
         let out = render("echo hi\nfalse\n");
-        assert!(out.contains("__SH_RC.store(1"), "{out}");
-        assert!(out.contains("process::exit(__SH_RC.load"), "{out}");
+        assert!(out.contains("__SH_CELLS.rc.store(1"), "{out}");
+        assert!(out.contains("process::exit(__SH_CELLS.rc.load"), "{out}");
     }
 
     #[test]
     fn exit_status_kept_when_status_is_read() {
         // A `$?` read keeps the register regardless of the store values.
         let out = render("false\necho \"x$?\"\n");
-        assert!(out.contains("__SH_RC.load"), "{out}");
+        assert!(out.contains("__SH_CELLS.rc.load"), "{out}");
     }
 
     #[test]
@@ -29296,14 +29389,14 @@ mod tests {
         let out = shir_to_rust(&prog);
         crate::shir::set_source_lang(None);
         assert!(!out.contains("else"), "empty else manufactured:\n{out}");
-        assert!(!out.contains("__SH_RC"), "status kept:\n{out}");
+        assert!(!out.contains("__SH_CELLS.rc"), "status kept:\n{out}");
         assert!(out.contains("println!(") || out.contains("print!("), "body lost:\n{out}");
         assert!(out.contains("yes"), "body lost:\n{out}");
         assert!(!out.contains("\n\n    }"), "stray blank before the brace:\n{out}");
     }
 
     /// A status-free source (Python: `rc_disabled`) must not leave a blank
-    /// line where each statement's stripped `__SH_RC.store(0, …)` used to
+    /// line where each statement's stripped `__SH_CELLS.rc.store(0, …)` used to
     /// be — the t28 shape rendered `let a = …;\n\nlet b = …;\n\nif …`.
     /// The stripped store is a REMOVED line, not a separator; the blanks
     /// only survive as the intentional `emit("")` group separators.
@@ -29329,7 +29422,7 @@ mod tests {
         assert_eq!(blanks, 0, "stripped stores left blanks:\n{out}");
         assert!(out.contains("let a = "), "binding lost:\n{out}");
         assert!(out.contains("let b = "), "binding lost:\n{out}");
-        assert!(!out.contains("__SH_RC"), "status kept:\n{out}");
+        assert!(!out.contains("__SH_CELLS.rc"), "status kept:\n{out}");
     }
 
     /// A stripped status store that sat mid-PAYLOAD (a multi-line emit, not
@@ -29350,7 +29443,7 @@ mod tests {
             .join("\n");
         assert!(!main_body.contains("\n\n"), "stray blank in main:\n{out}");
         assert!(main_body.contains("__any"), "cond value lost:\n{out}");
-        assert!(!main_body.contains("__SH_RC"), "status kept:\n{out}");
+        assert!(!main_body.contains("__SH_CELLS.rc"), "status kept:\n{out}");
     }
 
     /// A STATEMENT-position user-function call needs no block: t41's
@@ -29383,7 +29476,7 @@ mod tests {
     fn empty_else_kept_when_status_is_read() {
         let out = render("if true; then echo yes; fi\necho \"rc=$?\"\n");
         assert!(out.contains("} else {"), "status arm dropped:\n{out}");
-        assert!(out.contains("__SH_RC.store(0, Ordering::SeqCst);"), "{out}");
+        assert!(out.contains("__SH_CELLS.rc.store(0, Ordering::SeqCst);"), "{out}");
     }
 
     /// A parameter the body only BORROWS takes `&str` (the shared
@@ -30806,7 +30899,7 @@ mod arith_wrap_tests {
         assert!(out.contains("a.wrapping_div(b)"), "{out}");
         assert!(out.contains("a.wrapping_rem(b)"), "{out}");
         assert!(out.contains("if b == 0 {"), "the zero-divisor guard is gone:\n{out}");
-        assert!(out.contains("__SH_ARITH_ERR.store(true"), "{out}");
+        assert!(out.contains("__SH_CELLS.arith_err.store(true"), "{out}");
     }
 }
 
@@ -30877,21 +30970,40 @@ mod state_store_tests {
         assert!(!out.contains("#["), "emitted text carries an attribute:\n{out}");
     }
 
-    /// The thread-locals and the atomics are NOT merged, and the reason is
-    /// in the pass's comment: variables must stay re-entrant and per-thread,
-    /// and an atomic error flag is read from paths that must not lock.
+    /// The scalar runtime cells share ONE declaration, and they are still
+    /// ATOMICS: a status read must never take a lock (a helper may already
+    /// hold `__SH_STATE`), and an arith flag is read from expressions that can
+    /// already hold the store's `RefCell` borrow. Neither the per-thread store
+    /// nor the lock absorbs them, and the cell is not part of the subshell
+    /// snapshot.
     #[test]
-    fn thread_locals_and_atomics_stay_separate() {
+    fn scalar_cells_share_one_lock_free_declaration() {
         // `$?` keeps the status register alive (a program that never reads
         // the status drops it entirely)
         let out = render("set -- a\necho hi\necho \"$?\"\n");
         assert!(
-            out.contains("static __SH_RC: std::sync::atomic::AtomicI32"),
-            "the status register became a lock:\n{out}"
+            out.contains("struct __ShCells {"),
+            "the scalar cells have no shared declaration:\n{out}"
+        );
+        assert!(
+            out.contains("    rc: std::sync::atomic::AtomicI32,"),
+            "the status register is not an atomic field:\n{out}"
+        );
+        assert!(
+            !out.contains("static __SH_RC:"),
+            "a per-cell static survived the merge:\n{out}"
+        );
+        assert!(
+            out.contains("__SH_CELLS.rc"),
+            "the status register is never addressed through the cell:\n{out}"
         );
         assert!(
             !out.contains("struct __ShState {\n    rc:"),
-            "the atomic status register was merged into the store\n"
+            "the atomic status register was merged into the lock\n"
+        );
+        assert!(
+            !out.contains("vars: std::collections::BTreeMap<String, __ShVar>,\n    rc:"),
+            "the atomic status register was merged into the subshell snapshot\n"
         );
     }
 }

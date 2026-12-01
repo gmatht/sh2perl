@@ -1,13 +1,11 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
 
-static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
@@ -17,7 +15,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
-    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
+    if __SH_CELLS.arith_word_fail.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
     let mut first = true;
     for w in ws {
@@ -164,7 +162,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
     });
     if denied {
         eprintln!("{}: {}: readonly variable", __sh_v_where(), name);
-        __SH_RC.store(1, Ordering::SeqCst);
+        __SH_CELLS.rc.store(1, Ordering::SeqCst);
     }
 }
 
@@ -248,6 +246,21 @@ struct __ShState {
 static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
     out: None,
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+    arith_word_fail: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+    arith_word_fail: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     __sh_v_unwind_clear();
     __sh_v_set_s("plain", "1");
@@ -280,16 +293,16 @@ fn f() -> String {
     __sh_v_at(13);
     let __sh_local2 = __sh_local_guard(&["a"]);
     __sh_v_set_s("a", "1");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return String::new(); }
     __sh_v_at(14);
     let __sh_local3 = __sh_local_guard(&["b"]);
     __sh_v_set_s("b", "2");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return String::new(); }
     __sh_v_at(15);
     __sh_v_set_i("c", 3);
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return String::new(); }
     format!("{}{}{}", __sh_v_s("a"), __sh_v_s("b"), __sh_v_i("c"))
 }

@@ -1,12 +1,10 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
 
-static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     // no echo in this program used -e: there is no unescape arm and no
@@ -14,7 +12,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     // a word's `$((â¦))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) â bash suppresses the
     // WHOLE simple command, not just the word
-    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst) { return; }
+    if __SH_CELLS.arith_word_fail.swap(false, Ordering::SeqCst) { return; }
     let mut s = String::new();
     let mut first = true;
     for w in ws {
@@ -348,7 +346,7 @@ fn __sh_v_put(name: &str, val: __ShVal) {
     });
     if denied {
         eprintln!("{}: {}: readonly variable", __sh_v_where(), name);
-        __SH_RC.store(1, Ordering::SeqCst);
+        __SH_CELLS.rc.store(1, Ordering::SeqCst);
     }
 }
 
@@ -373,7 +371,7 @@ fn __sh_v_unset(name: &str) {
             __sh_v_where(),
             name
         );
-        __SH_RC.store(1, Ordering::SeqCst);
+        __SH_CELLS.rc.store(1, Ordering::SeqCst);
     }
 }
 
@@ -465,32 +463,47 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
     pipestatus: Vec::new(),
     traps: Vec::new(),
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+    arith_word_fail: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+    arith_word_fail: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     __sh_v_unwind_clear();
     __sh_v_set_s("GREETING", "hello");
     __sh_v_export("GREETING");
     __sh_v_unwind_clear();
     __sh_v_set_s("GREETING", format!("{} world", __sh_v_s("GREETING")));
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_print_words::<Word>(&[&[format!("greeting={}", __sh_v_s("GREETING")).into()]]);
     __sh_v_unwind_clear();
-    __SH_RC.store(__sh_run_argv(&["bash".into(), "-c".into(), "echo \"child=$GREETING\"".into()], 12), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run_argv(&["bash".into(), "-c".into(), "echo \"child=$GREETING\"".into()], 12), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_set_s("LIMIT", "3");
     __sh_v_mark_readonly("LIMIT");
     __sh_v_unwind_clear();
     __sh_v_at(15);
     __sh_v_set_s("LIMIT", "9");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("limit={} rc={}", __sh_v_s("LIMIT"), __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("limit={} rc={}", __sh_v_s("LIMIT"), __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(17);
     __sh_v_unset("LIMIT");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("unset-ro={} rc={}", __sh_v_s("LIMIT"), __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("unset-ro={} rc={}", __sh_v_s("LIMIT"), __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(20);
     __sh_v_unset("GREETING");
@@ -499,7 +512,7 @@ fn main() {
     __sh_v_unwind_clear();
     __sh_v_at(23);
     __sh_v_set_s("n", "5");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_unwind_clear();
     let __shv_w: Vec<Vec<Word>> = vec![vec![grow().into()]];
@@ -518,7 +531,7 @@ fn main() {
         __sh_print_words::<Word>(&[&[format!("sub={}", __sh_v_s("n")).into()]]);
     }
     __sh_v_restore_one("n", __sh_sv0);
-    if __sh_v_unwind_pending() { __SH_RC.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
+    if __sh_v_unwind_pending() { __SH_CELLS.rc.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
     __sh_v_unwind_clear();
     __sh_print_words::<Word>(&[&[format!("aftersub={}", __sh_v_s("n")).into()]]);
     __sh_v_unwind_clear();
@@ -533,12 +546,12 @@ let __sh_vsnap3 = __sh_v_fork();
     'unwind: {
         if __sh_v_unwind_pending() { break 'unwind; }
         __sh_puts("alpha\n");
-        __SH_RC.store(0, Ordering::SeqCst);
+        __SH_CELLS.rc.store(0, Ordering::SeqCst);
     }
     __sh_pbuf1 = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
     __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout2);
-    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
 __sh_v_restore(__sh_vsnap3);
 }
     {
@@ -553,22 +566,22 @@ let __sh_vsnap6 = __sh_v_fork();
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
 __sh_v_set_s("w", __f.first().cloned().unwrap_or_default());
-__SH_RC.store(i32::from(!__any), Ordering::SeqCst);
+__SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
             __sh_while_ran4 = true;
             'unwind1: {
                 if __sh_v_unwind_pending() { break 'unwind1; }
                 __sh_print_words::<Word>(&[&[format!("pipe={} n={}", __sh_v_s("w"), __sh_v_s("n")).into()]]);
-                __SH_RC.store(0, Ordering::SeqCst);
+                __SH_CELLS.rc.store(0, Ordering::SeqCst);
             }
-            __sh_while_last5 = __SH_RC.load(Ordering::SeqCst);
+            __sh_while_last5 = __SH_CELLS.rc.load(Ordering::SeqCst);
             if __sh_v_unwind_pending() { break; }
         }
-        if __sh_while_ran4 { __SH_RC.store(__sh_while_last5, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
+        if __sh_while_ran4 { __SH_CELLS.rc.store(__sh_while_last5, Ordering::SeqCst); } else { __SH_CELLS.rc.store(0, Ordering::SeqCst); }
     }
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
-    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_RC.load(Ordering::SeqCst));
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
 __sh_v_restore(__sh_vsnap6);
 }
     __sh_v_unwind_clear();
@@ -576,15 +589,15 @@ __sh_v_restore(__sh_vsnap6);
     __sh_v_unwind_clear();
     __sh_v_at(44);
     __sh_v_set_s("LIMIT", "31");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("refuse-top rc={} after={}", __SH_RC.load(Ordering::SeqCst), __sh_v_s("LIMIT")).into()]]);
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __sh_print_words::<Word>(&[&[format!("refuse-top rc={} after={}", __SH_CELLS.rc.load(Ordering::SeqCst), __sh_v_s("LIMIT")).into()]]);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_unwind_clear();
     refuse_fn();
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("refuse-fn rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("refuse-fn rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(55);
     if __sh_nonempty(&format!("{}x", __sh_v_s("LIMIT"))) {
@@ -592,16 +605,16 @@ __sh_v_restore(__sh_vsnap6);
             if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(56);
             __sh_v_set_s("LIMIT", "33");
-            __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             if __sh_v_unwind_pending() { break 'unwind; }
             __sh_print_words(&[&["if-after-refusal"]]);
-            __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         }
     } else {
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("refuse-if rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("refuse-if rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(61);
     for __sh_w7 in ["a", "b"] {
@@ -610,15 +623,15 @@ __sh_v_restore(__sh_vsnap6);
             if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(62);
             __sh_v_set_s("LIMIT", "34");
-            __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             if __sh_v_unwind_pending() { break 'unwind; }
             __sh_print_words(&[&["for-after-refusal"]]);
-            __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         }
         if __sh_v_unwind_pending() { break; }
     }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("refuse-for rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("refuse-for rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(67);
     {
@@ -632,7 +645,7 @@ __sh_v_restore(__sh_vsnap6);
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
 __sh_v_set_s("w", __f.first().cloned().unwrap_or_default());
-__SH_RC.store(i32::from(!__any), Ordering::SeqCst);
+__SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
                 __sh_while_ran8 = true;
@@ -640,33 +653,33 @@ __any
                     if __sh_v_unwind_pending() { break 'unwind1; }
     __sh_v_at(68);
                     __sh_v_set_s("LIMIT", "35");
-                    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+                    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                     if __sh_v_unwind_pending() { break 'unwind1; }
                     __sh_print_words(&[&["while-after-refusal"]]);
-                    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+                    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                 }
-                __sh_while_last9 = __SH_RC.load(Ordering::SeqCst);
+                __sh_while_last9 = __SH_CELLS.rc.load(Ordering::SeqCst);
                 if __sh_v_unwind_pending() { break; }
             }
-            if __sh_while_ran8 { __SH_RC.store(__sh_while_last9, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
+            if __sh_while_ran8 { __SH_CELLS.rc.store(__sh_while_last9, Ordering::SeqCst); } else { __SH_CELLS.rc.store(0, Ordering::SeqCst); }
         }
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
     }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("refuse-while rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("refuse-while rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(76);
     'unwind: {
         if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(76);
         __sh_v_set_s("LIMIT", "36");
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         if __sh_v_unwind_pending() { break 'unwind; }
         __sh_print_words(&[&["block-after-refusal"]]);
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("refuse-block rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("refuse-block rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(79);
     let __sh_sv10 = __sh_v_save("LIMIT");
@@ -674,21 +687,21 @@ __any
         if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(79);
         __sh_v_set_s("LIMIT", "37");
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         if __sh_v_unwind_pending() { break 'unwind; }
         __sh_puts("sub-after-refusal\n");
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_restore_one("LIMIT", __sh_sv10);
-    if __sh_v_unwind_pending() { __SH_RC.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
+    if __sh_v_unwind_pending() { __SH_CELLS.rc.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("refuse-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __sh_print_words::<Word>(&[&[format!("refuse-sub rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_unwind_clear();
     unset_refuse_fn();
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("unset-fn rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("unset-fn rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(89);
     if __sh_nonempty(&format!("{}x", __sh_v_s("LIMIT"))) {
@@ -696,16 +709,16 @@ __any
             if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(90);
             __sh_v_unset("LIMIT");
-            __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             if __sh_v_unwind_pending() { break 'unwind; }
-            __sh_print_words::<Word>(&[&[format!("unset-if-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
-            __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            __sh_print_words::<Word>(&[&[format!("unset-if-after rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
+            __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         }
     } else {
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("unset-if rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("unset-if rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(95);
     for __sh_w11 in ["a", "b"] {
@@ -714,15 +727,15 @@ __any
             if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(96);
             __sh_v_unset("LIMIT");
-            __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
             if __sh_v_unwind_pending() { break 'unwind; }
-            __sh_print_words::<Word>(&[&[format!("unset-for-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
-            __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            __sh_print_words::<Word>(&[&[format!("unset-for-after rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
+            __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         }
         if __sh_v_unwind_pending() { break; }
     }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("unset-for rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("unset-for rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(101);
     {
@@ -736,7 +749,7 @@ __any
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
 __sh_v_set_s("w", __f.first().cloned().unwrap_or_default());
-__SH_RC.store(i32::from(!__any), Ordering::SeqCst);
+__SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
                 __sh_while_ran12 = true;
@@ -744,21 +757,21 @@ __any
                     if __sh_v_unwind_pending() { break 'unwind1; }
     __sh_v_at(102);
                     __sh_v_unset("LIMIT");
-                    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+                    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                     if __sh_v_unwind_pending() { break 'unwind1; }
-                    __sh_print_words::<Word>(&[&[format!("unset-while-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
-                    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+                    __sh_print_words::<Word>(&[&[format!("unset-while-after rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
+                    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
                 }
-                __sh_while_last13 = __SH_RC.load(Ordering::SeqCst);
+                __sh_while_last13 = __SH_CELLS.rc.load(Ordering::SeqCst);
                 if __sh_v_unwind_pending() { break; }
             }
-            if __sh_while_ran12 { __SH_RC.store(__sh_while_last13, Ordering::SeqCst); } else { __SH_RC.store(0, Ordering::SeqCst); }
+            if __sh_while_ran12 { __SH_CELLS.rc.store(__sh_while_last13, Ordering::SeqCst); } else { __SH_CELLS.rc.store(0, Ordering::SeqCst); }
         }
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
     }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("unset-while rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __sh_print_words::<Word>(&[&[format!("unset-while rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_v_at(110);
     let __sh_sv14 = __sh_v_save("LIMIT");
@@ -766,15 +779,15 @@ __any
         if __sh_v_unwind_pending() { break 'unwind; }
     __sh_v_at(110);
         __sh_v_unset("LIMIT");
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
         if __sh_v_unwind_pending() { break 'unwind; }
-        __sh_print_words::<Word>(&[&[format!("unset-sub-after rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
-        __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+        __sh_print_words::<Word>(&[&[format!("unset-sub-after rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
+        __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     }
     __sh_v_restore_one("LIMIT", __sh_sv14);
-    if __sh_v_unwind_pending() { __SH_RC.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
+    if __sh_v_unwind_pending() { __SH_CELLS.rc.store(1, Ordering::SeqCst); __sh_v_unwind_clear(); }
     __sh_v_unwind_clear();
-    __sh_print_words::<Word>(&[&[format!("unset-sub rc={}", __SH_RC.load(Ordering::SeqCst)).into()]]);
+    __sh_print_words::<Word>(&[&[format!("unset-sub rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]]);
     __sh_v_unwind_clear();
     __sh_print_words::<Word>(&[&[format!("limit={}", __sh_v_s("LIMIT")).into()]]);
     __sh_v_unwind_clear();
@@ -789,17 +802,17 @@ __any
     __sh_v_at(126);
     __sh_v_set_s("NAMEREF_TARGET", "1");
     __sh_v_unwind_clear();
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_print_words::<Word>(&[&[format!("alias={} target={}", __sh_v_s("NAMEREF_TARGET"), __sh_v_s("NAMEREF_TARGET")).into()]]);
     __sh_v_unwind_clear();
     __sh_v_at(130);
     __sh_v_set_s("POSARG", __sh_arg(0));
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_unwind_clear();
     __sh_print_words::<Word>(&[&[format!("pos=[{}] argc={}", __sh_v_s("POSARG"), __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).argv.len()).into()]]);
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
-    let __sh_final = __SH_RC.load(Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    let __sh_final = __SH_CELLS.rc.load(Ordering::SeqCst);
     __sh_run_traps();
     std::process::exit(__sh_final);
 }
@@ -808,7 +821,7 @@ fn grow() -> String {
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return String::new(); }
     __sh_v_at(25);
     __sh_v_set_s("n", "7");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return String::new(); }
     format!("infn={}", __sh_v_s("n"))
 }
@@ -817,21 +830,21 @@ fn refuse_fn() {
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return; }
     __sh_v_at(48);
     __sh_v_set_s("LIMIT", "32");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return; }
     println!("fn-after-refusal");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return; }
-    println!("fn-after-rc={}", __SH_RC.load(Ordering::SeqCst));
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    println!("fn-after-rc={}", __SH_CELLS.rc.load(Ordering::SeqCst));
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }
 
 fn unset_refuse_fn() {
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return; }
     __sh_v_at(83);
     __sh_v_unset("LIMIT");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     if __sh_v_unwind_pending() { __sh_v_unwind_trip(); return; }
-    println!("unset-fn-after rc={}", __SH_RC.load(Ordering::SeqCst));
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    println!("unset-fn-after rc={}", __SH_CELLS.rc.load(Ordering::SeqCst));
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }

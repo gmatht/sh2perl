@@ -751,7 +751,11 @@ const TOS_MAX: usize = 177;
 /// `__SH_TRAPS: Mutex<Vec<String>>`, because the merge pass deletes the
 /// declaration by its exact type and the emitter still wrote the pre-merge
 /// `Vec<String>`; the field it duplicated was already in `__SH_STATE`.
-const STATICS_MAX: usize = 6;
+// 6 -> 4 when the scalar cells merged into `__SH_CELLS`: what remains per
+// program is the one variable store (`__SH_VARS`), the redirect sink
+// (`__SH_OUTFILE_TL`, an open `File` that cannot join a cloned store), the
+// merged lock (`__SH_STATE`, only when a helper needs one) and the cell.
+const STATICS_MAX: usize = 4;
 /// Static declarations over the WHOLE corpus, same reasoning: the ratchet
 /// only allows it to fall. 87 -> 85 (the two dead `__SH_TRAPS` above).
 /// 85 -> 107 when the four store-ISOLATION fixtures (40/41/43) and the
@@ -805,7 +809,14 @@ const STATICS_MAX: usize = 6;
 // 218 -> 221 for `80_printf_star_fields` (3: `__SH_RC`, the arith-error cell and
 // the redirect/output cell its `printf` lines pull in — the same three every
 // other printf fixture pays once). Per-program max did NOT move (6).
-const STATICS_TOTAL: usize = 221;
+// 221 -> 179 when the four scalar atomic cells (`__SH_RC`, `__SH_BGPID`,
+// `__SH_ARITH_ERR`, `__SH_ARITH_WORD_FAIL`) became FIELDS of one `__SH_CELLS`
+// declaration instead of one static each: 42 declarations. They stay atomics
+// (a `$?` read must never take a lock, and an arith flag is read from
+// expressions that may already hold the store's borrow) and stay outside the
+// subshell snapshot, so this is a declaration count, not a semantic change.
+// Per-program max went 6 -> 4 with it (`STATICS_MAX` below).
+const STATICS_TOTAL: usize = 179;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the

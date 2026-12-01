@@ -1,11 +1,9 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new() }) }; }
 
-static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
@@ -20,11 +18,11 @@ fn __sh_shl(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_
 fn __sh_shr(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }
 
 fn __sh_div(a: i64, b: i64) -> i64 {
-    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
+    if b == 0 { __SH_CELLS.arith_err.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
 }
 
 fn __sh_mod(a: i64, b: i64) -> i64 {
-    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
+    if b == 0 { __SH_CELLS.arith_err.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
 }
 
 /// One stored value: the shell-visible text plus whichever typed payload
@@ -156,6 +154,21 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
     }
 }
 
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+    arith_err: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+    arith_err: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     let max: i64 = 9_223_372_036_854_775_807;
     let b: i64 = __sh_add(max, 1);
@@ -176,20 +189,20 @@ fn main() {
     println!("arr={}", ({ let __k = 0; let __n = __sh_v_len("arr"); let __idx = if __k < 0 { __n + __k } else { __k }; if __idx < 0 || __idx >= __n { std::process::exit(1); } let __i = { use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }; __sh_v_n_at("arr", __i) }));
     let mut c: i64 = 9_223_372_036_854_775_807;
     let mut i = 0;
-    while { let __b = i < 3; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b } {
+    while { let __b = i < 3; __SH_CELLS.rc.store(i32::from(!__b), Ordering::SeqCst); __b } {
         c = __sh_add(c, 1);
         i = __sh_add(i, 1);
     }
     println!("loop={c}");
     let mut s: i64 = 9_223_372_036_854_775_807;
     let __sh_arith_v2 = { let __v = 0; __sh_v_set_i("k", __v); __v };
-    let __n3 = if __SH_ARITH_ERR.swap(false, Ordering::SeqCst) { 0 } else { __sh_arith_v2 };
-    __SH_RC.store(i32::from(__n3 == 0), Ordering::SeqCst);
-    while { let __b = __sh_v_i("k") < 3; __SH_RC.store(i32::from(!__b), Ordering::SeqCst); __b } {
+    let __n3 = if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { 0 } else { __sh_arith_v2 };
+    __SH_CELLS.rc.store(i32::from(__n3 == 0), Ordering::SeqCst);
+    while { let __b = __sh_v_i("k") < 3; __SH_CELLS.rc.store(i32::from(!__b), Ordering::SeqCst); __b } {
         s = __sh_add(s, 1);
         let __sh_arith_v6 = { let __o = __sh_v_i("k"); __sh_v_set_i("k", __sh_add(__sh_v_i("k"), 1)); __o };
-        let __n7 = if __SH_ARITH_ERR.swap(false, Ordering::SeqCst) { 0 } else { __sh_arith_v6 };
-        __SH_RC.store(i32::from(__n7 == 0), Ordering::SeqCst);
+        let __n7 = if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { 0 } else { __sh_arith_v6 };
+        __SH_CELLS.rc.store(i32::from(__n7 == 0), Ordering::SeqCst);
     }
     println!("cfor={s}");
     let sh = 1;

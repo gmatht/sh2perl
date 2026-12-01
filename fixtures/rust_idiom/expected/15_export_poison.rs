@@ -3,7 +3,6 @@ type Word = std::borrow::Cow<'static, str>;
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new() }) }; }
 
-static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
@@ -101,9 +100,22 @@ fn __sh_v_set_s(name: &str, v: impl Into<String>) {
     __sh_v_put(name, __ShVal { s: v.into(), ..__ShVal::default() });
 }
 
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    arith_err: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    arith_err: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     __sh_v_set_s("COUNT", "1");
     __sh_v_export("COUNT");
-    __sh_v_set_s("COUNT", { let __v = (__sh_add(__sh_v_i("COUNT"), 1)).to_string(); if __SH_ARITH_ERR.swap(false, Ordering::SeqCst) { String::new() } else { __v } });
+    __sh_v_set_s("COUNT", { let __v = (__sh_add(__sh_v_i("COUNT"), 1)).to_string(); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { String::new() } else { __v } });
     println!("count={}", __sh_v_s("COUNT"));
 }

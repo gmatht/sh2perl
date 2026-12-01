@@ -1,5 +1,4 @@
 use std::sync::atomic::Ordering;
-static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn __sh_pow(a: i64, b: i64) -> i64 {
     if b <= 0 { return 1; }
@@ -16,13 +15,26 @@ fn __sh_pow(a: i64, b: i64) -> i64 {
 }
 
 fn __sh_div(a: i64, b: i64) -> i64 {
-    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
+    if b == 0 { __SH_CELLS.arith_err.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
 }
 
 fn __sh_mod(a: i64, b: i64) -> i64 {
-    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
+    if b == 0 { __SH_CELLS.arith_err.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
 }
 
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    arith_err: std::sync::atomic::AtomicBool,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    arith_err: std::sync::atomic::AtomicBool::new(false),
+};
 fn main() {
     let x = __sh_div(7, 2);
     let y = __sh_mod(7, 3);

@@ -1,7 +1,6 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
 
@@ -254,6 +253,19 @@ struct __ShState {
 static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
     pipestatus: Vec::new(),
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+};
 fn main() {
     __sh_v_set_s("n", "outer");
     touch_n();
@@ -263,7 +275,7 @@ fn main() {
     __sh_v_set_s("exported", "env-value");
     __sh_v_export("exported");
     __sh_v_set_s("exported", "store-value");
-    __SH_RC.store(__sh_run_argv(&["bash".into(), "-c".into(), "echo \"child=$exported\"".into()], 28), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run_argv(&["bash".into(), "-c".into(), "echo \"child=$exported\"".into()], 28), Ordering::SeqCst);
     __sh_v_set_w("arr", vec!["a".into(), "b".into()]);
     { let __val = "B"; __sh_vw_w("arr", |v| { let mut b = v.borrow_mut(); let i: usize = 1; if b.len() <= i { b.resize(i + 1, Word::Borrowed("")); } b[i] = __val.into(); }); }
     println!("arr={}/{}/{}", { let __k = 0; let __n = __sh_v_len("arr"); let __idx = if __k < 0 { __n + __k } else { __k }; if __idx < 0 || __idx >= __n { std::process::exit(1); } let __i = { use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }; __sh_v_w_at("arr", __i) }, { let __k = 1; let __n = __sh_v_len("arr"); let __idx = if __k < 0 { __n + __k } else { __k }; if __idx < 0 || __idx >= __n { std::process::exit(1); } let __i = { use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }; __sh_v_w_at("arr", __i) }, (__sh_v_len("arr")));
@@ -272,11 +284,11 @@ fn main() {
 fn shadowme() -> String {
     let __sh_local1 = __sh_local_guard(&["n"]);
     __sh_v_set_s("n", "inner");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     format!("shadow={}", __sh_v_s("n"))
 }
 
 fn touch_n() {
     __sh_v_set_s("n", format!("{}+fn", __sh_v_s("n")));
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }

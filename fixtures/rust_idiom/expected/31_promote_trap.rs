@@ -1,7 +1,6 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
@@ -204,14 +203,27 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
     stdin_path: None,
     traps: Vec::new(),
 });
+
+/// Every scalar runtime cell this program uses, in ONE static: the
+/// status register (`$?`), the background pid and the arithmetic flags.
+/// They are ATOMICS on purpose: a status read must never take a lock,
+/// and an arith flag is read from expressions that may already hold the
+/// variable store's borrow - so this cell is lock-free and process-wide,
+/// and deliberately NOT part of the subshell snapshot.
+struct __ShCells {
+    rc: std::sync::atomic::AtomicI32,
+}
+static __SH_CELLS: __ShCells = __ShCells {
+    rc: std::sync::atomic::AtomicI32::new(0),
+};
 fn main() {
     __sh_v_set_s("n", "0");
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps.push("n=$n".into());
     __sh_v_set_s("n", "1");
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     println!("n={}", __sh_v_s("n"));
-    __SH_RC.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
-    let __sh_final = __SH_RC.load(Ordering::SeqCst);
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    let __sh_final = __SH_CELLS.rc.load(Ordering::SeqCst);
     __sh_run_traps();
     std::process::exit(__sh_final);
 }

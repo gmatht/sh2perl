@@ -416,6 +416,45 @@ store, not N statics" is a measurement rather than a claim:
   least one key (`STORE-RETIRED`), so the store cannot be "retired" by
   promoting a name that cannot be promoted.
 
+#### 5.2b-ii The scalar runtime cells are one declaration too
+
+There is no per-variable static left to collapse: `pvar` is **0** and the
+per-fixture `PER-VARIABLE-STATIC` check fails by name if one returns, so a
+name is either a promoted `let` or a `__SH_VARS` key. What the `ST` census was
+still counting as six declarations per program was the RUNTIME CELLS, not
+variables:
+
+| cell | why it is not a variable and cannot join the store |
+| --- | --- |
+| `__SH_RC` | the `$?` register: process-wide, and read on paths that must never take a lock |
+| `__SH_ARITH_ERR`, `__SH_ARITH_WORD_FAIL` | read from expressions that may already hold the store's `RefCell` borrow — a second borrow would panic |
+| `__SH_BGPID` | the pid `wait` reaps, same process-wide cell |
+| `__SH_VARS` | the one variable store (`thread_local`, per-thread by design) |
+| `__SH_OUTFILE_TL` | an open `File` for the redirect sink; `__ShStore` is CLONED for a subshell snapshot and a `File` is not `Clone` |
+| `__SH_STATE` | the ONE lock the merged Mutex cells share (only emitted when a helper needs it) |
+
+`merge_atomic_cells` folds the first three rows into a single
+`static __SH_CELLS: __ShCells` whose fields ARE the atomics:
+
+```rust
+struct __ShCells { rc: AtomicI32, arith_err: AtomicBool, arith_word_fail: AtomicBool }
+static __SH_CELLS: __ShCells = __ShCells { rc: AtomicI32::new(0), … };
+```
+
+Every read/write keeps its `store/load/swap/fetch_add(…, Ordering::SeqCst)`
+form — the pass renames `__SH_RC` to `__SH_CELLS.rc` and drops the per-cell
+declaration, so the memory order, the lock-freedom and the "not in the
+subshell snapshot" property are all unchanged; only the declaration count
+moves. Only the fields a program names are emitted (an unused atomic field is
+a real `dead_code` error under `-D warnings`, and the merge is not allowed to
+buy tidiness with an `#[allow]`). Measured on the committed tree:
+`STATICS_TOTAL` **221 -> 179** (-42 declarations) and the per-program maximum
+`STATICS_MAX` **6 -> 4**; what remains per program is `__SH_VARS`,
+`__SH_OUTFILE_TL`, `__SH_CELLS` and — only where a helper takes the lock —
+`__SH_STATE`, all four with the reasons above. The promoted-slice bindings are
+untouched: `STORE_FREE_FIXTURES` (`72_promote_local_fn`) still declares no
+store and addresses no key.
+
 Re-proved by injection, then reverted: forcing a store write into every
 program makes `72_promote_local_fn` report
 `STORE-LEAK: … declares 0 store(s) and addresses 1 key(s)`, and emitting a
