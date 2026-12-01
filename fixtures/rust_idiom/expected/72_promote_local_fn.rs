@@ -66,7 +66,7 @@ fn main() {
 
 fn tally() {
     let mut acc = 0;
-    let step = "1".to_string();
+    let step = "1";
     acc = __sh_add(acc, step.trim().parse::<i64>().unwrap_or(0));
     acc = __sh_add(acc, step.trim().parse::<i64>().unwrap_or(0));
     acc = __sh_add(acc, step.trim().parse::<i64>().unwrap_or(0));

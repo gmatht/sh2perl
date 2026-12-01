@@ -207,7 +207,7 @@ fn main() {
 fn tally() {
     let __sh_local1 = __sh_local_guard(&["acc"]);
     __sh_v_set_s("acc", "0");
-    let step = "1".to_string();
+    let step = "1";
     __sh_v_set_s("acc", "6");
     __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     __sh_v_set_s("acc", { let __v = (__sh_add(__sh_v_i("acc"), step.trim().parse::<i64>().unwrap_or(0))).to_string(); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { String::new() } else { __v } });

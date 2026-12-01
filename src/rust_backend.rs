@@ -1093,7 +1093,18 @@ fn cat_peephole(text: &str) -> String {
             if s[i..].starts_with("__sh_cat(&[") {
                 let lb = i + "__sh_cat(&[".len() - 1;
                 if let Some(rb) = scan_matching(s, lb) {
-                    if s[rb..].starts_with("])") {
+                    // The list may carry a type ASCRIPTION before the call's
+                    // `)`: `__sh_cat(&[vec![..], vec![..]] as &[Vec<Word>])`.
+                    // The cast exists only to unify the parts with the
+                    // helper's `&[Vec<Word>]` parameter, and the fold removes
+                    // both the parameter and the parts, so it is swallowed
+                    // here instead of blocking the flatten: an OWNED
+                    // word-vector group (`&[vec![…]]`) is exactly the shape
+                    // this pass exists to retire.
+                    let cast = " as &[Vec<Word>]";
+                    let after = s[rb..].strip_prefix(']').unwrap_or("");
+                    let after = after.strip_prefix(cast).unwrap_or(after);
+                    if s[rb..].starts_with(']') && after.starts_with(')') {
                         let inner = &s[lb + 1..rb];
                         let parts = top_comma_ranges(inner);
                         if parts.len() >= 2 {
@@ -1116,7 +1127,8 @@ fn cat_peephole(text: &str) -> String {
                                     r.push_str(x);
                                 }
                                 emit_list(&mut out, &r);
-                                i = rb + 2;
+                                // `]` + an optional cast + the call's `)`
+                                i = rb + s[rb..].find(')').map(|n| n + 1).unwrap_or(2);
                                 changed = true;
                                 continue;
                             }
@@ -11768,6 +11780,35 @@ impl Render {
                                     // bound to an OWNED local materializes its
                                     // `String` there, and the `let`/`let mut`
                                     // comes from `local_init`).
+                                    //
+                                    // A SINGLE-WRITE local seeded by a literal
+                                    // binds the `&'static str` it already is
+                                    // instead of allocating a `String` that
+                                    // says the same bytes (`local step=1` read
+                                    // as a number → `let step = "1";`). The
+                                    // borrow verdict for the READS is updated
+                                    // in the same step, so the write and its
+                                    // reads cannot disagree; a name written
+                                    // again, or seeded by anything computed,
+                                    // keeps the owned path.
+                                    let nm = name.to_string();
+                                    if !self.local_mut.contains(&nm) {
+                                        if let Some(t) = literal_init_text(&value) {
+                                            if let Some(word) =
+                                                string_literal_word(&rust_str_lit(&t))
+                                            {
+                                                self.borrowable_vars.insert(nm.clone());
+                                                let stmt = self.write_str(
+                                                    &nm,
+                                                    &Self::rust_str(&word),
+                                                );
+                                                self.mark_written(&nm);
+                                                self.emit(&stmt);
+                                                i += 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     let raw = self.expr_any(&value);
                                     let stmt = self.write_str(&name.to_string(), &raw);
                                     self.mark_written(&name.to_string());
@@ -17327,6 +17368,41 @@ impl Render {
                             let st = self.write_num(&d.name, &n);
                             self.emit(&st);
                         } else {
+                            // A SINGLE-WRITE local seeded by a literal binds
+                            // the `&'static str` that literal already is
+                            // instead of a `String` saying the same bytes:
+                            // `local step=1` read as a number becomes
+                            // `let step = "1";`, and the borrow verdict for
+                            // the READS is set in the same step so the write
+                            // and its reads cannot disagree. A name written
+                            // again (`local_mut`) or seeded by anything
+                            // computed keeps the owned path.
+                            let lit_seed = if self.is_local(&d.name)
+                                && !self.local_mut.contains(&d.name)
+                            {
+                                literal_init_text(e).and_then(|t| {
+                                    // `Str` text arrives as the SOURCE word
+                                    // (`"1"`, quotes included); the literal the
+                                    // binding takes is its interior.
+                                    let t = t.trim();
+                                    let inner = t
+                                        .strip_prefix('"')
+                                        .and_then(|r| r.strip_suffix('"'))
+                                        .unwrap_or(t);
+                                    let rendered = rust_str_lit(inner);
+                                    string_literal_word(&rendered).map(str::to_string)
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(word) = lit_seed {
+                                self.borrowable_vars.insert(d.name.clone());
+                                // `string_literal_word` hands back the QUOTED
+                                // word, which is the Rust expression itself.
+                                let st = self.write_str(&d.name, &word);
+                                self.emit(&st);
+                                continue;
+                            }
                             // same TEXT-sink rule as a plain assignment
                             let v = if self.is_local(&d.name) {
                                 self.expr_any(e)
@@ -25409,16 +25485,34 @@ pub fn poison_report(prog: &IrProgram) -> BTreeMap<&'static str, BTreeSet<String
         }
     }
     /// The words a name-taking builtin spells: `NAME` and `NAME=v`.
+    ///
+    /// The `NAME=` PREFIX may be a literal segment of an interpolated word
+    /// rather than one `Str`: `readonly fixed=$((2 + 2))` carries `fixed=` as a
+    /// literal and the value as a run-time expression, so reading only `Str`
+    /// args lost the name and it fell through to a later refusal reason ("never
+    /// assigned") instead of the `readonly` it actually hits. Only the literal
+    /// prefix is consulted — a word whose NAME is computed stays invisible
+    /// here, which is the `Indirect` case, not a guess.
     fn words(args: &[&IrExpr], rep: &mut BTreeMap<&'static str, BTreeSet<String>>, p: Poison) {
         for a in args {
-            if let IrExpr::Str(t, _) = a {
-                let head = t.split('=').next().unwrap_or(t);
-                if !head.is_empty()
-                    && head.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    hit(rep, p, Some(head));
+            let prefix = match a {
+                IrExpr::Str(t, _) => t.as_str(),
+                IrExpr::Interpolate(parts) => match parts.first() {
+                    Some(InterpPart::Lit(l)) => l.as_str(),
+                    _ => continue,
+                },
+                IrExpr::Array(items) => {
+                    words(items.iter().collect::<Vec<_>>().as_slice(), rep, p);
+                    continue;
                 }
+                _ => continue,
+            };
+            let head = prefix.split('=').next().unwrap_or(prefix);
+            if !head.is_empty()
+                && head.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                hit(rep, p, Some(head));
             }
         }
     }
@@ -26463,6 +26557,32 @@ fn compute_local_vars(
         }
     }
     (out, need_mut)
+}
+
+/// The TEXT a literal initializer spells: a plain `Str`, an all-`Lit`
+/// interpolation, an integer's own decimal spelling, or a one-part
+/// `Interpolate([Expr(Int(i))])` (how the frontends hand over `local step=1`).
+/// Anything with a computed part (a read, a capture, a call, arithmetic) is
+/// not a literal and answers `None`.
+fn literal_init_text(e: &IrExpr) -> Option<String> {
+    match e {
+        IrExpr::Str(s, _) => Some(s.clone()),
+        IrExpr::Int(i) => Some(i.to_string()),
+        IrExpr::Interpolate(parts) => {
+            let mut text = String::new();
+            for p in parts {
+                match p {
+                    InterpPart::Lit(l) => text.push_str(l),
+                    InterpPart::Expr(boxed) => match &**boxed {
+                        IrExpr::Int(i) => text.push_str(&i.to_string()),
+                        _ => return None,
+                    },
+                }
+            }
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 /// LITERAL-SEED BORROW: names whose ONLY write in the whole program assigns
