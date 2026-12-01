@@ -8028,6 +8028,7 @@ pub fn ast_to_ir_pre_transforms(commands: &[Command], lines: &[usize]) -> IrProg
         }
     }
     let src: Vec<IrStmt> = origins.iter().map(|(_, s)| s.clone()).collect();
+    record_test_read_vars(&src);
     let stmts = crate::ir::optimize_stmts(&src);
     // The lock moved to `ast_to_ir_transforms` (this function no longer
     // runs the transforms — see there).
@@ -72352,4 +72353,72 @@ mod positional_lift_tests {
         };
         assert!(estree_reads_positional(&arr));
     }
+}
+
+
+thread_local! {
+    static TEST_READ_VARS: std::cell::RefCell<Option<HashSet<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Variables read only through shell `test` text, recorded before the
+/// transforms fold that text (`[ "$x" -gt 3 ]` -> `[ "3" -gt 3 ]`).
+/// Thread-local because unit tests compile concurrently.
+pub fn record_test_read_vars(stmts: &[IrStmt]) {
+    fn scan(text: &str, out: &mut HashSet<String>) {
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'$' && i + 1 < b.len() {
+                let mut j = i + 1;
+                if b[j] == b'{' { j += 1; }
+                let start = j;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+                if j > start { out.insert(String::from_utf8_lossy(&b[start..j]).to_string()); }
+                i = j;
+            } else { i += 1; }
+        }
+    }
+    fn expr(e: &IrExpr, out: &mut HashSet<String>) {
+        match e {
+            IrExpr::Str(t, _) => scan(t, out),
+            IrExpr::Interpolate(parts) => {
+                for p in parts {
+                    match p {
+                        crate::ir::InterpPart::Lit(t) => scan(t, out),
+                        crate::ir::InterpPart::Expr(e) => expr(e, out),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk(stmts: &[IrStmt], out: &mut HashSet<String>) {
+        for st in stmts {
+            match st {
+                IrStmt::Expr(IrExpr::Call { func, args }) if func == "test" => {
+                    for a in args { expr(a, out); }
+                }
+                IrStmt::If { cond, then, elsifs, else_ } => {
+                    if let IrExpr::Call { func, args } = cond {
+                        if func == "test" { for a in args { expr(a, out); } }
+                    }
+                    walk(then, out);
+                    for (_, b) in elsifs { walk(b, out); }
+                    walk(else_, out);
+                }
+                IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } => walk(body, out),
+                IrStmt::For { body, .. } => walk(body, out),
+                IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => walk(b, out),
+                IrStmt::Function { body, .. } => walk(body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    walk(stmts, &mut out);
+    TEST_READ_VARS.with(|cell| *cell.borrow_mut() = Some(out));
+}
+
+pub fn test_read_vars() -> HashSet<String> {
+    TEST_READ_VARS.with(|cell| cell.borrow().clone().unwrap_or_default())
 }

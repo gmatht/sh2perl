@@ -407,6 +407,9 @@ fn dollar_names_in(text: &str) -> Vec<String> {
 }
 
 fn census(stmts: &[IrStmt], reads: &mut HashSet<String>, writes: &mut HashSet<String>, escapes: &mut HashSet<String>) {
+    for v in crate::shir::test_read_vars() {
+        reads.insert(v);
+    }
     for st in stmts {
         census_stmt(st, reads, writes, escapes, false);
     }

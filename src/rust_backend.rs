@@ -23074,7 +23074,20 @@ fn compute_local_vars(
     for sub in &prog.subs {
         collect_for_vars(&sub.body, &mut loop_bound);
     }
-    for (name, us) in use_scopes(prog) {
+    let mut use_scopes_map = use_scopes(prog);
+    for v in crate::shir::test_read_vars() {
+        use_scopes_map
+            .entry(v)
+            .or_default()
+            .push(crate::shir_passes::list_profile::Use {
+                scope: crate::shir_passes::list_profile::Scope::Main,
+                risky: false,
+                write: false,
+                top: false,
+                decl: false,
+            });
+    }
+    for (name, us) in use_scopes_map {
         // *declared* vars only (an undeclared name reads the process
         // environment; a `let` would shadow it with ""), and only names
         // whose FIRST mention is a top-level write in the owning scope
@@ -23140,7 +23153,7 @@ fn compute_local_vars(
                 .unwrap_or(&prog.stmts),
         };
         if let Some((stores, last_dead)) = dead_store_scan(scan_body, &name) {
-            if last_dead {
+            if last_dead && !crate::shir::test_read_vars().contains(&name) {
                 dead_store.insert(name.clone(), stores);
             }
         }
