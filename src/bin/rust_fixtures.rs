@@ -527,7 +527,11 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 // 255 -> 267 for `80_printf_star_fields`: its ten specialized printf lines are
 // ten borrowed `&[&["…"]]` word vectors (one per printed line), the same shape
 // every other folded literal-format site produces.
-const WBV_MIN: usize = 267;
+// 267 -> 269 for `67_arith_overflow`'s new `printf 'add=%d\n' "$b"` line: the
+// folded literal-format site is one borrowed `&[&["…"]]` word vector plus the
+// printed word, the same shape every other folded site produces. No fixture
+// lost one.
+const WBV_MIN: usize = 269;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -630,6 +634,61 @@ const PRINTF_CONV_MAX: usize = 11;
 /// value under a baked field spec.
 const PRINTF_CONV_PER_FIXTURE_MAX: usize = 7;
 
+/// Emitted `__sh_atoi(` CALL sites per fixture, the definition excluded, with
+/// the reason that value is genuinely TEXT at run time. `__sh_atoi` parses
+/// decimal text the way bash does, so it must only be reached where the value
+/// is text: a store read (a name the promotion slice cannot own) or the
+/// interpreter's own `%d` arm. A value the renderer already holds as `i64`
+/// (a numeric home, a `(3i64)` literal, a call this program declares
+/// `-> i64`) goes to `format!` directly — `format!("{}", i)` IS bash's `%d`
+/// of that integer, and rounding it through `.to_string()` + parse was the
+/// round trip this census removes. Measured before the slice: 11 sites over
+/// 9 fixtures (`71_idiom_census` kept two); after it, 9 — the two round trips
+/// in `71_idiom_census`, and every other fixture unchanged.
+const ATOI_TOTAL: usize = 9;
+const ATOI_FIXTURES: &[(&str, usize, &str)] = &[
+    (
+        "20_printf_dynamic",
+        1,
+        "the interpreter body's `%d` arm, the value is text at run time",
+    ),
+    (
+        "35_printf_computed_fields",
+        1,
+        "the interpreter body's `%d` arm, every spec is chosen at run time",
+    ),
+    (
+        "36_printf_fields",
+        1,
+        "the interpreter body's `%d` arm, the format is pasted together",
+    ),
+    (
+        "39_printf_field_dynamic",
+        1,
+        "the interpreter body's `%d` arm over a captured value",
+    ),
+    (
+        "62_printf_literal_fields",
+        1,
+        "the interpreter body's `%d` arm, one value read from a file",
+    ),
+    (
+        "69_unwrap_arms",
+        2,
+        "two store reads (`__sh_v_s`) — a store value is text",
+    ),
+    (
+        "73_promote_local_poison",
+        1,
+        "the `printf -v` name stays a store key, so the read is text",
+    ),
+    (
+        "77_promote_poison_list",
+        1,
+        "`printf -v` writes a store key through the arith text wrapper",
+    ),
+];
+
 const PRINTF_CONV_FIXTURES: &[(&str, &str)] = &[
     ("20_printf_dynamic", "the interpreter body, format computed at run time"),
     (
@@ -725,7 +784,12 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 // 180 -> 177 in the same change: only the three call-site allocations above
 // disappeared (each fixture's own `ltos` went 1 -> 0), so the drop is exactly
 // the parameter sites and nothing else moved.
-const TOS_MAX: usize = 177;
+// 177 -> 175 for the numeric `%d` slice: `71_idiom_census` emitted
+// `__sh_atoi(&n.to_string())` twice, and both `.to_string()`s disappear with
+// the round trip (`format!` takes the `i64` directly). Nothing else moved —
+// every other fixture's own `tos` is unchanged, and the new `printf` line in
+// `67_arith_overflow` adds none.
+const TOS_MAX: usize = 175;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -816,7 +880,11 @@ const STATICS_MAX: usize = 4;
 // expressions that may already hold the store's borrow) and stay outside the
 // subshell snapshot, so this is a declaration count, not a semantic change.
 // Per-program max went 6 -> 4 with it (`STATICS_MAX` below).
-const STATICS_TOTAL: usize = 179;
+// 179 -> 181 for the same `printf` line in `67_arith_overflow`: a program that
+// writes to the tracked stdout needs `__SH_OUTFILE_TL` and `__SH_STATE`, which
+// every printf fixture already declared — the overflow fixture had none of
+// them before because it only used `echo`.
+const STATICS_TOTAL: usize = 181;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -2508,6 +2576,8 @@ fn main() {
     // the per-program maxima the static census is pinned on: a corpus TOTAL
     // cannot see one program fanning out while another shrinks
     let mut max_static_decls = 0usize;
+    // the numeric round-trip census: `__sh_atoi` CALL sites over the corpus
+    let mut atoi_total = 0usize;
     let mut max_vstore = 0usize;
     let mut max_per_var = 0usize;
     for f in &files {
@@ -2858,6 +2928,30 @@ fn main() {
                 );
                 failures += 1;
             }
+        }
+        // NUMERIC ROUND TRIP, asserted per fixture from emitted TEXT: a `%d`
+        // slot whose value is already `i64` at render time must not format it
+        // to decimal and parse it back. Only the fixtures listed above may
+        // keep a call, at their pinned count — a new call site fails by name
+        // instead of being absorbed into the corpus total.
+        let atoi_calls = code.matches("__sh_atoi(").count() - code.matches("fn __sh_atoi(").count();
+        atoi_total += atoi_calls;
+        match ATOI_FIXTURES.iter().find(|(f, _, _)| *f == name) {
+            Some((_, want, _)) if atoi_calls == *want => {}
+            Some((_, want, why)) => {
+                println!(
+                    "{name:<20} ATOI-PIN: {atoi_calls} `__sh_atoi` call(s), pinned {want} ({why}) — the round-trip count moved"
+                );
+                failures += 1;
+            }
+            None if atoi_calls > 0 => {
+                println!(
+                    "{name:<20} ATOI-ROUNDTRIP: {atoi_calls} `__sh_atoi` call(s) in a program whose `%d` values are render-time i64 — only {:?} may keep one",
+                    ATOI_FIXTURES.iter().map(|(f, _, _)| *f).collect::<Vec<_>>()
+                );
+                failures += 1;
+            }
+            None => {}
         }
         max_static_decls = max_static_decls.max(c.static_decls);
         max_vstore = max_vstore.max(c.vstore);
@@ -3225,6 +3319,7 @@ fn main() {
             total.bash_fallback,
             "<=",
         ),
+        ("ato  __sh_atoi call sites", ATOI_TOTAL, atoi_total, "<="),
         ("st   statics per program", STATICS_MAX, max_static_decls, "<="),
         ("st   static declarations", STATICS_TOTAL, total.static_decls, "<="),
         ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<="),

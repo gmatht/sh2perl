@@ -3158,6 +3158,11 @@ fn classify_printf_format(fmt: &str) -> Result<PrintfPlan, PrintfFallback> {
 /// run time exactly as before.
 /// Returns the rewritten text and how many call sites it specialized.
 fn specialize_literal_printf(t: &str) -> (String, usize) {
+    // The `%d` slot needs to know which values are ALREADY i64 at render time.
+    // The program's own text is the proof: a function declared `-> i64` hands
+    // out an integer, so `format!` can print it directly instead of formatting
+    // it to decimal text and parsing that text back through `__sh_atoi`.
+    let i64_fns = i64_declared_fns(t);
     let mut out = String::new();
     let mut i = 0usize;
     let mut specialized = 0usize;
@@ -3169,7 +3174,7 @@ fn specialize_literal_printf(t: &str) -> (String, usize) {
             break;
         };
         out.push_str(&t[i..at]);
-        match literal_printf_replacement(&t[open + 1..close]) {
+        match literal_printf_replacement(&t[open + 1..close], &i64_fns) {
             Some(repl) => {
                 specialized += 1;
                 out.push_str(&repl);
@@ -3180,6 +3185,41 @@ fn specialize_literal_printf(t: &str) -> (String, usize) {
     }
     out.push_str(&t[i..]);
     (out, specialized)
+}
+
+/// Every function this emitted program declares with an `-> i64` return type.
+///
+/// Scanning the program's own text is the proof a `%d` slot needs: the
+/// declaration states the type, so a call to that name is an integer, and
+/// `format!("{}", i)` is byte-identical to bash's `%d` of the same value. A
+/// name whose declaration is NOT `-> i64` never enters the set, so the
+/// rewrite can only fire where the emitted code already says the type.
+fn i64_declared_fns(t: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut i = 0usize;
+    while let Some(p) = t[i..].find("-> i64") {
+        let at = i + p;
+        if let Some(fp) = t[..at].rfind("fn ") {
+            let name: String = t[fp + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                // the return type must be THIS function's, not a closure's:
+                // take the parameter list and require `-> i64` right after it
+                if let Some(open) = t[fp..].find('(') {
+                    if let Some(close) = scan_matching(&t[fp..], open) {
+                        let after = &t[fp + close + 1..at + "-> i64".len()];
+                        if after.trim_start().starts_with("-> i64") {
+                            out.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+        i = at + "-> i64".len();
+    }
+    out
 }
 
 /// `__sh_v_set_s(NAME, "lit".to_string())` → `__sh_v_set_s(NAME, "lit")`.
@@ -3295,7 +3335,10 @@ fn resolve_printf_stars(plan: &PrintfPlan, args: &[String]) -> Option<(PrintfPla
 
 /// `"fmt", &args` → the `format!` that computes the same string, when the
 /// shape is fully static. See [`specialize_literal_printf`].
-fn literal_printf_replacement(inner: &str) -> Option<String> {
+fn literal_printf_replacement(
+    inner: &str,
+    i64_fns: &std::collections::BTreeSet<String>,
+) -> Option<String> {
     let ranges = top_comma_ranges(inner);
     if ranges.is_empty() || ranges.len() > 2 {
         return None;
@@ -3343,7 +3386,7 @@ fn literal_printf_replacement(inner: &str) -> Option<String> {
     if let Some(text) = exact_printf_text(&plan, &args) {
         return Some(format!("{}.to_string()", rust_str_lit(&text)));
     }
-    printf_format_call(&plan, &args)
+    printf_format_call(&plan, &args, i64_fns)
 }
 
 /// How many times bash applies the format for this argument list: once when
@@ -3723,18 +3766,73 @@ fn printf_format_lit(raw: &str) -> String {
 /// so `__sh_atoi(&i.to_string())` parses a string the renderer itself built
 /// from the number. Everything else (a text value, a computed expression)
 /// keeps the interpreter's own parse.
-fn printf_int_arg(a: &str) -> String {
+fn printf_int_arg(a: &str, i64_fns: &std::collections::BTreeSet<String>) -> String {
     let a = a.trim();
     if let Some(base) = a.strip_suffix(".to_string()") {
-        let base = base.trim();
-        if !base.is_empty()
-            && !base.starts_with(|c: char| c.is_ascii_digit())
-            && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return base.to_string();
+        if is_typed_i64_text(base, i64_fns) {
+            return base.trim().to_string();
         }
     }
     format!("__sh_atoi(&{a})")
+}
+
+/// Is this rendered expression an `i64` VALUE at render time?
+///
+/// Three shapes prove it, and nothing else is accepted:
+///
+///   * a bare identifier — a numeric home (`let n: i64 = …`), the shape the
+///     first version of this rule knew;
+///   * `(3i64)` / `(-5i64)` — an integer literal carrying the `i64` suffix,
+///     which is what the arith renderer emits for a constant;
+///   * `f(…)` where THIS program declares `f` with `-> i64`
+///     ([`i64_declared_fns`]), i.e. `__sh_add(3i64, 1)`.
+///
+/// Anything else keeps `__sh_atoi`: a store read is TEXT (`__sh_v_s("n")`),
+/// and a text home has to be parsed the way bash does.
+fn is_typed_i64_text(b: &str, i64_fns: &std::collections::BTreeSet<String>) -> bool {
+    let b = b.trim();
+    if b.is_empty() {
+        return false;
+    }
+    // a bare identifier: a numeric home renders as the identifier itself
+    if b.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return true;
+    }
+    // `(3i64)`: the suffix IS the type — and a parenthesised CALL keeps the
+    // rule of the call inside it (`(__sh_v_len("a"))` is still an i64), so
+    // recurse on one layer of parens.
+    if let Some(inner) = b.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        let inner = inner.trim();
+        // `(3i64)` — the suffix IS the type
+        let digits = inner.strip_prefix('-').unwrap_or(inner);
+        if let Some(num) = digits.strip_suffix("i64") {
+            if !num.is_empty() && num.bytes().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+        // `(__sh_v_len("a"))` — a parenthesised expression keeps the rule of
+        // what it wraps (a typed literal, a call, another paren)
+        return is_typed_i64_text(inner, i64_fns);
+    }
+    // `f(…)` with a declared `-> i64` return (the whole expression: a call
+    // with anything appended would not end in `)` after its own close)
+    if b.ends_with(')') {
+        if let Some(open) = b.find('(') {
+            let name = b[..open].trim();
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && i64_fns.contains(name)
+                && scan_matching(b, open) == Some(b.len() - 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The `format!` call for a literal format whose arguments are not all
@@ -3748,7 +3846,11 @@ fn printf_int_arg(a: &str) -> String {
 /// The whole-call fold in [`exact_printf_text`] is only the case where every
 /// slot folds; this one is what makes a single literal argument stop paying
 /// for a `__sh_printf_conv` call.
-fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
+fn printf_format_call(
+    plan: &PrintfPlan,
+    args: &[String],
+    i64_fns: &std::collections::BTreeSet<String>,
+) -> Option<String> {
     let passes = printf_passes(plan, args.len());
     let mut fmt_src = String::new();
     let mut exprs: Vec<String> = Vec::new();
@@ -3800,7 +3902,7 @@ fn printf_format_call(plan: &PrintfPlan, args: &[String]) -> Option<String> {
                         None => {
                             fmt_src.push_str("{}");
                             exprs.push(match args.get(ai) {
-                                Some(a) => printf_int_arg(a),
+                                Some(a) => printf_int_arg(a, i64_fns),
                                 None => "0".to_string(),
                             });
                         }
@@ -28161,67 +28263,139 @@ mod tests {
         assert_eq!(Render::unwrap_cond("x > 1"), "x > 1");
     }
 
+    /// `%d` over a value that is ALREADY `i64` at render time: the integer
+    /// goes to `format!` directly instead of being formatted to decimal text
+    /// and parsed back through `__sh_atoi`. The program's own `-> i64`
+    /// declarations are the proof; a TEXT source (a store read) keeps the
+    /// parse, because there the parse IS bash's conversion.
+    #[test]
+    fn printf_int_slot_skips_atoi_for_rendered_i64_values() {
+        // a numeric home — the original rule
+        let out =
+            render("n=0\nwhile [ \"$n\" -lt 2 ]; do n=$((n + 1)); done\nprintf 'n=%d\\n' \"$n\"\n");
+        assert!(!out.contains("__sh_atoi("), "{out}");
+        // a constant the arith renderer typed with the `i64` suffix
+        let out = render("a=(x y z)\nprintf 'n=%d\\n' \"${#a[@]}\"\n");
+        assert!(!out.contains("__sh_atoi("), "{out}");
+        assert!(out.contains("(3i64)"), "the length is not a typed literal:\n{out}");
+        // an arith CALL this program declares `-> i64`
+        let out = render("a=(x y z)\nprintf 'sum=%d\\n' \"$(( ${#a[@]} + 1 ))\"\n");
+        assert!(!out.contains("__sh_atoi("), "{out}");
+        assert!(out.contains("__sh_add(3i64, 1)"), "{out}");
+        // a TEXT source keeps the interpreter's own parse (`printf -v` poisons
+        // the name, so it stays a store key and reads as text)
+        let out = render("printf -v acc '%d' 6\nprintf 'acc=%d\\n' \"$acc\"\n");
+        assert!(out.contains("__sh_atoi("), "a text source lost its parse:\n{out}");
+    }
+
+    /// The three shapes that prove an `i64` at render time, and the shapes
+    /// that must NOT be accepted (a store read is text, a `String`-returning
+    /// helper is text, and a bare decimal is the text of a number).
+    #[test]
+    fn only_typed_i64_shapes_skip_the_parse() {
+        let fns: std::collections::BTreeSet<String> = [
+            "__sh_add".to_string(),
+            "__sh_mul".to_string(),
+            "__sh_v_len".to_string(),
+        ]
+            .into_iter()
+            .collect();
+        assert!(is_typed_i64_text("n", &fns), "a numeric home");
+        assert!(is_typed_i64_text("(3i64)", &fns), "a suffixed literal");
+        assert!(is_typed_i64_text("(-5i64)", &fns), "a negative suffixed literal");
+        assert!(is_typed_i64_text("__sh_add(3i64, 1)", &fns), "an i64 call");
+        assert!(
+            is_typed_i64_text("(__sh_add(3i64, 1))", &fns),
+            "a parenthesised i64 call"
+        );
+        assert!(is_typed_i64_text("((3i64))", &fns), "nested parens");
+        assert!(!is_typed_i64_text("(__sh_v_s(\"n\"))", &fns), "a parenthesised store read");
+        assert!(!is_typed_i64_text("__sh_cat(&[\"a\"])", &fns), "a String helper");
+        assert!(!is_typed_i64_text("__sh_v_s(\"n\")", &fns), "a store read");
+        assert!(!is_typed_i64_text("3", &fns), "bare decimal text");
+        assert!(!is_typed_i64_text("(3i32)", &fns), "a different width");
+        // the scan reads the declaration, so a `String` helper never enters
+        assert!(
+            is_typed_i64_text("(__sh_v_len(\"a\"))", &fns),
+            "the array length is a parenthesised i64 call"
+        );
+        let decls = i64_declared_fns(
+            "fn __sh_add(a: i64, b: i64) -> i64 { a + b }\n\
+             fn __sh_cat(w: &[&str]) -> String { String::new() }\n",
+        );
+        assert!(decls.contains("__sh_add"), "{decls:?}");
+        assert!(!decls.contains("__sh_cat"), "{decls:?}");
+    }
+
+    /// `literal_printf_replacement` with NO `-> i64` declarations in scope:
+    /// the text-level tests below exercise the shape rules, not the
+    /// program-wide type scan (that has its own test, and the fixtures prove
+    /// it end to end).
+    fn lpr(inner: &str) -> Option<String> {
+        super::literal_printf_replacement(inner, &std::collections::BTreeSet::new())
+    }
+
     #[test]
     fn printf_literal_specialization_is_conservative() {
         // text / `%%` / `%s` decompose exactly
         assert_eq!(
-            literal_printf_replacement("\"name=%s\", &[vec![\"a\".into()]]").as_deref(),
+            lpr("\"name=%s\", &[vec![\"a\".into()]]").as_deref(),
             Some("format!(\"name={}\", vec![\"a\".into()])")
         );
         // a literal brace is not a format specifier
         assert_eq!(
-            literal_printf_replacement("\"a{b}\", &[]").as_deref(),
+            lpr("\"a{b}\", &[]").as_deref(),
             Some("\"a{b}\".to_string()")
         );
         // `%%` is one literal percent, and no-slot text with no args is a
         // single string
         assert_eq!(
-            literal_printf_replacement("\"100%%\", &[]").as_deref(),
+            lpr("\"100%%\", &[]").as_deref(),
             Some("\"100%\".to_string()")
         );
         // `%d` uses the interpreter's own parse, so a run-time argument
         // reads through __sh_atoi and the site still needs no interpreter
         assert_eq!(
-            literal_printf_replacement("\"%d\", &[vec![\"1\".into()]]").as_deref(),
+            lpr("\"%d\", &[vec![\"1\".into()]]").as_deref(),
             Some("format!(\"{}\", __sh_atoi(&vec![\"1\".into()]))")
         );
         // a canonical decimal literal folds the whole call
         assert_eq!(
-            literal_printf_replacement("\"n=%d\", &[\"42\".into()]").as_deref(),
+            lpr("\"n=%d\", &[\"42\".into()]").as_deref(),
             Some("\"n=42\".to_string()")
         );
         // bash parses `%d` base 0: `010` is octal, so it is NOT folded to 10
-        let octal = literal_printf_replacement("\"%d\", &[\"010\".into()]").unwrap();
+        let octal = lpr("\"%d\", &[\"010\".into()]").unwrap();
         assert!(octal.contains("__sh_atoi(&\"010\")"), "{octal}");
         // a format shorter than the arguments is re-applied per group
         assert_eq!(
-            literal_printf_replacement("\"<%s>\", &[\"x\", \"y\", \"z\"]").as_deref(),
+            lpr("\"<%s>\", &[\"x\", \"y\", \"z\"]").as_deref(),
             Some("\"<x><y><z>\".to_string()")
         );
         // a format longer than the arguments pads the last pass (bash: 0/"" )
         assert_eq!(
-            literal_printf_replacement("\"%d/%d\", &[\"7\"]").as_deref(),
+            lpr("\"%d/%d\", &[\"7\"]").as_deref(),
             Some("\"7/0\".to_string()")
         );
         // the empty-argument cases are exact, not refusals
         assert_eq!(
-            literal_printf_replacement("\"%s\", &[]").as_deref(),
+            lpr("\"%s\", &[]").as_deref(),
             Some("\"\".to_string()")
         );
         assert_eq!(
-            literal_printf_replacement("\"%s\", &[\"a\", \"b\"]").as_deref(),
+            lpr("\"%s\", &[\"a\", \"b\"]").as_deref(),
             Some("\"ab\".to_string()")
         );
         // everything else keeps the interpreter
-        assert_eq!(literal_printf_replacement("\"%b\", &[vec![\"x\".into()]]"), None);
-        assert_eq!(literal_printf_replacement("\"%5s\", &[vec![\"x\".into()]]"), None);
+        assert_eq!(lpr("\"%b\", &[vec![\"x\".into()]]"), None);
+        assert_eq!(lpr("\"%5s\", &[vec![\"x\".into()]]"), None);
         // a no-slot format prints once, extra arguments ignored
         assert_eq!(
-            literal_printf_replacement("\"x\", &[\"a\".into()]").as_deref(),
+            lpr("\"x\", &[\"a\".into()]").as_deref(),
             Some("\"x\".to_string()")
         );
         // a computed format is never a literal
-        assert_eq!(literal_printf_replacement("&fmt, &[]"), None);
+        assert_eq!(lpr("&fmt, &[]"), None);
     }
 
     #[test]

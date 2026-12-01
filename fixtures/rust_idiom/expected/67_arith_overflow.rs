@@ -2,6 +2,8 @@ use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
 
+thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
+
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new() }) }; }
 
 
@@ -16,6 +18,34 @@ fn __sh_neg(a: i64) -> i64 { a.wrapping_neg() }
 fn __sh_shl(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)) }
 
 fn __sh_shr(a: i64, b: i64) -> i64 { use std::convert::TryFrom as _; a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)) }
+
+fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
+    // no echo in this program used -e: there is no unescape arm and no
+    // `__sh_echo_esc` dependency, and no argument to pass for one.
+    // a word's `$((â¦))` arith expansion FAILED (an empty positional
+    // makes the expanded text a syntax error) â bash suppresses the
+    // WHOLE simple command, not just the word
+    if __SH_CELLS.arith_word_fail.swap(false, Ordering::SeqCst) { return; }
+    let mut s = String::new();
+    let mut first = true;
+    for w in ws {
+        // `w: &&[W]`: iterate the slice itself (not `.iter()`, which is the
+        // same thing written louder)
+        for x in *w {
+            if !first { s.push(' '); }
+            first = false;
+            s.push_str(x.as_ref());
+        }
+    }
+    let mut used = false;
+    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    if used { return; }
+    if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
+        b.extend_from_slice(s.as_bytes());
+        return;
+    }
+    print!("{s}");
+}
 
 fn __sh_div(a: i64, b: i64) -> i64 {
     if b == 0 { __SH_CELLS.arith_err.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
@@ -155,6 +185,15 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
 }
 
 
+/// Every piece of shell runtime state, behind ONE lock. The fields are
+/// exactly the ones this program uses: an unused field would be dead code.
+struct __ShState {
+    out: Option<Vec<u8>>,
+}
+static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
+    out: None,
+});
+
 /// Every scalar runtime cell this program uses, in ONE static: the
 /// status register (`$?`), the background pid and the arithmetic flags.
 /// They are ATOMICS on purpose: a status read must never take a lock,
@@ -164,15 +203,18 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
 struct __ShCells {
     rc: std::sync::atomic::AtomicI32,
     arith_err: std::sync::atomic::AtomicBool,
+    arith_word_fail: std::sync::atomic::AtomicBool,
 }
 static __SH_CELLS: __ShCells = __ShCells {
     rc: std::sync::atomic::AtomicI32::new(0),
     arith_err: std::sync::atomic::AtomicBool::new(false),
+    arith_word_fail: std::sync::atomic::AtomicBool::new(false),
 };
 fn main() {
     let max: i64 = 9_223_372_036_854_775_807;
     let b: i64 = __sh_add(max, 1);
     println!("add={b}");
+    __sh_print_words::<Word>(&[&[format!("add={b}\n").into()]]);
     let min: i64 = __sh_add(max, 1);
     let nb: i64 = __sh_sub(min, 1);
     println!("sub={nb}");

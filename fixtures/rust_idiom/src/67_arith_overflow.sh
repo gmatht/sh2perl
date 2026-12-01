@@ -17,6 +17,11 @@
 max=9223372036854775807
 b=$((max + 1))
 echo "add=$b"
+# `%d` of a value that ALREADY wrapped: the direct form hands the wrapped i64
+# to `format!`, the pre-slice form formatted it to decimal text and parsed it
+# back through `__sh_atoi`. Both print bash's number — this line is the
+# overflow proof for the `%d` slot.
+printf 'add=%d\n' "$b"
 # The minimum is reached from `max` by a wrapping add: the POSITIVE literal
 # 9223372036854775808 does not fit an i64, and a large literal inside the
 # `$(( ))` would mark the name "bigint" in the emitter, which is a separate

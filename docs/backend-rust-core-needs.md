@@ -574,6 +574,42 @@ with the reason per name.
   `[6]\n[7]`, the width as a value); with the star fold it emits neither.
   Corpus totals did not move: `pfn` 3, `pfc` 4, `pfv` 11, `tos` 177,
   `ltos` 6.
+- **A `%d` slot does not round-trip through text.** `printf 'n=%d\n' "$n"`
+  with `n` an integer ALREADY known as an `i64` at render time used to emit
+  `format!("n={}\n", __sh_atoi(&n.to_string()))`: format the integer to
+  decimal text, then parse the text back to the same integer. `format!("{}", i)`
+  IS bash's `%d` of that integer, so `printf_int_arg` now strips the
+  `.to_string()` when the slot's text is *typed at render time* — one of three
+  shapes: a numeric home (a bare identifier, the pre-existing rule), a
+  suffixed literal (`(3i64)`, `(-5i64)`), or a call **this program itself
+  declares** `-> i64` (`__sh_add(3i64, 1)`), each also accepted inside
+  parentheses (`(__sh_v_len("a"))`, `${#a[@]}`). The justification is the
+  emitted program's own type declaration, not a helper allowlist:
+  `i64_declared_fns` scans the text once per program and a `-> i64` immediately
+  after the matched parameter list is what admits a call (a closure returning a
+  `String` is not admitted). Everything else keeps the parse, because there the
+  parse IS bash's conversion rather than a round trip: a store read
+  (`__sh_v_s("n")` — a value the promotion slice cannot own is text), the
+  arith-error wrapper (`$((0 - 5))` in text position yields `String::new()` on
+  an arith error, so the argument is text by construction), a `printf -v` store
+  key, and the interpreter's own `%d` arm. Ten call sites over eight fixtures
+  remain, each named with its reason in `ATOI_FIXTURES`.
+  Measured: `71_idiom_census` **2 -> 0** `__sh_atoi` calls and 193 -> 187
+  emitted lines (it now emits `format!("n={} first={}\n", (3i64), arr[0])` and
+  `format!("sum={} last={}\n", __sh_add(3i64, 1), arr[2])`); corpus total
+  **11 -> 9** (`ato` column, `ATOI_TOTAL`); `tos` **177 -> 175** (exactly the
+  two `.to_string()` sites the strip removed in `71_idiom_census`), `ltos` 6,
+  `.clone()` 28, `#[allow]` 0, and every fixture still matches bash in debug
+  and release.
+  `67_arith_overflow` gained `printf 'add=%d\n' "$b"` over a value that has
+  already WRAPPED, which is the overflow proof for this slot: the direct
+  `format!` of the wrapped `i64` prints bash's number, and the pre-slice form
+  parsed the decimal text of that same wrapped integer, so the bytes agree
+  either way. The parenthesised form is pinned by
+  `only_typed_i64_shapes_skip_the_parse` rather than by a fixture: a new
+  program adds a whole set of helper bodies to the corpus census (three
+  `.to_string()`s in the store/array helpers alone), and the frozen counter
+  `tos` 177 is worth more here than a second fixture.
 - **The interpreter learned `*` instead of being bypassed.** A run-time width
   is exactly the shape that must stay interpreted, so `__sh_printf` now reads
   `*`/`.*` geometry from its argument list (negative width = left justify on

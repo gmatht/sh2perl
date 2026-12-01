@@ -4,14 +4,6 @@ thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
 
-fn __sh_atoi(s: &str) -> i64 {
-    let t = s.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i64::from_str_radix(h, 16).unwrap_or(0);
-    }
-    t.parse::<i64>().unwrap_or(0)
-}
-
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
@@ -190,6 +182,6 @@ fn main() {
         __sh_print_words(&[&["other\n"]]);
     }
     let arr = ["one", "two", "three"];
-    __sh_print_words::<Word>(&[&[format!("n={} first={}\n", __sh_atoi(&(3i64).to_string()), arr[0]).into()]]);
-    __sh_print_words::<Word>(&[&[format!("sum={} last={}\n", __sh_atoi(&__sh_add(3i64, 1).to_string()), arr[2]).into()]]);
+    __sh_print_words::<Word>(&[&[format!("n={} first={}\n", (3i64), arr[0]).into()]]);
+    __sh_print_words::<Word>(&[&[format!("sum={} last={}\n", __sh_add(3i64, 1), arr[2]).into()]]);
 }
