@@ -1672,6 +1672,9 @@ pub fn drive(opts: Run) -> i32 {
             return 1;
         }
         if regress {
+            if !keep {
+                let _ = std::fs::remove_dir_all(scratch_root());
+            }
             return 0;
         }
     }
@@ -1695,6 +1698,9 @@ pub fn drive(opts: Run) -> i32 {
                 println!("--- minimised program (still fails) ---\n{small}");
             }
             return 1;
+        }
+        if !keep {
+            let _ = std::fs::remove_dir_all(scratch_root());
         }
         return 0;
     }
@@ -1805,6 +1811,15 @@ pub fn drive(opts: Run) -> i32 {
     }
     if total.failed() > 0 {
         return 1;
+    }
+    // A CLEAN run takes its scratch with it. Each case directory is already
+    // removed as it matches, but the per-PID root survives — 350 MB of a fresh
+    // `cargo` target per run, and 151 runs accumulated to 30 GB on a 32 GB
+    // `$TMPDIR`, where the next `write main.rs` failed with `StorageFull` and
+    // killed the gate with a panic. A FAILING run keeps its root (that is where
+    // the reproducer lives), and `--keep` still keeps every directory.
+    if !keep {
+        let _ = std::fs::remove_dir_all(scratch_root());
     }
     0
 }
