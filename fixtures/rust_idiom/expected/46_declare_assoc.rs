@@ -142,7 +142,7 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
 }
 
 fn main() {
-    { let __words: Vec<Word> = __sh_cat(&[vec!["[a]=v".into()], vec!["[b]=w".into()]] as &[Vec<Word>]); __sh_vw_m("map", |v| { let mut __m = v.borrow_mut(); __m.clear(); for __w in __words { if let Some(rest) = __w.strip_prefix('[') { if let Some(eq) = rest.find(']') { let __k = rest[..eq].to_string(); let __v = rest[eq + 2..].to_string(); __m.insert(__k, __v); } } } }); }
+    { let __words: Vec<Word> = vec!["[a]=v".into(), "[b]=w".into()]; __sh_vw_m("map", |v| { let mut __m = v.borrow_mut(); __m.clear(); for __w in __words { if let Some(rest) = __w.strip_prefix('[') { if let Some(eq) = rest.find(']') { let __k = rest[..eq].to_string(); let __v = rest[eq + 2..].to_string(); __m.insert(__k, __v); } } } }); }
     println!("{} {}", __sh_v_m_get("map", "a"), __sh_v_m_get("map", "b"));
     __sh_v_m_set("map", "a", "V");
     println!("{}", __sh_v_m_get("map", "a"));

@@ -582,7 +582,7 @@ const WBV_MIN: usize = 269;
 // `p0: String` only because a copy into a formatted local counted as a
 // hand-over. Those three now emit `p0: &str` and pass the literal bare, and
 // the table above names every remaining site with its reason.
-const LIT_TOS_MAX: usize = 6;
+const LIT_TOS_MAX: usize = 4;
 // 7 -> 8 when `66_store_forms` landed: its one element write into a WORD array
 // built `"B".to_string()` only for `.into()` to wrap it as `Word::Owned`.
 // 14 -> 9 for the `&'static str` word-vector slice: that element write now hands
@@ -789,7 +789,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 // the round trip (`format!` takes the `i64` directly). Nothing else moved —
 // every other fixture's own `tos` is unchanged, and the new `printf` line in
 // `67_arith_overflow` adds none.
-const TOS_MAX: usize = 175;
+const TOS_MAX: usize = 173;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -1157,6 +1157,24 @@ const STORE_RESIDENT_FIXTURES: &[(&str, &str)] = &[
     ("64_promote_dynamic_scope", "a callee sees the caller's frame"),
     ("73_promote_local_poison", "printf -v writes `acc` by word"),
 ];
+
+/// OWNED word-vector groups in emitted text: `&[vec![…]]` — a word list built
+/// out of per-element `Vec`s where a borrowed `&[&[…]]` group says the same
+/// thing. This is the other half of [`WBV_MIN`] (`wvb`, the BORROWED groups),
+/// measured rather than described: every element of a group whose words are
+/// all literal at render time is a `&'static str`, so the group is `&[&[…]]`
+/// and the owned spelling is a defect. Pinned at ZERO, per fixture, by name.
+///
+/// The one shape that used to escape is gone: `__sh_cat(&[vec![..], vec![..]]
+/// as &[Vec<Word>])` carried a type ASCRIPTION between the list and the call's
+/// `)`, which blocked the flatten pass — `46_declare_assoc` rendered it, and
+/// the fold now swallows the cast because the call it unifies is exactly what
+/// the fold removes.
+const WVO_MAX: usize = 0;
+
+/// Fixtures allowed a non-zero owned-group count, with the reason the group
+/// cannot borrow. Empty: no emitted word vector needs per-element `Vec`s.
+const WVO_FIXTURES: &[(&str, usize, &str)] = &[];
 
 /// THE PROMOTION COUNTER, pinned exactly: how many shell names became a real
 /// Rust binding (`let`/`let mut`, or a `for … in` binding) instead of a store
@@ -1614,6 +1632,11 @@ const ARITH_PLAIN_TOTAL: usize = 2;
 /// (`04_function`, `12_local_fn`, `59_nested_arg_clone`) left this table when
 /// the parameter verdict stopped treating a copy into a formatted local as a
 /// hand-over: those calls now pass their literal unallocated.
+// `72_promote_local_fn` and `73_promote_local_poison` LEFT this list when the
+// integer seed started binding the literal it already is: `local step=1` read
+// as a number (`step.trim().parse::<i64>()`) is now `let step = "1";`, so their
+// count is 0 and their entries would have pinned a defect that no longer
+// exists.
 const LITERAL_TO_STRING_FIXTURES: &[(&str, usize, &str)] = &[
     (
         "23_promote_split",
@@ -1634,16 +1657,6 @@ const LITERAL_TO_STRING_FIXTURES: &[(&str, usize, &str)] = &[
         "46_declare_assoc",
         1,
         "an associative-array KEY: the map is `HashMap<String, _>`, which owns its keys",
-    ),
-    (
-        "72_promote_local_fn",
-        1,
-        "`local step=1` is read as a WORD inside an arithmetic operand (`step.trim().parse::<i64>()`), so the binding is the shell string and the const verdict keeps it owned until numeric inference types it `i64`",
-    ),
-    (
-        "73_promote_local_poison",
-        1,
-        "same numeric-word binding as 72_promote_local_fn",
     ),
 ];
 
@@ -2638,6 +2651,8 @@ fn main() {
     let mut max_static_decls = 0usize;
     // the numeric round-trip census: `__sh_atoi` CALL sites over the corpus
     let mut atoi_total = 0usize;
+    // borrowed vs owned word-vector groups over the corpus
+    let mut wvo_total = 0usize;
     let mut max_vstore = 0usize;
     let mut max_per_var = 0usize;
     for f in &files {
@@ -2892,6 +2907,30 @@ fn main() {
                     failures += 1;
                 }
             }
+        }
+        // BORROWED vs OWNED word vectors, asserted from emitted TEXT per
+        // fixture: a group whose words are all literal at render time is
+        // `&[&["…"]]` (borrowed); an `&[vec![…]]` group means an element was
+        // built as its own `Vec` for no reason. The count is pinned per
+        // fixture and the unlisted default is zero, so a new owned group fails
+        // by name.
+        let wvo = code.matches("&[vec![").count();
+        wvo_total += wvo;
+        match WVO_FIXTURES.iter().find(|(f, _, _)| *f == name) {
+            Some((_, want, _)) if wvo == *want => {}
+            Some((_, want, why)) => {
+                println!(
+                    "{name:<20} WORD-VEC-OWNED-PIN: {wvo} owned group(s), pinned {want} ({why}) — the borrow verdict moved"
+                );
+                failures += 1;
+            }
+            None if wvo > 0 => {
+                println!(
+                    "{name:<20} WORD-VEC-OWNED: {wvo} `&[vec![…]]` word-vector group(s) — every literal word is `&'static str`, so the group must be `&[&[…]]`"
+                );
+                failures += 1;
+            }
+            None => {}
         }
         // THE PROMOTION COUNTER, per fixture: how many shell names became a
         // real Rust binding out of the store. The exact count is pinned, so a
@@ -3406,6 +3445,7 @@ fn main() {
         ),
         ("ato  __sh_atoi call sites", ATOI_TOTAL, atoi_total, "<="),
         ("let  promoted to `let` bindings", PROMOTED_TOTAL, total.promoted, ">="),
+        ("wvo  owned word-vector groups", WVO_MAX, wvo_total, "<="),
         ("st   statics per program", STATICS_MAX, max_static_decls, "<="),
         ("st   static declarations", STATICS_TOTAL, total.static_decls, "<="),
         ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<="),

@@ -267,16 +267,40 @@ the borrow (`let who = p0;`), and the caller passes its literal unallocated:
 (`"hi $who"`) copies characters into a new string and is therefore a read, not
 a hand-over; a lone `$x` in a retaining position is the hand-over.
 
-Each of the **6** remaining literal `.to_string()` sites (`ltos`) is one of
+Each of the **4** remaining literal `.to_string()` sites (`ltos`) is one of
 these, pinned per fixture by `LITERAL_TO_STRING_FIXTURES` in `rust_fixtures` so
 a new site fails the run by name:
 
 | fixture | why the word must be owned |
 |---|---|
-| `23_promote_split`, `28_promote_safe` | the promoted binding is REASSIGNED after the literal write |
-| `44_declare_export` | a `${x-default}` default is built inside a block over a temporary (`let __t = …; let __v: &str = __t.as_ref();`); the value has to be owned to outlive the block |
+| `23_promote_split`, `28_promote_safe` | the promoted binding is REASSIGNED after the literal write, so a `&'static str` cannot hold it |
+| `44_declare_export` | a `${x-default}` default is built inside a block over a TEMPORARY (`let __t = __sh_v_s("ex"); let __v: &str = __t.as_ref();`): the store read owns the `String`, so the non-empty arm must too — borrowing it is `E0597` (`__t` does not live long enough), measured |
 | `46_declare_assoc` | an associative-array KEY: `HashMap<String, _>` owns its keys |
-| `72_promote_local_fn`, `73_promote_local_poison` | `local step=1` is read as a WORD inside an arithmetic operand (`step.trim().parse::<i64>()`), so the binding is the shell string rather than an `i64` |
+
+WORD VECTORS BUILT FROM LITERALS BORROW (`&[&["done"]]`, never
+`&[vec!["done".to_string()]]`). The element is `Word = Cow<'static, str>`, so a
+render-time literal is a `&'static str` inside a borrowed group; only a word
+that is text at run time (a store read, a variable, a substitution result, a
+dynamic word list) is owned. The BORROW-vs-OWNED decision is one pass,
+`cat_peephole`, plus the seeded-local rule in the `IrStmt::Declare` arm — and
+the census measures both halves: `wvb` (`WBV_MIN`) counts borrowed groups,
+`wvo` (`WVO_MAX`, per fixture via `WVO_FIXTURES`) counts owned ones and is
+pinned at ZERO. Measured: `46_declare_assoc` emitted
+`__sh_cat(&[vec!["[a]=v".into()], vec!["[b]=w".into()]] as &[Vec<Word>])` — the
+type ascription between the list and the call's `)` blocked the flatten — and
+now emits one flattened `vec!["[a]=v".into(), "[b]=w".into()]` with no
+`__sh_cat` and no per-element `Vec`: `wvo` 1 -> 0. The remaining owned sites are
+inherent and named: a store `String` (`__sh_v_s`), a `Word::Owned` element built
+from a number's decimal text, and an assoc-array key (`HashMap` owns keys).
+
+The second borrow this slice takes is the SEED: a single-write local seeded by a
+literal binds the `&'static str` it already is, so `local step=1` read as a
+number is `let step = "1";` instead of `let step = "1".to_string();`
+(`72_promote_local_fn`, `73_promote_local_poison`) — `tos` 175 -> 173, `ltos`
+6 -> 4. The decision lives in the `IrStmt::Declare` arm (`literal_init_text` +
+`string_literal_word`), and it updates the READ verdict (`borrowable_vars`) in
+the same step so the binding and its reads cannot disagree; a name written again
+or seeded by anything computed keeps the owned path.
 
 One of those reasons is not fundamental and is the next reduction: type a
 numeric-word binding that is only read in arithmetic as `i64`. That removes the
