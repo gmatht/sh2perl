@@ -57,6 +57,8 @@ pub mod java_backend;
 pub mod mir_simple;
 pub mod python_backend;
 pub mod rust_backend;
+/// The emitted Rust runtime as real, unit-tested items (see the module doc).
+pub mod sh_rt;
 pub mod sh_backend;
 pub mod glsl_backend;
 pub mod vulkan_backend;

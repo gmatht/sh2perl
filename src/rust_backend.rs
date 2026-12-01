@@ -28599,6 +28599,40 @@ mod tests {
         assert!(!decls.contains("__sh_cat"), "{decls:?}");
     }
 
+    /// ONE SOURCE OF TRUTH for the helpers that are pure functions: the
+    /// renderer still holds the text (a generated program must be a single
+    /// self-contained file), `sh_rt` holds a compiled, unit-tested item, and
+    /// this asserts the two are BYTE-IDENTICAL. Editing one without the other
+    /// fails here instead of quietly changing every generated program.
+    #[test]
+    fn sh_rt_module_matches_emitted_helpers() {
+        // (helper-table key, emitted name suffix): the `__sh_i64` helper is
+        // the `num_i64` entry, so the two are not always the same string.
+        for (key, name) in [
+            ("add", "add"),
+            ("sub", "sub"),
+            ("mul", "mul"),
+            ("neg", "neg"),
+            ("shl", "shl"),
+            ("shr", "shr"),
+            ("pow", "pow"),
+            ("num_i64", "i64"),
+            ("atoi", "atoi"),
+            ("atou", "atou"),
+            ("atof", "atof"),
+            ("len", "len"),
+            ("basename", "basename"),
+        ] {
+            let module = crate::sh_rt::emitted_text(name)
+                .unwrap_or_else(|| panic!("`__sh_{name}` is not in src/sh_rt.rs"));
+            assert_eq!(
+                module,
+                super::helper_source(key),
+                "src/sh_rt.rs and helper_source disagree on `{key}`"
+            );
+        }
+    }
+
     /// `literal_printf_replacement` with NO `-> i64` declarations in scope:
     /// the text-level tests below exercise the shape rules, not the
     /// program-wide type scan (that has its own test, and the fixtures prove

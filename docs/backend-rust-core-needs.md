@@ -609,6 +609,28 @@ with the reason per name.
   `[6]\n[7]`, the width as a value); with the star fold it emits neither.
   Corpus totals did not move: `pfn` 3, `pfc` 4, `pfv` 11, `tos` 177,
   `ltos` 6.
+- **The runtime is a REAL module in the crate, not only string literals.**
+  Every generated program still carries the `__sh_*` helpers it needs (that is
+  what makes it one self-contained file, and it is not going away), but those
+  helpers used to exist ONLY as string literals inside `helper_source`, so the
+  compiler never saw them and the only way to test one was to render a shell
+  program, write a Rust file and run it. `src/sh_rt.rs` is now the other side:
+  the pure helpers (arithmetic `add`/`sub`/`mul`/`neg`/`shl`/`shr`/`pow`, the
+  numeric reads `atoi`/`atou`/`atof`/`i64`, and `len`/`basename`) are ordinary
+  `pub fn` items, so the crate TYPE-CHECKS them on every `cargo build` and
+  `cargo test` exercises their bash semantics directly (wrapping on overflow in
+  a debug build, `2^64` masking to 1 on `<<`, a negative exponent being 1, a
+  signed `-0x10` NOT being bash's hex shape, unsigned reads keeping the top
+  bit, `${#s}` counting characters). The two copies cannot drift:
+  `sh_rt::emitted_text` hands the renderer's own bytes back out of the module
+  and `sh_rt_module_matches_emitted_helpers` asserts they are byte-identical,
+  so editing one without the other fails a test instead of silently changing
+  every generated program. Emitted output is untouched by this seam — the
+  expected files did not change. The state-touching helpers
+  (`__sh_print_words`, the store, `__sh_printf`, the pipeline runners) read the
+  per-program globals (`__SH_STATE`, `__SH_VARS`, `__SH_CELLS`), which are
+  emitted and pruned per program; they follow the same seam once that state is
+  a module value rather than program-level statics.
 - **ONE store, and the redirect sink lives in it.** The variable store
   (`__SH_VARS`: a thread-local `RefCell<__ShStore>` holding
   `BTreeMap<String, __ShVar>` plus the refusal state) was already the single
