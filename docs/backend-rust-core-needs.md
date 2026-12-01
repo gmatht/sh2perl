@@ -167,6 +167,17 @@ when all of these hold:
   `RANDOM`, `LINENO`, `PIPESTATUS`, `OPTARG`, `OPTIND`, `IFS`, `FUNCNAME`,
   `BASH_*`, and the positionals `$0…`/`$@`/`$*`/`$#`/`$?` (`is_special_var`).
 
+The slice is measured, not described: the census column `let` counts the names
+that became a binding, pinned as a corpus total (`PROMOTED_TOTAL`, 88 over 39
+programs) and per fixture (`PROMOTED_FIXTURES`), with a program that has no row
+required to promote ZERO — so a listed program whose count moves fails by name
+(`PROMOTION-PIN`) and an unlisted one that starts promoting fails by name too
+(`PROMOTION-WIDENED`). `PROMOTION_EXPECT` keeps the name-level half, and the
+store's own footprint is pinned from the other side (`STORE_DECLS_TOTAL` 40,
+`STORE_KEYS_TOTAL` 96, `STORE_FREE_FIXTURES`, `STORE_RESIDENT_FIXTURES`).
+`docs/backend-rust-promotion.md` §"The promotion counter" carries the table and
+the reverted-probe transcript.
+
 The shared `Use::risky` bit is deliberately not consulted — it models a
 renderer that lowers an argument through a *capturing* file-scope helper, and
 this renderer splices every read inline. `Use::pin` is the half that applies.

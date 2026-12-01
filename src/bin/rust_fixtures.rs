@@ -1158,6 +1158,66 @@ const STORE_RESIDENT_FIXTURES: &[(&str, &str)] = &[
     ("73_promote_local_poison", "printf -v writes `acc` by word"),
 ];
 
+/// THE PROMOTION COUNTER, pinned exactly: how many shell names became a real
+/// Rust binding (`let`/`let mut`, or a `for … in` binding) instead of a store
+/// entry, summed over the corpus — the number this slice exists to raise.
+/// Measured composition: 88 names over 39 programs, from `67_arith_overflow`
+/// (10, its arithmetic homes) down to the single-name programs. It is a
+/// MINIMUM (`>=`) because losing a promoted name is the regression; the
+/// harness still demands pin == measured, so the direction documents intent
+/// and never buys slack. A widening that touches a listed program moves this
+/// total AND that program's own row.
+const PROMOTED_TOTAL: usize = 88;
+
+/// The promotion counter per fixture, at its measured value. Every program
+/// listed promotes exactly this many names; every program NOT listed promotes
+/// none — so a name that starts promoting in a poison fixture (`29`, `30`,
+/// `31`, `32`, `33`, `55`, `64`, `73`, `77`, `78`) fails THERE by name instead
+/// of hiding inside the corpus total. The `let` column of the census is this
+/// number, and `PROMOTION_EXPECT` names the individual boundary names the
+/// counts are made of (from both sides: promoted, and refused-with-reason).
+const PROMOTED_FIXTURES: &[(&str, usize)] = &[
+    ("01_assign", 2),
+    ("02_regex", 1),
+    ("03_capture", 1),
+    ("04_function", 1),
+    ("05_array", 1),
+    ("06_arith_i64", 3),
+    ("08_bigint", 1),
+    ("09_regex_group", 1),
+    ("10_regex_alt", 1),
+    ("11_promote", 3),
+    ("12_local_fn", 2),
+    ("14_capture_pin", 1),
+    ("16_while_loop", 1),
+    ("17_overflow", 6),
+    ("19_printf_literal", 1),
+    ("20_printf_dynamic", 1),
+    ("21_pipeline_interleave", 1),
+    ("23_promote_split", 2),
+    ("24_arith_incr_wrap", 3),
+    ("25_numeric_home", 4),
+    ("26_local_array_index", 2),
+    ("28_promote_safe", 2),
+    ("35_printf_computed_fields", 1),
+    ("36_printf_fields", 2),
+    ("37_arith_wrap", 9),
+    ("38_arith_oor", 1),
+    ("39_printf_field_dynamic", 3),
+    ("41_capture_store_isolation", 3),
+    ("43_pipeline_store_forms", 1),
+    ("59_nested_arg_clone", 2),
+    ("60_dead_store_overwrite", 1),
+    ("63_promote_shapes", 5),
+    ("67_arith_overflow", 10),
+    ("69_unwrap_arms", 1),
+    ("72_promote_local_fn", 2),
+    ("73_promote_local_poison", 1),
+    ("74_param_str", 3),
+    ("76_printf_interp_arg", 1),
+    ("77_promote_poison_list", 1),
+];
+
 /// Per-variable statics (`thread_local! { static __SHV_<name> }`) in one
 /// program: the exact shape the one store replaced. Must be ZERO — a single
 /// `declare`d name that keeps its own static puts this above the pin.
@@ -2833,6 +2893,31 @@ fn main() {
                 }
             }
         }
+        // THE PROMOTION COUNTER, per fixture: how many shell names became a
+        // real Rust binding out of the store. The exact count is pinned, so a
+        // widening OR a narrowing that touches a listed program fails by name,
+        // and an unlisted program that starts promoting fails by name too — the
+        // boundary cannot move without a decision recorded in
+        // `PROMOTED_FIXTURES`, and the failing line prints the names that did
+        // it.
+        match PROMOTED_FIXTURES.iter().find(|(f, _)| *f == name) {
+            Some((_, want)) if c.promoted == *want => {}
+            Some((_, want)) => {
+                println!(
+                    "{name:<20} PROMOTION-PIN: {} shell name(s) became a `let`, pinned {want} — the safe slice moved (now {promoted:?})",
+                    c.promoted
+                );
+                failures += 1;
+            }
+            None if c.promoted > 0 => {
+                println!(
+                    "{name:<20} PROMOTION-WIDENED: {} shell name(s) became a `let` in a program with no pin (now {promoted:?}) — the slice boundary moved without a `PROMOTED_FIXTURES` entry",
+                    c.promoted
+                );
+                failures += 1;
+            }
+            None => {}
+        }
         // NUMERIC ROUND TRIPS: a value the emitter already holds as an i64
         // must not be formatted into a String and parsed back, and a length
         // used as a shell integer must go through `__sh_i64` rather than a
@@ -3320,6 +3405,7 @@ fn main() {
             "<=",
         ),
         ("ato  __sh_atoi call sites", ATOI_TOTAL, atoi_total, "<="),
+        ("let  promoted to `let` bindings", PROMOTED_TOTAL, total.promoted, ">="),
         ("st   statics per program", STATICS_MAX, max_static_decls, "<="),
         ("st   static declarations", STATICS_TOTAL, total.static_decls, "<="),
         ("vst  variable-store statics", VSTORE_MAX, max_vstore, "<="),
