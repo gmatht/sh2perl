@@ -1,9 +1,9 @@
 use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
-thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
-thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
+
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }); }
 
 
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
@@ -26,7 +26,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     }
     s.push('\n');
     let mut used = false;
-    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
     if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
@@ -42,7 +42,7 @@ fn __sh_puts(s: &str) {
     // runtime-free program emits a bare print! instead and never calls
     // this.)
     let mut used = false;
-    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
     if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
@@ -68,7 +68,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>, line: u32) -> i32 {
             input = Some(d);
         }
     }
-    let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+    let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some() || __SH_VARS.with(|v| v.borrow().outfile.borrow().is_some());
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
     if !want_out {
@@ -101,7 +101,7 @@ fn __sh_spawn(cmd: &str, input: Option<&[u8]>, line: u32) -> i32 {
     let rc = ch.wait().map_or(1, __sh_status);
     if !out.is_empty() {
         let mut used = false;
-        __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
+        __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
         if !used {
             if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
                 b.extend_from_slice(&out);
@@ -281,6 +281,7 @@ impl __ShVar {
 /// reports for a failed assignment (`x=1` on a readonly name).
 #[derive(Clone)]
 struct __ShStore {
+    outfile: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>>,
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,
     /// set by a REFUSED ASSIGNMENT: bash answers one by unwinding every
@@ -540,7 +541,7 @@ fn main() {
     let mut __sh_pbuf1: Vec<u8> = Vec::new();
     {
 let __sh_vsnap3 = __sh_v_fork();
-    let __sh_oldout2 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __sh_oldout2 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     'unwind: {
@@ -550,7 +551,7 @@ let __sh_vsnap3 = __sh_v_fork();
     }
     __sh_pbuf1 = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout2);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __sh_oldout2);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
 __sh_v_restore(__sh_vsnap3);
 }

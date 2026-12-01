@@ -4109,6 +4109,77 @@ fn printf_format_call(
 ///     atomics, not mutexes: they are read from paths that must not lock
 ///     (an arithmetic helper flagging an error mid-expression) and a lock
 ///     there would be a re-entrancy trap, not a tidy-up.
+/// ONE store for one shell's state: the redirect SINK is not separate state
+/// from the variables — it is the same execution's fd 1 — so a program that
+/// carries `__ShStore` puts the sink INSIDE it and loses a static.
+///
+/// This is the ONE decision point for that question, and it is text-level for
+/// the same reason the other merges are: the store is emitted only when some
+/// statement needs it, which is known only once every body has rendered.
+///
+/// The other direction is deliberate: a program with NO store keeps the plain
+/// `__SH_OUTFILE_TL` thread-local, because there is nothing to merge into and
+/// manufacturing a `__ShStore` around one field would reintroduce exactly the
+/// per-kind static this slice removes.
+///
+/// The field is an `Rc<RefCell<Option<File>>>`: `__ShStore` is `Clone` (a
+/// subshell fork copies it) and `std::fs::File` is not, and sharing the handle
+/// is what bash does with an inherited fd 1 anyway. `Rc::new` is not
+/// const-callable, so a merged declaration drops its `const { … }` wrapper —
+/// the initialiser then runs once per thread, on first touch.
+fn merge_sink_into_store(t: &str) -> String {
+    const SINK: &str = "__SH_OUTFILE_TL";
+    const DECL: &str = "thread_local! { static __SH_OUTFILE_TL:";
+    if !t.contains(SINK) || !t.contains("struct __ShStore {") {
+        return t.to_string();
+    }
+    let mut out = String::with_capacity(t.len());
+    for (i, line) in t.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        // the standalone thread-local goes away with the slot it declared
+        if line.trim_start().starts_with(DECL) {
+            continue;
+        }
+        let mut line = line.to_string();
+        if line.trim_start().starts_with("thread_local! { static __SH_VARS") {
+            // the field, then the initialiser, then drop the `const` wrapper
+            line = line.replace(
+                " = const { std::cell::RefCell::new(__ShStore { ",
+                " = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), ",
+            );
+            if let Some(stripped) = line.strip_suffix(" }) }; }") {
+                line = format!("{stripped} }}); }}");
+            }
+        }
+        line = line.replace(
+            "struct __ShStore {",
+            "struct __ShStore {\n    outfile: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>>,",
+        );
+        // every shape the emitter produces: take, write-back, set, probe, and
+        // the sink-check in a print helper
+        line = line.replace(
+            "__SH_OUTFILE_TL.with(|v| v.borrow_mut()",
+            "__SH_VARS.with(|v| v.borrow().outfile.borrow_mut()",
+        );
+        line = line.replace(
+            "__SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut()",
+            "__SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut()",
+        );
+        line = line.replace(
+            "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = ",
+            "__SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = ",
+        );
+        line = line.replace(
+            "__SH_OUTFILE_TL.with(|v| v.borrow().is_some())",
+            "__SH_VARS.with(|v| v.borrow().outfile.borrow().is_some())",
+        );
+        out.push_str(&line);
+    }
+    out
+}
+
 fn merge_state_stores(t: &str) -> String {
     // (static name, field, type, initialiser)
     const CELLS: [(&str, &str, &str, &str); 9] = [
@@ -7518,6 +7589,9 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // The scalar cells the atomics hold, collapsed to ONE declaration: the same
     // lock-free semantics, one static per program instead of four.
     let text = merge_atomic_cells(&text);
+    // ONE store: the redirect sink joins the variable store where there is
+    // one (see `merge_sink_into_store` — the single decision point).
+    let text = merge_sink_into_store(&text);
     let text = unwrap_policy(&text);
     // `-Oz` golf: strip comments/whitespace and shorten every
     // renderer-owned identifier. Runs LAST (after all pruning passes,

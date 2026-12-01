@@ -2,9 +2,9 @@ use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
 
-thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
-thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
+
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new(), ro_trip: false }); }
 
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
@@ -33,7 +33,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     }
     s.push('\n');
     let mut used = false;
-    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
     if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
@@ -61,7 +61,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     let mut sink = sink;
     let want_out = sink.is_some()
         || __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some()
-        || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+        || __SH_VARS.with(|v| v.borrow().outfile.borrow().is_some());
     let last = stages.len() - 1;
     if sink.is_none() && !want_out {
         // the final stage inherits fd 1 raw: flush Rust's buffered stdout
@@ -136,7 +136,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
         let mut used = false;
         if let Some(b) = sink.as_mut() { b.extend_from_slice(&out); used = true; }
         if !used {
-            __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
+            __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
         }
         if !used {
             if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
@@ -237,6 +237,7 @@ impl __ShVar {
 /// reports for a failed assignment (`x=1` on a readonly name).
 #[derive(Clone)]
 struct __ShStore {
+    outfile: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>>,
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,
 }
@@ -324,14 +325,14 @@ fn fn_pipe() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf6: Vec<u8> = Vec::new();
     {
-    let __sh_oldout7 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __sh_oldout7 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     println!("hi");
     __SH_CELLS.rc.store(0, Ordering::SeqCst);
     __sh_pbuf6 = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_oldout7);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __sh_oldout7);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
 }
     __SH_CELLS.rc.store(__sh_pipe(&[&["cat"]], Some(&__sh_pbuf6), None, 0), Ordering::SeqCst);

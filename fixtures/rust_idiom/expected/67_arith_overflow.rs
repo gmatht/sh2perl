@@ -2,9 +2,9 @@ use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
 
-thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
-thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new() }) }; }
+
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new() }); }
 
 
 fn __sh_add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
@@ -38,7 +38,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
         }
     }
     let mut used = false;
-    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
     if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
@@ -101,6 +101,7 @@ impl __ShVar {
 /// reports for a failed assignment (`x=1` on a readonly name).
 #[derive(Clone)]
 struct __ShStore {
+    outfile: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>>,
     vars: std::collections::BTreeMap<String, __ShVar>,
 }
 fn __sh_v_get(name: &str) -> Option<__ShVar> {

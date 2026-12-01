@@ -2,9 +2,9 @@ use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
 
-thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
-thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new() }) }; }
+
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new() }); }
 
 
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
@@ -27,7 +27,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     }
     if nl { s.push('\n'); }
     let mut used = false;
-    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
     if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
@@ -43,7 +43,7 @@ fn __sh_puts(s: &str) {
     // runtime-free program emits a bare print! instead and never calls
     // this.)
     let mut used = false;
-    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
     if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
@@ -98,6 +98,7 @@ impl __ShVar {
 /// reports for a failed assignment (`x=1` on a readonly name).
 #[derive(Clone)]
 struct __ShStore {
+    outfile: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>>,
     vars: std::collections::BTreeMap<String, __ShVar>,
 }
 fn __sh_v_get(name: &str) -> Option<__ShVar> {
@@ -155,7 +156,7 @@ fn main() {
     __sh_print_words(&[&["no newline"]], false);
     __sh_print_words(&[&[""]], true);
     __sh_print_words::<Word>(&[&[format!("captured {}", {
-    let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __cap_oldout = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
@@ -164,13 +165,13 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __cap_oldout);
     let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }
     __s
 }).into()]], true);
     __sh_print_words::<Word>(&[&[format!("x={}", {
-    let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __cap_oldout = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
@@ -179,14 +180,14 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __cap_oldout);
     let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }
     __s
 }).into()]], false);
     __sh_print_words(&[&[""]], true);
     __sh_v_set_s("text", {
-    let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __cap_oldout = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
@@ -195,14 +196,14 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __cap_oldout);
     let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }
     __s
 });
     __sh_print_words::<Word>(&[&[format!("[{}]", __sh_v_s("text")).into()]], true);
     __sh_print_words::<Word>(&[&[format!("{}q", {
-    let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
+    let __cap_oldout = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
@@ -211,7 +212,7 @@ fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __cap_oldout);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __cap_oldout);
     let mut __s = String::from_utf8_lossy(&__cap).into_owned();
     while __s.ends_with('\n') { __s.pop(); }
     __s

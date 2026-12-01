@@ -609,6 +609,35 @@ with the reason per name.
   `[6]\n[7]`, the width as a value); with the star fold it emits neither.
   Corpus totals did not move: `pfn` 3, `pfc` 4, `pfv` 11, `tos` 177,
   `ltos` 6.
+- **ONE store, and the redirect sink lives in it.** The variable store
+  (`__SH_VARS`: a thread-local `RefCell<__ShStore>` holding
+  `BTreeMap<String, __ShVar>` plus the refusal state) was already the single
+  home of every name the promotion slice leaves unpromoted — there is no
+  per-variable `static` left to find. What was still a second owner of the same
+  shell's state was the redirect SINK (`__SH_OUTFILE_TL`): fd-1 state belongs
+  to the execution the variables belong to, so `merge_sink_into_store` — the
+  ONE decision point, text-level like the other merges because the store only
+  becomes known once every body has rendered — moves it into the store as
+  `outfile: Rc<RefCell<Option<File>>>` and deletes the standalone thread-local.
+  `Rc` because `__ShStore` is `Clone` (a subshell fork copies it) and
+  `std::fs::File` is not, and because a subshell writing the SAME file is what
+  bash's inherited fd does; the merged declaration therefore drops its
+  `const { … }` wrapper (`Rc::new` is not const-callable). A program with no
+  store keeps the plain thread-local: there is nothing to merge into, and
+  manufacturing a `__ShStore` around one field would reintroduce the per-kind
+  static this removes. Measured: `st` static declarations **181 -> 161** and
+  the per-program ceiling **4 -> 3** — exactly the 20 programs that carried
+  both, each now `store + state + cells`. The store definition itself is ~14
+  lines (`struct __ShStore` + field docs) and it holds **96 distinct keys**
+  across the corpus (`pkv`), i.e. every unpromoted name. `STATICS_FIXTURES`
+  pins all 71 fixtures with a non-zero count by NAME, `STATICS_MAX` 3 and
+  `STATICS_TOTAL` 161 are threshold rows, and an unpinned fixture with a
+  static fails as `STATICS-UNPINNED`. Reverted probe: making
+  `merge_sink_into_store` return its input unchanged prints
+  `22_vars_store STATICS-PIN: 4 static declaration(s), pinned 3` with the rows
+  `st statics per program partial: pinned 3 measured 4` and
+  `st static declarations partial: pinned 161 measured 181`; restoring
+  regenerates the expected files byte-identically (`md5sum -c` OK).
 - **One decision function, and the interpreter says WHY it is still there.**
   Specialization is decided in ONE place, `literal_printf_replacement`: it
   returns the replacement text when the call is provably static, or a

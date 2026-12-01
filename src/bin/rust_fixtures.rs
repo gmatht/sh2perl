@@ -900,7 +900,96 @@ const TOS_MAX: usize = 173;
 // program is the one variable store (`__SH_VARS`), the redirect sink
 // (`__SH_OUTFILE_TL`, an open `File` that cannot join a cloned store), the
 // merged lock (`__SH_STATE`, only when a helper needs one) and the cell.
-const STATICS_MAX: usize = 4;
+/// Statics per program: the CEILING the store slice reached. Four was
+/// `__ShStore` + `__ShState` + `__ShCells` + the separate redirect-sink
+/// thread-local; the sink is a field of the store now wherever a program has
+/// one, so the ceiling is THREE and the corpus total fell by the 20 programs
+/// that carried both (181 -> 161).
+const STATICS_MAX: usize = 3;
+
+/// Per-fixture static declarations, pinned EXACTLY and by NAME.
+///
+/// A static here is one program-wide owner: the variable store (`__SH_VARS`,
+/// which now also holds the redirect sink), the merged runtime state
+/// (`__SH_STATE`), and the atomic cells (`__SH_CELLS`). It is never a
+/// per-variable `static` — that shape is gone: every unpromoted name lives in
+/// the store's map. The pin exists so a re-split (a second static per kind, a
+/// variable that grows its own static, a merge that stops firing) fails the
+/// run at the fixture that did it.
+const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
+    ("03_capture", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("04_function", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("05_array", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("06_arith_i64", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("07_redirect", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("08_bigint", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("12_local_fn", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("13_dynamic_scope", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("14_capture_pin", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("15_export_poison", 2, "one store, one state, one cells block — the program's whole static set"),
+    ("16_while_loop", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("17_overflow", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("18_eval_poison", 2, "one store, one state, one cells block — the program's whole static set"),
+    ("19_printf_literal", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("20_printf_dynamic", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("21_pipeline_interleave", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("22_vars_store", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("23_promote_split", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("24_arith_incr_wrap", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("25_numeric_home", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("29_promote_poison", 2, "one store, one state, one cells block — the program's whole static set"),
+    ("30_promote_eval", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("31_promote_trap", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("32_promote_nameref", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("33_promote_read", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("34_printf_flags", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("35_printf_computed_fields", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("36_printf_fields", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("37_arith_wrap", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("38_arith_oor", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("39_printf_field_dynamic", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("40_pipeline_store_isolation", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("41_capture_store_isolation", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("42_declare_store_routing", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("43_pipeline_store_forms", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("44_declare_export", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("45_declare_indexed", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("46_declare_assoc", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("47_readonly_refuse", 2, "one store, one state, one cells block — the program's whole static set"),
+    ("48_echo_mixed", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("49_pipeline_native", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("50_procsub_read", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("51_procsub_write", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("52_procsub_compound", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("53_status_native", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("54_status_signal", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("55_indirect_expand", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("56_pipestatus", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("57_printf_v", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("58_capture_only_status", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("59_nested_arg_clone", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("60_dead_store_overwrite", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("61_fd_file_truncate", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("62_printf_literal_fields", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("63_promote_shapes", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("64_promote_dynamic_scope", 2, "one store, one state, one cells block — the program's whole static set"),
+    ("65_word_vectors", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("66_store_forms", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("67_arith_overflow", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("68_length_as_int", 1, "one store, one state, one cells block — the program's whole static set"),
+    ("69_unwrap_arms", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("70_stdout_order", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("71_idiom_census", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("72_promote_local_fn", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("73_promote_local_poison", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("74_param_str", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("75_arith_command", 2, "one store, one state, one cells block — the program's whole static set"),
+    ("76_printf_interp_arg", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("77_promote_poison_list", 2, "one store, one state, one cells block — the program's whole static set"),
+    ("78_promote_bail_list", 2, "one store, one state, one cells block — the program's whole static set"),
+    ("80_printf_star_fields", 3, "one store, one state, one cells block — the program's whole static set"),
+];
+
 /// Static declarations over the WHOLE corpus, same reasoning: the ratchet
 /// only allows it to fall. 87 -> 85 (the two dead `__SH_TRAPS` above).
 /// 85 -> 107 when the four store-ISOLATION fixtures (40/41/43) and the
@@ -965,7 +1054,7 @@ const STATICS_MAX: usize = 4;
 // writes to the tracked stdout needs `__SH_OUTFILE_TL` and `__SH_STATE`, which
 // every printf fixture already declared — the overflow fixture had none of
 // them before because it only used `echo`.
-const STATICS_TOTAL: usize = 181;
+const STATICS_TOTAL: usize = 161;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -2988,6 +3077,29 @@ fn main() {
                     failures += 1;
                 }
             }
+        }
+        // STATIC DECLARATIONS, per fixture and by NAME: the store slice's own
+        // measurement. A program's statics are one store, one state block and
+        // one cells block; a fixture whose count moves (a re-split static, a
+        // per-variable static reappearing, a merge that stopped firing) fails
+        // HERE with its name, and a fixture nobody pinned cannot grow one.
+        match STATICS_FIXTURES.iter().find(|(f, _, _)| *f == name) {
+            Some((_, want, _)) if c.static_decls == *want => {}
+            Some((_, want, why)) => {
+                println!(
+                    "{name:<20} STATICS-PIN: {} static declaration(s), pinned {want} ({why})",
+                    c.static_decls
+                );
+                failures += 1;
+            }
+            None if c.static_decls > 0 => {
+                println!(
+                    "{name:<20} STATICS-UNPINNED: {} static declaration(s) in a fixture with no pin — pin the exact count",
+                    c.static_decls
+                );
+                failures += 1;
+            }
+            None => {}
         }
         // BORROWED vs OWNED word vectors, asserted from emitted TEXT per
         // fixture: a group whose words are all literal at render time is

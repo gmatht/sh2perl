@@ -2,9 +2,9 @@ use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
 
-thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
-thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new() }) }; }
+
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new() }); }
 
 
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
@@ -27,7 +27,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     }
     if nl { s.push('\n'); }
     let mut used = false;
-    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
+    __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, s.as_bytes()); used = true; } });
     if used { return; }
     if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
         b.extend_from_slice(s.as_bytes());
@@ -65,7 +65,7 @@ fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Result<std::process
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
     let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some()
-        || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+        || __SH_VARS.with(|v| v.borrow().outfile.borrow().is_some());
     let _ = std::io::Write::flush(&mut std::io::stdout());
     if want_out { c.stdout(std::process::Stdio::piped()); }
     if let Some(p) = stdin_path {
@@ -83,7 +83,7 @@ fn __sh_ps_wait(ch: Result<std::process::Child, i32>) -> i32 {
     let rc = ch.wait().map_or(1, __sh_status);
     if !out.is_empty() {
         let mut used = false;
-        __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
+        __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
         if !used {
             if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
                 b.extend_from_slice(&out);
@@ -183,6 +183,7 @@ impl __ShVar {
 /// reports for a failed assignment (`x=1` on a readonly name).
 #[derive(Clone)]
 struct __ShStore {
+    outfile: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>>,
     vars: std::collections::BTreeMap<String, __ShVar>,
 }
 fn __sh_v_get(name: &str) -> Option<__ShVar> {
@@ -239,10 +240,10 @@ fn main() {
     let __sh_ps_child = __sh_ps_spawn(&["cat".into(), __sh_v_s("__ps_tmp0").into()], None);
     let mut __sh_ps_joins1 = Vec::new();
     if __sh_ps_child.is_ok() {
-        __sh_ps_joins1.push(std::thread::spawn(move || {     let __sh_ps_oldout2 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_ps_path0.as_str()).ok());
+        __sh_ps_joins1.push(std::thread::spawn(move || {     let __sh_ps_oldout2 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_ps_path0.as_str()).ok());
     __sh_print_words(&[&["a\nb\n"]], false);
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_ps_oldout2);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __sh_ps_oldout2);
  }));
     }
     for __sh_ps_join in __sh_ps_joins1 { let _ = __sh_ps_join.join(); }
@@ -257,15 +258,15 @@ fn main() {
     let __sh_ps_child = __sh_ps_spawn(&["diff".into(), __sh_v_s("__ps_tmp1").into(), __sh_v_s("__ps_tmp2").into()], None);
     let mut __sh_ps_joins6 = Vec::new();
     if __sh_ps_child.is_ok() {
-        __sh_ps_joins6.push(std::thread::spawn(move || {     let __sh_ps_oldout7 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_ps_path4.as_str()).ok());
+        __sh_ps_joins6.push(std::thread::spawn(move || {     let __sh_ps_oldout7 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_ps_path4.as_str()).ok());
     __sh_print_words(&[&["a\n"]], false);
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_ps_oldout7);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __sh_ps_oldout7);
  }));
-        __sh_ps_joins6.push(std::thread::spawn(move || {     let __sh_ps_oldout9 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_ps_path5.as_str()).ok());
+        __sh_ps_joins6.push(std::thread::spawn(move || {     let __sh_ps_oldout9 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_ps_path5.as_str()).ok());
     __sh_print_words(&[&["b\n"]], false);
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_ps_oldout9);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __sh_ps_oldout9);
  }));
     }
     for __sh_ps_join in __sh_ps_joins6 { let _ = __sh_ps_join.join(); }
@@ -279,10 +280,10 @@ fn main() {
     let __sh_ps_child = __sh_ps_spawn(&["cat".into(), __sh_v_s("__ps_tmp3").into()], None);
     let mut __sh_ps_joins12 = Vec::new();
     if __sh_ps_child.is_ok() {
-        __sh_ps_joins12.push(std::thread::spawn(move || {     let __sh_ps_oldout13 = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_ps_path11.as_str()).ok());
+        __sh_ps_joins12.push(std::thread::spawn(move || {     let __sh_ps_oldout13 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_ps_path11.as_str()).ok());
     __sh_print_words(&[&["x\ny\n"]], false);
-    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __sh_ps_oldout13);
+    __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __sh_ps_oldout13);
  }));
     }
     for __sh_ps_join in __sh_ps_joins12 { let _ = __sh_ps_join.join(); }
