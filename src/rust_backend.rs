@@ -2950,8 +2950,12 @@ fn printf_unescape(fmt: &str) -> Option<String> {
                 out.push('\\');
                 out.push('c');
             }
-            '0'..='7' => {
-                let mut n = c.to_digit(8)?;
+            // `\101` / `\0`: the DIGIT that matched, then up to two more.
+            // Binding `c` here instead read the BACKSLASH, whose `to_digit(8)`
+            // is `None`, so every octal escape in a literal format silently
+            // fell back to the interpreter (found by `83_printf_star_dynamic`).
+            d @ '0'..='7' => {
+                let mut n = d.to_digit(8)?;
                 for _ in 0..2 {
                     match ch.peek() {
                         Some(d) if ('0'..='7').contains(d) => {
@@ -3051,7 +3055,7 @@ impl PrintfKeep {
                 "a %b conversion re-expands the argument's backslash escapes at run time"
             }
             PrintfKeep::StarArg => {
-                "a * width or .* precision takes its value from a non-literal argument, so the field geometry is a run-time fact"
+                "a * width or .* precision word is a run-time WORD LIST (an unquoted $ws bash splits into several arguments), so where the later conversions land is not a render-time fact"
             }
             PrintfKeep::Residual => {
                 "an argument is a word list built at run time, so the conversions it feeds are not fixed positions"
@@ -3094,6 +3098,16 @@ struct PrintfConv {
     star: bool,
     /// `%.*s`: the PRECISION comes from the argument list, same rule.
     star_prec: bool,
+    /// The WIDTH WORD as a run-time expression, when that word is not a
+    /// render-time constant (`printf '%*d' "$w" 7` with `w` unpromotable).
+    /// The interpreter's own rule is applied at the CALL SITE — trim, parse as
+    /// an `i64` with 0 for junk, a negative value means `-` plus its absolute
+    /// value — so a dynamic width never costs a format scan. `None` when the
+    /// width is baked (`width`) or the format has no `*`.
+    star_w: Option<String>,
+    /// The PRECISION WORD as a run-time expression, same rule; a negative value
+    /// is bash's "no precision" (`-1`).
+    star_p: Option<String>,
 }
 
 /// The decompose-at-render-time plan for one literal printf format.
@@ -3197,6 +3211,8 @@ fn classify_printf_format(fmt: &str) -> Result<PrintfPlan, PrintfFallback> {
                 prec,
                 star,
                 star_prec,
+                star_w: None,
+                star_p: None,
             }));
         }
         slots += 1;
@@ -3223,10 +3239,13 @@ fn classify_printf_format(fmt: &str) -> Result<PrintfPlan, PrintfFallback> {
 /// still a literal format, so it resolves here too: the spec's conv, flags,
 /// width and precision are baked into a `__sh_printf_conv` call (the
 /// interpreter's own per-conversion function, split out precisely so this
-/// path can reach the field rules without the format scanner). A conversion
-/// this backend refuses to approximate (`%q`, floats, bad directives) is
-/// caught at render time and keeps the interpreter, which then refuses it at
-/// run time exactly as before.
+/// path can reach the field rules without the format scanner). A `*` width or
+/// `.*` precision whose WORD is a run-time value takes the same route with the
+/// word settled at the call site ([`resolve_printf_stars`]), and a format bash
+/// would repeat is expanded pass by pass, so the width a later value sees is
+/// the word bash would read for it. A conversion this backend refuses to
+/// approximate (`%q`, floats, bad directives) is caught at render time and
+/// keeps the interpreter, which then refuses it at run time exactly as before.
 /// Returns the rewritten text and how many call sites it specialized.
 fn specialize_literal_printf(t: &str) -> (String, usize) {
     // The `%d` slot needs to know which values are ALREADY i64 at render time.
@@ -3349,75 +3368,137 @@ fn drop_lit_to_string_in_text_store(t: &str) -> String {
 /// bash reads the width (or precision) from the next argument. When that
 /// argument is a literal, the value is a render-time constant, so the spec is
 /// completed here and the site specializes like any other literal field — no
-/// interpreter, no format scan. A DYNAMIC width is refused (`None`): the
-/// interpreter is the only place that can read it, and refusing keeps one
-/// implementation instead of a second, half-typed one.
+/// interpreter, no format scan.
+///
+/// A word that is NOT a render-time constant (`printf '%*d' "$w" 7` where `w`
+/// cannot be promoted) keeps the conversion and the rest of its spec as
+/// constants and records the WORD's own expression in `star_w`/`star_p`: the
+/// call site then settles it with the interpreter's exact rule, so a dynamic
+/// width still never scans a format string.
+///
+/// bash REPEATS the format while arguments remain, re-reading the `*` words on
+/// every pass, and the number of passes is a render-time fact (the call's
+/// argument count is), so the passes are expanded HERE: every width is bound to
+/// the argument position bash would read it from, never to the shape the format
+/// was classified with. A short last pass is padded with the empty word, bash's
+/// own rule.
 ///
 /// A negative width means left-justify (`%-*s`), which `printf_int_lit` cannot
 /// produce (bash parses `-5` as a valid width), so it is handled explicitly; a
 /// negative precision is "no precision" by bash's own rule.
 fn resolve_printf_stars(plan: &PrintfPlan, args: &[String]) -> Option<(PrintfPlan, Vec<String>)> {
-    let has_star = plan
+    let stars = |c: &PrintfConv| usize::from(c.star) + usize::from(c.star_prec);
+    // how many words ONE pass consumes: every conversion takes one, and a `*`
+    // or `.*` takes its word first
+    let per_pass: usize = plan
         .segs
         .iter()
-        .any(|s| matches!(s, PrintfSeg::Padded(c) if c.star || c.star_prec));
-    if !has_star {
+        .map(|s| match s {
+            PrintfSeg::Lit(_) => 0,
+            PrintfSeg::Str | PrintfSeg::Int => 1,
+            PrintfSeg::Padded(c) => 1 + stars(c),
+        })
+        .sum();
+    if per_pass == plan.slots {
+        // no `*` word: the plan is already one pass, and the multi-pass
+        // arithmetic stays exactly where it was
         return Some((plan.clone(), args.to_vec()));
     }
+    let passes = if per_pass == 0 || args.is_empty() {
+        1
+    } else {
+        args.len().div_ceil(per_pass)
+    };
+    // a MISSING word is the empty one, which parses to 0 and formats as "",
+    // bash's own padding for a short last pass
+    let blank = String::from("\"\"");
     let mut segs: Vec<PrintfSeg> = Vec::new();
     let mut kept: Vec<String> = Vec::new();
-    let mut ai = 0usize;
-    for seg in &plan.segs {
-        match seg {
-            PrintfSeg::Lit(t) => segs.push(PrintfSeg::Lit(t.clone())),
-            PrintfSeg::Str => {
-                kept.push(args.get(ai)?.clone());
-                ai += 1;
-                segs.push(PrintfSeg::Str);
-            }
-            PrintfSeg::Int => {
-                kept.push(args.get(ai)?.clone());
-                ai += 1;
-                segs.push(PrintfSeg::Int);
-            }
-            PrintfSeg::Padded(c) => {
-                let mut c = c.clone();
-                if c.star {
-                    let w = printf_int_lit(args.get(ai)?)?;
-                    ai += 1;
-                    if w < 0 {
-                        if !c.flags.contains('-') {
-                            c.flags.push('-');
+    for pass in 0..passes {
+        let base = pass * per_pass;
+        let mut off = 0usize;
+        for seg in &plan.segs {
+            match seg {
+                PrintfSeg::Lit(t) => segs.push(PrintfSeg::Lit(t.clone())),
+                PrintfSeg::Str => {
+                    kept.push(args.get(base + off).unwrap_or(&blank).clone());
+                    off += 1;
+                    segs.push(PrintfSeg::Str);
+                }
+                PrintfSeg::Int => {
+                    kept.push(args.get(base + off).unwrap_or(&blank).clone());
+                    off += 1;
+                    segs.push(PrintfSeg::Int);
+                }
+                PrintfSeg::Padded(c) => {
+                    let mut c = c.clone();
+                    if c.star {
+                        let word = args.get(base + off);
+                        off += 1;
+                        match word.map_or(Some(0i64), |w| printf_int_lit(w)) {
+                            Some(w) => {
+                                if w < 0 {
+                                    if !c.flags.contains('-') {
+                                        c.flags.push('-');
+                                    }
+                                    c.width = usize::try_from(w.unsigned_abs()).ok();
+                                } else {
+                                    c.width = usize::try_from(w).ok();
+                                }
+                                c.star = false;
+                            }
+                            None => c.star_w = Some(printf_star_word(word?)?),
                         }
-                        c.width = usize::try_from(w.unsigned_abs()).ok();
-                    } else {
-                        c.width = usize::try_from(w).ok();
                     }
-                    c.star = false;
+                    if c.star_prec {
+                        let word = args.get(base + off);
+                        off += 1;
+                        match word.map_or(Some(0i64), |w| printf_int_lit(w)) {
+                            Some(p) => {
+                                c.prec = if p < 0 {
+                                    None
+                                } else {
+                                    usize::try_from(p).ok()
+                                };
+                                c.star_prec = false;
+                            }
+                            None => c.star_p = Some(printf_star_word(word?)?),
+                        }
+                    }
+                    kept.push(args.get(base + off).unwrap_or(&blank).clone());
+                    off += 1;
+                    segs.push(PrintfSeg::Padded(c));
                 }
-                if c.star_prec {
-                    let p = printf_int_lit(args.get(ai)?)?;
-                    ai += 1;
-                    c.prec = if p < 0 {
-                        None
-                    } else {
-                        usize::try_from(p).ok()
-                    };
-                    c.star_prec = false;
-                }
-                kept.push(args.get(ai)?.clone());
-                ai += 1;
-                segs.push(PrintfSeg::Padded(c));
             }
         }
     }
+    // the expanded plan is ONE pass of its own: every conversion value is
+    // already in `kept`, in order
     Some((
         PrintfPlan {
             segs,
-            slots: plan.slots,
+            slots: kept.len(),
         },
         kept,
     ))
+}
+
+/// The Rust expression that yields a `*`/`.*` WORD for the call site to
+/// settle (`printf '%*d' "$w" 7`).
+///
+/// The word is a VALUE, so the same coercions as any printf argument apply
+/// ([`printf_arg_expr`]). A word list (an unquoted `$ws` that bash would split
+/// into several arguments) is refused: its element count, not just its text,
+/// decides where every later conversion lands, and that is the interpreter's
+/// sequence, not one field.
+fn printf_star_word(a: &str) -> Option<String> {
+    // a WORD LIST (`vec![…]`, or the `__sh_cat(&[…])` an unquoted `$ws`
+    // renders to) is not one word: bash splits it into several arguments and
+    // every later position moves with the count
+    if a.contains("vec![") || a.contains("__sh_cat(") {
+        return None;
+    }
+    Some(printf_arg_expr(a))
 }
 
 /// `"fmt", &args` → the `format!` that computes the same string, when the
@@ -3545,6 +3626,13 @@ fn exact_printf_text(plan: &PrintfPlan, args: &[String]) -> Option<String> {
 /// decimal for an integer conversion — `010` is 8 to bash's `%d` and `1.5` is a
 /// float, and neither is this pass's value to freeze.
 fn bash_printf_field(c: &PrintfConv, arg: &str) -> Option<String> {
+    // A `*`/`.*` word that is not a render-time constant leaves the field
+    // geometry a RUN-TIME fact, so no literal argument can be frozen into the
+    // template here (`printf '%*d' "$w" 7`). The call site emits the field
+    // instead, with the word settled by the interpreter's own rule.
+    if c.star || c.star_prec {
+        return None;
+    }
     // `arg` arrives as RUST SOURCE (`"ab".to_string()` peeled off, so `"ab"`).
     // The field rules apply to the VALUE, so unescape it first — a `%c` over
     // the source text would print a quote.
@@ -4015,6 +4103,64 @@ fn printf_format_call(
                     // `__sh_printf_conv` returns `Some` for (the float/`%q`/
                     // bad-directive refusals happen in `classify_printf_format`,
                     // at render time).
+                    // A `*` width or `.*` precision whose WORD is a run-time
+                    // value: the conversion, the flags and the rest of the
+                    // spec are still render-time constants, so bind the word
+                    // in a block and hand the settled field to the
+                    // per-conversion helper. Same rule as the interpreter —
+                    // trim, parse as `i64` with 0 for junk, a negative width
+                    // is `-` on the absolute value, a negative precision is
+                    // "none" — so the bytes cannot drift from the interpreted
+                    // path, and no format string is ever scanned at run time.
+                    if c.star || c.star_prec {
+                        let arg = match args.get(ai) {
+                            Some(a) if is_str_lit(a) => a.clone(),
+                            Some(a) => format!("&({a})"),
+                            None => "\"\"".to_string(),
+                        };
+                        let mut lets = String::new();
+                        let flags = match &c.star_w {
+                            Some(w) => {
+                                lets.push_str(&format!(
+                                    "let __sh_star_w: i64 = ({w}).trim().parse().unwrap_or(0); "
+                                ));
+                                if c.flags.contains('-') {
+                                    // already left-justified: the sign of the
+                                    // word cannot change the flags
+                                    rust_str_lit(&c.flags)
+                                } else {
+                                    format!(
+                                        "if __sh_star_w < 0 {{ {0} }} else {{ {1} }}",
+                                        rust_str_lit(&format!("-{}", c.flags)),
+                                        rust_str_lit(&c.flags)
+                                    )
+                                }
+                            }
+                            None => rust_str_lit(&c.flags),
+                        };
+                        let want = match &c.star_w {
+                            Some(_) => {
+                                "usize::try_from(__sh_star_w.unsigned_abs()).unwrap_or(0)".to_string()
+                            }
+                            None => c.width.unwrap_or(0).to_string(),
+                        };
+                        let prec = match &c.star_p {
+                            Some(p) => {
+                                lets.push_str(&format!(
+                                    "let __sh_star_p: i64 = ({p}).trim().parse().unwrap_or(0); "
+                                ));
+                                "if __sh_star_p < 0 { -1 } else { __sh_star_p }".to_string()
+                            }
+                            None => c.prec.map(|p| p as i64).unwrap_or(-1).to_string(),
+                        };
+                        fmt_src.push_str("{}");
+                        exprs.push(format!(
+                            "{{ {lets}__sh_printf_conv('{}', {flags}, {want}, {prec}, {arg}).unwrap_or_default() }}",
+                            c.conv
+                        ));
+                        ai += 1;
+                        continue;
+                    }
                     if args.get(ai).is_some_and(|a| a.contains("vec![")) {
                         // an UNQUOTED `$words` arrives as ONE list argument
                         // that bash flattens into several: the interpreter
@@ -27065,6 +27211,37 @@ mod tests {
     }
 
     #[test]
+    fn printf_unescape_resolves_every_escape_the_interpreter_does() {
+        // printf's own backslash escapes, resolved at RENDER time — a literal
+        // format must not fall back to the interpreter for any of them
+        for (src, want) in [
+            (r"\n", "\n"),
+            (r"\t", "\t"),
+            (r"\\", "\\"),
+            (r"\x41", "A"),
+            (r"\101", "A"),
+            (r"\1011", "A1"),
+            (r"\0", "\0"),
+            (r"\e", "\u{1b}"),
+            (r"\q", "\\q"),
+        ] {
+            assert_eq!(super::printf_unescape(src).as_deref(), Some(want), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn printf_star_word_is_settled_at_the_call_site() {
+        // `%*s` over a run-time width word: the conversion stays a constant,
+        // the word is bound at the call site, and NO interpreter is needed
+        let out = lpr("\"x\\t%*s\\n\", &[__sh_v_s(\"w\").into(), \"y\".into()]")
+            .expect("a literal format with a run-time width word specializes");
+        assert!(out.contains("__sh_printf_conv('s'"), "{out}");
+        assert!(out.contains("let __sh_star_w: i64 = (__sh_v_s(\"w\")).trim().parse()"), "{out}");
+        assert!(out.contains("if __sh_star_w < 0 { \"-\" } else { \"\" }"), "{out}");
+        assert!(!out.contains("__sh_printf(\""), "the interpreter must not be called: {out}");
+    }
+
+    #[test]
     fn printf_literal_specialization_is_conservative() {
         // text / `%%` / `%s` decompose exactly
         assert_eq!(
@@ -27251,6 +27428,8 @@ mod tests {
                 prec: None,
                 star: false,
                 star_prec: false,
+                star_w: None,
+                star_p: None,
             })]
         );
         assert_eq!(
@@ -27262,6 +27441,8 @@ mod tests {
                 prec: None,
                 star: false,
                 star_prec: false,
+                star_w: None,
+                star_p: None,
             })]
         );
         // conversions this pass does not model keep the interpreter
@@ -27278,6 +27459,8 @@ mod tests {
                 prec: None,
                 star: false,
                 star_prec: false,
+                star_w: None,
+                star_p: None,
             })]
         );
         assert_eq!(
@@ -27300,6 +27483,8 @@ mod tests {
             prec: None,
             star: false,
             star_prec: false,
+            star_w: None,
+            star_p: None,
         };
         assert_eq!(bash_printf_field(&b, "\"42\"").unwrap(), "00042");
         let p = PrintfConv {
@@ -27309,6 +27494,8 @@ mod tests {
             prec: Some(3),
             star: false,
             star_prec: false,
+            star_w: None,
+            star_p: None,
         };
         assert_eq!(bash_printf_field(&p, "\"7\"").unwrap(), "007");
         assert_eq!(bash_printf_field(&p, "\"-7\"").unwrap(), "-007");
@@ -27319,6 +27506,8 @@ mod tests {
             prec: None,
             star: false,
             star_prec: false,
+            star_w: None,
+            star_p: None,
         };
         assert_eq!(bash_printf_field(&l, "\"cd\"").unwrap(), "cd   ");
         let c = PrintfConv {
@@ -27328,6 +27517,8 @@ mod tests {
             prec: None,
             star: false,
             star_prec: false,
+            star_w: None,
+            star_p: None,
         };
         assert_eq!(bash_printf_field(&c, "\"xy\"").unwrap(), "x");
     }
@@ -27385,16 +27576,39 @@ mod tests {
             }
             other => panic!("expected a padded conversion, got {other:?}"),
         }
-        // a RUN-TIME width is refused: the interpreter is the only reader then
-        assert!(resolve_printf_stars(
+        // a RUN-TIME width is CARRIED, not refused: the conversion stays a
+        // constant and the word is settled at the call site (the interpreter
+        // never scans the format), so the plan keeps the word's expression
+        let (carried, kept) = resolve_printf_stars(
             &classify_printf_format("[%*d]").unwrap(),
             &["w".to_string(), "\"7\"".to_string()],
         )
-        .is_none());
-        // a NON-literal PRECISION word is refused even when the value is literal
-        assert!(resolve_printf_stars(
+        .unwrap();
+        assert_eq!(kept, vec!["\"7\"".to_string()], "the width word is eaten");
+        match &carried.segs[1] {
+            PrintfSeg::Padded(c) => {
+                assert!(c.star, "the width stays a run-time fact");
+                assert_eq!(c.star_w.as_deref(), Some("w"));
+                assert_eq!(c.width, None);
+                assert!(bash_printf_field(c, "\"7\"").is_none(), "nothing folds");
+            }
+            other => panic!("expected a padded conversion, got {other:?}"),
+        }
+        // a NON-literal PRECISION word is carried the same way
+        let (carried, _) = resolve_printf_stars(
             &classify_printf_format("[%.*s]").unwrap(),
             &["v".to_string(), "\"abcdef\"".to_string()],
+        )
+        .unwrap();
+        match &carried.segs[1] {
+            PrintfSeg::Padded(c) => assert_eq!(c.star_p.as_deref(), Some("v")),
+            other => panic!("expected a padded conversion, got {other:?}"),
+        }
+        // a WORD LIST is refused: its ELEMENT COUNT decides where the later
+        // conversions land, and that is the interpreter's sequence
+        assert!(resolve_printf_stars(
+            &classify_printf_format("[%*d]").unwrap(),
+            &["&__sh_cat(&[\"5\".into()])".to_string(), "\"7\"".to_string()],
         )
         .is_none());
         // ... while a literal precision over a run-time VALUE specializes fine

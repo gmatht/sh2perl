@@ -589,7 +589,7 @@ with the reason per name.
   a decision the census counts: `NotLiteral` (a variable, an interpolation,
   a capture — nothing to decompose), `Unsupported` (a `%q` conversion, a
   FLOAT conversion `%f/%F/%e/%E/%g/%G`, an invalid directive, a lone `%`, a
-  `*` width or `.*` precision whose argument is not a literal), `BackslashB`
+  `*` width or `.*` precision whose WORD is a run-time word list), `BackslashB`
   (`%b` escapes come from the argument at run time), `StopOutput` (`\c`
   truncates the output), and `Arity` (fewer/more arguments than `%s` slots —
   the interpreter pads with empties or repeats the format). A word-list
@@ -664,6 +664,42 @@ with the reason per name.
   `[6]\n[7]`, the width as a value); with the star fold it emits neither.
   Corpus totals did not move: `pfn` 3, `pfc` 4, `pfv` 11, `tos` 177,
   `ltos` 6.
+- **A `*` word that is a RUN-TIME value lands at the call site, not on the
+  interpreter.** Literal star words fold (above). `printf '%*d' "$w" 7` with
+  `w` unpromotable used to keep the whole interpreter, on the theory that the
+  width was not render-time knowledge — but the width is not the only fact a
+  call site needs: the conversion, its flags and its precision are still
+  constants. `PrintfConv` now carries `star_w`/`star_p`, the WORD's own
+  expression, and `printf_format_call` emits a block that settles it exactly as
+  `__sh_printf` does (trim, parse to `i64` with 0 for junk, a negative width is
+  `-` on its absolute value, a negative precision is `-1`) and hands the settled
+  field to `__sh_printf_conv`. No format string is scanned at run time.
+  Repetition is resolved the same way: bash re-reads the `*` words on every
+  pass, so `resolve_printf_stars` EXPANDS the passes when the call has star
+  words (ceil(args / words-per-pass), a short last pass padded with the empty
+  word) and binds each width to the argument position bash would read it from.
+  `printf '%*d' 5 1 7 2` now prints `    1` and `      2`; before this expansion
+  it printed only the first, because the second width was never read. The one
+  shape still refused is a `*` word that is a WORD LIST (`printf '%*d' $ws 7`):
+  its ELEMENT COUNT moves every later conversion, which is the interpreter's
+  sequence, not one field. Measured: `83_printf_star_dynamic` — 19 sites
+  (`%*d`, `%*s`, `%-*s`, a negative width, `%0*d`, `%+*d`,
+  `%*x`/`%*X`/`%*o`/`%*u`/`%*i` in one format, `%*c`, `%*b`, `%.*s`, `%.*d`, a
+  negative precision, `%*.*s`, a two-pass repeat, a short last pass, and the
+  format escapes `\t`/`\x41`/`\101` beside a `%b` escape) — emits **0
+  `__sh_printf` definitions, 0 calls and 21 `__sh_printf_conv` calls**, and
+  every line is byte-identical to bash in debug and `-O`.
+- **An octal escape in a literal format silently forced the interpreter.** The
+  octal arm of `printf_unescape` bound `c` — the BACKSLASH it had just
+  consumed — instead of the digit the `match` had matched, and
+  `'\\'.to_digit(8)` is `None`, so any literal format or literal argument
+  containing `\101`/`\0` returned `None` and fell back to `__sh_printf`, with
+  a "the format is a run-time value" comment (which is why nothing noticed).
+  Found by `83_printf_star_dynamic`'s `\x41\101` site; fixed by binding
+  `d @ '0'..='7'`, and pinned by
+  `printf_unescape_resolves_every_escape_the_interpreter_does`, which checks
+  `\n \t \\ \x41 \101 \1011 \0 \e \q` against the interpreter's own
+  rules.
 - **The runtime IS a module in the crate, not string literals.** Every
   generated program still carries the `__sh_*` helpers it needs (that is what
   makes it one self-contained file, and it is not going away), but those

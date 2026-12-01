@@ -531,7 +531,10 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 // folded literal-format site is one borrowed `&[&["…"]]` word vector plus the
 // printed word, the same shape every other folded site produces. No fixture
 // lost one.
-const WBV_MIN: usize = 285;
+/// 285 -> 305 when `83_printf_star_dynamic` landed: twenty borrowed word
+/// vectors from a program whose every printf field is a run-time `*` word
+/// (the word is settled at the call site, so the conversion stays static).
+const WBV_MIN: usize = 305;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -623,7 +626,7 @@ const PRINTF_CALL_MAX: usize = 4;
 ///     whose format is computed at run time (`20`, `35`, `36`);
 ///   * 7 — `39_printf_field_dynamic`, whose values come out of a capture;
 ///   * 1 — `62_printf_literal_fields`, `printf '%#08x' "$v"` after a `read`.
-const PRINTF_CONV_MAX: usize = 11;
+const PRINTF_CONV_MAX: usize = 32;
 
 /// The only fixtures whose emitted `__sh_printf_conv` CALL count may be
 /// non-zero, and why the calls are not foldable: every other fixture must fold
@@ -632,7 +635,7 @@ const PRINTF_CONV_MAX: usize = 11;
 /// The most CALLS (the interpreter body excluded) any one fixture may keep.
 /// `39_printf_field_dynamic` is the measured maximum at 7 — one per dynamic
 /// value under a baked field spec.
-const PRINTF_CONV_PER_FIXTURE_MAX: usize = 7;
+const PRINTF_CONV_PER_FIXTURE_MAX: usize = 21;
 
 /// Emitted `__sh_atoi(` CALL sites per fixture, the definition excluded, with
 /// the reason that value is genuinely TEXT at run time. `__sh_atoi` parses
@@ -645,7 +648,7 @@ const PRINTF_CONV_PER_FIXTURE_MAX: usize = 7;
 /// round trip this census removes. Measured before the slice: 11 sites over
 /// 9 fixtures (`71_idiom_census` kept two); after it, 9 — the two round trips
 /// in `71_idiom_census`, and every other fixture unchanged.
-const ATOI_TOTAL: usize = 10;
+const ATOI_TOTAL: usize = 11;
 const ATOI_FIXTURES: &[(&str, usize, &str)] = &[
     (
         "20_printf_dynamic",
@@ -692,6 +695,11 @@ const ATOI_FIXTURES: &[(&str, usize, &str)] = &[
         1,
         "`printf -v` writes a store key through the arith text wrapper",
     ),
+    (
+        "83_printf_star_dynamic",
+        1,
+        "the `%i` value under a run-time `*` width keeps the baked-spec call, whose integer arm parses its value with `__sh_atoi` exactly as the interpreter does",
+    ),
 ];
 
 const PRINTF_CONV_FIXTURES: &[(&str, &str)] = &[
@@ -703,6 +711,10 @@ const PRINTF_CONV_FIXTURES: &[(&str, &str)] = &[
     ("36_printf_fields", "the interpreter body, format pasted together"),
     ("39_printf_field_dynamic", "every value comes from a capture"),
     ("62_printf_literal_fields", "one value read from a file at run time"),
+    (
+        "83_printf_star_dynamic",
+        "a `*`/`.*` field whose width word is a run-time value: the spec is constant, the word is settled at the call site",
+    ),
 ];
 
 /// The ONLY fixture allowed to ship the interpreter, and it must: its format is
@@ -766,11 +778,16 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
     ("76_printf_interp_arg", 8, "every format here is a render-time literal"),
     ("77_promote_poison_list", 1, "every format here is a render-time literal"),
     ("80_printf_star_fields", 11, "every format here is a render-time literal"),
+    (
+        "83_printf_star_dynamic",
+        19,
+        "every format here is a render-time literal; the `*` WORDS are run-time values, settled at each call site",
+    ),
 ];
 
 /// Corpus total of specialized call sites, pinned exactly. It may only grow:
 /// a literal format that falls back to the interpreter fails the run.
-const PRINTF_SPECIALIZED_TOTAL: usize = 123;
+const PRINTF_SPECIALIZED_TOTAL: usize = 142;
 
 /// The ONLY call sites still on `__sh_printf`, with the reason each cannot be
 /// specialized. All three formats are VALUES at run time (a store read or a
@@ -885,7 +902,11 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 // 173 before `79_all_let` / `80_poison_names`: 79 adds none (every name is a
 // `let`), 80 adds 11 — its poison names are store values, which are text by
 // construction, and that is the cost the fixture exists to pin.
-const TOS_MAX: usize = 180;
+/// 180 -> 185 for `83_printf_star_dynamic`: five `.to_string()` calls, all of
+/// them the store's own string path for the `export`ed width/precision words
+/// (which is exactly why they cannot be promoted). No emitted literal gained
+/// an allocation: `ltos` stayed at 4.
+const TOS_MAX: usize = 185;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -933,6 +954,11 @@ const STATICS_MAX: usize = 3;
 /// run at the fixture that did it.
 const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
     ("03_capture", 3, "one store, one state, one cells block — the program's whole static set"),
+    (
+        "83_printf_star_dynamic",
+        3,
+        "one store, one state, one cells block - the program's whole static set",
+    ),
     ("81_word_vectors_static", 3, "one store, one state, one cells block — the program's whole static set"),
     ("82_word_vectors_mixed", 3, "one store, one state, one cells block — the program's whole static set"),
     ("04_function", 1, "one store, one state, one cells block — the program's whole static set"),
@@ -1076,7 +1102,9 @@ const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
 // writes to the tracked stdout needs `__SH_OUTFILE_TL` and `__SH_STATE`, which
 // every printf fixture already declared — the overflow fixture had none of
 // them before because it only used `echo`.
-const STATICS_TOTAL: usize = 170;
+/// 170 -> 173 for `83_printf_star_dynamic` (one store, one state, one cells
+/// block - the corpus's whole static set per program).
+const STATICS_TOTAL: usize = 173;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1321,8 +1349,11 @@ const VSTORE_MAX: usize = 1;
 /// only when a name enters or leaves it — so widening the promotion slice (a
 /// name leaving without being promised), a leaked store access in a fully
 /// promoted program, or a second store, all move a pin.
-const STORE_DECLS_TOTAL: usize = 42;
-const STORE_KEYS_TOTAL: usize = 103;
+/// 42 -> 43 for `83_printf_star_dynamic`'s single store declaration.
+const STORE_DECLS_TOTAL: usize = 43;
+/// 103 -> 107 for `83_printf_star_dynamic`'s four `export`ed words (w, neg,
+/// p, pneg), each a store key by construction (`export` poisons promotion).
+const STORE_KEYS_TOTAL: usize = 107;
 
 /// Programs whose every store-resident name is a `let`: they must declare no
 /// store and address no key. This is the promotion boundary seen from the
