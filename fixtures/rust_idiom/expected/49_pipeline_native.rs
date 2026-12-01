@@ -1,6 +1,4 @@
 use std::sync::atomic::Ordering;
-type Word = std::borrow::Cow<'static, str>;
-
 
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
@@ -142,7 +140,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     statuses.last().copied().unwrap_or(0)
 }
 
-fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool, line: u32) -> i32 {
+fn __sh_stage<W: AsRef<str>>(argv: &[W], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool, line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 1; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -245,6 +243,8 @@ static __SH_CELLS: __ShCells = __ShCells {
     rc: std::sync::atomic::AtomicI32::new(0),
     arith_word_fail: std::sync::atomic::AtomicBool::new(false),
 };
+type Word = std::borrow::Cow<'static, str>;
+
 fn main() {
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf0: Vec<u8> = Vec::new();
@@ -307,13 +307,13 @@ fn main() {
         __sh_print_words(&[&["k\n"]], false);
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __oldout);
     }
-    __SH_CELLS.rc.store(__sh_stage(&["wc".into(), "-l".into()], None, Some("pipe_in.txt"), None, false, 12), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_stage(&["wc", "-l"], None, Some("pipe_in.txt"), None, false, 12), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf8: Vec<u8> = Vec::new();
-    __SH_CELLS.rc.store(__sh_stage(&["grep".into(), "-h".into(), ".".into(), "pipe_in.txt".into()], None, None, Some("pipe_out.txt"), false, 13), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_stage(&["grep", "-h", ".", "pipe_in.txt"], None, None, Some("pipe_out.txt"), false, 13), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
     __sh_pbuf8.clear();
     __SH_CELLS.rc.store(__sh_pipe(&[&["wc", "-c"]], Some(&__sh_pbuf8), None, 13), Ordering::SeqCst);
-    __SH_CELLS.rc.store(__sh_stage(&["wc".into(), "-l".into()], None, Some("pipe_out.txt"), None, false, 14), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_stage(&["wc", "-l"], None, Some("pipe_out.txt"), None, false, 14), Ordering::SeqCst);
     std::process::exit(__SH_CELLS.rc.load(Ordering::SeqCst));
 }

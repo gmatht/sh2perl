@@ -143,7 +143,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     statuses.last().copied().unwrap_or(0)
 }
 
-fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool, line: u32) -> i32 {
+fn __sh_stage<W: AsRef<str>>(argv: &[W], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool, line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 1; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -418,11 +418,11 @@ fn main() {
     __sh_print_words::<Word>(&[&[format!("lines={lastcats}").into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     let mut __sh_pbuf11: Vec<u8> = Vec::new();
-    __SH_CELLS.rc.store(__sh_stage(&["grep".into(), "-h".into(), ".".into(), "alpha.txt".into(), "beta.txt".into()], None, None, Some("joined.txt"), false, 19), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_stage(&["grep", "-h", ".", "alpha.txt", "beta.txt"], None, None, Some("joined.txt"), false, 19), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.push(__SH_CELLS.rc.load(Ordering::SeqCst));
     __sh_pbuf11.clear();
     __SH_CELLS.rc.store(__sh_pipe(&[&["wc", "-c"]], Some(&__sh_pbuf11), None, 19), Ordering::SeqCst);
-    __SH_CELLS.rc.store(__sh_stage(&["wc".into(), "-l".into()], None, Some("joined.txt"), None, false, 20), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_stage(&["wc", "-l"], None, Some("joined.txt"), None, false, 20), Ordering::SeqCst);
     __sh_print_words(&[&["end\n"]], false);
     __sh_v_set_s("PRINTF_NUM", "42");
     __sh_print_words::<Word>(&[&[format!("pn={}", __sh_v_s("PRINTF_NUM")).into()]], true);

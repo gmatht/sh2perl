@@ -60,7 +60,7 @@ fn __sh_ps_fifo() -> String {
         if n > 100 { return p.to_string_lossy().into_owned(); }
     }
 }
-fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Result<std::process::Child, i32> {
+fn __sh_ps_spawn<W: AsRef<str>>(argv: &[W], stdin_path: Option<&str>) -> Result<std::process::Child, i32> {
     let Some(prog) = argv.first() else { return Err(1); };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -238,7 +238,7 @@ fn main() {
     __sh_v_set_s("__ps_tmp0", __sh_ps_path0);
     let __sh_ps_path0 = __sh_v_s("__ps_tmp0");
     let __sh_ps_join = std::thread::spawn(move || {
-        __sh_ps_wait(__sh_ps_spawn(&["grep".into(), "zzz".into()], Some(&__sh_ps_path0)))
+        __sh_ps_wait(__sh_ps_spawn(&["grep", "zzz"], Some(&__sh_ps_path0)))
     });
     let __sh_ps_oldout2 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
     __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_v_s("__ps_tmp0").as_str()).ok());
@@ -251,7 +251,7 @@ fn main() {
     __sh_v_set_s("__ps_tmp1", __sh_ps_path3);
     let __sh_ps_path3 = __sh_v_s("__ps_tmp1");
     let __sh_ps_join = std::thread::spawn(move || {
-        __sh_ps_wait(__sh_ps_spawn(&["cat".into()], Some(&__sh_ps_path3)))
+        __sh_ps_wait(__sh_ps_spawn(&["cat"], Some(&__sh_ps_path3)))
     });
     let __sh_ps_oldout5 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
     __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = std::fs::OpenOptions::new().write(true).open(__sh_v_s("__ps_tmp1").as_str()).ok());

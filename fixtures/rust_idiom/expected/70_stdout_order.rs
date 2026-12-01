@@ -7,12 +7,12 @@ thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::Ref
 
 
 
-fn __sh_wq(ws: &[Word]) -> String {
+fn __sh_wq<W: AsRef<str>>(ws: &[W]) -> String {
     let mut o = String::new();
     for (i, w) in ws.iter().enumerate() {
         if i > 0 { o.push(' '); }
         o.push('\'');
-        for c in w.chars() {
+        for c in w.as_ref().chars() {
             if c == '\'' { o.push_str("'\\''"); } else { o.push(c); }
         }
         o.push('\'');
@@ -213,7 +213,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     statuses.last().copied().unwrap_or(0)
 }
 
-fn __sh_run_argv(argv: &[Word], line: u32) -> i32 {
+fn __sh_run_argv<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 0; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -424,7 +424,7 @@ fn main() {
         __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __oldout);
     }
     __sh_print_words(&[&["A1:"]], false);
-    __sh_bg(&__sh_wq(&["cat".into(), "f.txt".into()]));
+    __sh_bg(&__sh_wq(&["cat", "f.txt"]));
     __sh_wait_all();
     __sh_print_words(&[&["A2\n"]], false);
     match std::fs::File::open("f.txt") {
@@ -472,8 +472,8 @@ fn main() {
 });
     __sh_print_words::<Word>(&[&[format!("D2:{}\n", __sh_v_s("v")).into()]], false);
     __sh_print_words(&[&["E1:"]], false);
-    __SH_CELLS.rc.store(__sh_spawn(&format!("{} 2>&{}", __sh_wq(&["cat".into(), "no_such_file".into()]), 1), None, 27), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_spawn(&format!("{} 2>&{}", __sh_wq(&["cat", "no_such_file"]), 1), None, 27), Ordering::SeqCst);
     __sh_print_words(&[&["E2\n"]], false);
-    __SH_CELLS.rc.store(__sh_run_argv(&["rm".into(), "-f".into(), "f.txt".into()], 29), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run_argv(&["rm", "-f", "f.txt"], 29), Ordering::SeqCst);
     std::process::exit(__SH_CELLS.rc.load(Ordering::SeqCst));
 }

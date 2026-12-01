@@ -142,7 +142,7 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
     statuses.last().copied().unwrap_or(0)
 }
 
-fn __sh_run_argv(argv: &[Word], line: u32) -> i32 {
+fn __sh_run_argv<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 0; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -271,12 +271,12 @@ fn main() {
         __SH_CELLS.rc.store(0, Ordering::SeqCst);
         __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = __oldout);
     }
-    __SH_CELLS.rc.store(__sh_run_argv(&["nosuch_xyz".into()], 9), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run_argv(&["nosuch_xyz"], 9), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("lone-missing rc={} ps={} ps0={}", __SH_CELLS.rc.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     __SH_CELLS.rc.store(__sh_pipe(&[&["nosuch_xyz"], &["cat"]], None, None, 11), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("pipe-missing rc={} ps={} ps0={}", __SH_CELLS.rc.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
-    __SH_CELLS.rc.store(__sh_run_argv(&["./noexec.sh".into()], 13), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run_argv(&["./noexec.sh"], 13), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("lone-noexec rc={} ps={} ps0={}", __SH_CELLS.rc.load(Ordering::SeqCst), __sh_ps_words().join(" "), __sh_ps_word(0)).into()]], true);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pipestatus.clear();
     __SH_CELLS.rc.store(__sh_pipe(&[&["./noexec.sh"], &["cat"]], None, None, 15), Ordering::SeqCst);

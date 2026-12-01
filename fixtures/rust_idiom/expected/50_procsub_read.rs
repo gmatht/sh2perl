@@ -60,7 +60,7 @@ fn __sh_ps_fifo() -> String {
         if n > 100 { return p.to_string_lossy().into_owned(); }
     }
 }
-fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Result<std::process::Child, i32> {
+fn __sh_ps_spawn<W: AsRef<str>>(argv: &[W], stdin_path: Option<&str>) -> Result<std::process::Child, i32> {
     let Some(prog) = argv.first() else { return Err(1); };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -237,7 +237,7 @@ fn main() {
     let __sh_ps_path0 = __sh_ps_fifo();
     __sh_v_set_s("__ps_tmp0", __sh_ps_path0);
     let __sh_ps_path0 = __sh_v_s("__ps_tmp0");
-    let __sh_ps_child = __sh_ps_spawn(&["cat".into(), __sh_v_s("__ps_tmp0").into()], None);
+    let __sh_ps_child = __sh_ps_spawn::<Word>(&["cat".into(), __sh_v_s("__ps_tmp0").into()], None);
     let mut __sh_ps_joins1 = Vec::new();
     if __sh_ps_child.is_ok() {
         __sh_ps_joins1.push(std::thread::spawn(move || {     let __sh_ps_oldout2 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
@@ -255,7 +255,7 @@ fn main() {
     let __sh_ps_path5 = __sh_ps_fifo();
     __sh_v_set_s("__ps_tmp2", __sh_ps_path5);
     let __sh_ps_path5 = __sh_v_s("__ps_tmp2");
-    let __sh_ps_child = __sh_ps_spawn(&["diff".into(), __sh_v_s("__ps_tmp1").into(), __sh_v_s("__ps_tmp2").into()], None);
+    let __sh_ps_child = __sh_ps_spawn::<Word>(&["diff".into(), __sh_v_s("__ps_tmp1").into(), __sh_v_s("__ps_tmp2").into()], None);
     let mut __sh_ps_joins6 = Vec::new();
     if __sh_ps_child.is_ok() {
         __sh_ps_joins6.push(std::thread::spawn(move || {     let __sh_ps_oldout7 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());
@@ -277,7 +277,7 @@ fn main() {
     let __sh_ps_path11 = __sh_ps_fifo();
     __sh_v_set_s("__ps_tmp3", __sh_ps_path11);
     let __sh_ps_path11 = __sh_v_s("__ps_tmp3");
-    let __sh_ps_child = __sh_ps_spawn(&["cat".into(), __sh_v_s("__ps_tmp3").into()], None);
+    let __sh_ps_child = __sh_ps_spawn::<Word>(&["cat".into(), __sh_v_s("__ps_tmp3").into()], None);
     let mut __sh_ps_joins12 = Vec::new();
     if __sh_ps_child.is_ok() {
         __sh_ps_joins12.push(std::thread::spawn(move || {     let __sh_ps_oldout13 = __SH_VARS.with(|v| v.borrow().outfile.borrow_mut().take());

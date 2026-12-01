@@ -7,12 +7,12 @@ type Word = std::borrow::Cow<'static, str>;
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new(), ro_trip: false }); }
 
 
-fn __sh_wq(ws: &[Word]) -> String {
+fn __sh_wq<W: AsRef<str>>(ws: &[W]) -> String {
     let mut o = String::new();
     for (i, w) in ws.iter().enumerate() {
         if i > 0 { o.push(' '); }
         o.push('\'');
-        for c in w.chars() {
+        for c in w.as_ref().chars() {
             if c == '\'' { o.push_str("'\\''"); } else { o.push(c); }
         }
         o.push('\'');
@@ -136,24 +136,30 @@ fn __sh_readline() -> (String, bool) {
     (String::from_utf8_lossy(&buf).into_owned(), any)
 }
 
-fn __sh_read_fields(line: &str, ifs: &str, n: usize) -> Vec<Word> {
-    if n <= 1 || ifs.is_empty() { return vec![Word::Owned(line.to_string())]; }
+fn __sh_read_fields<'a>(line: &'a str, ifs: &str, n: usize) -> Vec<&'a str> {
+    // The fields are SLICES of the line, not copies: `read -r a b` only ever
+    // splits text it already holds, so the words borrow it (`&'a str`) instead
+    // of allocating a `String` per field. The last field is the remainder.
+    if n <= 1 || ifs.is_empty() { return vec![line]; }
     let ws = ifs.chars().all(|c| c == ' ' || c == '\t' || c == '\n');
     let ch: Vec<char> = line.chars().collect();
+    // byte offset of every char, plus the end of the string
+    let mut starts: Vec<usize> = line.char_indices().map(|(i, _)| i).collect();
+    starts.push(line.len());
+    let at = |i: usize| -> usize { starts[i.min(starts.len() - 1)] };
     let is_sep = |c: char| ifs.contains(c);
-    let mut fields: Vec<Word> = Vec::new();
+    let mut fields: Vec<&'a str> = Vec::new();
     let mut i = 0;
     while i < ch.len() && is_sep(ch[i]) { i += 1; }
-    while fields.len() < n - 1 && i < ch.len() {
+    while fields.len() + 1 < n && i < ch.len() {
         let start = i;
         while i < ch.len() && !is_sep(ch[i]) { i += 1; }
-        fields.push(Word::Owned(ch[start..i].iter().collect()));
+        fields.push(&line[at(start)..at(i)]);
         if i >= ch.len() { break; }
         i += 1;
         if ws { while i < ch.len() && is_sep(ch[i]) { i += 1; } }
     }
-    let rest: String = ch[i.min(ch.len())..].iter().collect();
-    fields.push(Word::Owned(rest));
+    fields.push(&line[at(i)..]);
     fields
 }
 
@@ -321,7 +327,7 @@ fn main() {
     let __old = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = Some(Vec::new());
     let __cap_oldin = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take();
-    __SH_CELLS.rc.store(__sh_run(&__sh_wq(&["mktemp".into()]), 0), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run(&__sh_wq(&["mktemp"]), 0), Ordering::SeqCst);
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __cap_oldin;
     let __cap = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.take().unwrap_or_default();
     __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out = __old;
@@ -345,7 +351,7 @@ fn main() {
         while {
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
-__sh_v_set_s("line", __f.first().cloned().unwrap_or_default());
+__sh_v_set_s("line", __f.first().copied().unwrap_or_default());
 __SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
@@ -353,7 +359,7 @@ __any
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin = __oldin;
         __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path = __oldinp;
     }
-    __SH_CELLS.rc.store(__sh_run(&__sh_wq(&["rm".into(), "-f".into(), __sh_v_s("__ps_tmp0").into()]), 0), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run(&__sh_wq::<Word>(&["rm".into(), "-f".into(), __sh_v_s("__ps_tmp0").into()]), 0), Ordering::SeqCst);
     __sh_print_words::<Word>(&[&[format!("rc={}", __SH_CELLS.rc.load(Ordering::SeqCst)).into()]], true);
     __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
 }

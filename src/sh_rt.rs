@@ -149,12 +149,12 @@ pub fn __sh_q_printf(s: &str) -> String {
 // @@sh_rt:endkey
 
 // @@sh_rt:key=wq
-pub fn __sh_wq(ws: &[Word]) -> String {
+pub fn __sh_wq<W: AsRef<str>>(ws: &[W]) -> String {
     let mut o = String::new();
     for (i, w) in ws.iter().enumerate() {
         if i > 0 { o.push(' '); }
         o.push('\'');
-        for c in w.chars() {
+        for c in w.as_ref().chars() {
             if c == '\'' { o.push_str("'\\''"); } else { o.push(c); }
         }
         o.push('\'');
@@ -545,7 +545,7 @@ pub fn __sh_printf_conv(conv: char, flags: &str, want: usize, p: i64, arg: &str)
 // @@sh_rt:endkey
 
 // @@sh_rt:key=printf
-pub fn __sh_printf(fmt: &str, args: &[Word]) -> String {
+pub fn __sh_printf<W: AsRef<str>>(fmt: &str, args: &[W]) -> String {
     let mut out = String::new();
     let mut ai = 0usize;
     loop {
@@ -594,7 +594,9 @@ pub fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 let mut width: i64 = 0;
                 if jp < ch.len() && ch[jp] == '*' {
                     jp += 1;
-                    let wv = args.get(ai).map(ToString::to_string).unwrap_or_default();
+                    // a `'*'` width is read, not owned: the word is borrowed
+                    // out of the argument list
+                    let wv = args.get(ai).map_or("", <W as AsRef<str>>::as_ref);
                     ai += 1;
                     width = wv.trim().parse().unwrap_or(0);
                 }
@@ -613,7 +615,8 @@ pub fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                     jp += 1;
                     if jp < ch.len() && ch[jp] == '*' {
                         jp += 1;
-                        let pv = args.get(ai).map(ToString::to_string).unwrap_or_default();
+                        // a `'*'` precision is read, not owned
+                        let pv = args.get(ai).map_or("", <W as AsRef<str>>::as_ref);
                         ai += 1;
                         let pn: i64 = pv.trim().parse().unwrap_or(0);
                         prec = if pn < 0 { -1 } else { pn };
@@ -633,11 +636,13 @@ pub fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 let conv = ch[jp];
                 i = jp + 1;
                 if conv == '%' { out.push('%'); continue; }
-                let arg = args.get(ai).map(ToString::to_string).unwrap_or_default();
+                // the conversion argument is borrowed for the call below;
+                // nothing here ever needs an owned copy of a word
+                let arg = args.get(ai).map_or("", <W as AsRef<str>>::as_ref);
                 ai += 1;
                 let want: usize = usize::try_from(width).unwrap_or(0);
                 let p = prec;
-                let Some(piece) = __sh_printf_conv(conv, &flags, want, p, &arg) else {
+                let Some(piece) = __sh_printf_conv(conv, &flags, want, p, arg) else {
                     // Already documented where it is decided, inside
                     // __sh_printf_conv: bash rejects an unknown directive, and
                     // a valid one this backend cannot render faithfully
@@ -1218,7 +1223,7 @@ pub fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Opt
 // @@sh_rt:endkey
 
 // @@sh_rt:key=stage
-pub fn __sh_stage(argv: &[Word], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool, line: u32) -> i32 {
+pub fn __sh_stage<W: AsRef<str>>(argv: &[W], input: Option<&[u8]>, in_path: Option<&str>, out_path: Option<&str>, append: bool, line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 1; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -1353,7 +1358,7 @@ pub fn __sh_ps_fifo() -> String {
         if n > 100 { return p.to_string_lossy().into_owned(); }
     }
 }
-pub fn __sh_ps_spawn(argv: &[Word], stdin_path: Option<&str>) -> Result<std::process::Child, i32> {
+pub fn __sh_ps_spawn<W: AsRef<str>>(argv: &[W], stdin_path: Option<&str>) -> Result<std::process::Child, i32> {
     let Some(prog) = argv.first() else { return Err(1); };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -1458,7 +1463,7 @@ pub fn __sh_run(cmd: &str, line: u32) -> i32 {
 // @@sh_rt:endkey
 
 // @@sh_rt:key=run_argv
-pub fn __sh_run_argv(argv: &[Word], line: u32) -> i32 {
+pub fn __sh_run_argv<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 0; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -1509,24 +1514,30 @@ pub fn __sh_readline() -> (String, bool) {
 // @@sh_rt:endkey
 
 // @@sh_rt:key=read_fields
-pub fn __sh_read_fields(line: &str, ifs: &str, n: usize) -> Vec<Word> {
-    if n <= 1 || ifs.is_empty() { return vec![Word::Owned(line.to_string())]; }
+pub fn __sh_read_fields<'a>(line: &'a str, ifs: &str, n: usize) -> Vec<&'a str> {
+    // The fields are SLICES of the line, not copies: `read -r a b` only ever
+    // splits text it already holds, so the words borrow it (`&'a str`) instead
+    // of allocating a `String` per field. The last field is the remainder.
+    if n <= 1 || ifs.is_empty() { return vec![line]; }
     let ws = ifs.chars().all(|c| c == ' ' || c == '\t' || c == '\n');
     let ch: Vec<char> = line.chars().collect();
+    // byte offset of every char, plus the end of the string
+    let mut starts: Vec<usize> = line.char_indices().map(|(i, _)| i).collect();
+    starts.push(line.len());
+    let at = |i: usize| -> usize { starts[i.min(starts.len() - 1)] };
     let is_sep = |c: char| ifs.contains(c);
-    let mut fields: Vec<Word> = Vec::new();
+    let mut fields: Vec<&'a str> = Vec::new();
     let mut i = 0;
     while i < ch.len() && is_sep(ch[i]) { i += 1; }
-    while fields.len() < n - 1 && i < ch.len() {
+    while fields.len() + 1 < n && i < ch.len() {
         let start = i;
         while i < ch.len() && !is_sep(ch[i]) { i += 1; }
-        fields.push(Word::Owned(ch[start..i].iter().collect()));
+        fields.push(&line[at(start)..at(i)]);
         if i >= ch.len() { break; }
         i += 1;
         if ws { while i < ch.len() && is_sep(ch[i]) { i += 1; } }
     }
-    let rest: String = ch[i.min(ch.len())..].iter().collect();
-    fields.push(Word::Owned(rest));
+    fields.push(&line[at(i)..]);
     fields
 }
 // @@sh_rt:endkey
@@ -2408,7 +2419,7 @@ mod tests {
         let args = [Word::Borrowed("42"), Word::Borrowed("ok"), Word::Borrowed("255")];
         assert_eq!(__sh_printf("%05d|%s|%x\n", &args), "00042|ok|ff\n");
         assert_eq!(__sh_printf("%s-%s", &[Word::Borrowed("a")]), "a-", "missing args read empty");
-        assert_eq!(__sh_printf("plain\n", &[]), "plain\n");
+        assert_eq!(__sh_printf::<Word>("plain\n", &[]), "plain\n");
 
         // ── the print path writes the sink this module owns ─────────────
         *__SH_OUT.lock().unwrap() = Some(Vec::new());
@@ -2430,6 +2441,25 @@ mod tests {
         __SH_STATE.lock().unwrap().out = None;
         assert_eq!(String::from_utf8_lossy(&done.stdout), "hi\n");
         assert!(done.status.success(), "child exit 0");
+    }
+
+    /// `read -r a b` splits the line it already holds, so the fields are
+    /// SLICES of it — `Vec<&str>`, no per-field `String`. The table is the
+    /// splitter's own semantics (which the corpus pins against bash): leading
+    /// and repeated IFS whitespace, a non-whitespace IFS, the remainder field,
+    /// a one-target read, and a multi-byte line.
+    #[test]
+    fn read_fields_are_slices_of_the_line() {
+        assert_eq!(__sh_read_fields("  a   b  c  ", " \t\n", 2), vec!["a", "b  c  "]);
+        assert_eq!(__sh_read_fields("  a   b  c  ", " \t\n", 4), vec!["a", "b", "c", ""]);
+        assert_eq!(__sh_read_fields("a:b:c", ":", 2), vec!["a", "b:c"]);
+        assert_eq!(__sh_read_fields("a b", " \t\n", 1), vec!["a b"]);
+        assert_eq!(__sh_read_fields("héllo wörld", " \t\n", 2), vec!["héllo", "wörld"]);
+        assert_eq!(__sh_read_fields("", " \t\n", 3), vec![""]);
+        // and the bytes really are borrowed from the line, not copied
+        let line = String::from("x y");
+        let f = __sh_read_fields(&line, " \t\n", 2);
+        assert_eq!(f[0].as_ptr(), line.as_ptr());
     }
 
     /// The state is the module's, and the renderer takes its declarations from

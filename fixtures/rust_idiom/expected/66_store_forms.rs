@@ -36,7 +36,7 @@ impl Drop for __ShLocalGuard {
     }
 }
 
-fn __sh_run_argv(argv: &[Word], line: u32) -> i32 {
+fn __sh_run_argv<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
     let Some(prog) = argv.first() else { return 0; };
     let mut c = std::process::Command::new(prog.as_ref());
     for a in &argv[1..] { c.arg(a.as_ref()); }
@@ -275,7 +275,7 @@ fn main() {
     __sh_v_set_s("exported", "env-value");
     __sh_v_export("exported");
     __sh_v_set_s("exported", "store-value");
-    __SH_CELLS.rc.store(__sh_run_argv(&["bash".into(), "-c".into(), "echo \"child=$exported\"".into()], 28), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run_argv::<Word>(&["bash".into(), "-c".into(), "echo \"child=$exported\"".into()], 28), Ordering::SeqCst);
     __sh_v_set_w("arr", vec!["a".into(), "b".into()]);
     { let __val = "B"; __sh_vw_w("arr", |v| { let mut b = v.borrow_mut(); let i: usize = 1; if b.len() <= i { b.resize(i + 1, Word::Borrowed("")); } b[i] = __val.into(); }); }
     println!("arr={}/{}/{}", { let __k = 0; let __n = __sh_v_len("arr"); let __idx = if __k < 0 { __n + __k } else { __k }; if __idx < 0 || __idx >= __n { std::process::exit(1); } let __i = { use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }; __sh_v_w_at("arr", __i) }, { let __k = 1; let __n = __sh_v_len("arr"); let __idx = if __k < 0 { __n + __k } else { __k }; if __idx < 0 || __idx >= __n { std::process::exit(1); } let __i = { use std::convert::TryFrom as _; usize::try_from(__idx).unwrap_or(0) }; __sh_v_w_at("arr", __i) }, (__sh_v_len("arr")));

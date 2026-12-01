@@ -1,6 +1,4 @@
 use std::sync::atomic::Ordering;
-type Word = std::borrow::Cow<'static, str>;
-
 thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
 
 
@@ -190,7 +188,7 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     print!("{s}");
 }
 
-fn __sh_printf(fmt: &str, args: &[Word]) -> String {
+fn __sh_printf<W: AsRef<str>>(fmt: &str, args: &[W]) -> String {
     let mut out = String::new();
     let mut ai = 0usize;
     loop {
@@ -239,7 +237,9 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 let mut width: i64 = 0;
                 if jp < ch.len() && ch[jp] == '*' {
                     jp += 1;
-                    let wv = args.get(ai).map(ToString::to_string).unwrap_or_default();
+                    // a `'*'` width is read, not owned: the word is borrowed
+                    // out of the argument list
+                    let wv = args.get(ai).map_or("", <W as AsRef<str>>::as_ref);
                     ai += 1;
                     width = wv.trim().parse().unwrap_or(0);
                 }
@@ -258,7 +258,8 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                     jp += 1;
                     if jp < ch.len() && ch[jp] == '*' {
                         jp += 1;
-                        let pv = args.get(ai).map(ToString::to_string).unwrap_or_default();
+                        // a `'*'` precision is read, not owned
+                        let pv = args.get(ai).map_or("", <W as AsRef<str>>::as_ref);
                         ai += 1;
                         let pn: i64 = pv.trim().parse().unwrap_or(0);
                         prec = if pn < 0 { -1 } else { pn };
@@ -278,11 +279,13 @@ fn __sh_printf(fmt: &str, args: &[Word]) -> String {
                 let conv = ch[jp];
                 i = jp + 1;
                 if conv == '%' { out.push('%'); continue; }
-                let arg = args.get(ai).map(ToString::to_string).unwrap_or_default();
+                // the conversion argument is borrowed for the call below;
+                // nothing here ever needs an owned copy of a word
+                let arg = args.get(ai).map_or("", <W as AsRef<str>>::as_ref);
                 ai += 1;
                 let want: usize = usize::try_from(width).unwrap_or(0);
                 let p = prec;
-                let Some(piece) = __sh_printf_conv(conv, &flags, want, p, &arg) else {
+                let Some(piece) = __sh_printf_conv(conv, &flags, want, p, arg) else {
                     // Already documented where it is decided, inside
                     // __sh_printf_conv: bash rejects an unknown directive, and
                     // a valid one this backend cannot render faithfully
@@ -324,9 +327,11 @@ struct __ShCells {
 static __SH_CELLS: __ShCells = __ShCells {
     arith_word_fail: std::sync::atomic::AtomicBool::new(false),
 };
+type Word = std::borrow::Cow<'static, str>;
+
 fn main() {
     let fmt = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}\\n", "%#o", "%#08o", "%08.3o", "%#.4x", "%#08x", "%+.3d", "% 08d", "%05s", "%05c");
-    __sh_print_words::<Word>(&[&[/* __sh_printf kept: the format is a run-time value (a store read, a variable or a substitution result), not a render-time literal */ __sh_printf(&fmt, &["8".into(), "8".into(), "8".into(), "16".into(), "255".into(), "7".into(), "5".into(), "ab".into(), "xy".into()]).into()]]);
+    __sh_print_words::<Word>(&[&[/* __sh_printf kept: the format is a run-time value (a store read, a variable or a substitution result), not a render-time literal */ __sh_printf(&fmt, &["8", "8", "8", "16", "255", "7", "5", "ab", "xy"]).into()]]);
     let bfmt = format!("{}|{}|{}|{}|{}\\n", "%10b", "%-10b", "%010b", "%.3b", "%10.2b");
-    __sh_print_words::<Word>(&[&[/* __sh_printf kept: the format is a run-time value (a store read, a variable or a substitution result), not a render-time literal */ __sh_printf(&bfmt, &["a\\tb".into(), "a\\tb".into(), "ab".into(), "abcdef".into(), "abcdef".into()]).into()]]);
+    __sh_print_words::<Word>(&[&[/* __sh_printf kept: the format is a run-time value (a store read, a variable or a substitution result), not a render-time literal */ __sh_printf(&bfmt, &["a\\tb", "a\\tb", "ab", "abcdef", "abcdef"]).into()]]);
 }

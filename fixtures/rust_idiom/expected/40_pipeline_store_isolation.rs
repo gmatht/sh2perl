@@ -77,24 +77,30 @@ fn __sh_readline() -> (String, bool) {
     (String::from_utf8_lossy(&buf).into_owned(), any)
 }
 
-fn __sh_read_fields(line: &str, ifs: &str, n: usize) -> Vec<Word> {
-    if n <= 1 || ifs.is_empty() { return vec![Word::Owned(line.to_string())]; }
+fn __sh_read_fields<'a>(line: &'a str, ifs: &str, n: usize) -> Vec<&'a str> {
+    // The fields are SLICES of the line, not copies: `read -r a b` only ever
+    // splits text it already holds, so the words borrow it (`&'a str`) instead
+    // of allocating a `String` per field. The last field is the remainder.
+    if n <= 1 || ifs.is_empty() { return vec![line]; }
     let ws = ifs.chars().all(|c| c == ' ' || c == '\t' || c == '\n');
     let ch: Vec<char> = line.chars().collect();
+    // byte offset of every char, plus the end of the string
+    let mut starts: Vec<usize> = line.char_indices().map(|(i, _)| i).collect();
+    starts.push(line.len());
+    let at = |i: usize| -> usize { starts[i.min(starts.len() - 1)] };
     let is_sep = |c: char| ifs.contains(c);
-    let mut fields: Vec<Word> = Vec::new();
+    let mut fields: Vec<&'a str> = Vec::new();
     let mut i = 0;
     while i < ch.len() && is_sep(ch[i]) { i += 1; }
-    while fields.len() < n - 1 && i < ch.len() {
+    while fields.len() + 1 < n && i < ch.len() {
         let start = i;
         while i < ch.len() && !is_sep(ch[i]) { i += 1; }
-        fields.push(Word::Owned(ch[start..i].iter().collect()));
+        fields.push(&line[at(start)..at(i)]);
         if i >= ch.len() { break; }
         i += 1;
         if ws { while i < ch.len() && is_sep(ch[i]) { i += 1; } }
     }
-    let rest: String = ch[i.min(ch.len())..].iter().collect();
-    fields.push(Word::Owned(rest));
+    fields.push(&line[at(i)..]);
     fields
 }
 
@@ -265,7 +271,7 @@ let __sh_vsnap4 = __sh_v_fork();
     while {
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
-__sh_v_set_s("v", __f.first().cloned().unwrap_or_default());
+__sh_v_set_s("v", __f.first().copied().unwrap_or_default());
 __SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
 } {
@@ -302,7 +308,7 @@ let __sh_vsnap7 = __sh_v_fork();
     let _ = {
 let (__ln, __any) = __sh_readline();
 let __f = __sh_read_fields(&__ln, " \t\n", 1);
-__sh_v_set_s("k", __f.first().cloned().unwrap_or_default());
+__sh_v_set_s("k", __f.first().copied().unwrap_or_default());
 __SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
 };

@@ -531,7 +531,7 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 // folded literal-format site is one borrowed `&[&["…"]]` word vector plus the
 // printed word, the same shape every other folded site produces. No fixture
 // lost one.
-const WBV_MIN: usize = 269;
+const WBV_MIN: usize = 285;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -726,6 +726,8 @@ const PRINTF_CONV_FIXTURES: &[(&str, &str)] = &[
 /// satisfied by a program nobody measured.
 const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
     ("07_redirect", 1, "every format here is a render-time literal"),
+    ("81_word_vectors_static", 2, "every format here is a render-time literal"),
+    ("82_word_vectors_mixed", 4, "every format here is a render-time literal"),
     ("19_printf_literal", 8, "every format here is a render-time literal"),
     ("21_pipeline_interleave", 8, "every format here is a render-time literal"),
     ("23_promote_split", 1, "every format here is a render-time literal"),
@@ -768,7 +770,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
 
 /// Corpus total of specialized call sites, pinned exactly. It may only grow:
 /// a literal format that falls back to the interpreter fails the run.
-const PRINTF_SPECIALIZED_TOTAL: usize = 117;
+const PRINTF_SPECIALIZED_TOTAL: usize = 123;
 
 /// The ONLY call sites still on `__sh_printf`, with the reason each cannot be
 /// specialized. All three formats are VALUES at run time (a store read or a
@@ -883,7 +885,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 // 173 before `79_all_let` / `80_poison_names`: 79 adds none (every name is a
 // `let`), 80 adds 11 — its poison names are store values, which are text by
 // construction, and that is the cost the fixture exists to pin.
-const TOS_MAX: usize = 184;
+const TOS_MAX: usize = 180;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -931,6 +933,8 @@ const STATICS_MAX: usize = 3;
 /// run at the fixture that did it.
 const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
     ("03_capture", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("81_word_vectors_static", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("82_word_vectors_mixed", 3, "one store, one state, one cells block — the program's whole static set"),
     ("04_function", 1, "one store, one state, one cells block — the program's whole static set"),
     ("05_array", 1, "one store, one state, one cells block — the program's whole static set"),
     ("06_arith_i64", 1, "one store, one state, one cells block — the program's whole static set"),
@@ -1072,7 +1076,7 @@ const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
 // writes to the tracked stdout needs `__SH_OUTFILE_TL` and `__SH_STATE`, which
 // every printf fixture already declared — the overflow fixture had none of
 // them before because it only used `echo`.
-const STATICS_TOTAL: usize = 164;
+const STATICS_TOTAL: usize = 170;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1317,8 +1321,8 @@ const VSTORE_MAX: usize = 1;
 /// only when a name enters or leaves it — so widening the promotion slice (a
 /// name leaving without being promised), a leaked store access in a fully
 /// promoted program, or a second store, all move a pin.
-const STORE_DECLS_TOTAL: usize = 41;
-const STORE_KEYS_TOTAL: usize = 101;
+const STORE_DECLS_TOTAL: usize = 42;
+const STORE_KEYS_TOTAL: usize = 102;
 
 /// Programs whose every store-resident name is a `let`: they must declare no
 /// store and address no key. This is the promotion boundary seen from the
@@ -1327,6 +1331,8 @@ const STORE_KEYS_TOTAL: usize = 101;
 const STORE_FREE_FIXTURES: &[&str] = &[
     // a function-local name the slice proves no callee can see
     "72_promote_local_fn",
+    // every word vector is literal, so no name ever reaches the store
+    "81_word_vectors_static",
     // EVERY name promoted: the program has no store at all
     "79_all_let",
 ];
@@ -1382,7 +1388,7 @@ const WVO_FIXTURES: &[(&str, usize, &str)] = &[];
 /// harness still demands pin == measured, so the direction documents intent
 /// and never buys slack. A widening that touches a listed program moves this
 /// total AND that program's own row.
-const PROMOTED_TOTAL: usize = 93;
+const PROMOTED_TOTAL: usize = 94;
 
 /// The promotion counter per fixture, at its measured value. Every program
 /// listed promotes exactly this many names; every program NOT listed promotes
@@ -1393,6 +1399,10 @@ const PROMOTED_TOTAL: usize = 93;
 /// counts are made of (from both sides: promoted, and refused-with-reason).
 const PROMOTED_FIXTURES: &[(&str, usize)] = &[
     ("01_assign", 2),
+    // `name=$(printf '%s' mixed.txt)`: one promoted name beside a store
+    // array, so the mixed-word-vector fixture also proves a capture can be a
+    // `let`
+    ("82_word_vectors_mixed", 1),
     ("02_regex", 1),
     ("03_capture", 1),
     ("04_function", 1),
@@ -1704,7 +1714,7 @@ impl Census {
             word_borrowed: count("&[&["),
             to_string: count(".to_string()"),
             lit_tos: count("\".to_string()"),
-            printf_fn: count("fn __sh_printf("),
+            printf_fn: count("fn __sh_printf<"),
             printf_call: count("__sh_printf(") - count("fn __sh_printf("),
             printf_conv: count("__sh_printf_conv(") - count("fn __sh_printf_conv("),
             arith_plain: arith_plain(code),
@@ -2309,6 +2319,29 @@ fn attr_suppression(line: &str) -> bool {
 }
 
 const WORD_VEC_EXPECT: &[(&str, &[&str], &[&str])] = &[
+    (
+        // ALL-literal vectors: the static borrowed shape, with no `.into()`,
+        // no `Vector`, no `String` and no allocation per word.
+        "81_word_vectors_static",
+        &[
+            "__sh_print_words(&[&[\"done\"]]",
+            "__sh_print_words(&[&[\"one\\ntwo\\nthree\\n\"]], false)",
+            "__sh_pipe(&[&[\"sort\"]]",
+            "for w in [\"alpha\", \"beta\"]",
+        ],
+        &["vec![\"done\"", "vec![\"sort\"", "\"done\".to_string()"],
+    ),
+    (
+        // ONE run-time word: the list stays in the canonical Cow form, so a
+        // literal element is still borrowed (`.into()` is `Cow::Borrowed`)
+        // and only the dynamic word owns its text.
+        "82_word_vectors_mixed",
+        &[
+            "__sh_v_set_w(\"arr\", vec![\"first\".into(), \"second\".into()])",
+            "__sh_run_argv::<Word>(&[\"grep\".into(), \"needle\".into(), name.into()]",
+        ],
+        &["vec![\"grep\"", "\"needle\".to_string()"],
+    ),
     (
         "65_word_vectors",
         &[

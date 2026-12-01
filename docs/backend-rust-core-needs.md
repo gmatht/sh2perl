@@ -293,6 +293,61 @@ now emits one flattened `vec!["[a]=v".into(), "[b]=w".into()]` with no
 inherent and named: a store `String` (`__sh_v_s`), a `Word::Owned` element built
 from a number's decimal text, and an assoc-array key (`HashMap` owns keys).
 
+#### 5.2b-iii The all-literal slice has ONE canonical shape
+
+A group whose every word is a render-time literal drops the coercion entirely:
+`&["wc", "-l"]`, never `&["wc".into(), "-l".into()]`. The decision is one pass,
+`static_literal_word_lists` in `rust_backend` (immediately after
+`borrow_word_vecs`), so there is a single place that picks the shape:
+
+| the list | element type | emitted |
+|---|---|---|
+| every word literal | `&'static str` | `__sh_pipe(&[&["wc", "-l"]], …)` |
+| at least one word dynamic | `Word` = `Cow<'static, str>` | `__sh_run_argv::<Word>(&["grep".into(), "needle".into(), name.into()], …)` |
+
+The mixed list keeps the Cow element for EVERY word, so its literals are
+`Cow::Borrowed` and still allocate nothing; the `::<Word>` turbofish only pins
+the element type the old `&[Word]` parameter used to pin (`"lit".into()` on its
+own cannot choose among the `AsRef<str>` impls and is `E0283` without it).
+Both shapes reach the same helpers — `__sh_wq`, `__sh_printf`, `__sh_stage`,
+`__sh_ps_spawn`, `__sh_run_argv`, `__sh_pipe`, `__sh_print_words` are all
+`W: AsRef<str>` in `src/sh_rt.rs` — one seam, no parallel helper and no second
+render path.
+
+Two more places stopped copying text they only read:
+
+- `__sh_read_fields` returns `Vec<&'a str>`: the fields of a `read` line are
+  SLICES of that line (`read -r a b` splits text it already holds), so a field
+  costs no `String`; a target materialises text (`.copied()`, not `.cloned()`)
+  only where a `String` binding or the store needs one.
+- `__sh_printf` reads its `%s`/`%*` arguments as `&str`
+  (`map_or("", <W as AsRef<str>>::as_ref)`) instead of owning each one.
+
+Measured on the SAME 81 programs before and after: `tos` 184 -> **175** (-9:
+the nine `read`-family fixtures lose their field copy, the three
+`printf`-interpreter fixtures lose three argument copies each). The corpus
+total with the two new fixtures is **180** (`TOS_MAX`); `wvb` 269 -> **285**
+(`WBV_MIN`), `wvo` still 0, `ltos` still 4.
+
+`81_word_vectors_static` pins the static shape (`&[&["done"]]`,
+`&[&["sort"]]`, `for w in ["alpha", "beta"]`, an all-literal printf cohort) and
+is a `STORE_FREE_FIXTURES` program — no name ever reaches the store.
+`82_word_vectors_mixed` pins the Cow shape
+(`__sh_run_argv::<Word>(&["grep".into(), "needle".into(), name.into()])`,
+`__sh_v_set_w("arr", vec!["first".into(), "second".into()])`); both are in
+`WORD_VEC_EXPECT`, whose forbidden list (`vec!["done"`, `vec!["grep"`,
+`"done".to_string()`) fails the run if an owning shape comes back.
+
+WHERE THE REMAINING 180 `.to_string()` CALLS ARE (all genuinely dynamic text,
+none of them a literal word): 57 are store map keys (`entry(name.to_string())`
+— the store owns its keys), 42 are `Cow::Owned(<num>.to_string())` (a number's
+decimal text IS new text), 17 are `err.to_string()` on an `io::Error`, and the
+rest are a runtime line or format result being handed to the text store
+(`__sh_v_set_s("n", <arith text>)`, `format!(…)` as an owning argument) plus
+the 4 pinned `ltos` seeds.
+
+WORD VECTORS BUILT FROM LITERALS BORROW
+
 The second borrow this slice takes is the SEED: a single-write local seeded by a
 literal binds the `&'static str` it already is, so `local step=1` read as a
 number is `let step = "1";` instead of `let step = "1".to_string();`

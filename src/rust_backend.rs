@@ -4451,6 +4451,163 @@ fn lit_core(s: &str) -> Option<&str> {
     }
 }
 
+/// Call heads whose word-list parameter is generic over `AsRef<str>`
+/// (`sh_rt::__sh_wq` / `__sh_printf` / `__sh_stage` / `__sh_ps_spawn` /
+/// `__sh_run_argv`): an ALL-LITERAL list there needs no `Word` element at all,
+/// so the per-element `.into()` coercion is dropped and the list is the same
+/// static borrowed slice the print helpers already take
+/// (`__sh_print_words(&[&["done"]])`):
+///
+///     __sh_stage(&["wc".into(), "-l".into()], …)   ->   __sh_stage(&["wc", "-l"], …)
+///
+/// A list with ANY run-time word keeps the `Cow` element type (`.into()` on a
+/// `&'static str` is `Cow::Borrowed` — borrowed, never a `String`), so the
+/// mixed case has exactly one canonical form and it allocates nothing for the
+/// literal words.
+const WORD_LIST_HEADS: &[&str] = &[
+    "__sh_wq(",
+    "__sh_printf(",
+    "__sh_stage(",
+    "__sh_ps_spawn(",
+    "__sh_run_argv(",
+];
+
+/// Split on top-level commas, respecting string literals (a format or an
+/// argument may hold a comma) and bracket nesting. Byte ranges into `body`.
+fn split_top_level_commas(body: &str) -> Vec<(usize, usize)> {
+    let b = body.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if in_str => i += 1,
+            b'"' => in_str = !in_str,
+            b'[' | b'(' | b'{' if !in_str => depth += 1,
+            b']' | b')' | b'}' if !in_str => depth -= 1,
+            b',' if !in_str && depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push((start, body.len()));
+    parts
+}
+
+/// The index of the `]` that closes the `[` at `open`, string-aware.
+fn matching_bracket(text: &str, open: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if in_str => i += 1,
+            b'"' => in_str = !in_str,
+            b'[' if !in_str => depth += 1,
+            b']' if !in_str => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The `__sh_*` call head whose arguments contain byte `at`, if any: the
+/// nearest `__sh_` identifier followed by `(` that is still OPEN at `at`.
+fn enclosing_word_head(text: &str, at: usize) -> Option<(&'static str, usize)> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for h in WORD_LIST_HEADS {
+        let name = &h[..h.len() - 1];
+        let mut from = 0usize;
+        while let Some(p) = text[from..at].find(name) {
+            let pos = from + p;
+            let paren = pos + name.len();
+            // the call's `(` must still be open at `at`: no `)` in between
+            if text[paren..].starts_with('(') && !text[paren..at].contains(')') {
+                if best.map(|(bp, _)| pos > bp).unwrap_or(true) {
+                    best = Some((pos, h));
+                }
+            }
+            from = pos + 1;
+        }
+    }
+    best.map(|(pos, h)| (h, pos + h.len() - 1))
+}
+
+/// One element of a literal list: `"lit"` or `"lit".into()`.
+fn literal_word_element(e: &str) -> Option<(&str, bool)> {
+    let t = e.trim();
+    match t.strip_suffix(".into()") {
+        Some(base) if is_str_lit(base.trim_end()) => Some((base.trim_end(), true)),
+        _ if is_str_lit(t) => Some((t, false)),
+        _ => None,
+    }
+}
+
+/// `&["wc".into(), "-l".into()]` -> `&["wc", "-l"]`, for the generic
+/// word-list helpers only. Every list the pass cannot prove all-literal is
+/// left byte-for-byte alone.
+fn static_literal_word_lists(text: &str) -> String {
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find("&[") {
+        let at = i + rel;
+        let open = at + 1;
+        let Some(close) = matching_bracket(text, open) else {
+            i = at + 1;
+            continue;
+        };
+        if let Some((head, paren)) = enclosing_word_head(text, at) {
+            let body = &text[open + 1..close];
+            let parts = split_top_level_commas(body);
+            let mut lits: Vec<&str> = Vec::new();
+            let mut coerced = false;
+            let mut all = true;
+            for (s0, s1) in &parts {
+                match literal_word_element(&body[*s0..*s1]) {
+                    Some((lit, had_into)) => {
+                        lits.push(lit);
+                        coerced |= had_into;
+                    }
+                    None => {
+                        all = false;
+                        break;
+                    }
+                }
+            }
+            if all && coerced && !lits.is_empty() {
+                edits.push((open + 1, close, lits.join(", ")));
+            } else if !all && body.contains(".into()") {
+                // ONE dynamic word: the list is the canonical Cow form, and
+                // `"lit".into()` cannot pick its `AsRef` impl on its own, so
+                // the element type is pinned the way the old `&[Word]`
+                // parameter pinned it.
+                let call = paren + 1 - head.len(); // the head's first byte
+                if !text[call..paren].contains("::<") {
+                    edits.push((paren, paren, "::<Word>".to_string()));
+                }
+            }
+        }
+        i = at + 1;
+    }
+    let mut out = text.to_string();
+    for (from, to, rep) in edits.into_iter().rev() {
+        out.replace_range(from..to, &rep);
+    }
+    out
+}
+
 fn borrow_word_vecs(text: &str) -> String {
     // 1. `"lit".to_string().into()` → `"lit".into()`: a literal word needs a
     //    borrowed tag, never a freshly allocated `String`.
@@ -7605,6 +7762,10 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // one decision point is `borrow_word_vecs`), then the idiom pass that
     // moves a bare argument into its `{}` placeholder.
     let text = borrow_word_vecs(&text);
+    // All-literal word lists passed to the generic word-list helpers drop
+    // their per-element `.into()`: `&["wc", "-l"]` is a static borrowed
+    // slice, the canonical shape.
+    let text = static_literal_word_lists(&text);
     // A literal argument is text, not a slot (clippy's "literal with an empty
     // format string"). This runs BEFORE `inline_format_args`, so a slot that
     // survives can still have its bare identifier moved into it.
@@ -12295,10 +12456,10 @@ impl Render {
                 } else {
                     format!("__f.get({idx})")
                 };
-                let get = format!("{at}.cloned().unwrap_or_default().to_string()");
+                let get = format!("{at}.copied().unwrap_or_default().to_string()");
                 // the same value for the TEXT store: `__f` yields `Word`
                 // (a `Cow`), which `impl Into<String>` takes unconverted
-                let get_word = format!("{at}.cloned().unwrap_or_default()");
+                let get_word = format!("{at}.copied().unwrap_or_default()");
                 // A pure expression builder must not touch the output
                 // buffer: `write_str`/`write_num` call `emit`, which
                 // appends (depth-indented) to `self.out` AND can push a
@@ -26500,6 +26661,42 @@ mod tests {
     }
 
     #[test]
+    fn static_literal_word_lists_drops_into_only_for_all_literal_lists() {
+        use super::static_literal_word_lists;
+        // an all-literal argv becomes the canonical static slice
+        assert_eq!(
+            static_literal_word_lists(
+                r#"__sh_stage(&["wc".into(), "-l".into()], None, Some("pipe_in.txt"), None, false, 12)"#
+            ),
+            r#"__sh_stage(&["wc", "-l"], None, Some("pipe_in.txt"), None, false, 12)"#
+        );
+        assert_eq!(
+            static_literal_word_lists(r#"__sh_printf(&fmt, &["txt".into(), "a".into()])"#),
+            r#"__sh_printf(&fmt, &["txt", "a"])"#
+        );
+        // ONE dynamic word keeps the whole list in the Cow form, and the
+        // element type is pinned where the old `&[Word]` parameter pinned it
+        assert_eq!(
+            static_literal_word_lists(r#"__sh_printf(&fmt, &["a".into(), x])"#),
+            r#"__sh_printf::<Word>(&fmt, &["a".into(), x])"#
+        );
+        assert_eq!(
+            static_literal_word_lists(r#"__sh_ps_spawn(&["cat".into(), __sh_v_s("t").into()], None)"#),
+            r#"__sh_ps_spawn::<Word>(&["cat".into(), __sh_v_s("t").into()], None)"#
+        );
+        // a callee that is NOT generic over AsRef<str> keeps its `Word` list
+        let other = r#"__sh_v_set_w("arr", vec!["a".into(), "b".into()])"#;
+        assert_eq!(static_literal_word_lists(other), other);
+        let cat = r#"__sh_cat(&["a".into()])"#;
+        assert_eq!(static_literal_word_lists(cat), cat);
+        // a comma inside a literal is not an element separator
+        assert_eq!(
+            static_literal_word_lists(r#"__sh_printf(&f, &["a,b".into(), "c".into()])"#),
+            r#"__sh_printf(&f, &["a,b", "c"])"#
+        );
+    }
+
+    #[test]
     fn borrow_word_vecs_renders_static_slices_and_keeps_cow_for_runtime() {
         // (a) all-literal → a static slice of static slices, no `vec!`,
         // no `.into()`, no `String`
@@ -29709,7 +29906,7 @@ mod printf_interpreter_tests {
     fn computed_format_keeps_the_interpreter() {
         let out = render("f='%5s'\nprintf \"$f\\n\" \"$x\"\n");
         assert!(
-            out.contains("fn __sh_printf(fmt: &str"),
+            out.contains("fn __sh_printf<W: AsRef<str>>(fmt: &str"),
             "a computed format lost the interpreter:\n{out}"
         );
         assert!(
