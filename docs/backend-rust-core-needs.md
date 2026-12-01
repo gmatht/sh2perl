@@ -609,28 +609,43 @@ with the reason per name.
   `[6]\n[7]`, the width as a value); with the star fold it emits neither.
   Corpus totals did not move: `pfn` 3, `pfc` 4, `pfv` 11, `tos` 177,
   `ltos` 6.
-- **The runtime is a REAL module in the crate, not only string literals.**
-  Every generated program still carries the `__sh_*` helpers it needs (that is
-  what makes it one self-contained file, and it is not going away), but those
+- **The runtime IS a module in the crate, not string literals.** Every
+  generated program still carries the `__sh_*` helpers it needs (that is what
+  makes it one self-contained file, and it is not going away), but those
   helpers used to exist ONLY as string literals inside `helper_source`, so the
   compiler never saw them and the only way to test one was to render a shell
-  program, write a Rust file and run it. `src/sh_rt.rs` is now the other side:
-  the pure helpers (arithmetic `add`/`sub`/`mul`/`neg`/`shl`/`shr`/`pow`, the
-  numeric reads `atoi`/`atou`/`atof`/`i64`, and `len`/`basename`) are ordinary
-  `pub fn` items, so the crate TYPE-CHECKS them on every `cargo build` and
-  `cargo test` exercises their bash semantics directly (wrapping on overflow in
-  a debug build, `2^64` masking to 1 on `<<`, a negative exponent being 1, a
-  signed `-0x10` NOT being bash's hex shape, unsigned reads keeping the top
-  bit, `${#s}` counting characters). The two copies cannot drift:
-  `sh_rt::emitted_text` hands the renderer's own bytes back out of the module
-  and `sh_rt_module_matches_emitted_helpers` asserts they are byte-identical,
-  so editing one without the other fails a test instead of silently changing
-  every generated program. Emitted output is untouched by this seam — the
-  expected files did not change. The state-touching helpers
-  (`__sh_print_words`, the store, `__sh_printf`, the pipeline runners) read the
-  per-program globals (`__SH_STATE`, `__SH_VARS`, `__SH_CELLS`), which are
-  emitted and pruned per program; they follow the same seam once that state is
-  a module value rather than program-level statics.
+  program, write a Rust file and run it.
+  - `src/sh_rt.rs` now holds **every** helper group the renderer can emit (91).
+    The renderer does not have a copy: `helper_source` IS `sh_rt::group`,
+    which extracts the group's text back out of the module's source, so the
+    two sides cannot disagree — an edit in the module changes the emitted
+    program, and there is nowhere else to edit. Emitted output is untouched:
+    `rust_fixtures --check` reports all 79 fixtures byte-identical.
+  - The state is the module's. `Word`, the word/variable store structs, the
+    sink, the status cells and the merged `__ShState`/`__ShCells` are
+    DECLARED in `sh_rt.rs`, and the renderer's preamble now takes those
+    declarations from it (`sh_rt::decl`). That is what let the state-touching
+    helpers move: `__sh_print_words`, the store accessors, `__sh_printf`, the
+    printf decomposition and the pipeline runners (`__sh_ps_spawn` and
+    friends) are ordinary `pub fn` items.
+  - `cargo test` drives them directly with no generated program in the loop:
+    store round-trip (scalar, word vector, index, unset), `__sh_printf`'s
+    format decomposition, `__sh_print_words` writing the sink the module owns
+    (both the escape and no-escape shapes), and `__sh_ps_spawn` running a real
+    child. Semantics pinned the same way the pure cohort was: wrapping on
+    overflow in a debug build, `2^64` masking to 1 on `<<`, a negative
+    exponent being 1, a signed `-0x10` not being bash's hex shape, unsigned
+    reads keeping the top bit, `${#s}` counting characters.
+  - Drift is checked in BOTH directions by one test: every `HELPER_ORDER` key
+    must render non-empty text that is exactly the module's, and every group
+    marker in the module must be a name the registry can ask for (a group with
+    no renderer arm is text that has already drifted). That second direction
+    immediately found one: `__sh_mod_is_zero` was defined but not in
+    `HELPER_ORDER` and called by nothing — dead helper text, now removed.
+  - The few helpers the renderer emits in two ALTERNATIVE shapes
+    (`__sh_print_words` with/without the escape arm, `__sh_v_put`/`__sh_v_unset`
+    with/without the readonly refusal) live in one submodule per variant, since
+    a program has exactly one of each; the groups carry the variant asked for.
 - **ONE store, and the redirect sink lives in it.** The variable store
   (`__SH_VARS`: a thread-local `RefCell<__ShStore>` holding
   `BTreeMap<String, __ShVar>` plus the refusal state) was already the single
