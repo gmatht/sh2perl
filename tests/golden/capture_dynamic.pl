@@ -10,7 +10,7 @@ sub __sh_str {
 my $y;
 my $z;
 
-$y = "world";
+$y = ("world" // '');
 $z = do { my $__cap = ''; { local *STDOUT; open(STDOUT, '>', \$__cap) or die "capture: $!\n";     print(join(' ', grep { defined($_) && length($_) } split(/\s+/, __sh_str($y))), "\n");
     $? = 0 << 8;
 ;; } $__cap =~ s/\n+\z//; $__cap };

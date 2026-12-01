@@ -4,7 +4,7 @@ use warnings;
 my $greeting;
 my $x;
 
-$greeting = "hi";
+$greeting = ("hi" // '');
 $x = do { my $__cap = ''; { local *STDOUT; open(STDOUT, '>', \$__cap) or die "capture: $!\n";     print($greeting, "\n");
     $? = 0 << 8;
     $? = 0 << 8;
