@@ -151,6 +151,23 @@ fn __sh_readline() -> (String, bool) {
     (String::from_utf8_lossy(&buf).into_owned(), any)
 }
 
+/// The field separator a split uses, read at RUN time as bash does.
+///
+/// An UNSET `IFS` means the default three whitespace characters; an EMPTY one
+/// disables word splitting entirely (the split helpers already return the word
+/// unchanged for an empty separator); anything else (a script's `IFS=:`) is the
+/// separator set. `IFS` is on the promotion poison list, so it is always the
+/// store's entry and this read can never be shadowed by a `let`.
+fn __sh_ifs() -> std::borrow::Cow<'static, str> {
+    // a BORROWED default: the unset case allocates nothing at all, and the
+    // call sites take `&__sh_ifs()` as the `&str` they need
+    if __sh_v_get("IFS").is_some() {
+        std::borrow::Cow::Owned(__sh_v_s("IFS"))
+    } else {
+        std::borrow::Cow::Borrowed(" \t\n")
+    }
+}
+
 fn __sh_read_fields<'a>(line: &'a str, ifs: &str, n: usize) -> Vec<&'a str> {
     // The fields are SLICES of the line, not copies: `read -r a b` only ever
     // splits text it already holds, so the words borrow it (`&'a str`) instead
@@ -571,7 +588,7 @@ let __sh_vsnap6 = __sh_v_fork();
         let mut __sh_while_last5 = 0;
         while {
 let (__ln, __any) = __sh_readline();
-let __f = __sh_read_fields(&__ln, " \t\n", 1);
+let __f = __sh_read_fields(&__ln, &__sh_ifs(), 1);
 __sh_v_set_s("w", __f.first().copied().unwrap_or_default());
 __SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
@@ -650,7 +667,7 @@ __sh_v_restore(__sh_vsnap6);
             let mut __sh_while_last9 = 0;
             while {
 let (__ln, __any) = __sh_readline();
-let __f = __sh_read_fields(&__ln, " \t\n", 1);
+let __f = __sh_read_fields(&__ln, &__sh_ifs(), 1);
 __sh_v_set_s("w", __f.first().copied().unwrap_or_default());
 __SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any
@@ -754,7 +771,7 @@ __any
             let mut __sh_while_last13 = 0;
             while {
 let (__ln, __any) = __sh_readline();
-let __f = __sh_read_fields(&__ln, " \t\n", 1);
+let __f = __sh_read_fields(&__ln, &__sh_ifs(), 1);
 __sh_v_set_s("w", __f.first().copied().unwrap_or_default());
 __SH_CELLS.rc.store(i32::from(!__any), Ordering::SeqCst);
 __any

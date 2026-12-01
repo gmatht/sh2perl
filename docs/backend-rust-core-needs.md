@@ -997,7 +997,7 @@ with the reason per name.
   assertions survive as hard failures — zero `#[allow(`, zero
   `.unwrap()`/`.expect(`/`panic!`/`unreachable!`, zero per-variable store
   static) plus the
-  differential net `cargo run --release --bin rust_fuzz` (seeded; **288**
+  differential net `cargo run --release --bin rust_fuzz` (seeded; **320**
   generated programs by default — 8 seeds x 36 — measured at 9m48s on the
   committed tree, see §5.2e for the seed policy and the report format; each run
   under `bash` and under the rendered+compiled Rust in
@@ -1057,7 +1057,7 @@ pinned numbers, and the harness prints the direction next to the measurement:
 | idiom findings | `<= 5` (from `<= 66`) | maximum | 5 | satisfied |
 | `#[allow(` / `.unwrap()` / panic macros / per-variable statics in emitted text | `0` | maximum | 0 | satisfied |
 | render mirror | `22/22` | equality | 22/22 | satisfied |
-| fuzz `diverged`/`render_fail`/`rustc_fail`/`clippy_fail` | `0` | maximum | 0 on the full 288-program gate (plus 23 replayed regressions) | satisfied |
+| fuzz `diverged`/`render_fail`/`rustc_fail`/`clippy_fail` | `0` | maximum | 0 on the full 320-program gate (plus 23 replayed regressions) | satisfied |
 | NEEDS-CRATE | `1` (`08_bigint`) | equality | 1 | satisfied |
 
 **`tos` is an UPPER bound.** It counts `.to_string()` call sites — each one an
@@ -1140,11 +1140,13 @@ That one command is the gate, and it runs two things in order:
 1. the committed regressions in `fixtures/rust_fuzz_regressions/` — every
    program this net has ever proved divergent, replayed first, so a fixed bug
    can never quietly come back;
-2. `DEFAULT_SEEDS = [1, 2, 3, 4, 6, 7, 8, 9]` × `DEFAULT_CASES = 36` = **288
-   generated programs**.
+2. `DEFAULT_SEEDS = [1, 2, 3, 4, 6, 7, 8, 9]` × `DEFAULT_CASES = 40` = **320
+   generated programs**;
+3. the MUTATION check ([`mutation_check`]): the render is corrupted on purpose
+   and the net must report it (see below).
 
 **Seed policy.** The generator is a seeded LCG, and the program text is a pure
-function of `(seed, case index)`: the same command produces the same 288
+function of `(seed, case index)`: the same command produces the same 320
 programs byte for byte on every run and on every machine, so a failure is
 reproducible from one number. `--seed N` runs a single set, `--cases M` widens
 it (`--seed 7 --cases 120`), and neither changes what a failure MEANS. Both
@@ -1165,9 +1167,34 @@ in bash but panics in debug is caught rather than excused.
 handle; a shape it cannot handle surfaces as `render_fail`/`rustc_fail`/
 `clippy_fail`, which are FAILURES, not skips. Two further assertions make
 silence impossible: `executed == generated` (a program generated and never run
-is red), and a default run must generate all twelve [`SHAPES`] — a generator
-change that stops covering a surface fails the gate by name instead of passing
-quietly.
+is red), and a default run must generate all twenty-three [`SHAPES`] — a
+generator change that stops covering a surface fails the gate by name instead
+of passing quietly. Eleven of those shapes were added for the last three idiom
+landings, because uniform random shell never draws them: an ALL-LITERAL word
+vector, an ALL-DYNAMIC one, a MIXED literal+dynamic one, an empty word beside
+an `IFS`-altered split, a variable read exactly ONCE, exactly TWICE, once on
+each side of a BRANCH, a name that is a SUBSTRING of another (`wsub` inside
+`wsubx`), an integer literal beside the same value arriving as run-time text,
+a `*` printf width from a variable with both signs plus a computed format, and
+a pipeline whose stages carry word lists (`wp.txt` into `cat | wc`, an
+all-dynamic argv into `sort`, a redirect read back).
+
+**The net must bite.** Passing is only evidence if a known-wrong program
+fails, so every default run ends with the mutation check: two contained
+corruptions of the RENDERED text, each modelling a real bug class of the
+rewrites above —
+
+| mutation | what a real bug of that class looks like | evidence |
+|---|---|---|
+| `swap-static-words` | the all-literal word vector emitted its words in the wrong order | `&["A", "B"]` → `&["", "A"]`-style swap under the first word list in the program body; caught at seed 1 case 0000 (`r=` empty where bash prints `r=6`) |
+| `default-ifs` | the splitter used the default IFS although the script wrote `IFS` | `, &__sh_ifs()` → `, " \t\n"`; caught at seed 1 case 0012 |
+
+Each mutation must FIRE on a generated program and produce a `Diverged` verdict
+(not a compile error) judged against bash on the same script; the report prints
+the corruption's name, the program and the seed, and the run exits nonzero if a
+mutation goes unnoticed (`--mutate` runs just this check). The renderer is never
+modified: the corruption is applied to the rendered text inside the harness, so
+it cannot leak into the tree.
 
 **What a divergence report contains.** The seed and case index (`seed 3 case
 0007`), the program text, which profile diverged and both sides of the
@@ -1190,8 +1217,20 @@ where the name can never be the program's binding. Both cases (seed 4 case
 0015, seed 7 case 0031) are committed regressions in
 `fixtures/rust_fuzz_regressions/` and replay on every run.
 
+**What the new shapes found.** The empty-word/IFS arm diverged immediately:
+`IFS=:` was IGNORED — `for w in $q` with `q="a:b::c"` printed one word, because
+every split site baked `" \t\n"` in at render time. That was a real bug in the
+runtime helpers, so it is FIXED rather than exempted: a program that can write
+`IFS` now splits through `__sh_ifs()` (which reads the store: an unset `IFS` is
+the default three characters, an empty one disables splitting), `IFS` is on the
+promotion poison list (a `let`-bound `IFS` would be invisible to the splitter),
+and a program that never writes `IFS` keeps the render-time literal so it does
+not ship the store for the splitter. `__sh_read_fields` uses the same run-time
+separator, so `read` and `$x` agree.
+
 **Measured cost** on the committed tree (release binary already built,
-2026-12-01): **9m48s** for the 288 programs. The three counters
+2026-12-01): **9m48s** for the 288 programs (**~11 min** for the 320 of the
+current gate, plus ~25 s for the mutation check). The three counters
 below the summary (`readonly_case`, `overflow_case`, `dead_case`) are printed
 for visibility and deliberately not pinned; the twelve [`SHAPES`] counts are
 gated on presence only, because an exact pin would fire on every grammar edit

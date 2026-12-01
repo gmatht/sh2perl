@@ -1542,6 +1542,25 @@ pub fn __sh_read_fields<'a>(line: &'a str, ifs: &str, n: usize) -> Vec<&'a str> 
 }
 // @@sh_rt:endkey
 
+// @@sh_rt:key=ifs
+/// The field separator a split uses, read at RUN time as bash does.
+///
+/// An UNSET `IFS` means the default three whitespace characters; an EMPTY one
+/// disables word splitting entirely (the split helpers already return the word
+/// unchanged for an empty separator); anything else (a script's `IFS=:`) is the
+/// separator set. `IFS` is on the promotion poison list, so it is always the
+/// store's entry and this read can never be shadowed by a `let`.
+pub fn __sh_ifs() -> std::borrow::Cow<'static, str> {
+    // a BORROWED default: the unset case allocates nothing at all, and the
+    // call sites take `&__sh_ifs()` as the `&str` they need
+    if __sh_v_get("IFS").is_some() {
+        std::borrow::Cow::Owned(__sh_v_s("IFS"))
+    } else {
+        std::borrow::Cow::Borrowed(" \t\n")
+    }
+}
+// @@sh_rt:endkey
+
 // @@sh_rt:key=split_ifs
 pub fn __sh_split_ifs(s: &str, ifs: &str) -> Vec<Word> {
     if ifs.is_empty() { return vec![Word::Owned(s.to_string())]; }
@@ -2329,7 +2348,7 @@ mod tests {
             "printf_conv", "printf", "capture", "cap_bytes", "capture_rc", "vars_fork", "vars",
             "vars_put", "vars_put_ro", "vars_unset", "vars_unset_ro", "vars_ro", "vars_i",
             "vars_s", "vars_w", "vars_n", "vars_m", "pipe", "stage", "ps", "spawn", "run",
-            "run_argv", "run_traps", "readline", "read_fields", "split_ifs", "globlike",
+            "run_argv", "run_traps", "readline", "ifs", "read_fields", "split_ifs", "globlike",
             "fnmatch", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
         ] {
             let text = group(key);

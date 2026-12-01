@@ -1322,7 +1322,7 @@ const VSTORE_MAX: usize = 1;
 /// name leaving without being promised), a leaked store access in a fully
 /// promoted program, or a second store, all move a pin.
 const STORE_DECLS_TOTAL: usize = 42;
-const STORE_KEYS_TOTAL: usize = 102;
+const STORE_KEYS_TOTAL: usize = 103;
 
 /// Programs whose every store-resident name is a `let`: they must declare no
 /// store and address no key. This is the promotion boundary seen from the

@@ -1,7 +1,8 @@
 //! Differential fuzz net for the Rust backend: bash vs the emitted Rust.
 //!
 //! ```text
-//! cargo run --release --bin rust_fuzz             # the gate: 8 seeds x 36 = 288 programs
+//! cargo run --release --bin rust_fuzz             # the gate: 8 seeds x 40 = 320 programs
+//! cargo run --release --bin rust_fuzz -- --mutate   # prove the net bites
 //! cargo run --release --bin rust_fuzz -- --cases 120 --seed 7
 //! cargo run --release --bin rust_fuzz -- --regress          # committed fixtures only
 //! cargo run --release --bin rust_fuzz -- --script case.sh   # replay one program
@@ -27,8 +28,8 @@
 //! configuration error rather than a green run), as is a default run that
 //! never generated one of [`SHAPES`].
 //!
-//! The default run is the GATE: eight seeded program sets of thirty-six, 288
-//! programs in all (each program costs two `rustc` builds, two clippy runs and
+//! The default run is the GATE: eight seeded program sets of forty, 320
+//! programs in all, plus the MUTATION check (each program costs two `rustc` builds, two clippy runs and
 //! three executions, so the gate is a fifteen-minute-class run — the measured
 //! wall clock for this exact command is in `docs/backend-rust-core-needs.md`
 //! §5.2d).
@@ -85,6 +86,40 @@
 //! program is also Greedily MINIMISED by deleting statements while it still
 //! fails (a bounded number of recompiles), so the report carries the smallest
 //! reproducer found, not just the random program that happened to trip it.
+//!
+//! ## The biases added for the idiom passes
+//!
+//! Uniform random shell never draws the shapes the last three landings put at
+//! risk, so the grammar has a block of arms aimed at them (arm numbers
+//! 61..=71, [`SHAPES`] entries 12..=22):
+//!
+//!   * word lists that are ALL-LITERAL (`&[&["wlit1", "wlit2"]]`), ALL-DYNAMIC
+//!     (`&[&[__sh_v_s("wd1").into(), …]]`) and MIXED literal+dynamic — the
+//!     `static_literal_word_lists` / `borrow_word_vecs` decision boundary;
+//!   * an UNQUOTED EMPTY WORD beside a QUOTED one, and an `IFS=:`-altered
+//!     split (`l1:l2::l4` → four fields, one of them empty) with `unset IFS`
+//!     restoring the default afterwards;
+//!   * a name read exactly ONCE, exactly TWICE, once on EACH SIDE OF A BRANCH,
+//!     and a name that is a SUBSTRING of another (`wsub` inside `wsubx`, with a
+//!     literal that spells the shorter one) — the clone-elision count boundary;
+//!   * an integer LITERAL beside the same value arriving as RUN-TIME TEXT
+//!     (`wnum=7` vs `wtxt=$(printf '%s' 12)`), both used arithmetically;
+//!   * printf with a `*` width from a VARIABLE (both signs), the same width
+//!     with a `-` flag, and a format that is only known at run time;
+//!   * pipelines and redirects whose stages CARRY WORD LISTS: a literal argv
+//!     into a file, `cat f | wc -l`, an all-dynamic argv into `sort`, and a
+//!     redirect read back.
+//!
+//! ## The net must bite
+//!
+//! A net that always passes proves nothing, so a default run ends with
+//! [`mutation_check`]: two contained corruptions of the RENDERED text (never of
+//! the renderer source) model bug classes of those passes — a word vector
+//! emitted in the wrong order, and the splitter ignoring a script's `IFS`.
+//! Each must FIRE on a generated program and be reported as a `Diverged`
+//! against bash, with the program and the seed printed; a mutation that goes
+//! unnoticed (or only breaks compilation) fails the gate. `--mutate` runs just
+//! that check.
 //!
 //! ## Surfaces
 //!
@@ -288,7 +323,7 @@ fn generate_once(rng: &mut Rng) -> String {
     let mut s = String::from(PRELUDE);
     let n = 3 + rng.below(6);
     for _ in 0..n {
-        match rng.below(61) {
+        match rng.below(72) {
             // `local` shadow + restore: the caller's value must survive the call.
             // NOT named `lf`: arm 14 guards on `f() {` and `lf() {` contains it.
             45 => {
@@ -711,6 +746,92 @@ fn generate_once(rng: &mut Rng) -> String {
                     "axq=(a b)\naxq[1]=B\necho \"axq=${axq[0]}/${axq[1]}/${#axq[@]}\"\n",
                 );
             }
+            // ── the shapes the LAST THREE idiom passes put at risk ────────
+            // ALL-LITERAL word lists: every word is known at render time, so
+            // each list is a static borrowed slice of `&'static str` — a
+            // clonable-looking element, a wrong order, or a dropped word all
+            // change what is printed. Three carriers: a print helper, a loop
+            // list and a pipeline stage's argv.
+            61 => {
+                s.push_str("printf '<%s>\\n' wlit1 wlit2\n");
+                s.push_str("for wl in wlit3 wlit4; do echo \"wl=$wl\"; done\n");
+                s.push_str("printf '%s\\n' wlit5 | sort\n");
+            }
+            // ALL-DYNAMIC word lists: every word is run-time text, so the whole
+            // list is Cow elements — no word may be folded to a literal and no
+            // literal may be introduced.
+            62 => {
+                s.push_str("wd1=\"$b\"\nwd2=\"$d\"\n");
+                s.push_str("printf '<%s>\\n' \"$wd1\" \"$wd2\"\n");
+                s.push_str("printf '%s\\n' \"$wd1\" \"$wd2\" | sort\n");
+            }
+            // MIXED literal+dynamic: one list with both kinds of word. The
+            // element type is Cow, so the literal must stay borrowed AND the
+            // dynamic word must keep its value; a pass that forces the mixed
+            // list into the all-literal shape prints the literal twice.
+            63 => {
+                s.push_str("wmix=\"$b\"\n");
+                s.push_str("printf '<%s>\\n' fixed \"$wmix\"\n");
+                s.push_str("printf '%s\\n' needle > wm.txt\n");
+                s.push_str("grep needle \"$(printf '%s' wm.txt)\"\n");
+            }
+            // EMPTY WORDS and an IFS-ALTERED split: an unquoted empty word is
+            // DROPPED, a quoted one is kept, and a non-whitespace IFS splits
+            // (and keeps its empty fields). `unset IFS` restores the default,
+            // so the later statements in the program are unaffected.
+            64 => {
+                s.push_str("wempty=\"\"\nprintf '[%s]\\n' pre \"$wempty\" post\n");
+                s.push_str("printf '[%s]\\n' $wempty pre\n");
+                s.push_str("wifs=\"l1:l2::l4\"\nIFS=:\n");
+                s.push_str("for wi in $wifs; do echo \"wi=[$wi]\"; done\nunset IFS\n");
+            }
+            // READ ONCE: the clone-elision pass drops the clone of a value
+            // read exactly once. A wrong count drops a clone that was needed,
+            // or keeps one, and the printed value is what shows it.
+            65 => s.push_str("wr1=\"$b-$c\"\necho \"wr1=$wr1\"\n"),
+            // READ TWICE: the same name used twice must NOT lose its clone on
+            // the count-based rule.
+            66 => s.push_str("wr2=\"$b/$c\"\necho \"wr2a=$wr2\"\necho \"wr2b=$wr2\"\n"),
+            // ONCE ON EACH SIDE OF A BRANCH: two mentions in mutually
+            // exclusive bodies are two mentions, not one.
+            67 => {
+                s.push_str("wbr=\"$b\"\n");
+                s.push_str("if [ -n \"$wbr\" ]; then echo \"wbr-t=$wbr\"; else echo \"wbr-e=$wbr\"; fi\n");
+            }
+            // A NAME THAT IS A SUBSTRING OF ANOTHER (`wsub` inside `wsubx`),
+            // and a literal that spells the shorter name: an identifier COUNT
+            // over rendered text must not confuse the two.
+            68 => {
+                s.push_str("wsub=\"$b\"\nwsubx=\"$wsub-$c\"\n");
+                s.push_str("echo \"wsubx=$wsubx\"\necho \"wsub=$wsub\"\n");
+            }
+            // INTEGER LITERAL vs RUNTIME TEXT: `wnum` starts as a literal and
+            // is used arithmetically, `wtxt` arrives from a substitution and
+            // is printed as text as well as used as a number — the numeric
+            // type-inference boundary.
+            69 => {
+                s.push_str("wnum=7\n");
+                s.push_str("echo \"wnum=$((wnum + 1)) wnum=$wnum\"\n");
+                s.push_str("wtxt=$(printf '%s' 12)\necho \"wtxt=$wtxt t=$((wtxt * 2))\"\n");
+            }
+            // printf GEOMETRY MIXES: a `*` width from a variable (both signs,
+            // so the left-justify arm runs), the same width with a `-` flag,
+            // and a format that is only known at run time.
+            70 => {
+                s.push_str("wpf=4\n");
+                s.push_str("printf '[%*s]\\n' \"$wpf\" \"ab\"\n");
+                s.push_str("printf '[%-*s]\\n' \"$wpf\" \"ab\"\n");
+                s.push_str("wfmt='[%*s]\\n'\nprintf \"$wfmt\" 3 \"cd\"\n");
+            }
+            // PIPELINES AND REDIRECTS CARRYING WORD LISTS: a literal argv into
+            // a file, a `cat | wc` chain, an all-dynamic argv into a pipeline,
+            // and a redirect read back.
+            71 => {
+                s.push_str("printf '%s\\n' wpipe_a wpipe_b > wp.txt\n");
+                s.push_str("cat wp.txt | wc -l\n");
+                s.push_str("printf '%s\\n' \"$b\" \"$d\" | sort\n");
+                s.push_str("wc -l < wp.txt\n");
+            }
             // an arithmetic word inside a printed expansion
             _ => s.push_str("echo \"n=$((c + 1))\"\n"),
         }
@@ -1106,14 +1227,24 @@ enum Outcome {
 
 fn check_one(src: &str, dir: &Path, profiles: &[&'static str]) -> Outcome {
     std::fs::create_dir_all(dir).ok();
-    let sh = dir.join("case.sh");
-    std::fs::write(&sh, src).expect("write script");
     let code = match render(src) {
         Ok(c) => c,
         Err(e) => return Outcome::RenderFail(e),
     };
+    check_code(src, &code, dir, profiles)
+}
+
+/// The comparison itself: bash runs `src`, the Rust build is `code`.
+///
+/// Split out of [`check_one`] so the MUTATION check can hand in a deliberately
+/// corrupted render and get exactly the same comparison — a mutation is only
+/// evidence if the net judges it by the same rules as a real program.
+fn check_code(src: &str, code: &str, dir: &Path, profiles: &[&'static str]) -> Outcome {
+    std::fs::create_dir_all(dir).ok();
+    let sh = dir.join("case.sh");
+    std::fs::write(&sh, src).expect("write script");
     let rs = dir.join("main.rs");
-    std::fs::write(&rs, &code).expect("write main.rs");
+    std::fs::write(&rs, code).expect("write main.rs");
     // the bash side once: same bytes, its own scratch directory
     let bash_dir = dir.join("run_bash");
     let bash = run(&bash_dir, Path::new("bash"), Some(&sh), None);
@@ -1425,13 +1556,13 @@ fn show(case: &str, src: &str, outcome: &Outcome) {
 const DEFAULT_SEEDS: [u64; 8] = [1, 2, 3, 4, 6, 7, 8, 9];
 
 /// Programs generated per seed when `--cases` is not given. The gate is meant
-/// to be wide enough that a pass means something: 8 seeds × 36 = 288 generated
+/// to be wide enough that a pass means something: 8 seeds × 40 = 320 generated
 /// programs, every one of them rendered, built in BOTH profiles, linted with
 /// clippy at the fixture gate's strictness, and executed three ways (bash, the
 /// debug build, the `-O` build). Measured on the committed tree: see
 /// `docs/backend-rust-core-needs.md` §5.2d for the wall clock of this exact
 /// command.
-pub const DEFAULT_CASES: u64 = 36;
+pub const DEFAULT_CASES: u64 = 40;
 
 /// How many statements the minimiser may try to delete before it stops.
 const MINIMISE_ATTEMPTS: usize = 16;
@@ -1488,7 +1619,7 @@ impl Tally {
 /// guards — is still caught by name. The three class counters below
 /// (`readonly_case`/`overflow_case`/`dead_case`) are PRINTED for the same
 /// visibility but deliberately not gated.
-const SHAPES: [(&str, &str); 12] = [
+const SHAPES: [(&str, &str); 23] = [
     ("local restore", "local "),
     ("exec N>f + >&N", "exec 3>"),
     ("(exit N); echo $?", "(exit "),
@@ -1501,6 +1632,20 @@ const SHAPES: [(&str, &str); 12] = [
     ("literal spells the ident", "value=$v"),
     ("hoisted counter dead init", "echo hoist"),
     ("runtime pow wrap", "pw=$((pa ** pe))"),
+    // the idiom passes of the last three landings: word-vector element shapes,
+    // the clone-elision count boundary, the numeric/text boundary, printf
+    // geometry, and pipelines carrying word lists
+    ("word list all-literal", "wlit1 wlit2"),
+    ("word list all-dynamic", "wd1=\"$b\""),
+    ("word list mixed", "wmix=\"$b\""),
+    ("empty word + IFS split", "wifs=\"l1:l2::l4\""),
+    ("read exactly once", "wr1=\"$b-$c\""),
+    ("read exactly twice", "wr2a=$wr2"),
+    ("read each side of a branch", "wbr-t=$wbr"),
+    ("name is a substring", "wsubx=\"$wsub-$c\""),
+    ("int literal vs runtime text", "wnum=7"),
+    ("printf star geometry", "wpf=4"),
+    ("pipeline word lists", "wpipe_a wpipe_b"),
 ];
 
 #[derive(Default)]
@@ -1509,7 +1654,7 @@ struct Coverage {
     overflow_case: u64,
     dead_case: u64,
     /// Per-shape generation counts, index-aligned with [`SHAPES`].
-    shapes: [u64; 12],
+    shapes: [u64; SHAPES.len()],
 }
 
 impl Coverage {
@@ -1539,6 +1684,139 @@ impl Coverage {
     }
 }
 
+/// One contained, DELIBERATE corruption of a rendered program.
+///
+/// A net that always passes proves nothing: what makes this one a net is that
+/// it FAILS on a known-wrong program. [`mutation_check`] proves that on every
+/// default run by corrupting the render in a way that models a real bug class
+/// from the last three idiom passes and asserting the differential comparison
+/// reports it, with the program and the seed printed.
+struct Mutation {
+    name: &'static str,
+    /// The bug this models, in one line (printed with the evidence).
+    models: &'static str,
+    /// Corrupt the rendered text; the count is how many rewrites it made
+    /// (`0` = this program does not carry the shape, try the next one).
+    apply: fn(&str) -> (String, usize),
+}
+
+/// Swap the two words of the first word vector in the PROGRAM BODY — the
+/// `&["one", "two"]` shape `static_literal_word_lists` emits. Models a pass
+/// that reordered (or dropped) a word while rewriting the list.
+fn mutate_swap_static_words(code: &str) -> (String, usize) {
+    let Some(main_at) = code.find("fn main") else {
+        return (code.to_string(), 0);
+    };
+    let (head, body) = code.split_at(main_at);
+    let Some(at) = body.find("&[\"") else {
+        return (code.to_string(), 0);
+    };
+    let rest = &body[at + 3..];
+    let Some(q1) = rest.find('"') else {
+        return (code.to_string(), 0);
+    };
+    let a = &rest[..q1];
+    let after_a = &rest[q1 + 1..];
+    let Some(rest2) = after_a.strip_prefix(", \"") else {
+        return (code.to_string(), 0);
+    };
+    let Some(q2) = rest2.find('"') else {
+        return (code.to_string(), 0);
+    };
+    let b = &rest2[..q2];
+    let mut out = String::with_capacity(code.len());
+    out.push_str(head);
+    out.push_str(&body[..at + 3]);
+    out.push_str(b);
+    out.push_str("\", \"");
+    out.push_str(a);
+    out.push('"');
+    out.push_str(&rest2[q2 + 1..]);
+    (out, 1)
+}
+
+/// Restore the render-time default separator at every split site — exactly the
+/// bug the `IFS=:` arm found in this net (`a:b` staying one word).
+fn mutate_default_ifs(code: &str) -> (String, usize) {
+    let n = code.matches(", &__sh_ifs()").count();
+    (code.replace(", &__sh_ifs()", ", \" \\t\\n\""), n)
+}
+
+const MUTATIONS: [Mutation; 2] = [
+    Mutation {
+        name: "swap-static-words",
+        models: "an all-literal word vector emitted its words in the wrong order",
+        apply: mutate_swap_static_words,
+    },
+    Mutation {
+        name: "default-ifs",
+        models: "the splitter used the default IFS although the script wrote IFS",
+        apply: mutate_default_ifs,
+    },
+];
+
+/// Corrupt the render on purpose and REQUIRE the net to report a divergence.
+///
+/// Every mutation must (a) actually fire on a generated program, (b) produce a
+/// BEHAVIOUR divergence (`Diverged`, judged against bash on the very same
+/// script), and (c) report the program and the seed it fired on. A mutation
+/// that goes unnoticed — or that only manages to break compilation — is a
+/// failed gate: the net is then not evidence for the class it claims.
+///
+/// The search is deterministic: the same seeds and case indices as the gate,
+/// walking the same generator, so the evidence is reproducible by hand with
+/// `--seed <seed> --cases <case+1> --keep`.
+fn mutation_check() -> bool {
+    // the fast profile: the debug build and clippy are the main run's job, and
+    // a wrong program is wrong in either build
+    let profiles: &[&'static str] = &["release"];
+    let mut ok = true;
+    for m in MUTATIONS.iter() {
+        let mut fired = 0u64;
+        let mut caught = false;
+        'seeds: for seed in DEFAULT_SEEDS {
+            let mut rng = Rng(seed);
+            for case in 0..DEFAULT_CASES {
+                let src = generate(&mut rng);
+                let Ok(code) = render(&src) else { continue };
+                let (mutated, rewrites) = (m.apply)(&code);
+                if rewrites == 0 {
+                    continue;
+                }
+                fired += 1;
+                let dir = scratch_root().join("mutation").join(m.name);
+                let _ = std::fs::remove_dir_all(&dir);
+                let outcome = check_code(&src, &mutated, &dir, profiles);
+                let _ = std::fs::remove_dir_all(&dir);
+                if let Outcome::Diverged { .. } = outcome {
+                    caught = true;
+                    println!(
+                        "rust_fuzz: mutation `{}` CAUGHT seed={seed} case={case:04} — {}",
+                        m.name, m.models
+                    );
+                    show(&format!("mutation {} seed {seed} case {case:04}", m.name), &src, &outcome);
+                    println!(
+                        "  replay: cargo run --release --bin rust_fuzz -- --seed {seed} \
+                         --cases {} --keep",
+                        case + 1
+                    );
+                    break 'seeds;
+                }
+            }
+        }
+        if !caught {
+            ok = false;
+            eprintln!(
+                "rust_fuzz: MUTATION NOT CAUGHT — `{}` ({}); it fired on {fired} generated \
+                 program(s) and the net called every one of them MATCHED, so the net does not \
+                 bite for this class",
+                m.name, m.models
+            );
+        }
+    }
+    ok
+}
+
 /// The CLI. `cargo run --release --bin rust_fuzz` (no arguments) is the wide
 /// GATE; `cargo test --test fuzz_net` runs the documented small corpus through
 /// this same code, so a human and CI invoke one implementation.
@@ -1547,6 +1825,7 @@ pub fn cli() {
     let mut cases = DEFAULT_CASES;
     let mut seed: Option<u64> = None;
     let mut keep = false;
+    let mut mutate = false;
     let mut script: Option<PathBuf> = None;
     let mut regress = false;
     let mut profiles: Vec<&'static str> = vec!["debug", "release"];
@@ -1595,6 +1874,10 @@ pub fn cli() {
                 regress = true;
                 i += 1;
             }
+            "--mutate" => {
+                mutate = true;
+                i += 1;
+            }
             other => {
                 eprintln!("rust_fuzz: unknown argument '{other}'");
                 std::process::exit(2);
@@ -1602,7 +1885,7 @@ pub fn cli() {
         }
     }
 
-    let code = drive(Run { cases, seed, keep, script, regress, profiles });
+    let code = drive(Run { cases, seed, keep, script, regress, mutate, profiles });
     std::process::exit(code);
 }
 
@@ -1625,6 +1908,9 @@ pub struct Run {
     pub script: Option<PathBuf>,
     /// Run only the committed regressions.
     pub regress: bool,
+    /// Run only the MUTATION check: corrupt the render on purpose and require
+    /// the net to report a divergence (a default run does this at the end).
+    pub mutate: bool,
     /// Which builds of the generated program to compare (`debug`, `release`).
     pub profiles: Vec<&'static str>,
 }
@@ -1637,6 +1923,7 @@ impl Default for Run {
             keep: false,
             script: None,
             regress: false,
+            mutate: false,
             profiles: vec!["debug", "release"],
         }
     }
@@ -1645,7 +1932,7 @@ impl Default for Run {
 /// Drive one run. Returns the process exit code (0 = every generated program
 /// matched bash and every coverage assertion held).
 pub fn drive(opts: Run) -> i32 {
-    let Run { cases, seed, keep, script, regress, profiles } = opts;
+    let Run { cases, seed, keep, script, regress, mutate, profiles } = opts;
     let seeds: Vec<u64> = match seed {
         Some(s) => vec![s],
         None => DEFAULT_SEEDS.to_vec(),
@@ -1655,6 +1942,15 @@ pub fn drive(opts: Run) -> i32 {
     // The net can only compare two sides if both sides exist. Loud, never a
     // quiet pass.
     require_toolchain();
+
+    // The mutation check on its own: the net must bite (see [`mutation_check`]).
+    if mutate {
+        let ok = mutation_check();
+        if !keep {
+            let _ = std::fs::remove_dir_all(scratch_root());
+        }
+        return if ok { 0 } else { 1 };
+    }
 
     // Committed regressions first: they are the failures this net has already
     // proved, and they must stay green on every run (`--regress` runs only
@@ -1799,6 +2095,11 @@ pub fn drive(opts: Run) -> i32 {
             );
             return 1;
         }
+    }
+    // A NET THAT CANNOT FAIL IS NOT A NET: a default run ends by corrupting
+    // the render on purpose and requiring the comparison to report it.
+    if seed.is_none() && !mutation_check() {
+        return 1;
     }
     // No silent skips: every generated program must have been executed.
     let generated = cases * seeds.len() as u64;

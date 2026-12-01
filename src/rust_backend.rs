@@ -291,6 +291,11 @@ pub struct Render {
     var_types: HashMap<String, IrType>,
     /// vars written anywhere (declared at the top of main)
     written: BTreeSet<String>,
+    /// The program can WRITE `IFS`, so every word split must ask the store
+    /// what it holds (`__sh_ifs()`) instead of using the default separator
+    /// baked in at render time. A program that never writes IFS keeps the
+    /// render-time literal — and does not ship the store for the splitter.
+    ifs_dynamic: bool,
     /// bigint-tainted vars (assigned huge consts or BigInt results;
     /// rendered as num-bigint BigInt, not i64 — t87).
     bigint_vars: BTreeSet<String>,
@@ -4526,6 +4531,27 @@ fn matching_bracket(text: &str, open: usize) -> Option<usize> {
 /// The `__sh_*` call head whose arguments contain byte `at`, if any: the
 /// nearest `__sh_` identifier followed by `(` that is still OPEN at `at`.
 fn enclosing_word_head(text: &str, at: usize) -> Option<(&'static str, usize)> {
+    /// The parentheses a call has already opened must still be open at `at`:
+    /// every earlier argument is a complete expression, so the balance over
+    /// `(`..`at` is ZERO for the right head. (`__sh_printf(&fmt, &[…])` has a
+    /// `)` in `__sh_v_s("fmt")`, so "no `)` in between" was never right; a
+    /// comment's `)` was the same bug — both are gone in the masked text.)
+    fn balanced(text: &str, from: usize, to: usize) -> bool {
+        let mut depth = 0i32;
+        for b in text[from..to].bytes() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        depth == 0
+    }
     let mut best: Option<(usize, &'static str)> = None;
     for h in WORD_LIST_HEADS {
         let name = &h[..h.len() - 1];
@@ -4533,8 +4559,7 @@ fn enclosing_word_head(text: &str, at: usize) -> Option<(&'static str, usize)> {
         while let Some(p) = text[from..at].find(name) {
             let pos = from + p;
             let paren = pos + name.len();
-            // the call's `(` must still be open at `at`: no `)` in between
-            if text[paren..].starts_with('(') && !text[paren..at].contains(')') {
+            if text[paren..].starts_with('(') && balanced(text, paren + 1, at) {
                 if best.map(|(bp, _)| pos > bp).unwrap_or(true) {
                     best = Some((pos, h));
                 }
@@ -4559,16 +4584,22 @@ fn literal_word_element(e: &str) -> Option<(&str, bool)> {
 /// word-list helpers only. Every list the pass cannot prove all-literal is
 /// left byte-for-byte alone.
 fn static_literal_word_lists(text: &str) -> String {
+    // Scan a COMMENT-BLANKED copy (same byte length, so every offset still
+    // addresses `text`). A rendered call carries an explanatory comment between
+    // its `(` and its argument (`/* __sh_printf kept: … (a store read, …) … */`),
+    // and the `)` inside that comment used to look like the call's end, which
+    // hid the head and left a mixed all-dynamic list unpinned (`E0283`).
+    let scan = mask_comments(text);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0usize;
-    while let Some(rel) = text[i..].find("&[") {
+    while let Some(rel) = scan[i..].find("&[") {
         let at = i + rel;
         let open = at + 1;
-        let Some(close) = matching_bracket(text, open) else {
+        let Some(close) = matching_bracket(&scan, open) else {
             i = at + 1;
             continue;
         };
-        if let Some((head, paren)) = enclosing_word_head(text, at) {
+        if let Some((head, paren)) = enclosing_word_head(&scan, at) {
             let body = &text[open + 1..close];
             let parts = split_top_level_commas(body);
             let mut lits: Vec<&str> = Vec::new();
@@ -4606,6 +4637,58 @@ fn static_literal_word_lists(text: &str) -> String {
         out.replace_range(from..to, &rep);
     }
     out
+}
+
+/// The text with every `/* … */` comment and every string-literal BODY blanked
+/// to spaces, byte for byte (the quotes stay).
+///
+/// The length is unchanged, so an offset found in the masked text addresses the
+/// same byte of the original. Counting brackets or parentheses over the mask is
+/// therefore safe: a `)` in a comment, or a `[` inside a string, is content, not
+/// structure.
+fn mask_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'"' {
+            i += 1;
+            let body_start = i;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            for x in &mut out[body_start..i] {
+                if *x != b'\n' {
+                    *x = b' ';
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            for x in &mut out[start..i] {
+                if *x != b'\n' {
+                    *x = b' ';
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 fn borrow_word_vecs(text: &str) -> String {
@@ -7435,6 +7518,10 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // `println!("{}{}", a, b)` instead of `let a = "foo".to_string();`
     // plus a `.clone()` per read.
     r.borrowable_vars = crate::shir::analyze_var_borrowable(&prog);
+    // IFS is read by the SPLITTER at run time, so a program that can write it
+    // reads it from the store (`__sh_ifs()`); any other program keeps the
+    // render-time default separator and never pays for the store.
+    r.ifs_dynamic = dynamic_var_names(&prog).map_or(true, |d| d.contains("IFS"));
     // NARROW the verdict to bindings whose RHS is actually borrowable: the
     // analysis answers "single assignment, every read a borrow", but the
     // BINDING also has to be something that outlives the variable (a
@@ -7766,6 +7853,14 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // their per-element `.into()`: `&["wc", "-l"]` is a static borrowed
     // slice, the canonical shape.
     let text = static_literal_word_lists(&text);
+    // A program that can never write IFS is split with the default separator:
+    // the helper text pass folds it back so `__sh_ifs` (and the store it reads)
+    // is not emitted at all.
+    let text = if r.ifs_dynamic {
+        text
+    } else {
+        text.replace(", &__sh_ifs()", ", \" \\t\\n\"")
+    };
     // A literal argument is text, not a slot (clippy's "literal with an empty
     // format string"). This runs BEFORE `inline_format_args`, so a slot that
     // survives can still have its bare identifier moved into it.
@@ -8078,6 +8173,15 @@ impl Render {
         self.todo += 1;
         let one = what.replace('\n', "\\n");
         self.emit(&format!("// TODO(unsupported): {one}"));
+    }
+
+    /// A split site asks the run time for the separator only when the program
+    /// can write IFS; otherwise the text pass folds the default back in and
+    /// this helper (plus the store groups it needs) is never emitted.
+    fn add_ifs_helper(&mut self) {
+        if self.ifs_dynamic {
+            self.add_helper("ifs");
+        }
     }
 
     fn add_helper(&mut self, h: &str) {
@@ -10267,7 +10371,8 @@ impl Render {
             IrExpr::Call { func, args } if func == "split" => {
                 let s = args.first().map(|a| self.expr_str(a)).unwrap_or_else(|| "String::new()".to_string());
                 self.add_helper("split_ifs");
-                format!("__sh_split_ifs(&{s}, \" \\t\\n\").join(\" \")")
+                self.add_ifs_helper();
+                format!("__sh_split_ifs(&{s}, &__sh_ifs()).join(\" \")")
             }
             IrExpr::Call { func, args } if func == "brace" => {
                 let w = self.brace_words(args);
@@ -12433,11 +12538,13 @@ impl Render {
         let mut lines = Vec::new();
         self.add_helper("readline");
         self.add_helper("read_fields");
+        self.add_ifs_helper();
         lines.push("let (__ln, __any) = __sh_readline();".to_string());
-        lines.push(format!(
-            "let __f = __sh_read_fields(&__ln, {}, {n});",
-            Self::rust_str(ifs_lit)
-        ));
+        // the field separator is what IFS holds at RUN time (an unset IFS is
+        // the default three, an empty one means "no splitting"), so `read`
+        // and `for w in $x` agree with bash about a script's `IFS=:`
+        let _ = ifs_lit;
+        lines.push(format!("let __f = __sh_read_fields(&__ln, &__sh_ifs(), {n});"));
         for (idx, t) in targets.iter().enumerate() {
             if let Some(name) = str_arg(&[(*t).clone()], 0) {
                 if name.starts_with('-') || name.is_empty() {
@@ -12986,7 +13093,8 @@ impl Render {
             IrExpr::Capture { .. } => {
                 let c = self.capture_expr_single(e);
                 self.add_helper("split_ifs");
-                format!("__sh_split_ifs(&{c}, \" \\t\\n\")")
+                self.add_ifs_helper();
+                format!("__sh_split_ifs(&{c}, &__sh_ifs())")
             }
             IrExpr::Array(items) => {
                 // a word LIST (`echo {1..5}` — the brace call wrapped in
@@ -13047,13 +13155,15 @@ impl Render {
             "split" => {
                 let s = args.first().map(|a| self.expr_str(a)).unwrap_or_default();
                 self.add_helper("split_ifs");
-                format!("__sh_split_ifs(&{s}, \" \\t\\n\")")
+                self.add_ifs_helper();
+                format!("__sh_split_ifs(&{s}, &__sh_ifs())")
             }
             "brace" => self.brace_words(args),
             "capture" => {
                 let c = self.capture_expr(args);
                 self.add_helper("split_ifs");
-                format!("__sh_split_ifs(&{c}, \" \\t\\n\")")
+                self.add_ifs_helper();
+                format!("__sh_split_ifs(&{c}, &__sh_ifs())")
             }
             "join" => format!("vec![{}]", self.join_str(args)),
             "arrayIndex" => format!("vec![{}]", self.array_index_str(args)),
@@ -13900,7 +14010,8 @@ impl Render {
     fn capture_words_expr(&mut self, args: &[IrExpr]) -> String {
         let c = self.capture_expr(args);
         self.add_helper("split_ifs");
-        format!("__sh_split_ifs(&{c}, \" \\t\\n\")")
+                self.add_ifs_helper();
+        format!("__sh_split_ifs(&{c}, &__sh_ifs())")
     }
 
     // ── test `[ ... ]` / `[[ ... ]]` ─────────────────────────────────
@@ -16163,13 +16274,15 @@ impl Render {
                 IrExpr::Call { func, args } if func == "split" => {
                     let s = args.first().map(|a| self.expr_str(a)).unwrap_or_default();
                     self.add_helper("split_ifs");
-                    format!("__sh_split_ifs(&{s}, \" \\t\\n\")")
+                self.add_ifs_helper();
+                    format!("__sh_split_ifs(&{s}, &__sh_ifs())")
                 }
                 IrExpr::Call { func, args } if func == "capture" => {
                     // an unquoted capture also field-splits
                     let c = self.capture_expr(args);
                     self.add_helper("split_ifs");
-                    format!("__sh_split_ifs(&{c}, \" \\t\\n\")")
+                self.add_ifs_helper();
+                    format!("__sh_split_ifs(&{c}, &__sh_ifs())")
                 }
                 // A GLOB word is MANY arguments, like a `split` word list:
                 // expanding it here is what keeps the raw
@@ -16553,7 +16666,8 @@ impl Render {
             "split" => {
                 let s = args.first().map(|a| self.expr_str(a)).unwrap_or_default();
                 self.add_helper("split_ifs");
-                format!("__sh_split_ifs(&{s}, \" \\t\\n\").join(\" \")")
+                self.add_ifs_helper();
+                format!("__sh_split_ifs(&{s}, &__sh_ifs()).join(\" \")")
             }
             "brace" => {
                 let w = self.brace_words(args);
@@ -19789,7 +19903,7 @@ const HELPER_ORDER: &[&str] = &[
     // 64-bit wrap; a plain operator panics in a debug build)
     "add", "sub", "mul", "neg", "shl", "shr", "bigw64",
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "num_i64", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
-    "cap_bytes", "capture_rc", "spawn", "pipe", "stage", "ps", "run", "run_argv", "readline", "read_fields", "split_ifs",
+    "cap_bytes", "capture_rc", "spawn", "pipe", "stage", "ps", "run", "run_argv", "readline", "ifs", "read_fields", "split_ifs",
     "fnmatch", "status", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
     "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
@@ -19925,6 +20039,13 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "glob" => &["cap_bytes"],
         "rand" => &["cap_bytes"],
         "capture" => &[],
+        // the separator a split uses is a RUN-TIME value: an unset IFS is the
+        // default " \t\n", an empty one disables splitting, and a script's
+        // `IFS=:` must reach every split site
+        "ifs" => &["vars", "vars_s"],
+        // `ifs` is requested by the SPLIT SITE (only when the program can
+        // write IFS), so it is deliberately not a dependency of the split
+        // helpers: a straight-line program must not ship the store for it.
         "vars" => &[],
         "vars_put" | "vars_unset" | "vars_ro" => &["vars"],
         "vars_put_ro" | "vars_unset_ro" => &["vars"],
@@ -23766,6 +23887,8 @@ pub enum Poison {
     Subshell,
     /// `set -u`: reading an unset name is fatal.
     Nounset,
+    /// `IFS`: the word splitter reads the name at run time.
+    Ifs,
 }
 
 impl Poison {
@@ -23786,6 +23909,7 @@ impl Poison {
             Poison::BashC => "bash-c",
             Poison::Subshell => "subshell",
             Poison::Nounset => "nounset",
+            Poison::Ifs => "ifs",
         }
     }
 
@@ -23807,12 +23931,13 @@ impl Poison {
             Poison::BashC => "a child shell receives a copy of the name",
             Poison::Subshell => "a subshell copies the environment and discards writes",
             Poison::Nounset => "set -u makes a read of an unset name fatal",
+            Poison::Ifs => "the word splitter reads IFS at run time, so the name cannot be a `let`",
         }
     }
 
     /// The inverse of [`Poison::category`], for a report key.
     pub fn from_category(cat: &str) -> Option<Poison> {
-        const ALL: [Poison; 14] = [
+        const ALL: [Poison; 15] = [
             Poison::Eval,
             Poison::Source,
             Poison::Trap,
@@ -23827,6 +23952,7 @@ impl Poison {
             Poison::BashC,
             Poison::Subshell,
             Poison::Nounset,
+            Poison::Ifs,
         ];
         ALL.into_iter().find(|p| p.category() == cat)
     }
@@ -24023,7 +24149,16 @@ pub fn poison_report(prog: &IrProgram) -> BTreeMap<&'static str, BTreeSet<String
             // A subshell/background job copies the environment and discards
             // its writes: nothing inside it can be a `let` of the parent.
             IrStmt::Subshell(_) | IrStmt::Background(_) => hit(rep, Poison::Subshell, None),
-            IrStmt::Assign { expr, .. } | IrStmt::Expr(expr) => walk_expr(expr, rep),
+            IrStmt::Assign { targets, expr, .. } => {
+                // the splitter reads IFS at run time: the name cannot be a `let`
+                for t in targets {
+                    if t.var == "IFS" && t.indices.is_empty() {
+                        hit(rep, Poison::Ifs, Some("IFS"));
+                    }
+                }
+                walk_expr(expr, rep);
+            }
+            IrStmt::Expr(expr) => walk_expr(expr, rep),
             IrStmt::Declare { local: true, .. } => hit(rep, Poison::FunctionLocal, None),
             _ => {}
         }
@@ -24231,7 +24366,17 @@ fn dynamic_var_names(prog: &IrProgram) -> Option<BTreeSet<String>> {
                 }
                 true
             }
-            IrStmt::Assign { expr, .. } => walk_expr(expr, out),
+            IrStmt::Assign { targets, expr, .. } => {
+                // IFS is read by the RUNTIME's word splitter (`__sh_ifs()`),
+                // not by any emitted expression, so a `let`-bound IFS would be
+                // invisible to it: the name always stays in the store.
+                for t in targets {
+                    if t.var == "IFS" && t.indices.is_empty() {
+                        out.insert(t.var.clone());
+                    }
+                }
+                walk_expr(expr, out)
+            }
             IrStmt::Expr(e) => walk_expr(e, out),
             IrStmt::Output { value, .. } => walk_expr(value, out),
             IrStmt::WriteFile { path, content, .. } => {
@@ -26661,6 +26806,17 @@ mod tests {
     }
 
     #[test]
+    /// A rendered `__sh_printf` keeps an explanatory comment between its `(`
+    /// and its argument list. The `)` inside that comment is not the call's
+    /// end, and missing the head left an all-dynamic word list unpinned
+    /// (`E0283`, found by the fuzzer at seed 7 case 0008).
+    #[test]
+    fn static_literal_word_lists_pins_behind_a_comment() {
+        let src = r#"__sh_printf(&__sh_v_s("fmt"), /* kept: (a store read) */ &[__sh_v_s("b").into()])"#;
+        let want = r#"__sh_printf::<Word>(&__sh_v_s("fmt"), /* kept: (a store read) */ &[__sh_v_s("b").into()])"#;
+        assert_eq!(static_literal_word_lists(src), want);
+    }
+
     fn static_literal_word_lists_drops_into_only_for_all_literal_lists() {
         use super::static_literal_word_lists;
         // an all-literal argv becomes the canonical static slice
@@ -29909,8 +30065,11 @@ mod printf_interpreter_tests {
             out.contains("fn __sh_printf<W: AsRef<str>>(fmt: &str"),
             "a computed format lost the interpreter:\n{out}"
         );
+        // the argument list is a Cow list whose element type is pinned (the
+        // old `&[Word]` parameter pinned it implicitly, and `"x".into()` alone
+        // is E0283 against `AsRef<str>`)
         assert!(
-            out.contains("__sh_printf(&f"),
+            out.contains("__sh_printf::<Word>(&f"),
             "a computed format no longer calls the interpreter:\n{out}"
         );
     }
