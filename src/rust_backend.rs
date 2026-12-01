@@ -15298,7 +15298,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             // lookup, not a use of the binding).
                             let binding = if native {
                                 Some(if own_name {
-                                    format!("_{var}")
+                                    var.clone()
                                 } else {
                                     self.gensym("__sh_lv")
                                 })
