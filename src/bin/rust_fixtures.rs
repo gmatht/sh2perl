@@ -645,7 +645,7 @@ const PRINTF_CONV_PER_FIXTURE_MAX: usize = 7;
 /// round trip this census removes. Measured before the slice: 11 sites over
 /// 9 fixtures (`71_idiom_census` kept two); after it, 9 — the two round trips
 /// in `71_idiom_census`, and every other fixture unchanged.
-const ATOI_TOTAL: usize = 9;
+const ATOI_TOTAL: usize = 10;
 const ATOI_FIXTURES: &[(&str, usize, &str)] = &[
     (
         "20_printf_dynamic",
@@ -684,6 +684,11 @@ const ATOI_FIXTURES: &[(&str, usize, &str)] = &[
     ),
     (
         "77_promote_poison_list",
+        1,
+        "`printf -v` writes a store key through the arith text wrapper",
+    ),
+    (
+        "80_poison_names",
         1,
         "`printf -v` writes a store key through the arith text wrapper",
     ),
@@ -741,6 +746,11 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
     ("53_status_native", 1, "every format here is a render-time literal"),
     ("56_pipestatus", 1, "every format here is a render-time literal"),
     ("57_printf_v", 2, "every format here is a render-time literal"),
+    (
+        "80_poison_names",
+        1,
+        "`printf -v` writes a run-time NAME, but the format itself is a literal",
+    ),
     ("58_capture_only_status", 1, "every format here is a render-time literal"),
     ("62_printf_literal_fields", 10, "every format here is a render-time literal"),
     ("65_word_vectors", 2, "every format here is a render-time literal"),
@@ -758,7 +768,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
 
 /// Corpus total of specialized call sites, pinned exactly. It may only grow:
 /// a literal format that falls back to the interpreter fails the run.
-const PRINTF_SPECIALIZED_TOTAL: usize = 116;
+const PRINTF_SPECIALIZED_TOTAL: usize = 117;
 
 /// The ONLY call sites still on `__sh_printf`, with the reason each cannot be
 /// specialized. All three formats are VALUES at run time (a store read or a
@@ -870,7 +880,10 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 // the round trip (`format!` takes the `i64` directly). Nothing else moved —
 // every other fixture's own `tos` is unchanged, and the new `printf` line in
 // `67_arith_overflow` adds none.
-const TOS_MAX: usize = 173;
+// 173 before `79_all_let` / `80_poison_names`: 79 adds none (every name is a
+// `let`), 80 adds 11 — its poison names are store values, which are text by
+// construction, and that is the cost the fixture exists to pin.
+const TOS_MAX: usize = 184;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -923,6 +936,11 @@ const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
     ("06_arith_i64", 1, "one store, one state, one cells block — the program's whole static set"),
     ("07_redirect", 3, "one store, one state, one cells block — the program's whole static set"),
     ("08_bigint", 1, "one store, one state, one cells block — the program's whole static set"),
+    (
+        "80_poison_names",
+        3,
+        "one store, one state, one cells block — the poison names keep the store alive",
+    ),
     ("12_local_fn", 1, "one store, one state, one cells block — the program's whole static set"),
     ("13_dynamic_scope", 1, "one store, one state, one cells block — the program's whole static set"),
     ("14_capture_pin", 3, "one store, one state, one cells block — the program's whole static set"),
@@ -1054,7 +1072,7 @@ const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
 // writes to the tracked stdout needs `__SH_OUTFILE_TL` and `__SH_STATE`, which
 // every printf fixture already declared — the overflow fixture had none of
 // them before because it only used `echo`.
-const STATICS_TOTAL: usize = 161;
+const STATICS_TOTAL: usize = 164;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1299,14 +1317,19 @@ const VSTORE_MAX: usize = 1;
 /// only when a name enters or leaves it — so widening the promotion slice (a
 /// name leaving without being promised), a leaked store access in a fully
 /// promoted program, or a second store, all move a pin.
-const STORE_DECLS_TOTAL: usize = 40;
-const STORE_KEYS_TOTAL: usize = 96;
+const STORE_DECLS_TOTAL: usize = 41;
+const STORE_KEYS_TOTAL: usize = 101;
 
 /// Programs whose every store-resident name is a `let`: they must declare no
 /// store and address no key. This is the promotion boundary seen from the
 /// store's side — `72_promote_local_fn` is the fixture that proves a promoted
 /// `local` never round-trips, so a store access here means the store came back.
-const STORE_FREE_FIXTURES: &[&str] = &["72_promote_local_fn"];
+const STORE_FREE_FIXTURES: &[&str] = &[
+    // a function-local name the slice proves no callee can see
+    "72_promote_local_fn",
+    // EVERY name promoted: the program has no store at all
+    "79_all_let",
+];
 
 /// Programs that MUST keep their names in the store, with the reason from the
 /// poison list: a name written by word (`printf -v`), resolved through the
@@ -1326,6 +1349,10 @@ const STORE_RESIDENT_FIXTURES: &[(&str, &str)] = &[
     ("57_printf_v", "printf -v writes the name as a word"),
     ("64_promote_dynamic_scope", "a callee sees the caller's frame"),
     ("73_promote_local_poison", "printf -v writes `acc` by word"),
+    (
+        "80_poison_names",
+        "export/readonly/printf -v/unset/read each reach the name by a route a `let` cannot serve",
+    ),
 ];
 
 /// OWNED word-vector groups in emitted text: `&[vec![…]]` — a word list built
@@ -1355,7 +1382,7 @@ const WVO_FIXTURES: &[(&str, usize, &str)] = &[];
 /// harness still demands pin == measured, so the direction documents intent
 /// and never buys slack. A widening that touches a listed program moves this
 /// total AND that program's own row.
-const PROMOTED_TOTAL: usize = 88;
+const PROMOTED_TOTAL: usize = 93;
 
 /// The promotion counter per fixture, at its measured value. Every program
 /// listed promotes exactly this many names; every program NOT listed promotes
@@ -1404,6 +1431,8 @@ const PROMOTED_FIXTURES: &[(&str, usize)] = &[
     ("74_param_str", 3),
     ("76_printf_interp_arg", 1),
     ("77_promote_poison_list", 1),
+    ("79_all_let", 4),
+    ("80_poison_names", 1),
 ];
 
 /// Per-variable statics (`thread_local! { static __SHV_<name> }`) in one
@@ -1734,7 +1763,7 @@ const WRAP_HELPERS: &[&str] = &["add", "sub", "mul", "shl", "shr", "neg", "div",
 /// named — so a path that starts emitting a plain `+` *loses* a call here and
 /// the fixture that lost it fails by name. `__sh_pow` is not in this list: it
 /// is the one hand-written wrapping routine and is counted separately.
-const WRAP_TOTAL: usize = 163;
+const WRAP_TOTAL: usize = 172;
 
 /// Per-fixture `wrap` counts, exact. A fixture not listed must emit no
 /// wrapping-helper call at all; a listed one must emit exactly this many, so
@@ -1742,6 +1771,8 @@ const WRAP_TOTAL: usize = 163;
 /// could drift while others compensate.
 const WRAP_FIXTURE_PINS: &[(&str, usize)] = &[
     ("01_assign", 1),
+    ("79_all_let", 3),
+    ("80_poison_names", 6),
     ("05_array", 1),
     ("06_arith_i64", 2),
     ("11_promote", 2),

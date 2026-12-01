@@ -23797,6 +23797,15 @@ pub fn poison_report(prog: &IrProgram) -> BTreeMap<&'static str, BTreeSet<String
     fn walk_expr(e: &IrExpr, rep: &mut BTreeMap<&'static str, BTreeSet<String>>) {
         match e {
             IrExpr::Call { func, args } => {
+                // `${!name}` renders as a `param` call whose NAME slot is the
+                // `!`-prefixed word: the name is computed at run time, so it is
+                // the program-scoped `indirect-name` refusal. (The `getVar` arm
+                // below is the other spelling of the same construct.)
+                if func == "param"
+                    && args.iter().any(|a| matches!(a, IrExpr::Str(t, _) if t.starts_with('!')))
+                {
+                    hit(rep, Poison::Indirect, None);
+                }
                 if matches!(func.as_str(), "getVar" | "setVar") {
                     match args.first() {
                         Some(IrExpr::Str(n, _)) if n.starts_with('!') => {
@@ -29931,11 +29940,40 @@ mod promotion_poison_tests {
         ("read -r l < alpha.txt\necho \"l=$l\"\n", Poison::ReadInto, Some("l"), true),
         ("n=0\ntrap 'n=$n' EXIT\nn=1\necho \"n=$n\"\n", Poison::Trap, Some("n"), true),
         ("x=1\n( x=2 )\necho \"$x\"\n", Poison::Subshell, None, true),
+        (
+            "target=one\nname=target\necho \"${!name}\"\n",
+            Poison::Indirect,
+            None,
+            true,
+        ),
         // Detected, not refusing — see the module docs.
         ("set -u\nx=1\necho \"$x\"\n", Poison::Nounset, None, false),
         ("x=1\nbash -c 'echo hi'\n", Poison::BashC, None, false),
         ("f() { local v=1; echo \"$v\"; }\nf\n", Poison::FunctionLocal, None, false),
     ];
+
+    /// `set` is on the list of builtins that touch shell STATE, but neither
+    /// shape that matters for a variable writes a name: `set -- a b` replaces
+    /// the positionals and `set -e` flips an option. Refusing every program
+    /// that contains a `set` would demote essentially every real script for no
+    /// soundness gain, so `set` does not poison — and this test is what keeps
+    /// that classification explicit rather than an omission. `set -u` is the
+    /// one form that changes what a READ of an unset name means, and it is a
+    /// classified poison (`nounset`) rather than silently ignored.
+    #[test]
+    fn set_builtin_does_not_poison_names() {
+        let p = prog("set -e\nset -- a b\nx=$1\necho \"x=$x\"\n");
+        let promoted = promoted_names(&p);
+        assert!(
+            promoted.contains(&"x".to_string()),
+            "`set --` writes no name, so `x` must still promote: {promoted:?}"
+        );
+        let rep = poison_report(&prog("set -u\nx=1\necho \"$x\"\n"));
+        assert!(
+            rep.contains_key(Poison::Nounset.category()),
+            "`set -u` must stay a classified poison, not an omission: {rep:?}"
+        );
+    }
 
     /// A name whose first mention is NOT a top-level write can be READ while
     /// unset. bash reads it as "": the STRING read takes the store's text

@@ -45,6 +45,7 @@ refuse only the names they reach.
 | `function-local` | `local` inside a function | — | detected; the *safe* shape when the uses are provable |
 | `bash-c` | `bash -c …` | — | detected; an unexported name is invisible to the child, so promotion is faithful |
 | `nounset` | `set -u` | — | detected; a promoted name is bound before any read |
+| `set` | `set --`, `set -e`/`-x`/… | — | does NOT poison: neither form writes a name (`set --` replaces the positionals, the flags flip options), and refusing every script containing a `set` would demote them for no soundness gain. `set -u` is the `nounset` row above |
 
 The three "detected, not refusing" rows are reported so they cannot silently
 disappear, but the test table pins them with that classification and the reason
@@ -76,6 +77,24 @@ so there is nothing to restore) and the write goes through `write_num`/
 excluded from the `maybe_unset` store-read path in `getvar_str`: a promoted
 binding is created at its declaration, so the "read before it is set" window
 the store view exists for cannot happen.
+
+`79_all_let` / `80_poison_names` are the pair that proves the BOUNDARY of the
+slice, from both sides, in the gate rather than in prose:
+
+* `79_all_let` has every name in the slice (`greeting`, `count`, `total`,
+  `spaced`: one top-level write each, read afterwards, one scope, nothing on the
+  poison list). It is listed in `STORE_FREE_FIXTURES`, so the harness fails if
+  the program declares a store or addresses even ONE store key — and its output
+  is compared against bash in debug and release, which is what pins that the
+  promoted path agrees with the store path on quoting, word splitting,
+  unset-vs-empty, order and status.
+* `80_poison_names` holds the name-scoped half of the list, one construct per
+  name — `export`, `readonly`, `printf -v`, `unset`, `read` — plus `kept`, a
+  control of EXACTLY the slice's shape that is promoted. It is listed in
+  `STORE_RESIDENT_FIXTURES`, so the harness fails if it stops addressing store
+  keys; and because the control is promoted, forgetting a poison item makes the
+  program print something bash does not, which the behaviour comparison catches
+  too.
 
 `72_promote_local_fn` / `73_promote_local_poison` are the pair that proves it:
 both declare `local acc=0` and `local step=1` in a function, and in the second
