@@ -609,6 +609,37 @@ with the reason per name.
   `[6]\n[7]`, the width as a value); with the star fold it emits neither.
   Corpus totals did not move: `pfn` 3, `pfc` 4, `pfv` 11, `tos` 177,
   `ltos` 6.
+- **One decision function, and the interpreter says WHY it is still there.**
+  Specialization is decided in ONE place, `literal_printf_replacement`: it
+  returns the replacement text when the call is provably static, or a
+  `PrintfKeep` reason when it is not (`CallShape`, `DynamicFormat`,
+  `Unmodelled`, `BackslashB`, `StarArg`, `Residual`). The reason is not
+  internal bookkeeping — it is written into the EMITTED program as a comment at
+  the surviving call site, e.g. `/* __sh_printf kept: the format is a run-time
+  value (a store read, a variable or a substitution result), not a
+  render-time literal */ __sh_printf(&fmt, …)`. So every call site left on the
+  interpreter carries its own reason, and the definition itself is skipped (the
+  pass leaves `fn __sh_printf(` byte-identical: annotating it would both
+  mislabel the helper and hide it from the helper-body census, which finds it
+  by that prefix — measured: `pfl` 111 -> 0 and `ari` 0 -> 10 when it did).
+  Measured over the corpus: `pfx` **116** specialized sites, `pfi` **4**
+  interpreter sites, in exactly three fixtures (`20_printf_dynamic`,
+  `35_printf_computed_fields`, `36_printf_fields`) whose formats are VALUES —
+  a store read or a variable assembled from pieces. `07_redirect`'s
+  `printf '%s\n' "a b" > out.txt` (the mission's "esc is always false" case)
+  emits `__sh_print_words(&[&["a b\n"]], false)`: one literal write, no
+  interpreter, and the helper takes a single bool — the `esc` flag is gone from
+  the signature, so there is no bool to pass through.
+  `PRINTF_SPECIALIZED_FIXTURES` pins the exact per-fixture count on both sides
+  and `PRINTF_INTERP_FIXTURES` states each surviving site's reason in code;
+  `PRINTF_SPECIALIZED_TOTAL` 116 and `PRINTF_INTERP_MAX` 4 are threshold rows,
+  and an unlisted fixture with a non-zero count fails as `PRINTF-<side>-UNPINNED`.
+  Reverted probe: forcing the decision function to always return
+  `Err(PrintfKeep::DynamicFormat)` makes `19_printf_literal` report
+  `PRINTF-SPECIALIZED-PIN: 0 site(s), pinned 8` and the row
+  `pfx … partial: pinned 116 measured 0` plus `pfi … partial: pinned 4
+  measured 8`; restoring it regenerates the expected files byte-identically
+  (`md5sum -c` OK).
 - **A `%d` slot does not round-trip through text.** `printf 'n=%d\n' "$n"`
   with `n` an integer ALREADY known as an `i64` at render time used to emit
   `format!("n={}\n", __sh_atoi(&n.to_string()))`: format the integer to

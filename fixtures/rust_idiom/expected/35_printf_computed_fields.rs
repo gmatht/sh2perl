@@ -326,7 +326,7 @@ static __SH_CELLS: __ShCells = __ShCells {
 };
 fn main() {
     let fmt = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\\n", "%s|%d|%c|%b|%%", "%.3d", "%05d", "%+d", "% d", "%-5d", "%.2s", "%5.2s", "%5c", "%05d", "%.3d");
-    __sh_print_words::<Word>(&[&[__sh_printf(&fmt, &["txt".into(), "7".into(), "xy".into(), "a\\tb".into(), "7".into(), "42".into(), "5".into(), "5".into(), "3".into(), "abcdef".into(), "abcdef".into(), "xy".into(), "-42".into(), "-7".into()]).into()]]);
+    __sh_print_words::<Word>(&[&[/* __sh_printf kept: the format is a run-time value (a store read, a variable or a substitution result), not a render-time literal */ __sh_printf(&fmt, &["txt".into(), "7".into(), "xy".into(), "a\\tb".into(), "7".into(), "42".into(), "5".into(), "5".into(), "3".into(), "abcdef".into(), "abcdef".into(), "xy".into(), "-42".into(), "-7".into()]).into()]]);
     __sh_print_words(&[&["plain\n"]]);
     __sh_print_words(&[&["x\ty\n\n"]]);
 }

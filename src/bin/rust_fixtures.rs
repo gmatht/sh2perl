@@ -705,6 +705,87 @@ const PRINTF_CONV_FIXTURES: &[(&str, &str)] = &[
 /// fixture must have a zero emitted count, so a literal-format call routed back
 /// through the interpreter fails the run by name — and this fixture losing its
 /// interpreter fails too, which keeps the guard from going vacuous.
+/// CONSTANT-ARGUMENT SPECIALIZATION, both halves, per fixture and EXACT.
+///
+/// `pfx` is what ONE render-time decision function
+/// (`literal_printf_replacement`) specialized: the format was a literal, the
+/// flags and conversions were render-time facts, so the call emits straight-line
+/// text (`format!`, `__sh_printf_conv` with the spec baked in, or a string
+/// constant) and the interpreter is not reached. `pfi` is what it deliberately
+/// LEFT on `__sh_printf`, and each entry states the fact that was missing — the
+/// same reason the emitted program carries in a comment at that call site.
+///
+/// Both are pinned exactly per fixture and as a corpus total, so a fixture whose
+/// verdict moves fails BY NAME (`PRINTF-SPECIALIZED-PIN` / `PRINTF-INTERPRETED-PIN`)
+/// and an unlisted fixture with a non-zero count fails too: the pins cannot be
+/// satisfied by a program nobody measured.
+const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
+    ("07_redirect", 1, "every format here is a render-time literal"),
+    ("19_printf_literal", 8, "every format here is a render-time literal"),
+    ("21_pipeline_interleave", 8, "every format here is a render-time literal"),
+    ("23_promote_split", 1, "every format here is a render-time literal"),
+    ("25_numeric_home", 1, "every format here is a render-time literal"),
+    (
+        "29_promote_poison",
+        1,
+        "`printf -v` writes a run-time NAME, but the format itself is a literal, so the text it formats is straight-line",
+    ),
+    ("34_printf_flags", 7, "every format here is a render-time literal"),
+    ("35_printf_computed_fields", 2, "every format here is a render-time literal"),
+    ("39_printf_field_dynamic", 10, "every format here is a render-time literal"),
+    ("43_pipeline_store_forms", 1, "every format here is a render-time literal"),
+    ("49_pipeline_native", 5, "every format here is a render-time literal"),
+    ("50_procsub_read", 4, "every format here is a render-time literal"),
+    ("51_procsub_write", 2, "every format here is a render-time literal"),
+    ("52_procsub_compound", 1, "every format here is a render-time literal"),
+    ("53_status_native", 1, "every format here is a render-time literal"),
+    ("56_pipestatus", 1, "every format here is a render-time literal"),
+    ("57_printf_v", 2, "every format here is a render-time literal"),
+    ("58_capture_only_status", 1, "every format here is a render-time literal"),
+    ("62_printf_literal_fields", 10, "every format here is a render-time literal"),
+    ("65_word_vectors", 2, "every format here is a render-time literal"),
+    ("67_arith_overflow", 1, "every format here is a render-time literal"),
+    ("69_unwrap_arms", 3, "every format here is a render-time literal"),
+    ("70_stdout_order", 13, "every format here is a render-time literal"),
+    ("71_idiom_census", 4, "every format here is a render-time literal"),
+    ("72_promote_local_fn", 1, "every format here is a render-time literal"),
+    ("73_promote_local_poison", 2, "every format here is a render-time literal"),
+    ("74_param_str", 3, "every format here is a render-time literal"),
+    ("76_printf_interp_arg", 8, "every format here is a render-time literal"),
+    ("77_promote_poison_list", 1, "every format here is a render-time literal"),
+    ("80_printf_star_fields", 11, "every format here is a render-time literal"),
+];
+
+/// Corpus total of specialized call sites, pinned exactly. It may only grow:
+/// a literal format that falls back to the interpreter fails the run.
+const PRINTF_SPECIALIZED_TOTAL: usize = 116;
+
+/// The ONLY call sites still on `__sh_printf`, with the reason each cannot be
+/// specialized. All three formats are VALUES at run time (a store read or a
+/// variable assembled from pieces), so no render-time pass can know the
+/// conversions, the fields or even how many there are.
+const PRINTF_INTERP_FIXTURES: &[(&str, usize, &str)] = &[
+    (
+        "20_printf_dynamic",
+        1,
+        "the format is pasted together at run time (`piece='%s'; fmt=\"$piece/$piece\\n\"`) — a store read, not a render-time literal",
+    ),
+    (
+        "35_printf_computed_fields",
+        1,
+        "the format AND its field specs are chosen at run time, so the interpreter's own bash field rules are the only exact answer",
+    ),
+    (
+        "36_printf_fields",
+        2,
+        "two run-time formats: `$fmt` and `$bfmt` hold text, so neither the conversions nor their positions are render-time facts",
+    ),
+];
+
+/// Corpus total of interpreter call sites, pinned exactly as a CEILING: a new
+/// literal-format site routed here fails the threshold row and its fixture pin.
+const PRINTF_INTERP_MAX: usize = 4;
+
 const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
     // a format pasted together from pieces
     "20_printf_dynamic",
@@ -3024,6 +3105,36 @@ fn main() {
             );
             failures += 1;
         }
+        // SPECIALIZED vs INTERPRETER, per fixture and by NAME. Both counts come
+        // from the same render-time decision function, so this is the measurement
+        // of that function and not a guess: a call that silently changes sides
+        // (a new `%q` in a literal format, a format that stops being literal)
+        // fails here with the fixture's name.
+        for (label, got, pins) in [
+            (
+                "SPECIALIZED",
+                c.printf_specialized,
+                PRINTF_SPECIALIZED_FIXTURES,
+            ),
+            ("INTERPRETED", c.printf_interpreted, PRINTF_INTERP_FIXTURES),
+        ] {
+            match pins.iter().find(|(f, _, _)| *f == name) {
+                Some((_, want, _)) if got == *want => {}
+                Some((_, want, why)) => {
+                    println!(
+                        "{name:<20} PRINTF-{label}-PIN: {got} site(s), pinned {want} ({why}) — the decision function's verdict moved"
+                    );
+                    failures += 1;
+                }
+                None if got > 0 => {
+                    println!(
+                        "{name:<20} PRINTF-{label}-UNPINNED: {got} site(s) in a fixture with no pin — pin the exact count and its reason"
+                    );
+                    failures += 1;
+                }
+                None => {}
+            }
+        }
         // Constant-argument specialization, asserted per fixture from emitted
         // TEXT: a program whose printf arguments are literals must not keep a
         // run-time `__sh_printf_conv` call, and the fixtures that legitimately
@@ -3429,6 +3540,18 @@ fn main() {
         ("ltos owned String of literal", LIT_TOS_MAX, total.lit_tos, "<="),
         ("pfn  __sh_printf definitions", PRINTF_FN_MAX, total.printf_fn, "<="),
         ("pfc  __sh_printf call sites", PRINTF_CALL_MAX, total.printf_call, "<="),
+        (
+            "pfx  literal-printf sites specialized",
+            PRINTF_SPECIALIZED_TOTAL,
+            total.printf_specialized,
+            ">=",
+        ),
+        (
+            "pfi  __sh_printf sites on the interpreter",
+            PRINTF_INTERP_MAX,
+            total.printf_interpreted,
+            "<=",
+        ),
         (
             "pfv  __sh_printf_conv calls",
             PRINTF_CONV_MAX,

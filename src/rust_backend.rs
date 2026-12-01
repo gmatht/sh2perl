@@ -3001,6 +3001,60 @@ enum PrintfFallback {
     BackslashB,
 }
 
+/// WHY one printf call site kept the `__sh_printf` interpreter.
+///
+/// The specializer is ONE function ([`literal_printf_replacement`]) and it
+/// answers twice: the replacement text when the call is provably static, or
+/// this reason when it is not. The reason is not decoration — it is written
+/// into the emitted program as a comment at the surviving call site, so the
+/// next reader (and the `pfx`/`pfi` census) can see WHICH fact was missing
+/// instead of having to re-derive it.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PrintfKeep {
+    /// the call is not `__sh_printf("<lit>", &[<lit>, …])` — an argument list
+    /// handed over whole, or a shape this pass does not own
+    CallShape,
+    /// the FORMAT is not a render-time string literal: a store read, a
+    /// variable, a substitution result or any other run-time value
+    DynamicFormat,
+    /// a conversion this renderer does not model exactly (`%q`, the float
+    /// conversions, an unknown directive, a `*` geometry with no literal)
+    Unmodelled,
+    /// `%b` re-expands backslash escapes from the ARGUMENT at run time
+    BackslashB,
+    /// a `%*`/`%.*` width or precision whose VALUE argument is not a literal
+    StarArg,
+    /// the format decomposed, but a slot still needs the interpreter's own
+    /// run-time rules (an argument list that is a run-time word list)
+    Residual,
+}
+
+impl PrintfKeep {
+    /// The in-code reason, ASCII and stable: it lands in emitted text.
+    fn why(self) -> &'static str {
+        match self {
+            PrintfKeep::CallShape => {
+                "the call is not a literal format plus a literal argument list, so the position of every conversion is a run-time fact"
+            }
+            PrintfKeep::DynamicFormat => {
+                "the format is a run-time value (a store read, a variable or a substitution result), not a render-time literal"
+            }
+            PrintfKeep::Unmodelled => {
+                "the format uses a conversion or directive this renderer does not model exactly (%q, a float, a star geometry with no literal, or an unknown directive), so the interpreter must reproduce bash's refusal or field rules"
+            }
+            PrintfKeep::BackslashB => {
+                "a %b conversion re-expands the argument's backslash escapes at run time"
+            }
+            PrintfKeep::StarArg => {
+                "a * width or .* precision takes its value from a non-literal argument, so the field geometry is a run-time fact"
+            }
+            PrintfKeep::Residual => {
+                "an argument is a word list built at run time, so the conversions it feeds are not fixed positions"
+            }
+        }
+    }
+}
+
 /// One piece of a decomposed literal printf format.
 #[derive(Debug, PartialEq, Eq, Clone)]
 enum PrintfSeg {
@@ -3185,13 +3239,29 @@ fn specialize_literal_printf(t: &str) -> (String, usize) {
         let Some(close) = scan_matching(t, open) else {
             break;
         };
+        // The DEFINITION is not a call site: `fn __sh_printf(` names the
+        // interpreter itself. It stays byte-identical — annotating it would
+        // mislabel the helper and hide it from the helper-body census, which
+        // finds it by that exact prefix.
+        if t[i..at].trim_end().ends_with("fn") {
+            out.push_str(&t[i..=close]);
+            i = close + 1;
+            continue;
+        }
         out.push_str(&t[i..at]);
         match literal_printf_replacement(&t[open + 1..close], &i64_fns) {
-            Some(repl) => {
+            Ok(repl) => {
                 specialized += 1;
                 out.push_str(&repl);
             }
-            None => out.push_str(&t[at..=close]),
+            // The interpreter STAYS, and the program says why in a comment at
+            // the call site: the reason comes from the same decision function
+            // that produced the specializations, so a call cannot silently sit
+            // on the slow path "because nobody looked".
+            Err(keep) => {
+                out.push_str(&format!("/* __sh_printf kept: {} */ ", keep.why()));
+                out.push_str(&t[at..=close]);
+            }
         }
         i = close + 1;
     }
@@ -3350,16 +3420,23 @@ fn resolve_printf_stars(plan: &PrintfPlan, args: &[String]) -> Option<(PrintfPla
 fn literal_printf_replacement(
     inner: &str,
     i64_fns: &std::collections::BTreeSet<String>,
-) -> Option<String> {
+) -> Result<String, PrintfKeep> {
     let ranges = top_comma_ranges(inner);
     if ranges.is_empty() || ranges.len() > 2 {
-        return None;
+        return Err(PrintfKeep::CallShape);
     }
     let fmt_lit = &inner[ranges[0].0..ranges[0].1];
-    let fmt = printf_unescape(&parse_rust_str_lit(fmt_lit)?)?;
+    // A format that is not a Rust string literal is a run-time value, which
+    // is the ONE case the interpreter exists for.
+    let fmt = printf_unescape(&parse_rust_str_lit(fmt_lit).ok_or(PrintfKeep::DynamicFormat)?)
+        .ok_or(PrintfKeep::DynamicFormat)?;
     // The classification IS the rule: text, `%%`, `%s` and `%d`/`%i`
     // decompose exactly; anything else keeps the interpreter.
-    let plan = classify_printf_format(&fmt).ok()?;
+    let plan = classify_printf_format(&fmt).map_err(|f| match f {
+        PrintfFallback::BackslashB => PrintfKeep::BackslashB,
+        PrintfFallback::NotLiteral => PrintfKeep::DynamicFormat,
+        PrintfFallback::Unsupported => PrintfKeep::Unmodelled,
+    })?;
     let args: Vec<String> = if ranges.len() == 2 {
         let args_src = inner[ranges[1].0..ranges[1].1].trim();
         // Only a literal ARGUMENT LIST decomposes. A word list handed to
@@ -3375,7 +3452,8 @@ fn literal_printf_replacement(
                     .strip_prefix('&')
                     .and_then(|r| r.strip_prefix('['))
                     .and_then(|r| r.strip_suffix(']'))
-            })?;
+            })
+            .ok_or(PrintfKeep::Residual)?;
         if list.trim().is_empty() {
             Vec::new()
         } else {
@@ -3394,11 +3472,11 @@ fn literal_printf_replacement(
     // with empties, exactly like bash.
     // `%*d` / `%.*s`: the width/precision word is consumed from the SAME list,
     // so the star slots are settled before either fold below sees the plan.
-    let (plan, args) = resolve_printf_stars(&plan, &args)?;
+    let (plan, args) = resolve_printf_stars(&plan, &args).ok_or(PrintfKeep::StarArg)?;
     if let Some(text) = exact_printf_text(&plan, &args) {
-        return Some(format!("{}.to_string()", rust_str_lit(&text)));
+        return Ok(format!("{}.to_string()", rust_str_lit(&text)));
     }
-    printf_format_call(&plan, &args, i64_fns)
+    printf_format_call(&plan, &args, i64_fns).ok_or(PrintfKeep::Residual)
 }
 
 /// How many times bash applies the format for this argument list: once when
@@ -28452,7 +28530,7 @@ mod tests {
     /// program-wide type scan (that has its own test, and the fixtures prove
     /// it end to end).
     fn lpr(inner: &str) -> Option<String> {
-        super::literal_printf_replacement(inner, &std::collections::BTreeSet::new())
+        super::literal_printf_replacement(inner, &std::collections::BTreeSet::new()).ok()
     }
 
     #[test]

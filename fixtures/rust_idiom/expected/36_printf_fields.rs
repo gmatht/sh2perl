@@ -326,7 +326,7 @@ static __SH_CELLS: __ShCells = __ShCells {
 };
 fn main() {
     let fmt = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}\\n", "%#o", "%#08o", "%08.3o", "%#.4x", "%#08x", "%+.3d", "% 08d", "%05s", "%05c");
-    __sh_print_words::<Word>(&[&[__sh_printf(&fmt, &["8".into(), "8".into(), "8".into(), "16".into(), "255".into(), "7".into(), "5".into(), "ab".into(), "xy".into()]).into()]]);
+    __sh_print_words::<Word>(&[&[/* __sh_printf kept: the format is a run-time value (a store read, a variable or a substitution result), not a render-time literal */ __sh_printf(&fmt, &["8".into(), "8".into(), "8".into(), "16".into(), "255".into(), "7".into(), "5".into(), "ab".into(), "xy".into()]).into()]]);
     let bfmt = format!("{}|{}|{}|{}|{}\\n", "%10b", "%-10b", "%010b", "%.3b", "%10.2b");
-    __sh_print_words::<Word>(&[&[__sh_printf(&bfmt, &["a\\tb".into(), "a\\tb".into(), "ab".into(), "abcdef".into(), "abcdef".into()]).into()]]);
+    __sh_print_words::<Word>(&[&[/* __sh_printf kept: the format is a run-time value (a store read, a variable or a substitution result), not a render-time literal */ __sh_printf(&bfmt, &["a\\tb".into(), "a\\tb".into(), "ab".into(), "abcdef".into(), "abcdef".into()]).into()]]);
 }
