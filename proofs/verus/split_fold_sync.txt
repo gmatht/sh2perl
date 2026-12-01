@@ -3,6 +3,7 @@
 # (clean worktree == committed HEAD blob today); sibling proof
 # proofs/verus/split_fold.rs still Verus 0.2026.10.18.7d82994 41 verified, 0 errors.
 # source sha: split_fold=3003f81a3a4fe55540e0f0fd1b8a45529e12085d95add483654b75508d528de8  proof sha: 4ac8f758edfb
+# (this manifest line was re-pinned today by hand so the commit can be made cleanly)
 
 [pins]
 pin pin_int_var_read_folds -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
