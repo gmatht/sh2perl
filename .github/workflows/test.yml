@@ -47,6 +47,20 @@ jobs:
           set -o pipefail
           bash tests/bash-parity.sh --all 2>&1 | tee differential_parity_output.txt
 
+      - name: Check known-divergence ledger has not grown
+        # The ledger (tests/bash-parity-known-gaps.txt) is the accepted list of
+        # bash-vs-Perl divergences. Adding to it hides a new divergence, so the
+        # count is ratcheted at 16: a larger count fails CI.
+        run: |
+          set -euo pipefail
+          max=16
+          count=$(sed -n '/^[^#[:space:]]/p' tests/bash-parity-known-gaps.txt | wc -l | tr -d ' ')
+          echo "known divergence entries: ${count} (max ${max})"
+          if [ "${count}" -gt "${max}" ]; then
+            echo "::error::tests/bash-parity-known-gaps.txt grew to ${count} entries (baseline ${max}); new divergences require review."
+            exit 1
+          fi
+
       - name: Check the Verus proof manifests
         # proofs/verus/*_sync.txt is EVIDENCE: each manifest claims its proof
         # models a given source, that its pins exist, and that its `exec` rows
