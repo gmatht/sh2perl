@@ -1197,13 +1197,48 @@ both halves: `03_capture`, `cat … | tr … | wc -l`, `printf … | sort | head
 and pipeline-into-`$()` shapes render with no `bash -c`, while the
 redirection-stage shape still does and still matches bash byte-for-byte.
 
-Interleaving discipline: shell output goes out through `print!`/`println!`
-(Rust's line-buffered stdout), so a child that inherits fd 1 is preceded by an
-explicit flush — `printf 'pre-'` without a newline sits in the buffer, and
-without the flush the child's bytes would come out first, which bash never
-does. Both `__sh_spawn` and `__sh_pipe` flush before spawning when the child
-inherits fd 1; the fixture fails if that flush is removed (verified by removing
-it).
+Interleaving discipline (POLICY: flush before handing off inherited stdout, in
+every profile). shell output goes out through `print!`/`println!` (Rust's
+line-buffered stdout), so a child that inherits fd 1 is preceded by an explicit
+flush — `printf 'pre-'` without a newline sits in the buffer, and without the
+flush the child's bytes would come out first, which bash never does
+(`printf x; /bin/echo y` is `xy`). The flush lives in `sh_rt`, not in generated
+code, and today **eleven** spawn sites follow the rule: `__sh_capture`/
+`__sh_capture_rc`, `__sh_pipe` (the stage that keeps fd 1), `__sh_run_argv`,
+`__sh_ps_spawn`, `__sh_ps_ensure_fifo`'s `mkfifo`, `__sh_spawn`, `__sh_bg`,
+`__sh_grepmatches`, `__sh_regex` and the two capture spawns. The exit path is
+the same rule once more: `exit N` renders as `__sh_exit(N)`, which flushes and
+then leaves the process — `printf 'G1:'; exit 3` must print `G1:` (bash writes
+it before exiting; a lost buffer would print nothing). `__sh_exit` returns
+`i32` on purpose: `std::process::exit` diverges, and a divergent statement
+makes the emitted `fn main`'s epilogue `unreachable_code` under the gate's
+`-D warnings`, so `exit` is spelled through a call that *types* as a value.
+
+Two counters keep it from regressing silently. Per generated program,
+`spawn_fns_without_flush` reports **`SPAWN-NO-FLUSH`** naming the helper that
+spawns with no flush at all. Corpus-wide, `spawn_flush_sites` reads
+`src/sh_rt.rs` itself and reports **`SPAWN-FLUSH`** naming the helper and its
+line when a spawn site has no flush between the enclosing `fn` and the spawn
+(so a flush moved *after* the spawn, or two spawns sharing one flush, fails
+too); the site count is pinned exactly (`SH_RT_SPAWN_SITES`, 11), so a new
+spawn has to be declared and ordered on purpose.
+
+The fuzz net carries the same shape: shape 21 generates an UNTERMINATED
+`printf '%s' "$b"` followed, half the time, by an external `cat` that inherits
+fd 1 and then more output, so a byte-order regression shows up as a behaviour
+divergence in both profiles rather than only in the fixture.
+
+`70_stdout_order` is the fixture that pins all of it: a background child under
+an unterminated print, a child before a print, a pipeline whose last stage
+inherits fd 1 between two prints, a command substitution between two prints, a
+child writing to stderr while the program holds stdout bytes, an EXTERNAL
+command directly after an unterminated print with the shell printing between
+the two children (`F1:`/`F2:`/`F3`), and an `exit` straight after an
+unterminated print (`G1:`). Measured, not asserted: removing `__sh_bg`'s flush
+prints the child's `bgline` FIRST — `bgline\nA1:A2\n…` against bash's
+`A1:bgline\nA2\n…` — and the gate reports
+`SPAWN-NO-FLUSH: __sh_bg …`, `SPAWN-FLUSH: sh_rt __sh_bg (line 2211) …` and the
+row `DEBUG!=bash RELEASE!=bash`; restoring the flush makes it green again.
 
 The widening also exposed a real bug in the emitter's own text passes: the
 `pass-4` dead-status-store collapse removed the previous line whenever it held

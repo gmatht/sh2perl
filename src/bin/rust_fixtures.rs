@@ -534,7 +534,10 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[
 /// 285 -> 305 when `83_printf_star_dynamic` landed: twenty borrowed word
 /// vectors from a program whose every printf field is a run-time `*` word
 /// (the word is settled at the call site, so the conversion stays static).
-const WBV_MIN: usize = 305;
+/// 305 -> 311 for `70_stdout_order`'s F/G blocks: six more borrowed
+/// `&[&["…"]]` word vectors (`F1:`, `F2:`, `F3`, `G1:`, `rm`, `-f`), the same
+/// shape every other literal print produces — nothing became owned.
+const WBV_MIN: usize = 311;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -770,7 +773,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
     ("65_word_vectors", 2, "every format here is a render-time literal"),
     ("67_arith_overflow", 1, "every format here is a render-time literal"),
     ("69_unwrap_arms", 3, "every format here is a render-time literal"),
-    ("70_stdout_order", 13, "every format here is a render-time literal"),
+    ("70_stdout_order", 17, "every format here is a render-time literal (17 after the F1:/F2:/G1: block)"),
     ("71_idiom_census", 4, "every format here is a render-time literal"),
     ("72_promote_local_fn", 1, "every format here is a render-time literal"),
     ("73_promote_local_poison", 2, "every format here is a render-time literal"),
@@ -787,7 +790,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
 
 /// Corpus total of specialized call sites, pinned exactly. It may only grow:
 /// a literal format that falls back to the interpreter fails the run.
-const PRINTF_SPECIALIZED_TOTAL: usize = 142;
+const PRINTF_SPECIALIZED_TOTAL: usize = 146;
 
 /// The ONLY call sites still on `__sh_printf`, with the reason each cannot be
 /// specialized. All three formats are VALUES at run time (a store read or a
@@ -1139,6 +1142,79 @@ fn is_shell_int(chunk: &str, numeric: &std::collections::BTreeSet<String>) -> bo
     !t.is_empty() && numeric.contains(&t[..end])
 }
 
+// ── THE ORDERING GUARD: no write-then-spawn without a flush ─────────────────
+//
+// bash writes its own bytes before it forks, so a child that inherits fd 1 can
+// never overtake them: `printf x; /bin/echo y` prints `xy`. The emitted text
+// uses Rust's `print!`/`println!`, which is LINE buffered, so an unterminated
+// `print!` sits in the writer until a newline or an explicit flush; a child
+// spawned in between writes to the inherited descriptor IMMEDIATELY and would
+// come out first. The rule is therefore: every spawn of a process that can
+// inherit fd 1 is preceded, inside the same helper, by a flush of stdout.
+//
+// The flush lives in `sh_rt` (the emitted runtime), not in generated code, and
+// this guard reads that file: for every `.spawn()`/`.status()`/`.exec()` site it
+// requires a `Write::flush(&mut std::io::stdout())` between the enclosing
+// `fn` and the spawn, with no other spawn in between (so two spawns cannot
+// share one flush). A helper that flushes and then spawns twice, or a spawn
+// added above the flush, fails BY NAME — the message carries the helper and
+// the line — instead of quietly ordering itself behind buffered output.
+const SH_RT_SPAWN_SITES: usize = 11;
+
+fn rt_src() -> &'static str {
+    include_str!("../sh_rt.rs")
+}
+
+/// `(spawn sites, flushed sites, violations)` for the emitted runtime text.
+fn spawn_flush_sites(src: &str) -> (usize, usize, Vec<String>) {
+    let mut spawns: Vec<usize> = Vec::new();
+    for pat in [".spawn()", ".status()", ".exec()"] {
+        for (i, _) in src.match_indices(pat) {
+            spawns.push(i);
+        }
+    }
+    spawns.sort_unstable();
+    let flushes: Vec<usize> = src
+        .match_indices("Write::flush(&mut std::io::stdout())")
+        .map(|(i, _)| i)
+        .collect();
+    // the `fn` an offset sits in: the last definition start before it
+    let fn_start = |at: usize| -> usize {
+        ["\nfn ", "\npub fn "]
+            .iter()
+            .filter_map(|m| src[..at].rfind(m))
+            .max()
+            .unwrap_or(0)
+    };
+    let fn_name = |at: usize| -> String {
+        let head = src[at..].trim_start();
+        let head = head.strip_prefix("pub ").unwrap_or(head);
+        let head = head.strip_prefix("fn ").unwrap_or(head);
+        head.split(|c: char| c == '(' || c.is_whitespace())
+            .next()
+            .unwrap_or("?")
+            .to_string()
+    };
+    let line_of = |at: usize| src[..at].matches('\n').count() + 1;
+    let mut flushed = 0usize;
+    let mut violations = Vec::new();
+    for &at in &spawns {
+        let start = fn_start(at);
+        let prev = flushes.iter().copied().filter(|&f| f > start && f < at).max();
+        let clean = prev.is_some_and(|f| !spawns.iter().any(|&o| o > f && o < at));
+        if clean {
+            flushed += 1;
+        } else {
+            violations.push(format!(
+                "{} (line {})",
+                fn_name(start),
+                line_of(at)
+            ));
+        }
+    }
+    (spawns.len(), flushed, violations)
+}
+
 /// Plain arithmetic applied to a SHELL value — the shape that panics in a debug
 /// build ("attempt to add with overflow", rc 101 and a stderr bash never
 /// prints) where bash wraps two's-complement. Must be zero: every shell integer
@@ -1371,7 +1447,7 @@ const VSTORE_MAX: usize = 1;
 const STORE_DECLS_TOTAL: usize = 43;
 /// 103 -> 107 for `83_printf_star_dynamic`'s four `export`ed words (w, neg,
 /// p, pneg), each a store key by construction (`export` poisons promotion).
-const STORE_KEYS_TOTAL: usize = 107;
+const STORE_KEYS_TOTAL: usize = 109;
 
 /// Programs whose every store-resident name is a `let`: they must declare no
 /// store and address no key. This is the promotion boundary seen from the
@@ -3993,6 +4069,26 @@ fn main() {
         );
         eprintln!("install it with `rustup component add clippy` and re-run");
         std::process::exit(2);
+    }
+    // THE ORDERING GUARD, corpus-wide: `sh_rt` is the program's whole runtime,
+    // so one unflushed spawn site there reintroduces the divergence for every
+    // program that reaches it.
+    {
+        let (sites, flushed, bad) = spawn_flush_sites(rt_src());
+        println!("\nspawn-flush (stdout before an inherited fd 1):");
+        println!("  sh_rt        {flushed}/{sites} spawn site(s) preceded by a stdout flush");
+        if sites != SH_RT_SPAWN_SITES {
+            println!(
+                "  SPAWN-FLUSH-PIN: {sites} spawn site(s) in sh_rt, pinned {SH_RT_SPAWN_SITES} — a spawn was added or removed; name it here and prove its ordering"
+            );
+            failures += 1;
+        }
+        for b in &bad {
+            println!(
+                "  SPAWN-FLUSH: sh_rt `{b}` spawns a child that can inherit fd 1 with no `Write::flush(&mut std::io::stdout())` before it — bash has already written its own bytes at that point, so the child's output would overtake them"
+            );
+            failures += 1;
+        }
     }
     // THE CLOSED SET, corpus-wide: measured here, pinned in [`EMITTED_STATICS`].
     // Every declared static is named, with the reason it is not a variable

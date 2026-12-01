@@ -26,4 +26,17 @@ printf 'D2:%s\n' "$v"
 printf 'E1:'
 cat no_such_file 2>&1
 printf 'E2\n'
+# f) the sh2 rule in one line: an EXTERNAL command directly after an
+#    unterminated print, then the shell printing BETWEEN two children — the
+#    child's bytes must never overtake the bytes the program already wrote
+printf 'F1:'
+cat f.txt
+printf 'F2:'
+cat f.txt
+printf 'F3\n'
 rm -f f.txt
+# g) an explicit exit directly after an unterminated print: those are the
+#    program's last bytes, and the exit path must not drop them (bash writes
+#    them before it exits, with no flush of its own to make)
+printf 'G1:'
+exit 3

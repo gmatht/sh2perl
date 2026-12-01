@@ -158,6 +158,19 @@ impl FnSig {
 ///     lives to the end of the enclosing statement, which is exactly the
 ///     call the borrow is for (the callee may not store it — that is what
 ///     the borrow verdict guarantees).
+/// `std::process::exit` takes an `i32`; a shell status is an `i64`. Cast only
+/// when the expression needs it: a literal that already fits an `i32` is
+/// emitted bare, because `(3) as i32` trips clippy's `unnecessary_cast` under
+/// the `-D warnings` the fixture gate builds with, and a generated program has
+/// to compile clean.
+fn exit_arg(code: &str) -> String {
+    let literal = code.trim();
+    let fits = !literal.starts_with('+')
+        && literal.parse::<i32>().is_ok()
+        && literal.chars().all(|c| c.is_ascii_digit() || c == '-');
+    if fits { literal.to_string() } else { format!("({code}) as i32") }
+}
+
 fn borrow_word(w: &str) -> String {
     if let Some(lit) = string_literal_word(w) {
         return lit.to_string();
@@ -11606,7 +11619,7 @@ impl Render {
                     self.emit(&format!("let {rc}: i32 = {code};"));
                     self.emit(&format!("__SH_RC.store({rc}, Ordering::SeqCst);"));
                 } else {
-                    self.emit(&format!("std::process::exit(({code}) as i32);"));
+                    self.emit(&format!("__sh_exit({});", exit_arg(&code)));
                 }
             }
             "trap" => {
@@ -12087,7 +12100,7 @@ impl Render {
                     Some(w) => self.expr_num(w),
                     None => "0".to_string(),
                 };
-                format!("{{ std::process::exit(({code}) as i32); }}")
+                format!("{{ __sh_exit({}); }}", exit_arg(&code))
             }
             "echo" | "printf" | "export" | "local" | "declare" | "typeset" | "readonly"
             | "unset" | "set" | "shift" | "pwd" | "wait" | "eval" | "source" | "."
@@ -19895,6 +19908,11 @@ impl Render {
                 ("__sh_v_m_remove(", "vars_m"),
                 ("__sh_v_len(", "vars_len"),
                 ("__sh_nonempty(", "nonempty"),
+                // `exit N` is spelled `__sh_exit(N)` wherever it appears — a
+                // command or a bare `(exit N)` — and its helper is what
+                // flushes stdout before the process leaves (bash has already
+                // written its bytes at that point).
+                ("__sh_exit(", "exit"),
             ] {
                 if body_text.contains(pat) {
                     self.add_helper(h);
@@ -20054,7 +20072,7 @@ const HELPER_ORDER: &[&str] = &[
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
     "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
-    "div", "mod", "capture", "run_traps", "lines",
+    "div", "mod", "capture", "run_traps", "lines", "exit",
     "vars", "vars_put", "vars_put_ro", "vars_unset", "vars_unset_ro", "vars_ro", "vars_fork",
     "vars_i", "vars_s", "vars_w", "vars_n", "vars_m", "vars_len",
 ];

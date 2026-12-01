@@ -2180,6 +2180,24 @@ pub fn __sh_wait_all() {
 }
 // @@sh_rt:endkey
 
+// @@sh_rt:key=exit
+/// `exit N`: flush the program's own buffered stdout, then leave the process.
+///
+/// bash has already written its own bytes when it exits, and the emitted
+/// program's last `print!` may still sit in Rust's line buffer, so this flush
+/// is the ordering rule applied to the exit path (the same rule every spawn
+/// site follows). The `i32` return type is deliberate: `std::process::exit`
+/// diverges, and a divergent statement would make the rest of the emitted
+/// `fn main` — the epilogue that runs traps and stores `$?` — `unreachable_code`
+/// under the gate's `-D warnings`. Spelled through a call that *types* as
+/// `i32`, `exit` can appear anywhere in a statement list and the compiler
+/// checks what it checked before.
+pub fn __sh_exit(code: i32) -> i32 {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    std::process::exit(code)
+}
+// @@sh_rt:endkey
+
 // @@sh_rt:key=bg
 pub fn __sh_bg(cmd: &str) {
     let mut c = std::process::Command::new("bash");

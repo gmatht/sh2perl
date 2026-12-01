@@ -388,8 +388,18 @@ fn generate_once(rng: &mut Rng) -> String {
             19 => s.push_str("printf '%s\\n' \"$b\" | while read -r l; do echo \"l:$l\"; done\n"),
             // an exit status used by an `if` (a failing command must not abort)
             20 => s.push_str("if printf '%s' \"$b\"; then echo st-ok; fi\n"),
-            // `$?` after a status-setting command
-            21 => s.push_str("printf '%s' \"$b\"\necho \"rc=$?\"\n"),
+            // `$?` after a status-setting command, and — half the time — the
+            // OTHER half of stdout ordering: an UNTERMINATED print followed
+            // immediately by a child that inherits fd 1 (`cat`), which must
+            // not overtake the buffered bytes (`printf x; /bin/echo y` is
+            // `xy` in bash). The child's output is a fixed line, so this is
+            // deterministic apart from which arm is drawn.
+            21 => match rng.below(2) {
+                0 => s.push_str("printf '%s' \"$b\"\necho \"rc=$?\"\n"),
+                _ => s.push_str(
+                    "printf '%s' \"$b\"\necho child-line | cat\nprintf '%s\\n' after\n",
+                ),
+            },
             // `false || …` — a failing command followed by an alternative
             22 => s.push_str("false || echo alt\n"),
             // unquoted expansion in a for list (word splitting, no capture)

@@ -6,7 +6,6 @@ type Word = std::borrow::Cow<'static, str>;
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new(), ro_trip: false }); }
 
 
-
 fn __sh_wq<W: AsRef<str>>(ws: &[W]) -> String {
     let mut o = String::new();
     for (i, w) in ws.iter().enumerate() {
@@ -303,6 +302,29 @@ fn __sh_bg(cmd: &str) {
     }
 }
 
+fn __sh_run_traps() {
+    let hs = std::mem::take(&mut __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps);
+    // a trap runs at an event, not at a statement: there is no source line
+    // to name, so the diagnostic omits it
+    for h in hs { let _ = __sh_spawn(h.as_ref(), None, 0); }
+}
+
+/// `exit N`: flush the program's own buffered stdout, then leave the process.
+///
+/// bash has already written its own bytes when it exits, and the emitted
+/// program's last `print!` may still sit in Rust's line buffer, so this flush
+/// is the ordering rule applied to the exit path (the same rule every spawn
+/// site follows). The `i32` return type is deliberate: `std::process::exit`
+/// diverges, and a divergent statement would make the rest of the emitted
+/// `fn main` â the epilogue that runs traps and stores `$?` â `unreachable_code`
+/// under the gate's `-D warnings`. Spelled through a call that *types* as
+/// `i32`, `exit` can appear anywhere in a statement list and the compiler
+/// checks what it checked before.
+fn __sh_exit(code: i32) -> i32 {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    std::process::exit(code)
+}
+
 /// One stored value: the shell-visible text plus whichever typed payload
 /// the renderer chose for the name. `text` reads every payload, so the value
 /// type is complete in every program without a dead field.
@@ -388,6 +410,7 @@ struct __ShState {
     stdin: Option<Box<dyn std::io::Read + Send>>,
     stdin_path: Option<std::path::PathBuf>,
     pipestatus: Vec<i32>,
+    traps: Vec<std::borrow::Cow<'static, str>>,
     bg: Vec<(u32, std::process::Child)>,
     bgthreads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -396,6 +419,7 @@ static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState
     stdin: None,
     stdin_path: None,
     pipestatus: Vec::new(),
+    traps: Vec::new(),
     bg: Vec::new(),
     bgthreads: Vec::new(),
 });
@@ -474,6 +498,32 @@ fn main() {
     __sh_print_words(&[&["E1:"]], false);
     __SH_CELLS.rc.store(__sh_spawn(&format!("{} 2>&{}", __sh_wq(&["cat", "no_such_file"]), 1), None, 27), Ordering::SeqCst);
     __sh_print_words(&[&["E2\n"]], false);
-    __SH_CELLS.rc.store(__sh_run_argv(&["rm", "-f", "f.txt"], 29), Ordering::SeqCst);
+    __sh_print_words(&[&["F1:"]], false);
+    match std::fs::File::open("f.txt") {
+        Ok(__sh_f) => {
+            for __cl2 in std::io::BufRead::lines(std::io::BufReader::new(__sh_f)).map_while(std::result::Result::ok) {
+                __sh_v_set_s("__cl2", __cl2);
+                __sh_print_words::<Word>(&[&[__sh_v_s("__cl2").into()]], true);
+                __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            }
+        }
+        Err(_) => { __SH_CELLS.rc.store(1, Ordering::SeqCst); }
+    }
+    __sh_print_words(&[&["F2:"]], false);
+    match std::fs::File::open("f.txt") {
+        Ok(__sh_f) => {
+            for __cl3 in std::io::BufRead::lines(std::io::BufReader::new(__sh_f)).map_while(std::result::Result::ok) {
+                __sh_v_set_s("__cl3", __cl3);
+                __sh_print_words::<Word>(&[&[__sh_v_s("__cl3").into()]], true);
+                __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+            }
+        }
+        Err(_) => { __SH_CELLS.rc.store(1, Ordering::SeqCst); }
+    }
+    __sh_print_words(&[&["F3\n"]], false);
+    __SH_CELLS.rc.store(__sh_run_argv(&["rm", "-f", "f.txt"], 37), Ordering::SeqCst);
+    __sh_print_words(&[&["G1:"]], false);
+    __sh_run_traps();
+    __sh_exit(3);
     std::process::exit(__SH_CELLS.rc.load(Ordering::SeqCst));
 }
