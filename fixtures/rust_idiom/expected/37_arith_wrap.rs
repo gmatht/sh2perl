@@ -58,6 +58,8 @@ fn main() {
     println!("mod={}", __sh_mod(__sh_neg(7), 3));
     println!("mod2={}", __sh_mod(7, __sh_neg(3)));
     println!("divext={}", __sh_div(min, __sh_neg(1)));
+    println!("modext={}", __sh_mod(min, __sh_neg(1)));
+    println!("shrwide={} shlwide={}", __sh_shr(__sh_neg(1), 70), __sh_shl(__sh_neg(1), 65));
     let mut acc: i64 = max;
     acc = __sh_add(acc, 1);
     println!("assign={acc}");
@@ -81,4 +83,11 @@ fn main() {
         step = __sh_add(step, 1);
     }
     println!("loop={total}");
+    let mut macc: i64 = 1;
+    let mut n: i64 = 0;
+    while { let __b = n < 70; __SH_CELLS.rc.store(i32::from(!__b), Ordering::SeqCst); __b } {
+        macc = __sh_mul(macc, 3);
+        n = __sh_add(n, 1);
+    }
+    println!("mulloop={macc}");
 }

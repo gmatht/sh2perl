@@ -29,6 +29,13 @@ echo "div2=$((-7 / 2))"
 echo "mod=$((-7 % 3))"
 echo "mod2=$((7 % -3))"
 echo "divext=$((min / -1))"
+# ... and the REMAINDER of the same pair: `min % -1` is 0 in bash (a plain Rust
+# `%` panics here in a debug build; the emitted code calls `__sh_mod`, whose
+# `wrapping_rem` answers 0 identically)
+echo "modext=$((min % -1))"
+# a shift count wider than the type: bash masks it to 6 bits, so `-1 >> 70` is
+# `-1 >> 6` and `-1 << 65` is `-1 << 1`
+echo "shrwide=$((-1 >> 70)) shlwide=$((-1 << 65))"
 # a variable, not a literal: `acc = acc + 1` on an overflowing value
 acc=$max
 acc=$((acc + 1))
@@ -51,3 +58,12 @@ while [ "$step" -lt 3 ]; do
     step=$((step + 1))
 done
 echo "loop=$total"
+# the same overflow through a MULTIPLY accumulator: 3^70 is far past i64, so
+# bash wraps at every step and this prints the two's-complement residue
+macc=1
+n=0
+while [ "$n" -lt 70 ]; do
+    macc=$((macc * 3))
+    n=$((n + 1))
+done
+echo "mulloop=$macc"

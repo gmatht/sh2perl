@@ -1146,7 +1146,8 @@ fn is_shell_int(chunk: &str, numeric: &std::collections::BTreeSet<String>) -> bo
 /// call ([`WRAP_HELPERS`]), and those are the only place a `wrapping_*` method
 /// is named.
 ///
-/// The scan is deliberately over-eager. It looks at each `+ - * <<` operator
+/// The scan is deliberately over-eager. It looks at each `+ - * / % << >>`
+/// operator
 /// token and at each unary `-`, takes the operand chunk on either side (up to
 /// the nearest `( { , ; =` / `, ; ) }`), and flags the operator when a chunk is
 /// a shell integer: one of [`SHELL_INT_FNS`] or an identifier a `let` bound to
@@ -1277,7 +1278,13 @@ fn arith_plain(code: &str) -> usize {
         numeric.contains(e)
     };
     let mut n = 0usize;
-    for needle in [" + ", " - ", " * ", " << "] {
+    // `+ - * <<` were the original watch list; `/ % >>` belong there for the
+    // same reason — each PANICS on the value bash wraps or masks:
+    // `i64::MIN / -1` and `i64::MIN % -1` (debug: "attempt to divide with
+    // overflow"), and a `>>` whose count reaches the width (debug: "attempt to
+    // shift right with overflow"; bash masks the count to 6 bits). `abs()` and
+    // `pow()` panic on `i64::MIN` and on a large exponent respectively.
+    for needle in [" + ", " - ", " * ", " << ", " / ", " % ", " >> "] {
         let mut i = 0usize;
         while let Some(p) = text[i..].find(needle) {
             let at = i + p;
@@ -1285,6 +1292,17 @@ fn arith_plain(code: &str) -> usize {
                 n += 1;
             }
             i = at + needle.len();
+        }
+    }
+    // the two methods that panic where bash wraps
+    for m in [".abs()", ".pow("] {
+        let mut i = 0usize;
+        while let Some(p) = text[i..].find(m) {
+            let at = i + p;
+            if is_shell(&operand_before(at)) {
+                n += 1;
+            }
+            i = at + m.len();
         }
     }
     // unary minus at an expression start, applied to a shell integer
@@ -1419,7 +1437,7 @@ const WVO_FIXTURES: &[(&str, usize, &str)] = &[];
 /// harness still demands pin == measured, so the direction documents intent
 /// and never buys slack. A widening that touches a listed program moves this
 /// total AND that program's own row.
-const PROMOTED_TOTAL: usize = 94;
+const PROMOTED_TOTAL: usize = 96;
 
 /// The promotion counter per fixture, at its measured value. Every program
 /// listed promotes exactly this many names; every program NOT listed promotes
@@ -1457,7 +1475,7 @@ const PROMOTED_FIXTURES: &[(&str, usize)] = &[
     ("28_promote_safe", 2),
     ("35_printf_computed_fields", 1),
     ("36_printf_fields", 2),
-    ("37_arith_wrap", 9),
+    ("37_arith_wrap", 11),
     ("38_arith_oor", 1),
     ("39_printf_field_dynamic", 3),
     ("41_capture_store_isolation", 3),
@@ -1859,7 +1877,7 @@ const WRAP_HELPERS: &[&str] = &["add", "sub", "mul", "shl", "shr", "neg", "div",
 /// named — so a path that starts emitting a plain `+` *loses* a call here and
 /// the fixture that lost it fails by name. `__sh_pow` is not in this list: it
 /// is the one hand-written wrapping routine and is counted separately.
-const WRAP_TOTAL: usize = 172;
+const WRAP_TOTAL: usize = 180;
 
 /// Per-fixture `wrap` counts, exact. A fixture not listed must emit no
 /// wrapping-helper call at all; a listed one must emit exactly this many, so
@@ -1882,7 +1900,7 @@ const WRAP_FIXTURE_PINS: &[(&str, usize)] = &[
     ("25_numeric_home", 5),
     ("26_local_array_index", 1),
     ("28_promote_safe", 1),
-    ("37_arith_wrap", 36),
+    ("37_arith_wrap", 44),
     ("38_arith_oor", 13),
     ("40_pipeline_store_isolation", 1),
     ("41_capture_store_isolation", 1),
