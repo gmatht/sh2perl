@@ -13819,9 +13819,11 @@ impl Render {
         // scripts (usage errors, `exit 1`) could never pass the gate's
         // exit-code verdict. In lazy mode the last statement is provably
         // successful, so the status is the literal 0.
-        if self.rc_exit_literal {
-            self.emit("sys.exit(0)");
-        } else {
+        // python's implicit exit IS 0, so the literal case emits nothing: a
+        // `sys.exit(0)` line says nothing a reader wants
+        // (docs/PY-IDIOM-MISSION.md §2 `sysExit`). The other arm still exits
+        // with the real status.
+        if !self.rc_exit_literal {
             self.emit("sys.exit(__sh_rc)");
         }
     }
