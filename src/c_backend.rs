@@ -11779,8 +11779,17 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
     // painted the frames before it. An `#error` puts the refusal in front of
     // whoever wrote the program, names the producer, and cannot be ignored by
     // the build.
-    for w in crate::transforms::fbdev_frame::unlifted_writes(&prog.stmts) {
-        r.out.insert(0, format!("#error \"fbdev-frame: {}\"", w.replace('"', "'")));
+    let unlifted = crate::transforms::fbdev_frame::unlifted_writes(&prog.stmts);
+    if !unlifted.is_empty() {
+        // The generated source is a REFUSAL, not a program: emitting the
+        // body would leave the very `fopen("/dev/fb0")` this check exists
+        // to prevent behind the `#error`. A compiler diagnostics consumer
+        // only needs the refusal; no device write survives into the file.
+        return unlifted
+            .into_iter()
+            .map(|w| format!("#error \"fbdev-frame: {}\"", w.replace('"', "'")))
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     r.out.join("\n")
 }
