@@ -515,13 +515,20 @@ PERL_SCRIPT
                                 $diff_output .= "=== stderr diff ===\n$d";
                             }
                         }
-                        # Store the failing test and the diff into the workspace for main_loop.pl to consume
+                        # Stage 2/3: report the diff and continue to the next cell.
+                        # Stage 1 (the setup checks above) is the only
+                        # hard-halting stage; a failing corpus cell must
+                        # never block unrelated refusals or unrelated cells
+                        # from being reported. The gate collects all
+                        # failures and prints a final report, then exits
+                        # non-zero.
+                        # Store the failing test and the diff into the
+                        # workspace for main_loop.pl to consume.
                         write_failure_report($perl_file, $pure_file, 'output_mismatch', $diff_output);
                         print "FAILED: $example_name\n";
                         print "Full diff for $perl_file -> $pure_file:\n$diff_output\n";
                         push @test_failures, "FAILED - Output mismatch for $perl_file -> $pure_file";
                         $purify_failed++;
-                        die "NEXT_TEST\n";
                     }
                 }
                 if ($nondeterministic_skip) {
@@ -537,12 +544,15 @@ PERL_SCRIPT
                 debug_print(1, "Error output: $output");
                 print "FAILED: $example_name\n";
                 print "purify.pl error output for $perl_file:\n$output\n";
-                # Record the purify.pl failure output for main_loop.pl
+                # Record the purify.pl failure output for main_loop.pl.
+                # Stage 2/3: report the failure (diff) and continue to the
+                # next corpus cell. Stage 1 is the only hard-halting
+                # stage; a purify.pl failure here must not block later
+                # refusals.
                 write_failure_report($perl_file, $pure_file, 'purify_execution_failed', $output);
                 $first_lines_match_in_failing_test = 0;
                 $purify_failed++;
                 push @test_failures, "FAILED - purify.pl failed for $perl_file";
-                die "NEXT_TEST\n";
             }
         };
 
@@ -552,17 +562,16 @@ PERL_SCRIPT
         next if $example_error eq '' && $nondeterministic_skip;
 
         # If there was an error during the test, decide whether to stop
-        # immediately (default) or continue to the next test when --next
-        # is specified.
+        # Stage 2/3: report the error and continue to the next corpus
+        # cell. Stage 1 (the setup checks above) is the only hard
+        # halting stage. One corpus cell (for example a refusal cell)
+        # must not block the entire gate from reporting unrelated
+        # refusals and diffs.
         if ($example_error) {
-            if ($next) {
-                $purify_failed++;
-                push @test_failures, "ERROR in $perl_file: $example_error";
-                print "ERROR: $example_name ($example_error)";
-                next;
-            } else {
-                die $example_error;
-            }
+            $purify_failed++;
+            push @test_failures, "ERROR in $perl_file: $example_error";
+            print "ERROR: $example_name ($example_error)";
+            next;
         }
     }
 }
@@ -572,8 +581,12 @@ print_final_summary($purify_passed, $first_lines_match_in_failing_test, $purify_
 if (@test_failures) {
     print "\n=== FAILED TESTS (" . scalar(@test_failures) . ") ===\n";
     print "$_\n" for @test_failures;
-    die scalar(@test_failures) . " test(s) failed\n";
 }
+
+if ($fatal_error ne '') {
+    die $fatal_error;
+}
+exit($purify_failed ? 1 : 0);
 
 if ($fatal_error ne '') {
     die $fatal_error;
