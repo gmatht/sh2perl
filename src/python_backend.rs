@@ -21,6 +21,11 @@ pub struct Render {
     depth: usize,
     /// var name -> type verdict (A2); missing = Any (runtime store)
     var_types: HashMap<String, IrType>,
+    /// W1 numeric homing: names `numstr::seed` proved int-valued on EVERY
+    /// assignment. Type-also-Int in `var_types`, but tracked separately so
+    /// an arithmetic READ can be the bare python int (an Int verdict that
+    /// came from elsewhere may still hold text, and keeps its `int()`).
+    homed: HashSet<String>,
     /// distinct sh2.* callee names that need stubs
     sh2_calls: BTreeSet<String>,
     /// >0 while rendering a function body (top-level `return` is a python
@@ -1166,8 +1171,58 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
             .collect();
         crate::transforms::loop_int_lift::transform_with_types(&mut prog.stmts, &int_typed);
     }
+    // W1 numeric homing (shared `shir_passes::numstr`): a name whose every
+    // assignment is int-valued becomes a python `int`, so the renderer
+    // prints `i = 0` / `i += 1` / `i < n` instead of `i = "0"` and an
+    // `__sh_atoi(i)` around every use. The C backend does exactly this at
+    // ingest; the python renderer had no consumer at all.
+    let homed: HashSet<String> = {
+        let empty_blocked = BTreeSet::new();
+        let empty_arrays = HashSet::new();
+        let verdict = crate::shir_passes::numstr::seed(
+            &prog,
+            &crate::shir_passes::numstr::Inputs {
+                blocked_extra: &empty_blocked,
+                int_arrays: &empty_arrays,
+            },
+        );
+        // Only names the shared A2 verdict left as shell text: a frontend's
+        // own Int verdict already renders natively and must not be re-homed
+        // through a different rule. And only names whose every READ is
+        // numeric-observed: `ints` alone says every WRITE is int-valued, so a
+        // var still read as text (`${#x}`, `"$x"`, a string test) must keep
+        // its text home.
+        let obs = crate::shir_passes::numeric_observed::analyze(&prog);
+        // Every assignment must be INT-SHAPED, not merely "int-valued under
+        // the fixpoint": the fixpoint admits a capture / `$1` copy whose
+        // runtime text the renderer cannot coerce without keeping the string
+        // home (`063_09`, `063_hard_to_parse` regressed on the looser rule).
+        let int_shaped = |e: &crate::ir::IrExpr| match e {
+            crate::ir::IrExpr::Str(s, _) => s.trim().parse::<i64>().is_ok(),
+            crate::ir::IrExpr::Int(_) | crate::ir::IrExpr::Arith(..) => true,
+            _ => false,
+        };
+        let all_int_shaped = |n: &str| {
+            verdict
+                .assigns
+                .get(n)
+                .map(|vs| vs.iter().all(|(_, e)| int_shaped(e)))
+                .unwrap_or(false)
+        };
+        verdict
+            .ints
+            .into_iter()
+            .filter(|n| !prog.var_types.iter().any(|(k, _)| k == n))
+            .filter(|n| obs.scalar(n))
+            .filter(|n| all_int_shaped(n))
+            .collect()
+    };
     let mut r = Render::default();
     r.var_types = prog.var_types.iter().cloned().collect();
+    for n in &homed {
+        r.var_types.insert(n.clone(), IrType::Int);
+    }
+    r.homed = homed;
     // The echo-return lift's value channel, as the emitted IR shows it: the
     // functions whose bodies now RETURN their echoes instead of printing
     // them. Computed before rendering so a `fnValue` call site can tell
@@ -3063,6 +3118,12 @@ impl Render {
                 // python ints) take the bare int(). A never-written name
                 // has NO binding — read the environment (an actually
                 // unset var is "") instead of NameErroring.
+                if self.homed.contains(name) {
+                    // proven int-valued on every assignment (numstr), so the
+                    // python binding is already an int: no coercion, and no
+                    // `int()` wrapper a reader would not write.
+                    return self.py_ident(name);
+                }
                 if self.is_num(name) {
                     return format!("int({})", self.py_ident(name));
                 }
@@ -10741,13 +10802,21 @@ impl Render {
                 } else {
                     for d in vars {
                         let name = self.py_ident(&d.name);
-                        let v = init_expr.clone().unwrap_or_else(|| {
-                            if self.is_num(&d.name) {
-                                "0".into()
-                            } else {
-                                "\"\"".into()
-                            }
-                        });
+                        let num = self.is_num(&d.name);
+                        // `local i=0` on an int-homed name must be a python
+                        // int: its arithmetic reads are bare, so a string
+                        // home makes `i < n` a TypeError (063_09's
+                        // `args[i]` guard).
+                        let v = match init.as_ref() {
+                            Some(e) if num => self.expr_as_num(e),
+                            _ => init_expr.clone().unwrap_or_else(|| {
+                                if num {
+                                    "0".into()
+                                } else {
+                                    "\"\"".into()
+                                }
+                            }),
+                        };
                         self.emit(&format!("{name} = {v}"));
                     }
                     Self::rc_reset_if_native(self, init_expr.as_deref().unwrap_or(""));
@@ -11265,13 +11334,22 @@ impl Render {
                 let mut scratch = Vec::new();
                 std::mem::swap(&mut self.out, &mut scratch);
                 self.depth += 1;
-                for w in &fn_writes {
-                    if Self::is_plain_name(w)
-                        && !self.store_written.contains(w)
-                        && !w.contains('[')
-                    {
-                        self.emit(&format!("global {}", self.py_ident(w)));
-                    }
+                // SORTED: `fn_writes` is a hash set, so iterating it put the
+                // `global` lines in an arbitrary order that varied between two
+                // renders of the same source (harness/py-determinism.sh
+                // caught 7 examples). One line, stable, and shorter.
+                let mut globs: Vec<String> = fn_writes
+                    .iter()
+                    .filter(|w| {
+                        Self::is_plain_name(w)
+                            && !self.store_written.contains(*w)
+                            && !w.contains('[')
+                    })
+                    .map(|w| self.py_ident(w))
+                    .collect();
+                globs.sort();
+                if !globs.is_empty() {
+                    self.emit(&format!("global {}", globs.join(", ")));
                 }
                 // `$?` is process-wide in bash, and some helpers write the
                 // status through globals() (`__sh_cap_fd` sets it from
