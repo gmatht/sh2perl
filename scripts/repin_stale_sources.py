@@ -413,9 +413,7 @@ def _repin_note(key: str, old_sha: str, new_sha: str, manifest_name: str) -> str
 
     The note names the target as the COMMITTED source blob (not the worktree digest
     and not the c_backend cohort identity sha), and records the exact evidence used:
-    the committed source sha256 computed by `stale_state.sha256_bytes(committed_bytes)`,
-    the git command used to fetch the committed bytes, and the sibling proof file
-    habitually checked against the manifest's recorded proof sha.
+    the committed source sha256 computed by `stale_state.sha256_bytes(committed_bytes)`,\n    the git command used to fetch the committed bytes, and the sibling proof file\n    habitually checked against the manifest's recorded proof sha.
     """
     src_file = SOURCE_KEY_TO_FILE.get(key) or key
     diagnosis = (
@@ -426,7 +424,7 @@ def _repin_note(key: str, old_sha: str, new_sha: str, manifest_name: str) -> str
     )
     evidence = (
         f"evidence: committed source sha256 {new_sha} from "
-        f"`git show HEAD:{src_file}` (sha256 of that blob via stale_state.sha256_bytes); "
+        f"`git show HEAD:{src_file}` (sha256 via stale_state.sha256_bytes); "
         f"worktree clean via stale_state.worktree_clean({src_file}) == True; "
         f"stale via stale_state.source_state({old_sha!r}, {src_file}, {src_file}) == ''"
     )
