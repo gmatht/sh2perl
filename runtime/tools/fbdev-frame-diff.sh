@@ -14,10 +14,16 @@
 # Both sides print one line per case (empty input ⇒ empty line), so a
 # differing LENGTH shows up as well as a differing byte, and the diff names
 # the line — which is the case text, in the same order in both outputs.
+#
+# Usage: fbdev-frame-diff.sh [cases.txt]
+#   Defaults to tools/fbdev-frame-cases.txt. The fb0 conformance corpus
+#   (bash-o4/tools/fb0_conformance/run.sh) passes its own matrix.txt, so the
+#   SAME table is pinned at both layers: the pixels through /dev/fb0 and the
+#   raw decoded bytes here (the device does not carry a pixel's alpha byte).
 set -eu
 cd "$(dirname "$0")/.."
 
-cases=tools/fbdev-frame-cases.txt
+cases=${1:-tools/fbdev-frame-cases.txt}
 [ -f "$cases" ] || { echo "fbdev-frame-diff: missing $cases"; exit 2; }
 
 tmp=$(mktemp -d)
