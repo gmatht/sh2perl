@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import json
 import pathlib
 import re
 import subprocess
@@ -100,6 +101,11 @@ def _cohort_authorization_for_repin(coordinator: str = "c_backend") -> dict:
     """
     auth = ss.cohort_authorization(coordinator)
     auth["approved_here"] = cohort_approved_for_one_coordinated_commit(coordinator)
+    auth["authorization_state"] = (
+        "approved"
+        if auth["approved_here"]
+        else "refused"
+    )
     return auth
 
 
@@ -233,7 +239,6 @@ def scope_report():
     touched: list[tuple[pathlib.Path, str, str, str, str]] = []
     excluded: list[tuple[pathlib.Path, str, str, str, str]] = []
     clear: list[tuple[str, str, str, str, str]] = []
-    c_backend_names = _c_backend_cohort_names()
 
     print("=== automatable repin pass: scope (dry-run, prefix semantics) ===")
     print(f"{'action':10} {'manifest':42} {'key':18} {'recorded':22} {'committed':22} {'file':34}")
@@ -328,19 +333,23 @@ def scope_report():
         for mf, key, old, comm, f in sorted(_held_rows, key=lambda x: x[0].name):
             print(f"  - {mf.name}: {key} {old} -> {comm} ({f})")
     print()
-    print("=== c_backend cohort (explicit separate-change rule) ===")
-    print(f"would refuse (c_backend cohort): {len(c_backend_names)} — handled as one coordinated logical change, not per-row")
-    print(f"  rule: shared-source re-pinning of src/c_backend.rs across the c_backend cohort "
-          f"(pinned sha 88bbfbdb90cd) is not approved as one logical change inside this bulk pass; "
-          f"it is the secondary candidate and is kept as one coordinated commit when approved")
-    print(f"  shared source: src/c_backend.rs")
-    print(f"  pinned sha: 88bbfbdb90cd  (cohort identity sha, NOT the manifests' recorded source sha)")
-    print(f"  manifests' recorded source sha on those rows: 1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb "
-          f"(prefix of committed src/c_backend.rs today)")
-    print(f"  current session fact: {len(c_backend_names)} manifests pin that shared source today, "
-          f"all name the same pinned sha 88bbfbdb90cd, and each sibling proof is Verus green")
-    for n in c_backend_names:
-        print(f"  - {n}")
+    print("=== shared-source cohort card ===")
+    for key, card in _cohort_cards().items():
+        _add_recorded_prefix_to_card(key, card)
+        print(f"  shared source key: {key}")
+        print(f"    shared file: {card['shared_file']}")
+        print(f"    manifest count: {card['manifest_count']}")
+        print(f"    live committed sha256: {card['live_committed_sha256']}")
+        print(f"    recorded prefix (on cohort rows today): {card['recorded_prefix']}")
+        print(f"    refusal reason: {card['refusal_reason']}")
+        print(f"    authorization state: {card['authorization_state']}")
+        if card["approval_note"]:
+            print(f"    approval note: {card['approval_note']}")
+        for n in card["manifest_names"]:
+            print(f"      - {n}")
+        print()
+    print("=== compact dry-run cohort line (independent of the full table) ===")
+    _print_compact_cohort_line(_reported_count, _held_count)
     print()
     print(f"would exclude (by construction, incl. reported-scope holds): {len(excluded)}")
     for mf, key, old, f, why in excluded:
@@ -511,6 +520,231 @@ def _c_backend_cohort_names():
                 break
     return names
 
+
+def _add_recorded_prefix_to_card(key: str, card: dict[str, object]) -> None:
+    """Fill card["recorded_prefix"] from the manifest rows that name this shared
+    source key, so the card states the exact recorded prefix the cohort rows
+    carry today (not the cohort identity sha and not the committed blob sha).
+    """
+    names: list[str] = card.get("manifest_names", [])
+    if not names:
+        return
+    for n in names:
+        mf = REPO / "proofs/verus" / n
+        for line in mf.read_text().splitlines():
+            if line.lstrip().startswith("# source sha:"):
+                m = re.search(r"# source sha:\s*(.+)$", line)
+                if m:
+                    parsed = {
+                        km.group(1): km.group(2)
+                        for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", m.group(1))
+                    }
+                    if key in parsed:
+                        card["recorded_prefix"] = parsed[key]
+                        return
+                break
+
+def _cohort_cards() -> dict[str, dict[str, object]]:
+    """One cohort card per shared-source key that currently triggers cohort
+    handling instead of per-row handling.
+
+    A shared source is a source file that is named by more than one manifest
+    on the `# source sha:` lines today. When a source is shared, re-pinning it
+    is handled as ONE coordinated logical change (one commit, one proof set,
+    one verification run), not folded into the per-row bulk pass. The threshold
+    that triggers this is `_SHARED_SOURCE_MANIFEST_COUNT_THRESHOLD`.
+
+    Each card lists the fields an authorizer needs to decide:
+      * manifest count
+      * shared file
+      * live committed sha256 (committed blob at HEAD today)
+      * recorded prefix (the sha currently recorded on the cohort rows today)
+      * refusal reason
+      * authorization state (refused / approved)
+      * approval note (only when approved)
+      * manifest names
+    """
+    cards: dict[str, dict[str, object]] = {}
+    seen: dict[str, list[str]] = {}
+    for mf in sorted((REPO / "proofs/verus").glob("*_sync.txt")):
+        for line in mf.read_text().splitlines():
+            if line.lstrip().startswith("# source sha:"):
+                for k, _ in parse_source_keys(line).items():
+                    if k in SOURCE_KEY_TO_FILE:
+                        seen.setdefault(k, []).append(mf.name)
+                break
+    for key, names in seen.items():
+        if len(names) < _SHARED_SOURCE_MANIFEST_COUNT_THRESHOLD():
+            continue
+        f = SOURCE_KEY_TO_FILE[key]
+        committed_bytes = ss.committed_bytes(f)
+        live_committed_sha256 = ""
+        if committed_bytes is not None:
+            live_committed_sha256 = ss.sha256_bytes(committed_bytes)
+        recorded_prefix = ""
+        for n in names:
+            mf = REPO / "proofs/verus" / n
+            for line in mf.read_text().splitlines():
+                if line.lstrip().startswith("# source sha:"):
+                    m = re.search(r"# source sha:\s*(.+)$", line)
+                    if m:
+                        parsed = {
+                            km.group(1): km.group(2)
+                            for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", m.group(1))
+                        }
+                        if key in parsed:
+                            recorded_prefix = parsed[key]
+                            break
+                break
+            if recorded_prefix:
+                break
+        cards[key] = {
+            "shared_file": f,
+            "manifest_count": len(names),
+            "live_committed_sha256": live_committed_sha256,
+            "recorded_prefix": recorded_prefix,
+            "refusal_reason": _cohort_refusal_reason(key, f, len(names)),
+            "authorization_state": _cohort_authorization_state(key),
+            "approval_note": _cohort_approval_note(key),
+            "manifest_names": sorted(names),
+        }
+    return cards
+
+
+def _cohort_refusal_reason(key: str, shared_file: str, manifest_count: int) -> str:
+    """Why this shared source is NOT folded into the bulk repin pass.
+
+    The reason is the same idea that already existed as refusal text; here it is
+    a first-class field so the tooling can print, compare, and act on it.
+    """
+    if key in ("c_backend", "c_backend-walkers"):
+        return (
+            "c_backend cohort: shared-source re-pinning of "
+            f"{shared_file} across {manifest_count} manifests is one coordinated "
+            "logical change (one commit, one proof set, one verification run), "
+            "not folded into this bulk pass. Not approved as one logical change "
+            "inside this bulk pass."
+        )
+    return (
+        f"shared-source re-pinning of {shared_file} across {manifest_count} "
+        "manifests is one coordinated logical change, not folded into this bulk pass."
+    )
+
+
+def _cohort_authorization_state(key: str) -> str:
+    """Current authorization state for a cohort.
+
+    Today this is always 'refused' for the c_backend cohort (the only shared
+    source that currently triggers cohort handling and is not approved). The
+    approval path is a separate, explicit call — see `mark_cohort_approved` and
+    `cohort_approved_for_one_coordinated_commit`.
+    """
+    if key in _APPROVED_COHORTS():
+        return "approved"
+    if key in _SHARED_SOURCE_KEYS():
+        return "refused"
+    return "not-a-cohort"
+
+
+def _cohort_approval_note(key: str) -> str:
+    """When a cohort is approved, the one-line authorization artifact the tooling
+    can act on. When refused, empty.
+    """
+    if key not in _APPROVED_COHORTS():
+        return ""
+    return (
+        f"cohort approved for one coordinated commit: shared source "
+        f"{SOURCE_KEY_TO_FILE[key]} re-pinned as one commit; "
+        "the repin pass will not touch these rows and will not refuse them per row."
+    )
+
+
+def _print_compact_cohort_line(reported_count: int, held_count: int) -> None:
+    """Compact, independent dry-run summary of what the pass would touch.
+
+    This is separate from the full printed table so scope review is easier.
+    It lists only the shared-source cohorts and the per-row repin count.
+    """
+    cards = _cohort_cards()
+    if cards:
+        names = ", ".join(sorted(cards.keys()))
+        counts = ", ".join(f"{k}={c['manifest_count']}" for k, c in sorted(cards.items()))
+        print(
+            f"cohorts (one coordinated change each, NOT in bulk pass): "
+            f"keys=[{names}] counts=[{counts}]"
+        )
+    else:
+        print("cohorts (one coordinated change each, NOT in bulk pass): none")
+    print(
+        f"bulk repin candidates (reported scope): {reported_count} "
+        f"(held out of reported scope: {held_count})"
+    )
+
+
+def _SHARED_SOURCE_MANIFEST_COUNT_THRESHOLD() -> int:
+    return 2
+
+
+def _SHARED_SOURCE_KEYS() -> set[str]:
+    return frozenset({"c_backend", "c_backend-walkers"})
+
+
+def _APPROVED_COHORTS() -> set[str]:
+    approved_state_path = pathlib.Path("scripts/cadet/v1/approved_state.json")
+    if approved_state_path.is_file():
+        with open(approved_state_path) as f:
+            approved_state = json.load(f)
+        approved = approved_state.get("approved", {})
+        return frozenset(approved.keys())
+    return frozenset()
+
+
+def mark_cohort_approved(key: str) -> str:
+    """Explicit, visible authorization signal: mark a cohort approved for one
+    coordinated commit.
+
+    Returns the approval note. This is the lightweight path that turns the
+    former printed refusal into something the tooling can act on: once a cohort
+    is approved, the refusal path prints the cohort card together with the
+    approval state, and the pass will not refuse these rows per row.
+    """
+    if key not in _SHARED_SOURCE_KEYS():
+        raise ValueError(f"not a shared-source cohort key: {key!r}")
+    _APPROVED_COHORTS().add(key)
+    return _cohort_approval_note(key)
+
+
+def cohort_approved_for_one_coordinated_commit(key: str) -> bool:
+    """Query-only authorization check: is this cohort approved for one
+    coordinated commit?
+    """
+    return key in _APPROVED_COHORTS()
+
+
+
+
+def _add_recorded_prefix_to_card(key: str, card: dict[str, object]) -> None:
+    """Fill card["recorded_prefix"] from the manifest rows that name this shared
+    source key, so the card states the exact recorded prefix the cohort rows
+    carry today (not the cohort identity sha and not the committed blob sha).
+    """
+    names: list[str] = card.get("manifest_names", [])
+    if not names:
+        return
+    for n in names:
+        mf = REPO / "proofs/verus" / n
+        for line in mf.read_text().splitlines():
+            if line.lstrip().startswith("# source sha:"):
+                m = re.search(r"# source sha:\s*(.+)$", line)
+                if m:
+                    parsed = {
+                        km.group(1): km.group(2)
+                        for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", m.group(1))
+                    }
+                    if key in parsed:
+                        card["recorded_prefix"] = parsed[key]
+                        return
+                break
 
 def apply_repins(touched):
     for mf, key, old, new, f in touched:
