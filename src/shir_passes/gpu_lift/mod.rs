@@ -75,6 +75,14 @@
 //! `transforms.rs` (nothing to gate — no IR changes); the driver calls
 //! [`analyze`] directly for `--check`.
 
+/// The device DRAW calls the compiler lifts (C1 draw submission), as a
+/// program writes them. This is the ONE roster: the lift matches on it, and
+/// a driver's `--emit-shader` vocabulary is read from it, so a draw cannot
+/// exist in the compiler and be missing from the CLI (or the reverse).
+/// `fb_present` is deliberately not here: present is device work, not a
+/// draw, and has no shader pair.
+pub const DRAW_CALLS: &[&str] = &["fb_blocks", "fb_overlay", "fb_overlay_flash"];
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -443,8 +451,9 @@ fn scan_expr(e: &IrExpr, eff: &mut Effects) {
                 ("exec", _) | ("builtin", _) => exec_effects(args, eff),
                 // The device primitives (fbdev.h) are host calls: a stage
                 // that draws is not a shader.
-                ("fb_blocks", _) | ("fb_overlay", _) | ("fb_overlay_flash", _)
-                | ("fb_present", _) => eff.impure("device-write"),
+                (f, _) if DRAW_CALLS.contains(&f) || f == "fb_present" => {
+                    eff.impure("device-write")
+                }
                 _ => {}
             }
             for a in args {
@@ -706,9 +715,11 @@ fn device_sites(stmts: &[IrStmt], path: &str, out: &mut Vec<GpuLiftVerdict>) {
                     format!("{path}/fb:{cmd}")
                 };
                 match cmd {
-                    "fb_blocks" | "fb_overlay" | "fb_overlay_flash" => out.push(
-                        GpuLiftVerdict::Site { kind: LiftKind::Draw, site: at, shader: None },
-                    ),
+                    c if DRAW_CALLS.contains(&c) => out.push(GpuLiftVerdict::Site {
+                        kind: LiftKind::Draw,
+                        site: at,
+                        shader: None,
+                    }),
                     "fb_present" => out.push(GpuLiftVerdict::Site {
                         kind: LiftKind::Present,
                         site: at,
