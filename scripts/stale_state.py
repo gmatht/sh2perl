@@ -37,6 +37,58 @@ VERUS = "/home/john/verus-0.2026.10.18.7d82994/verus"
 HEX_RECORDED = re.compile(r"^[0-9a-f]{12,64}$")
 
 
+def page_size() -> str:
+    """ONE shared stale-decision statement both `proofs/verus/check_sync.py` and
+    `scripts/repin_stale_sources.py` can read, instead of each recomputing the
+    relationship independently.
+
+    This note is the pinned shared record of the rule. Callers describe only the
+    subset of `check_sync.source_state` / `check_sync.digest_matches` semantics
+    they use; this is the place that states the relationship.
+    """
+    return (
+        "authoritative stale decision (read by check_sync and repin): recorded sha "
+        "classifies as 'worktree' when it is a prefix/full digest of the file on disk; "
+        "as 'head' when it matches the committed blob at HEAD and the worktree is dirty; "
+        "otherwise stale (empty). Repin uses only that authoritative yes/no stale result "
+        "(clean worktree and source_state == '') and does not recompute the stale decision."
+    )
+
+
+def cohort_authorization(coordinator: str) -> dict:
+    """Shared, data-carrying authorization artifact for a shared-source cohort.
+
+    This is the ONE pinned place both `proofs/verus/check_sync.py` and
+    `scripts/repin_stale_sources.py` can read to see whether a cohort is
+    cohort-approved-for-one-coordinated-commit vs blocked/refused, with the
+    refusal reason carried as data.
+
+    For now the only live coordinator is ``"c_backend"``: manifests whose source
+    key is ``c_backend`` or ``c_backend-walkers``, all naming shared
+    ``src/c_backend.rs`` and the cohort identity sha ``88bbfbdb90cd``.
+    """
+    if coordinator == "c_backend":
+        return {
+            "coordinator": "c_backend",
+            "shared_source_file": "src/c_backend.rs",
+            "cohort_identity_sha": "88bbfbdb90cd",
+            "approved_for_one_coordinated_commit": False,
+            "refusal_reason": (
+                "c_backend cohort (25 manifests today, keys c_backend and "
+                "c_backend-walkers) is not approved as one coordinated commit "
+                "inside this bulk pass; it is the secondary candidate and is kept "
+                "as one coordinated commit when approved"
+            ),
+        }
+    return {
+        "coordinator": coordinator,
+        "shared_source_file": "",
+        "cohort_identity_sha": "",
+        "approved_for_one_coordinated_commit": False,
+        "refusal_reason": "unknown coordinator",
+    }
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
