@@ -263,6 +263,80 @@ pub fn expr_definitely_stores_status(e: &IrExpr) -> bool {
     }
 }
 
+// ── the status a program leaves behind (the exit code) ──────────────
+
+/// Does this statement list PROVABLY leave status 0 on every path?
+///
+/// A shell process exits with the status of its last command, so a tail that
+/// is a successful builtin (`echo`, `printf`, `:`, `true`), a print, or a
+/// native assignment needs no status register at all: nothing can observe
+/// anything but 0. This is the exit-code half of "is a store observable" —
+/// the counterpart of [`stmt_definitely_stores_status`] — and it lives here
+/// so every renderer shares one definition instead of re-deriving quietness
+/// (the python renderer's local copy missed the `exec("echo", …)` spelling
+/// and every `case`/`if` tail, which kept 552 dead stores).
+///
+/// Conservative: a command that can fail, `return`/`exit`, a command
+/// substitution, or an unrecognised shape is `false`. A false negative
+/// costs the register; a false positive would change the process exit code.
+pub fn stmts_status_provably_zero(stmts: &[IrStmt]) -> bool {
+    fn success_builtin(func: &str, args: &[IrExpr]) -> bool {
+        if !matches!(func, "builtin" | "exec") {
+            return false;
+        }
+        matches!(args.first(), Some(IrExpr::Str(s, _)) if matches!(s.as_str(), "echo" | "printf" | ":" | "true"))
+    }
+    fn expr_zero(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Int(_)
+            | IrExpr::Str(_, _)
+            | IrExpr::Bool(_)
+            | IrExpr::Var(_, _)
+            | IrExpr::Ident(_)
+            | IrExpr::Range { .. } => true,
+            // arithmetic always stores a status of its own; a bare `$x`
+            // read is not a command at all.
+            IrExpr::Arith(_, _) => true,
+            IrExpr::Call { func, .. } if func == "getVar" => true,
+            IrExpr::BinOp { lhs, rhs, .. } => expr_zero(lhs) && expr_zero(rhs),
+            IrExpr::Array(items) => items.iter().all(expr_zero),
+            IrExpr::Interpolate(parts) => parts.iter().all(|p| match p {
+                InterpPart::Lit(_) => true,
+                InterpPart::Expr(x) => expr_zero(x),
+            }),
+            IrExpr::Call { func, args } => success_builtin(func, args),
+            _ => false,
+        }
+    }
+    match stmts.last() {
+        None => true,
+        Some(IrStmt::Output { .. })
+        | Some(IrStmt::Declare { .. })
+        | Some(IrStmt::DeclareArray { .. })
+        | Some(IrStmt::Function { .. }) => true,
+        // an assignment's status is 0 unless its RHS runs a command
+        Some(IrStmt::Assign { expr, .. }) => !expr_has_capture(expr),
+        Some(IrStmt::Block(b)) => stmts_status_provably_zero(b),
+        // a loop that never runs leaves 0; otherwise its body's last command
+        Some(IrStmt::For { body, .. }) | Some(IrStmt::While { body, .. }) => {
+            stmts_status_provably_zero(body)
+        }
+        Some(IrStmt::If { then, elsifs, else_, .. }) => {
+            let mut ok = stmts_status_provably_zero(then) && stmts_status_provably_zero(else_);
+            for (_, b) in elsifs {
+                ok = ok && stmts_status_provably_zero(b);
+            }
+            ok
+        }
+        // no clause matched also leaves 0
+        Some(IrStmt::Case { clauses, .. }) => clauses
+            .iter()
+            .all(|c| stmts_status_provably_zero(&c.body)),
+        Some(IrStmt::Expr(e)) => expr_zero(e),
+        _ => false,
+    }
+}
+
 /// Does this list read `$?` before its OWN first definite store? Such a read
 /// observes the status the enclosing statement started with, so the
 /// enclosing statement's store must stay live.
@@ -571,6 +645,39 @@ pub fn list_liveness(stmts: &[IrStmt]) -> Option<Vec<bool>> {
 mod tests {
     use super::*;
     use crate::ir::{AssignTarget, IrProgram, IrStmt, StrStyle};
+
+    // ── stmts_status_provably_zero ─────────────────────────────────
+
+    fn zero_of(src: &str) -> bool {
+        let cmds = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir_raw(&cmds);
+        stmts_status_provably_zero(&prog.stmts)
+    }
+
+    #[test]
+    fn case_with_echo_tails_is_provably_zero() {
+        // the exec("echo", …) spelling is what the A1 emits, and a case tail
+        // must recurse — both were missed by the renderer's local copy.
+        assert!(zero_of("case \"$1\" in a) echo hi ;; b) printf '%s' x ;; esac\n"));
+    }
+
+    #[test]
+    fn fallible_tail_is_not_zero() {
+        assert!(!zero_of("case \"$1\" in a) grep -q x f ;; esac\n"));
+        assert!(!zero_of("grep -q x f\n"));
+    }
+
+    #[test]
+    fn exit_is_not_zero() {
+        assert!(!zero_of("exit 1\n"));
+    }
+
+    #[test]
+    fn assignment_and_print_are_zero() {
+        assert!(zero_of("x=5\n"));
+        assert!(zero_of("echo hi\n"));
+        assert!(zero_of("if [ -n x ]; then echo a; else echo b; fi\n"));
+    }
 
     fn program(stmts: Vec<IrStmt>) -> IrProgram {
         IrProgram {

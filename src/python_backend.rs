@@ -9706,6 +9706,7 @@ impl Render {
         !self.rc_live()
     }
 
+
     /// Should a status store/effect be *recorded*? A store is live when a
     /// later `$?` read (or the exit code) can observe it before the next
     /// store (shared `status_store_liveness`). In lazy mode nothing is
@@ -14026,61 +14027,11 @@ fn ensure_nonempty_blocks(lines: &mut Vec<String>) {
 }
 
 fn last_stmt_is_quiet(stmts: &[IrStmt]) -> bool {
-    fn expr_quiet(e: &IrExpr) -> bool {
-        match e {
-            IrExpr::Int(_)
-            | IrExpr::Str(_, _)
-            | IrExpr::Bool(_)
-            | IrExpr::Var(_, _)
-            | IrExpr::Ident(_)
-            | IrExpr::Arith(_, _)
-            | IrExpr::Range { .. } => true,
-            IrExpr::Call { func, .. } if func == "getVar" => true,
-            IrExpr::BinOp { lhs, rhs, .. } => expr_quiet(lhs) && expr_quiet(rhs),
-            IrExpr::Array(items) => items.iter().all(expr_quiet),
-            IrExpr::Interpolate(parts) => parts.iter().all(|p| match p {
-                crate::ir::InterpPart::Lit(_) => true,
-                crate::ir::InterpPart::Expr(x) => expr_quiet(x),
-            }),
-            _ => false,
-        }
-    }
-    // A loop's status is 0 when the body never ran, else its body's last
-    // command — so a quiet body tail makes the loop itself quiet (for both
-    // `for` and `while`; the condition's own status is discarded by bash).
-    // An if/elif chain with every branch tail quiet is likewise quiet, and
-    // so is a case with no matching clause (bash leaves $? = 0).
-    fn all_quiet(branches: &[&[IrStmt]]) -> bool {
-        branches.iter().all(|b| last_stmt_is_quiet(b))
-    }
-    match stmts.last() {
-        None => true,
-        Some(IrStmt::Output { .. }) => true,
-        Some(IrStmt::Declare { .. }) | Some(IrStmt::DeclareArray { .. }) => true,
-        Some(IrStmt::Function { .. }) => true,
-        Some(IrStmt::Assign { expr, .. }) => expr_quiet(expr),
-        Some(IrStmt::Block(b)) => last_stmt_is_quiet(b),
-        Some(IrStmt::For { body, .. }) | Some(IrStmt::While { body, .. }) => {
-            last_stmt_is_quiet(body)
-        }
-        Some(IrStmt::If { then, elsifs, else_, .. }) => {
-            let mut branches: Vec<&[IrStmt]> = vec![then, else_];
-            for (_, b) in elsifs {
-                branches.push(b);
-            }
-            all_quiet(&branches)
-        }
-        Some(IrStmt::Case { clauses, .. }) => {
-            clauses.iter().all(|c| last_stmt_is_quiet(&c.body))
-        }
-        // `echo` as a command CALL (the frontend spelling) is a successful
-        // builtin, same as the Output node.
-        Some(IrStmt::Expr(IrExpr::Call { func, args })) if func == "builtin" => matches!(
-            args.first(),
-            Some(IrExpr::Str(s, _)) if s == "echo" || s == "printf" || s == ":"
-        ),
-        _ => false,
-    }
+    // The verdict is shared (`status_reads::stmts_status_provably_zero`):
+    // this backend only asks the question. A local copy here missed the
+    // `exec("echo", …)` spelling and every `case`/`if` tail, and 552 dead
+    // `__sh_rc` stores came from exactly that.
+    crate::shir_passes::status_reads::stmts_status_provably_zero(stmts)
 }
 
 /// Collect every variable name referenced by statements (assign targets,
