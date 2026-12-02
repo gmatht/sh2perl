@@ -624,6 +624,24 @@ def cohort_approved_for_one_coordinated_commit(key: str) -> bool:
 
 
 
+def _recorded_proof_sha(manifest: pathlib.Path) -> str | None:
+    """Read the manifest's recorded `proof sha:` value, if any.
+
+    Returns the hex proof sha from the manifest's `# source sha:` line, or None
+    when the line is absent or carries no `proof sha:`. This is the recorded
+    value the sibling-proof gate hashes the live proof file against before
+    invoking Verus.
+    """
+    text = manifest.read_text()
+    for line in text.splitlines():
+        if line.lstrip().startswith("# source sha:"):
+            m = PROOF_SHA.search(line)
+            if m:
+                return m.group(1)
+            return None
+    return None
+
+
 def _add_recorded_prefix_to_card(key: str, card: dict[str, object]) -> None:
     """Fill card["recorded_prefix"] from the manifest rows that name this shared
     source key, so the card states the exact recorded prefix the cohort rows
@@ -659,15 +677,75 @@ def apply_repins(touched):
     return True
 
 
-def verify_one_proof(proof_rel: str):
+def verify_one_proof(proof_rel: str, recorded_proof_sha: str | None = None) -> bool:
+    """Verify a sibling proof with a pre-invocation gate.
+
+    Before invoking Verus, this verifies the sibling proof file still EXISTS on
+    disk and still hashes to the manifest's RECORDED proof sha. The gate fails
+    the repin pass (returns False) when either check fails, because a manifest
+    that no longer matches its sibling proof is not evidence and must not be
+    invoked against.
+
+    The recorded proof sha is taken from the manifest's `# source sha:` line
+    (`proof sha: <hex>`). When the manifest carries no recorded proof sha, the
+    gate does not hash-match (there is nothing to match against) and Verus is
+    invoked anyway; that gap is printed as a NOTE so future turns can see it.
+
+    Parameters
+    ----------
+    proof_rel : str
+        Repository-relative path to the sibling `.rs` proof file.
+    recorded_proof_sha : str | None
+        The manifest's recorded `proof sha:` value, when available.
+
+    Returns
+    -------
+    bool
+        True when the sibling proof file exists, its sha matches the recorded
+        proof sha (when one was recorded), and Verus reports success.
+    """
     p = REPO / proof_rel
     if not p.is_file():
-        print(f"NOTE: sibling proof {proof_rel} not on disk — skipping verus")
-        return True
+        print(f"FAIL: sibling proof {proof_rel} does not exist on disk")
+        return False
+
+    if recorded_proof_sha is not None:
+        if not _validate_hex_recorded(recorded_proof_sha, f"recorded proof sha for {proof_rel}"):
+            return False
+        actual = ss.sha256_bytes(p.read_bytes())
+        if not ss.digest_matches(recorded_proof_sha, p):
+            print(
+                f"FAIL: sibling proof {proof_rel} sha256 {actual[:12]}... "
+                f"does not match recorded proof sha {recorded_proof_sha}"
+            )
+            return False
+        print(f"sibling proof gate ok: {proof_rel} matches recorded proof sha {recorded_proof_sha}")
+    else:
+        print(f"NOTE: no recorded proof sha for {proof_rel} — skipping hash gate")
+
     r = run([VERUS, "--triggers-mode", "silent", "--rlimit", "40", proof_rel], check=False)
     line = r.stdout.strip() or "(no output)"
     print(f"verus {proof_rel}: {line}  exit={r.returncode}")
     return r.returncode == 0
+
+
+
+def _recorded_proof_sha(manifest: pathlib.Path) -> str | None:
+    """Read the manifest's recorded `proof sha:` value, if any.
+
+    Returns the hex proof sha from the manifest's `# source sha:` line, or None
+    when the line is absent or carries no `proof sha:`. This is the recorded
+    value the sibling-proof gate hashes the live proof file against before
+    invoking Verus.
+    """
+    text = manifest.read_text()
+    for line in text.splitlines():
+        if line.lstrip().startswith("# source sha:"):
+            m = re.search(r"proof sha:\s*([0-9a-f]{8,40})", line)
+            if m:
+                return m.group(1)
+            return None
+    return None
 
 
 def verify(touched):
@@ -684,7 +762,8 @@ def verify(touched):
     print()
     for mf, key, old, comm, f in touched:
         proof_name = mf.name.replace("_sync.txt", ".rs")
-        if not verify_one_proof(f"proofs/verus/{proof_name}"):
+        recorded_proof_sha = _recorded_proof_sha(mf)
+        if not verify_one_proof(f"proofs/verus/{proof_name}", recorded_proof_sha):
             return False
 
     print()
