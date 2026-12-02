@@ -729,12 +729,68 @@ def verify_one_proof(proof_rel: str, recorded_proof_sha: str | None = None) -> b
     return r.returncode == 0
 
 
+def _stale_source_failure_keys(running: subprocess.CompletedProcess) -> set[tuple[str, str]]:
+    """Extract the stale-source failure set from a `check_sync --no-tests`
+    run, kept to the proof/verus stale rows only.
+
+    Each failure is keyed by (manifest_stem, stale_source_key) so the
+    regression guard can compare sets of stale-source rows without reaching
+    into unrelated verification kinds (sha, pins, unrun, counts, etc.).
+    """
+    keys: set[tuple[str, str]] = set()
+    for ln in running.stdout.splitlines():
+        if not ln.startswith("FAIL"):
+            continue
+        m = re.match(r"^FAIL\s+(\S+):\s+\[stale-source\]\s+(\S+)=", ln)
+        if m:
+            keys.add((m.group(1), m.group(2)))
+    return keys
+
+
+def _stale_source_regression_guard(
+    before_run: subprocess.CompletedProcess,
+    after_run: subprocess.CompletedProcess,
+    touched: list[tuple[pathlib.Path, str, str, str, str]],
+) -> bool:
+    """Mechanical no-new-regression guard for stale-source rows.
+
+    Fails the repin pass (prints and returns False) when the stale-source
+    failure set after staging is NOT a strict subset of the stale-source
+    failure set before staging. A touched row that repinned correctly must
+    leave the stale-source failure set no larger than before, and any new
+    stale-source failure anywhere in proof/verus is a regression.
+    """
+    before = _stale_source_failure_keys(before_run)
+    after = _stale_source_failure_keys(after_run)
+
+    print("=== stale-source regression check ===")
+    print(f"stale-source failures before staging: {len(before)}")
+    print(f"stale-source failures after staging:  {len(after)}")
+
+    if not before.issuperset(after):
+        new = after - before
+        print("FAIL: stale-source failure set is not a subset of the pre-staging set")
+        for mf, key in sorted(new):
+            print(f"  NEW stale-source failure: {mf} [{key}]")
+        return False
+
+    if before == after:
+        print("stale-source failure set unchanged by staging (no regression, no new clearance)")
+        return True
+
+    cleared = before - after
+    print(f"stale-source failures cleared by staging: {len(cleared)}")
+    for mf, key in sorted(cleared):
+        print(f"  cleared stale-source failure: {mf} [{key}]")
+    return True
+
+
 def verify(touched):
     print("=== verification ===")
-    r = run(["python3", "proofs/verus/check_sync.py", "--no-tests"], check=False)
-    print("check_sync --no-tests exit:", r.returncode)
-    failures = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
-    print(f"failures: {len(failures)}")
+    before = run(["python3", "proofs/verus/check_sync.py", "--no-tests"], check=False)
+    print("check_sync --no-tests exit (before):", before.returncode)
+    failures = [ln for ln in before.stdout.splitlines() if ln.startswith("FAIL")]
+    print(f"failures (before): {len(failures)}")
     for ln in failures[:80]:
         print("  ", ln)
     if len(failures) > 80:
@@ -746,6 +802,18 @@ def verify(touched):
         recorded_proof_sha = _recorded_proof_sha(mf)
         if not verify_one_proof(f"proofs/verus/{proof_name}", recorded_proof_sha):
             return False
+
+    after = run(["python3", "proofs/verus/check_sync.py", "--no-tests"], check=False)
+    print("check_sync --no-tests exit (after):", after.returncode)
+    failures = [ln for ln in after.stdout.splitlines() if ln.startswith("FAIL")]
+    print(f"failures (after): {len(failures)}")
+    for ln in failures[:80]:
+        print("  ", ln)
+    if len(failures) > 80:
+        print(f"  ... +{len(failures)-80} more")
+
+    if not _stale_source_regression_guard(before, after, touched):
+        return False
 
     print()
     print("=== cargo build (repo is debashl lib crate) ===")
