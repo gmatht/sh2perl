@@ -15153,6 +15153,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                                 // (see the legacy arm below)
                                 self.emit(&format!("{init}; // for {var} in {start}..={end}"));
                             }
+                            self.emit("__SH_RC.store(0, Ordering::Relaxed); // empty-for");
                             self.emit(&format!("for {binding} in {start}..={end} {{"));
                             self.loop_depth += 1;
                             self.depth += 1;
@@ -15180,6 +15181,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         // t58_seq_range, zsh/posix t58_seq_range)
                         self.emit(&format!("{init}; // for {var} in {start}..={end}"));
                         let cond = self.read_num(var);
+                        self.emit("__SH_RC.store(0, Ordering::Relaxed); // empty-for");
                         self.emit(&format!("loop {{ if !({cond} <= {end}) {{ break; }}"));
                         self.loop_depth += 1;
                         self.depth += 1;
@@ -15341,6 +15343,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             {
                                 attr.push_str("#[allow(non_snake_case)] ");
                             }
+                            self.emit("__SH_RC.store(0, Ordering::Relaxed); // empty-for");
                             match (&binding, is_num) {
                                 // an int-list iterable already yields i64
                                 (Some(b), true) if int_list => {
@@ -15423,6 +15426,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         self.emit(&format!("let mut {idx_g}: usize = 0;"));
                         // `loop` so a body `continue` still runs the
                         // index increment (bash's for-iteration)
+                        self.emit("__SH_RC.store(0, Ordering::Relaxed); // empty-for");
                         self.emit(&format!("loop {{"));
                         self.emit(&format!("if !({idx_g} < {items_g}.len()) {{ break; }}"));
                         self.loop_depth += 1;
