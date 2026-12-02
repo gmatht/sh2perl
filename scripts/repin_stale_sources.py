@@ -635,7 +635,7 @@ def _recorded_proof_sha(manifest: pathlib.Path) -> str | None:
     text = manifest.read_text()
     for line in text.splitlines():
         if line.lstrip().startswith("# source sha:"):
-            m = PROOF_SHA.search(line)
+            m = re.search(r"proof sha:\s*([0-9a-f]{8,40})", line)
             if m:
                 return m.group(1)
             return None
@@ -727,25 +727,6 @@ def verify_one_proof(proof_rel: str, recorded_proof_sha: str | None = None) -> b
     line = r.stdout.strip() or "(no output)"
     print(f"verus {proof_rel}: {line}  exit={r.returncode}")
     return r.returncode == 0
-
-
-
-def _recorded_proof_sha(manifest: pathlib.Path) -> str | None:
-    """Read the manifest's recorded `proof sha:` value, if any.
-
-    Returns the hex proof sha from the manifest's `# source sha:` line, or None
-    when the line is absent or carries no `proof sha:`. This is the recorded
-    value the sibling-proof gate hashes the live proof file against before
-    invoking Verus.
-    """
-    text = manifest.read_text()
-    for line in text.splitlines():
-        if line.lstrip().startswith("# source sha:"):
-            m = re.search(r"proof sha:\s*([0-9a-f]{8,40})", line)
-            if m:
-                return m.group(1)
-            return None
-    return None
 
 
 def verify(touched):
