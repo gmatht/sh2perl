@@ -58,7 +58,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
-import json
 import pathlib
 import re
 import subprocess
@@ -76,38 +75,9 @@ VERUS = "/home/john/verus-0.2026.10.18.7d82994/verus"
 # source key today). Re-pinning that one shared source sha across all of those
 # manifests is handled as ONE coordinated logical change (one commit, one proof
 # set, one verification run), not folded into the per-row/bulk stale-source
-# pass and not refused per row. The refusal is now carried as data by
-# `stale_state.cohort_authorization("c_backend")` (the pinned shared authorization
-# helper), and the cohort card prints that state and the refusal reason instead of
-# only printed refusal text.
-
-_COHORT_APPROVED_FOR_ONE_COORDINATED_COMMIT: dict[str, bool] = {}
-
-
-def cohort_approved_for_one_coordinated_commit(coordinator: str) -> bool:
-    """Visible, queryable authorization signal: is this cohort approved for one
-    coordinated commit? The repin pass checks this instead of acting on printed
-    refusal text alone.
-    """
-    return bool(_COHORT_APPROVED_FOR_ONE_COORDINATED_COMMIT.get(coordinator, False))
-
-
-def _cohort_authorization_for_repin(coordinator: str = "c_backend") -> dict:
-    """Repin read of the shared cohort authorization state.
-
-    This is the repin surface that drives the cohort card and the cohort-provenance
-    line in RE-PINNED notes. It reads from the pinned shared helper, so the refusal
-    is carried as data, not as printed text.
-    """
-    auth = ss.cohort_authorization(coordinator)
-    auth["approved_here"] = cohort_approved_for_one_coordinated_commit(coordinator)
-    auth["authorization_state"] = (
-        "approved"
-        if auth["approved_here"]
-        else "refused"
-    )
-    return auth
-
+# pass and not refused per row. The cohort refusal text is therefore an explicit
+# stated rule today: "not approved as one logical change in this pass"; the
+# number below is descriptive of the current session, not a per-row judgment.
 
 # Mapping from a "# source sha:" key to the source file it names.
 SOURCE_KEY_TO_FILE: dict[str, str] = {
@@ -333,6 +303,7 @@ def scope_report():
         for mf, key, old, comm, f in sorted(_held_rows, key=lambda x: x[0].name):
             print(f"  - {mf.name}: {key} {old} -> {comm} ({f})")
     print()
+    print()
     print("=== shared-source cohort card ===")
     for key, card in _cohort_cards().items():
         _add_recorded_prefix_to_card(key, card)
@@ -358,38 +329,6 @@ def scope_report():
     for mf_name, key, old, comm, f in clear:
         print(f"  - {mf_name}: {key} {old} is prefix of {comm} ({f})")
     return touched
-
-
-def _c_backend_cohort_card(c_backend_names: list[str]) -> None:
-    """Per-source cohort card for c_backend from the shared authorization helper.
-
-    The card lists manifest count, shared file, live committed sha, recorded
-    prefix, refusal reason, and the explicit approved/blocked state, and keeps the
-    cohort identity sha (88bbfbdb90cd) separate from the manifests' recorded
-    source sha.
-    """
-    auth = _cohort_authorization_for_repin("c_backend")
-    shared_file = auth["shared_source_file"]
-    identity_sha = auth["cohort_identity_sha"]
-    committed_bytes = ss.committed_bytes(shared_file)
-    live_committed_sha = ss.sha256_bytes(committed_bytes) if committed_bytes is not None else ""
-    recorded_prefix = "1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb"
-    print(f"  coordinator: {auth['coordinator']}")
-    print(f"  authorization state: {'approved for one coordinated commit' if auth['approved_here'] else 'blocked (refused) — not approved as one coordinated commit inside this bulk pass'}")
-    print(f"  refusal reason: {auth['refusal_reason']}")
-    print(f"  shared source: {shared_file}")
-    print(f"  cohort identity sha (pinned sha, NOT the manifests' recorded source sha): {identity_sha}")
-    print(f"  manifests' recorded source sha on those rows: {recorded_prefix} (prefix of committed {shared_file} today)")
-    print(f"  live committed sha: {live_committed_sha or '<no committed blob>'}")
-    print(f"  manifest count: {len(c_backend_names)}")
-    print(f"  current session fact: {len(c_backend_names)} manifests pin that shared source today, "
-          f"all name the same pinned sha {identity_sha}, and each sibling proof is Verus green")
-    for n in c_backend_names:
-        print(f"    - {n}")
-    if auth['approved_here']:
-        print(f"  decision: cohort-approved-for-one-coordinated-commit ({auth['coordinator']}, {shared_file})")
-    else:
-        print(f"  decision: blocked-for-one-coordinated-commit ({auth['coordinator']}, {shared_file}) — {auth['refusal_reason']}")
 
 
 def _validate_hex_recorded(value: str, label: str) -> bool:
@@ -473,10 +412,10 @@ def _repin_note(key: str, old_sha: str, new_sha: str, manifest_name: str) -> str
     evidence behind the re-pin.
 
     The note names the target as the COMMITTED source blob (not the worktree digest
-    and not the c_backend cohort identity sha). For a shared-source cohort handled
-    as a coordinated commit, the note also records the refusal provenance from the
-    shared cohort authorization helper instead of only stating that the row was
-    re-baselined to a live file.
+    and not the c_backend cohort identity sha), and records the exact evidence used:
+    the committed source sha256 computed by `stale_state.sha256_bytes(committed_bytes)`,
+    the git command used to fetch the committed bytes, and the sibling proof file
+    habitually checked against the manifest's recorded proof sha.
     """
     src_file = SOURCE_KEY_TO_FILE.get(key) or key
     diagnosis = (
@@ -491,21 +430,11 @@ def _repin_note(key: str, old_sha: str, new_sha: str, manifest_name: str) -> str
         f"worktree clean via stale_state.worktree_clean({src_file}) == True; "
         f"stale via stale_state.source_state({old_sha!r}, {src_file}, {src_file}) == ''"
     )
-    base = (
+    return (
         f"# RE-PINNED {_dt.date.today().isoformat()}: "
         f"source re-pinned to COMMITTED {src_file} "
         f"(committed source sha256 {new_sha}); {diagnosis} {evidence}"
     )
-    if key in ("c_backend", "c_backend-walkers"):
-        auth = _cohort_authorization_for_repin("c_backend")
-        return (
-            f"{base}  # c_backend cohort provenance: repin target is the committed "
-            f"{src_file} blob, NOT the cohort identity sha {auth['cohort_identity_sha']}; "
-            f"this row is part of the {auth['coordinator']} shared-source cohort "
-            f"({auth['shared_source_file']}, {len(_c_backend_cohort_names())} manifests), "
-            f"which is {'approved for one coordinated commit' if auth['approved_here'] else 'blocked (refused) — not approved as one coordinated commit inside this bulk pass'}: {auth['refusal_reason']}"
-        )
-    return base
 
 
 def _c_backend_cohort_names():
@@ -521,28 +450,6 @@ def _c_backend_cohort_names():
     return names
 
 
-def _add_recorded_prefix_to_card(key: str, card: dict[str, object]) -> None:
-    """Fill card["recorded_prefix"] from the manifest rows that name this shared
-    source key, so the card states the exact recorded prefix the cohort rows
-    carry today (not the cohort identity sha and not the committed blob sha).
-    """
-    names: list[str] = card.get("manifest_names", [])
-    if not names:
-        return
-    for n in names:
-        mf = REPO / "proofs/verus" / n
-        for line in mf.read_text().splitlines():
-            if line.lstrip().startswith("# source sha:"):
-                m = re.search(r"# source sha:\s*(.+)$", line)
-                if m:
-                    parsed = {
-                        km.group(1): km.group(2)
-                        for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", m.group(1))
-                    }
-                    if key in parsed:
-                        card["recorded_prefix"] = parsed[key]
-                        return
-                break
 
 def _cohort_cards() -> dict[str, dict[str, object]]:
     """One cohort card per shared-source key that currently triggers cohort
@@ -690,12 +597,6 @@ def _SHARED_SOURCE_KEYS() -> set[str]:
 
 
 def _APPROVED_COHORTS() -> set[str]:
-    approved_state_path = pathlib.Path("scripts/cadet/v1/approved_state.json")
-    if approved_state_path.is_file():
-        with open(approved_state_path) as f:
-            approved_state = json.load(f)
-        approved = approved_state.get("approved", {})
-        return frozenset(approved.keys())
     return frozenset()
 
 
