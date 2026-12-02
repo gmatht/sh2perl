@@ -44,9 +44,10 @@ awk 'length($0) && $0 !~ /^#/' "$cases" > "$tmp/cases"
 # disagree with the device about the whole hex half of the grammar — and
 # would be right about neither one. The grammar under test is bash's.
 command -v bash >/dev/null 2>&1 || { echo "fbdev-frame-diff: no bash"; exit 2; }
+command -v xxd  >/dev/null 2>&1 || { echo "fbdev-frame-diff: no xxd"; exit 2; }
 bash -c '
     while IFS= read -r line || [ -n "$line" ]; do
-        printf "%b" "$line" | od -An -v -tx1 | tr -d " \n"
+        printf "%b" "$line" | xxd -p -c 100000 | tr -d "\n"
         printf "\n"
     done
 ' < "$tmp/cases" > "$tmp/bash.hex"
