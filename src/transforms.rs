@@ -60,6 +60,25 @@ fn retired_name(name: &str) -> Option<&'static str> {
     }
 }
 
+/// One diagnostic per retired spelling selected by `SH2_TRANSFORMS`.
+///
+/// The DRIVERS print these before any cache lookup: a cached render reuses
+/// an artifact and runs no transform, so a diagnostic emitted from `apply`
+/// disappeared on the second invocation — a configuration refusal must not
+/// depend on cache state. The text is unchanged.
+pub fn retired_selection_diagnostics() -> Vec<String> {
+    let raw = std::env::var("SH2_TRANSFORMS").unwrap_or_default();
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            retired_name(s).map(|new| {
+                format!("sh2: `{s}` is retired; use `{new}` (the pass does not run under the old name)")
+            })
+        })
+        .collect()
+}
+
 pub fn transform_applies(name: &str) -> bool {
     if retired_name(name).is_some() {
         return false;
@@ -534,7 +553,8 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
 /// names, plus any prerequisite a selected live pass declares (see
 /// `with_prerequisites`). A retired spelling is dropped, so a list
 /// containing only retired names enables NOTHING rather than falling back
-/// to ALL; `apply` prints the diagnostic once per compile.
+/// to ALL; the drivers print the diagnostic (see
+/// `retired_selection_diagnostics`).
 fn enabled_names() -> Option<Vec<String>> {
     let raw = std::env::var("SH2_TRANSFORMS").ok()?;
     let mut saw_token = false;
@@ -577,14 +597,6 @@ pub fn apply(stmts: &mut Vec<IrStmt>) -> bool {
     // into a transform-phase walk (test_lowering's): transform phase runs
     // pre-emission, before shir_to_estree sets it fresh. Unset = all-live.
     crate::shir::clear_fn_end_live();
-    for name in std::env::var("SH2_TRANSFORMS").unwrap_or_default().split(',') {
-        let name = name.trim();
-        if let Some(new) = retired_name(name) {
-            eprintln!(
-                "sh2: `{name}` is retired; use `{new}` (the pass does not run under the old name)"
-            );
-        }
-    }
     let enabled = enabled_names();
     let mut changed = false;
     for (name, tf) in all() {
@@ -594,23 +606,35 @@ pub fn apply(stmts: &mut Vec<IrStmt>) -> bool {
             changed |= tf(stmts);
         }
     }
-    // REFUSE > GUESS. `/dev/fb0` is a DEVICE: a write to it that no
-    // transform lowered is a write that fails at run time on every box
-    // without a framebuffer. The C backend refuses it outright (an `#error`
-    // in the generated program — see `c_backend::shir_to_c`); the other
-    // backends have no device primitive to lower it to, and staying silent
-    // is how a program ships a `fopen("/dev/fb0")` nobody notices. The
-    // diagnostic names the producer and the target, and it is per compile,
-    // not per run.
-    if target().as_deref() != Some("c") {
-        for w in fbdev_frame::unlifted_writes(stmts) {
-            eprintln!(
-                "sh2: UNLIFTED WRITE (target {}): {w}",
-                target().unwrap_or_else(|| "unset".into())
-            );
-        }
-    }
+    // A `/dev/fb0` write no transform lowered is REFUSED by the backend
+    // that would have to compile it — see `unlifted_write_refusal`. The C
+    // backend emits its own `#error` in the generated program
+    // (`c_backend::shir_to_c`); every other code target returns the refusal
+    // as its compile error. Printing here would let a compile continue with
+    // a device write it cannot honour.
     changed
+}
+
+/// The compile-time refusal for a `/dev/fb0` write no transform lowered.
+///
+/// `None` = every device write was lowered. Otherwise one sentence per
+/// unlifted write, each naming the construct, the destination, and the
+/// target that has no device primitive for it (a rendered target would
+/// otherwise `open("/dev/fb0")` or shell out a redirect that fails only at
+/// run time). The C backend keeps its `#error` inside the generated program;
+/// every other code target returns this as the compile error.
+pub fn unlifted_write_refusal(stmts: &[IrStmt], target: &str) -> Option<String> {
+    let writes = fbdev_frame::unlifted_writes(stmts);
+    if writes.is_empty() {
+        return None;
+    }
+    Some(
+        writes
+            .into_iter()
+            .map(|w| format!("UNLIFTED WRITE (target {target}): {w}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// Clear every transform's cached VERDICT state.
