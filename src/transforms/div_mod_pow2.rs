@@ -169,6 +169,15 @@ mod tests {
 
     /// The verdict for statement `i` of a one-line program.
     fn fires(src: &str) -> bool {
+        // `transform` stores its verdict in a process-global static. The test
+        // harness runs the two tests that call this helper in parallel, so
+        // serialize the transform+read pair: otherwise one test can overwrite
+        // the other's VERDICTS between the two calls and fail on a verdict it
+        // never computed.
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cmds = crate::parser::commands::parse_commands_from_text(src).expect("parse");
         let mut prog = crate::shir::ast_to_ir_raw(&cmds);
         transform(&mut prog.stmts);
