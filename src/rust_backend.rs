@@ -14286,6 +14286,16 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         }
                     }
                 }
+                IrExpr::BinOp { lhs, op: BinOpKind::Not, rhs: _ } => {
+                    // `! cmd` as a STATEMENT inverts the command's exit
+                    // status for `$?` (bash: `! true` → rc 1). Run the
+                    // operand in bool position (which stores its own rc),
+                    // then overwrite with the inverted status.
+                    let b = self.expr_bool(lhs);
+                    self.emit(&format!(
+                        "{{ let __sh_buf = {b}; __SH_RC.store(if __sh_buf {{ 1 }} else {{ 0 }}, Ordering::Relaxed); }}",
+                    ));
+                }
                 IrExpr::Call { func, args } if func == "test" => {
                     let b = self.test_call_bool(args);
                     self.emit_discard(&b);
