@@ -4505,7 +4505,7 @@ fn merge_state_stores(t: &str) -> String {
             "None",
         ),
         ("__SH_PIPESTATUS", "pipestatus", "Vec<i32>", "Vec::new()"),
-        ("__SH_TRAPS", "traps", "Vec<std::borrow::Cow<'static, str>>", "Vec::new()"),
+        ("__SH_TRAPS", "traps", "Vec<Box<dyn FnMut() + Send>>", "Vec::new()"),
         (
             "__SH_BG",
             "bg",
@@ -4777,6 +4777,8 @@ const WORD_LIST_HEADS: &[&str] = &[
     "__sh_stage(",
     "__sh_ps_spawn(",
     "__sh_run_argv(",
+    "__sh_run_argv_err(",
+    "__sh_bg_argv(",
 ];
 
 /// Split on top-level commas, respecting string literals (a format or an
@@ -11823,17 +11825,7 @@ impl Render {
                         if let Some(sig) = sig {
                             if sig == "EXIT" || sig == "0" {
                                 self.trap_exit.push(handler.to_string());
-                                // `Cow<'static, str>`: a trap body is a
-                                // LITERAL at this point (`handler` came from
-                                // `str_arg`, so a computed body registers no
-                                // native trap), and a borrowed literal costs no
-                                // allocation. The element type still admits an
-                                // owned string for any future computed body,
-                                // which is why it is not `&'static str`.
-                                self.emit(&format!(
-                                    "__SH_TRAPS.lock().unwrap().push({}.into());",
-                                    Self::rust_str(&handler)
-                                ));
+                                self.lowered_trap(&handler);
                                 self.emit("__SH_RC.store(0, Ordering::SeqCst);");
                                 return;
                             }
@@ -12208,6 +12200,58 @@ impl Render {
                 self.emit(&format!("__SH_RC.store(__sh_run(&{text}, {ln}), Ordering::SeqCst);"));
             }
         }
+    }
+
+    /// Register an EXIT handler as CODE. A body this backend can translate
+    /// becomes a nested `fn` item that `__sh_run_traps` calls IN this shell —
+    /// it reads and writes the same store bash's trap would — so the emitted
+    /// program names no shell for it. A body that does not parse keeps the
+    /// text form, and that fallback spawns from the PROGRAM (the `spawn`
+    /// reference sits at the registration site, not inside the helper), so a
+    /// program whose handlers all translate ships no `bash` site at all.
+    fn lowered_trap(&mut self, body: &str) {
+        if let Some(stmts) = Self::parse_literal_body(body) {
+            let saved = std::mem::take(&mut self.out);
+            let depth = self.depth;
+            self.depth = 0;
+            for st in &stmts {
+                self.stmt(st);
+            }
+            let block = self.out.join("\n");
+            self.out = saved;
+            self.depth = depth;
+            let name = self.gensym("__sh_trap");
+            self.add_helper("trap_fn");
+            self.emit("{");
+            self.emit(&format!("fn {name}() {{"));
+            self.emit(&block);
+            self.emit("}");
+            self.emit(&format!("__sh_trap_fn({name});"));
+            self.emit("}");
+            return;
+        }
+        self.add_helper("spawn");
+        self.emit(&format!(
+            "__sh_trap_fn(move || {{ let _ = __sh_spawn({}, None, 0); }});",
+            Self::rust_str(body)
+        ));
+    }
+
+    /// Parse a LITERAL shell snippet the script spells at render time (a
+    /// `trap 'body'` word, a `bash -c '…'` word) into statements this backend
+    /// renders like any others. `None` when it does not parse or the program
+    /// needs subroutines — the caller then keeps its shell fallback, exactly
+    /// as before (REFUSE > GUESS).
+    fn parse_literal_body(text: &str) -> Option<Vec<IrStmt>> {
+        let mut parser = crate::parser::commands::Parser::new(text);
+        let (cmds, lines) = parser.parse_with_lines().ok()?;
+        let mut prog = crate::shir::ast_to_ir_with_lines(&cmds, &lines);
+        crate::shir_passes::restructure_goto_only(&mut prog);
+        crate::shir_passes::strip_cfor(&mut prog);
+        if !prog.subs.is_empty() {
+            return None;
+        }
+        Some(prog.stmts)
     }
 
     /// An `exec` call rendered as a bool expression (conditions).
@@ -15333,6 +15377,32 @@ impl Render {
         // anything else (pipelines, while loops, `and` blocks) renders
         // natively — its shell-outs already respect __SH_OUTFILE/__SH_STDIN
         if !contains_fn_call(self, inner) {
+            // A static argv with a redirect the fds can express (none, or a
+            // lone `2>&1`) spawns the program itself: `2>&1` becomes the
+            // child's fd 2 dup'd onto its fd 1 (`__sh_exec`'s `merge_err`),
+            // not a `2>&1` suffix on reconstructed shell text.
+            if let Some(argv) = self.native_stage_argv(inner) {
+                let dup_err = redirs.len() == 1
+                    && redirs[0].fd == 2
+                    && redirs[0].mode == "w"
+                    && matches!(redirs[0].target.as_ref(), Some(IrExpr::Str(t, _)) if t == "&1");
+                if redirs.is_empty() {
+                    self.add_helper("run_argv");
+                    let ln = self.cur_line_num();
+                    self.emit(&format!(
+                        "__SH_RC.store(__sh_run_argv(&{argv}, {ln}), Ordering::SeqCst);"
+                    ));
+                    return;
+                }
+                if dup_err {
+                    self.add_helper("run_argv_err");
+                    let ln = self.cur_line_num();
+                    self.emit(&format!(
+                        "__SH_RC.store(__sh_run_argv_err(&{argv}, {ln}), Ordering::SeqCst);"
+                    ));
+                    return;
+                }
+            }
             if let Some(text) = self.stage_text(inner) {
             let mut full = text;
                 let mut input: Option<String> = None;
@@ -19177,6 +19247,22 @@ impl Render {
                 let _ = (name, body);
             }
             IrStmt::Exec { cmd, args, redirects, env, .. } => {
+                // A static argv spawns the program the script names — no
+                // shell string, no `bash` (the redirect cases are handled by
+                // `redirect_stmt`, which knows how to wire the fds).
+                if redirects.is_empty() && env.is_empty() {
+                    if let IrExpr::Str(name, _) = cmd {
+                        let refs: Vec<&IrExpr> = args.iter().collect();
+                        if let Some(argv) = self.native_argv_refs(cmd, name, &refs) {
+                            self.add_helper("run_argv");
+                            let ln = self.cur_line_num();
+                            self.emit(&format!(
+                                "__SH_RC.store(__sh_run_argv(&{argv}, {ln}), Ordering::SeqCst);"
+                            ));
+                            return;
+                        }
+                    }
+                }
                 // ESTree-path exec: shell-out cmd + args (+ redirect text)
                 let mut words: Vec<IrExpr> = vec![cmd.clone()];
                 words.extend(args.clone());
@@ -19401,6 +19487,13 @@ impl Render {
     /// processes (so `$!`/`wait` work); native bodies run on a thread
     /// with the referenced vars captured.
     fn background_render(&mut self, body: &[IrStmt]) {
+        // a program the renderer can name runs as a child of THIS program
+        // (`cat f.txt &` is a fork, not a shell invocation)
+        if let Some(argv) = self.native_stage_argv(body) {
+            self.add_helper("bg_argv");
+            self.emit(&format!("__sh_bg_argv(&{argv});"));
+            return;
+        }
         if let Some(text) = self.stage_text(body) {
             self.add_helper("bg");
             self.emit(&format!("__sh_bg(&{text});"));
@@ -20260,12 +20353,12 @@ const HELPER_ORDER: &[&str] = &[
     // 64-bit wrap; a plain operator panics in a debug build)
     "add", "sub", "mul", "neg", "shl", "shr", "bigw64",
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "num_i64", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
-    "cap_bytes", "capture_rc", "spawn", "pipe", "stage", "ps", "run", "run_argv", "readline", "ifs", "read_fields", "split_ifs",
+    "cap_bytes", "capture_rc", "spawn", "exec", "pipe", "stage", "ps", "run", "run_argv", "run_argv_err", "readline", "ifs", "read_fields", "split_ifs",
     "fnmatch", "status", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
-    "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
+    "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg", "bg_argv",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
-    "div", "mod", "capture", "run_traps", "lines", "exit",
+    "div", "mod", "capture", "trap_fn", "run_traps", "lines", "exit",
     "vars", "vars_put", "vars_put_ro", "vars_unset", "vars_unset_ro", "vars_ro", "vars_fork",
     "vars_i", "vars_s", "vars_w", "vars_n", "vars_m", "vars_len",
 ];
@@ -20389,9 +20482,14 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "status" => &[],
         "pipe" => &["status"],
         "spawn" => &["status"],
-        "run_argv" => &["status"],
+        "run_argv" => &["exec", "status"],
+        "run_argv_err" => &["exec", "status"],
+        "exec" => &["status"],
         "ps" => &["status"],
-        "run_traps" => &["spawn"],
+        // a trap body the renderer lowered is a nested `fn` run IN this
+        // shell: nothing here spawns anything (the text fallback lives in
+        // the program, at the registration site, and pulls `spawn` itself)
+        "run_traps" => &["trap_fn"],
         "strippre" | "stripsuf" | "replace" => &["fnmatch"],
         "glob" => &["cap_bytes"],
         "rand" => &["cap_bytes"],
@@ -27447,7 +27545,10 @@ mod tests {
         let out = lpr("\"x\\t%*s\\n\", &[__sh_v_s(\"w\").into(), \"y\".into()]")
             .expect("a literal format with a run-time width word specializes");
         assert!(out.contains("__sh_printf_conv('s'"), "{out}");
-        assert!(out.contains("let __sh_star_w: i64 = (__sh_v_s(\"w\")).trim().parse()"), "{out}");
+        assert!(
+            out.contains("let __sh_star_w: i64 = __sh_atoi(&(__sh_v_s(\"w\")))"),
+            "{out}"
+        );
         assert!(out.contains("if __sh_star_w < 0 { \"-\" } else { \"\" }"), "{out}");
         assert!(!out.contains("__sh_printf(\""), "the interpreter must not be called: {out}");
     }
@@ -27483,7 +27584,7 @@ mod tests {
         );
         // bash parses `%d` base 0: `010` is octal, so it is NOT folded to 10
         let octal = lpr("\"%d\", &[\"010\".into()]").unwrap();
-        assert!(octal.contains("__sh_atoi(&\"010\")"), "{octal}");
+        assert!(octal.contains("__sh_atoi(\"010\")"), "{octal}");
         // a format shorter than the arguments is re-applied per group
         assert_eq!(
             lpr("\"<%s>\", &[\"x\", \"y\", \"z\"]").as_deref(),
@@ -27966,7 +28067,7 @@ mod tests {
         let out = render("trap 'echo bye' EXIT\necho hi\n");
         assert!(!out.contains("__SH_TRAPS"), "second state static kept:\n{out}");
         assert!(
-            out.contains("traps: Vec<std::borrow::Cow<'static, str>>"),
+            out.contains("traps: Vec<Box<dyn FnMut() + Send>>"),
             "the handler table is not a `__SH_STATE` field:\n{out}"
         );
         assert!(out.contains(".traps.push("), "the handler is not stored there:\n{out}");
@@ -29242,7 +29343,8 @@ mod tests {
         // time — never captured through a `bash -c`, never a text parse of
         // the whole element
         let out = render("a=(1 2 3)\ni=1\necho ${a[$(( $i + 1 ))]}\n");
-        assert!(out.contains("__sh_add(__sh_atoi(&i), 1)"), "arith index:\n{out}");
+        // `i` is a promoted `&str` local, so the borrow would be needless
+        assert!(out.contains("__sh_add(__sh_atoi(i), 1)"), "arith index:\n{out}");
         assert!(!out.contains("__sh_capture_rc"), "runtime capture for an index:\n{out}");
         assert!(!out.contains("__sh_v_w_at("), "store accessor for a local array:\n{out}");
 
@@ -29256,7 +29358,10 @@ mod tests {
         // an int-homed write of an element read is typed from the element,
         // not stringified and parsed back
         let out = render("a=(10 20 30)\ni=1\nn=${a[$(( $i + 1 ))]}\necho \"$n\"\n");
-        assert!(out.contains("let n: i64 = { let k = __sh_add(__sh_atoi(&i), 1);"), "int home for an element read:\n{out}");
+        assert!(
+            out.contains("let n: i64 = { let k = __sh_add(__sh_atoi(i), 1);"),
+            "int home for an element read:\n{out}"
+        );
         assert!(!out.contains("a[i as usize].to_string() }.trim()"), "element stringified for the parse:\n{out}");
 
         // a zero-length constant array binds NOTHING (`let e = [];` is

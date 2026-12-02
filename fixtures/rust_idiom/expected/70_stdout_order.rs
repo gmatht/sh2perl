@@ -6,19 +6,6 @@ type Word = std::borrow::Cow<'static, str>;
 thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new(), ro_trip: false }); }
 
 
-fn __sh_wq<W: AsRef<str>>(ws: &[W]) -> String {
-    let mut o = String::new();
-    for (i, w) in ws.iter().enumerate() {
-        if i > 0 { o.push(' '); }
-        o.push('\'');
-        for c in w.as_ref().chars() {
-            if c == '\'' { o.push_str("'\\''"); } else { o.push(c); }
-        }
-        o.push('\'');
-    }
-    o
-}
-
 fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     // no echo in this program used -e: there is no unescape arm and no
     // `__sh_echo_esc` dependency, and no argument to pass for one.
@@ -48,47 +35,101 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]], nl: bool) {
     print!("{s}");
 }
 
-fn __sh_spawn(cmd: &str, input: Option<&[u8]>, line: u32) -> i32 {
+/// The ONE direct-exec primitive. Every site the renderer can spell as an argv
+/// â a static word list, `cat f.txt &`, a `2>&1` on an external command â
+/// spawns the program the script actually names, through `Command`/`Stdio`,
+/// and never a `bash -c` shell string. It carries what the shell-out carried:
+/// a stdin buffer (`<<<`, a pipeline stage), bash's 127/126 diagnostic naming
+/// the source line, the redirect sink `__SH_OUTFILE_TL`/`__SH_OUT` honours,
+/// and `merge_err` for `2>&1` â a REAL dup of the child's fd 1, so the two
+/// streams interleave in write order instead of being concatenated.
+fn __sh_exec<W: AsRef<str>>(argv: &[W], input: Option<&[u8]>, merge_err: bool, line: u32) -> i32 {
+    let Some(prog) = argv.first() else { return 0 };
+    let prog = prog.as_ref();
     // a shell-out inside a native stage inherits the stage's stdin
-    // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
-    let mut input = input.map(<[u8]>::to_vec);
+    let mut want_in = input.map(<[u8]>::to_vec);
     let stdin_path = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.clone();
-    if input.is_none() && stdin_path.is_none() {
+    if want_in.is_none() && stdin_path.is_none() {
         if let Some(mut r) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
             let mut d = Vec::new();
             let _ = std::io::Read::read_to_end(&mut r, &mut d);
-            input = Some(d);
+            want_in = Some(d);
         }
     }
     let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some() || __SH_VARS.with(|v| v.borrow().outfile.borrow().is_some());
-    let mut c = std::process::Command::new("bash");
-    c.arg("-c").arg(cmd);
+    let mut c = std::process::Command::new(prog);
+    for a in &argv[1..] { c.arg(a.as_ref()); }
     if !want_out {
-        // the child inherits fd 1 raw â flush Rust's buffered stdout
-        // first so prints BEFORE the child hit the pipe first
+        // the child inherits fd 1 raw â flush Rust's buffered stdout first so
+        // a `print!` written before it reaches fd 1 ahead of the child's bytes
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
     if want_out { c.stdout(std::process::Stdio::piped()); }
-    if input.is_none() {
+    if want_in.is_none() {
         if let Some(p) = &stdin_path {
-            // the child must see the REAL device fd (`tty < /dev/pts/5`
-            // needs isatty, which a byte pipe lacks)
+            // the child must see the REAL device fd (`tty < /dev/pts/5`)
             if let Ok(f) = std::fs::File::open(p) {
                 c.stdin(std::process::Stdio::from(f));
             }
         }
     }
-    if input.is_some() { c.stdin(std::process::Stdio::piped()); }
+    if want_in.is_some() { c.stdin(std::process::Stdio::piped()); }
+    // `2>&1`: the child's fd 2 must be the SAME sink as its fd 1. Capturing
+    // uses one socket for both (so the bytes keep write order); inherited
+    // stdout duplicates our own fd 1 onto the child's fd 2.
+    let mut merged: Option<std::os::unix::net::UnixStream> = None;
+    // unix dups one sink into both fds, so no separate stderr pipe exists
+    #[cfg(unix)]
+    let err_piped = false;
+    #[cfg(not(unix))]
+    let mut err_piped = false;
+    if merge_err {
+        #[cfg(unix)]
+        {
+            if want_out {
+                if let Ok((a, b)) = std::os::unix::net::UnixStream::pair() {
+                    if let Ok(a2) = a.try_clone() {
+                        // `Stdio` takes the pipeline as an fd; both ends go to
+                        // the child, so its fd 1 and fd 2 are the SAME pipe
+                        c.stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(a)));
+                        c.stderr(std::process::Stdio::from(std::os::fd::OwnedFd::from(a2)));
+                        merged = Some(b);
+                    }
+                }
+            } else {
+                use std::os::fd::AsFd as _;
+                if let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() {
+                    c.stderr(std::process::Stdio::from(fd));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // no dup here: two pipes, stderr's bytes appended after stdout's
+            // (the write order of the two streams is only exact on unix)
+            c.stderr(std::process::Stdio::piped());
+            err_piped = true;
+        }
+    }
     let mut ch = match c.spawn() {
         Ok(ch) => ch,
-        Err(e) => return __sh_spawn_status("bash", &e, line),
+        Err(e) => return __sh_spawn_status(prog, &e, line),
     };
-    if let Some(data) = input {
+    if let Some(data) = want_in {
         if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
     }
     let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() {
+    if let Some(mut m) = merged.take() {
+        let _ = std::io::Read::read_to_end(&mut m, &mut out);
+    } else if let Some(mut so) = ch.stdout.take() {
         let _ = std::io::Read::read_to_end(&mut so, &mut out);
+    }
+    if err_piped {
+        if let Some(mut se) = ch.stderr.take() {
+            let mut e = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut se, &mut e);
+            out.extend_from_slice(&e);
+        }
     }
     let rc = ch.wait().map_or(1, __sh_status);
     if !out.is_empty() {
@@ -213,16 +254,17 @@ fn __sh_pipe<W: AsRef<str>>(stages: &[&[W]], input: Option<&[u8]>, sink: Option<
 }
 
 fn __sh_run_argv<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
-    let Some(prog) = argv.first() else { return 0; };
-    let mut c = std::process::Command::new(prog.as_ref());
-    for a in &argv[1..] { c.arg(a.as_ref()); }
-    // the child inherits fd 1 raw â flush Rust's buffered stdout first so a
-    // `print!` written before it reaches fd 1 ahead of the child's bytes
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let rc = match c.spawn() {
-        Ok(mut ch) => ch.wait().map_or(1, __sh_status),
-        Err(e) => __sh_spawn_status(prog.as_ref(), &e, line),
-    };
+    let rc = __sh_exec(argv, None, false, line);
+    // a simple command's PIPESTATUS is exactly its own status
+    __sh_set_pipestatus(&[rc]);
+    rc
+}
+
+/// `cmd 2>&1` â the same direct exec with the child's stderr pointed at its
+/// own stdout (`__sh_exec`'s `merge_err`), not a `2>&1` suffix on a shell
+/// string.
+fn __sh_run_argv_err<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
+    let rc = __sh_exec(argv, None, true, line);
     __sh_set_pipestatus(&[rc]);
     rc
 }
@@ -285,15 +327,16 @@ fn __sh_wait_all() {
     for th in ths { let _ = th.join(); }
 }
 
-fn __sh_bg(cmd: &str) {
-    let mut c = std::process::Command::new("bash");
-    c.arg("-c").arg(cmd);
+/// `cmd &` for a program the renderer can name: a real child of the program
+/// itself, no shell string in between (the pid/`wait` bookkeeping is the
+/// same as [`__sh_bg`]'s).
+fn __sh_bg_argv<W: AsRef<str>>(argv: &[W]) {
+    let Some(prog) = argv.first() else { return };
+    let mut c = std::process::Command::new(prog.as_ref());
+    for a in &argv[1..] { c.arg(a.as_ref()); }
     // The child inherits fd 1 raw and may write while this program still
     // holds buffered stdout, so a `printf 'x'` (no trailing newline) written
-    // BEFORE the fork must reach fd 1 first. Bash writes its own output
-    // immediately; flushing here is what keeps that order. (Measured: without
-    // it, `printf 'A1:'; cat f & wait; printf 'A2\n'` printed the child's
-    // line first.)
+    // BEFORE the fork must reach fd 1 first.
     let _ = std::io::Write::flush(&mut std::io::stdout());
     if let Ok(ch) = c.spawn() {
         let pid = ch.id();
@@ -303,10 +346,12 @@ fn __sh_bg(cmd: &str) {
 }
 
 fn __sh_run_traps() {
-    let hs = std::mem::take(&mut __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps);
-    // a trap runs at an event, not at a statement: there is no source line
-    // to name, so the diagnostic omits it
-    for h in hs { let _ = __sh_spawn(h.as_ref(), None, 0); }
+    let mut hs = std::mem::take(&mut __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps);
+    // a lowered handler runs IN this shell: it reads and writes the same
+    // store, exactly where bash runs the trap
+    for h in &mut hs {
+        h();
+    }
 }
 
 /// `exit N`: flush the program's own buffered stdout, then leave the process.
@@ -410,7 +455,7 @@ struct __ShState {
     stdin: Option<Box<dyn std::io::Read + Send>>,
     stdin_path: Option<std::path::PathBuf>,
     pipestatus: Vec<i32>,
-    traps: Vec<std::borrow::Cow<'static, str>>,
+    traps: Vec<Box<dyn FnMut() + Send>>,
     bg: Vec<(u32, std::process::Child)>,
     bgthreads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -448,7 +493,7 @@ fn main() {
         __SH_VARS.with(|v| *v.borrow().outfile.borrow_mut() = __oldout);
     }
     __sh_print_words(&[&["A1:"]], false);
-    __sh_bg(&__sh_wq(&["cat", "f.txt"]));
+    __sh_bg_argv(&["cat", "f.txt"]);
     __sh_wait_all();
     __sh_print_words(&[&["A2\n"]], false);
     match std::fs::File::open("f.txt") {
@@ -496,7 +541,7 @@ fn main() {
 });
     __sh_print_words::<Word>(&[&[format!("D2:{}\n", __sh_v_s("v")).into()]], false);
     __sh_print_words(&[&["E1:"]], false);
-    __SH_CELLS.rc.store(__sh_spawn(&format!("{} 2>&{}", __sh_wq(&["cat", "no_such_file"]), 1), None, 27), Ordering::SeqCst);
+    __SH_CELLS.rc.store(__sh_run_argv_err(&["cat", "no_such_file"], 27), Ordering::SeqCst);
     __sh_print_words(&[&["E2\n"]], false);
     __sh_print_words(&[&["F1:"]], false);
     match std::fs::File::open("f.txt") {

@@ -1292,6 +1292,56 @@ free. It is not for `__SH_RC.store(__sh_pipe(…))` — collapsing it deleted th
 pipeline itself. The collapse now requires a call-free payload
 (`rc_store_payload_pure`).
 
+### 5.2d2 Native idioms: the shell-out fallback is LAST, and now measurably empty
+
+The backend's rule (the worktree policy, §2 of the agent guide) is that a
+construct is TRANSLATED into the target language, and fork/exec of `bash` is a
+last-resort fallback for what genuinely cannot be lowered — never a shortcut.
+It is now a measured property, not a style note: `rust_fixtures` counts
+`Command::new("bash")` in every emitted program against
+`BASH_FALLBACK_MAX`, which is **0**, with an EMPTY exception list. A fixture
+that routes a construct back through a shell fails the run by name.
+
+The five sites that used to exist, and what each became:
+
+| site | construct | lowering |
+|---|---|---|
+| `52_procsub_compound` (×2) | `__ps_tmp0=$(mktemp)`, `rm -f $__ps_tmp0` (the temp-file materialization of a process substitution whose consumer is compound) | static word-argv → `__sh_run_argv(&__sh_cat(&["mktemp"]))` / `(&["rm","-f",…])`, i.e. `Command::new("mktemp")` |
+| `22_vars_store` | `trap 'TRAPPED=9' EXIT` | the body is PARSED at render time and registered as a nested `fn` that `__sh_run_traps` calls in the same store |
+| `31_promote_trap` | `trap 'n=$n' EXIT` | same |
+| `70_stdout_order` | `cat f.txt &` | `__sh_bg_argv(&__sh_cat(&["cat","f.txt"]))`: a real child of this program, same pid/`wait` bookkeeping, same flush-before-fork order |
+| `70_stdout_order` | `cat no_such_file 2>&1` | `__sh_run_argv_err(…)`: `merge_err` DUPLEXES the child's fd 2 onto its fd 1 (one socket end for both when capturing, a dup of our own fd 1 when inherited), so the merged bytes keep bash's write order |
+
+The seam is one helper. `__sh_exec(argv, input, merge_err, line)` is the single
+direct-exec primitive: it carries the stdin buffer a stage pipe or `<<<`
+supplies, bash's 127/126 diagnostic naming the source line, the redirect sink
+`__SH_OUTFILE_TL`/`__SH_OUT` honours, and the `2>&1` dup above.
+`__sh_run_argv`/`__sh_run_argv_err` are `__sh_exec` plus the `PIPESTATUS`
+write; `__sh_bg_argv` is the fork form.
+
+What still exists in `sh_rt` and when it is emitted (each is a documented
+fallback, not a default):
+
+* `__sh_run(cmd)` / `__sh_spawn(cmd, …)` — a shell STRING is still built for
+  the shapes whose argv cannot be spelled at render time: a computed command
+  word (`"$cmd" -x`), per-command environment (`FOO=1 cmd`), a command that
+  turns out to be a builtin, and a pipeline stage that is not one argv. No
+  fixture in the corpus reaches any of them now.
+* `__sh_run_traps` no longer touches a shell at all: it calls the registered
+  `fn()` handlers. A trap whose body does not PARSE (`trap "$x" EXIT`) is
+  wrapped in a closure that spawns the text — the reference sits at the
+  registration site in the program, so a program whose handlers all translate
+  names no shell.
+
+A `bash -c 'literal script'` in the SOURCE is NOT inlined, deliberately: a
+`bash -c` child is a new shell whose environment view is exactly the exported
+names, so re-running the literal inline would make `$GREETING` read a store
+value the child cannot see (`22_vars_store` is that case — `export GREETING`
+is why the child prints it). It is executed as the program the script named
+(`__sh_run_argv(&["bash","-c",…])`), which names no `bash -c` string and
+keeps the child's environment semantics; a `bash -c` whose script names no
+variable at all could be inlined later without changing a byte.
+
 ### 5.2e The differential fuzz net (the safety net under the text passes)
 
 Eight of the passes that make the emitted file idiomatic rewrite EMITTED TEXT

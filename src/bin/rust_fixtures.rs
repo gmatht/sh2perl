@@ -470,30 +470,30 @@ fn clippy_pins_agree() -> Result<(), String> {
 /// The idiom metric is a badness count too: `IDIOM_BASELINE` may only be
 /// LOWERED (a lint dropping off the list is the ratchet working).
 /// Shell-fallback sites (`Command::new("bash")`) in emitted code, over the
-/// whole corpus. Before the native-pipeline pass this was 5: the `__sh_pipe`
-/// helper's comment (counted because it spelled the invocation), the
-/// redirected-stage and input-redirect fallbacks in `21_pipeline_interleave`,
-/// the trap dispatcher in `31_promote_trap`, and the explicit user-written
-/// `bash -c` in `22_vars_store`. After it, only the fixtures whose SOURCE
-/// cannot be lowered remain: **3**. 2 -> 3 when `52_procsub_compound` joined:
-/// its consumer is a `while` loop, which is not one spawnable argv, so the
-/// documented temp-file route is exercised ON PURPOSE rather than only
-/// described. Every other fixture must measure zero, so a pipeline or process
-/// substitution routed back through a shell fails the run by name.
-/// 3 -> 5 when `70_stdout_order` joined: it needs TWO children that inherit
-/// fd 1 — a pipeline stage (its `printf | cat` is not one native argv) and a
-/// BACKGROUND external command, the one spawn shape whose child runs while the
-/// program still holds an unterminated `print!`. Both are what the flush
-/// discipline is for, so both are exercised on purpose.
-const BASH_FALLBACK_MAX: usize = 5;
-const BASH_FALLBACK_FIXTURES: &[&str] = &[
-    "22_vars_store",
-    "31_promote_trap",
-    "52_procsub_compound",
-    // a BACKGROUND external command: the ordering fixture needs a child that
-    // inherits fd 1 while the program still holds an unterminated `print!`
-    "70_stdout_order",
-];
+/// whole corpus: the fork/exec fallback the `docs/backend-rust-core-needs.md`
+/// policy keeps LAST. This was **5** — `52_procsub_compound`'s `mktemp`/`rm`
+/// temp-file route, the trap dispatcher in `22_vars_store` and
+/// `31_promote_trap`, and `70_stdout_order`'s background `cat` plus its
+/// `cat no_such_file 2>&1` — and is **0** now that every one of them is
+/// lowered:
+///
+///   * a static word-argv runs the program itself (`__sh_exec`:
+///     `Command::new(prog)`/`Stdio`), which is what `mktemp`, `rm -f`,
+///     `cat`, `cat f.txt &` had been handing to a shell as text;
+///   * `2>&1` is a real DUP of the child's fd 1 (`__sh_exec`'s `merge_err`),
+///     not a `2>&1` suffix on reconstructed shell text;
+///   * a `trap` body the renderer can parse is registered as a nested `fn`
+///     that `__sh_run_traps` calls IN the same store — no text re-entry.
+///
+/// The pin is exact: a fixture that routes ANY construct back through a shell
+/// fails the run by name, so the number can only be raised deliberately.
+const BASH_FALLBACK_MAX: usize = 0;
+/// Fixtures allowed to ship a shell site at all. Empty: the policy is that
+/// nothing does. An entry here is a documented exception — the blocking
+/// reason has to live in `docs/backend-rust-core-needs.md`, next to the
+/// native-idiom policy — so the list is the visible register of what is
+/// still shipped, not an invisible allowance.
+const BASH_FALLBACK_FIXTURES: &[&str] = &[];
 
 /// Borrowed word-vector tables over the WHOLE corpus (`&[&[…]]` sites), a
 /// MINIMUM: this is the shape the word-vector pass exists to produce, so the
@@ -946,7 +946,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// them the store's own string path for the `export`ed width/precision words
 /// (which is exactly why they cannot be promoted). No emitted literal gained
 /// an allocation: `ltos` stayed at 4.
-const TOS_MAX: usize = 189;
+const TOS_MAX: usize = 188;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -1248,7 +1248,7 @@ fn numeric_roundtrips(code: &str) -> Vec<(&'static str, usize)> {
 // share one flush). A helper that flushes and then spawns twice, or a spawn
 // added above the flush, fails BY NAME — the message carries the helper and
 // the line — instead of quietly ordering itself behind buffered output.
-const SH_RT_SPAWN_SITES: usize = 11;
+const SH_RT_SPAWN_SITES: usize = 12;
 
 fn rt_src() -> &'static str {
     include_str!("../sh_rt.rs")

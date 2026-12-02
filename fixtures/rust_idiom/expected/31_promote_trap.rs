@@ -2,114 +2,19 @@ use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
 
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
 
-
-thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new(), ro_trip: false }); }
-
-fn __sh_spawn(cmd: &str, input: Option<&[u8]>, line: u32) -> i32 {
-    // a shell-out inside a native stage inherits the stage's stdin
-    // (`echo x | grep -f <(â¦)` â the grep reads the echo's buffer)
-    let mut input = input.map(<[u8]>::to_vec);
-    let stdin_path = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.clone();
-    if input.is_none() && stdin_path.is_none() {
-        if let Some(mut r) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
-            let mut d = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut r, &mut d);
-            input = Some(d);
-        }
-    }
-    let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some() || __SH_VARS.with(|v| v.borrow().outfile.borrow().is_some());
-    let mut c = std::process::Command::new("bash");
-    c.arg("-c").arg(cmd);
-    if !want_out {
-        // the child inherits fd 1 raw â flush Rust's buffered stdout
-        // first so prints BEFORE the child hit the pipe first
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-    }
-    if want_out { c.stdout(std::process::Stdio::piped()); }
-    if input.is_none() {
-        if let Some(p) = &stdin_path {
-            // the child must see the REAL device fd (`tty < /dev/pts/5`
-            // needs isatty, which a byte pipe lacks)
-            if let Ok(f) = std::fs::File::open(p) {
-                c.stdin(std::process::Stdio::from(f));
-            }
-        }
-    }
-    if input.is_some() { c.stdin(std::process::Stdio::piped()); }
-    let mut ch = match c.spawn() {
-        Ok(ch) => ch,
-        Err(e) => return __sh_spawn_status("bash", &e, line),
-    };
-    if let Some(data) = input {
-        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
-    }
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut so, &mut out);
-    }
-    let rc = ch.wait().map_or(1, __sh_status);
-    if !out.is_empty() {
-        let mut used = false;
-        __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
-        if !used {
-            if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
-                b.extend_from_slice(&out);
-            } else {
-                let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
-            }
-        }
-    }
-    rc
-}
-
-/// The bash number for a finished child: its exit code, or `128 + signal`
-/// when a signal killed it (`kill -TERM $$` in a stage is 143, not 1).
-fn __sh_status(exit: std::process::ExitStatus) -> i32 {
-    if let Some(c) = exit.code() { return c; }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-        if let Some(s) = exit.signal() { return 128 + s; }
-    }
-    1
-}
-/// The bash classification of a spawn that never started: 127 when the
-/// command was not found, 126 when it exists but cannot be executed, 1 for
-/// any other failure â plus the diagnostic bash prints for it, which names
-/// the source line the statement came from (`line` is 0 when the IR carried
-/// no line, and the prefix then omits it rather than printing a wrong one).
-fn __sh_spawn_status(prog: &str, err: &std::io::Error, line: u32) -> i32 {
-    use std::io::ErrorKind;
-    // bash separates the two NotFound cases: a bare name is looked up on
-    // PATH and reported as "command not found", a path (`./x`) is opened
-    // and reported with the system's wording.
-    // the three bash wordings are BORROWED constants, not allocations: the
-    // message is only ever printed
-    let what: std::borrow::Cow<'_, str> = match err.kind() {
-        ErrorKind::NotFound if prog.contains('/') => "No such file or directory".into(),
-        ErrorKind::NotFound => "command not found".into(),
-        ErrorKind::PermissionDenied => "Permission denied".into(),
-        _ => err.to_string().into(),
-    };
-    let who = std::env::args().next().unwrap_or_default();
-    if line > 0 {
-        eprintln!("{who}: line {line}: {prog}: {what}");
-    } else {
-        eprintln!("{who}: {prog}: {what}");
-    }
-    match err.kind() {
-        ErrorKind::NotFound => 127,
-        ErrorKind::PermissionDenied => 126,
-        _ => 1,
-    }
+fn __sh_trap_fn(f: impl FnMut() + Send + 'static) {
+    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps.push(Box::new(f));
 }
 
 fn __sh_run_traps() {
-    let hs = std::mem::take(&mut __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps);
-    // a trap runs at an event, not at a statement: there is no source line
-    // to name, so the diagnostic omits it
-    for h in hs { let _ = __sh_spawn(h.as_ref(), None, 0); }
+    let mut hs = std::mem::take(&mut __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps);
+    // a lowered handler runs IN this shell: it reads and writes the same
+    // store, exactly where bash runs the trap
+    for h in &mut hs {
+        h();
+    }
 }
 
 /// One stored value: the shell-visible text plus whichever typed payload
@@ -158,7 +63,6 @@ impl __ShVar {
 /// reports for a failed assignment (`x=1` on a readonly name).
 #[derive(Clone)]
 struct __ShStore {
-    outfile: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>>,
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,
 }
@@ -193,15 +97,9 @@ fn __sh_v_set_s(name: &str, v: impl Into<String>) {
 /// Every piece of shell runtime state, behind ONE lock. The fields are
 /// exactly the ones this program uses: an unused field would be dead code.
 struct __ShState {
-    out: Option<Vec<u8>>,
-    stdin: Option<Box<dyn std::io::Read + Send>>,
-    stdin_path: Option<std::path::PathBuf>,
-    traps: Vec<std::borrow::Cow<'static, str>>,
+    traps: Vec<Box<dyn FnMut() + Send>>,
 }
 static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
-    out: None,
-    stdin: None,
-    stdin_path: None,
     traps: Vec::new(),
 });
 
@@ -219,7 +117,14 @@ static __SH_CELLS: __ShCells = __ShCells {
 };
 fn main() {
     __sh_v_set_s("n", "0");
-    __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traps.push("n=$n".into());
+    __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
+    {
+    fn __sh_trap0() {
+    __sh_v_set_s("n", __sh_v_s("n"));
+__SH_CELLS.rc.store(0, Ordering::SeqCst);
+    }
+    __sh_trap_fn(__sh_trap0);
+    }
     __sh_v_set_s("n", "1");
     __SH_CELLS.rc.store(i32::from(__sh_v_rc_trip()), Ordering::SeqCst);
     println!("n={}", __sh_v_s("n"));

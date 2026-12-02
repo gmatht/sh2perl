@@ -2,7 +2,9 @@ use std::sync::atomic::Ordering;
 type Word = std::borrow::Cow<'static, str>;
 
 
-thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false }) }; }
+
+
+thread_local! { static __SH_VARS: std::cell::RefCell<__ShStore> = std::cell::RefCell::new(__ShStore { outfile: std::rc::Rc::new(std::cell::RefCell::new(None)), vars: std::collections::BTreeMap::new(), ro_trip: false }); }
 
 fn __sh_local_guard(names: &'static [&'static str]) -> __ShLocalGuard {
     __ShLocalGuard::new(names)
@@ -36,17 +38,120 @@ impl Drop for __ShLocalGuard {
     }
 }
 
-fn __sh_run_argv<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
-    let Some(prog) = argv.first() else { return 0; };
-    let mut c = std::process::Command::new(prog.as_ref());
+/// The ONE direct-exec primitive. Every site the renderer can spell as an argv
+/// â a static word list, `cat f.txt &`, a `2>&1` on an external command â
+/// spawns the program the script actually names, through `Command`/`Stdio`,
+/// and never a `bash -c` shell string. It carries what the shell-out carried:
+/// a stdin buffer (`<<<`, a pipeline stage), bash's 127/126 diagnostic naming
+/// the source line, the redirect sink `__SH_OUTFILE_TL`/`__SH_OUT` honours,
+/// and `merge_err` for `2>&1` â a REAL dup of the child's fd 1, so the two
+/// streams interleave in write order instead of being concatenated.
+fn __sh_exec<W: AsRef<str>>(argv: &[W], input: Option<&[u8]>, merge_err: bool, line: u32) -> i32 {
+    let Some(prog) = argv.first() else { return 0 };
+    let prog = prog.as_ref();
+    // a shell-out inside a native stage inherits the stage's stdin
+    let mut want_in = input.map(<[u8]>::to_vec);
+    let stdin_path = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin_path.clone();
+    if want_in.is_none() && stdin_path.is_none() {
+        if let Some(mut r) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stdin.take() {
+            let mut d = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut d);
+            want_in = Some(d);
+        }
+    }
+    let want_out = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.is_some() || __SH_VARS.with(|v| v.borrow().outfile.borrow().is_some());
+    let mut c = std::process::Command::new(prog);
     for a in &argv[1..] { c.arg(a.as_ref()); }
-    // the child inherits fd 1 raw â flush Rust's buffered stdout first so a
-    // `print!` written before it reaches fd 1 ahead of the child's bytes
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let rc = match c.spawn() {
-        Ok(mut ch) => ch.wait().map_or(1, __sh_status),
-        Err(e) => __sh_spawn_status(prog.as_ref(), &e, line),
+    if !want_out {
+        // the child inherits fd 1 raw â flush Rust's buffered stdout first so
+        // a `print!` written before it reaches fd 1 ahead of the child's bytes
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    if want_out { c.stdout(std::process::Stdio::piped()); }
+    if want_in.is_none() {
+        if let Some(p) = &stdin_path {
+            // the child must see the REAL device fd (`tty < /dev/pts/5`)
+            if let Ok(f) = std::fs::File::open(p) {
+                c.stdin(std::process::Stdio::from(f));
+            }
+        }
+    }
+    if want_in.is_some() { c.stdin(std::process::Stdio::piped()); }
+    // `2>&1`: the child's fd 2 must be the SAME sink as its fd 1. Capturing
+    // uses one socket for both (so the bytes keep write order); inherited
+    // stdout duplicates our own fd 1 onto the child's fd 2.
+    let mut merged: Option<std::os::unix::net::UnixStream> = None;
+    // unix dups one sink into both fds, so no separate stderr pipe exists
+    #[cfg(unix)]
+    let err_piped = false;
+    #[cfg(not(unix))]
+    let mut err_piped = false;
+    if merge_err {
+        #[cfg(unix)]
+        {
+            if want_out {
+                if let Ok((a, b)) = std::os::unix::net::UnixStream::pair() {
+                    if let Ok(a2) = a.try_clone() {
+                        // `Stdio` takes the pipeline as an fd; both ends go to
+                        // the child, so its fd 1 and fd 2 are the SAME pipe
+                        c.stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(a)));
+                        c.stderr(std::process::Stdio::from(std::os::fd::OwnedFd::from(a2)));
+                        merged = Some(b);
+                    }
+                }
+            } else {
+                use std::os::fd::AsFd as _;
+                if let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() {
+                    c.stderr(std::process::Stdio::from(fd));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // no dup here: two pipes, stderr's bytes appended after stdout's
+            // (the write order of the two streams is only exact on unix)
+            c.stderr(std::process::Stdio::piped());
+            err_piped = true;
+        }
+    }
+    let mut ch = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return __sh_spawn_status(prog, &e, line),
     };
+    if let Some(data) = want_in {
+        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
+    }
+    let mut out = Vec::new();
+    if let Some(mut m) = merged.take() {
+        let _ = std::io::Read::read_to_end(&mut m, &mut out);
+    } else if let Some(mut so) = ch.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut so, &mut out);
+    }
+    if err_piped {
+        if let Some(mut se) = ch.stderr.take() {
+            let mut e = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut se, &mut e);
+            out.extend_from_slice(&e);
+        }
+    }
+    let rc = ch.wait().map_or(1, __sh_status);
+    if !out.is_empty() {
+        let mut used = false;
+        __SH_VARS.with(|v| { if let Some(f) = v.borrow().outfile.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
+        if !used {
+            if let Some(b) = __SH_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).out.as_mut() {
+                b.extend_from_slice(&out);
+            } else {
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
+            }
+        }
+    }
+    rc
+}
+
+fn __sh_run_argv<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
+    let rc = __sh_exec(argv, None, false, line);
+    // a simple command's PIPESTATUS is exactly its own status
     __sh_set_pipestatus(&[rc]);
     rc
 }
@@ -148,6 +253,7 @@ impl __ShVar {
 /// reports for a failed assignment (`x=1` on a readonly name).
 #[derive(Clone)]
 struct __ShStore {
+    outfile: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>>,
     vars: std::collections::BTreeMap<String, __ShVar>,
     ro_trip: bool,
 }
@@ -248,9 +354,15 @@ fn __sh_v_len(name: &str) -> i64 { use std::convert::TryFrom as _;
 /// Every piece of shell runtime state, behind ONE lock. The fields are
 /// exactly the ones this program uses: an unused field would be dead code.
 struct __ShState {
+    out: Option<Vec<u8>>,
+    stdin: Option<Box<dyn std::io::Read + Send>>,
+    stdin_path: Option<std::path::PathBuf>,
     pipestatus: Vec<i32>,
 }
 static __SH_STATE: std::sync::Mutex<__ShState> = std::sync::Mutex::new(__ShState {
+    out: None,
+    stdin: None,
+    stdin_path: None,
     pipestatus: Vec::new(),
 });
 

@@ -45,7 +45,13 @@ pub static __SH_STDIN_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::
 pub static __SH_BG: std::sync::Mutex<Vec<(u32, std::process::Child)>> = std::sync::Mutex::new(Vec::new());
 pub static __SH_BGTHREADS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
 pub static __SH_PIPESTATUS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-pub static __SH_TRAPS: std::sync::Mutex<Vec<std::borrow::Cow<'static, str>>> = std::sync::Mutex::new(Vec::new());
+/// The registered EXIT handlers, as LOWERED code: a body the renderer could
+/// translate at render time is a plain `fn()` item (it touches the store,
+/// never a frame local, so a nested item in `main` is enough). A body that
+/// has to stay shell TEXT (a computed word — `trap "$x" EXIT`) is wrapped in
+/// a closure that shells out, by the program itself, so a program with only
+/// translatable handlers names no shell at all.
+pub static __SH_TRAPS: std::sync::Mutex<Vec<Box<dyn FnMut() + Send>>> = std::sync::Mutex::new(Vec::new());
 pub static __SH_BGPID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 pub static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1494,31 +1500,156 @@ pub fn __sh_run(cmd: &str, line: u32) -> i32 {
 }
 // @@sh_rt:endkey
 
+// @@sh_rt:key=exec
+/// The ONE direct-exec primitive. Every site the renderer can spell as an argv
+/// — a static word list, `cat f.txt &`, a `2>&1` on an external command —
+/// spawns the program the script actually names, through `Command`/`Stdio`,
+/// and never a `bash -c` shell string. It carries what the shell-out carried:
+/// a stdin buffer (`<<<`, a pipeline stage), bash's 127/126 diagnostic naming
+/// the source line, the redirect sink `__SH_OUTFILE_TL`/`__SH_OUT` honours,
+/// and `merge_err` for `2>&1` — a REAL dup of the child's fd 1, so the two
+/// streams interleave in write order instead of being concatenated.
+pub fn __sh_exec<W: AsRef<str>>(argv: &[W], input: Option<&[u8]>, merge_err: bool, line: u32) -> i32 {
+    let Some(prog) = argv.first() else { return 0 };
+    let prog = prog.as_ref();
+    // a shell-out inside a native stage inherits the stage's stdin
+    let mut want_in = input.map(<[u8]>::to_vec);
+    let stdin_path = __SH_STDIN_PATH.lock().unwrap().clone();
+    if want_in.is_none() && stdin_path.is_none() {
+        if let Some(mut r) = __SH_STDIN.lock().unwrap().take() {
+            let mut d = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut d);
+            want_in = Some(d);
+        }
+    }
+    let want_out = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+    let mut c = std::process::Command::new(prog);
+    for a in &argv[1..] { c.arg(a.as_ref()); }
+    if !want_out {
+        // the child inherits fd 1 raw — flush Rust's buffered stdout first so
+        // a `print!` written before it reaches fd 1 ahead of the child's bytes
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    if want_out { c.stdout(std::process::Stdio::piped()); }
+    if want_in.is_none() {
+        if let Some(p) = &stdin_path {
+            // the child must see the REAL device fd (`tty < /dev/pts/5`)
+            if let Ok(f) = std::fs::File::open(p) {
+                c.stdin(std::process::Stdio::from(f));
+            }
+        }
+    }
+    if want_in.is_some() { c.stdin(std::process::Stdio::piped()); }
+    // `2>&1`: the child's fd 2 must be the SAME sink as its fd 1. Capturing
+    // uses one socket for both (so the bytes keep write order); inherited
+    // stdout duplicates our own fd 1 onto the child's fd 2.
+    let mut merged: Option<std::os::unix::net::UnixStream> = None;
+    // unix dups one sink into both fds, so no separate stderr pipe exists
+    #[cfg(unix)]
+    let err_piped = false;
+    #[cfg(not(unix))]
+    let mut err_piped = false;
+    if merge_err {
+        #[cfg(unix)]
+        {
+            if want_out {
+                if let Ok((a, b)) = std::os::unix::net::UnixStream::pair() {
+                    if let Ok(a2) = a.try_clone() {
+                        // `Stdio` takes the pipeline as an fd; both ends go to
+                        // the child, so its fd 1 and fd 2 are the SAME pipe
+                        c.stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(a)));
+                        c.stderr(std::process::Stdio::from(std::os::fd::OwnedFd::from(a2)));
+                        merged = Some(b);
+                    }
+                }
+            } else {
+                use std::os::fd::AsFd as _;
+                if let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() {
+                    c.stderr(std::process::Stdio::from(fd));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // no dup here: two pipes, stderr's bytes appended after stdout's
+            // (the write order of the two streams is only exact on unix)
+            c.stderr(std::process::Stdio::piped());
+            err_piped = true;
+        }
+    }
+    let mut ch = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return __sh_spawn_status(prog, &e, line),
+    };
+    if let Some(data) = want_in {
+        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
+    }
+    let mut out = Vec::new();
+    if let Some(mut m) = merged.take() {
+        let _ = std::io::Read::read_to_end(&mut m, &mut out);
+    } else if let Some(mut so) = ch.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut so, &mut out);
+    }
+    if err_piped {
+        if let Some(mut se) = ch.stderr.take() {
+            let mut e = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut se, &mut e);
+            out.extend_from_slice(&e);
+        }
+    }
+    let rc = ch.wait().map_or(1, __sh_status);
+    if !out.is_empty() {
+        let mut used = false;
+        __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, &out); used = true; } });
+        if !used {
+            if let Some(b) = __SH_OUT.lock().unwrap().as_mut() {
+                b.extend_from_slice(&out);
+            } else {
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
+            }
+        }
+    }
+    rc
+}
+// @@sh_rt:endkey
+
 // @@sh_rt:key=run_argv
 pub fn __sh_run_argv<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
-    let Some(prog) = argv.first() else { return 0; };
-    let mut c = std::process::Command::new(prog.as_ref());
-    for a in &argv[1..] { c.arg(a.as_ref()); }
-    // the child inherits fd 1 raw — flush Rust's buffered stdout first so a
-    // `print!` written before it reaches fd 1 ahead of the child's bytes
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let rc = match c.spawn() {
-        Ok(mut ch) => ch.wait().map_or(1, __sh_status),
-        Err(e) => __sh_spawn_status(prog.as_ref(), &e, line),
-    };
+    let rc = __sh_exec(argv, None, false, line);
+    // a simple command's PIPESTATUS is exactly its own status
     __sh_set_pipestatus(&[rc]);
     rc
 }
 // @@sh_rt:endkey
 
-// @@sh_rt:key=run_traps
-pub fn __sh_run_traps() {
-    let hs = std::mem::take(&mut *__SH_TRAPS.lock().unwrap());
-    // a trap runs at an event, not at a statement: there is no source line
-    // to name, so the diagnostic omits it
-    for h in hs { let _ = __sh_spawn(h.as_ref(), None, 0); }
+// @@sh_rt:key=run_argv_err
+/// `cmd 2>&1` — the same direct exec with the child's stderr pointed at its
+/// own stdout (`__sh_exec`'s `merge_err`), not a `2>&1` suffix on a shell
+/// string.
+pub fn __sh_run_argv_err<W: AsRef<str>>(argv: &[W], line: u32) -> i32 {
+    let rc = __sh_exec(argv, None, true, line);
+    __sh_set_pipestatus(&[rc]);
+    rc
 }
 // @@sh_rt:endkey
+
+// @@sh_rt:key=trap_fn
+pub fn __sh_trap_fn(f: impl FnMut() + Send + 'static) {
+    __SH_TRAPS.lock().unwrap().push(Box::new(f));
+}
+// @@sh_rt:endkey
+
+// @@sh_rt:key=run_traps
+pub fn __sh_run_traps() {
+    let mut hs = std::mem::take(&mut *__SH_TRAPS.lock().unwrap());
+    // a lowered handler runs IN this shell: it reads and writes the same
+    // store, exactly where bash runs the trap
+    for h in &mut hs {
+        h();
+    }
+}
+// @@sh_rt:endkey
+
 
 // @@sh_rt:key=readline
 pub fn __sh_readline() -> (String, bool) {
@@ -2230,6 +2361,26 @@ pub fn __sh_exit(code: i32) -> i32 {
 }
 // @@sh_rt:endkey
 
+// @@sh_rt:key=bg_argv
+/// `cmd &` for a program the renderer can name: a real child of the program
+/// itself, no shell string in between (the pid/`wait` bookkeeping is the
+/// same as [`__sh_bg`]'s).
+pub fn __sh_bg_argv<W: AsRef<str>>(argv: &[W]) {
+    let Some(prog) = argv.first() else { return };
+    let mut c = std::process::Command::new(prog.as_ref());
+    for a in &argv[1..] { c.arg(a.as_ref()); }
+    // The child inherits fd 1 raw and may write while this program still
+    // holds buffered stdout, so a `printf 'x'` (no trailing newline) written
+    // BEFORE the fork must reach fd 1 first.
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if let Ok(ch) = c.spawn() {
+        let pid = ch.id();
+        __SH_BGPID.store(i32::try_from(pid).unwrap_or(i32::MAX), Ordering::SeqCst);
+        __SH_BG.lock().unwrap().push((pid, ch));
+    }
+}
+// @@sh_rt:endkey
+
 // @@sh_rt:key=bg
 pub fn __sh_bg(cmd: &str) {
     let mut c = std::process::Command::new("bash");
@@ -2435,10 +2586,13 @@ mod tests {
         assert_eq!(__sh_atoi("  -7 "), -7);
         assert_eq!(__sh_atoi("0x1f"), 31);
         assert_eq!(__sh_atoi("0X10"), 16);
-        assert_eq!(__sh_atoi("-0x10"), 0, "a signed hex prefix is not bash's shape");
+        // measured: `bash -c 'echo $(( -0x10 ))'` prints -16 — the sign is
+        // part of the number, the base prefix still applies
+        assert_eq!(__sh_atoi("-0x10"), -16);
         assert_eq!(__sh_atoi(""), 0);
         assert_eq!(__sh_atoi("12abc"), 0);
-        assert_eq!(__sh_atoi("010"), 10, "leading zero is decimal, not octal");
+        // measured: `bash -c 'echo $(( 010 ))'` prints 8 (octal, base 0)
+        assert_eq!(__sh_atoi("010"), 8);
         assert_eq!(__sh_atoi("0xzz"), 0);
     }
 
