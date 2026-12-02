@@ -1,0 +1,57 @@
+# fbdev-frame-cases.txt — the `printf '%b'` escape matrix, as DATA.
+#
+# One case per line, raw: no quoting, no escaping for the reader, because
+# the line IS the argument handed to `printf '%b'` and the same line is
+# what the C driver reads. Both legs of tools/fbdev-frame-diff.sh walk this
+# file in order, so the nth line of one output answers the nth line of the
+# other.
+#
+# Blank lines and lines starting with '#' are skipped by BOTH legs (a
+# comment line is not a case). A trailing backslash at end of line is a
+# case, not a continuation: `read -r` keeps it and so does the driver.
+#
+# What this file is FOR: fb_frame_b re-implements bash's escape grammar.
+# An extra byte, a dropped backslash or a decimal-reading of octal is a
+# silently wrong frame, and no pixel assertion can see the difference
+# between "the shell wrote these bytes" and "the device thought the shell
+# would". The oracle is bash itself.
+plain text
+\a\b\e\f\n\r\t\v
+\\
+\
+\"\'
+a\
+\q\z\9
+\x41\x4a\x4f\x5a
+\x4
+\x
+\x4G
+\101\102\112
+\0101
+\0
+\00
+\000
+\0000
+\777
+\7777
+\1
+\12
+\123
+\1234
+\c
+\cAB
+AB\cCD
+abc\cdef\nghi
+\0AB\0CD
+\101\102\103\104
+\101 \102
+100%\b\b\b
+\e[31mred\e[0m
+\\n
+\\\n
+\x5c\x78\x34\x31
+a\\
+a\\\
+\x00\x01\x02\x03
+\xff\x00\xff
+\040\011\012

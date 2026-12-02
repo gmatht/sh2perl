@@ -40,7 +40,7 @@ RFBPX0=0   # first row we own in this gallery program
 PX="AABBCC00"   # 8 hex chars, the canonical 1-pixel row unit
 
 # ---- the verified run-builder (rb_mkrun template, rasterizer rb-raster.sh:273) ----
-# This body is the CLOSED template the fbdev-gpu-hexrun transform verifies
+# This body is the CLOSED template the fbdev-hexrun transform verifies
 # statement by statement. Any deviation refuses the lift (REFUSE > GUESS), so
 # the C backend keeps the original call. The transform is gated to the `c`
 # target, so non-C backends keep the original call byte for byte.

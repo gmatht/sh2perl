@@ -1,4 +1,11 @@
-//! fbdev-gpu-hexrun — the rasterizer's hex-run build becomes ONE repeat op.
+//! fbdev-hexrun — the rasterizer's hex-run build becomes ONE repeat op.
+//!
+//! (Retired name: `fbdev-gpu-hexrun`. Nothing in this pass touches the GPU:
+//! it emits the shared `RepeatStr` node and the C backend fills the row in
+//! process. The GPU/verb vocabulary it was named for is gone — fb_gpu.c has
+//! no swapchain and no present — so the name no longer describes the pass.
+//! `SH2_TRANSFORMS=fbdev-gpu-hexrun` is refused with a diagnostic naming
+//! `fbdev-hexrun`; the old spelling never silently selects this pass.)
 //!
 //! ## Need
 //!
@@ -986,10 +993,10 @@ mod tests {
     fn gated_to_the_c_target() {
         use crate::transforms::{set_target, transform_applies};
         set_target(Some("c"));
-        assert!(transform_applies("fbdev-gpu-hexrun"));
+        assert!(transform_applies("fbdev-hexrun"));
         set_target(Some("perl"));
-        assert!(!transform_applies("fbdev-gpu-hexrun"));
+        assert!(!transform_applies("fbdev-hexrun"));
         set_target(None);
-        assert!(!transform_applies("fbdev-gpu-hexrun"));
+        assert!(!transform_applies("fbdev-hexrun"));
     }
 }

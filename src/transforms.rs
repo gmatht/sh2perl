@@ -47,7 +47,23 @@ pub fn target() -> Option<String> {
 /// Default: every backend. A backend-specific transform declares its
 /// target set here (e.g. a node-lowering that only C/JS want, so the
 /// shell-like backends never see the rich nodes — the "solve" idea).
+/// RETIRED NAMES. `fbdev-gpu-hexrun` claimed the GPU/verb channel the device
+/// no longer has (fb_gpu.c has no swapchain, and the transform never touched
+/// it: it emits a shared `RepeatStr`). The transform is `fbdev-hexrun`; the
+/// old spelling is REFUSED with a diagnostic rather than mapped onto the
+/// replacement — a deprecated name that quietly selects the new pass is how
+/// a renamed channel keeps looking alive.
+fn retired_name(name: &str) -> Option<&'static str> {
+    match name {
+        "fbdev-gpu-hexrun" => Some("fbdev-hexrun"),
+        _ => None,
+    }
+}
+
 pub fn transform_applies(name: &str) -> bool {
+    if retired_name(name).is_some() {
+        return false;
+    }
     // The target-specific transforms are a list of EXCLUSIONS ("only for
     // c", "code-generating backends only"), so their historical reading of
     // an UNSET target is "every transform applies". An A1-ingress caller
@@ -79,11 +95,11 @@ pub fn transform_applies(name: &str) -> bool {
                 // str-splice-fold EMITS StrSplice — C's capacity-guarded
                 // store arm consumes it today (same §11 offer).
                 "str-splice-fold" => matches!(t.as_str(), "c"),
-                // fbdev-gpu-hexrun EMITS the shared RepeatStr node. Every
+                // fbdev-hexrun EMITS the shared RepeatStr node. Every
                 // backend renders RepeatStr already; the C target is where
                 // the device-side `_sh_repeat_v` dispatch lives (and the
                 // only target whose rasterizer this pass was written for).
-                "fbdev-gpu-hexrun" => matches!(t.as_str(), "c"),
+                "fbdev-hexrun" => matches!(t.as_str(), "c"),
                 // fbdev-frame EMITS fb_frame/fb_frame_b Call nodes; only the
                 // C backend renders those in-process (fb_call_opt).
                 "fbdev-frame" => matches!(t.as_str(), "c"),
@@ -122,11 +138,11 @@ pub fn transform_applies(name: &str) -> bool {
             None => true,
             Some(t) => crate::transforms::planner::emits_renderable_nodes(&t),
         },
-        // fbdev-gpu-hexrun rewrites the rasterizer's run build into the
+        // fbdev-hexrun rewrites the rasterizer's run build into the
         // shared RepeatStr node. C-only (the "hexstring row generation"
         // mission slice): the other backends keep the builder call
         // verbatim, which is this pass's fallback.
-        "fbdev-gpu-hexrun" => matches!(target().as_deref(), Some("c")),
+        "fbdev-hexrun" => matches!(target().as_deref(), Some("c")),
         // fbdev-frame EMITS fb_frame/fb_frame_b Call nodes. Only the C
         // backend renders those in-process (fb_call_opt); every other
         // backend would route them to a shell-out, worse than the file
@@ -267,7 +283,7 @@ pub mod echo_return; // pure-output "echo a value and return" functions → fnVa
 pub mod loop_return_lift; // echo+return inside a loop → flag+break (makes strContainsAny/line_at echo-return-eligible)
 pub mod unreachable_after_exit; // PROVABLY-32-bit arith annotations
 pub mod split_set; // set[int] → small ∪ big partitions (runtime routing; speed-class, SH2_SPLIT_SETS)
-pub mod fbdev_gpu_hexrun; // run-builder call → RepeatStr (the hexstring row generation; C target only)
+pub mod fbdev_hexrun; // run-builder call → RepeatStr (the hexstring row generation; C target only)
 pub mod fbdev_frame; // a whole frame written to /dev/fb0 → fb_frame / fb_frame_b (C target only)
 
 
@@ -493,12 +509,12 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         // consumes those bytes. Before the draw lift: a frame write is not
         // a command and must not be read as one.
         ("fbdev-frame", fbdev_frame::transform),
-        // fbdev-gpu-hexrun: a call of a VERIFIED run-builder (the closed
+        // fbdev-hexrun: a call of a VERIFIED run-builder (the closed
         // doubling+remainder template) becomes `out = RepeatStr(unit, n)`,
         // the node whose law TextOps#repeat_str_sound already proves. The
         // C renderer dispatches it as one `_sh_repeat_v` fill instead of
         // ~65 grow-and-append stores. SH2_NO_GPU_ROWS=1 for the A/B gate.
-        ("fbdev-gpu-hexrun", fbdev_gpu_hexrun::transform),
+        ("fbdev-hexrun", fbdev_hexrun::transform),
         // split-in-place: liveness-proven destructive buffer reuse for
         // `for w in $var` iteration — the source var's OWN buffer is
         // tokenized in place (delimiters stamped with NUL) instead of
@@ -513,17 +529,44 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
     ]
 }
 
-/// Names to enable, from `SH2_TRANSFORMS` (comma-separated; the legacy
-/// `SH2_TRANSFORMS` name is accepted as an alias). Empty or unset =
-/// ALL registered transforms.
-fn enabled_names() -> Vec<String> {
-    let raw = std::env::var("SH2_TRANSFORMS")
-        .or_else(|_| std::env::var("SH2_TRANSFORMS"))
-        .unwrap_or_default();
-    raw.split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Names to enable, from `SH2_TRANSFORMS` (comma-separated). `None` (unset
+/// or blank) = ALL registered transforms; `Some(list)` = exactly those
+/// names, plus any prerequisite a selected live pass declares (see
+/// `with_prerequisites`). A retired spelling is dropped, so a list
+/// containing only retired names enables NOTHING rather than falling back
+/// to ALL; `apply` prints the diagnostic once per compile.
+fn enabled_names() -> Option<Vec<String>> {
+    let raw = std::env::var("SH2_TRANSFORMS").ok()?;
+    let mut saw_token = false;
+    let names: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| {
+            let keep = !s.is_empty();
+            saw_token |= keep;
+            keep
+        })
+        .filter(|s| retired_name(s).is_none())
+        .map(str::to_string)
+        .collect();
+    if saw_token { Some(with_prerequisites(names)) } else { None }
+}
+
+/// A live pass may consume IR shape an earlier pass produces. Selecting it
+/// by name must still run it, not silently decline for want of a pass the
+/// user never named. `fbdev-hexrun` verifies the run-builder's FINAL shape:
+/// `interp-fold` produces the `Interpolate` node for `${acc}${part}`, and
+/// `counted-while-forinit` folds each `i=0; while …; i=$((i+1))` loop into
+/// a `ForInit`, so the verified body is 10 statements instead of 13.
+fn with_prerequisites(mut names: Vec<String>) -> Vec<String> {
+    if names.iter().any(|n| n == "fbdev-hexrun") && transform_applies("fbdev-hexrun") {
+        for dep in ["interp-fold", "counted-while-forinit"] {
+            if !names.iter().any(|n| n == dep) {
+                names.push(dep.to_string());
+            }
+        }
+    }
+    names
 }
 
 /// Apply the enabled transforms to the statement list. Returns true if any
@@ -534,13 +577,37 @@ pub fn apply(stmts: &mut Vec<IrStmt>) -> bool {
     // into a transform-phase walk (test_lowering's): transform phase runs
     // pre-emission, before shir_to_estree sets it fresh. Unset = all-live.
     crate::shir::clear_fn_end_live();
+    for name in std::env::var("SH2_TRANSFORMS").unwrap_or_default().split(',') {
+        let name = name.trim();
+        if let Some(new) = retired_name(name) {
+            eprintln!(
+                "sh2: `{name}` is retired; use `{new}` (the pass does not run under the old name)"
+            );
+        }
+    }
     let enabled = enabled_names();
     let mut changed = false;
     for (name, tf) in all() {
-        if enabled.is_empty() || enabled.iter().any(|e| e == name) {
-            if transform_applies(name) {
-                changed |= tf(stmts);
-            }
+        if enabled.as_ref().map_or(true, |e| e.iter().any(|n| n == name))
+            && transform_applies(name)
+        {
+            changed |= tf(stmts);
+        }
+    }
+    // REFUSE > GUESS. `/dev/fb0` is a DEVICE: a write to it that no
+    // transform lowered is a write that fails at run time on every box
+    // without a framebuffer. The C backend refuses it outright (an `#error`
+    // in the generated program — see `c_backend::shir_to_c`); the other
+    // backends have no device primitive to lower it to, and staying silent
+    // is how a program ships a `fopen("/dev/fb0")` nobody notices. The
+    // diagnostic names the producer and the target, and it is per compile,
+    // not per run.
+    if target().as_deref() != Some("c") {
+        for w in fbdev_frame::unlifted_writes(stmts) {
+            eprintln!(
+                "sh2: UNLIFTED WRITE (target {}): {w}",
+                target().unwrap_or_else(|| "unset".into())
+            );
         }
     }
     changed
@@ -573,13 +640,46 @@ pub fn reset_verdicts() {
 /// the verdict computation a hook would otherwise re-run under the
 /// compile lock (see shir.rs `shir_to_estree`: `sync-ok-loops`).
 pub fn transform_enabled(name: &str) -> bool {
-    let enabled = enabled_names();
-    enabled.is_empty() || enabled.iter().any(|e| e == name)
+    if retired_name(name).is_some() {
+        return false;
+    }
+    match enabled_names() {
+        None => true,
+        Some(v) => v.iter().any(|e| e == name),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fbdev-gpu-hexrun` claimed the retired GPU/verb channel; the pass is
+    /// `fbdev-hexrun`, and the old spelling is refused (it never silently
+    /// selects the replacement).
+    #[test]
+    fn the_retired_hexrun_name_is_refused() {
+        assert_eq!(retired_name("fbdev-gpu-hexrun"), Some("fbdev-hexrun"));
+        assert_eq!(retired_name("fbdev-hexrun"), None);
+        set_target(Some("c"));
+        assert!(!transform_applies("fbdev-gpu-hexrun"));
+        assert!(transform_applies("fbdev-hexrun"));
+        set_target(None);
+    }
+
+    /// Selecting `fbdev-hexrun` alone must run it: the pass needs
+    /// `interp-fold` + `counted-while-forinit` to reach the body shape its
+    /// verifier accepts, and the selection declares them rather than
+    /// silently declining. An unrelated pass gets no extra names.
+    #[test]
+    fn hexrun_declares_its_prerequisite_passes() {
+        set_target(Some("c"));
+        let got = with_prerequisites(vec!["fbdev-hexrun".to_string()]);
+        assert!(got.iter().any(|n| n == "interp-fold"));
+        assert!(got.iter().any(|n| n == "counted-while-forinit"));
+        let unrelated = with_prerequisites(vec!["fbdev-frame".to_string()]);
+        assert!(!unrelated.iter().any(|n| n == "interp-fold"));
+        set_target(None);
+    }
 
     #[test]
     fn target_defaults_to_none() {

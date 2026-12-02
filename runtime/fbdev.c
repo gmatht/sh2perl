@@ -139,6 +139,96 @@ static int      T_dirty = 0;
 static int      T_atlas_failed = 0;
 static int      T_crt = 0, T_corrupt = 0;
 
+/* DETERMINISTIC DAMAGE STATE — the hook that makes a GPU/CPU parity frame
+ * mean something past the base scene.
+ *
+ * The visible damage comes from the PROGRAM's own state (the game turns
+ * CRT on, raises a block's crack level as it is mined, fires the flash
+ * during a swing), so a compare-proof run could only ever pin the
+ * undamaged scene: the documented blocker to trusting a GPU frame beyond
+ * frame 1. SH2_FB_DAMAGE pins each damage input to a fixed value, so the
+ * same state can be rendered on both paths and compared:
+ *
+ *   SH2_FB_DAMAGE=crt,corrupt,crack=N,flash
+ *     crt      force the CRT scanline/vignette pass ON (and keep it on;
+ *              fb_frag_flags cannot turn it back off)
+ *     corrupt  force the corruption noise ON, likewise
+ *     crack=N  force every block's damage level to N (0..255), overriding
+ *              the payload record's own field
+ *     flash    paint ONE fixed flash overlay at every present: a 64x48
+ *              rect at (8,8), white, alpha 0x40 — the flash COMPOSITE is
+ *              what a parity run needs, not the game's timing
+ *
+ * An unknown word is REPORTED and ignored-as-a-whole (nothing is forced):
+ * a typo must not silently prove a different damage state than the one
+ * named in the fixture. The hooks are read once, lazily, so they work no
+ * matter which primitive runs first. */
+static int T_force_crt = 0, T_force_corrupt = 0, T_force_crack = -1, T_force_flash = 0;
+static int T_hooks_ready = 0;
+
+static void damage_hooks_init(void) {
+    const char *v;
+    if (T_hooks_ready) return;
+    T_hooks_ready = 1;
+    v = getenv("SH2_FB_DAMAGE");
+    if (!v || !*v) return;
+    {
+        int ok = 1;
+        const char *p = v;
+        while (*p && ok) {
+            const char *comma = strchr(p, ',');
+            size_t n = comma ? (size_t)(comma - p) : strlen(p);
+            while (n > 0 && (*p == ' ' || *p == '\t')) { p++; n--; }
+            while (n > 0 && (p[n-1] == ' ' || p[n-1] == '\t')) n--;
+            if (n == 3 && !strncmp(p, "crt", 3)) T_force_crt = 1;
+            else if (n == 7 && !strncmp(p, "corrupt", 7)) T_force_corrupt = 1;
+            else if (n == 5 && !strncmp(p, "flash", 5)) T_force_flash = 1;
+            else if (n > 6 && !strncmp(p, "crack=", 6)) {
+                long lvl = atol(p + 6);
+                if (lvl < 0) lvl = 0;
+                if (lvl > 255) lvl = 255;
+                T_force_crack = (int)lvl;
+            } else {
+                fprintf(stderr, "fb dev: SH2_FB_DAMAGE: unknown state \"%.*s\" "
+                                "(known: crt, corrupt, crack=N, flash) — no "
+                                "damage state forced\n", (int)n, p);
+                T_force_crt = T_force_corrupt = T_force_flash = 0;
+                T_force_crack = -1;
+                ok = 0;
+            }
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
+}
+
+/* The forced state, for a fixture that wants to assert what it forced. */
+int fb_damage_state(int *crt_on, int *corrupt_on, int *crack_level, int *flash_on) {
+    damage_hooks_init();
+    if (crt_on) *crt_on = T_force_crt;
+    if (corrupt_on) *corrupt_on = T_force_corrupt;
+    if (crack_level) *crack_level = T_force_crack;
+    if (flash_on) *flash_on = T_force_flash;
+    return T_force_crt | T_force_corrupt | T_force_flash | (T_force_crack >= 0);
+}
+
+/* THE DAMAGE A RECORD IS DRAWN AT — one rule, both renderers.
+ *
+ * The painter asks this per record (draw_cube). The device cannot: it
+ * parses a payload and has no C variable to consult, so `_sh_gpu_blocks`
+ * rewrites the damage field of the device's copy with this same answer
+ * before the host parses it (see gpu_damage_payload in fb_gpu.c) and the
+ * copy it keeps for the compare replay carries it too. Applying the hook
+ * in only one of the two places is exactly the drift this closes: with
+ * SH2_FB_DAMAGE=crack=2 the painter drew every record at 2 while the
+ * device drew each record's OWN level (9 and 40 in the parity fixture),
+ * so the frames differed on every texel the crack mix touches. */
+int fb_effective_damage(int record_damage) {
+    damage_hooks_init();
+    if (T_force_crack >= 0) return T_force_crack;
+    return record_damage;
+}
+
 /* The texture slot and damage of the cube being drawn RIGHT NOW.
  * tri_shaded is four call levels below draw_cube and threading two more
  * parameters through the face loop and the guard-band clip for them
@@ -326,8 +416,9 @@ static void T_atlas_sync(void) {
 }
 
 void fb_frag_flags(int crt_on, int corrupt_on) {
-    T_crt = crt_on ? 1 : 0;
-    T_corrupt = corrupt_on ? 1 : 0;
+    damage_hooks_init();
+    T_crt = (crt_on || T_force_crt) ? 1 : 0;
+    T_corrupt = (corrupt_on || T_force_corrupt) ? 1 : 0;
 }
 
 void fb_frag_view(int w, int h) { T_vw = w; T_vh = h; }
@@ -520,7 +611,15 @@ static uint8_t *O_flash;         /* transient overlay, cleared at present */
 static int      O_w, O_h;        /* the layer's size, the surface's */
 static int      O_have;
 static int      O_hud;           /* HUD primitives target O_ov (fb_hud_layer) */
-static int      O_flash_dirty;   /* O_flash was written since the last composite */
+static int      O_flash_dirty;    /* O_flash was written since the last composite */
+static int O_payload_dirty;      /* O_ov written by fb_overlay, not the HUD */
+/* A PERSISTENT payload layer was written at least once. Unlike the HUD
+ * (redrawn every frame), fb_overlay's layer survives frames that write
+ * no overlay, so it must be composited on EVERY present — not only the
+ * one after it was written. `O_payload_dirty` alone forgot that after
+ * the first composite (it reset its extents), which is why the layer
+ * vanished on the next frame. */
+static int O_payload_live;
 /* THE DIRTY EXTENT IS PER ROW, not one box for the layer. The HUD is a
  * top strip plus a radar and a gun at the bottom, so its bounding BOX is
  * almost the whole screen and a box-only composite would read back the
@@ -547,6 +646,8 @@ static void ov_alloc(int w, int h) {
     O_h = h;
     O_have = (O_ov && O_flash && O_rx0 && O_rx1);
     O_flash_dirty = 0;
+    O_payload_dirty = 0;
+    O_payload_live = 0;
     if (O_have) {
         for (y = 0; y < h; y++) { O_rx0[y] = w; O_rx1[y] = -1; }
     }
@@ -706,8 +807,6 @@ static void ov_erase_rect(uint8_t *layer, double cx, double cy,
     for (y = miny; y <= maxy; y++)
         for (x = minx; x <= maxx; x++)
             layer[((size_t)y * S_w + x) * 4 + 3] = 0;
-    fprintf(stderr, "DBG ERASED minx=%d maxx=%d miny=%d maxy=%d; now at (160,60) a=%d r=%d\n",
-            minx,maxx,miny,maxy, layer[((size_t)60*S_w+160)*4+3], layer[((size_t)60*S_w+160)*4]);
 }
 
 /* Blit a TEXTURE into the layer, unrotated (the I record). The game's
@@ -767,9 +866,6 @@ static void ov_image(uint8_t *layer, double cx, double cy,
     }
 }
 
-/* the overlay layer, composited over the RAM surface at present */
-static int O_payload_dirty;      /* O_ov written by fb_overlay, not the HUD */
-
 /* the window alias's lifetime (defined beside fb_hud_layer, used by the
  * clear/collect paths above it): wait for the server, then re-read the
  * buffer, because a present can replace it */
@@ -786,9 +882,14 @@ static void ov_composite(void) {
      * the surface. The payload API (fb_overlay) does not track extents,
      * so once it has been used the whole layer is scanned instead —
      * correctness first, and nothing in this game takes that path. */
+    /* A persistent payload does not track extents (fb_overlay writes
+     * whole rows), so once it has been used the whole layer is scanned
+     * every present — correctness before the HUD's dirty-row saving. */
+    {
+    int full = O_payload_dirty || O_payload_live;
     for (y = 0; y < S_h; y++) {
-        int xlo = O_payload_dirty ? 0 : O_rx0[y];
-        int xhi = O_payload_dirty ? S_w - 1 : O_rx1[y];
+        int xlo = full ? 0 : O_rx0[y];
+        int xhi = full ? S_w - 1 : O_rx1[y];
         size_t row = (size_t)y * (size_t)S_w;
         for (x = xlo; x <= xhi; x++) {
             int a;
@@ -809,6 +910,7 @@ static void ov_composite(void) {
         }
         O_rx0[y] = S_w;
         O_rx1[y] = -1;
+    }
     }
     O_payload_dirty = 0;
     /* the flash layer goes over the persistent one and is GONE after
@@ -855,7 +957,8 @@ static void ov_apply(int which, const char *payload) {
     if (!O_have) return;
     layer = which ? O_flash : O_ov;
     if (!layer) return;
-    if (which) O_flash_dirty = 1; else O_payload_dirty = 1;
+    if (which) O_flash_dirty = 1;
+    else { O_payload_dirty = 1; O_payload_live = 1; }
     for (;;) {
         double v[10];
         int n = 0;
@@ -926,7 +1029,6 @@ static void ov_apply(int which, const char *payload) {
             ov_corners(v[0], v[1], v[2], v[3], v[4], corners);
             ov_fill(layer, corners, r, g, b, a);
         } else if (kind == 'E' && n >= 4) {
-            fprintf(stderr, "DBG E which=%d layer=%p O_ov=%p S_w=%d\n", which, (void*)layer, (void*)O_ov, S_w);
             ov_erase_rect(layer, v[0], v[1], v[2], v[3]);
         } else if (kind == 'I' && n >= 5) {
             ov_image(layer, v[0], v[1], v[2], v[3], (int)v[4]);
@@ -1308,9 +1410,37 @@ void fb_store_px(int x, int y, uint32_t argb) {
  * alone; a long one is truncated at the surface. The frame is PRESENTED
  * here: a real fb0 scans out continuously, this device only blits on
  * present. */
+/* The world-xz tiling predicate. One definition, used by draw_cube, and
+ * named the same in the blocks vertex stage and the bash painter (see
+ * FB_WIDE_X in fbdev.h and tools/fb_wide_pin.sh). A box exactly AT the
+ * threshold is narrow: the rule is `>`, not `>=`, and that edge is the one
+ * a copy is most likely to get wrong. */
+int fb_wide_box(double sx_milli) { return sx_milli > FB_WIDE_X; }
+
 static void frame_bytes(const unsigned char *p, size_t n) {
     size_t i, px;
     if (!S_px || S_w <= 0 || S_h <= 0 || !p) return;
+    /* WHOEVER WROTE LAST OWNS THE SURFACE. A world payload submitted
+     * asynchronously lands its frame by writing EVERY pixel at collect
+     * time, so a frame written here while one is still pending would be
+     * erased at the present below (fb_present collects before it blits).
+     * Land the pending frame FIRST: the bytes just written are the newest
+     * statement about the surface, so they must be the ones presented.
+     * fb_world_landed() then retires the pending clear: a deferred
+     * fb_clear_black would otherwise blacken exactly these pixels in
+     * fb_present.
+     *
+     * TWO SHAPES OF "OUTSTANDING", BOTH RETIRED HERE. A submitted world
+     * frame is pending and fb_world_collect() lands it; a `fb_blocks` site
+     * that the compiler wrapped as a GPU site is RECORDED into the open
+     * frame and only submitted by the flush before a present, so in that
+     * window there is nothing pending to collect and the draws would survive
+     * into the NEXT frame's flush — landing over a surface they do not own.
+     * _sh_gpu_flush() closes that shape too (submit + land, or nothing when
+     * no frame is open). Either way the written frame is painted after it,
+     * so the same rule holds: the frame just written is what is on screen. */
+    _sh_gpu_flush();
+    fb_world_collect();
     px = (size_t)S_w * (size_t)S_h;
     if (n / 4 < px) px = n / 4;
     for (i = 0; i < px; i++) {
@@ -1320,6 +1450,7 @@ static void frame_bytes(const unsigned char *p, size_t n) {
         put_px((int)(i % (size_t)S_w), (int)(i / (size_t)S_w),
                argb & 0x00FFFFFFu);
     }
+    fb_world_landed();
     fb_present();
 }
 
@@ -1342,18 +1473,22 @@ static unsigned frame_digit(char c) {
  * entry does too — a bash string cannot hold a NUL, so escapes are the
  * only way to carry an arbitrary frame. Grammar as printf %b: \0NNN (up
  * to three octal digits), \xHH (one or two hex), the C escapes, \c stops
- * the output, and an unknown escape is the character itself. */
-void fb_frame_b(const char *escaped) {
+ * the output. AN UNKNOWN ESCAPE KEEPS ITS BACKSLASH: `printf '%b' '\q'`
+ * writes two bytes (5c 71), so a decoder that dropped it would emit a
+ * frame the shell never writes — the differential case list in
+ * tools/fbdev-frame-cases.txt pins every one of them against real bash.
+ *
+ * Decoding is a separate function because the DEVICE WRITE is not the
+ * thing to test: no surface, no present, just the grammar.
+ */
+size_t fb_frame_decode(const char *escaped, unsigned char *out, size_t cap) {
     size_t n, i, o;
-    unsigned char *buf;
-    if (!escaped) return;
+    if (!escaped || !out) return 0;
     n = strlen(escaped);
-    buf = malloc(n + 1);
-    if (!buf) return;
     o = 0;
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < n && o < cap; i++) {
         unsigned char c = (unsigned char)escaped[i];
-        if (c != '\\' || i + 1 >= n) { buf[o++] = c; continue; }
+        if (c != '\\' || i + 1 >= n) { out[o++] = c; continue; }
         c = (unsigned char)escaped[++i];
         if (c == '0' || frame_octal((char)c)) {
             unsigned v = 0;
@@ -1363,35 +1498,115 @@ void fb_frame_b(const char *escaped) {
                 v = (v << 3) | (unsigned)(escaped[++i] - '0');
                 k++;
             }
-            buf[o++] = (unsigned char)v;
+            out[o++] = (unsigned char)v;
             continue;
         }
-        if (c == 'x' && i + 1 < n && frame_xdigit(escaped[i + 1])) {
-            unsigned v = frame_digit(escaped[++i]), k = 1;
-            if (i + 1 < n && frame_xdigit(escaped[i + 1]) && k < 2) {
+        if (c == 'x') {
+            unsigned v = 0; int k = 0;
+            while (k < 2 && i + 1 < n && frame_xdigit(escaped[i + 1])) {
                 v = (v << 4) | frame_digit(escaped[++i]);
+                k++;
             }
-            buf[o++] = (unsigned char)v;
+            if (k) { out[o++] = (unsigned char)v; continue; }
+            /* `\x` with no hex digit: bash keeps both bytes. */
+            if (o + 2 > cap) break;
+            out[o++] = '\\';
+            out[o++] = 'x';
             continue;
         }
         switch (c) {
-        case 'a': buf[o++] = 7;  break;
-        case 'b': buf[o++] = 8;  break;
-        case 'e': buf[o++] = 27; break;
-        case 'f': buf[o++] = 12; break;
-        case 'n': buf[o++] = 10; break;
-        case 'r': buf[o++] = 13; break;
-        case 't': buf[o++] = 9;  break;
-        case 'v': buf[o++] = 11; break;
-        case '\\': buf[o++] = '\\'; break;
-        case '"': buf[o++] = '"'; break;
-        case '\'': buf[o++] = '\''; break;
+        case 'a': out[o++] = 7;  break;
+        case 'b': out[o++] = 8;  break;
+        case 'e': out[o++] = 27; break;
+        case 'f': out[o++] = 12; break;
+        case 'n': out[o++] = 10; break;
+        case 'r': out[o++] = 13; break;
+        case 't': out[o++] = 9;  break;
+        case 'v': out[o++] = 11; break;
+        case '\\': out[o++] = '\\'; break;
         case 'c': i = n; break;   /* \c: stop, as printf %b does */
-        default:  buf[o++] = c;   break;
+        default:
+            /* bash keeps the backslash for an unknown escape. */
+            if (o + 2 > cap) { i = n; break; }
+            out[o++] = '\\';
+            out[o++] = c;
+            break;
         }
     }
+    return o;
+}
+
+void fb_frame_b(const char *escaped) {
+    size_t n, o;
+    unsigned char *buf;
+    if (!escaped) return;
+    n = strlen(escaped);
+    buf = malloc(n + 2);
+    if (!buf) return;
+    o = fb_frame_decode(escaped, buf, n + 1);
     frame_bytes(buf, o);
     free(buf);
+}
+
+/* ── the read side of the same node ────────────────────────────────
+ *
+ * Writing the node paints; reading it answers what the node IS and what
+ * is on it. A linear framebuffer answers the geometry by ioctl and the
+ * pixels by read, and a shell has neither, so the two read shapes of a
+ * redirection carry them:
+ *
+ *   cat /dev/fb0 > shot.bin     the pixels, raw, in the write layout
+ *   geom=$(cat /dev/fb0)        "W H BPP" — a variable cannot hold the
+ *                               bytes (a shell string stops at a NUL), so
+ *                               the capture form is the geometry query.
+ *
+ * fb_capture is the raw read: W*H*4 bytes, B,G,R,X per pixel, exactly the
+ * inverse of the write channel, so capture-then-write round-trips. A
+ * path of "/dev/stdout" is what the bare `cat /dev/fb0` lowers to.
+ * fb_geom is the geometry line, stable until the next call (the lifetime
+ * a capture helper's buffer has).
+ */
+int fb_capture(const char *path) {
+    FILE *f;
+    size_t i, n;
+    if (!S_px || S_w <= 0 || S_h <= 0 || !path) {
+        fprintf(stderr, "fb_capture: no framebuffer is open; refusing a capture\n");
+        return -1;
+    }
+    f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "fb_capture: cannot open %s for writing\n", path);
+        return -1;
+    }
+    n = (size_t)S_w * (size_t)S_h;
+    for (i = 0; i < n; i++) {
+        uint32_t p = S_px[i];
+        unsigned char q[4];
+        q[0] = (unsigned char)( p        & 0xFF);
+        q[1] = (unsigned char)((p >>  8) & 0xFF);
+        q[2] = (unsigned char)((p >> 16) & 0xFF);
+        q[3] = (unsigned char)((p >> 24) & 0xFF);
+        if (fwrite(q, 1, 4, f) != 4) {
+            fprintf(stderr, "fb_capture: short write to %s\n", path);
+            fclose(f);
+            return -1;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+const char *fb_geom(void) {
+    static char buf[96];
+    /* NO SURFACE IS NOT A ZERO-SIZED SURFACE. "0 0 32" is a plausible
+     * geometry line (a program can divide by it), so a query before the
+     * node is open refuses with a sentinel and a diagnostic instead. */
+    if (!S_px || S_w <= 0 || S_h <= 0) {
+        fprintf(stderr, "fb_geom: no framebuffer is open; refusing a geometry query\n");
+        return "-1 -1 0";
+    }
+    snprintf(buf, sizeof buf, "%d %d 32", S_w, S_h);
+    return buf;
 }
 
 /* ── triangle rasterizer ──────────────────────────────────────────── */
@@ -1622,6 +1837,7 @@ static void draw_cube(double ox, double oy, double oz,
                       int texidx, int damage) {
     int i;
     uint32_t rgb;
+    damage = fb_effective_damage(damage);   /* SH2_FB_DAMAGE=crack=N */
     int cr = (int)(r * 255.0 + 0.5);
     int cg = (int)(g * 255.0 + 0.5);
     int cb = (int)(b * 255.0 + 0.5);
@@ -1704,7 +1920,7 @@ static void draw_cube(double ox, double oy, double oz,
              * the 0..1 cube UV across the whole face. Same rule as the bash
              * painter's rbc_wide / rb_wuv path: world-xz in world units, so
              * frag_sample's fract() gives one repeat per unit. */
-            int wide_uv = (sx > 1100.0);
+            int wide_uv = fb_wide_box(sx);
 
             /* NEAR-PLANE CLIP, in view space and then in screen space.
              *
@@ -2628,6 +2844,13 @@ int fb_present(void) {
              * overlay blend over 720p, `blit` is the window transfer. */
             int prof = getenv("FB_PROF") != NULL;
             double p0 = prof ? prof_now_us() : 0.0, p1 = 0.0, p2 = 0.0;
+            damage_hooks_init();
+            if (T_force_flash) {
+                /* SH2_FB_DAMAGE=flash: one fixed rect per present, so the
+                 * flash composite is exercised at a known state instead
+                 * of only when the game happens to fire it. */
+                ov_apply(1, "8 8 64 48 255 255 255 64");
+            }
             ov_composite();
             if (prof) p1 = prof_now_us();
             fbwin_present(S_px, S_w, S_h);

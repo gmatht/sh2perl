@@ -11772,6 +11772,16 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
             true
         }
     });
+    // REFUSE > GUESS, AT COMPILE TIME. Every write to the device node that
+    // `fbdev-frame` could not lower to a frame is still in `prog.stmts`, and
+    // lowering it here would produce a `fopen("/dev/fb0")` that fails at run
+    // time on every box without a framebuffer — after the program has already
+    // painted the frames before it. An `#error` puts the refusal in front of
+    // whoever wrote the program, names the producer, and cannot be ignored by
+    // the build.
+    for w in crate::transforms::fbdev_frame::unlifted_writes(&prog.stmts) {
+        r.out.insert(0, format!("#error \"fbdev-frame: {}\"", w.replace('"', "'")));
+    }
     r.out.join("\n")
 }
 
@@ -14876,7 +14886,7 @@ impl Render {
             self.emit("  }");
             self.emit("  if ((size_t)(i + 1) > *len) *len = (size_t)(i + 1);");
             self.emit("}");
-            // fbdev-gpu-hexrun's value form: `unit` repeated `count` times
+            // fbdev-hexrun's value form: `unit` repeated `count` times
             // into `d` in ONE pass. The shell builder it replaces doubled a
             // 256-copy block and appended the remainder one pixel at a
             // time; this grows once and doubles a filled prefix, then
@@ -14884,7 +14894,7 @@ impl Render {
             // per-pixel realloc (the rasterizer's ~1GB/frame garbage).
             // `count <= 0` (and an empty unit) is the empty string, exactly
             // the builder's `[ "$n" -le 0 ] && return` arm.
-            self.emit("/* fbdev-gpu-hexrun: unit repeated count times */");
+            self.emit("/* fbdev-hexrun: unit repeated count times */");
             self.emit("static char *_sh_repeat_v(_sh_vbuf *d, const char *unit, long long count) {");
             self.emit("  const char *u = unit ? unit : \"\"; size_t ul = strlen(u);");
             self.emit("  if (count <= 0 || ul == 0) { _sh_vgrow(d, 1); d->p[0] = 0; return d->p; }");
@@ -20927,7 +20937,7 @@ fn param_copy_alias(
     fn ext_value_c(&mut self, node: &dyn crate::shir_nodes::ExtExpr) -> String {
         use crate::shir_nodes::{ArrayLen, CutAt, FieldGrab, FieldStrip, FieldStripEnd, RegCount, RepeatStr, Split, StrLen, WordCount};
         match node.tag() {
-            // ── fbdev-gpu-hexrun (transforms/fbdev_gpu_hexrun.rs) ────
+            // ── fbdev-hexrun (transforms/fbdev_hexrun.rs) ────
             // The rasterizer's run build (`unit` repeated `count` times)
             // as ONE fill into a fresh buffer. The pre-lift shape was the
             // shell builder's doubling loop: ~65 grow-and-append stores
@@ -26015,6 +26025,11 @@ fn param_copy_alias(
             // is the same write after the shell's `printf '%b'` decoding.
             "fb_frame" => Some(&['s']),
             "fb_frame_b" => Some(&['s']),
+            // the READ side of the same node: `cat /dev/fb0 > F` is the
+            // raw pixels in the write layout, `cat /dev/fb0` alone writes
+            // them to stdout. `fb_geom` is the capture form of the same
+            // read (see fb_capture_sig).
+            "fb_capture" => Some(&['s']),
             // the WORLD, drawn and flushed now (GPU when asked): the entry
             // a frame-at-a-time renderer uses so its HUD spans land after
             // the world instead of under the next flush.
@@ -26446,6 +26461,10 @@ fn param_copy_alias(
             // the keyboard: the one primitive a game captures per
             // frame. The argument is the key FILE (see above).
             "fb_input_line" => Some(("fb_input_line", 1)),
+            // the GEOMETRY of the node, as "W H BPP": what `geom=$(cat
+            // /dev/fb0)` asks, and the reason a program writing frames does
+            // not have to hardcode the size it is writing into.
+            "fb_geom" => Some(("fb_geom", 0)),
             // a key pressed in the fb0 WINDOW, captured the same way
             // and for the same reason: the game's own control code is
             // `k=$(...)` either way, and only the source of the byte
@@ -40706,7 +40725,7 @@ fn chop_operands(n: &dyn crate::shir_nodes::ExtExpr) -> Option<Vec<&IrExpr>> {
     } else if let Some(c) = n.as_any().downcast_ref::<CutAt>() {
         Some(vec![&c.text])
     } else if let Some(r) = n.as_any().downcast_ref::<crate::shir_nodes::RepeatStr>() {
-        // fbdev-gpu-hexrun's node: `unit` and its count are the operands of
+        // fbdev-hexrun's node: `unit` and its count are the operands of
         // the run build it replaced (`${unit}` repeated `${count}` times) —
         // no call surface beyond them, so the scans stay as permissive as
         // the pre-lift function call was.

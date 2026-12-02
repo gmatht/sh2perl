@@ -1,11 +1,11 @@
-/* fb_gpu.c — Phase 2 GPU raster+present scaffold (Vulkan swapchain, no-readback live).
+/* fb_gpu.c — the GPU draw path: offscreen render + readback, no WSI.
  *
- * This is a conservative, refuse>guess integration scaffold: it establishes the
- * mode/env contract, capability/fallback reporting, and the direct-swapchain
- * present/readback control flow. Full rb_face/rb_tri/rb_frag-parity graphics
- * pipeline, texture upload, and oracle-gated correctness require the Phase-0
- * oracle vectors and a WSI-capable Vulkan/display environment.
- */
+ * What this is: the generated C hands a draw payload to `_sh_gpu_blocks`, the
+ * Rust host (bash-o4/src/fb_gpu_ffi.rs, dlopen'd) rasterizes it offscreen, and
+ * the frame is read back into the device surface. There is no swapchain and no
+ * WSI anywhere in this file — presenting is fb_present's job, on the CPU side
+ * (fbwin), for GPU and CPU frames alike. That is what keeps a headless box a
+ * first-class case. */
 #define _GNU_SOURCE
 #include "fb_gpu.h"
 #include "fbdev.h"
@@ -19,7 +19,7 @@
 #include <math.h>
 
 static int   G_inited = 0;
-static int   G_active = 0;      /* live swapchain path ready */
+static int   G_active = 0;      /* host open + offscreen render ready */
 static int   G_cpu_only = 0;
 static int   G_gpu_disabled = 0;
 static int   G_prove_compare = 0;
@@ -61,8 +61,11 @@ static int   G_w = 0, G_h = 0;
 /* Uniform shadow (uploaded per-frame/scene). */
 static int   U_crt = 0, U_corrupt = 0, U_vw = 0, U_vh = 0;
 
-/* Phase 4 counters / profiling (file-logged, gspan/fd/star, rb_frag/present counts) */
-static unsigned long long C_present = 0, C_readback = 0, C_compare = 0, C_fallback = 0;
+/* Counters / profiling (file-logged, gspan/fd/star, rb_frag counts). There is
+ * deliberately no `present`/`compare` counter: fb_gpu never presents (the
+ * read-back lands in the device surface and fb_present in fbdev.c shows it),
+ * and comparison happens inline in the flush, counted as C_mismatch. */
+static unsigned long long C_readback = 0, C_fallback = 0;
 static unsigned long long C_stages = 0;
 static unsigned long long C_draw = 0, C_dispatch = 0, C_mismatch = 0;
 
@@ -356,7 +359,7 @@ int fb_gpu_try_init(int w, int h)
     {
         char buf[512];
         snprintf(buf, sizeof(buf),
-                 "vulkan loader present (default probe); ICD env VK_ICD_FILENAMES=%s VK_DRIVER_FILES=%s (Nvidia-special-cased preference: discrete Nvidia; try alternate ICD if init/swapchain fails; Lavapipe correctness-only)",
+                 "vulkan loader present (default probe); ICD env VK_ICD_FILENAMES=%s VK_DRIVER_FILES=%s (Nvidia-special-cased preference: discrete Nvidia; try alternate ICD if init/draw fails; Lavapipe correctness-only)",
                  icd ? icd : "(unset)", drv ? drv : "(unset)");
         gpu_log("diag", buf);
         log_step("init", buf);
@@ -398,78 +401,6 @@ int fb_gpu_blocks_ready(int w, int h) {
     return G_blocks_ok;
 }
 const char *fb_gpu_reason(void) { return G_reason; }
-
-int fb_gpu_present_frame(const uint32_t *argb, int w, int h) {
-    (void)argb; (void)w; (void)h;
-    if (!G_active) return 0;
-    C_present++;
-    if (gpu_profile_enabled()) gpu_log("profile", "present_frame live (no-readback) swapchain path attempted");
-    /* Live path contract: render to acquired swapchain image and present directly.
-     * No vkCmdCopy/map/readback on this path. (Pipeline dispatch TBD.) */
-    return 0;
-}
-
-int fb_gpu_readback(uint32_t *out_rgba, int w, int h) {
-    (void)out_rgba; (void)w; (void)h;
-    if (!G_active) return 0;
-    C_readback++;
-    if (gpu_profile_enabled()) gpu_log("profile", "readback on-demand (dump/compare only)");
-    /* On-demand offscreen/readback path for dump/compare only. */
-    return 0;
-}
-
-int fb_gpu_compare(const uint32_t *ref_rgba, int w, int h,
-                   int *mismatch_count, int *max_abs, double *mean_abs) {
-    uint32_t *tmp = NULL;
-    int mism = 0, mx = 0; double sum = 0.0; int n = w * h, i;
-    if (mismatch_count) *mismatch_count = 0;
-    if (max_abs) *max_abs = 0;
-    if (mean_abs) *mean_abs = 0.0;
-    if (!G_prove_compare) return 0;
-    if (!ref_rgba || w <= 0 || h <= 0) return 0;
-    log_step("compare", "probe_oracle_correct_reference_on_demand_readback_only");
-    tmp = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
-    if (!tmp) { C_fallback++; set_reason("compare malloc failed [step:compare_readback] -> CPU restore"); return 0; }
-    if (!fb_gpu_readback(tmp, w, h)) { free(tmp); C_fallback++; set_reason("compare readback unavailable [step:compare_readback] -> CPU restore"); return 0; }
-    C_compare++;
-    for (i = 0; i < n; i++) {
-        uint32_t a = ref_rgba[i], b = tmp[i];
-        int dr = (int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF);
-        int dg = (int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF);
-        int db = (int)(a & 0xFF) - (int)(b & 0xFF);
-        int ad = (dr < 0 ? -dr : dr) + (dg < 0 ? -dg : dg) + (db < 0 ? -db : db);
-        if (ad != 0) {
-            mism++;
-            if (ad > mx) mx = ad;
-            sum += (double)ad;
-        }
-    }
-    free(tmp);
-    if (mismatch_count) *mismatch_count = mism;
-    if (max_abs) *max_abs = mx;
-    if (mean_abs) *mean_abs = mism ? (sum / (double)mism) : 0.0;
-    if (mism != 0) {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "mismatch mism=%d max_abs=%d -> restore CPU (oracle-correct reference)", mism, mx);
-        log_step("compare", buf);
-        C_fallback++;
-        G_active = 0; /* restore CPU on mismatch */
-        set_reason("SH2_FB_GPU_PROVE=compare mismatch vs oracle-correct reference [step:compare] -> CPU restore");
-        return 0;
-    }
-    log_step("compare", "oracle_equivalent_within_tolerance");
-    return 1;
-}
-
-int fb_gpu_upload_textures(const void *r, const void *g, const void *b,
-                           const void *a, const int *off, const int *sz,
-                           int slot_count, int total_texels) {
-    (void)r; (void)g; (void)b; (void)a; (void)off; (void)sz;
-    (void)slot_count; (void)total_texels;
-    if (!G_active) return 0;
-    /* Upload RBTEX_R/G/B/A (+OFF/SZ/RGBA, slot 9 crack) to GPU texture/atlas. */
-    return 0;
-}
 
 static unsigned char *G_atlas_pending = NULL;
 static int G_atlas_n = 0, G_atlas_size = 0, G_atlas_dirty = 0;
@@ -528,9 +459,8 @@ int fb_gpu_set_uniforms(int crt_on, int corrupt_on, int view_w, int view_h) {
 
 void fb_gpu_log_counters(void) {
     char buf[256];
-    snprintf(buf, sizeof(buf), "counters present=%llu readback=%llu compare=%llu fallback=%llu (gspan/fd_*/rb_* detail: requires prog.c instrumentation)",
-             (unsigned long long)C_present, (unsigned long long)C_readback,
-             (unsigned long long)C_compare, (unsigned long long)C_fallback);
+    snprintf(buf, sizeof(buf), "counters readback=%llu fallback=%llu (gspan/fd_*/rb_* detail: requires prog.c instrumentation)",
+             (unsigned long long)C_readback, (unsigned long long)C_fallback);
     gpu_log("counters", buf);
 }
 
@@ -680,8 +610,124 @@ void fb_gpu_resize(int w, int h) {
     if (G_atlas_pending) G_atlas_dirty = 1;   /* the new device needs its atlas */
 }
 
+/* THE DEVICE'S COPY OF THE DAMAGE STATE.
+ *
+ * `fb_effective_damage` is the single rule for "what level is this record
+ * drawn at" — the painter asks it per record. The device has no C variable
+ * to ask: it parses text. So the payload handed to the host (and the copy
+ * kept for the compare replay) gets the level written into its damage field
+ * here, and the two renderers of ONE payload cannot disagree about it again.
+ *
+ * Only field 11 of an 11-field record changes; separators, field order,
+ * line breaks and short records stay byte-identical, so what the host
+ * parses is still the program's frame and not a rebuilt one. Returns NULL
+ * when no record needed changing (nothing to free, nothing to swap). */
+static char *gpu_damage_payload(const char *payload, int level) {
+    char lvl[16];
+    int lvl_n = snprintf(lvl, sizeof lvl, "%d", level);
+    size_t n = strlen(payload), o = 0, i = 0, lines = 1, k;
+    int changed = 0;
+    char *out;
+    if (lvl_n <= 0) return NULL;
+    /* One record per line and each record grows by at most the level's own
+     * digits, so the count of line breaks is the exact extra room needed
+     * (not a guess that would overflow on a payload of short records). */
+    for (k = 0; k < n; k++) if (payload[k] == '\n') lines++;
+    out = (char *)malloc(n + (size_t)lvl_n * lines + 4);
+    if (!out) return NULL;
+    while (i < n) {
+        size_t eol = i, fs[11], fl[11];
+        int nf = 0;
+        while (eol < n && payload[eol] != '\n') eol++;
+        {
+            size_t j = i;
+            while (j < eol && nf < 11) {
+                while (j < eol && (payload[j] == ' ' || payload[j] == '\t')) j++;
+                if (j >= eol) break;
+                fs[nf] = j;
+                while (j < eol && payload[j] != ' ' && payload[j] != '\t') j++;
+                fl[nf] = j - fs[nf];
+                nf++;
+            }
+        }
+        if (nf == 11) {
+            size_t tail = eol - (fs[10] + fl[10]);
+            memcpy(out + o, payload + i, fs[10] - i);
+            o += fs[10] - i;
+            memcpy(out + o, lvl, (size_t)lvl_n);
+            o += (size_t)lvl_n;
+            memcpy(out + o, payload + fs[10] + fl[10], tail);
+            o += tail;
+            changed = 1;
+        } else {
+            memcpy(out + o, payload + i, eol - i);
+            o += eol - i;
+        }
+        if (eol < n) out[o++] = '\n';
+        i = (eol < n) ? eol + 1 : n;
+    }
+    out[o] = '\0';
+    if (!changed) { free(out); return NULL; }
+    return out;
+}
+
+/* Self-test for the payload munging above: a line with tabs, a short record,
+ * or trailing spaces must come through byte-identical apart from the damage
+ * field. Returns 0 when every case holds, 1 otherwise. */
+int fb_gpu_damage_payload_selftest(void) {
+    int ok = 1;
+    /* tab-separated 11-field record: only field 11 changes */
+    {
+        const char *in = "a\tb\tc\td\te\tf\tg\th\ti\tj\t0\n";
+        const char *want = "a\tb\tc\td\te\tf\tg\th\ti\tj\t7\n";
+        char *out = gpu_damage_payload(in, 7);
+        if (!out || strcmp(out, want) != 0) { ok = 0; fprintf(stderr, "gpu_damage_payload: tab case failed\n"); }
+        free(out);
+    }
+    /* short record: untouched, helper returns NULL */
+    {
+        const char *in = "a b c d e\n";
+        char *out = gpu_damage_payload(in, 7);
+        if (out != NULL) { ok = 0; fprintf(stderr, "gpu_damage_payload: short record was rewritten\n"); free(out); }
+    }
+    /* trailing spaces after the damage field: preserved */
+    {
+        const char *in = "a b c d e f g h i j 0   \n";
+        const char *want = "a b c d e f g h i j 7   \n";
+        char *out = gpu_damage_payload(in, 7);
+        if (!out || strcmp(out, want) != 0) { ok = 0; fprintf(stderr, "gpu_damage_payload: trailing-space case failed\n"); }
+        free(out);
+    }
+    /* mixed: 11-field, short, 11-field with tabs; short line byte-identical */
+    {
+        const char *in = "a b c d e f g h i j 0\nshort line here\nx\ty\tz\tu\tv\tw\tx\ty\tz\tu\t40\n";
+        const char *want = "a b c d e f g h i j 7\nshort line here\nx\ty\tz\tu\tv\tw\tx\ty\tz\tu\t7\n";
+        char *out = gpu_damage_payload(in, 7);
+        if (!out || strcmp(out, want) != 0) { ok = 0; fprintf(stderr, "gpu_damage_payload: mixed case failed\n"); }
+        free(out);
+    }
+    /* growth: 0 -> 255 must not overflow the buffer */
+    {
+        const char *in = "a b c d e f g h i j 0\n";
+        const char *want = "a b c d e f g h i j 255\n";
+        char *out = gpu_damage_payload(in, 255);
+        if (!out || strcmp(out, want) != 0) { ok = 0; fprintf(stderr, "gpu_damage_payload: growth case failed\n"); }
+        free(out);
+    }
+    /* no trailing newline: handled */
+    {
+        const char *in = "a b c d e f g h i j 0";
+        char *out = gpu_damage_payload(in, 9);
+        const char *exp = "a b c d e f g h i j 9";
+        if (!out || strcmp(out, exp) != 0) { ok = 0; fprintf(stderr, "gpu_damage_payload: no-newline case failed\n"); }
+        free(out);
+    }
+    return ok ? 0 : 1;
+}
+
 int _sh_gpu_blocks(const char *payload) {
     int rc = 0;
+    static char *G_forced = NULL;
     if (!G_inited) fb_gpu_try_init(fb_w(), fb_h());
     if (!G_active || !payload) {
         /* The refusal already has a reason (init sets exactly one); this
@@ -699,6 +745,19 @@ int _sh_gpu_blocks(const char *payload) {
         G_atlas_dirty = 0;
         fb_gpu_upload_atlas(G_atlas_pending, G_atlas_n, G_atlas_size);
         if (!G_active) { C_refusals++; return 0; }
+    }
+    {
+        /* fb_effective_damage's answer, written once into the text both the
+         * host and the compare replay read (see gpu_damage_payload). */
+        int crt_h = 0, cor_h = 0, crack_h = -1, flash_h = 0;
+        fb_damage_state(&crt_h, &cor_h, &crack_h, &flash_h);
+        if (crack_h >= 0) {
+            int level = fb_effective_damage(crack_h);   /* the one rule */
+            char *fixed = gpu_damage_payload(payload, level);
+            free(G_forced);
+            G_forced = fixed;
+            if (fixed) payload = fixed;
+        }
     }
     if (G_qn < GPU_QUEUE_MAX) {
         G_queue[G_qn] = strdup(payload);
@@ -911,7 +970,7 @@ int _sh_gpu_stages(const unsigned char *vspv, unsigned long vlen,
     return 1;
 }
 
-/* ── P4: the emitted present/readback point ─────────────────────────
+/* ── P4: the emitted flush/read-back point ──────────────────────────
  *
  * Emitted as a comma expression before `fb_present()` and `fb_dump_ppm`,
  * so a frame is reconciled before ANYTHING can observe it.

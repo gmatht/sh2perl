@@ -11,6 +11,11 @@
 set -e
 cd "$(dirname "$0")"
 
+# A test run must never open a window on the machine it runs on. FBWIN=off
+# is what every other headless check uses; the frame-write cases call the
+# real present path, so this suite needs it rather than merely assuming it.
+export FBWIN=off
+
 rc=0
 
 # FACE_N (the back-face-cull normals) is a second statement about the
@@ -20,16 +25,27 @@ rc=0
 # check that says so directly, and it runs before either.
 if ! python3 tools/fbdev-faces.py fbdev.c; then rc=1; fi
 
+# The frame channel's escape grammar is bash's, and bash is the only
+# acceptable oracle for it: this diffs fb_frame_decode against real
+# `printf '%b'` over one shared case list. It runs before the C builds
+# because it is the cheapest statement about the channel.
+if ! tools/fbdev-frame-diff.sh; then rc=1; fi
+
 for CC in cc tcc; do
     echo "== $CC =="
     rm -f /tmp/fbdev-test-$CC
     # shellcheck disable=SC2086
     # fbwin.c is on the line because fbdev.c now CALLS it: fb_present
     # blits to the window and fb_window_* asks about it, so the fb0
-    # rasterizer suite links the window half too. The suite still runs
-    # with FBWIN=0, so no window is opened here — the window's own
-    # tests are in fbwin-test.sh, which needs a DISPLAY.
-    $CC -Wall -O2 fbdev.c fbwin.c fbdev-test.c -lm -o /tmp/fbdev-test-$CC
+    # rasterizer suite links the window half too. FBWIN=off (exported
+    # above) means no window is opened here — the window's own tests are
+    # in fbwin-test.sh, which needs a DISPLAY.
+    # fb_gpu.c is on the line because fbdev.c CALLS it: a payload is
+    # routed, the host is resized and the atlas staged from here. Without
+    # SH2_FB_GPU every one of those is a no-op, so the CPU assertions
+    # below still test the CPU device.
+    $CC -Wall -O2 fbdev.c fbwin.c fb_gpu.c fbdev-test.c \
+        -lm -ldl -o /tmp/fbdev-test-$CC
     rm -rf /tmp/fbsil && mkdir -p /tmp/fbsil
     /tmp/fbdev-test-$CC || rc=1
     if [ -f /tmp/fbsil/cases.txt ]; then

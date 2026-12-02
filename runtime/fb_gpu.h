@@ -1,4 +1,4 @@
-/* fb_gpu.h — the GPU draw/present path, and the emitted `_sh_gpu_*` split.
+/* fb_gpu.h — the GPU draw path, and the emitted `_sh_gpu_*` split.
  *
  * What this is now: the generated C calls `_sh_gpu_blocks` at an accepted
  * draw site and `_sh_gpu_flush` before anything observes a frame. The
@@ -13,6 +13,21 @@
  * - The parity gate (default) compares the read-back frame with the CPU
  *   frame for the same payloads and keeps the CPU frame on a mismatch;
  *   SH2_FB_GPU_PROVE=raw opts into the GPU-authoritative frame.
+ * - WHO OWNS THE SURFACE: A WRITTEN FRAME WINS. A frame written to /dev/fb0
+ *   (fb_frame / fb_frame_b, including a lifted `printf '%b' > /dev/fb0`)
+ *   while world draws are recorded in the open frame, or while a submitted
+ *   world frame is still pending, makes the device FLUSH AND COLLECT that
+ *   world first, then paint the written bytes, then present. The write is the
+ *   newest statement about the surface, so it is the one shown, and the
+ *   collected draws land underneath it instead of over it. The alternative
+ *   (let the present-time read-back land the world) erased the written frame
+ *   silently, or replayed the world over it after the parity gate rejected
+ *   the contaminated reference; both left the world owning a surface the
+ *   program had just overwritten. Implementation: fbdev.c `frame_bytes`
+ *   (`_sh_gpu_flush()` + `fb_world_collect()` before painting). Pinned by the
+ *   fb0 corpus cases 11-frame-beats-world (submitted world) and
+ *   12-frame-beats-recorded (recorded, not yet submitted), both under
+ *   SH2_FB_GPU=1.
  * - Honors VK_ICD_FILENAMES/VK_DRIVER_FILES; lavapipe correctness-only.
  */
 #ifndef FB_GPU_H
@@ -20,12 +35,14 @@
 
 #include <stdint.h>
 
-/* Probe/init the GPU path for a window-backed surface of w*h. Returns 1 if the
- * live GPU swapchain path is ready, 0 on refusal/unavailable (reason set). Never
- * guesses: any uncertainty => 0. Safe to call when no display/Vulkan exists. */
+/* Probe/init the GPU path for an offscreen surface of w*h. Returns 1 when the
+ * host is open and its offscreen render is ready, 0 on refusal/unavailable
+ * (reason set). Never guesses: any uncertainty => 0. Safe to call when no
+ * display/Vulkan exists. THERE IS NO SWAPCHAIN: the host renders offscreen and
+ * the frame is read back, so headless is the normal case. */
 int fb_gpu_try_init(int w, int h);
 
-/* 1 when the live GPU swapchain path is active and will present without readback. */
+/* 1 once the host is open and drawing offscreen frames for this process. */
 int fb_gpu_active(void);
 
 /* 1 once the host is open for a payload handed over through fb_blocks. This
@@ -41,28 +58,10 @@ int fb_gpu_replaying(void);
 /* Human-readable refusal/fallback reason (stable string), or "" if none. */
 const char *fb_gpu_reason(void);
 
-/* Render+present the current CPU-side frame/state via the GPU path when active.
- * On the live path this MUST NOT read back. Returns 1 on presented, 0 on not
- * handled/failed (caller falls back to CPU present path). */
-int fb_gpu_present_frame(const uint32_t *argb, int w, int h);
-
-/* On-demand readback for dump/compare only (never used on the live present path).
- * Copies the latest GPU frame into out_rgba (w*h uint32_t 0xAARRGGBB) or returns
- * 0 if unavailable. */
-int fb_gpu_readback(uint32_t *out_rgba, int w, int h);
-
-/* Compare-mode hook: when SH2_FB_GPU_PROVE=compare, compare GPU vs CPU/oracle
- * reference buffer (w*h). Returns 1 if equivalent within policy, 0 if mismatch or
- * compare unavailable. mismatch_count/max_abs/mean_abs set when non-NULL. */
-int fb_gpu_compare(const uint32_t *ref_rgba, int w, int h,
-                   int *mismatch_count, int *max_abs, double *mean_abs);
-
-/* Upload textures/uniforms for the rb_* raster parity path (Phase 2 scene/batch).
- * Pointers/lengths are caller-owned for the call; implementation copies as needed.
- * Returns 1 on accepted, 0 on refused (CPU fallback). */
-int fb_gpu_upload_textures(const void *r, const void *g, const void *b,
-                           const void *a, const int *off, const int *sz,
-                           int slot_count, int total_texels);
+/* Self-test for the damage-field rewrite in the GPU render path: a line with
+ * tabs, a short record, or trailing spaces must come through byte-identical
+ * apart from the damage field. Returns 0 when every case holds. */
+int fb_gpu_damage_payload_selftest(void);
 
 /* THE ATLAS THE BLOCKS STAGE SAMPLES. The GPU's fragment stage reads a
  * sampler2DArray whose LAYER is the cube record's texture slot, and that
@@ -81,7 +80,7 @@ int fb_gpu_upload_atlas(const void *rgba, int nlayers, int size);
 void fb_gpu_stage_atlas(const void *rgba, int nlayers, int size);
 int fb_gpu_set_uniforms(int crt_on, int corrupt_on, int view_w, int view_h);
 
-/* Log present/readback/compare/fallback counters to SH2_FB_GPU_LOG (file). */
+/* Log readback/fallback counters to SH2_FB_GPU_LOG (file). */
 void fb_gpu_log_counters(void);
 
 /* Shutdown/release GPU resources (idempotent). */

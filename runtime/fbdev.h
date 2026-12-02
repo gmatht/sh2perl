@@ -32,6 +32,33 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* THE WORLD-XZ TILING RULE — this line is its ONLY definition.
+ *
+ * A box is WIDE iff its x extent in MILLI world units is STRICTLY greater
+ * than FB_WIDE_X (at the threshold it is narrow). A wide box (a floor or
+ * ceiling plane) tiles its texture once per WORLD unit in x/z instead of
+ * stretching the 0..1 cube UV across the whole face; `frag_sample`'s fract()
+ * then gives one repeat per unit. A narrow block keeps the cube UV.
+ *
+ * The two other consumers DERIVE from this file; neither carries the number:
+ *   - the blocks VERTEX stage: bash-o4/src/fb_frag.rs parses `FB_WIDE_X` out
+ *     of this header (it is embedded at compile time) and emits the GLSL
+ *     constant from it — no numeric constant in Rust;
+ *   - the bash painter (src/sh/rb-raster.sh, and the copy inlined into
+ *     MIMEcroft_fb.sh): tools/gen_cube_tables.py generates `FB_WIDE_SX` and
+ *     the `rbc_is_wide` predicate from this header into
+ *     src/sh/cube_tables.sh, which the painter sources.
+ * The predicate used by draw_cube is fb_wide_box() below.
+ * Changing the rule = editing this line; tools/fb_wide_pin.sh fails the
+ * build if any consumer disagrees with it over a size matrix that brackets
+ * the boundary. */
+#define FB_WIDE_X 1100.0
+
+/* `sx` (milli world units) is a wide box — the predicate draw_cube uses, so
+ * the boundary can be asserted (tools/fbdev-test.c) instead of only being
+ * implied by which texels a texture happens to show. */
+int fb_wide_box(double sx_milli);
+
 /* Surface lifecycle. fb_open picks the backend:
  *   FB_BACKEND_AUTO (0) -> /dev/fb0 if present and mmap-able, else RAM
  *   FB_BACKEND_FB0  (1) -> /dev/fb0, fail loudly if absent
@@ -60,6 +87,23 @@ void fb_camera(double *x, double *y, double *z,
  * fb_frag_view. `0` for w/h means "the surface", which is what the CPU
  * stage uses when nobody has resized. */
 void fb_frag_state(int *crt_on, int *corrupt_on, int *view_w, int *view_h);
+
+/* DETERMINISTIC DAMAGE HOOKS — `SH2_FB_DAMAGE=crt,corrupt,crack=N,flash`
+ * pins the damage inputs that otherwise come from the program's own state
+ * (the game raises a block's crack level as it mines, fires the flash when
+ * it swings), so a GPU frame can be compared against a CPU frame at the
+ * SAME damage state instead of only at the base scene. `fb_damage_state`
+ * reports what was forced (a pointer may be NULL) and returns nonzero when
+ * any hook is active; the words are described where they are parsed, at
+ * `damage_hooks_init` in fbdev.c. */
+int fb_damage_state(int *crt_on, int *corrupt_on, int *crack_level, int *flash_on);
+
+/* The level a record must be DRAWN at after those hooks: the forced crack
+ * level when one is set, else the record's own. Every renderer of the same
+ * payload asks here — the painter per record (draw_cube) and the device by
+ * rewriting its copy of the payload (fb_gpu.c) — so the hook cannot reach
+ * one of them and miss the other. */
+int fb_effective_damage(int record_damage);
 
 /* The live surface, for a GPU readback's comparison against the frame
  * the CPU would have produced. Read-only; `w`/`h` may be NULL. */
@@ -93,9 +137,21 @@ void fb_store_px(int x, int y, uint32_t argb);
  * `fb_frame_b` is the same write after the `printf '%b'` the shell
  * would have performed: backslash escapes (\0NNN, \xHH, \n, …, \c)
  * are decoded first, which is the only way a bash string can carry the
- * bytes of a frame. */
+ * bytes of a frame. `fb_frame_decode` is that grammar on its own (no
+ * surface, no present), so the decoder can be diffed against real bash
+ * without asserting anything about pixels.
+ *
+ * THE READ SIDE of the same node, and the two shapes a redirection has:
+ *   cat /dev/fb0 > F      → fb_capture(F): raw pixels, the write layout
+ *   geom=$(cat /dev/fb0)  → fb_geom(): "W H BPP" (a variable cannot hold
+ *                           the bytes, so a capture asks what the node IS)
+ * fb_capture is the exact inverse of fb_frame, so a capture written back
+ * reproduces the frame. */
 void fb_frame(const char *bytes);
 void fb_frame_b(const char *escaped);
+size_t fb_frame_decode(const char *escaped, unsigned char *out, size_t cap);
+int fb_capture(const char *path);
+const char *fb_geom(void);
 
 /* Batched cubes: one "x y z sx sy sz r g b tx dam" record per line of
  * `payload`. Records are drawn in order (painter's algorithm).

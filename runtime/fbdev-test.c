@@ -13,10 +13,12 @@
  * Build: cc -Wall -Wextra -O2 fbdev.c fbdev-test.c -lm -o /tmp/fbdev-test
  */
 #include "fbdev.h"
+#include "fb_gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sys/stat.h>
 
 static int fails = 0, checks = 0;
 
@@ -141,8 +143,11 @@ static void t_shade_range(void) {
      * revision of this check demand a "smooth gradient" a flat-shaded
      * cube can never have, and what hid the painter-order bug (a cube
      * never showed more than 2 of its 4 faces from ANY position).
-     * Offset it in x AND y so the top and both sides are visible. */
-    fb_blocks("0.8 1.8 2.2 1 1 1 1 1 1 0 0\n");
+     * Offset it in x and DOWN in y so the top and both sides are
+     * visible: +y is up, so a cube ABOVE the eye (y=1.8 when the eye is
+     * at 1.0) shows its underside and never the top face. y=0.2 puts it
+     * below the eye, where the aShade-1.0 top face is on screen. */
+    fb_blocks("0.8 0.2 2.2 1 1 1 1 1 1 0 0\n");
     fb_dump_ppm("/tmp/fbt_shade.ppm");
     load("/tmp/fbt_shade.ppm");
     for (y = 0; y < PPMH; y++) for (x = 0; x < PPMW; x++) {
@@ -322,7 +327,11 @@ static void t_short_record(void) {
 
     fb_open(W, H);
     fb_clear(0xFF000000);
-    fb_set_camera(5, 0.5, 5, 180, 0);
+    /* The camera is BEHIND the cubes (z=0; yaw 180 looks toward +z).
+     * At z=5 the camera sat ON the first cube and the z=4/3 records were
+     * behind it, so even a parser that drew the good record drew it off
+     * screen. */
+    fb_set_camera(5, 0.5, 0, 180, 0);
 
     /* capture stderr so the check can see the complaint */
     fflush(stdout);
@@ -979,8 +988,255 @@ static void t_overlay(void) {
 
 }
 
+/* ── 6. THE FRAME-WRITE CONTRACT ─────────────────────────────────────
+ *
+ * `printf … > /dev/fb0` is the ONLY channel a program has when it
+ * computes its pixels itself, and until now nothing in either suite
+ * exercised the frame entries: the byte order, the short-write rule,
+ * the truncation rule, an empty payload, and the `%b` grammar were all
+ * unpinned. They are pinned here, pixel-exact, against the surface the
+ * device dumps.
+ *
+ * The grammar's ORACLE is not in this file. tools/fbdev-frame-diff.sh
+ * runs `printf '%b'` in real bash over tools/fbdev-frame-cases.txt and
+ * diffs its bytes against fb_frame_decode; a C test that re-derived
+ * bash's rules in C would agree with fbdev.c and prove nothing. What
+ * this file checks is the WIRING — that the decoded bytes reach the
+ * surface in the node's order, and that the short/long/empty rules hold.
+ */
+static void frame_bytes_le(unsigned char *out, const uint32_t *px, int n) {
+    int i;
+    for (i = 0; i < n; i++) {
+        out[i*4+0] = (unsigned char)( px[i]        & 0xFF);
+        out[i*4+1] = (unsigned char)((px[i] >>  8) & 0xFF);
+        out[i*4+2] = (unsigned char)((px[i] >> 16) & 0xFF);
+        out[i*4+3] = (unsigned char)((px[i] >> 24) & 0xFF);
+    }
+}
+
+static void t_frame_write(void) {
+    unsigned char wire[32];
+    uint32_t px[8];
+    int i, x, y, r, g, b;
+
+    /* the node's order: B, G, R, X on the wire for 0xAARRGGBB */
+    for (i = 0; i < 8; i++) px[i] = 0xFF000000u | ((uint32_t)(0x10 + i) << 16)
+                                             | ((uint32_t)(0x20 + i) << 8)
+                                             |  (uint32_t)(0x30 + i);
+    frame_bytes_le(wire, px, 8);
+    fb_open(4, 2);
+    fb_clear(0xFF010203u);
+    fb_frame((const char *)wire);
+    fb_dump_ppm("/tmp/fbt_frame1.ppm");
+    load("/tmp/fbt_frame1.ppm");
+    ckr(PPMW, 4, "frame: the surface keeps its width");
+    ckr(PPMH, 2, "frame: the surface keeps its height");
+    for (i = 0; i < 8; i++) {
+        at(i % 4, i / 4, &r, &g, &b);
+        ckr(r, (int)((px[i] >> 16) & 0xFF), "frame: red channel of a written pixel");
+        ckr(g, (int)((px[i] >>  8) & 0xFF), "frame: green channel of a written pixel");
+        ckr(b, (int)( px[i]        & 0xFF), "frame: blue channel of a written pixel");
+    }
+
+    /* A SHORT payload paints the top-left pixels and leaves the rest of
+     * the surface alone — a short write to a node, not a clear. */
+    fb_open(4, 2);
+    fb_clear(0xFF010203u);
+    fb_frame_b("\\x30\\x20\\x10\\xff\\x31\\x21\\x11\\xff\\x32\\x22\\x12\\xff");
+    fb_dump_ppm("/tmp/fbt_frame2.ppm");
+    load("/tmp/fbt_frame2.ppm");
+    for (i = 0; i < 3; i++) {
+        at(i, 0, &r, &g, &b);
+        ckr(r, 0x10 + i, "short frame: painted pixel red");
+        ckr(g, 0x20 + i, "short frame: painted pixel green");
+        ckr(b, 0x30 + i, "short frame: painted pixel blue");
+    }
+    at(3, 0, &r, &g, &b);
+    ck(r == 0x01 && g == 0x02 && b == 0x03,
+       "short frame: the pixels past the payload keep their old colour");
+    at(0, 1, &r, &g, &b);
+    ck(r == 0x01 && g == 0x02 && b == 0x03,
+       "short frame: the rows past the payload keep their old colour");
+
+    /* A LONG payload is truncated at the surface: the ninth pixel is not
+     * drawn and the eighth is the eighth, not the ninth. */
+    fb_clear(0xFF010203u);
+    {
+        /* Every byte non-zero: fb_frame takes a C string, and a NUL byte
+         * in the first pixel would truncate the write to nothing — which
+         * is the documented rule (see the NUL test below), not a trap for
+         * this case to fall into. */
+        unsigned char big[12*4];
+        uint32_t bigpx[12];
+        for (i = 0; i < 12; i++)
+            bigpx[i] = 0xFF000000u | ((uint32_t)(0x40 + i) << 16)
+                                    | ((uint32_t)(0x50 + i) << 8)
+                                    |  (uint32_t)(0x60 + i);
+        frame_bytes_le(big, bigpx, 12);
+        fb_frame((const char *)big);
+    }
+    fb_dump_ppm("/tmp/fbt_frame3.ppm");
+    load("/tmp/fbt_frame3.ppm");
+    at(3, 1, &r, &g, &b);
+    ckr(r, 0x40 + 7, "long frame: the last in-surface pixel is drawn");
+    at(0, 0, &r, &g, &b);
+    ckr(r, 0x40, "long frame: the first pixel is drawn");
+
+    /* A NUL byte ENDS the write: fb_frame is given a byte string and the
+     * shell's printf would have stopped there too. This is why the escape
+     * form exists, and it is a rule, not an accident. */
+    fb_open(2, 1);
+    fb_clear(0xFF010203u);
+    fb_frame("AB\0CD");
+    fb_dump_ppm("/tmp/fbt_frame3b.ppm");
+    load("/tmp/fbt_frame3b.ppm");
+    at(0, 0, &r, &g, &b);
+    ck(r == 0x01 && g == 0x02 && b == 0x03,
+       "NUL: a frame shorter than four bytes writes nothing");
+    /* …while the escape form carries the same zero AS DATA. */
+    fb_clear(0xFF010203u);
+    fb_frame_b("AB\\000C");
+    fb_dump_ppm("/tmp/fbt_frame3c.ppm");
+    load("/tmp/fbt_frame3c.ppm");
+    at(0, 0, &r, &g, &b);
+    ck(r == 0x00 && g == 'B' && b == 'A',
+       "NUL: an escaped NUL is a pixel byte, so the pixel is written");
+
+    /* AN EMPTY payload writes nothing at all: fwrite of zero bytes to a
+     * node is a no-op, so the surface must be untouched (and still
+     * present, which is a no-op too). */
+    fb_clear(0xFF010203u);
+    fb_frame("");
+    fb_frame_b("");
+    fb_dump_ppm("/tmp/fbt_frame4.ppm");
+    load("/tmp/fbt_frame4.ppm");
+    for (y = 0; y < PPMH; y++) for (x = 0; x < PPMW; x++) {
+        at(x, y, &r, &g, &b);
+        if (r != 0x01 || g != 0x02 || b != 0x03) {
+            ck(0, "empty frame: an empty payload must not paint");
+            return;
+        }
+    }
+    ck(1, "empty frame: an empty payload leaves every pixel alone");
+
+    /* `\c` stops the output where it appears. */
+    fb_open(4, 1);
+    fb_clear(0xFF010203u);
+    fb_frame_b("\\x30\\x20\\x10\\xff\\c\\x31\\x21\\x11\\xff");
+    fb_dump_ppm("/tmp/fbt_frame5.ppm");
+    load("/tmp/fbt_frame5.ppm");
+    at(0, 0, &r, &g, &b);
+    ck(r == 0x10 && g == 0x20 && b == 0x30, "\\c: the bytes before it are written");
+    at(1, 0, &r, &g, &b);
+    ck(r == 0x01 && g == 0x02 && b == 0x03, "\\c: the bytes after it are not");
+}
+
+/* THE WORLD-XZ TILING RULE'S SIZE MATRIX. The rule lives in three
+ * programs (fbdev.c, the blocks vertex stage, the bash painter) and it
+ * already cost a debugging session when one copy moved. What can be
+ * asserted HERE is the device's half of it, at the boundary: a box AT the
+ * threshold is narrow, the next milli-unit is wide, and 20-unit floor is
+ * wide. tools/fb_wide_pin.sh asserts the other two copies carry the same
+ * number — this is the matrix that makes the number mean something. */
+static void t_wide_box(void) {
+    static const double sizes[] = { 0.0, 1.0, 500.0, 1000.0, 1099.0, 1099.999,
+                                    FB_WIDE_X, FB_WIDE_X + 0.001, 1101.0, 2000.0, 20000.0 };
+    static const int want[]    = { 0,   0,   0,     0,      0,       0,
+                                    0,            1,            1,     1,      1 };
+    static const char *names[] = { "0", "1", "0.5 unit", "1 unit", "1.099", "1.099999",
+                                   "exactly FB_WIDE_X", "just over", "1.101", "2 units", "20 units" };
+    size_t i;
+    for (i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        int got = fb_wide_box(sizes[i]);
+        if (got != want[i]) {
+            printf("  FAIL wide box at %s: got %d want %d\n", names[i], got, want[i]);
+            checks++; fails++;
+            continue;
+        }
+        checks++;
+    }
+    ck(fb_wide_box(FB_WIDE_X) == 0, "a box exactly at the threshold keeps the cube UV (the rule is `>`, not `>=`)");
+    ck(fb_wide_box(FB_WIDE_X + 0.001) == 1, "one milli-unit over the threshold tiles by world xz");
+}
+
+/* THE DECODER'S OWN CONTRACT, without a surface: byte counts and the
+ * unknown-escape rule. fbdev-frame-diff.sh proves the grammar equals
+ * bash's; these pin the two properties that matter to a caller. */
+static void t_frame_decode(void) {
+    unsigned char out[64];
+    size_t n;
+    n = fb_frame_decode("\\x41\\x42", out, sizeof out);
+    ckr((int)n, 2, "decode: two hex escapes are two bytes");
+    ckr(out[0], 0x41, "decode: hex escape value");
+    ckr(out[1], 0x42, "decode: second hex escape value");
+    n = fb_frame_decode("\\q", out, sizeof out);
+    ckr((int)n, 2, "decode: an unknown escape keeps its backslash");
+    ckr(out[0], '\\', "decode: the kept backslash");
+    ckr(out[1], 'q', "decode: the escape character");
+    n = fb_frame_decode("\\x", out, sizeof out);
+    ckr((int)n, 2, "decode: \\x with no hex digit is two bytes");
+    ckr(out[0], '\\', "decode: \\x keeps the backslash");
+    n = fb_frame_decode("\\0101", out, sizeof out);
+    ckr((int)n, 1, "decode: an octal escape is one byte");
+    ckr(out[0], 0x41, "decode: octal 0101 is A");
+    n = fb_frame_decode("\\777", out, sizeof out);
+    ckr((int)n, 1, "decode: octal 777 is one byte");
+    ckr(out[0], 0xFF, "decode: octal is truncated to a byte, as bash does");
+    n = fb_frame_decode("AB\\cCD", out, sizeof out);
+    ckr((int)n, 2, "decode: \\c ends the output");
+    n = fb_frame_decode("\\x41", out, 1);
+    ckr((int)n, 1, "decode: the capacity is a hard bound");
+}
+
+/* THE DAMAGE-FIELD REWRITE IN THE GPU RENDER PATH: tabs, short records and
+ * trailing spaces must survive byte-identical apart from the damage field. */
+static void t_gpu_damage_payload(void) {
+    ck(fb_gpu_damage_payload_selftest() == 0,
+       "gpu_damage_payload preserves tabs, short records and trailing spaces");
+}
+
+/* THE READ SIDE OF THE NODE: geometry and the raw frame, through the same
+ * surface the writer paints. Before any open there is no surface, so the
+ * query must refuse with a non-geometry sentinel rather than invent a
+ * plausible "0 0 32". */
+static void t_read_side(void) {
+    static const char path[] = "/tmp/fbt_read_side.bin";
+    unsigned char wire[6 * 2 * 4], got[sizeof wire];
+    uint32_t frame[6 * 2];
+    struct stat st;
+    const uint32_t *px;
+    int w, h, i;
+    FILE *f;
+
+    ck(!strcmp(fb_geom(), "-1 -1 0"),
+       "read: geom before open refuses with a sentinel, not a zero size");
+
+    fb_open(6, 2);
+    ck(!strcmp(fb_geom(), "6 2 32"), "read: geom reports the node's own size");
+    for (i = 0; i < 6 * 2; i++)
+        frame[i] = 0xFF000000u | ((uint32_t)(0x10 + i) << 16)
+                                | ((uint32_t)(0x20 + i) << 8) | (uint32_t)(0x30 + i);
+    frame_bytes_le(wire, frame, 6 * 2);
+    fb_frame((const char *)wire);
+
+    remove(path);
+    ck(fb_capture(path) == 0, "read: capture writes the surface");
+    ck(stat(path, &st) == 0 && st.st_size == (off_t)sizeof wire,
+       "read: capture is W*H*4 bytes");
+    f = fopen(path, "rb");
+    ck(f != NULL && fread(got, 1, sizeof got, f) == sizeof got,
+       "read: capture reads back every byte");
+    if (f) fclose(f);
+    ck(!memcmp(got, wire, sizeof got), "read: capture is the write layout");
+    remove(path);
+
+    px = fb_surface(&w, &h);
+    ck(px && w == 6 && h == 2, "read: the surface view matches the open size");
+}
+
 int main(void) {
     printf("== fbdev tests ==\n");
+    t_read_side();
     t_clear();
     t_cube_colors();
     t_shade_range();
@@ -990,6 +1246,10 @@ int main(void) {
     t_short_record();
     t_frag();
     t_overlay();
+    t_frame_write();
+    t_frame_decode();
+    t_wide_box();
+    t_gpu_damage_payload();
     printf("== %d checks, %d failures ==\n", checks, fails);
     return fails ? 1 : 0;
 }

@@ -1,6 +1,6 @@
-(*  ShIR_TextOps_Device — the device boundary of the slice: the `GpuOp` node (a
-    shell write lifted to a GPU dispatch, docs/BASH-O4.md §4.2 stage ②) and the
-    `CgoCall` node (a call into a CGO-bound native library).
+(*  ShIR_TextOps_Device — the device boundary of the slice: the (now retired)
+    `GpuOp` node (a shell write lifted to a GPU dispatch, docs/BASH-O4.md §4.2
+    stage ②) and the `CgoCall` node (a call into a CGO-bound native library).
 
     Both nodes were recorded as unstated for a named missing model: device memory
     and dispatch for one, foreign-call marshalling for the other. The lesson of

@@ -7,7 +7,9 @@
 //! tree, and every one of them is a name set the naming rule allows:
 //!
 //! ```text
-//!   C1 draw submission   /dev/fb0/{blocks,overlay,overlay_flash,call}
+//!   C1 draw submission   the fb_blocks / fb_overlay / fb_overlay_flash calls
+//!                        (and `call` for present; there is no `/dev/fb0/<verb>`
+//!                        spelling - a device is not a directory)
 //!   C2 vertex stage      reads ap_*/ash_*/auv_*/ucp_*/ucy_*/uop_*/
 //!                        usc_*/ublk_*/uov, writes vp_*/vc_*/vu_*
 //!   C3 fragment stage    reads frag_x/frag_y/vcolor_*/uv_*/tex_*/
@@ -103,7 +105,7 @@ pub const VERTEX_OUTPUTS: &[&str] = &[
 ];
 
 /// The device roots C1/C4 are recognised on. A closed list: adding a
-/// device is a deliberate edit (mirrors `transforms/fbdev_gpu.rs`).
+/// device is a deliberate edit (it mirrored the deleted `transforms/fbdev_gpu.rs`).
 const DEVICE_ROOTS: &[&str] = &["/dev/fb0", "/dev/webgl"];
 
 /// Device verbs that submit draws (C1).
@@ -259,7 +261,7 @@ fn scan_stmts(stmts: &[IrStmt], eff: &mut Effects) {
 
 /// Collect the effects of one statement. Exhaustive on purpose: a new
 /// `IrStmt` variant must be given a verdict here instead of silently
-/// inheriting "pure" (the `fbdev_gpu_hexrun` lesson).
+/// inheriting "pure" (the `fbdev-hexrun` lesson).
 fn scan_stmt(st: &IrStmt, eff: &mut Effects) {
     match st {
         IrStmt::Ext(_) => eff.impure("opaque-node"),
@@ -656,7 +658,7 @@ fn device_sites(stmts: &[IrStmt], path: &str, out: &mut Vec<GpuLiftVerdict>) {
             IrStmt::Redirect { inner, redirects } => {
                 // `echo "swap" > /dev/fb0/call` puts the payload in the
                 // redirect's INNER statement, not in the target: take it
-                // from the same shape `fbdev_gpu::payload_of` accepts, so
+                // from the same shape the deleted `fbdev_gpu::payload_of` accepted, so
                 // C4's literal test sees what the device would.
                 let payload = redirect_payload(inner);
                 for r in redirects {
@@ -692,9 +694,9 @@ fn device_sites(stmts: &[IrStmt], path: &str, out: &mut Vec<GpuLiftVerdict>) {
                     device_sites(s, path, out);
                 }
             }
-            // (No Ext arm: the one Ext node that carried C1/C4 verb spellings,
-            // GpuOp, was retired with the `/dev/fb0/<verb>` channel. A device
-            // write is now either a plain write or an `fb_*` call, below.)
+            // (No Ext arm: the one Ext node that carried C1/C4 verb spellings
+            // was retired with the `/dev/fb0/<verb>` channel. A device write
+            // is now either a plain write or an `fb_*` call, below.)
             // C1/C4 are recognised as the `fb_*` primitives the program calls:
             IrStmt::Expr(e) => {
                 let Some((cmd, _)) = command_of(e) else { return };
@@ -757,7 +759,7 @@ fn exec_effects(args: &[IrExpr], eff: &mut Effects) {
 }
 
 /// The payload of a device redirect: a single-argument `echo`/`printf`,
-/// the shape `transforms/fbdev_gpu.rs::payload_of` accepts. A multi-word
+/// the shape the deleted `transforms/fbdev_gpu.rs::payload_of` accepted. A multi-word
 /// echo is refused there and here: joining words is a guess about spacing
 /// the device would have to make. Both argv spellings are accepted
 /// (`Array([x])` and a bare `args[1]`), because the front ends differ.

@@ -131,6 +131,10 @@ def main():
             if line:
                 cases.append([float(x) for x in line.split()])
 
+    if not cases:
+        print('  silhouette oracle: %s has no cases' % casefile)
+        return 1
+
     bad = 0
     dev_out = ref_out = 0
     for n, c in enumerate(cases):

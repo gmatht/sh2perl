@@ -20,8 +20,8 @@
 //! ## Why not the `/dev/fb0/<verb>` spelling
 //!
 //! A device is not a directory. `/dev/fb0/blocks` is `ENOTDIR` on any real
-//! framebuffer, so the verb channel could only ever be a compiler-private
-//! fiction. It is gone: a write to the node carries the FRAME, and the
+//! framebuffer, so the `/dev/fb0/<verb>` spelling could only ever be a
+//! compiler-private fiction. It is gone: a write to the node carries the FRAME, and the
 //! verbs live where they always did — as the `fb_*` primitives the device
 //! declares (`fb_blocks`, `fb_overlay`, …), which a program may still name
 //! directly.
@@ -42,19 +42,42 @@
 //! - An append (`>> /dev/fb0`) is a STREAM of writes, not one frame, and
 //!   the device contract for a partial stream is not defined here. Refused.
 //! - Any other producer (`xxd -r`, `cat file`, a pipeline) is refused: the
-//!   payload is not a plain word `fb_call_opt` renders in-process.
+//!   payload is not a plain word `fb_call_opt` renders in-process — and it
+//!   no longer compiles to a doomed `fopen("/dev/fb0")`. `unlifted_writes`
+//!   is what the compiler asks AFTER this pass: every write still standing
+//!   is one this pass could not lower, and the C backend turns it into a
+//!   `#error` naming the producer (see `c_backend::shir_to_c`). A file write
+//!   that fails at run time on every box without a framebuffer is a guess;
+//!   REFUSE > GUESS.
+//!
+//! ## The READ side
+//!
+//! The same node also answers. `cat /dev/fb0` lowers to `fb_capture`, so a
+//! program can save what it painted without knowing W/H:
+//!
+//!     cat /dev/fb0 > shot.bin     → fb_capture("shot.bin")   raw pixels
+//!     cat /dev/fb0                → fb_capture("/dev/stdout")
+//!     cat </dev/fb0               same two, spelled with an input redirect
+//!     geom=$(cat /dev/fb0)        → fb_geom()                "W H BPP"
+//!
+//! The capture form is the geometry query and not the bytes on purpose: a
+//! shell variable cannot hold a frame (it stops at the first NUL), while
+//! real fbdev answers the geometry by ioctl. Without this a program that
+//! writes frames has to hardcode the size it is writing into.
 //!
 //! ## Gating
 //!
 //! Only the C backend renders `fb_*` calls in-process. Gated in
-//! `transform_applies` to the explicit `c` target (the `fbdev-gpu-hexrun`
+//! `transform_applies` to the explicit `c` target (the `fbdev-hexrun`
 //! precedent); every other backend keeps the file write, which is correct
 //! everywhere the node is a real file.
 
-use crate::ir::{InterpPart, IrExpr, IrStmt};
+use std::collections::HashSet;
+
+use crate::ir::{InterpPart, IrExpr, IrStmt, StrStyle};
 
 /// The device node. A closed set of one: `/dev/webgl` was the pre-port
-/// spelling of the verb channel, not a framebuffer, and it is not replaced.
+/// spelling of `/dev/fb0/<verb>`, not a framebuffer, and it is not replaced.
 const DEVICE: &str = "/dev/fb0";
 
 /// Static text the C hook provably renders in-process (mirrors
@@ -90,6 +113,99 @@ fn payload_direct_ok(e: &IrExpr) -> bool {
         },
         _ => false,
     }
+}
+
+/// Names bound by `printf -v NAME …` anywhere in the program.
+///
+/// `printf -v` is the shell DECODING bytes into a variable: the same
+/// escapes `fb_frame_b` decodes are already applied by the time the write
+/// runs, so the compiler cannot see the frame (and a decoded `\0` cannot
+/// even survive a C string). A frame written from such a variable is
+/// refused for the same reason `xxd -r` is: the bytes are a run-time
+/// value, not a statement about the screen. REFUSE > GUESS.
+fn printf_v_targets(stmts: &[IrStmt]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for st in stmts {
+        printf_v_scan(st, &mut out);
+    }
+    out
+}
+
+fn printf_v_scan(st: &IrStmt, out: &mut HashSet<String>) {
+    if let IrStmt::Expr(IrExpr::Call { func, args }) = st {
+        if func == "exec" || func == "builtin" {
+            if let [IrExpr::Str(cmd, _), IrExpr::Array(items)] = args.as_slice() {
+                if cmd == "printf"
+                    && matches!(items.first(), Some(IrExpr::Str(f, _)) if f == "-v")
+                {
+                    if let Some(IrExpr::Str(name, _)) = items.get(1) {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    let bodies: &[&[IrStmt]] = match st {
+        IrStmt::Redirect { inner, .. } => &[inner],
+        IrStmt::Block(b)
+        | IrStmt::Function { body: b, .. }
+        | IrStmt::While { body: b, .. }
+        | IrStmt::For { body: b, .. }
+        | IrStmt::ForInit { body: b, .. }
+        | IrStmt::DoWhile { body: b, .. }
+        | IrStmt::Subshell(b)
+        | IrStmt::Background(b) => &[b],
+        IrStmt::If { then, elsifs, else_, .. } => {
+            for st in then.iter() {
+                printf_v_scan(st, out);
+            }
+            for (_, b) in elsifs.iter() {
+                for st in b.iter() {
+                    printf_v_scan(st, out);
+                }
+            }
+            for st in else_.iter() {
+                printf_v_scan(st, out);
+            }
+            return;
+        }
+        IrStmt::Pipeline { stages, .. } => {
+            for stage in stages.iter() {
+                for st in stage.iter() {
+                    printf_v_scan(st, out);
+                }
+            }
+            return;
+        }
+        _ => &[],
+    };
+    for b in bodies {
+        for st in b.iter() {
+            printf_v_scan(st, out);
+        }
+    }
+}
+
+/// Is this frame payload a variable a `printf -v` decoded?
+fn printf_v_payload(e: &IrExpr, names: &HashSet<String>) -> Option<String> {
+    let name = match e {
+        IrExpr::Var(n, _) | IrExpr::Ident(n) => n,
+        // the frontend's `$name` in a word: `getVar("name")`
+        IrExpr::Call { func, args } if func == "getVar" => match args.as_slice() {
+            [IrExpr::Str(n, _)] => n,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    names.contains(name).then(|| name.clone())
+}
+
+fn printf_v_message(name: &str, mode: &str) -> String {
+    format!(
+        "write to {DEVICE} from a `printf -v` variable `${{{name}}}` (mode '{mode}'): \
+         the shell decoded its bytes at run time (a decoded NUL cannot survive a \
+         C string), so the frame is not known at compile time"
+    )
 }
 
 /// Is this expression exactly the device node, with no expansion?
@@ -145,18 +261,22 @@ fn frame_call(primitive: &str, payload: IrExpr) -> IrStmt {
 }
 
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
+    let vn = printf_v_targets(stmts);
     let mut changed = false;
     for st in stmts.iter_mut() {
-        changed |= lift_stmt(st);
+        changed |= lift_stmt(st, &vn);
     }
     changed
 }
 
-fn lift_stmt(st: &mut IrStmt) -> bool {
+fn lift_stmt(st: &mut IrStmt, vn: &HashSet<String>) -> bool {
     match st {
         // `printf ... > /dev/fb0` — fd 1, write mode, exactly one redirect.
         IrStmt::Redirect { inner, redirects } => {
-            let changed = lift_vec(inner);
+            // The redirect is decided BEFORE the body is recursed into: a
+            // bare `cat /dev/fb0` inside one IS a device read, and lifting
+            // it to an unredirected capture first would turn `cat /dev/fb0 >
+            // F` into "capture to stdout, then redirect stdout".
             if redirects.len() == 1 {
                 let r = &redirects[0];
                 let is_frame_write = r.mode == "w"
@@ -164,25 +284,73 @@ fn lift_stmt(st: &mut IrStmt) -> bool {
                     && is_device(&r.target);
                 if is_frame_write {
                     if let Some((primitive, payload)) = printf_payload(inner) {
-                        if payload_direct_ok(&payload) {
+                        if printf_v_payload(&payload, vn).is_none() && payload_direct_ok(&payload) {
                             *st = frame_call(primitive, payload);
                             return true;
                         }
                     }
                 }
+                // `cat /dev/fb0 > FILE` / `cat </dev/fb0 > FILE`: a read of
+                // the node into a file is a capture. The PATH must be static
+                // for the same reason the device path must be: an
+                // interpolated name is not one this pass can prove.
+                let cat_out = r.mode == "w" && cat_device(inner);
+                let cat_in = r.mode == "r"
+                    && r.fd.map(|fd| fd == 0).unwrap_or(true)
+                    && is_device(&r.target)
+                    && cat_no_operand(inner);
+                if cat_in {
+                    *st = frame_call("fb_capture", IrExpr::Str("/dev/stdout".into(), StrStyle::DoubleQuoted));
+                    return true;
+                }
+                if cat_out {
+                    if let IrExpr::Str(path, style) = &r.target {
+                        let path = IrExpr::Str(path.clone(), style.clone());
+                        *st = frame_call("fb_capture", path);
+                        return true;
+                    }
+                }
             }
-            changed
+            lift_vec(inner, vn)
         }
         // `WriteFile { path: "/dev/fb0", content }` — the non-redirect form.
         // The content is the bytes, so no decoding is involved.
         IrStmt::WriteFile { path, content, append } => {
-            if *append || !is_device(path) || !payload_direct_ok(content) {
+            if *append
+                || !is_device(path)
+                || printf_v_payload(content, vn).is_some()
+                || !payload_direct_ok(content)
+            {
                 return false;
             }
             let payload = content.clone();
             *st = frame_call("fb_frame", payload);
             true
         }
+        // ── the read side ────────────────────────────────────────────
+        // `cat /dev/fb0` is a read of the node: the bytes it yields are
+        // the pixels the device holds, and the capture of it is the
+        // geometry. Both are the same primitive family as the write, so a
+        // program's I/O against the node stays in-process.
+        IrStmt::Expr(e) => {
+            // `cat /dev/fb0` on its own line: the frame goes to stdout, which
+            // is where an unredirected cat would have put it.
+            if let IrExpr::Call { func, args } = e {
+                if func == "exec" || func == "builtin" {
+                    if let [IrExpr::Str(cmd, _), IrExpr::Array(items)] = args.as_slice() {
+                        if cmd == "cat" && items.len() == 1 && is_device(&items[0]) {
+                            *st = frame_call(
+                                "fb_capture",
+                                IrExpr::Str("/dev/stdout".into(), StrStyle::DoubleQuoted),
+                            );
+                            return true;
+                        }
+                    }
+                }
+            }
+            lift_expr(e)
+        }
+        IrStmt::Assign { expr, .. } => lift_expr(expr),
         // Recurse into every composite body: a frame write nested in an
         // `if`, a loop or a function is still the same write.
         IrStmt::Block(b)
@@ -190,20 +358,20 @@ fn lift_stmt(st: &mut IrStmt) -> bool {
         | IrStmt::While { body: b, .. }
         | IrStmt::For { body: b, .. }
         | IrStmt::ForInit { body: b, .. }
-        | IrStmt::DoWhile { body: b, .. } => lift_vec(b),
-        IrStmt::Subshell(b) | IrStmt::Background(b) => lift_vec(b),
+        | IrStmt::DoWhile { body: b, .. } => lift_vec(b, vn),
+        IrStmt::Subshell(b) | IrStmt::Background(b) => lift_vec(b, vn),
         IrStmt::If { then: b, elsifs, else_, .. } => {
-            let mut changed = lift_vec(b);
+            let mut changed = lift_vec(b, vn);
             for (_, eb) in elsifs.iter_mut() {
-                changed |= lift_vec(eb);
+                changed |= lift_vec(eb, vn);
             }
-            changed |= lift_vec(else_);
+            changed |= lift_vec(else_, vn);
             changed
         }
         IrStmt::Pipeline { stages, .. } => {
             let mut changed = false;
             for stage in stages.iter_mut() {
-                changed |= lift_vec(stage);
+                changed |= lift_vec(stage, vn);
             }
             changed
         }
@@ -211,10 +379,423 @@ fn lift_stmt(st: &mut IrStmt) -> bool {
     }
 }
 
-fn lift_vec(stmts: &mut Vec<IrStmt>) -> bool {
+/// `cat /dev/fb0` as a command, exactly: one operand, statically the node.
+fn cat_device(inner: &[IrStmt]) -> bool {
+    let [IrStmt::Expr(IrExpr::Call { func, args })] = inner else {
+        return false;
+    };
+    if func != "exec" && func != "builtin" {
+        return false;
+    }
+    match args.as_slice() {
+        [IrExpr::Str(cmd, _), IrExpr::Array(items)] => {
+            cmd == "cat" && items.len() == 1 && is_device(&items[0])
+        }
+        _ => false,
+    }
+}
+
+/// `cat` with no operand, under an input redirect from the node.
+fn cat_no_operand(inner: &[IrStmt]) -> bool {
+    let [IrStmt::Expr(IrExpr::Call { func, args })] = inner else {
+        return false;
+    };
+    if func != "exec" && func != "builtin" {
+        return false;
+    }
+    match args.as_slice() {
+        [IrExpr::Str(cmd, _), IrExpr::Array(items)] => cmd == "cat" && items.is_empty(),
+        [IrExpr::Str(cmd, _)] => cmd == "cat",
+        _ => false,
+    }
+}
+
+/// `$(cat /dev/fb0)` → `$(fb_geom())`: the geometry question, in the capture
+/// position where a frame's bytes cannot go (a shell string stops at NUL).
+fn lift_expr(e: &mut IrExpr) -> bool {
+    match e {
+        IrExpr::Capture { expr, .. } => {
+            if let IrExpr::Arrow(stmts) = expr.as_mut() {
+                if cat_device(stmts) {
+                    *stmts = vec![IrStmt::Expr(IrExpr::Call {
+                        func: "exec".into(),
+                        args: vec![
+                            IrExpr::Str("fb_geom".into(), StrStyle::DoubleQuoted),
+                            IrExpr::Array(vec![]),
+                        ],
+                    })];
+                    return true;
+                }
+            }
+            false
+        }
+        IrExpr::Call { args, .. } => {
+            let mut changed = false;
+            for a in args.iter_mut() {
+                changed |= lift_expr(a);
+            }
+            changed
+        }
+        IrExpr::Array(items) => {
+            let mut changed = false;
+            for i in items.iter_mut() {
+                changed |= lift_expr(i);
+            }
+            changed
+        }
+        IrExpr::Interpolate(parts) => {
+            let mut changed = false;
+            for p in parts.iter_mut() {
+                if let InterpPart::Expr(x) = p {
+                    changed |= lift_expr(x);
+                }
+            }
+            changed
+        }
+        IrExpr::BinOp { lhs, rhs, .. } => lift_expr(lhs) | lift_expr(rhs),
+        IrExpr::Ternary { cond, then, else_ } => {
+            lift_expr(cond) | lift_expr(then) | lift_expr(else_)
+        }
+        IrExpr::Index { key, .. } => lift_expr(key),
+        _ => false,
+    }
+}
+
+/// Every write to the device node still standing after `transform`, as a
+/// one-line description of what produced it.
+///
+/// The pass cannot report failure (it returns "did I change anything" and
+/// runs inside `ast_to_ir`), so the refusal is asked SEPARATELY: whatever is
+/// left is precisely what the pass could not prove, and the backend that
+/// renders it decides what to do with that. The C backend refuses to
+/// generate the program (`#error`), because the alternative is a compiled
+/// binary whose only device write is a `fopen` that fails on every box
+/// without a framebuffer.
+pub fn unlifted_writes(stmts: &[IrStmt]) -> Vec<String> {
+    let vn = printf_v_targets(stmts);
+    let mut out = Vec::new();
+    for st in stmts {
+        unlifted_stmt(st, &mut out, &vn);
+    }
+    out
+}
+
+fn producer(inner: &[IrStmt]) -> String {
+    for st in inner {
+        if let IrStmt::Expr(IrExpr::Call { func, args }) = st {
+            if func == "exec" || func == "builtin" {
+                if let Some(IrExpr::Str(cmd, _)) = args.first() {
+                    return cmd.clone();
+                }
+            }
+        }
+        if let IrStmt::Pipeline { stages, .. } = st {
+            return format!("pipeline ({})", stages.len());
+        }
+    }
+    "a statement".into()
+}
+
+fn push_once(out: &mut Vec<String>, msg: String) {
+    if !out.iter().any(|m| m == &msg) {
+        out.push(msg);
+    }
+}
+
+/// A statically visible word of a command (`Str`); anything computed is not
+/// decided here.
+fn static_word(e: &IrExpr) -> Option<String> {
+    match e {
+        IrExpr::Str(s, _) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Commands whose ARGUMENT is a file the command writes.
+///
+/// A command argument is not a redirect, so there is nothing for the pass to
+/// lift — but a statically visible device path there is still a write to the
+/// node, and compiling it is the doomed run-time attempt this pass refuses.
+/// ONLY the write position counts, because the read side of this contract is
+/// the same syntax: `dd if=/dev/fb0`, `cat /dev/fb0`, `xxd /dev/fb0` and
+/// `cp /dev/fb0 out` are READS and must keep compiling.
+///
+/// A computed operand (`tee "$dev"`, `dd of=$dev`) is NOT guessed at: the
+/// path is not visible to the compiler, and refusing every `dd` with a
+/// variable `of=` would refuse programs that write ordinary files. Those
+/// forms are left as they are, and named as undecided in the changelog.
+fn argument_write(cmd: &str, args: &[String]) -> Option<String> {
+    match cmd {
+        // `tee` writes every file operand (options and `-` are not operands).
+        "tee" => {
+            let dev = args
+                .iter()
+                .any(|a| !a.starts_with('-') && a == DEVICE);
+            dev.then(|| format!("`tee` (argument `{DEVICE}`)"))
+        }
+        // `dd of=` is the output file; `if=` is the input and stays a read.
+        "dd" => args.iter().find_map(|a| {
+            a.strip_prefix("of=")
+                .filter(|p| *p == DEVICE)
+                .map(|_| format!("`dd` (argument `of={DEVICE}`)"))
+        }),
+        // the last operand is the destination (`cp /dev/fb0 out` is a read).
+        "cp" | "mv" | "install" => match args.last() {
+            Some(a) if a == DEVICE && args.len() >= 2 => {
+                Some(format!("`{cmd}` (destination `{DEVICE}`)"))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A write the frontend kept as a CALL EXPRESSION rather than an
+/// `IrStmt::Redirect`: `redirect(cmd, [{fd, mode, target}])`, which is how a
+/// command sits inside `a && b`, `a || b`, a `(...)` body, or any other slot
+/// the IR models as an expression. The pass has no expression form to lift
+/// to, so these are refused exactly like the statement shapes — otherwise
+/// they would compile and only fail when the program runs, which is the
+/// `system()`-wrapped `>/dev/fb0` this pass exists to stop.
+fn scan_expr(e: &IrExpr, out: &mut Vec<String>, vn: &HashSet<String>) {
+    match e {
+        IrExpr::Call { func, args } => {
+            if func == "redirect" {
+                if let Some(IrExpr::Array(specs)) = args.get(1) {
+                    for spec in specs {
+                        let IrExpr::Object(props) = spec else { continue };
+                        let mut mode = "w".to_string();
+                        let mut target = None;
+                        for (k, v) in props {
+                            match k.as_str() {
+                                "mode" => {
+                                    if let IrExpr::Str(m, _) = v {
+                                        mode = m.clone();
+                                    }
+                                }
+                                "target" => target = Some(v),
+                                _ => {}
+                            }
+                        }
+                        let Some(t) = target else { continue };
+                        // a READ (`< /dev/fb0`) is the capture side, not a frame
+                        if !is_device(t) || mode == "r" {
+                            continue;
+                        }
+                        let body: &[IrStmt] = match args.first() {
+                            Some(IrExpr::Arrow(b)) => b,
+                            _ => &[],
+                        };
+                        let msg = if let Some(name) =
+                            printf_payload(body).and_then(|(_, p)| printf_v_payload(&p, vn))
+                        {
+                            printf_v_message(&name, &mode)
+                        } else {
+                            format!(
+                                "write to {DEVICE} from `{}` (mode '{}'): only printf '%s'/'%b' > {DEVICE} is lowered to a frame",
+                                producer(body), mode
+                            )
+                        };
+                        push_once(out, msg);
+                    }
+                }
+            }
+            // A command kept as an expression: its ARGUMENTS are scanned for
+            // a device write (`tee /dev/fb0`, `dd of=/dev/fb0`,
+            // `cp x /dev/fb0`). Redirects are the `redirect` call above.
+            if (func == "exec" || func == "builtin") && args.len() >= 2 {
+                if let IrExpr::Str(cmd, _) = &args[0] {
+                    let mut words = Vec::new();
+                    match &args[1] {
+                        IrExpr::Array(items) => {
+                            words.extend(items.iter().filter_map(static_word));
+                        }
+                        other => words.extend(static_word(other)),
+                    }
+                    for extra in &args[2..] {
+                        words.extend(static_word(extra));
+                    }
+                    if let Some(desc) = argument_write(cmd, &words) {
+                        push_once(
+                            out,
+                            format!(
+                                "write to {DEVICE} from {desc}: only printf '%s'/'%b' > {DEVICE} is lowered to a frame"
+                            ),
+                        );
+                    }
+                }
+            }
+            for a in args {
+                scan_expr(a, out, vn);
+            }
+        }
+        IrExpr::Arrow(body) => {
+            for st in body.iter() {
+                unlifted_stmt(st, out, vn);
+            }
+        }
+        IrExpr::Array(items) => {
+            for i in items {
+                scan_expr(i, out, vn);
+            }
+        }
+        IrExpr::Object(props) => {
+            for (_, v) in props {
+                scan_expr(v, out, vn);
+            }
+        }
+        IrExpr::BinOp { lhs, rhs, .. } => {
+            scan_expr(lhs, out, vn);
+            scan_expr(rhs, out, vn);
+        }
+        IrExpr::Ternary { cond, then, else_ } => {
+            scan_expr(cond, out, vn);
+            scan_expr(then, out, vn);
+            scan_expr(else_, out, vn);
+        }
+        IrExpr::DefinedOr { expr, default } => {
+            scan_expr(expr, out, vn);
+            scan_expr(default, out, vn);
+        }
+        IrExpr::Interpolate(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(x) = p {
+                    scan_expr(x, out, vn);
+                }
+            }
+        }
+        IrExpr::Capture { expr, .. } => scan_expr(expr, out, vn),
+        IrExpr::Index { key, .. } => scan_expr(key, out, vn),
+        IrExpr::MethodCall { obj, args, .. } => {
+            scan_expr(obj, out, vn);
+            for a in args {
+                scan_expr(a, out, vn);
+            }
+        }
+        IrExpr::Ext(n) => {
+            for c in n.children() {
+                scan_expr(c, out, vn);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The expression each statement carries, scanned for a device write the
+/// statement walk cannot see. Bodies are not re-entered here —
+/// `unlifted_stmt` owns that traversal — so nothing is visited twice.
+fn scan_stmt_exprs(st: &IrStmt, out: &mut Vec<String>, vn: &HashSet<String>) {
+    match st {
+        IrStmt::Expr(e)
+        | IrStmt::Die { expr: e, .. }
+        | IrStmt::Warn { expr: e, .. }
+        | IrStmt::SetChildError(e) => scan_expr(e, out, vn),
+        IrStmt::Output { value, .. } => scan_expr(value, out, vn),
+        IrStmt::Assign { expr, .. } => scan_expr(expr, out, vn),
+        IrStmt::Declare { init: Some(e), .. } => scan_expr(e, out, vn),
+        IrStmt::DeclareArray { elements, .. } => {
+            for e in elements {
+                scan_expr(e, out, vn);
+            }
+        }
+        IrStmt::If { cond, .. } => scan_expr(cond, out, vn),
+        IrStmt::While { cond, .. } => scan_expr(cond, out, vn),
+        IrStmt::DoWhile { cond, .. } => scan_expr(cond, out, vn),
+        IrStmt::Case { discriminant, .. } => scan_expr(discriminant, out, vn),
+        IrStmt::Return(Some(e)) | IrStmt::Exit(Some(e)) => scan_expr(e, out, vn),
+        IrStmt::Exec { cmd, args, .. } => {
+            if let IrExpr::Str(c, _) = cmd {
+                let words: Vec<String> = args.iter().filter_map(static_word).collect();
+                if let Some(desc) = argument_write(c, &words) {
+                    push_once(
+                        out,
+                        format!(
+                            "write to {DEVICE} from {desc}: only printf '%s'/'%b' > {DEVICE} is lowered to a frame"
+                        ),
+                    );
+                }
+            }
+            scan_expr(cmd, out, vn);
+            for a in args {
+                scan_expr(a, out, vn);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn unlifted_stmt(st: &IrStmt, out: &mut Vec<String>, vn: &HashSet<String>) {
+    scan_stmt_exprs(st, out, vn);
+    match st {
+        IrStmt::Redirect { inner, redirects } => {
+            for r in redirects {
+                if is_device(&r.target) && r.mode != "r" {
+                    if let Some(name) = printf_payload(inner)
+                        .and_then(|(_, payload)| printf_v_payload(&payload, vn))
+                    {
+                        out.push(printf_v_message(&name, &r.mode));
+                        continue;
+                    }
+                    out.push(format!(
+                        "write to {DEVICE} from `{}` (mode '{}'): only printf '%s'/'%b' > {DEVICE} is lowered to a frame",
+                        producer(inner), r.mode
+                    ));
+                }
+            }
+            for st in inner {
+                unlifted_stmt(st, out, vn);
+            }
+        }
+        IrStmt::WriteFile { path, content, .. } if is_device(path) => {
+            if let Some(name) = printf_v_payload(content, vn) {
+                out.push(printf_v_message(&name, "w"));
+            } else {
+                out.push(format!(
+                    "write to {DEVICE} of a computed text value (a folded echo/printf): \
+                     only printf '%s'/'%b' > {DEVICE} is lowered to a frame"
+                ));
+            }
+        }
+        IrStmt::Block(b)
+        | IrStmt::Function { body: b, .. }
+        | IrStmt::While { body: b, .. }
+        | IrStmt::For { body: b, .. }
+        | IrStmt::ForInit { body: b, .. }
+        | IrStmt::DoWhile { body: b, .. }
+        | IrStmt::Subshell(b)
+        | IrStmt::Background(b) => {
+            for st in b.iter() {
+                unlifted_stmt(st, out, vn);
+            }
+        }
+        IrStmt::If { then, elsifs, else_, .. } => {
+            for st in then.iter() {
+                unlifted_stmt(st, out, vn);
+            }
+            for (_, b) in elsifs.iter() {
+                for st in b.iter() {
+                    unlifted_stmt(st, out, vn);
+                }
+            }
+            for st in else_.iter() {
+                unlifted_stmt(st, out, vn);
+            }
+        }
+        IrStmt::Pipeline { stages, .. } => {
+            for stage in stages.iter() {
+                for st in stage.iter() {
+                    unlifted_stmt(st, out, vn);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lift_vec(stmts: &mut Vec<IrStmt>, vn: &HashSet<String>) -> bool {
     let mut changed = false;
     for st in stmts.iter_mut() {
-        changed |= lift_stmt(st);
+        changed |= lift_stmt(st, vn);
     }
     changed
 }
@@ -380,6 +961,123 @@ mod tests {
         assert_eq!(call_of(&body[0]).map(|(c, _)| c), Some("fb_frame".to_string()));
     }
 
+    /// `cat <args...>` as the IR spells it.
+    fn cat(items: Vec<IrExpr>) -> Vec<IrStmt> {
+        vec![IrStmt::Expr(IrExpr::Call {
+            func: "exec".into(),
+            args: vec![s("cat"), IrExpr::Array(items)],
+        })]
+    }
+
+    #[test]
+    fn a_bare_cat_of_the_node_writes_the_frame_out() {
+        let mut stmts = cat(vec![s("/dev/fb0")]);
+        assert!(transform(&mut stmts));
+        let (cmd, payload) = call_of(&stmts[0]).unwrap();
+        assert_eq!(cmd, "fb_capture");
+        assert_eq!(payload, s("/dev/stdout"));
+    }
+
+    #[test]
+    fn a_redirected_cat_of_the_node_captures_the_pixels() {
+        let mut stmts = vec![IrStmt::Redirect {
+            inner: cat(vec![s("/dev/fb0")]),
+            redirects: vec![crate::ir::IrRedirect {
+                fd: Some(1),
+                mode: "w".into(),
+                target: s("/tmp/shot.bin"),
+                interpolate: false,
+            }],
+        }];
+        assert!(transform(&mut stmts));
+        let (cmd, payload) = call_of(&stmts[0]).unwrap();
+        assert_eq!(cmd, "fb_capture");
+        assert_eq!(payload, s("/tmp/shot.bin"));
+    }
+
+    #[test]
+    fn a_capture_of_the_node_is_the_geometry() {
+        let mut e = IrExpr::Capture {
+            expr: Box::new(IrExpr::Arrow(cat(vec![s("/dev/fb0")]))),
+            native: false,
+        };
+        assert!(lift_expr(&mut e));
+        let IrExpr::Capture { expr, .. } = e else { panic!("capture"); };
+        let IrExpr::Arrow(stmts) = *expr else { panic!("arrow"); };
+        let IrStmt::Expr(IrExpr::Call { func, args }) = &stmts[0] else {
+            panic!("the capture body must be a call");
+        };
+        assert_eq!(func, "exec");
+        assert_eq!(args[0], s("fb_geom"));
+    }
+
+    #[test]
+    fn a_capture_of_cat_FILE_is_not_the_device() {
+        let mut e = IrExpr::Capture {
+            expr: Box::new(IrExpr::Arrow(cat(vec![s("/tmp/sub.bin")]))),
+            native: false,
+        };
+        assert!(!lift_expr(&mut e));
+    }
+
+    #[test]
+    fn an_unlifted_write_is_named_by_the_diagnostic() {
+        let mut stmts = vec![IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(IrExpr::Call {
+                func: "exec".into(),
+                args: vec![s("echo"), IrExpr::Array(vec![var("frame")])],
+            })],
+            redirects: vec![crate::ir::IrRedirect {
+                fd: Some(1),
+                mode: "w".into(),
+                target: s("/dev/fb0"),
+                interpolate: false,
+            }],
+        }];
+        assert!(unlifted_writes(&stmts)[0].contains("`echo`"));
+        // …and after the pass the liftable forms are gone, so the detector
+        // is about what is LEFT, not about device writes in general.
+        let mut lifted = vec![printf_redirect(vec![s("%s"), var("frame")], "/dev/fb0")];
+        assert!(transform(&mut lifted));
+        assert!(unlifted_writes(&lifted).is_empty());
+    }
+
+    /// `printf -v frame '%b' …` DECODES bytes into a variable; a frame
+    /// written from that variable is a run-time value the compiler cannot
+    /// see (and a decoded NUL cannot survive a C string), so the write is
+    /// refused instead of lifted or compiled to a file write.
+    #[test]
+    fn a_printf_v_variable_is_not_a_frame_payload() {
+        let mut stmts = vec![
+            IrStmt::Expr(IrExpr::Call {
+                func: "builtin".into(),
+                args: vec![
+                    s("printf"),
+                    IrExpr::Array(vec![s("-v"), s("frame"), s("%b"), s("\\x41\\x42")]),
+                ],
+            }),
+            printf_redirect(vec![s("%s"), crate::ir::IrExpr::Var("frame".into(), None)], "/dev/fb0"),
+        ];
+        assert!(!transform(&mut stmts), "the decoded frame must not be lifted");
+        assert!(
+            matches!(&stmts[1], IrStmt::Redirect { .. }),
+            "the write is left standing for the refusal to name"
+        );
+        let d = unlifted_writes(&stmts);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].contains("`printf -v`"), "{}", d[0]);
+        assert!(d[0].contains("${frame}"), "{}", d[0]);
+
+        // A variable that is NOT a printf -v target stays a frame payload:
+        // the shell string holds bytes, and the device paints exactly those.
+        let mut plain = vec![printf_redirect(
+            vec![s("%s"), crate::ir::IrExpr::Var("row".into(), None)],
+            "/dev/fb0",
+        )];
+        assert!(transform(&mut plain));
+        assert!(unlifted_writes(&plain).is_empty());
+    }
+
     #[test]
     fn gated_to_the_c_target() {
         use crate::transforms::{set_target, transform_applies};
@@ -388,6 +1086,20 @@ mod tests {
         set_target(Some("perl"));
         assert!(!transform_applies("fbdev-frame"));
         set_target(None);
+        set_target(None);
+    }
+
+    /// …and on a target where the pass cannot run, the write is exactly what
+    /// `apply` reports: nothing lowers it, so no backend may compile it to a
+    /// `fopen` that fails at run time.
+    #[test]
+    fn a_non_c_target_leaves_the_write_for_the_refusal() {
+        use crate::transforms::{apply, set_target};
+        let mut stmts = vec![printf_redirect(vec![s("%s"), var("frame")], "/dev/fb0")];
+        set_target(Some("perl"));
+        apply(&mut stmts);
+        assert!(matches!(&stmts[0], IrStmt::Redirect { .. }));
+        assert_eq!(unlifted_writes(&stmts).len(), 1);
         set_target(None);
     }
 }
