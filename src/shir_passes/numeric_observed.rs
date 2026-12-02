@@ -478,6 +478,17 @@ impl Collector {
             }
             IrStmt::Output { value, .. } => self.walk_expr(value, &Use::Text, enc),
             IrStmt::Expr(e) => self.walk_expr(e, &Use::Text, enc),
+            // A returned / exited-with value is the CALLER's text (an
+            // `echo`-return prints it), so walking it here is what keeps a
+            // read visible. Omitting the arm made every read inside a
+            // `case`-lifted return invisible — a missing TEXT read is as
+            // unsound as a missing numeric one, and it also hid the
+            // arithmetic operands of `echo $((a+b))`.
+            IrStmt::Return(Some(e))
+            | IrStmt::Exit(Some(e))
+            | IrStmt::Die { expr: e, .. }
+            | IrStmt::Warn { expr: e, .. }
+            | IrStmt::SetChildError(e) => self.walk_expr(e, &Use::Text, enc),
             _ => {}
         }
     }
@@ -1099,6 +1110,32 @@ mod tests {
         let o = obs(src);
         assert!(!o.param("f", 0), "f's $1 is echoed → text");
         assert!(!o.scalar("t"), "t flows into a text param");
+    }
+
+    #[test]
+    fn case_lifted_return_still_sees_its_arithmetic_reads() {
+        // The echo-return lift turns the last command into a `Return`, and a
+        // Return's value used to be dropped from the walk: the arith operand
+        // `n` then had NO recorded read, so `n` was not even a candidate and
+        // the caller-side param slot was dropped too. Reading the value as
+        // text visits it (an arith expr marks its operands numeric).
+        // (`case $1` — a case DISCRIMINANT is itself a string read, so
+        // selecting on `n` would correctly make n text.)
+        let src = "f() { local n=$1; case x in 1) echo $(( n * 2 ));; esac; }\nf 3\n";
+        let o = obs(src);
+        assert!(
+            o.scalar("n"),
+            "n is read only in arith (inside a case-lifted return): scalars={:?}",
+            o.scalars
+        );
+        assert!(o.param("f", 0), "f's $1 flows only into the numeric n");
+    }
+
+    #[test]
+    fn case_lifted_return_text_read_is_text() {
+        let src = "f() { local n=$1; case x in 1) echo \"v=$n\";; esac; }\nf 3\n";
+        let o = obs(src);
+        assert!(!o.scalar("n"), "n is interpolated inside a case-lifted return");
     }
 
     #[test]

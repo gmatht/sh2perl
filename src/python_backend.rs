@@ -9087,7 +9087,18 @@ impl Render {
             let name_py = self.py_ident(&name);
             self.written.insert(name.clone());
             match val {
-                Some(v) => self.emit(&format!("{name_py} = {v}")),
+                Some(v) => {
+                    // A HOMED local (`local n=$1`, every read arithmetic) is
+                    // a python int, so the text->number boundary is crossed
+                    // HERE, once, instead of at each of its reads.
+                    let v = if self.homed.contains(&name) {
+                        self.need_atoi = true;
+                        format!("__sh_atoi({v})")
+                    } else {
+                        v
+                    };
+                    self.emit(&format!("{name_py} = {v}"))
+                }
                 None => self.emit(&format!("{name_py} = \"\"")),
             }
         }
