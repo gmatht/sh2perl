@@ -648,7 +648,20 @@ impl Collector {
                     // `${#name}`: length observes text — except
                     // `${#A[@]}` (a count), handled inside.
                     "len" => self.record_name_form(name, sink, enc, true),
-                    // substring / pattern ops observe the *text*.
+                    // `${s:off:len}` — the SUBJECT is text, but bash
+                    // evaluates the offsets in an ARITHMETIC context, so a
+                    // name read only there is NUMERIC-observed. This is what
+                    // lets a loop counter used only as a slice offset home as
+                    // a native int instead of being coerced at every use
+                    // (`s[__sh_atoi(i):__sh_atoi(i)+1]`).
+                    "slice" | "substr" | "substring" => {
+                        self.record_name_form(name, &Use::Text, enc, false);
+                        for (idx, a) in args.iter().enumerate().skip(2) {
+                            let sink2 = if idx < 4 { Use::Num } else { Use::Text };
+                            self.walk_expr(a, &sink2, enc);
+                        }
+                    }
+                    // pattern ops observe the *text*.
                     _ => {
                         self.record_name_form(name, &Use::Text, enc, false);
                         for a in args.iter().skip(2) {

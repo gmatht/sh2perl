@@ -893,10 +893,50 @@ pub fn seed(prog: &IrProgram, inputs: &Inputs) -> Seed {
     }
 }
 
+/// The names a renderer may home as a NATIVE INTEGER.
+///
+/// Three facts, each from a different analysis, and every one load-bearing:
+///
+/// - [`seed`] `.ints` — the numstr fixpoint: every ASSIGNMENT of the name is
+///   int-valued;
+/// - `numeric_observed::analyze` `.scalar(n)` — every READ of it reaches the
+///   program's output through a numeric coercion (a name also read as text —
+///   `"$x"`, `${#x}`, a string test — needs its string home and would lose
+///   content if homed as an int);
+/// A name in this set may still be written from TEXT — a `$1` copy, a
+/// capture — because `seed` only proves the value is *int-valued*. A consumer
+/// homing such a name must therefore coerce that write at the assignment
+/// (bash's numeric boundary: garbage → 0), which is one `atoi` per write
+/// instead of one per read. Skipping that coercion is what turned `x < 5``
+/// into a TypeError (063_09 / 063_hard_to_parse).
+///
+/// Render-local by design: the shared `IrProgram.var_types` is NOT modified,
+/// so a consumer opts in and the other backends are unaffected. The python
+/// renderer is the only consumer today; the verdict is offered to the C/Rust/
+/// estree renderers unchanged (C consumes [`seed`] directly at ingest).
+pub fn int_homed_scalars(prog: &IrProgram) -> HashSet<String> {
+    let empty_blocked = BTreeSet::new();
+    let empty_arrays = HashSet::new();
+    let verdict = seed(
+        prog,
+        &Inputs {
+            blocked_extra: &empty_blocked,
+            int_arrays: &empty_arrays,
+        },
+    );
+    let obs = crate::shir_passes::numeric_observed::analyze(prog);
+    verdict
+        .ints
+        .iter()
+        .filter(|n| obs.scalar(n))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{AssignTarget, IrType, StrStyle};
+    use crate::ir::{ArithAst, AssignTarget, IrType, StrStyle};
 
     fn prog_of(stmts: Vec<IrStmt>) -> IrProgram {
         IrProgram {
@@ -1176,5 +1216,82 @@ mod tests {
             !rp.get("g").is_some_and(|ps| ps.contains(&1)),
             "g position survived: {rp:?}"
         );
+    }
+
+    // ── int_homed_scalars: the three-fact conjunction ───────────────
+
+    /// `i=$((i+1))` — an arithmetic value, which `seed` reads as int-valued.
+    fn arith_assign(name: &str, rhs: IrExpr) -> IrStmt {
+        assign(name, rhs)
+    }
+
+    fn inc(name: &str) -> IrStmt {
+        arith_assign(
+            name,
+            IrExpr::Arith(
+                Box::new(ArithAst::Bin {
+                    op: "+".to_string(),
+                    lhs: Box::new(ArithAst::Var(name.to_string())),
+                    rhs: Box::new(ArithAst::Num(1)),
+                }),
+                None,
+            ),
+        )
+    }
+
+    /// `${s:$off:1}` — a slice read. bash evaluates the offset ARITHMETICALLY,
+    /// so a name read only here is numeric-observed (not text).
+    fn slice_read(subject: &str, off: &str) -> IrStmt {
+        IrStmt::Expr(IrExpr::Call {
+            func: "param".to_string(),
+            args: vec![
+                str("slice"),
+                str(subject),
+                str(&format!("${off}")),
+                str("1"),
+            ],
+        })
+    }
+
+    #[test]
+    fn int_homed_scalars_homes_an_arith_counter_read_as_a_slice_offset() {
+        let p = prog_of(vec![
+            assign("s", str("HELLO")),
+            assign("i", str("0")),
+            slice_read("s", "i"),
+            inc("i"),
+        ]);
+        let h = int_homed_scalars(&p);
+        assert!(h.contains("i"), "counter not homed: {h:?}");
+        assert!(!h.contains("s"), "text subject homed: {h:?}");
+    }
+
+    #[test]
+    fn int_homed_scalars_refuses_a_positional_copy_without_a_proven_position() {
+        // `i=$1`: seed's fixpoint only calls the copy int-valued when the
+        // callee's position is proven int; otherwise the text home stays and
+        // the consumer keeps the atoi boundary.
+        let p = prog_of(vec![
+            assign("i", str("0")),
+            assign("i", pos(1)),
+            slice_read("s", "i"),
+            inc("i"),
+        ]);
+        let h = int_homed_scalars(&p);
+        assert!(!h.contains("i"), "positional copy homed: {h:?}");
+    }
+
+    #[test]
+    fn int_homed_scalars_refuses_a_text_read() {
+        let p = prog_of(vec![
+            assign("i", str("0")),
+            IrStmt::Expr(IrExpr::Call {
+                func: "builtin".to_string(),
+                args: vec![str("echo"), IrExpr::Array(vec![str("$i")])],
+            }),
+            inc("i"),
+        ]);
+        let h = int_homed_scalars(&p);
+        assert!(!h.contains("i"), "text-read name homed: {h:?}");
     }
 }

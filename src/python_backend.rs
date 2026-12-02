@@ -1171,52 +1171,15 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
             .collect();
         crate::transforms::loop_int_lift::transform_with_types(&mut prog.stmts, &int_typed);
     }
-    // W1 numeric homing (shared `shir_passes::numstr`): a name whose every
-    // assignment is int-valued becomes a python `int`, so the renderer
-    // prints `i = 0` / `i += 1` / `i < n` instead of `i = "0"` and an
-    // `__sh_atoi(i)` around every use. The C backend does exactly this at
-    // ingest; the python renderer had no consumer at all.
-    let homed: HashSet<String> = {
-        let empty_blocked = BTreeSet::new();
-        let empty_arrays = HashSet::new();
-        let verdict = crate::shir_passes::numstr::seed(
-            &prog,
-            &crate::shir_passes::numstr::Inputs {
-                blocked_extra: &empty_blocked,
-                int_arrays: &empty_arrays,
-            },
-        );
-        // Only names the shared A2 verdict left as shell text: a frontend's
-        // own Int verdict already renders natively and must not be re-homed
-        // through a different rule. And only names whose every READ is
-        // numeric-observed: `ints` alone says every WRITE is int-valued, so a
-        // var still read as text (`${#x}`, `"$x"`, a string test) must keep
-        // its text home.
-        let obs = crate::shir_passes::numeric_observed::analyze(&prog);
-        // Every assignment must be INT-SHAPED, not merely "int-valued under
-        // the fixpoint": the fixpoint admits a capture / `$1` copy whose
-        // runtime text the renderer cannot coerce without keeping the string
-        // home (`063_09`, `063_hard_to_parse` regressed on the looser rule).
-        let int_shaped = |e: &crate::ir::IrExpr| match e {
-            crate::ir::IrExpr::Str(s, _) => s.trim().parse::<i64>().is_ok(),
-            crate::ir::IrExpr::Int(_) | crate::ir::IrExpr::Arith(..) => true,
-            _ => false,
-        };
-        let all_int_shaped = |n: &str| {
-            verdict
-                .assigns
-                .get(n)
-                .map(|vs| vs.iter().all(|(_, e)| int_shaped(e)))
-                .unwrap_or(false)
-        };
-        verdict
-            .ints
-            .into_iter()
-            .filter(|n| !prog.var_types.iter().any(|(k, _)| k == n))
-            .filter(|n| obs.scalar(n))
-            .filter(|n| all_int_shaped(n))
-            .collect()
-    };
+    // W1 numeric homing: the shared verdict (`shir_passes::numstr::
+    // int_homed_scalars`, unit-tested there) owns the soundness rule; the
+    // renderer only decides "not a name the frontend already typed". A homed
+    // name renders as a python `int`, so `i = "0"` / `__sh_atoi(i)` / an
+    // `__sh_atoi` around every use become `i = 0` / `i`.
+    let homed: HashSet<String> = crate::shir_passes::numstr::int_homed_scalars(&prog)
+        .into_iter()
+        .filter(|n| !prog.var_types.iter().any(|(k, _)| k == n))
+        .collect();
     let mut r = Render::default();
     r.var_types = prog.var_types.iter().cloned().collect();
     for n in &homed {
@@ -1379,6 +1342,21 @@ impl Render {
             self.var_types.get(name),
             Some(IrType::Int | IrType::Int32 | IrType::Int64 | IrType::UInt32 | IrType::UInt64)
         )
+    }
+
+    /// The int-SHAPE half of the homing rule (the shared contract in
+    /// `numstr::int_homed_scalars`): one of these writes already produces a
+    /// python int, so a homed target needs no coercion. Anything else (a
+    /// `$1` copy, a capture) crosses the `__sh_atoi` boundary at the WRITE.
+    fn int_shaped_expr(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Str(s, _) => s.trim().parse::<i64>().is_ok(),
+            IrExpr::Int(_) | IrExpr::Arith(..) => true,
+            IrExpr::Call { func, .. } => {
+                matches!(func.as_str(), "assign" | "arith" | "arithEval")
+            }
+            _ => false,
+        }
     }
 
     // ── never-written scan ──────────────────────────────────────────
@@ -3563,8 +3541,16 @@ impl Render {
     fn interp_part(&mut self, x: &IrExpr) -> String {
         match x {
             IrExpr::Var(n, _) => {
-                self.need_param_ops = true;
-                format!("__sh_scalar({})", self.py_ident(n))
+                // The caller wraps every part in `str(...)`, so a value that
+                // is NOT an array needs no `__sh_scalar` (bash's element-0
+                // rule only changes arrays). `interp_scalar` is the shared
+                // "may this be read bare?" test the f-string path uses.
+                if self.interp_scalar(x) {
+                    self.expr(x)
+                } else {
+                    self.need_param_ops = true;
+                    format!("__sh_scalar({})", self.py_ident(n))
+                }
             }
             // `$name` reaches an interpolation as `getVar`, not `Var`
             IrExpr::Call { func, .. } if func == "getVar" => {
@@ -3572,6 +3558,8 @@ impl Render {
                 // rule (element 0 for arrays) cannot apply to them.
                 let v = self.expr(x);
                 if v.starts_with("str(") || v.starts_with("__sh_hostname") {
+                    v
+                } else if self.interp_scalar(x) {
                     v
                 } else {
                     self.need_param_ops = true;
@@ -10023,6 +10011,12 @@ impl Render {
                         .trim_end_matches('}')
                         .to_string();
                     if Self::is_plain_name(&name) {
+                        // A homed name is ALREADY a python int (the shared
+                        // int_homed_scalars verdict): an atoi round-trip
+                        // would be a no-op the reader has to decode.
+                        if self.homed.contains(&name) {
+                            return self.py_ident(&name);
+                        }
                         self.need_atoi = true;
                         return format!("__sh_atoi({})", self.py_ident(&name));
                     }
@@ -10735,7 +10729,18 @@ impl Render {
                     }
                 }
                 let rhs = if self.is_num(&t.var) {
-                    self.expr_as_num(expr)
+                    let r = self.expr_as_num(expr);
+                    // A HOMED name is a python int, but the shared verdict
+                    // proves only that the VALUE is int-valued: a `$1` copy or
+                    // a capture still arrives as text. Coerce at the WRITE
+                    // (bash's numeric boundary: garbage → 0), so every read
+                    // can stay bare.
+                    if self.homed.contains(&t.var) && !Self::int_shaped_expr(expr) {
+                        self.need_atoi = true;
+                        format!("__sh_atoi({r})")
+                    } else {
+                        r
+                    }
                 } else {
                     match expr {
                         IrExpr::Call { func, args } if func == "captureWords" => {
@@ -10808,7 +10813,15 @@ impl Render {
                         // home makes `i < n` a TypeError (063_09's
                         // `args[i]` guard).
                         let v = match init.as_ref() {
-                            Some(e) if num => self.expr_as_num(e),
+                            Some(e) if num => {
+                                let r = self.expr_as_num(e);
+                                if self.homed.contains(&d.name) && !Self::int_shaped_expr(e) {
+                                    self.need_atoi = true;
+                                    format!("__sh_atoi({r})")
+                                } else {
+                                    r
+                                }
+                            }
                             _ => init_expr.clone().unwrap_or_else(|| {
                                 if num {
                                     "0".into()
@@ -12409,16 +12422,10 @@ impl Render {
         // Everything the PREAMBLE may reference: the body and the sub
         // definitions (already rendered above, so the flags are known).
         let preamble_uses = fs_src.clone();
-        // `__sh_scalar` is a DEPENDENCY of the param helpers (all three call
-        // it), so any of the four references needs the def.
-        let need_scalar = [
-            "__sh_scalar(",
-            "__sh_param_or(",
-            "__sh_param_set(",
-            "__sh_param_req(",
-        ]
-        .iter()
-        .any(|p| preamble_uses.contains(p));
+        // `__sh_scalar` is emitted only if the BODY calls it: the param
+        // helpers inline the array rule themselves (the one-line expression
+        // below), so referencing a param helper no longer drags the def in.
+        let need_scalar = preamble_uses.contains("__sh_scalar(");
         let use_rm = fs_src.contains("__sh_rm(");
         let use_mkdir = fs_src.contains("__sh_mkdir(");
         let use_touch = fs_src.contains("__sh_touch(");
@@ -12787,15 +12794,18 @@ impl Render {
             self.emit("    return v");
             self.emit("");
         }
+        // bash's array rule (a bare `${arr}` names ELEMENT 0, never the
+        // list) inlined instead of calling `__sh_scalar`: a helper that only
+        // another helper needs is noise in every emitted program.
         if preamble_uses.contains("__sh_param_or(") {
             self.emit("def __sh_param_or(v, d):");
-            self.emit("    v = __sh_scalar(v)");
+            self.emit("    v = (v[0] if v else \"\") if isinstance(v, (list, tuple)) else v");
             self.emit("    return v if v != \"\" else d");
             self.emit("");
         }
         if preamble_uses.contains("__sh_param_set(") {
             self.emit("def __sh_param_set(name, v, d):");
-            self.emit("    v = __sh_scalar(v)");
+            self.emit("    v = (v[0] if v else \"\") if isinstance(v, (list, tuple)) else v");
             self.emit("    if v == \"\":");
             self.emit("        globals()[name] = d");
             self.emit("        os.environ[name] = str(d)");
@@ -12805,7 +12815,7 @@ impl Render {
         }
         if preamble_uses.contains("__sh_param_req(") {
             self.emit("def __sh_param_req(v, msg):");
-            self.emit("    v = __sh_scalar(v)");
+            self.emit("    v = (v[0] if v else \"\") if isinstance(v, (list, tuple)) else v");
             self.emit("    if v == \"\":");
             self.emit("        sys.stderr.write(str(msg) + chr(10))");
             self.emit("        sys.exit(2)");
