@@ -15,6 +15,16 @@
 use crate::ir::{ArithAst, InterpPart, IrExpr, IrProgram, IrStmt, IrType};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// One rendered piece of an interpolated word or a printf format: shell
+/// literal text, a python expression to stringify, or an already-complete
+/// python string expression (`Raw` — never f-string-embeddable, e.g. a
+/// `"x" * n` repeat or a join comprehension).
+enum FPart {
+    Lit(String),
+    Expr(String),
+    Raw(String),
+}
+
 #[derive(Default)]
 pub struct Render {
     out: Vec<String>,
@@ -1161,6 +1171,21 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     // builtin-op fallback arm (shir-builtin-op-20260816): the python
     // backend has NOT accepted the `builtin` op — render as exec.
     crate::transforms::builtin::fallback_builtin_to_exec(&mut prog);
+    // W5 text: consume the shared `cat_heredoc` fold instead of re-deriving
+    // its shape. `cat <<'EOF'` (or an interpolating body with nothing to
+    // expand) becomes `IrStmt::Output`, the node this renderer prints
+    // natively — which also lets the status analysis see that no command is
+    // left to observe, so the register and `sys.exit` disappear with it.
+    // Measured over the 549 renders: this fold changes exactly one program
+    // (079_heredoc_interpolation: `sys.stdout.write` + `sys.exit(__sh_rc)` →
+    // `print`, dropping the background-print preamble); the sibling text
+    // folds (`echo_fold`, `affix_strip_fold`) were measured to change NO
+    // render (python's echo/param arms already emit `print` and
+    // `removeprefix`), so they are deliberately not run here.
+    crate::transforms::cat_heredoc::transform(&mut prog.stmts);
+    for sub in prog.subs.iter_mut() {
+        crate::transforms::cat_heredoc::transform(&mut sub.body);
+    }
     // A2: the type verdicts are computed at serialization time in the JSON
     // path; the library path must run the same analysis. A frontend that
     // EMITTED typed var_types (the imperative C-family frontends: Int32/
@@ -3603,42 +3628,153 @@ impl Render {
     }
 
     fn interp(&mut self, parts: &[InterpPart]) -> String {
-        // A plain scalar read is f-string-safe: `f"i={i}"` is the idiomatic
-        // spelling, and Python's implicit `str()` replaces both the
-        // `str(__sh_scalar(x))` wrapper and the `+` concatenation. Only a
-        // value that may be a LIST needs the scalar rule (`${arr}` = element
-        // 0), so array names stay on the concatenation path.
-        let fstr_ok = parts.iter().all(|p| match p {
-            InterpPart::Lit(_) => true,
-            InterpPart::Expr(x) => self.fstring_safe(x) && self.interp_scalar(x),
-        });
-        if fstr_ok {
-            let mut s = String::from("f\"");
-            for p in parts {
-                match p {
-                    InterpPart::Lit(t) => s.push_str(&Self::py_fstr_lit(t)),
-                    InterpPart::Expr(x) => {
-                        s.push('{');
-                        s.push_str(&self.expr(x));
-                        s.push('}');
+        // Render every dynamic part ONCE, then pick the spelling. The
+        // f-string is the idiomatic one (`f"i={i}"`), and it is chosen
+        // whenever every replacement field is legal before PEP 701: no
+        // backslash/newline (a pre-3.12 f-string cannot carry one) and no
+        // clash with the delimiter. A field that cannot be embedded keeps
+        // the `"a" + str(b)` chain.
+        let mut pieces: Vec<FPart> = Vec::new();
+        let mut lit = String::new();
+        for p in parts {
+            match p {
+                InterpPart::Lit(t) => lit.push_str(t),
+                InterpPart::Expr(x) => {
+                    // A constant part (copy-propagation inlined a literal)
+                    // is TEXT, not a replacement field: `f"hello world"`,
+                    // never `f"hello {'world'}"`.
+                    if let IrExpr::Str(s, _) = x.as_ref() {
+                        lit.push_str(s);
+                        continue;
                     }
+                    if !lit.is_empty() {
+                        pieces.push(FPart::Lit(std::mem::take(&mut lit)));
+                    }
+                    pieces.push(FPart::Expr(self.interp_part(x)));
                 }
             }
-            s.push('"');
-            s
-        } else {
-            let mut bits = Vec::new();
-            for p in parts.clone() {
-                match p {
-                    InterpPart::Lit(t) => bits.push(Self::py_str(&t)),
-                    InterpPart::Expr(x) => {
-                        let code = self.interp_part(&x);
-                        bits.push(format!("str({code})"));
-                    }
-                }
-            }
-            format!("({})", bits.join(" + "))
         }
+        if !lit.is_empty() {
+            pieces.push(FPart::Lit(lit));
+        }
+        Self::fstring_or_concat(&pieces)
+    }
+
+    /// Print an already-rendered text/expression part list: an `f"…"` when
+    /// [`Self::fstring`] accepts every field, else the `+` concatenation.
+    /// The f-string stringifies a field implicitly, so a whole `str(...)`
+    /// wrapper is unwrapped first (`f"{i}"`, never `f"{str(i)}"`).
+    fn fstring_or_concat(pieces: &[FPart]) -> String {
+        if let Some(s) = Self::fstring(pieces) {
+            return s;
+        }
+        let bits: Vec<String> = pieces
+            .iter()
+            .map(|p| match p {
+                FPart::Lit(t) => Self::py_str(t),
+                FPart::Expr(c) => format!("str({})", Self::strip_str(c)),
+                FPart::Raw(c) => c.clone(),
+            })
+            .collect();
+        if bits.len() == 1 {
+            return bits.into_iter().next().unwrap();
+        }
+        format!("({})", bits.join(" + "))
+    }
+
+    /// `f"…"` for a rendered part list, or None when a field is not
+    /// ppe-498-legal on python 3.6-3.11: a backslash or a brace in the
+    /// expression, a `#`, or a quote the chosen delimiter cannot carry.
+    fn fstring(pieces: &[FPart]) -> Option<String> {
+        let mut codes: Vec<&str> = Vec::new();
+        for p in pieces {
+            match p {
+                FPart::Expr(c) => {
+                    let e = Self::strip_str(c);
+                    if e.contains(['\\', '\n', '\r', '{', '}', '#']) {
+                        return None;
+                    }
+                    codes.push(e);
+                }
+                FPart::Lit(_) => {}
+                FPart::Raw(_) => return None,
+            }
+        }
+        let q = if !codes.iter().any(|c| c.contains('"')) {
+            '"'
+        } else if !codes.iter().any(|c| c.contains('\'')) {
+            '\''
+        } else {
+            return None;
+        };
+        let mut s = String::from("f");
+        s.push(q);
+        for p in pieces {
+            match p {
+                FPart::Lit(t) => s.push_str(&Self::fstr_lit(t, q)),
+                FPart::Expr(c) => {
+                    s.push('{');
+                    s.push_str(Self::strip_str(c));
+                    s.push('}');
+                }
+                FPart::Raw(_) => return None,
+            }
+        }
+        s.push(q);
+        Some(s)
+    }
+
+    /// Strip a WHOLE `str(...)` wrapper: `str(x)` → `x`, anything else
+    /// unchanged. Deliberately syntactic and conservative: a parenthesis
+    /// inside a string literal makes the depth check bail out.
+    fn strip_str(code: &str) -> &str {
+        let Some(inner) = code
+            .strip_prefix("str(")
+            .and_then(|r| r.strip_suffix(')'))
+        else {
+            return code;
+        };
+        let mut depth = 0i32;
+        for c in inner.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => {
+                    if depth == 0 {
+                        return code;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            inner
+        } else {
+            code
+        }
+    }
+
+    /// Escape a literal for an f-string body delimited by `q`: string
+    /// escapes plus brace doubling (a bare brace opens a field).
+    fn fstr_lit(s: &str, q: char) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            match c {
+                '{' => out.push_str("{{"),
+                '}' => out.push_str("}}"),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                c if c == q => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                c if (c as u32) < 32 => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
     }
 
     /// May this interpolation part use the PLAIN value (no `__sh_scalar`)?
@@ -3660,47 +3796,9 @@ impl Render {
         }
     }
 
-    /// Can this expression be embedded in an f-string `{...}` (i.e. its
-    /// rendering contains no `"` or backslash)?
-    fn fstring_safe(&self, e: &IrExpr) -> bool {
-        match e {
-            IrExpr::Var(_, _) | IrExpr::Ident(_) | IrExpr::Int(_) | IrExpr::Bool(_) => true,
-            IrExpr::Arith(a, _) => self.arith_safe(a),
-            IrExpr::Call { func, args } if func == "getVar" => {
-                // known vars render to bare idents; unknown → sh2_getVar("..")
-                matches!(args.first(), Some(IrExpr::Str(name, _))
-                    if matches!(name.as_str(), "?" | "$")
-                        || self.var_types.contains_key(name)
-                        || (self.written.contains(name) && !self.store_written.contains(name)))
-            }
-            _ => false,
-        }
-    }
-
-    fn arith_safe(&self, a: &ArithAst) -> bool {
-        match a {
-            ArithAst::Num(_) | ArithAst::Var(_) => true,
-            ArithAst::Bin { lhs, rhs, .. } => self.arith_safe(lhs) && self.arith_safe(rhs),
-            ArithAst::Un { arg, .. } => self.arith_safe(arg),
-            ArithAst::Cond { test, then, else_ } => {
-                self.arith_safe(test) && self.arith_safe(then) && self.arith_safe(else_)
-            }
-            _ => false,
-        }
-    }
-
-    /// Escape a literal for an f-string body: py_str plus brace doubling.
+    /// Escape a literal for a `"`-delimited f-string body.
     fn py_fstr_lit(s: &str) -> String {
-        let mut out = String::new();
-        for c in s.chars() {
-            match c {
-                '{' => out.push_str("{{"),
-                '}' => out.push_str("}}"),
-                c => out.push(c),
-            }
-        }
-        let inner = Self::py_str(&out);
-        inner[1..inner.len() - 1].to_string()
+        Self::fstr_lit(s, '"')
     }
 
     /// A runtime-store call the preamble implements (the sh2.* subset for
@@ -3927,7 +4025,7 @@ impl Render {
                                         Some(pieces) => {
                                             self.emit(&format!(
                                                 "{m} = {}",
-                                                pieces.join(" + ")
+                                                Self::fstring_or_concat(&pieces)
                                             ));
                                             self.rc_reset();
                                             return "None".into();
@@ -7647,7 +7745,7 @@ impl Render {
     /// The formatted VALUE parts of a printf call, or None when only
     /// the bash fallback can render it. Shared by the printing path
     /// (printf_call) and the assigning path (`printf -v NAME`).
-    fn printf_pieces(&mut self, items: &[IrExpr]) -> Option<Vec<String>> {
+    fn printf_pieces(&mut self, items: &[IrExpr]) -> Option<Vec<FPart>> {
         let _: &IrExpr = items.first()?;
         // Accept both a bare Str format and an Interpolate whose parts are
         // all literal (the common `printf '%s' "$x"` shape from the shell
@@ -7714,11 +7812,11 @@ impl Render {
                             })
                             .collect();
                         let m = self.py_ident(&nm);
-                        return Some(vec![format!(
+                        return Some(vec![FPart::Raw(format!(
                             "''.join(({} + {}) for __sh_e in {m})",
                             per_el.join(" + "),
                             "''"
-                        )]);
+                        ))]);
                     }
                 }
             }
@@ -7740,32 +7838,35 @@ impl Render {
         } else {
             (arg_exprs.len() + n_specs - 1) / n_specs
         };
-        let mut pieces: Vec<String> = Vec::new();
+        let mut pieces: Vec<FPart> = Vec::new();
         if n_specs == 0 {
             // no specs: the format text repeats once per arg
-            let text = Self::py_str(&Self::printf_unescape(&fmt));
+            let text = Self::printf_unescape(&fmt);
             if passes > 1 {
-                pieces.push(format!("({text} * {passes})"));
+                pieces.push(FPart::Raw(format!("({} * {passes})", Self::py_str(&text))));
             } else {
-                pieces.push(text);
+                pieces.push(FPart::Lit(text));
             }
         } else {
             let mut ai = 0usize;
             for _pass in 0..passes {
                 for (text, spec) in &els {
                     if let Some((_, _, _, conv)) = spec {
+                        let src = fmt_args.get(ai).copied();
                         let arg = arg_exprs.get(ai).cloned().unwrap_or_else(|| "\"\"".into());
                         ai += 1;
-                        match conv {
-                            's' => pieces.push(format!("str({arg})")),
-                            'd' | 'i' | 'u' => {
+                        // A literal `%s` arg is text: print it in place
+                        // (`f"n=5"`), never `f"n={\"5\"}"`.
+                        match (conv, src) {
+                            ('s', Some(IrExpr::Str(s, _))) => pieces.push(FPart::Lit(s.clone())),
+                            ('d' | 'i' | 'u', _) => {
                                 self.need_atoi = true;
-                                pieces.push(format!("str(__sh_atoi({arg}))"));
+                                pieces.push(FPart::Expr(format!("__sh_atoi({arg})")));
                             }
-                            _ => unreachable!("printf_parse gates the conversions"),
+                            _ => pieces.push(FPart::Expr(arg)),
                         }
                     } else {
-                        pieces.push(Self::py_str(&Self::printf_unescape(text)));
+                        pieces.push(FPart::Lit(Self::printf_unescape(text)));
                     }
                 }
             }
@@ -7782,7 +7883,7 @@ impl Render {
             _ => return self.printf_fallback(args),
         };
         match self.printf_pieces(&items) {
-            Some(pieces) => format!("sys.stdout.write({})", pieces.join(" + ")),
+            Some(pieces) => format!("sys.stdout.write({})", Self::fstring_or_concat(&pieces)),
             None => self.printf_fallback(args),
         }
     }
@@ -15247,5 +15348,49 @@ mod tests {
         let py = shir_to_python(&prog);
         assert!(py.contains("def f("), "function definition:\n{py}");
         assert!(!py.contains("f = \"\""), "function name hoisted as var:\n{py}");
+    }
+
+    /// W5: an interpolation prints as an f-string, and the delimiter follows
+    /// what the fields actually contain (`'` once a field has a `"`), so the
+    /// `+ str(...)` chain only survives where PEP 498 forbids the field.
+    #[test]
+    fn interpolation_prefers_an_fstring_and_picks_its_delimiter() {
+        let p = |lit: &str, code: &str| vec![FPart::Lit(lit.into()), FPart::Expr(code.into())];
+        assert_eq!(Render::fstring_or_concat(&p("x=", "x")), "f\"x={x}\"");
+        // a field with a `"` moves the delimiter; the literal escapes its own `'`
+        assert_eq!(
+            Render::fstring_or_concat(&p("it's ", "os.environ[\"A\"]")),
+            "f'it\\'s {os.environ[\"A\"]}'"
+        );
+        // a backslash cannot appear in a pre-3.12 field: keep the concat
+        assert_eq!(
+            Render::fstring_or_concat(&p("a=", "v.rstrip(\"\\n\")")),
+            "(\"a=\" + str(v.rstrip(\"\\n\")))"
+        );
+        // a field with BOTH quote kinds has no legal delimiter before 3.12
+        let both = vec![FPart::Expr("f(\"a\", 'b')".into())];
+        assert_eq!(Render::fstring_or_concat(&both), "str(f(\"a\", 'b'))");
+    }
+
+    /// A whole `str(...)` wrapper is unwrapped inside a field (the f-string
+    /// stringifies already), and literal braces are doubled.
+    #[test]
+    fn fstring_unwraps_str_and_doubles_braces() {
+        let parts = vec![
+            FPart::Lit("a{b} ".into()),
+            FPart::Expr("str(__sh_rc)".into()),
+        ];
+        assert_eq!(Render::fstring_or_concat(&parts), "f\"a{{b}} {__sh_rc}\"");
+    }
+
+    /// `strip_str` only unwraps a WHOLE `str(...)`: a paren that closes
+    /// before the last character, or an unbalanced tail, is left alone.
+    #[test]
+    fn strip_str_only_strips_a_whole_wrapper() {
+        assert_eq!(Render::strip_str("str(x)"), "x");
+        assert_eq!(Render::strip_str("str(f())"), "f()");
+        assert_eq!(Render::strip_str("str(x) + y"), "str(x) + y");
+        assert_eq!(Render::strip_str("str(a), b)"), "str(a), b)");
+        assert_eq!(Render::strip_str("v.rstrip(\"x\")"), "v.rstrip(\"x\")");
     }
 }
