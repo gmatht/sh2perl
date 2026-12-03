@@ -627,8 +627,9 @@ pub fn unlifted_write_refusal(
     stmts: &[IrStmt],
     stmt_lines: &[(usize, usize)],
     target: &str,
+    source: Option<&str>,
 ) -> Option<String> {
-    let writes = fbdev_frame::unlifted_writes(stmts, stmt_lines);
+    let writes = fbdev_frame::unlifted_writes(stmts, stmt_lines, source);
     if writes.is_empty() {
         return None;
     }

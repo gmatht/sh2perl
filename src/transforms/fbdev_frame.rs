@@ -46,11 +46,12 @@
 //!   no longer compiles to a doomed `fopen("/dev/fb0")`. `unlifted_writes`
 //!   is what the compiler asks AFTER this pass: every write still standing
 //!   is one this pass could not lower, and the C backend turns it into a
-//!   `#error` naming the producer AND the shell source line (see
-//!   `c_backend::shir_to_c`). The line is the parser's top-level
-//!   `stmt_lines` entry; a statement it has none for says `line unknown:`
-//!   rather than guessing. A file write that fails at run time on every box
-//!   without a framebuffer is a guess; REFUSE > GUESS.
+//!   `#error` naming the producer and the source LOCATION as `file:line:`
+//!   (see `c_backend::shir_to_c_named`). The line is the parser's top-level
+//!   `stmt_lines` entry and the file is the basename of the source the
+//!   caller read; a statement the parser has no line for says
+//!   `file:line unknown:` rather than guessing. A file write that fails at
+//!   run time on every box without a framebuffer is a guess; REFUSE > GUESS.
 //!
 //! ## The READ side
 //!
@@ -473,7 +474,16 @@ fn lift_expr(e: &mut IrExpr) -> bool {
 /// generate the program (`#error`), because the alternative is a compiled
 /// binary whose only device write is a `fopen` that fails on every box
 /// without a framebuffer.
-pub fn unlifted_writes(stmts: &[IrStmt], stmt_lines: &[(usize, usize)]) -> Vec<String> {
+/// `source` names the file the program was read from, so each sentence can
+/// point at `file:line:`. `None` keeps the line-only spelling (a caller that
+/// has no file — a synthesized program, an A1 round-trip). Every sentence is
+/// built line-first, so attaching the file is one rewrite at the end rather
+/// than a parameter on every scan arm.
+pub fn unlifted_writes(
+    stmts: &[IrStmt],
+    stmt_lines: &[(usize, usize)],
+    source: Option<&str>,
+) -> Vec<String> {
     let vn = printf_v_targets(stmts);
     let mut out = Vec::new();
     for (i, st) in stmts.iter().enumerate() {
@@ -487,7 +497,32 @@ pub fn unlifted_writes(stmts: &[IrStmt], stmt_lines: &[(usize, usize)]) -> Vec<S
             .map(|(_, line)| *line);
         unlifted_stmt(st, &mut out, &vn, line);
     }
-    out
+    match source {
+        Some(src) => out.into_iter().map(|m| located(src, &m)).collect(),
+        None => out,
+    }
+}
+
+/// `line N: why` -> `file:N: why`; `line unknown: why` -> `file:line unknown:
+/// why`. The file is added only when the caller knows it; the absence of a
+/// line is never hidden behind a file name that would make it look located.
+///
+/// The tag carries the file's BASENAME, not the path it was read from. A
+/// compiler diagnostic is for the person holding the file (`prog.sh:6:`),
+/// the directory is the caller's business, and a harness that pins the
+/// sentence cannot embed a temp-directory path that changes per run.
+fn located(source: &str, msg: &str) -> String {
+    let name = std::path::Path::new(source)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| source.to_string());
+    match msg.strip_prefix("line ") {
+        Some(rest) => match rest.strip_prefix("unknown: ") {
+            Some(tail) => format!("{name}:line unknown: {tail}"),
+            None => format!("{name}:{rest}"),
+        },
+        None => format!("{name}: {msg}"),
+    }
 }
 
 /// The source-line tag of a refusal sentence: `line N: ` when the parser
@@ -1108,12 +1143,12 @@ mod tests {
                 interpolate: false,
             }],
         }];
-        assert!(unlifted_writes(&stmts, &[])[0].contains("`echo`"));
+        assert!(unlifted_writes(&stmts, &[], None)[0].contains("`echo`"));
         // …and after the pass the liftable forms are gone, so the detector
         // is about what is LEFT, not about device writes in general.
         let mut lifted = vec![printf_redirect(vec![s("%s"), var("frame")], "/dev/fb0")];
         assert!(transform(&mut lifted));
-        assert!(unlifted_writes(&lifted, &[]).is_empty());
+        assert!(unlifted_writes(&lifted, &[], None).is_empty());
     }
 
     /// The refusal names WHERE in the shell source the write is, from the
@@ -1130,12 +1165,24 @@ mod tests {
                 interpolate: false,
             }],
         }];
-        let named = unlifted_writes(&stmts, &[(0, 7)]);
+        let named = unlifted_writes(&stmts, &[(0, 7)], None);
         assert!(named[0].starts_with("line 7: "), "{named:?}");
         // No recorded line: the sentence says so; it never quietly omits
         // the tag or reuses an index that no longer names this statement.
-        let unnamed = unlifted_writes(&stmts, &[]);
+        let unnamed = unlifted_writes(&stmts, &[], None);
         assert!(unnamed[0].starts_with("line unknown: "), "{unnamed:?}");
+        // With the source file the line is a location: `file:line:`. The
+        // absence of a line stays named rather than being papered over with
+        // the file name, which would make it look located.
+        // A path is reduced to its basename: the line is a location a
+        // person can open, not a temp directory the harness happened to use.
+        let sourced = unlifted_writes(&stmts, &[(0, 7)], Some("/tmp/build/prog.sh"));
+        assert!(sourced[0].starts_with("prog.sh:7: "), "{sourced:?}");
+        let sourced_unknown = unlifted_writes(&stmts, &[], Some("prog.sh"));
+        assert!(
+            sourced_unknown[0].starts_with("prog.sh:line unknown: "),
+            "{sourced_unknown:?}"
+        );
     }
 
     /// `printf -v frame '%b' …` DECODES bytes into a variable; a frame
@@ -1159,7 +1206,7 @@ mod tests {
             matches!(&stmts[1], IrStmt::Redirect { .. }),
             "the write is left standing for the refusal to name"
         );
-        let d = unlifted_writes(&stmts, &[]);
+        let d = unlifted_writes(&stmts, &[], None);
         assert_eq!(d.len(), 1, "{d:?}");
         assert!(d[0].contains("`printf -v`"), "{}", d[0]);
         assert!(d[0].contains("${frame}"), "{}", d[0]);
@@ -1171,7 +1218,7 @@ mod tests {
             "/dev/fb0",
         )];
         assert!(transform(&mut plain));
-        assert!(unlifted_writes(&plain, &[]).is_empty());
+        assert!(unlifted_writes(&plain, &[], None).is_empty());
     }
 
     #[test]
@@ -1195,7 +1242,7 @@ mod tests {
         set_target(Some("perl"));
         apply(&mut stmts);
         assert!(matches!(&stmts[0], IrStmt::Redirect { .. }));
-        assert_eq!(unlifted_writes(&stmts, &[]).len(), 1);
+        assert_eq!(unlifted_writes(&stmts, &[], None).len(), 1);
         set_target(None);
     }
 }

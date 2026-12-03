@@ -10706,7 +10706,13 @@ fn expand_static_evals(stmts: &mut Vec<IrStmt>, depth: usize) {
     *stmts = out;
 }
 
-pub fn shir_to_c(prog: &IrProgram) -> String {
+pub fn shir_to_c(prog: &IrProgram) -> String { shir_to_c_named(prog, None) }
+
+/// [`shir_to_c`] with the SOURCE FILE attached to an fbdev-frame refusal, so
+/// the emitted `#error` names `file:line` and not just the line the write is
+/// on. Callers that only hold the IR (tests, the A1 round-trip) use
+/// `shir_to_c` and get the line-only spelling.
+pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     let mut prog = prog.clone();
     // STATIC `eval` INLINING, HERE and not at render time. A literal
     // `eval '<text>'` denotes the statements of `<text>` and nothing else,
@@ -11779,7 +11785,8 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
     // painted the frames before it. An `#error` puts the refusal in front of
     // whoever wrote the program, names the producer, and cannot be ignored by
     // the build.
-    let unlifted = crate::transforms::fbdev_frame::unlifted_writes(&prog.stmts, &prog.stmt_lines);
+    let unlifted =
+        crate::transforms::fbdev_frame::unlifted_writes(&prog.stmts, &prog.stmt_lines, source);
     if !unlifted.is_empty() {
         // The generated source is a REFUSAL, not a program: emitting the
         // body would leave the very `fopen("/dev/fb0")` this check exists
