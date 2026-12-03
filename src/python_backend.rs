@@ -13492,7 +13492,10 @@ impl Render {
             self.emit("");
         }
         if self.need_io {
-            self.emit_import("import io");
+            // No `import io` here: the pending-output buffer is a plain list
+            // and the flush goes through `sys.stdout` (the import was left
+            // over from an `io.StringIO` form). A module that imported `io`
+            // and never named it was the static gate's first finding.
             self.emit("__sh_bg = []");
             // `(cmd)&` output is emitted in bash AFTER the foreground
             // echo lines, when the child finally writes. The generated
@@ -13693,7 +13696,12 @@ impl Render {
             self.emit("        return []");
             self.emit("");
         }
-        if self.need_subprocess && !used.is_empty() {
+        // `used` is the authoritative demand: a sh2.* RUNTIME body (the
+        // arrow-lambda capture) calls `__sh_env` without ever setting
+        // `need_subprocess`, and gating the group on that flag alone emitted
+        // a call to a def it then skipped (10 `undefined name '__sh_env'`
+        // sites — the static gate's second finding).
+        if !used.is_empty() {
             // Emit the helper set into a scratch buffer, then keep only the
             // definitions the rendered program references (`used`). Each
             // helper is a `def __sh_…` at column 0; blank lines belong to the
