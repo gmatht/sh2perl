@@ -92,6 +92,13 @@ pub struct Render {
     /// the `extglob`/`nocasematch` shopt state at the match site
     /// (`[[ $f == !(*.min).js ]]`, `case` under nocasematch)
     need_glob_match: bool,
+    /// The emitted program never runs `shopt`, so `extglob`/`nocasematch` are
+    /// provably at the preamble's defaults and a literal pattern the shared
+    /// `shir_passes::glob_match` classifier accepts can be emitted as
+    /// `fnmatch.fnmatchcase` — the dispatcher's own last line — instead of
+    /// dragging in the 5-helper backtracking matcher. Set once per program
+    /// from the IR (`glob_match::program_changes_shopt`).
+    shopt_default: bool,
     /// `[[ ]]` equality needs the same nocasematch fold (`__sh_str_eq`).
     need_str_eq: bool,
     /// arith assignment/incdec store-back helpers (`__sh_aset`).
@@ -1247,6 +1254,11 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     // them. Computed before rendering so a `fnValue` call site can tell
     // "the callee returned these bytes" from "the callee printed them".
     r.value_fns = value_returning_fns(&prog.stmts);
+    // A program that never runs `shopt` keeps `extglob`/`nocasematch` at the
+    // preamble's defaults, which is half of the literal-glob lowering's proof
+    // (`shir_passes::glob_match`). Program-wide on purpose: the flags are read
+    // at the match site, so one `shopt -s extglob` anywhere vetoes them all.
+    r.shopt_default = !crate::shir_passes::glob_match::program_changes_shopt(&prog);
     r.collect_writes(&prog.stmts);
     r.program(&prog);
     // A program whose emitted text never READS the status register cannot
@@ -1262,6 +1274,18 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     {
         r.out = out;
     }
+    // A zero-value runtime global the emitted text never mentions again is
+    // dead (`__sh_mem_seq = 0` beside a helper set that never allocates,
+    // `__sh_rc = 0` after `status_reads` proved nothing observes it). The
+    // preamble is written before the body and the helper set are known, so
+    // the gate is a verdict on the rendered lines — shared and unit-tested in
+    // `shir_passes::dead_predecl`; the runtime namespace is this backend's to
+    // name (`__sh_env` never exports a `__`-prefixed global, so a dropped
+    // one cannot change a child's environment).
+    r.out = crate::shir_passes::dead_predecl::strip_unread(&r.out, |n| {
+        n.starts_with("__sh") || n.starts_with("__SH")
+    })
+    .lines;
     let src = r.out.join("\n");
     // Non-UTF-8 source bytes ride as PUA markers (U+F800+byte — see
     // otranspilerl's read_source, which cannot put a raw 0xE9 in a String).
@@ -2161,6 +2185,31 @@ impl Render {
             || p.contains("@(")
             || p.contains("+(")
             || p.contains("!(")
+    }
+
+    /// The literal text of a pattern TOKEN, when the token is one plain word:
+    /// `None` if it carries a `$`/backtick (an expansion, so the pattern is a
+    /// value, not text) or whitespace (several words, or a quoted space we do
+    /// not need to lower around). `Self::strip_quotes` folds `"*.txt"` and
+    /// `*."txt"` to the text bash would match, which is what the classifier
+    /// has to see.
+    fn pattern_text(tok: &str) -> Option<String> {
+        let t = tok.trim();
+        if t.is_empty() || t.contains('$') || t.contains('`') || t.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(Self::strip_quotes(t))
+    }
+
+    /// May this literal pattern be emitted as `fnmatch.fnmatchcase`?
+    ///
+    /// Both halves are shared verdicts (`shir_passes::glob_match`): the
+    /// pattern needs none of the runtime matcher's normalisations, and the
+    /// program never runs `shopt`, so `extglob`/`nocasematch` are at their
+    /// preamble defaults — in which case the dispatcher could only ever
+    /// reach its `fnmatch` tail, and the 5-helper matcher is dead weight.
+    fn lower_literal_glob(&self, text: &str) -> bool {
+        crate::shir_passes::glob_match::can_lower(text, !self.shopt_default)
     }
 
     /// True when the operand is ONE fully quoted word (`"a*"`, `'a*'`).
@@ -3676,17 +3725,25 @@ impl Render {
                 FPart::Raw(c) => c.clone(),
             })
             .collect();
-        if bits.len() == 1 {
-            return bits.into_iter().next().unwrap();
+        match bits.as_slice() {
+            [one] => one.clone(),
+            _ => format!("({})", bits.join(" + ")),
         }
-        format!("({})", bits.join(" + "))
     }
 
-    /// `f"…"` for a rendered part list, or None when a field is not
-    /// ppe-498-legal on python 3.6-3.11: a backslash or a brace in the
-    /// expression, a `#`, or a quote the chosen delimiter cannot carry.
+    /// `f"…"` for a rendered part list, or None when a field is not legal
+    /// before PEP 701 (a backslash, newline, brace or `#` in the expression,
+    /// or a quote the chosen delimiter cannot carry). A `Raw` piece is
+    /// already-complete python text whose spelling an f-string would have to
+    /// re-escape, so one disqualifies the whole list.
+    ///
+    /// Two passes because the delimiter depends on EVERY field: the first
+    /// collects the fields (stripped once) and rejects the list, the second
+    /// prints them in order. The second pass cannot see a `Raw` — the first
+    /// already returned on one — and `fields` holds exactly one entry per
+    /// `Expr`, which is what the index counts.
     fn fstring(pieces: &[FPart]) -> Option<String> {
-        let mut codes: Vec<&str> = Vec::new();
+        let mut fields: Vec<&str> = Vec::with_capacity(pieces.len());
         for p in pieces {
             match p {
                 FPart::Expr(c) => {
@@ -3694,30 +3751,31 @@ impl Render {
                     if e.contains(['\\', '\n', '\r', '{', '}', '#']) {
                         return None;
                     }
-                    codes.push(e);
+                    fields.push(e);
                 }
                 FPart::Lit(_) => {}
                 FPart::Raw(_) => return None,
             }
         }
-        let q = if !codes.iter().any(|c| c.contains('"')) {
+        let q = if !fields.iter().any(|f| f.contains('"')) {
             '"'
-        } else if !codes.iter().any(|c| c.contains('\'')) {
+        } else if !fields.iter().any(|f| f.contains('\'')) {
             '\''
         } else {
             return None;
         };
         let mut s = String::from("f");
         s.push(q);
+        let mut next = 0usize;
         for p in pieces {
             match p {
                 FPart::Lit(t) => s.push_str(&Self::fstr_lit(t, q)),
-                FPart::Expr(c) => {
+                _ => {
                     s.push('{');
-                    s.push_str(Self::strip_str(c));
+                    s.push_str(fields[next]);
                     s.push('}');
+                    next += 1;
                 }
-                FPart::Raw(_) => return None,
             }
         }
         s.push(q);
@@ -8212,10 +8270,24 @@ impl Render {
                         // `?(..)` into operators, nocasematch folds case.
                         // `__sh_glob_match` is the one place that reads
                         // that state (see the preamble block).
-                        self.need_glob_match = true;
-                        let pv = self.test_value(if ag { b } else { a });
-                        let pp = self.test_value(if ag { a } else { b });
-                        let m = format!("__sh_glob_match({pv}, {pp})");
+                        let (val_tok, pat_tok) = if ag { (b, a) } else { (a, b) };
+                        let pv = self.test_value(val_tok);
+                        // A LITERAL pattern with no construct the matcher would
+                        // rewrite, in a program that never runs `shopt`: emit the
+                        // dispatcher's own last line and let the matcher go.
+                        let lit = Self::pattern_text(pat_tok)
+                            .filter(|t| Self::has_glob(t) && self.lower_literal_glob(t));
+                        let m = match lit {
+                            Some(t) => {
+                                self.need_fnmatch = true;
+                                format!("fnmatch.fnmatchcase({pv}, {})", Self::py_str(&t))
+                            }
+                            None => {
+                                self.need_glob_match = true;
+                                let pp = self.test_value(pat_tok);
+                                format!("__sh_glob_match({pv}, {pp})")
+                            }
+                        };
                         if op == "!=" {
                             return Some(format!("(not {m})"));
                         }
@@ -11204,7 +11276,18 @@ impl Render {
                             }
                             if Self::has_glob(&p) {
                                 // case patterns are shopt-sensitive too
-                                // (nocasematch, extglob operators).
+                                // (nocasematch, extglob operators) — unless the
+                                // shared classifier proves the program never
+                                // touches shopt and the pattern needs no
+                                // normalisation (then this IS the tail arm).
+                                if self.lower_literal_glob(&p) {
+                                    self.need_fnmatch = true;
+                                    return format!(
+                                        "fnmatch.fnmatchcase({}, {})",
+                                        d,
+                                        Self::py_str(&p)
+                                    );
+                                }
                                 self.need_glob_match = true;
                                 format!("__sh_glob_match({}, {})", d, Self::py_str(&p))
                             } else {
@@ -13903,7 +13986,10 @@ impl Render {
         self.emit("");
         if !self.sh2_calls.is_empty() {
             self.emit("# sh2.* runtime — subset of harness/sh2-namespace.mjs");
-            self.emit("# (the C memory arena, the var store, arrays, tests)");
+            // Declared unconditionally here (the body and the filtered helper
+            // set are not rendered yet) and gated on the FINAL text by
+            // `shir_passes::dead_predecl`: a program whose only sh2 helper is
+            // e.g. `sh2_redirect` reads none of these.
             self.emit("__sh_store = {}");
             self.emit("__sh_mem = {}");
             self.emit("__sh_mem_seq = 0");
@@ -14957,6 +15043,36 @@ mod tests {
         let mut b = Render::default();
         let lit = b.test_render("$x = @(a|b)", false).expect("test");
         assert!(!lit.contains("__sh_glob_match"), "{lit}");
+    }
+
+    /// A literal pattern with no construct the runtime matcher rewrites is
+    /// emitted as the dispatcher's own last line (`fnmatch.fnmatchcase`),
+    /// provided the program never runs `shopt`; anything else keeps the
+    /// 5-helper matcher exactly as before.
+    #[test]
+    fn literal_globs_lower_to_fnmatch_when_the_program_never_runs_shopt() {
+        let mut r = Render::default();
+        r.shopt_default = true;
+        let cond = r.test_render("$f == *.txt", true).expect("test");
+        assert!(cond.contains("fnmatch.fnmatchcase("), "{cond}");
+        assert!(!cond.contains("__sh_glob_match"), "{cond}");
+        assert!(r.need_fnmatch && !r.need_glob_match, "flags");
+        // a construct the dispatcher normalises (`[^` → `[!`) keeps it
+        let mut b = Render::default();
+        b.shopt_default = true;
+        let neg = b.test_render("$f == [^a]*", true).expect("test");
+        assert!(neg.contains("__sh_glob_match"), "{neg}");
+        assert!(b.need_glob_match, "flags");
+        // a POSIX class is not fnmatch's spelling either
+        let mut p = Render::default();
+        p.shopt_default = true;
+        let posix = p.test_render("$f == [[:space:]]*", true).expect("test");
+        assert!(posix.contains("__sh_glob_match"), "{posix}");
+        // and a program that touches `shopt` keeps it for a plain pattern too
+        let mut c = Render::default();
+        let sh = c.test_render("$f == *.txt", true).expect("test");
+        assert!(sh.contains("__sh_glob_match"), "{sh}");
+        assert!(c.need_glob_match, "flags");
     }
 
     /// `[[ $word == foo ]]` under `shopt -s nocasematch` matches `Foo`:

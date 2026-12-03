@@ -66,6 +66,19 @@ pub mod loop_range;
 /// renderer may drop helper-internal stores at emission (dead by
 /// construction when nothing observes them).
 pub mod status_register;
+/// Zero-value runtime predeclarations (`__sh_mem_seq = 0`, `__sh_arrays = {}`,
+/// …) that the emitted text never mentions again. A consumer's preamble is
+/// written before the body/helper set is known, so the declaration is gated
+/// on the rendered text instead: the shape, the read test and the scope
+/// predicate live here, unit-tested; the renderer passes its own namespace.
+pub mod dead_predecl;
+/// Literal-glob lowering: may a shell pattern be `fnmatch.fnmatchcase`? Two
+/// facts decide it — the pattern needs none of the runtime matcher's
+/// normalisations (`$'`, NUL, `[^`, backslash), and the program never runs
+/// `shopt`, so `extglob`/`nocasematch` are provably at their defaults.
+/// Consumed by the python renderer at both pattern sites (the anchored arrow
+/// matcher stays as the fallback).
+pub mod glob_match;
 pub mod status_site;
 pub mod loop_opt; // LICM-lite (estree-20260813-182436/201235): hoist loop-invariant runs into loop prologues
 pub mod metric;
