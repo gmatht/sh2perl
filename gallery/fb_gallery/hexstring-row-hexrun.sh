@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: 2026 sh2loop project
 # SPDX-License-Identifier: MIT
 #
-# hexstring-row-gpu-lift — the hotspot the GPU lift targets (compute-side witness).
+# hexstring-row-hexrun — the hotspot the hex-run repeat-fold targets (compute-side witness).
 #
 # What this does (the shape the rasterizer's `rb_mkrun` does per row, but
 # expressed as a gallery program so the C backend's hexpath can exercise
-# the lift against a real framebuffer):
+# the repeat-fold against a real framebuffer):
 #
 #   1. Build an 8-char pixel (a hex ARGB-ish row element).
 #   2. Repeat it N times to form one padded row string, the way the rasterizer

@@ -1,5 +1,5 @@
 (*  ShIR_TextOps_Device — the device boundary of the slice: the (now retired)
-    `GpuOp` node (a shell write lifted to a GPU dispatch, docs/BASH-O4.md §4.2
+    device-verb node (a shell write lifted to a GPU dispatch, docs/BASH-O4.md §4.2
     stage ②) and the `CgoCall` node (a call into a CGO-bound native library).
 
     Both nodes were recorded as unstated for a named missing model: device memory
@@ -11,7 +11,7 @@
     part and says, in each node's body and at the end of each section, what is
     left to the hardware or the callee.
 
-    GpuOp:  the DEVICE PATH (the verb is the last segment, the device root plus
+    Device verb:  the DEVICE PATH (the verb is the last segment, the device root plus
             the slot is everything before it) and the LAUNCH GEOMETRY (ceil
             groups, contiguous block ids, a launch that tiles the grid exactly —
             every work item dispatched, none twice).
@@ -32,9 +32,9 @@ theory ShIR_TextOps_Device
 begin
 
 
-section \<open>GpuOp: the path algebra of a device write\<close>
+section \<open>The retired device-verb node: the path algebra of a device write\<close>
 
-text \<open>A `GpuOp` is a shell write to a device file, lifted out of the program and into
+text \<open>A device-verb node is a shell write to a device file, lifted out of the program and into
   the device boundary:
 
     echo "$blk_p" > /dev/fb0/blocks
@@ -88,7 +88,7 @@ lemma gpu_path_empty_slot_witness:
   by eval
 
 
-section \<open>GpuOp: the launch geometry\<close>
+section \<open>The retired device-verb node: the launch geometry\<close>
 
 text \<open>A dispatch of `n` work items on blocks of `b` threads is three functions: the
   number of groups (ceil, not floor: a partial last group still runs), the global thread
@@ -403,7 +403,7 @@ proof
 qed
 
 
-section \<open>GpuOp: witnesses, and the weaker models this refuses\<close>
+section \<open>The retired device-verb node: witnesses, and the weaker models this refuses\<close>
 
 text \<open>The witness that is worth having is the NON-DIVISIBLE launch: 10 work items on
   4 threads needs 3 groups, the last of which is half empty. Every edge case of the
@@ -799,7 +799,7 @@ qed
 
 section \<open>What is settled, and what belongs to the device or the callee\<close>
 
-text \<open>GpuOp: the path the write denotes is the join of its segments and the verb is
+text \<open>Device verb: the path the write denotes is the join of its segments and the verb is
   the last of them (`gpu_path_last_segment`); a launch covers its work with ceil
   groups (`groups_cover`), adds no gratuitous group (`groups_tight`), tiles the grid
   exactly (`launch_tiles`) and therefore dispatches every work item exactly once
@@ -817,7 +817,7 @@ text \<open>GpuOp: the path the write denotes is the join of its segments and th
   (`dropping_an_argument_loses_its_bytes`), and the layout alone is not the argument
   list (`layout_alone_is_not_the_argument_list`).
 
-  Left to the device and the callee, deliberately: for `GpuOp`, device memory
+  Left to the device and the callee, deliberately: for the device-verb node, device memory
   (allocation, transfers), synchronisation and async completion order, and the
   kernel's own effect — `out_buffer = kernel(in_buffer)` is the kernel's contract.
   For `CgoCall`, the C ABI type mapping beyond width, ownership and lifetime of
