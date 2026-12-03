@@ -248,6 +248,11 @@ pub struct Render {
     /// Does the last statement store a status unconditionally? When it does,
     /// the `sys.exit` read cannot observe the initial value.
     rc_last_stores: bool,
+    /// Per capture call site: can a later `$?` read (or the process exit)
+    /// observe the status the helper stores? Filled at emit time from the
+    /// per-statement liveness, read by `status_register::capture_keeps_register`
+    /// when the `__sh_cap`/`__sh_cap_fd` templates are emitted.
+    rc_capture_sites: Vec<bool>,
     /// Indentation of the enclosing TOP-LEVEL statement: a reset only folds
     /// at that depth. Inside a branch or loop body the store must be emitted
     /// for real — its value has to survive the merge at the end of the
@@ -1261,6 +1266,15 @@ impl Render {
         let t = s.trim_start();
         if t.starts_with("__sh_rc =") || t.contains("\"__sh_rc\"] =") {
             self.rc_zero = false;
+        }
+        // A capture site's status is observable only when a later read can
+        // reach it — the same per-statement liveness the body's own stores
+        // use. Recorded here because every capture reaches the output through
+        // `emit`, so no call-site spelling can be forgotten (`cur_stmt` is
+        // `None` for the preamble, where the `def __sh_cap(` line itself lives).
+        if t.contains("__sh_cap(") || t.contains("__sh_cap_fd(") {
+            let live = self.cur_stmt.is_some() && self.rc_live();
+            self.rc_capture_sites.push(live);
         }
         if s.is_empty() {
             self.out.push(String::new());
@@ -3980,15 +3994,36 @@ impl Render {
                         // Raising lets the subshell wrapper catch it, since
                         // there is no OS-process boundary to stop at
                         // (zz_regression_idioms aborted the whole program).
-                        self.emit("def __sh_exit(v):");
-                        self.emit("    try:");
-                        self.emit("        __c = int(str(v).strip())");
-                        self.emit("    except (ValueError, TypeError):");
-                        self.emit("        __c = 2");
-                        self.emit("    globals()[\"__sh_rc\"] = __c");
-                        self.emit("    if globals().get(\"__sh_sub_depth\", 0) > 0:");
-                        self.emit("        raise __ShSubExit(__c)");
-                        self.emit("    sys.exit(__c)");
+                        // The register store here has NO reader: after it the
+                        // helper only raises (the `__ShSubExit` handler
+                        // assigns the same code from the exception) or exits
+                        // the process. `status_register::strip_unread_stores`
+                        // owns that verdict and its tests.
+                        let exit_tpl: Vec<String> = [
+                            "def __sh_exit(v):",
+                            "    try:",
+                            "        __c = int(str(v).strip())",
+                            "    except (ValueError, TypeError):",
+                            "        __c = 2",
+                            "    globals()[\"__sh_rc\"] = __c",
+                            "    if globals().get(\"__sh_sub_depth\", 0) > 0:",
+                            "        raise __ShSubExit(__c)",
+                            "    sys.exit(__c)",
+                        ]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                        for l in
+                            crate::shir_passes::status_register::strip_unread_stores(&exit_tpl)
+                        {
+                            self.emit(&l);
+                        }
+                        // The handler still assigns the register from the
+                        // exception and `sys.exit` still ends the program, so
+                        // the "it provably holds 0" claim is dead here even
+                        // though the store line is gone: keep the tail
+                        // `sys.exit(__sh_rc)` the store used to force.
+                        self.rc_zero = false;
                         return format!("__sh_exit({code})");
                     }
                     if cmd == "cd" {
@@ -13178,7 +13213,16 @@ impl Render {
             self.emit("    finally:");
             self.emit("        if __e:");
             self.emit("            __e.close()");
-            self.emit("    globals()[\"__sh_rc\"] = __r.returncode");
+            let cap_rc = crate::shir_passes::status_register::capture_keeps_register(
+                &self.rc_capture_sites,
+            ) || crate::shir_passes::status_register::preamble_reads_register(
+                self.sh2_calls
+                    .iter()
+                    .filter_map(|n| Render::runtime_body(n.as_str())),
+            );
+            if cap_rc {
+                self.emit("    globals()[\"__sh_rc\"] = __r.returncode");
+            }
             self.emit("    return __r.stdout.decode(errors='replace').rstrip(chr(10))");
             self.emit("");
         }
@@ -13481,9 +13525,26 @@ impl Render {
             // diagnostic goes to stderr, which the gate ignores). The exit
             // status lands in __sh_rc like every other command (bash `$?`
             // after a capture is the captured command's rc).
+            // The register is kept only when some capture site's status is
+            // observable (`status_register::capture_keeps_register`): with no
+            // such site the helper is a pure text function and a reader sees
+            // no `__sh_rc` machinery at all.
+            // ...or when a preamble helper itself reads the register: the
+            // `sh2_redirect`/`sh2_block` seams take a capture as their
+            // argument and branch on its status, so the status must land in
+            // the register even though no body line reads it.
+            let cap_rc = crate::shir_passes::status_register::capture_keeps_register(
+                &self.rc_capture_sites,
+            ) || crate::shir_passes::status_register::preamble_reads_register(
+                self.sh2_calls
+                    .iter()
+                    .filter_map(|n| Render::runtime_body(n.as_str())),
+            );
             self.emit("def __sh_cap(argv, env):");
             self.emit("    import subprocess");
-            self.emit("    global __sh_rc");
+            if cap_rc {
+                self.emit("    global __sh_rc");
+            }
             // shell words are STRINGS: an arithmetic-derived argument
             // (`echo $(( $(wc -l < f) + 1 ))`) arrives as a python int.
             // FIELD SPLITTING first (see __sh_exec): a captured word list
@@ -13494,13 +13555,19 @@ impl Render {
             // same success store covers it (two `__sh_rc = 0` lines per
             // capture helper was pure noise)
             self.emit("        out = subprocess.check_output(argv, env=env) if argv else b\"\"");
-            self.emit("        __sh_rc = 0");
+            if cap_rc {
+                self.emit("        __sh_rc = 0");
+            }
             self.emit("        return out.decode(errors=\"replace\").rstrip(\"\\n\")");
             self.emit("    except subprocess.CalledProcessError as e:");
-            self.emit("        __sh_rc = e.returncode");
+            if cap_rc {
+                self.emit("        __sh_rc = e.returncode");
+            }
             self.emit("        return (e.output or b\"\").decode(errors=\"replace\").rstrip(\"\\n\")");
             self.emit("    except OSError:");
-            self.emit("        __sh_rc = 127");
+            if cap_rc {
+                self.emit("        __sh_rc = 127");
+            }
             self.emit("        return \"\"");
             self.emit("def __sh_declare_parse(text):");
             self.emit("    out = []");

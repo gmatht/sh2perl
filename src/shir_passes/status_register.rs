@@ -51,6 +51,101 @@ pub fn stores_are_dead(may_strip: bool, lines: &[String]) -> bool {
     may_strip && !has_eval_seam(lines) && !lines.iter().any(|l| line_reads(l))
 }
 
+/// The status register at a CAPTURE site.
+///
+/// `__sh_cap`/`__sh_cap_fd` store the command's status so that a later `$?`
+/// read — or the process exit — can see it. One helper template serves every
+/// call site, so the template keeps the register iff at least one site's status
+/// is observable. `sites` is the per-site read-set verdict the consumer derived
+/// (the python renderer feeds `status_reads::status_store_liveness` per
+/// statement); all `false` means every capture is followed by a store that
+/// overwrites it before any read, so the helper only returns text.
+///
+/// The unsound direction is a *missed* live site: an empty or short slice is
+/// treated as "nothing observes", so a consumer that cannot localise a site
+/// must hand it a `true` rather than drop it.
+pub fn capture_keeps_register(sites: &[bool]) -> bool {
+    sites.iter().any(|&s| s)
+}
+
+/// Do any of the preamble's own helper sources read the register?
+///
+/// A helper that reads it consumes the status of a command handed to it:
+/// `sh2_redirect`/`sh2_block` return `__sh_rc == 0` for the command they wrap,
+/// so a capture passed in must still write the register even when no line of
+/// the program body reads it. A consumer checks this before choosing a
+/// register-free template, since one template serves every call site.
+pub fn preamble_reads_register<'a, I: IntoIterator<Item = &'a str>>(sources: I) -> bool {
+    sources.into_iter().any(|src| src.lines().any(line_reads))
+}
+
+/// Could any statement after `idx` read the register?
+///
+/// `raise` and `sys.exit(…)` end the flow; `if`/`elif`/`else`/`try`/`except`/
+/// `finally` headers only introduce it (the statements under them are checked
+/// in turn, since they follow the store too). Everything else could read.
+fn no_reader_follows(lines: &[String], idx: usize) -> bool {
+    lines.iter().skip(idx + 1).filter(|l| !l.trim().is_empty()).all(|l| {
+        let t = l.trim();
+        t.starts_with("raise")
+            || t.starts_with("sys.exit(")
+            || t.starts_with("if ")
+            || t.starts_with("elif ")
+            || t.starts_with("else:")
+            || t.starts_with("try:")
+            || t.starts_with("except")
+            || t.starts_with("finally:")
+            || t == "pass"
+    })
+}
+
+fn indent(l: &str) -> usize {
+    l.len() - l.trim_start().len()
+}
+
+/// Drop the stores of a helper body that nothing after them can read.
+///
+/// The `__sh_exit` shape: it stores the code, then only `raise`s (the
+/// `__ShSubExit` handler assigns the same code from the exception) or calls
+/// `sys.exit` (the process ends). Such a store is dead even when the body reads
+/// the register later, because no read can happen between the store and the
+/// end of the helper.
+///
+/// Unlike `strip_dead_stores` this removes *single* stores while the helper's
+/// other statements stay, so the block must still be valid: the line is dropped
+/// when a following sibling exists, kept as `pass` when it was its block's only
+/// statement.
+pub fn strip_unread_stores(lines: &[String]) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if !is_store_line(l) || !no_reader_follows(lines, i) {
+            kept.push(l.clone());
+            continue;
+        }
+        let sibling = lines
+            .iter()
+            .skip(i + 1)
+            .find(|n| !n.trim().is_empty())
+            .map(|n| indent(n) >= indent(l))
+            .unwrap_or(false);
+        if sibling {
+            continue;
+        }
+        // nothing follows at this depth: the store was its block's only
+        // statement when its header (a `:` line) directly precedes it.
+        let opens_block = kept
+            .iter()
+            .rev()
+            .find(|n| !n.trim().is_empty())
+            .map(|p| p.trim_end().ends_with(':'))
+            .unwrap_or(false);
+        if opens_block {
+            kept.push(format!("{}pass", " ".repeat(indent(l))));
+        }
+    }
+    kept
+}
+
 /// Remove every store line, or return `None` when the register must stay.
 ///
 /// A store can be the ONLY statement of a python block
@@ -62,9 +157,6 @@ pub fn stores_are_dead(may_strip: bool, lines: &[String]) -> bool {
 pub fn strip_dead_stores(may_strip: bool, lines: &[String]) -> Option<Vec<String>> {
     if !stores_are_dead(may_strip, lines) {
         return None;
-    }
-    fn indent(l: &str) -> usize {
-        l.len() - l.trim_start().len()
     }
     let mut kept: Vec<String> = Vec::with_capacity(lines.len());
     for (i, l) in lines.iter().enumerate() {
@@ -208,6 +300,73 @@ mod tests {
         let l = lines(&["def f():", "    __sh_rc = 1", ""]);
         let out = strip_dead_stores(true, &l).expect("stripped");
         assert_eq!(out, lines(&["def f():", "    pass", ""]));
+    }
+
+    #[test]
+    fn a_capture_template_keeps_the_register_only_for_a_live_site() {
+        assert!(!capture_keeps_register(&[]));
+        assert!(!capture_keeps_register(&[false, false]));
+        assert!(capture_keeps_register(&[false, true]));
+    }
+
+    #[test]
+    fn a_preamble_helper_that_reads_the_register_needs_it_kept() {
+        assert!(!preamble_reads_register(Vec::<&str>::new()));
+        assert!(!preamble_reads_register([
+            "def __sh_atoi(s):\n    return int(s or 0)",
+            "def __sh_cap(argv, env):\n    __sh_rc = 0\n    return \"\"",
+        ]));
+        assert!(preamble_reads_register([
+            "def sh2_redirect(cap, redirects):\n    return __sh_rc == 0",
+        ]));
+    }
+
+    #[test]
+    fn a_store_whose_continuation_only_exits_is_unread() {
+        // the `__sh_exit` shape: store, subshell raise, process exit
+        let l = lines(&[
+            "def __sh_exit(v):",
+            "    try:",
+            "        __c = int(str(v).strip())",
+            "    except (ValueError, TypeError):",
+            "        __c = 2",
+            "    globals()[\"__sh_rc\"] = __c",
+            "    if globals().get(\"__sh_sub_depth\", 0) > 0:",
+            "        raise __ShSubExit(__c)",
+            "    sys.exit(__c)",
+        ]);
+        let out = strip_unread_stores(&l);
+        assert!(!out.iter().any(|x| is_store_line(x)), "store removed: {out:?}");
+        assert!(!out.iter().any(|x| x.trim() == "pass"), "no pass needed: {out:?}");
+        assert!(out.iter().any(|x| x.trim() == "sys.exit(__c)"));
+    }
+
+    #[test]
+    fn a_store_before_a_return_is_kept() {
+        // `__sh_cap`: the status is the body's later `$?`; `return` may read.
+        let l = lines(&[
+            "    except OSError:",
+            "        __sh_rc = 127",
+            "        return \"\"",
+        ]);
+        assert_eq!(strip_unread_stores(&l), l);
+    }
+
+    #[test]
+    fn an_unread_store_that_was_its_blocks_only_statement_becomes_pass() {
+        let l = lines(&["    if sub_depth > 0:", "        __sh_rc = 1", "    else:", "        sys.exit(1)"]);
+        let out = strip_unread_stores(&l);
+        assert_eq!(
+            out,
+            lines(&["    if sub_depth > 0:", "        pass", "    else:", "        sys.exit(1)"])
+        );
+    }
+
+    #[test]
+    fn a_trailing_unread_store_with_no_header_is_dropped() {
+        let l = lines(&["    x = 1", "    __sh_rc = 3", ""]);
+        let out = strip_unread_stores(&l);
+        assert_eq!(out, lines(&["    x = 1", ""]));
     }
 
     #[test]
