@@ -1182,10 +1182,6 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     crate::transforms::counted_while_forinit::transform(&mut prog.stmts);
     crate::transforms::counted_arith_forinit::transform(&mut prog.stmts);
     let range_ok = crate::shir_passes::loop_range::sole_loop_counters(&prog.stmts);
-    if std::env::var_os("SH2_LOOP_DEBUG").is_some() {
-        let n = format!("{:?}", prog.stmts).matches("ForInit").count();
-        eprintln!("[loop] ForInit={n} range_ok={range_ok:?}");
-    }
     // W1 numeric homing: the shared verdict (`shir_passes::numstr::
     // int_homed_scalars`, unit-tested there) owns the soundness rule; the
     // renderer only decides "not a name the frontend already typed". A homed
@@ -11312,6 +11308,8 @@ impl Render {
                 // ascending +1 induction whose counter nothing outside the
                 // loop observes (the counter must also be a python int, or
                 // `range` would bind an int where the shell held text).
+                // Bookkeeping mirrors the generic form below (init/body at
+                // loop depth, no ran-flag: the `ForInit` path never had one).
                 if let Some(r) = crate::shir_passes::loop_range::range_of(init, cond, step) {
                     if self.is_num(&r.counter) && self.range_ok.contains(&r.counter) {
                         let start = self.expr(&r.start);

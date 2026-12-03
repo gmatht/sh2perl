@@ -14,11 +14,23 @@
 //!    failing value, `range` leaves the last iterated one), which is a real
 //!    semantic difference ([`sole_loop_counters`]).
 //!
+//! A body that `break`s, `continue`s, `return`s, exits or writes the counter
+//! never reaches here: the recovery transforms decline those shapes
+//! (`writes_or_escapes`), and for a frontend-built `ForInit` python's `for`
+//! runs the step on `continue` exactly as C's `for` does.
+//!
 //! Both are conservative: anything unrecognised is `None`/absent, so the
-//! consumer keeps the `while` rendering. The counter-escape test is a
-//! textual occurrence count over the IR's debug form (the same technique
-//! `status_reads::expr_has_capture` uses), because an IR-wide visitor for
-//! every statement variant would be more code than the fact is worth.
+//! consumer keeps the `while` rendering.
+//!
+//! The escape test is a **whole-identifier** occurrence count over the IR's
+//! debug form. Two properties make that sound enough without a second
+//! IR-wide visitor: (a) every way the IR can name a variable (a `Var` node, an
+//! assignment target, a `Declare` name, `$i` inside raw text) puts the
+//! identifier in the debug text, and (b) the matcher rejects an identifier
+//! embedded in a longer one (`i` is not found in `ix`), so the only errors it
+//! can make are *extra* hits - a string literal containing the name - and an
+//! extra hit only declines a conversion. The rule is never applied in the
+//! direction that would need the count to be exact.
 //!
 //! Sharing: c/rust/estree can consume both facts unchanged; the storage
 //! decision (`range` vs `while`) stays backend-owned.
@@ -124,9 +136,28 @@ pub fn sole_loop_counters(stmts: &[IrStmt]) -> HashSet<String> {
     out
 }
 
+/// Occurrences of `name` in `text` as a whole identifier: `i` matches
+/// `Var("i")`, `var: "i"` and `echo $i`, but not `ix` or `size`.
 fn occurrences(text: &str, name: &str) -> usize {
-    text.matches(&format!("Var(\"{name}\"")).count()
-        + text.matches(&format!("var: \"{name}\"")).count()
+    let (hay, needle) = (text.as_bytes(), name.as_bytes());
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut n = 0;
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        if &hay[at..at + needle.len()] == needle
+            && (at == 0 || !is_ident(hay[at - 1]))
+            && (at + needle.len() == hay.len() || !is_ident(hay[at + needle.len()]))
+        {
+            n += 1;
+            at += needle.len();
+        } else {
+            at += 1;
+        }
+    }
+    n
 }
 
 fn collect(stmts: &[IrStmt], whole: &str, out: &mut HashSet<String>) {
@@ -168,7 +199,13 @@ fn collect(stmts: &[IrStmt], whole: &str, out: &mut HashSet<String>) {
             | IrStmt::For { body, .. }
             | IrStmt::Block(body)
             | IrStmt::Subshell(body)
-            | IrStmt::Background(body) => collect(body, whole, out),
+            | IrStmt::Background(body)
+            | IrStmt::Redirect { inner: body, .. } => collect(body, whole, out),
+            IrStmt::Pipeline { stages, .. } => {
+                for stage in stages {
+                    collect(stage, whole, out);
+                }
+            }
             IrStmt::Function { body, .. } => collect(body, whole, out),
             IrStmt::Case { clauses, .. } => {
                 for c in clauses {
@@ -288,7 +325,29 @@ mod tests {
         let p = vec![counting.clone(), IrStmt::Expr(IrExpr::Int(0))];
         assert!(sole_loop_counters(&p).contains("i"));
         // a read after the loop disqualifies it
-        let p2 = vec![counting, IrStmt::Expr(IrExpr::Var("i".into(), None))];
+        let p2 = vec![counting.clone(), IrStmt::Expr(IrExpr::Var("i".into(), None))];
         assert!(!sole_loop_counters(&p2).contains("i"));
+        // ... in raw text too, which names the variable without a `Var` node
+        let p3 = vec![
+            counting.clone(),
+            IrStmt::RawText("echo $i".into()),
+        ];
+        assert!(!sole_loop_counters(&p3).contains("i"));
+        // a longer name that merely contains the counter does not
+        let p4 = vec![counting, IrStmt::Expr(IrExpr::Var("ix".into(), None))];
+        assert!(sole_loop_counters(&p4).contains("i"));
+    }
+
+    #[test]
+    fn the_identifier_matcher_sees_every_spelling_and_no_substring() {
+        assert_eq!(occurrences("Var(\"i\")", "i"), 1);
+        assert_eq!(occurrences("Assign { var: \"i\" }", "i"), 1);
+        assert_eq!(occurrences("RawText(\"echo $i\")", "i"), 1);
+        assert_eq!(occurrences("Declare { name: \"i\" }", "i"), 1);
+        assert_eq!(occurrences("Var(\"ix\")", "i"), 0);
+        assert_eq!(occurrences("size", "i"), 0);
+        assert_eq!(occurrences("i18n", "i"), 0);
+        assert_eq!(occurrences("", "i"), 0);
+        assert_eq!(occurrences("i i", "i"), 2);
     }
 }
