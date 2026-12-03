@@ -14171,7 +14171,9 @@ fn first_touch_writes(stmts: &[IrStmt]) -> std::collections::HashSet<String> {
         }
     }
     fn reads_expr(e: &IrExpr, seen: &mut std::collections::HashSet<String>) {
-        reads(&[IrStmt::Expr(e.clone())], seen);
+        let mut names = BTreeSet::new();
+        collect_vars_expr(e, &mut names);
+        seen.extend(names);
     }
     for s in stmts {
         match s {

@@ -46,7 +46,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ir::{ArithAst, InterpPart, IrExpr, IrProgram, IrStmt};
+use crate::ir::{InterpPart, IrExpr, IrProgram, IrStmt};
 use crate::shir_passes::used_before_decl::analyze_use_before_decl;
 
 /// Names for which a renderer must bind the shell's empty default: the
@@ -60,11 +60,10 @@ pub fn names(prog: &IrProgram) -> BTreeSet<String> {
         .collect();
     // Deferred bodies, analyzed as programs of their own: the lint's
     // globals-union is a warning policy, not a binding proof.
-    let mut regions: Vec<Vec<IrStmt>> = Vec::new();
-    for sub in &prog.subs {
-        regions.push(sub.body.clone());
-    }
-    survey(&prog.stmts, &mut regions, &mut out);
+    let mut regions: Vec<Vec<IrStmt>> = prog.subs.iter().map(|s| s.body.clone()).collect();
+    let mut text = BTreeSet::new();
+    survey(&prog.stmts, &mut regions, &mut text);
+    out.extend(text);
     for body in regions {
         let region = IrProgram {
             stmts: body,
@@ -251,14 +250,18 @@ fn survey_expr(e: &IrExpr, regions: &mut Vec<Vec<IrStmt>>, text: &mut BTreeSet<S
     match e {
         IrExpr::Arrow(body) => regions.push(body.clone()),
         IrExpr::Lambda { body, .. } => regions.push(body.clone()),
-        IrExpr::Call { args, .. } | IrExpr::MethodCall { args, .. } => {
+        IrExpr::Call { args, .. } => {
             for a in args {
                 text_reads(a, text);
                 survey_expr(a, regions, text);
             }
-            if let IrExpr::MethodCall { obj, .. } = e {
-                survey_expr(obj, regions, text);
+        }
+        IrExpr::MethodCall { obj, args, .. } => {
+            for a in args {
+                text_reads(a, text);
+                survey_expr(a, regions, text);
             }
+            survey_expr(obj, regions, text);
         }
         IrExpr::BinOp { lhs, rhs, .. } => {
             survey_expr(lhs, regions, text);
@@ -299,13 +302,16 @@ fn survey_expr(e: &IrExpr, regions: &mut Vec<Vec<IrStmt>>, text: &mut BTreeSet<S
                 survey_expr(v, regions, text);
             }
         }
-        IrExpr::Arith(a, _) => survey_arith(a, regions, text),
         IrExpr::Ext(n) => {
             for c in n.children() {
                 survey_expr(c, regions, text);
             }
         }
-        IrExpr::Str(_, _)
+        // An `ArithAst` holds numbers, operators and variable names — no
+        // string operand and no deferred body, so it cannot contribute to
+        // either channel this walk harvests.
+        IrExpr::Arith(_, _)
+        | IrExpr::Str(_, _)
         | IrExpr::Int(_)
         | IrExpr::Bool(_)
         | IrExpr::Json(_)
@@ -314,29 +320,6 @@ fn survey_expr(e: &IrExpr, regions: &mut Vec<Vec<IrStmt>>, text: &mut BTreeSet<S
         | IrExpr::Var(_, _)
         | IrExpr::Ident(_)
         | IrExpr::RawExpr(_) => {}
-    }
-}
-
-fn survey_arith(a: &ArithAst, regions: &mut Vec<Vec<IrStmt>>, text: &mut BTreeSet<String>) {
-    match a {
-        ArithAst::Bin { lhs, rhs, .. } => {
-            survey_arith(lhs, regions, text);
-            survey_arith(rhs, regions, text);
-        }
-        ArithAst::Un { arg, .. } => survey_arith(arg, regions, text),
-        ArithAst::Cond { test, then, else_ } => {
-            survey_arith(test, regions, text);
-            survey_arith(then, regions, text);
-            survey_arith(else_, regions, text);
-        }
-        ArithAst::Assign { rhs, .. } => survey_arith(rhs, regions, text),
-        ArithAst::Index { key, .. } => survey_arith(key, regions, text),
-        ArithAst::Cast { arg, .. } => survey_arith(arg, regions, text),
-        ArithAst::Var(_)
-        | ArithAst::Ident(_)
-        | ArithAst::IncDec { .. }
-        | ArithAst::Num(_)
-        | ArithAst::Sizeof(_) => {}
     }
 }
 
@@ -363,7 +346,7 @@ fn text_reads(e: &IrExpr, out: &mut BTreeSet<String>) {
             if j > start {
                 out.insert(s[start..j].to_string());
             }
-            i = j.max(i + 1);
+            i = j;
             continue;
         }
         i += 1;
@@ -386,10 +369,6 @@ fn text_reads(e: &IrExpr, out: &mut BTreeSet<String>) {
 mod tests {
     use super::*;
     use crate::ir::{AssignTarget, IrSub, StrStyle};
-
-    fn empty_prog() -> IrProgram {
-        empty_program()
-    }
 
     fn assign(var: &str, expr: IrExpr) -> IrStmt {
         IrStmt::Assign {
@@ -437,14 +416,14 @@ mod tests {
 
     #[test]
     fn empty_program_needs_no_default() {
-        assert!(names(&empty_prog()).is_empty());
+        assert!(names(&empty_program()).is_empty());
     }
 
     #[test]
     fn read_before_write_keeps_its_default() {
         let prog = IrProgram {
             stmts: vec![echo("x"), assign("x", IrExpr::Int(1))],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("x"));
     }
@@ -453,7 +432,7 @@ mod tests {
     fn write_before_read_needs_no_default() {
         let prog = IrProgram {
             stmts: vec![assign("x", IrExpr::Int(1)), echo("x")],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(!names(&prog).contains("x"));
     }
@@ -472,7 +451,7 @@ mod tests {
                 },
                 echo("x"),
             ],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("x"));
     }
@@ -483,7 +462,7 @@ mod tests {
         // local is bound before every read, so no module-level line.
         let prog = IrProgram {
             stmts: vec![func(vec![declare("n", Some(IrExpr::Int(1))), echo("n")])],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(!names(&prog).contains("n"));
     }
@@ -492,7 +471,7 @@ mod tests {
     fn function_local_read_before_its_write_keeps_its_default() {
         let prog = IrProgram {
             stmts: vec![func(vec![echo("m"), declare("m", Some(IrExpr::Int(1)))])],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("m"));
     }
@@ -504,7 +483,7 @@ mod tests {
         // policy), but the call can precede the assignment.
         let prog = IrProgram {
             stmts: vec![func(vec![echo("x")]), assign("x", IrExpr::Int(1))],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("x"));
     }
@@ -519,7 +498,7 @@ mod tests {
                 body: vec![echo("x")],
             }],
             stmts: vec![assign("x", IrExpr::Int(1))],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("x"));
     }
@@ -537,7 +516,7 @@ mod tests {
         };
         let prog = IrProgram {
             stmts: vec![assign("x", suffix)],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("v"));
     }
@@ -553,7 +532,7 @@ mod tests {
                     args: vec![IrExpr::Str("$j+1".to_string(), StrStyle::DoubleQuoted)],
                 },
             )],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("j"));
     }
@@ -573,7 +552,7 @@ mod tests {
                     ],
                 },
             )],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("z"));
     }
@@ -589,7 +568,7 @@ mod tests {
                     target: None,
                 }]),
             )],
-            ..empty_prog()
+            ..empty_program()
         };
         assert!(names(&prog).contains("y"));
     }
@@ -598,7 +577,7 @@ mod tests {
     fn deterministic_sorted_output() {
         let prog = IrProgram {
             stmts: vec![echo("b"), echo("a")],
-            ..empty_prog()
+            ..empty_program()
         };
         let got: Vec<String> = names(&prog).into_iter().collect();
         assert_eq!(got, vec!["a".to_string(), "b".to_string()]);
