@@ -44,6 +44,11 @@
 //! that every backend can either render natively or fall back to.
 
 pub mod analysis;
+/// The spelling rule for a CHARACTER in emitted python text: a printable
+/// `chr(N)` becomes a string literal (`chr(34)` → `'"'`). Applied by the
+/// python renderer at its text sink and at its f-string delimiter choice,
+/// so the two cannot disagree (docs/PY-IDIOM-MISSION.md M5d).
+pub mod char_lit;
 pub mod context;
 /// Sequential lane-nest privatization (shared analysis for CUDA
 /// nested-lane kernels; C/Vulkan later).

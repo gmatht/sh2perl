@@ -28,6 +28,10 @@ enum FPart {
 #[derive(Default)]
 pub struct Render {
     out: Vec<String>,
+    /// Module-level `import` lines already emitted. Many helper blocks need
+    /// `os`/`sys`/`re` and used to re-emit the line the preamble already
+    /// had — 35 of the 549 renders carried a duplicate. See `emit_import`.
+    top_imports: std::collections::HashSet<String>,
     depth: usize,
     /// var name -> type verdict (A2); missing = Any (runtime store)
     var_types: HashMap<String, IrType>,
@@ -1339,11 +1343,36 @@ impl Render {
             let live = self.cur_stmt.is_some() && self.rc_live();
             self.rc_capture_sites.push(live);
         }
+        // The char-literal rule is shared (`shir_passes::char_lit`): a
+        // printable `chr(34)` is text a reader writes as `'"'`. Applied at
+        // the sink so a template keeps the `chr()` form that is easier to
+        // AUTHOR and the output still reads the way a python reader writes
+        // it — no call site can forget the rule.
+        let s = crate::shir_passes::char_lit::respell_chr_lines(s);
         if s.is_empty() {
             self.out.push(String::new());
         } else {
             self.out.push(format!("{}{}", "    ".repeat(self.depth), s));
         }
+    }
+
+    /// A MODULE-LEVEL `import` line, emitted at most once per program.
+    ///
+    /// The preamble needs `os`/`sys`/`re` for its own stderr hardening and
+    /// the helper blocks need them again for their bodies; the two demands
+    /// are computed independently, so the same line was emitted twice in 35
+    /// of the 549 renders (`import re` 20, `import sys` 18, `import os` 13,
+    /// `import io as _io, contextlib as _ctl` 2). Dedup keys on the exact
+    /// line: `import os as _sh_os` is a different binding and is kept.
+    ///
+    /// Only depth 0 dedups. A FUNCTION-LOCAL import (an indented block, e.g.
+    /// `def __sh_unset` importing `os`) is scoped to its function and must
+    /// stay even when the module already has the name.
+    fn emit_import(&mut self, line: &str) {
+        if self.depth == 0 && !self.top_imports.insert(line.to_string()) {
+            return;
+        }
+        self.emit(line);
     }
 
     fn mark_todo(&mut self, what: &str) {
@@ -1858,7 +1887,7 @@ impl Render {
         }
         self.depth -= 1;
         std::mem::swap(&mut self.out, &mut scratch);
-        self.emit("import io as _io, contextlib as _ctl");
+        self.emit_import("import io as _io, contextlib as _ctl");
         self.emit(&format!("__sh_cb{n} = _io.StringIO()"));
         self.emit(&format!("with _ctl.redirect_stdout(__sh_cb{n}):"));
         self.out.extend(scratch);
@@ -1974,7 +2003,7 @@ impl Render {
         }
         self.need_subprocess = true;
         let (env, pos) = (self.bash_env(), self.bash_pos());
-        self.emit("import io as _io, contextlib as _ctl");
+        self.emit_import("import io as _io, contextlib as _ctl");
         self.emit(&format!("__sh_cb{n} = _io.StringIO()"));
         self.emit(&format!("with _ctl.redirect_stdout(__sh_cb{n}):"));
         self.out.extend(scratch);
@@ -3714,6 +3743,23 @@ impl Render {
     /// The f-string stringifies a field implicitly, so a whole `str(...)`
     /// wrapper is unwrapped first (`f"{i}"`, never `f"{str(i)}"`).
     fn fstring_or_concat(pieces: &[FPart]) -> String {
+        // The char-literal respelling changes what a FIELD contains
+        // (`chr(39)` becomes `"'"`), and the delimiter is chosen from the
+        // fields — so the decision has to see the final spelling, not the
+        // `chr()` form the part was rendered as.
+        let respelled: Vec<FPart> = pieces
+            .iter()
+            .map(|p| match p {
+                FPart::Lit(t) => FPart::Lit(t.clone()),
+                FPart::Expr(c) => FPart::Expr(
+                    crate::shir_passes::char_lit::respell_chr(c).unwrap_or_else(|| c.clone()),
+                ),
+                FPart::Raw(c) => FPart::Raw(
+                    crate::shir_passes::char_lit::respell_chr(c).unwrap_or_else(|| c.clone()),
+                ),
+            })
+            .collect();
+        let pieces: &[FPart] = &respelled;
         if let Some(s) = Self::fstring(pieces) {
             return s;
         }
@@ -4612,7 +4658,7 @@ impl Render {
                                 if let Some(body) = words.first() {
                                     self.need_subprocess = true;
                                     self.need_sys = true;
-                                    self.emit("import atexit");
+                                    self.emit_import("import atexit");
                                     let (env, pos) = (self.bash_env(), self.bash_pos());
                                     self.emit(&format!(
                                         "atexit.register(lambda: sys.stdout.write(__sh_bash({}, {pos}, {env}).stdout.decode()))",
@@ -12863,15 +12909,15 @@ impl Render {
         self.emit("#!/usr/bin/env python3");
         self.emit("# Generated by the python backend (debashl::python_backend).");
         if need_os {
-            self.emit("import os");
+            self.emit_import("import os");
         }
         if fs_src.contains("time.sleep(") {
-            self.emit("import time");
+            self.emit_import("import time");
         }
         if need_sp {
-            self.emit("import subprocess");
+            self.emit_import("import subprocess");
         }
-        self.emit("import sys");
+        self.emit_import("import sys");
         // bash writes each line as it is produced, so a script's stdout and
         // stderr interleave in program order. Python block-buffers stdout
         // when it is not a tty, which lets every stderr line jump ahead of
@@ -12881,13 +12927,13 @@ impl Render {
         self.emit("    sys.stdout.reconfigure(line_buffering=True)");
         self.emit("except Exception:\n    pass");
         if self.need_re {
-            self.emit("import re");
+            self.emit_import("import re");
         }
         if self.need_math {
-            self.emit("import math");
+            self.emit_import("import math");
         }
         if self.need_fnmatch {
-            self.emit("import fnmatch");
+            self.emit_import("import fnmatch");
         }
         // Bash-identity variables are seeded ONLY when the program can
         // observe them. The block used to run unconditionally: a gethostname
@@ -13071,8 +13117,8 @@ impl Render {
             // `case` bodies (`$(cd … && pwd)`, `$([ -f f ] && echo y)`).
             // fork() also gives real subshell semantics for free: the
             // child's variable and cwd changes die with it.
-            self.emit("import os");
-            self.emit("import sys");
+            self.emit_import("import os");
+            self.emit_import("import sys");
             self.emit("def __sh_fork_capture(src):");
             self.emit("    r, w = os.pipe()");
             self.emit("    pid = os.fork()");
@@ -13109,8 +13155,8 @@ impl Render {
             // (`head < <(while true; do echo .; sleep 1; done)` hung the
             // whole example until the harness timeout). A FIFO plus a
             // forked producer gives the same blocking/SIGPIPE behaviour.
-            self.emit("import os");
-            self.emit("import sys");
+            self.emit_import("import os");
+            self.emit_import("import sys");
             self.emit("__sh_ps_children = []");
             self.emit("def __sh_ps_spawn(path, src):");
             self.emit("    try:");
@@ -13183,7 +13229,7 @@ impl Render {
         }
         if self.need_re {
             // a `${v//[class]/repl}` substitution goes through re.sub
-            self.emit("import re");
+            self.emit_import("import re");
         }
         if self.need_arr {
             // `arr+=(a b)` / `arr+=${other[@]:0:1}` — append keeps bash's
@@ -13438,7 +13484,7 @@ impl Render {
             self.emit("");
         }
         if self.need_glob {
-            self.emit("import glob");
+            self.emit_import("import glob");
             // nullglob-off expansion, sorted like bash
             self.emit("def __sh_glob(pat):");
             self.emit("    ms = sorted(glob.glob(pat))");
@@ -13446,7 +13492,7 @@ impl Render {
             self.emit("");
         }
         if self.need_io {
-            self.emit("import io");
+            self.emit_import("import io");
             self.emit("__sh_bg = []");
             // `(cmd)&` output is emitted in bash AFTER the foreground
             // echo lines, when the child finally writes. The generated
