@@ -253,6 +253,20 @@ pub struct Render {
     /// per-statement liveness, read by `status_register::capture_keeps_register`
     /// when the `__sh_cap`/`__sh_cap_fd` templates are emitted.
     rc_capture_sites: Vec<bool>,
+    /// Per top-level statement: the statement whose status expression this
+    /// statement's single `$?` read must use instead of the register (shared
+    /// `status_site` binding with `direct`). `None` = the register carries it.
+    bound_reader: Vec<Option<usize>>,
+    /// Per top-level statement: is its status store deferred because the next
+    /// statement (or the exit) reads it directly?
+    defer_producers: Vec<bool>,
+    /// The statement whose store is currently being deferred.
+    defer_stmt: Option<usize>,
+    /// The deferred producer's status expression, waiting for its reader.
+    pending_status: Option<String>,
+    /// The statement that produced `pending_status` (so a read in a function
+    /// body can never claim it by sharing an index).
+    pending_from: Option<usize>,
     /// Indentation of the enclosing TOP-LEVEL statement: a reset only folds
     /// at that depth. Inside a branch or loop body the store must be emitted
     /// for real — its value has to survive the merge at the end of the
@@ -4572,6 +4586,13 @@ impl Render {
                     // at top level they are the script's argv.
                     match name.as_str() {
                         "?" => {
+                            // bound to the statement before it: read that
+                            // statement's own status expression
+                            if let Some(v) = self.take_bound_status() {
+                                return format!("str({v})");
+                            }
+                            // (the bound form is never an f-string payload:
+                            // the shared pass declines an interpolation read)
                             // the register is provably 0 here: fold the read
                             if self.rc_zero {
                                 return "\"0\"".into();
@@ -9743,10 +9764,73 @@ impl Render {
     /// status after assignment, echo/printf, cd, and the no-op builtins).
     /// Unconditional: the program ends with `sys.exit(__sh_rc)`, so the
     /// register must be right even with no `$?` reader in the source.
+    /// Is this statement's status store deferred to its single reader?
+    /// `status_site` bound the reader to the previous statement, so the value
+    /// can be evaluated at the read instead of stored and loaded.
+    fn deferring(&self) -> bool {
+        self.defer_stmt.is_some()
+            && self.cur_stmt == self.defer_stmt
+            && self.depth == self.rc_base_depth
+    }
+
+    /// Stash the producer's status expression instead of storing it.
+    fn defer_store(&mut self, expr: String) {
+        self.pending_status = Some(expr);
+        self.pending_from = self.cur_stmt;
+        // a deferred store is still a status write: the "provably 0" claim
+        // does not survive it
+        self.rc_zero = false;
+    }
+
+    /// Emit a deferred store after all — the reader did not take it, or a
+    /// second store superseded it. A deferral must never drop a side effect.
+    fn flush_pending(&mut self) {
+        self.pending_from = None;
+        if let Some(expr) = self.pending_status.take() {
+            self.emit(&format!("__sh_rc = {expr}"));
+            self.rc_zero = false;
+        }
+    }
+
+    /// Defer this store when the statement is bound and nothing is pending;
+    /// a second store in the same statement supersedes (and flushes) the
+    /// first. True = the store was deferred.
+    fn try_defer(&mut self, expr: &str) -> bool {
+        if !self.deferring() {
+            return false;
+        }
+        if self.pending_status.is_some() {
+            self.flush_pending();
+            return false;
+        }
+        self.defer_store(expr.to_string());
+        true
+    }
+
+    /// The bound `$?` value, when this statement is the reader `status_site`
+    /// bound to the previous statement's status expression.
+    fn take_bound_status(&mut self) -> Option<String> {
+        if self.depth != self.rc_base_depth || self.in_function > 0 {
+            return None;
+        }
+        let idx = self.cur_stmt?;
+        // the pending value must belong to the statement THIS read was bound
+        // to (a function body's statement index can coincide with a
+        // top-level one)
+        if self.bound_reader.get(idx).copied().flatten() != self.pending_from {
+            return None;
+        }
+        self.pending_status.take()
+    }
+
     fn rc_reset(&mut self) {
         if !self.rc_live() {
             return;
         }
+        // A success-reset is NOT deferred: a `0` needs no store at all (the
+        // fold below records it, and a later `$?` read folds to the literal),
+        // so deferring it would only replace a line that was already absent
+        // with an explicit one.
         // Record the value instead of emitting the store: every `$?` read
         // until the next status write folds to the literal 0 (identical
         // semantics — the register really does hold 0 there), so a store no
@@ -9801,6 +9885,11 @@ impl Render {
     /// observes it (the process exits 0).
     fn rc_set(&mut self, line: &str) {
         if self.rc_live() {
+            if let Some(expr) = line.trim_start().strip_prefix("__sh_rc = ") {
+                if self.try_defer(expr) {
+                    return;
+                }
+            }
             self.emit(line);
         }
     }
@@ -9811,6 +9900,9 @@ impl Render {
     /// effect must still run, so the bare expression is emitted.
     fn rc_effect(&mut self, x: &str) {
         if self.rc_live() {
+            if self.try_defer(x) {
+                return;
+            }
             self.emit(&format!("__sh_rc = {x}"));
         } else {
             self.emit(x);
@@ -9822,6 +9914,9 @@ impl Render {
     /// itself (which is `1` in Python and would invert the exit code).
     fn rc_bool(&mut self, x: &str) {
         if self.rc_live() {
+            if self.try_defer(&format!("0 if ({x}) else 1")) {
+                return;
+            }
             self.emit(&format!("__sh_rc = 0 if ({x}) else 1"));
         } else {
             self.emit(x);
@@ -9928,6 +10023,11 @@ impl Render {
             None => (t, false),
         };
         if t == "?" {
+            // bound to the statement before it (shared `status_site`): the
+            // producer's status expression IS this value
+            if let Some(v) = self.take_bound_status() {
+                return format!("({v})");
+            }
             // `$?` — the exit status of the last command. The python
             // subset tracks no statement statuses; the runtime var defaults
             // to 0 (success) and statement-position test/and/or/true/false
@@ -12324,6 +12424,33 @@ impl Render {
             }
             v
         };
+        // Which statement each `$?` read observes (shared `status_site`). A
+        // read bound DIRECTLY to the statement before it can use that
+        // statement's own status expression instead of the register; a
+        // branch, a loop or another statement in between keeps the register,
+        // because the value would be re-evaluated (or not evaluated at all)
+        // at the read.
+        let sites = crate::shir_passes::status_site::bindings(&prog);
+        self.bound_reader = sites
+            .stmts
+            .iter()
+            .map(|b| b.and_then(|s| if s.direct { Some(s.producer) } else { None }))
+            .collect();
+        self.defer_producers = vec![false; prog.stmts.len()];
+        for p in self.bound_reader.iter().flatten() {
+            if let Some(slot) = self.defer_producers.get_mut(*p) {
+                *slot = true;
+            }
+        }
+        // The exit code is the last statement's status: same inlining, with
+        // the `sys.exit` line as the reader.
+        if let Some(site) = sites.exit {
+            if site.direct {
+                if let Some(slot) = self.defer_producers.get_mut(site.producer) {
+                    *slot = true;
+                }
+            }
+        }
         if std::env::var("SH2_RC_DEBUG").is_ok() {
             eprintln!(
                 "[rc-render] status_read={} lazy={} init_obs={} live={:?}",
@@ -12438,8 +12565,22 @@ impl Render {
         for (idx, s) in prog.stmts.iter().enumerate() {
             let before = self.out.len();
             self.cur_stmt = Some(idx);
+            let producer = self.defer_producers.get(idx).copied().unwrap_or(false);
+            if producer {
+                self.defer_stmt = Some(idx);
+            }
             self.stmt(s);
+            self.defer_stmt = None;
             self.cur_stmt = None;
+            if self.badsub_hit {
+                // the whole command is dropped, and its status with it
+                self.pending_status = None;
+            } else if !producer {
+                // the reader did not take the deferred value (or this was not
+                // the producer's own statement): put the store back, so a
+                // side effect can never disappear
+                self.flush_pending();
+            }
             if self.badsub_hit {
                 // a bad substitution skips the WHOLE command: bash printed
                 // no third line for 063_04's `echo "${!prefix*[@]:0:3}"`
@@ -12498,7 +12639,19 @@ impl Render {
         // calls, plus their transitive deps. The block is ~120 lines of bash
         // re-entry machinery; emitting it unconditionally made every output
         // read as an embedded shell even when it used none of it.
-        let body_src = body_out.join("\n");
+        // The tail `sys.exit(…)` line is emitted after the preamble, but its
+        // text decides which helpers the preamble needs: an inlined producer
+        // can be the ONLY call of its helper (`sys.exit(__sh_rm([…]))`). Bind
+        // it here so the usage scan sees it.
+        let tail_expr: Option<String> = if self.pending_from == prog.stmts.len().checked_sub(1) {
+            self.pending_status.clone()
+        } else {
+            None
+        };
+        let body_src = match &tail_expr {
+            Some(e) => format!("{}\nsys.exit({e})", body_out.join("\n")),
+            None => body_out.join("\n"),
+        };
         let subs_src = subs_out.join("\n");
         let mut used = Render::used_helpers(&body_src);
         used.extend(Render::used_helpers(&subs_src));
@@ -13961,7 +14114,19 @@ impl Render {
         // (docs/PY-IDIOM-MISSION.md §2 `sysExit`). The other arm still exits
         // with the real status.
         if !self.rc_exit_literal {
-            self.emit("sys.exit(__sh_rc)");
+            if tail_expr.is_some() {
+                // the tail producer's status is the exit code: evaluate it
+                // here instead of store-then-load
+                self.pending_status = None;
+                self.pending_from = None;
+                self.emit(&format!("sys.exit({})", tail_expr.unwrap_or_default()));
+            } else {
+                self.emit("sys.exit(__sh_rc)");
+            }
+        } else {
+            // nothing observes the register, but a deferred store still has
+            // to run
+            self.flush_pending();
         }
     }
 }

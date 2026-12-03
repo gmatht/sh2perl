@@ -65,6 +65,7 @@ pub mod loop_range;
 /// renderer may drop helper-internal stores at emission (dead by
 /// construction when nothing observes them).
 pub mod status_register;
+pub mod status_site;
 pub mod loop_opt; // LICM-lite (estree-20260813-182436/201235): hoist loop-invariant runs into loop prologues
 pub mod metric;
 /// Numeric-string seeding: the joint vars × params fixpoint — which
