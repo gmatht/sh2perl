@@ -108,10 +108,19 @@ static double   C_cos, C_sin;
  * which is precisely the class of difference a byte-exact comparison
  * against real bash exists to catch.
  *
+ * AND THE TINT ENTERS AT THE SHADER'S 0..127 vcolor SCALE, not 0..255.
+ * The vertex shader multiplies the face tint by aShade into the vColor
+ * varying, and the fragment bridge takes int(vColor*127) (sh2glsl:
+ * `g_vcolor_r = int(vColor.r * 127.0)`, glsl_backend.rs; the bash
+ * painter's `*127/1000` is the same scale). A device that keeps a
+ * 0..255 tint here is 255/127 = 2.008x too bright on every textured
+ * surface (measured against the bash painter, 2026-12-03).
+ *
  * AND THE ORDER IS LOAD-BEARING. It is, in the original's words, dim
  * first then blend, so the crack does NOT get dimmed with the texture:
  *
  *     r = tint·tex/128          the block texture through the tint
+ *                               (tint = int(vColor*127), 0..127)
  *     r = r·90/100              CRT scanline  (fy % 6 == 0)   ← BEFORE
  *     r -= (r-cr)·mix/128       the crack, mixed by damage     ← the crack
  *     corruption streaks
@@ -241,6 +250,23 @@ int fb_effective_damage(int record_damage) {
  * no other thread exists in the device. */
 static int      FB_TEX_IDX = -1;
 static int      FB_TEX_ACTIVE = 0;
+
+/* DOES THIS DRAW WRITE DEPTH? The game draws its background planes with
+ * gl.depthMask(0): they fill the void but record nothing, so the cubes
+ * drawn afterwards always paint over them, and faces of the plane itself
+ * are ordered by DRAW ORDER, not by depth. The bash painter reproduces
+ * that by painting them with no depth test at all — every bg triangle
+ * passes, and the tie between a wide box's top and bottom face (their
+ * x/z centroids are equal, so the stable far-to-near sort leaves them in
+ * index order) goes to the one painted LAST, the bottom face. That is
+ * why the oracle's dirt is shade 500, not shade 1000.
+ *
+ * The device has a depth buffer, so the rule has to be stated: a wide box
+ * still TESTS (a cube drawn before it would win) but does not WRITE. Cube
+ * records keep writing. Set once per record by draw_cube, read per
+ * fragment by tri_shaded — the same single-writer/single-thread
+ * arrangement as FB_TEX_ACTIVE above. */
+static int      FB_ZWRITE = 1;
 
 /* The canvas the fragment program was generated for, for the vignette's
  * centre. 0 = "the surface", which is right for a game that never
@@ -514,10 +540,11 @@ static void frag_vignette(int px, int py, int vw, int vh,
 
 /* ONE PIXEL of the block's fragment program.
  *
- * `sh` is the face's shade (the aShade barycentric value 0..1) and
- * `tint` the record's r/g/b × 255, so this is the whole of what the
- * fragment shader receives as vcolor. `u`,`v` are the pixel's position
- * on the face, already fract-wrapped by the caller. */
+ * `sh` is the face's shade (the aShade barycentric value, x1000) and
+ * `tr/tg/tb` the record's r/g/b x255; the VERTEX stage's vcolor
+ * (tint*aShade) and the fragment bridge's int(vColor*127) are then
+ * reproduced below. `u`,`v` are the pixel's position on the face,
+ * already fract-wrapped by the caller. */
 static void frag_pixel(const Tex *blk, const Tex *crk,
                        int tr, int tg, int tb, int shade,
                        int damage, int px, int py,
@@ -527,18 +554,27 @@ static void frag_pixel(const Tex *blk, const Tex *crk,
     int tex_r, tex_g, tex_b, tex_a;
     int r, g, b;
     frag_sample(blk, u, v, &tex_r, &tex_g, &tex_b, &tex_a);
-    /* the per-face shade is the OTHER half of vcolor: the original's
-     * vertex shader multiplies aShade into vcolor before the fragment
-     * ever runs, so it is applied here, before the texture. */
-    tr = tr * shade / 1000;
-    tg = tg * shade / 1000;
-    tb = tb * shade / 1000;
+    /* THE WHOLE OF vCOLOR, in one integer expression.
+     *
+     * The original's VERTEX shader multiplies aShade into vcolor before
+     * the fragment runs (0..1), and the fragment bridge opens with
+     * `int(vColor.rgb * 127.0)` — 0..127, NOT 0..255 (sh2glsl:
+     * glsl_backend.rs; the bash painter's `*127/1000` is the same
+     * scale). So the float `tint/255 * shade/1000 * 127`, truncated
+     * once, is `tr*shade*127/255000` here. The 255 is only the DEVICE'S
+     * tint quantization (draw_cube's `(int)(r*255+.5)`), not a second
+     * 255-scale in the chain: keep the shader's 127 and the textured
+     * pixels agree; drop it and every textured surface is 2.008x too
+     * bright (measured against the bash painter, 2026-12-03). */
+    tr = tr * shade * 127 / 255000;
+    tg = tg * shade * 127 / 255000;
+    tb = tb * shade * 127 / 255000;
     if (tr < 0) tr = 0;
-    if (tr > 255) tr = 255;
+    if (tr > 127) tr = 127;
     if (tg < 0) tg = 0;
-    if (tg > 255) tg = 255;
+    if (tg > 127) tg = 127;
     if (tb < 0) tb = 0;
-    if (tb > 255) tb = 255;
+    if (tb > 127) tb = 127;
     r = tr * tex_r / 128;
     g = tg * tex_g / 128;
     b = tb * tex_b / 128;
@@ -1749,7 +1785,11 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
                 size_t zi = (size_t)y * (size_t)S_w + (size_t)x;
                 float iw = (float)(w0 * i0 + w1 * i1 + w2 * i2);
                 if (iw <= S_zb[zi]) continue;
-                S_zb[zi] = iw;
+                /* depthMask 0 for the background planes — see FB_ZWRITE.
+                 * The fragment still TESTS (so a bg plane drawn after a
+                 * cube loses), it just leaves the buffer alone, which is
+                 * what lets the bottom face paint over the top. */
+                if (FB_ZWRITE) S_zb[zi] = iw;
             }
             sh = w0 * s0 + w1 * s1 + w2 * s2;
             if (sh < 0.0) sh = 0.0;
@@ -1768,8 +1808,26 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
                  * texture-space corners, which is the same varying the
                  * shader's vUv carries into the fragment stage. */
                 int fr, fg, fb;
-                double iu = w0 * u0 + w1 * u1 + w2 * u2;
-                double iv = w0 * v0 + w1 * v1 + w2 * v2;
+                /* PERSPECTIVE-CORRECT uv. This used to be a screen-linear
+                 * lerp, which is what the bash painter's rb_tri comment
+                 * calls out as having "mistiled the floor": it carries
+                 * uv/w and 1/w per vertex (x RBF_PCK, both linear in
+                 * screen space) and divides per pixel. Same here: the
+                 * corners' 1/w are i0..i2, so u = sum(b*u/w)/sum(b*1/w).
+                 * At (74,152) on the wide plane's top face the lerp gave
+                 * v = -17.876 world where the ratio gives -17.566 — 0.31
+                 * world units, ~10 texels on a 32-texel tile. The SHADE
+                 * above stays screen-linear: bash's rb_tri mixes rbt_s
+                 * with the plain barycentrics too. */
+                double iwuv = w0 * i0 + w1 * i1 + w2 * i2;
+                double iu, iv;
+                if (iwuv != 0.0) {
+                    iu = (w0 * u0 * i0 + w1 * u1 * i1 + w2 * u2 * i2) / iwuv;
+                    iv = (w0 * v0 * i0 + w1 * v1 * i1 + w2 * v2 * i2) / iwuv;
+                } else {
+                    iu = w0 * u0 + w1 * u1 + w2 * u2;
+                    iv = w0 * v0 + w1 * v1 + w2 * v2;
+                }
                 frag_pixel(blk, crk,
                            (int)cr, (int)cg, (int)cb,
                            (int)(sh * 1000.0 + 0.5),
@@ -1877,6 +1935,7 @@ static void draw_cube(double ox, double oy, double oz,
                       double r, double g, double b,
                       int texidx, int damage) {
     int i;
+    int wide_box, thin_box;
     uint32_t rgb;
     damage = fb_effective_damage(damage);   /* SH2_FB_DAMAGE=crack=N */
     int cr = (int)(r * 255.0 + 0.5);
@@ -1891,6 +1950,24 @@ static void draw_cube(double ox, double oy, double oz,
     rgb = ((uint32_t)cr << 16) | ((uint32_t)cg << 8) | (uint32_t)cb;
     FB_TEX_IDX = texidx;
     FB_TEX_ACTIVE = (T_n > 0);
+
+    /* THE BACKGROUND-PLANE RULES, paired with the bash painter's rb_face.
+     *
+     *   wide (floor/ceiling planes, sx > FB_WIDE_X): no back-face cull and
+     *        no depth WRITES, so both faces are drawn and the one painted
+     *        last wins. The game draws these with depthMask(0), and the
+     *        bash painter draws them with no depth test at all; without
+     *        both halves the device keeps the top face (shade 1000) where
+     *        the reference shows the bottom one (shade 500) — measured a
+     *        2.036x floor difference in the frame-parity comparison.
+     *   thin (sy < 0.1 world units, NOT wide: the grass patches): the
+     *        bottom face is skipped outright. It sits at y = oy - sy/2,
+     *        below the floor plane's top, so with the floor no longer
+     *        writing depth it would paint over the dirt; rb_face returns
+     *        early on face 1 for exactly this reason. */
+    wide_box = fb_wide_box(sx);
+    thin_box = (!wide_box && sy < 100.0);
+    FB_ZWRITE = wide_box ? 0 : 1;
 
     /* ORDER, then DEPTH. The device is a depth buffer with
      * VK_COMPARE_OP_LESS, so the pixels are decided per pixel there and
@@ -1961,7 +2038,7 @@ static void draw_cube(double ox, double oy, double oz,
              * the 0..1 cube UV across the whole face. Same rule as the bash
              * painter's rbc_wide / rb_wuv path: world-xz in world units, so
              * frag_sample's fract() gives one repeat per unit. */
-            int wide_uv = fb_wide_box(sx);
+            int wide_uv = wide_box;
 
             /* NEAR-PLANE CLIP, in view space and then in screen space.
              *
@@ -2028,6 +2105,9 @@ static void draw_cube(double ox, double oy, double oz,
              * all three vertices is also what a GPU does, and it is
              * still exact: a face of a convex solid with every vertex
              * facing away is behind the body, full stop. */
+            /* the grass patches' bottom face is never drawn (rb_face's
+             * `if rbc_thin && fn == 1 return`): see draw_cube's rules. */
+            if (thin_box && fi / 2 == 1) continue;
             {
                 const int8_t *n = FACE_N[fi / 2];
                 double nvx = n[0] * C_cos + n[2] * C_sin;
@@ -2051,7 +2131,14 @@ static void draw_cube(double ox, double oy, double oz,
                      * depth-testes and therefore showed the top. */
                     if (nvx * dx + n[1] * fy + nvz * dz < 0.0) front = 1;
                 }
-                if (!front) continue;
+                /* WIDE BOXES ARE NOT CULLED. The game draws the background
+                 * planes as closed slabs, and the plane's visible face is
+                 * whichever one is painted last (depth writes off), so
+                 * dropping the back faces would change the picture: the
+                 * bash painter keeps every wide-box face (rb_face's
+                 * `if rbc_wide :; else return`), and the oracle's dirt is
+                 * the bottom face's shade 500 for that reason. */
+                if (!front && !wide_box) continue;
             }
 
             for (k = 0; k < 3; k++) {
@@ -2139,14 +2226,47 @@ static void draw_cube(double ox, double oy, double oz,
                         }
                         if ((d0 >= 0.0) != (d1 >= 0.0) && m < 8) {
                             double u = d0 / (d0 - d1);
+                            /* THE CROSSING CARRIES THE PERSPECTIVE PAIR.
+                             *
+                             * u and v are NOT affine in screen space over
+                             * a triangle; u/w and 1/w are. Lerping u and v
+                             * directly here is the same screen-linear bug
+                             * tri_shaded used to have, moved into the clip
+                             * — and worse here, because a crossing vertex
+                             * feeds every triangle that touches it. On the
+                             * game's floor plane the crossing at
+                             * (-1, 139.4) carried v = 8.687 where the
+                             * plane's own point is 2.78, and the error
+                             * decayed across the interior of the quad:
+                             * measured at (100,140) as v = 4.425 against
+                             * the ray-plane 2.634, while a pixel in the
+                             * middle of the same face (140,140) came out
+                             * exact and hid the bug.
+                             *
+                             * bash's rb_face lerps RB_PU/PV (uv/w) and
+                             * RB_PW (1/w) along the crossing and divides
+                             * per pixel — its comment is "which is
+                             * exactly perspective-correct" — so the device
+                             * lerps the same pair and stores the plain u/v
+                             * the fragment stage expects, (u/w)/(1/w),
+                             * alongside the lerped 1/w. */
+                            double iw = pi[e] + (pi[e2] - pi[e]) * u;
                             qx[m] = px[e] + (px[e2] - px[e]) * u;
                             qy[m] = py[e] + (py[e2] - py[e]) * u;
                             qs[m] = sh[e] + (sh[e2] - sh[e]) * u;
-                            qu[m] = pu[e] + (pu[e2] - pu[e]) * u;
-                            qv[m] = pv[e] + (pv[e2] - pv[e]) * u;
-                            /* 1/w is affine in screen space over a plane,
-                             * so this lerp is exact for a clipped edge */
-                            qi[m] = pi[e] + (pi[e2] - pi[e]) * u;
+                            qi[m] = iw;
+                            if (iw != 0.0) {
+                                qu[m] = (pu[e] * pi[e] +
+                                         (pu[e2] * pi[e2] - pu[e] * pi[e]) * u) / iw;
+                                qv[m] = (pv[e] * pi[e] +
+                                         (pv[e2] * pi[e2] - pv[e] * pi[e]) * u) / iw;
+                            } else {
+                                /* 1/w == 0 is a point at infinity: the
+                                 * ratio is undefined, and the screen lerp
+                                 * is the only finite answer left. */
+                                qu[m] = pu[e] + (pu[e2] - pu[e]) * u;
+                                qv[m] = pv[e] + (pv[e2] - pv[e]) * u;
+                            }
                             m++;
                         }
                     }

@@ -742,8 +742,10 @@ static void t_frag(void) {
         fb_frag_color(1, 1000, 255, 255, 255, 0, 0.1, 0.1, 40, 6, &a, &b2, &c);
         fb_frag_color(1, 1000, 255, 255, 255, 0, 0.1, 0.1, 40, 7, &r, &g, &b);
         ck(a < r, "the CRT scanline dims the row at py%6==0 and not the next");
-        /* the scanline is a 90% multiply, and the pixel started at 508 */
-        ck(a * 100 / 508 >= 89 && a * 100 / 508 <= 91,
+        /* the scanline is a 90% multiply, and the pixel started at 253:
+         * a full-white tint through the 0..127 vcolor bridge is
+         * 127*255/128, NOT the 0..255 chain's 508 */
+        ck(a * 100 / 253 >= 89 && a * 100 / 253 <= 91,
            "the scanline is the original's 90/100 multiply");
         /* damage 4 with an opaque crack replaces the block; damage 0 does
          * not touch it at all */
@@ -1159,6 +1161,171 @@ static void t_wide_box(void) {
     ck(fb_wide_box(FB_WIDE_X + 0.001) == 1, "one milli-unit over the threshold tiles by world xz");
 }
 
+/* ── 7. the wide-box uv is PERSPECTIVE-CORRECT at a known pixel ──────
+ *
+ * THE SUITE PASSED EITHER WAY, and that is why this check exists. The
+ * fragment oracle is handed (u, v) by the spec, so it checks what the
+ * fragment stage does with a uv and never where the rasterizer got it;
+ * the only end-to-end uv check above asks that two different uvs give
+ * two different colours, which a screen-linear lerp satisfies. Reverting
+ * tri_shaded to the lerp was a 10-texel error on the game's own floor
+ * (v = -17.876 world against the correct -17.566 at (74,152)) and all
+ * 125 checks stayed green.
+ *
+ * WHY THE ORACLE IS A RAY, NOT A BARYCENTRIC MIX. A wide box's uv IS its
+ * world x/z: fb_wuv builds `CUBE_P * sx / 1e6 + ox`, and CUBE_P is +/-
+ * 500 milli, so on the top face that is `world x` exactly (the same for
+ * z). The perspective-correct uv at a pixel is therefore the point where
+ * the ray through the pixel centre crosses the face's plane — a
+ * geometric fact with no interpolation in it, and the one thing a
+ * screen-linear lerp cannot produce. Re-deriving the barycentrics here
+ * would only restate tri_shaded and agree with it when it is wrong.
+ *
+ * WHY THE UV IS READ BACK THROUGH A TEXTURE. The device exposes no
+ * interpolated uv, and a probe inside tri_shaded's inner loop would cost
+ * a branch on every pixel of every frame. The texture reports instead:
+ * texel (iu,iv) carries R = 4*iu, G = 4*iv, so the sampled colour names
+ * the texel the rasterizer's uv landed in, at 1/64 world unit. B is a
+ * constant 255 and the shading multiply is undone through it (255*r/b),
+ * so the decode does not depend on which of the plane's two coincident
+ * faces won the tie or on that face's aShade.
+ *
+ * THE SCENE IS GRAZING ON PURPOSE. The eye is one world unit above the
+ * plane and the probes are 2-5 units away, where perspective and
+ * screen-linear interpolation differ by dozens of texels; a shallower
+ * view would put both answers in the same texel and the check would pass
+ * on the lerp.
+ *
+ * TWO SCENES, BECAUSE THERE ARE TWO WAYS A uv REACHES A PIXEL. The first
+ * quad projects wholly inside the viewport, so its corners are the face's
+ * own and the check pins tri_shaded's interpolation alone. The second one
+ * overflows the viewport — the shape every wide plane in the game has —
+ * so the guard band creates crossing vertices, and it pins what those
+ * crossings carry. They used to carry a screen-linear u/v (at (-1,139.4)
+ * the crossing had v = 8.687 where the plane's point is 2.78), which is
+ * the same bug in the clip that tri_shaded had; bash's rb_face lerps
+ * uv/w and 1/w instead, and the device now does the same. The two probes
+ * on this scene include the pixels that were wrong before the fix —
+ * (100,140) read v = 4.425 against the ray-plane 2.634 — and one in the
+ * middle of the same face that was right, so a regression here says
+ * CLIP and not interpolation. */
+#define WIDE_UV_N    64            /* the device's largest texture */
+#define WIDE_UV_STEP 4             /* texels are 4 apart, so 4*63 = 252 */
+
+/* The texel the device sampled at one pixel, against the ray-plane uv.
+ * Does its own checks so the caller only picks the pixels. */
+static void wide_uv_probe(int px, int py, const char *what) {
+    int r, g, b, want_u, want_v, got_u, got_v;
+    double nx, ny, rad, cs, sn, vx, vy, dx, dz, t, wu, wv, fu, fv, tu, tv;
+
+    at(px, py, &r, &g, &b);
+    /* A black pixel is not "uv 0": it is the plane failing to cover the
+     * probe, and every comparison after it would be meaningless. */
+    if (r == 0 && g == 0 && b == 0) {
+        ck(0, "the wide plane covers the probed pixel (a black probe is not uv 0)");
+        return;
+    }
+    /* Undo the fragment chain through the texel-constant blue plane: r is
+     * tint*shade*4*iu/128 and b is tint*shade*255/128, so 255*r/b is the
+     * texel's own red whatever the face's aShade was. */
+    tu = 255.0 * (double)r / (double)b;
+    tv = 255.0 * (double)g / (double)b;
+    got_u = (int)(tu / WIDE_UV_STEP + 0.5);
+    got_v = (int)(tv / WIDE_UV_STEP + 0.5);
+
+    /* THE RAY, through the pixel centre tri_shaded samples (x + 0.5), run
+     * back through project() and to_view(). Both are the vertex shader's
+     * own arithmetic, which t_projection already pins, and the camera's
+     * yaw is 180 with no lens shift. */
+    nx = 2.0 * ((double)px + 0.5) / 320.0 - 1.0;
+    ny = 1.0 - 2.0 * ((double)py + 0.5) / 240.0;
+    rad = 180.0 * 3.14159265358979323846 / 180.0;
+    cs = cos(rad); sn = sin(rad);
+    vx = nx / 0.7;              /* project(): ndcx = v.x*0.7/w */
+    vy = ny / 0.45;             /* ... and ndcy = v.y*0.45/w, at w = 1 */
+    /* to_view is v.x = dx*cos + dz*sin, v.w = dx*sin - dz*cos, and that
+     * matrix is its own inverse, so (v.x, v.w) -> (dx, dz) is this. */
+    dx = vx * cs + sn;
+    dz = vx * sn - cs;
+    /* the plane's top face is y = 0 and the eye is C_y + 0.5 = 1.0 */
+    t = (0.0 - 1.0) / vy;
+    wu = t * dx;                /* world x IS u on a wide box ... */
+    wv = t * dz;                /* ... and world z IS v */
+    fu = wu - floor(wu);        /* frag_sample's fract(), same clamp */
+    fv = wv - floor(wv);
+    want_u = (int)(fu * WIDE_UV_N);
+    want_v = (int)(fv * WIDE_UV_N);
+
+    printf("  wide uv %s (%d,%d): device texel (%d,%d) uv (%.3f,%.3f),"
+           " ray-plane texel (%d,%d) uv (%.3f,%.3f)\n",
+           what, px, py, got_u, got_v,
+           (got_u + 0.5) / WIDE_UV_N, (got_v + 0.5) / WIDE_UV_N,
+           want_u, want_v, wu, wv);
+    ckr(got_u, want_u, "the wide box's u at a known pixel is the perspective-correct texel");
+    ckr(got_v, want_v, "the wide box's v at a known pixel is the perspective-correct texel");
+    /* The pin is a TEXEL, so the answer must not sit on a texel edge: a
+     * pixel-centre or rounding difference must not be able to decide it.
+     * This also keeps the check's failure report honest — a probe half a
+     * texel from an edge would say "interpolation" about rounding. */
+    ck(fu * WIDE_UV_N - want_u > 0.2 && want_u + 1 - fu * WIDE_UV_N > 0.2 &&
+       fv * WIDE_UV_N - want_v > 0.2 && want_v + 1 - fv * WIDE_UV_N > 0.2,
+       "the probe pixel is well inside a texel, not on its edge");
+}
+
+static void t_wide_uv(void) {
+    static char pr[WIDE_UV_N * WIDE_UV_N * 5 + 1];
+    static char pg[WIDE_UV_N * WIDE_UV_N * 5 + 1];
+    static char pb[WIDE_UV_N * WIDE_UV_N * 5 + 1];
+    int iu, iv, nr = 0, ng = 0, nb = 0;
+
+    for (iv = 0; iv < WIDE_UV_N; iv++)
+        for (iu = 0; iu < WIDE_UV_N; iu++) {
+            nr += snprintf(pr + nr, sizeof pr - (size_t)nr, "%d ", iu * WIDE_UV_STEP);
+            ng += snprintf(pg + ng, sizeof pg - (size_t)ng, "%d ", iv * WIDE_UV_STEP);
+            nb += snprintf(pb + nb, sizeof pb - (size_t)nb, "255 ");
+        }
+    ck(fb_texture(3, pr, pg, pb, WIDE_UV_N, WIDE_UV_N, 0) == 0,
+       "a 64x64 texel-index texture loads into its own slot");
+
+    /* A WIDE, near-flat box: sx = 3 world units is well over FB_WIDE_X,
+     * its top face is y = 0, and it reaches from z = 2 to z = 12 — far
+     * enough that the projected quad's far edge (row ~124) and near edge
+     * (row ~147) both fall inside the viewport, and steep enough that the
+     * two interpolations disagree by dozens of texels.
+     *
+     * sy is a FIFTH OF A MILLI, because the wide-box rule draws both of a
+     * plane's horizontal faces with no depth writes and the tie goes to
+     * whichever is painted last. Whichever it is, the other is this far
+     * away: 0.0002 world is 0.03 of a texel at the probed rows, so the
+     * answer cannot depend on the tie. (At 2 milli it was over half a
+     * texel at the far probe — enough to decide the check.) */
+    fb_open(320, 240);
+    fb_clear(0xFF000000);
+    fb_set_camera(0, 0.5, 0, 180, 0);
+    fb_blocks("0 -0.0001 7 3 0.0002 10 1 1 1 3 0\n");
+    fb_dump_ppm("/tmp/fbt_wide_uv.ppm");
+    load("/tmp/fbt_wide_uv.ppm");
+    ck(PPMW == 320 && PPMH == 240, "the wide-uv frame is the size it asked for");
+
+    /* Two rows far apart on the same face: a lerp that happened to match
+     * at one of them would have to bend to match both. */
+    wide_uv_probe(150, 132, "far");
+    wide_uv_probe(141, 141, "near");
+
+    /* THE CLIPPED CASE: the same face widened to 8 x 11 and moved closer,
+     * so its projected quad runs off both sides of the viewport and only
+     * the guard band's crossing vertices are on screen at the ends. The
+     * probes are on the left half at row 140 — one where the old
+     * screen-linear crossing was wrong by 1.8 world units (100,140) and
+     * one out at the clipped end (60,140). */
+    fb_clear(0xFF000000);
+    fb_blocks("0 -0.0001 6.5 8 0.0002 11 1 1 1 3 0\n");
+    fb_dump_ppm("/tmp/fbt_wide_uv_clip.ppm");
+    load("/tmp/fbt_wide_uv_clip.ppm");
+    wide_uv_probe(100, 140, "clipped");
+    wide_uv_probe(60, 140, "clipped edge");
+}
+
 /* THE DECODER'S OWN CONTRACT, without a surface: byte counts and the
  * unknown-escape rule. fbdev-frame-diff.sh proves the grammar equals
  * bash's; these pin the two properties that matter to a caller. */
@@ -1249,6 +1416,7 @@ int main(void) {
     t_frame_write();
     t_frame_decode();
     t_wide_box();
+    t_wide_uv();
     t_gpu_damage_payload();
     printf("== %d checks, %d failures ==\n", checks, fails);
     return fails ? 1 : 0;
