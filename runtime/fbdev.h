@@ -184,6 +184,29 @@ void fb_world(const char *payload);
 /* Collect a world frame submitted by fb_world when async GPU overlap is
  * active. No-op when no frame is pending. Call before HUD draws/present. */
 void fb_world_collect(void);
+/* THE PRECEDENCE BOUNDARY, as one named step: whoever wrote last owns the
+ * surface. A written frame (fb_frame/fb_frame_b, including a lifted
+ * `printf '%b' > /dev/fb0`) is the newest statement about the surface, so
+ * any outstanding world work must land BEFORE its bytes are painted:
+ * `_sh_gpu_flush()` closes draws RECORDED into the open frame, then
+ * `fb_world_collect()` lands a frame that was already SUBMITTED. Doing it
+ * the other way round lets the read-back write every pixel last and erase
+ * the written frame (the bug this step exists to prevent).
+ *
+ * Returns 1 when it resolved outstanding world work, 0 when the surface was
+ * already clean. When it resolves, it REPORTS on stderr:
+ *
+ *   fb_precedence: resolved outstanding world work before the written frame
+ *                  (recorded=<0|1> submitted=<0|1> readback=<0|1>)
+ *
+ * `readback=1` means the GPU really landed the frame; 0 means a CPU replay
+ * stood in (refusal/parity mismatch), which is still resolved - the world
+ * is on the surface, just not by the device. fb_frame calls this;
+ * fb_surface_claim_resolved()/fb_surface_claim_readback() report the most
+ * recent call's outcome for tests that cannot read stderr. */
+int fb_surface_claim(void);
+int fb_surface_claim_resolved(void);
+int fb_surface_claim_readback(void);
 /* Wipe the frame to opaque black. The same call as fb_clear(0xFF000000),
  * named so a fixed-point renderer never has to pass a 32-bit literal
  * through a shell integer. */

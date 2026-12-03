@@ -24,7 +24,12 @@
  *   silently, or replayed the world over it after the parity gate rejected
  *   the contaminated reference; both left the world owning a surface the
  *   program had just overwritten. Implementation: fbdev.c `frame_bytes`
- *   (`_sh_gpu_flush()` + `fb_world_collect()` before painting). Pinned by the
+ *   calls the named step `fb_surface_claim`, which owns both shapes of
+ *   outstanding world work, REPORTS on stderr when it resolved one
+ *   (`fb_precedence: resolved outstanding world work ...`), and exposes
+ *   `fb_surface_claim_resolved()`/`fb_surface_claim_readback()` so a test
+ *   can tell a GPU read-back landing from a CPU replay standing in
+ *   (`fb_gpu_landed_frames()` is the delta it reads). Pinned by the
  *   fb0 corpus cases 11-frame-beats-world (submitted world) and
  *   12-frame-beats-recorded (recorded, not yet submitted), both under
  *   SH2_FB_GPU=1.
@@ -141,6 +146,11 @@ int _sh_gpu_flush(void);
 int _sh_gpu_flush_submit(void);
 int _sh_gpu_flush_collect(void);
 int fb_gpu_frame_pending(void);
+/* Frames the device has LANDED (read-back pixels presented), cumulative.
+ * One more after a collect means the GPU really resolved that frame; an
+ * unchanged count means the CPU frame was kept (refusal or parity
+ * mismatch). fbdev.c `fb_surface_claim` uses the delta. */
+int fb_gpu_landed_frames(void);
 /* fbdev.c: a device frame landed on the surface (satisfies its clear) */
 void fb_world_landed(void);
 

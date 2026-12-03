@@ -384,6 +384,15 @@ int fb_gpu_try_init(int w, int h)
 int fb_gpu_active(void) { return G_active; }
 int fb_gpu_frame_pending(void) { return G_frame_pending; }
 
+/* Frames the DEVICE has actually landed: one per read-back whose pixels
+ * reached the surface (the parity gate accepted it, or no gate was asked
+ * for). A refused/mismatched frame lands nothing here — the CPU frame is
+ * kept instead — so this is the measurable difference between "the GPU
+ * read-back resolved the frame" and "a CPU fallback stood in for it". The
+ * precedence step (fbdev.c `fb_surface_claim`) reads the delta across its
+ * own collect to report which one happened. */
+int fb_gpu_landed_frames(void) { return (int)C_dispatch; }
+
 int fb_gpu_replaying(void) { return G_replaying; }
 
 /* The enough-to-route-a-payload check for fbdev's fb_blocks: read the

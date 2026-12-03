@@ -1417,6 +1417,36 @@ void fb_store_px(int x, int y, uint32_t argb) {
  * a copy is most likely to get wrong. */
 int fb_wide_box(double sx_milli) { return sx_milli > FB_WIDE_X; }
 
+/* The most recent fb_surface_claim outcome, for tests that cannot read
+ * stderr (a generated program may freopen it). */
+static int S_claim_resolved, S_claim_readback;
+int fb_surface_claim_resolved(void) { return S_claim_resolved; }
+int fb_surface_claim_readback(void) { return S_claim_readback; }
+
+int fb_surface_claim(void) {
+    int recorded, submitted, landed0, readback;
+    /* A frame SUBMITTED by fb_world and not yet landed. Read this FIRST:
+     * `_sh_gpu_flush()` collects a pending frame as its opening move (the
+     * caller is about to overwrite world state), so afterwards the bit is
+     * already clear and the resolution would go unreported. */
+    submitted = fb_gpu_frame_pending();
+    landed0 = fb_gpu_landed_frames();
+    /* Close draws RECORDED into the open device frame (nothing is pending
+     * now, so this is its submit). */
+    recorded = _sh_gpu_flush();
+    fb_world_collect();
+    readback = fb_gpu_landed_frames() > landed0;
+    S_claim_resolved = (recorded || submitted);
+    S_claim_readback = S_claim_resolved && readback;
+    if (S_claim_resolved) {
+        fprintf(stderr,
+                "fb_precedence: resolved outstanding world work before the "
+                "written frame (recorded=%d submitted=%d readback=%d)\n",
+                recorded, submitted, readback);
+    }
+    return S_claim_resolved;
+}
+
 static void frame_bytes(const unsigned char *p, size_t n) {
     size_t i, px;
     if (!S_px || S_w <= 0 || S_h <= 0 || !p) return;
@@ -1445,9 +1475,13 @@ static void frame_bytes(const unsigned char *p, size_t n) {
      * over the written frame — nothing may resurrect the older write. Both
      * directions are pinned by tools/fb_parity_fixture.c (`precedence` and
      * `precedence-world-last`), driven by tools/fb_damage_parity.sh inside
-     * the headless FBWIN=off corpus. */
-    _sh_gpu_flush();
-    fb_world_collect();
+     * the headless FBWIN=off corpus.
+     *
+     * The rule is one named step, `fb_surface_claim` (above), not two calls
+     * spelled inline: it owns both shapes of "outstanding", reports when it
+     * resolved one, and exposes the outcome so a test can tell a GPU landing
+     * from a CPU replay. */
+    fb_surface_claim();
     px = (size_t)S_w * (size_t)S_h;
     if (n / 4 < px) px = n / 4;
     for (i = 0; i < px; i++) {
