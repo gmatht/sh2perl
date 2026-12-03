@@ -1438,7 +1438,14 @@ static void frame_bytes(const unsigned char *p, size_t n) {
      * into the NEXT frame's flush — landing over a surface they do not own.
      * _sh_gpu_flush() closes that shape too (submit + land, or nothing when
      * no frame is open). Either way the written frame is painted after it,
-     * so the same rule holds: the frame just written is what is on screen. */
+     * so the same rule holds: the frame just written is what is on screen.
+     *
+     * THE OTHER ORDER IS THE SAME RULE. A world payload submitted AFTER a
+     * written frame is the newer statement about the surface, so it lands
+     * over the written frame — nothing may resurrect the older write. Both
+     * directions are pinned by tools/fb_parity_fixture.c (`precedence` and
+     * `precedence-world-last`), driven by tools/fb_damage_parity.sh inside
+     * the headless FBWIN=off corpus. */
     _sh_gpu_flush();
     fb_world_collect();
     px = (size_t)S_w * (size_t)S_h;
