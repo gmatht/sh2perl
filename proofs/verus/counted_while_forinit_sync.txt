@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: counted_while_forinit
-# source sha: counted_while_forinit=8b9bfb2290b5  proof sha: 698948d4cdac
+# source sha: counted_while_forinit=ea09a9d3bfad  proof sha: 698948d4cdac
 
 [pins]
 pin pin_accumulator_refuses -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)

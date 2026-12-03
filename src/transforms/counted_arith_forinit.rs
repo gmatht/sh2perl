@@ -24,7 +24,7 @@
 //! `while` but not in a `for`); `$?` reads veto (the step's deletion
 //! would shift status observation).
 
-use crate::ir::{ArithAst, AssignTarget, IrExpr, IrStmt};
+use crate::ir::{ArithAst, IrExpr, IrStmt};
 
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let mut changed = false;
@@ -60,7 +60,13 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
             if reads_status(a) {
                 return None;
             }
-            let step = body.last().and_then(|s| counter_update(s, &counter))?;
+            // Every step spelling lives in one place (`counted_while_forinit`'s
+            // `step_of`, shared): `v = v +/- K`, `v += K`, `v++`, `(( v++ ))`.
+            let step = body.last().and_then(|s| {
+                crate::transforms::counted_while_forinit::step_of(s)
+                    .filter(|(v, _)| v == &counter)
+                    .map(|(_, st)| st)
+            })?;
             if body[..body.len() - 1]
                 .iter()
                 .any(|s| writes_or_escapes(s, &counter))
@@ -90,47 +96,6 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
         i = i.saturating_sub(1).max(1);
     }
     changed
-}
-
-/// Normalize a trailing counter update to an `Assign`, or None.
-fn counter_update(st: &IrStmt, counter: &str) -> Option<IrStmt> {
-    let arith = match st {
-        IrStmt::Assign {
-            targets,
-            expr: IrExpr::Arith(a, _),
-            asm: None,
-        } if targets.len() == 1 && targets[0].var == counter && targets[0].indices.is_empty() => a,
-        IrStmt::Expr(IrExpr::Arith(a, _)) => a,
-        _ => return None,
-    };
-    let ok = match arith.as_ref() {
-        ArithAst::IncDec { var, delta, .. } => var == counter && *delta == 1,
-        ArithAst::Assign { var, op, rhs } if var == counter && op == "+=" => num_of(rhs) == Some(1),
-        ArithAst::Bin { op, lhs, rhs } if op == "+" => {
-            matches!(lhs.as_ref(), ArithAst::Var(v) | ArithAst::Ident(v) if v == counter)
-                && num_of(rhs) == Some(1)
-        }
-        _ => false,
-    };
-    ok.then(|| IrStmt::Assign {
-        targets: vec![AssignTarget {
-            var: counter.to_string(),
-            sigil: None,
-            indices: Vec::new(),
-        }],
-        expr: IrExpr::Arith(arith.clone(), None),
-        asm: None,
-    })
-}
-
-/// Numeric literal under Cast/Assign(=) wrapping.
-fn num_of(a: &ArithAst) -> Option<i64> {
-    match a {
-        ArithAst::Num(n) => Some(*n),
-        ArithAst::Cast { arg, .. } => num_of(arg),
-        ArithAst::Assign { op, rhs, .. } if op == "=" => num_of(rhs),
-        _ => None,
-    }
 }
 
 fn arith_mentions(a: &ArithAst, name: &str) -> bool {

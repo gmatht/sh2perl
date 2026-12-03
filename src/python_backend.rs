@@ -2149,38 +2149,9 @@ impl Render {
     /// the `sh2_arith(...)` stub, whose None is falsy, so the loop never
     /// ran (063_09 printed "Processed 0 options").
     fn expand_arith_plen(s: &str) -> String {
-        let mut out = String::with_capacity(s.len() + 8);
-        let mut rest = s;
-        while let Some(pos) = rest.find("${#") {
-            out.push_str(&rest[..pos]);
-            let after = &rest[pos + 3..];
-            match after.find('}') {
-                Some(close) => {
-                    let inner = &after[..close];
-                    let name = inner
-                        .strip_suffix("[@]")
-                        .or_else(|| inner.strip_suffix("[*]"))
-                        .unwrap_or(inner);
-                    if !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    {
-                        out.push_str("__sh_len_");
-                        out.push_str(name);
-                    } else {
-                        out.push_str(&rest[pos..pos + 3 + close + 1]);
-                    }
-                    rest = &after[close + 1..];
-                }
-                None => {
-                    out.push_str(rest);
-                    rest = "";
-                }
-            }
-        }
-        out.push_str(rest);
-        Self::rewrite_pos(&out)
+        // `${#name}` → `__sh_len_name`: shared with the loop-range fact
+        // (`shir_passes::arith_text`), which parses the same `let` text.
+        crate::shir_passes::arith_text::expand_arith_plen(s)
     }
 
     /// `$1` / `$12` inside arithmetic text → `__sh_pnum1` / `__sh_pnum12`;
@@ -11455,7 +11426,12 @@ impl Render {
                             stop0
                         };
                         let c = self.py_ident(&r.counter);
-                        self.emit(&format!("for {c} in range({start}, {stop}):"));
+                        let stride = if r.step == 1 {
+                            String::new()
+                        } else {
+                            format!(", {}", r.step)
+                        };
+                        self.emit(&format!("for {c} in range({start}, {stop}{stride}):"));
                         self.loop_depth += 1;
                         self.block(body);
                         self.loop_depth -= 1;
@@ -12377,6 +12353,13 @@ impl Render {
         // statements count; anything inside a branch/loop is a possible
         // read and keeps its default (sound direction).
         let unconditional_writes = first_touch_writes(&prog.stmts);
+        // Which names a default is actually OWED for: the shared
+        // `decl_defaults` verdict (the `used_before_decl` must-defined
+        // dataflow + the deferred-region / text-operand guards). A name it
+        // does not report is defined before every read on every path, so
+        // python binds it before the read can happen and a prologue line
+        // would be dead text.
+        let owed_defaults = crate::shir_passes::decl_defaults::names(prog);
         // Status liveness: with no `$?` reader and a provably-successful
         // last statement, the only observable status is the exit code (0),
         // so the per-statement register is dead. Programs that read `$?`
@@ -12517,6 +12500,10 @@ impl Render {
         let mut body_out = Vec::new();
         std::mem::swap(&mut self.out, &mut body_out);
         for v in &vars {
+            // No read can observe an unset value: no default owed.
+            if !owed_defaults.contains(v) {
+                continue;
+            }
             // Bound before any read on the main path: no default owed.
             if unconditional_writes.contains(v) {
                 continue;

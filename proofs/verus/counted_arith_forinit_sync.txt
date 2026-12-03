@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: counted_arith_forinit
-# source sha: counted_arith_forinit=04004f4c4139  proof sha: c9ef6ba6071e
+# source sha: counted_arith_forinit=e1919c0a2cd8  proof sha: c9ef6ba6071e
 
 [pins]
 pin pin_continue_body_refuses -> test continue_in_body_vetoes: MAPPED
@@ -16,6 +16,9 @@ guard step gate: PRESENT
 guard IncDec one-gate: PRESENT
 guard += spelling: PRESENT
 guard Bin+ spelling: PRESENT
+guard cond-mention gate: PRESENT
+guard status veto: PRESENT
+guard no-write veto: PRESENT
 
 [counts]
 proof-fns: 10

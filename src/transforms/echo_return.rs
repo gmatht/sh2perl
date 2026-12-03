@@ -555,6 +555,22 @@ fn post_lift_silent(
             expr_pure(iter, eligible, scc)
                 && body.iter().all(|s| post_lift_silent(s, eligible, scc, ends))
         }
+        // A counted loop is as silent as the `while` it came from: the
+        // init/step are plain assignments and an arithmetic cond prints
+        // nothing. Without this arm a `for (( … ))` body hid the function's
+        // value channel, and every call site fell back to the capturing
+        // `sh2_fnValue` runtime.
+        IrStmt::ForInit {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            init.iter().all(|s| stmt_silent(s, eligible, scc))
+                && (is_read_loop(cond) || expr_pure(cond, eligible, scc))
+                && step.iter().all(|s| stmt_silent(s, eligible, scc))
+                && body.iter().all(|s| post_lift_silent(s, eligible, scc, ends))
+        }
         IrStmt::DoWhile { body, cond, .. } => {
             expr_pure(cond, eligible, scc)
                 && body.iter().all(|s| post_lift_silent(s, eligible, scc, ends))

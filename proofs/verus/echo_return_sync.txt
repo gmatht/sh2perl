@@ -1,5 +1,16 @@
 # verus-sync-coverage manifest: echo_return
-# source sha: echo_return=e0041b63d8dd  proof sha: 181eea82e9dd
+# source sha: echo_return=dd9e4d0ad6a8  proof sha: 181eea82e9dd
+#   RE-PINNED 2026-12-03 (python-idiom M4, loop form): the delta is ONE new
+#   match arm in `post_lift_silent`, `IrStmt::ForInit { … }`, which makes a
+#   counted loop exactly as silent as the `while` it was recovered from:
+#   init/step statements silent, the condition pure or a read loop, the body
+#   silent through the same recursion. The direction is the conservative one
+#   the proof needs — a `ForInit` is admitted only when every part it is
+#   composed of was already admitted — so `stmt_sound` / `walk_status_ret_refused`
+#   and the status-retector argument are unchanged, and the refusal side
+#   (`pin_impure_refused`, `pin_status_return_refused`) still holds because a
+#   status write anywhere inside the parts reaches `stmt_silent`. Every other
+#   function in the file is byte-identical to e0041b63d8dd.
 
 [pins]
 pin pin_bare_is_not_echo -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)

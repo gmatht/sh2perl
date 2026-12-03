@@ -60,6 +60,7 @@ pub mod list_profile;
 /// ascending `+1` induction (`range_of`), and is its counter unobserved
 /// outside its own loop (`sole_loop_counters`)? Storage decision stays
 /// backend-owned; python consumes both for `for i in range(…)`.
+pub mod arith_text;
 pub mod loop_range;
 /// Is the emitted status register (`__sh_rc`) ever read? Decides whether the
 /// renderer may drop helper-internal stores at emission (dead by
@@ -119,6 +120,7 @@ pub mod transform;
 pub mod interval; // generic integer intervals (bash wrapping + Python floor-mod)
 pub mod bigint_range; // exact unbounded intervals for the Python reading (past i128, no wrapping)
 pub mod used_before_decl; // use-before-declaration lint (the "definitely uninitialized" dataflow)
+pub mod decl_defaults; // which names a renderer must bind a default for (consumes used_before_decl)
 pub mod definedor_hoist; // v136: bind a `DefinedOr` subject to an IR temp so it is evaluated once
 
 pub use context::PassContext;
