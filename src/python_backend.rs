@@ -221,6 +221,8 @@ pub struct Render {
     /// bodies): dead in lazy/tail mode (no `$?` reader anywhere), live when
     /// the program reads `$?` (a call's status is not modelled here).
     rc_body_live: bool,
+    /// Counters a `range` loop may bind (shared `loop_range`).
+    range_ok: std::collections::HashSet<String>,
     /// The register provably holds 0 on every path reaching here (the last
     /// status write was `rc_reset`). A `$?` read then folds to the literal
     /// 0, so the store itself is dropped — the reset never has to be
@@ -1171,6 +1173,19 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
             .collect();
         crate::transforms::loop_int_lift::transform_with_types(&mut prog.stmts, &int_typed);
     }
+    // W4 loop form: the shared counted-while recovery (both shell text and
+    // structured-Arith shapes) turns `i=0; while c; body; i=i+1` into one
+    // `ForInit`, and `loop_range` supplies the two facts a native `for`
+    // needs (an ascending +1 induction, and a counter nothing outside the
+    // loop can observe). The transforms and the facts are shared and
+    // unit-tested; this renderer only prints the result.
+    crate::transforms::counted_while_forinit::transform(&mut prog.stmts);
+    crate::transforms::counted_arith_forinit::transform(&mut prog.stmts);
+    let range_ok = crate::shir_passes::loop_range::sole_loop_counters(&prog.stmts);
+    if std::env::var_os("SH2_LOOP_DEBUG").is_some() {
+        let n = format!("{:?}", prog.stmts).matches("ForInit").count();
+        eprintln!("[loop] ForInit={n} range_ok={range_ok:?}");
+    }
     // W1 numeric homing: the shared verdict (`shir_passes::numstr::
     // int_homed_scalars`, unit-tested there) owns the soundness rule; the
     // renderer only decides "not a name the frontend already typed". A homed
@@ -1186,6 +1201,7 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
         r.var_types.insert(n.clone(), IrType::Int);
     }
     r.homed = homed;
+    r.range_ok = range_ok;
     // The echo-return lift's value channel, as the emitted IR shows it: the
     // functions whose bodies now RETURN their echoes instead of printing
     // them. Computed before rendering so a `fnValue` call site can tell
@@ -1193,6 +1209,59 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     r.value_fns = value_returning_fns(&prog.stmts);
     r.collect_writes(&prog.stmts);
     r.program(&prog);
+    // A program whose emitted text never READS the status register cannot
+    // observe any store in it — no `$?`, no `sys.exit(__sh_rc)`, and no
+    // helper that returns `__sh_rc == 0`. The shared `status_reads` verdict
+    // already produced that shape (`lazy_rc`: no reader and a tail that
+    // leaves 0); what remains are the helper bodies' own bookkeeping
+    // (`__sh_cap` records a capture's status). When nothing reads the
+    // register, those writes are dead by construction and go.
+    if !r.status_read && r.lazy_rc {
+        // Dynamic code (`eval "…"`, sourced text) reads the status the text
+        // asks for — invisible here — so a program with an eval seam keeps
+        // its register.
+        let has_eval = r.out.iter().any(|l| l.contains("__sh_eval("));
+        let reads = has_eval
+            || r.out.iter().any(|l| {
+            let t = l.trim();
+            let store = t.starts_with("__sh_rc = ")
+                || t == "global __sh_rc"
+                || (t.starts_with("globals()[") && t.contains("__sh_rc"));
+            !store && l.contains("__sh_rc")
+        });
+        if !reads {
+            // A store can be the ONLY statement of a python block
+            // (`except OSError: __sh_rc = 127`), so removing it outright
+            // leaves an IndentationError — replace that one with `pass`.
+            let is_store = |l: &str| {
+                let t = l.trim();
+                t.starts_with("__sh_rc = ")
+                    || t == "global __sh_rc"
+                    || (t.starts_with("globals()[") && t.contains("__sh_rc"))
+            };
+            let indent = |l: &str| l.len() - l.trim_start().len();
+            let mut kept: Vec<String> = Vec::with_capacity(r.out.len());
+            for (i, l) in r.out.iter().enumerate() {
+                if !is_store(l) {
+                    kept.push(l.clone());
+                    continue;
+                }
+                let next = r
+                    .out
+                    .iter()
+                    .skip(i + 1)
+                    .find(|n| !n.trim().is_empty());
+                let ends_block = match next {
+                    None => true,
+                    Some(n) => indent(n) <= indent(l),
+                };
+                if ends_block {
+                    kept.push(format!("{}pass", " ".repeat(indent(l))));
+                }
+            }
+            r.out = kept;
+        }
+    }
     let src = r.out.join("\n");
     // Non-UTF-8 source bytes ride as PUA markers (U+F800+byte — see
     // otranspilerl's read_source, which cannot put a raw 0xE9 in a String).
@@ -11279,6 +11348,27 @@ impl Render {
                 step,
                 body,
             } => {
+                // W4: a native counted loop when the shared facts hold — an
+                // ascending +1 induction whose counter nothing outside the
+                // loop observes (the counter must also be a python int, or
+                // `range` would bind an int where the shell held text).
+                if let Some(r) = crate::shir_passes::loop_range::range_of(init, cond, step) {
+                    if self.is_num(&r.counter) && self.range_ok.contains(&r.counter) {
+                        let start = self.expr(&r.start);
+                        let stop0 = self.expr(&r.stop);
+                        let stop = if r.inclusive {
+                            format!("({stop0}) + 1")
+                        } else {
+                            stop0
+                        };
+                        let c = self.py_ident(&r.counter);
+                        self.emit(&format!("for {c} in range({start}, {stop}):"));
+                        self.loop_depth += 1;
+                        self.block(body);
+                        self.loop_depth -= 1;
+                        return;
+                    }
+                }
                 for s in init {
                     self.stmt(s);
                 }

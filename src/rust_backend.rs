@@ -2874,6 +2874,15 @@ pub fn cargo_manifest(rendered: &str) -> String {
     m
 }
 
+/// Does `s` contain glob syntax rather than literal text? The anchored
+/// replace and the `__sh_replace` text fold below must agree on this set:
+/// one turns the leading `#`/`%` into an anchor, the other needs the
+/// pattern to be fnmatch-free.
+fn has_glob_meta(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | '!' | '@' | '+' | '(' | '|'))
+}
+
 /// `__sh_replace(&VAR, "PAT", "REPL", bool)` → `VAR.replace("PAT","REPL")` /
 /// `VAR.replacen("PAT","REPL",1)` when PAT is a literal with no glob characters.
 fn inline_sh_replace(text: &str) -> String {
@@ -2895,8 +2904,7 @@ fn inline_sh_replace(text: &str) -> String {
             && (args[3] == "true" || args[3] == "false");
         if ok {
             let pat_content = &args[1][1..args[1].len() - 1];
-            let has_glob = pat_content.chars().any(|c| matches!(c, '*' | '?' | '[' | '!' | '@' | '+' | '(' | '|'));
-            if has_glob {
+            if has_glob_meta(pat_content) {
                 pos = end;
                 continue;
             }
@@ -3412,6 +3420,29 @@ fn drop_dead_rc_stores(text: String) -> String {
     out
 }
 
+/// Bash fills the positional parameters from the script's arguments BEFORE
+/// the first command runs, and every argv read (`$1`, `$#`, `$@`, `$*`,
+/// `shift`, a call-site argv swap) goes through the process-wide
+/// `__SH_ARGV`. Nothing seeded it, so a rendered program invoked WITH
+/// arguments behaved as if it had been invoked bare — invisible to the gate,
+/// which runs every example with no arguments.
+///
+/// The seed is `main`'s first statement (bash fills argv before any statement,
+/// so it precedes the variable declarations), and it is emitted only when the
+/// render still names `__SH_ARGV`. Running AFTER `prune_unused_statics` is
+/// what makes that test exact: a program that reads no positional parameter
+/// has no `__SH_ARGV` left at all (declaration pruned), so it gains no line
+/// and no dead static is kept alive by the seed itself.
+fn seed_positional_argv(text: String) -> String {
+    const MAIN: &str = "fn main() -> std::process::ExitCode {";
+    const SEED: &str = "\n    *__SH_ARGV.lock().unwrap() = std::env::args().skip(1).collect();";
+    if !text.contains("__SH_ARGV") {
+        return text;
+    }
+    // `replacen` with a count leaves the text untouched when `main` is absent.
+    text.replacen(MAIN, &format!("{MAIN}{SEED}"), 1)
+}
+
 /// Drop the module-level runtime statics a program never uses. The 14
 /// `__SH_*` statics are emitted unconditionally (some helper, function
 /// body or statement may need any of them), but for a program that
@@ -3846,6 +3877,8 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     let text = strip_helper_comments(text);
     let text = prune_unused_helpers(text);
     let text = prune_unused_statics(text);
+    // Bash seeds the positionals before the first command (see the pass).
+    let text = seed_positional_argv(text);
     let text = drop_dead_rc_stores(text);
     // `-Oz` golf: strip comments/whitespace and shorten every
     // renderer-owned identifier. Runs LAST (after all pruning passes,
@@ -5845,19 +5878,27 @@ impl Render {
             match name {
                 "?" => "__SH_RC.load(Ordering::Relaxed).to_string()".to_string(),
                 "$" => "std::process::id().to_string()".to_string(),
+                // Every argv read goes through `__sh_argv()`, never an inline
+                // `__SH_ARGV.lock()`: a guard temporary in an argument list
+                // lives to the end of the STATEMENT, so
+                // `println!("{}", __SH_ARGV.lock().unwrap().len(), __sh_arg(0))`
+                // re-locks the same mutex during its own arguments and
+                // DEADLOCKS. The guard dies inside the helper.
                 "#" => {
                     if let Some(n) = self.argv_len() {
                         return format!("{n}.to_string()");
                     }
                     self.probe_wild();
-                    "__SH_ARGV.lock().unwrap().len().to_string()".to_string()
+                    self.add_helper("argv");
+                    "__sh_argv().len().to_string()".to_string()
                 }
                 "@" | "*" => {
                     if let Some(r) = self.argv_read() {
                         format!("{r}.join(\" \")")
                     } else {
                         self.probe_wild();
-                        "__SH_ARGV.lock().unwrap().join(\" \")".to_string()
+                        self.add_helper("argv");
+                        "__sh_argv().join(\" \")".to_string()
                     }
                 }
                 "0" => "std::env::args().next().unwrap_or_default()".to_string(),
@@ -5947,7 +5988,8 @@ impl Render {
                         return format!("{n} as i64");
                     }
                     self.probe_wild();
-                    "__SH_ARGV.lock().unwrap().len() as i64".to_string()
+                    self.add_helper("argv");
+                    "__sh_argv().len() as i64".to_string()
                 }
                 n if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
                     self.add_helper("arg");
@@ -10173,7 +10215,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 );
             }
             self.probe_wild();
-            return "__SH_ARGV.lock().unwrap().clone()".to_string();
+            self.add_helper("argv");
+            return "__sh_argv()".to_string();
         }
         if (name_at || idx_at || off_num) && !name.is_empty() {
             let var = name
@@ -10215,7 +10258,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     return r;
                 }
                 self.probe_wild();
-                return "__SH_ARGV.lock().unwrap().clone()".to_string();
+                self.add_helper("argv");
+                return "__sh_argv()".to_string();
             }
         }
         format!("vec![{}]", self.param_str(args))
@@ -10229,7 +10273,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     return r;
                 }
                 self.probe_wild();
-                "__SH_ARGV.lock().unwrap().clone()".to_string()
+                self.add_helper("argv");
+                "__sh_argv()".to_string()
             }
             _ => {
                 self.mark_written(name);
@@ -10250,7 +10295,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         return format!("{r}.join(\" \")");
                     }
                     self.probe_wild();
-                    "__SH_ARGV.lock().unwrap().join(\" \")".to_string()
+                    self.add_helper("argv");
+                    "__sh_argv().join(\" \")".to_string()
                 }
                 _ => {
                     self.mark_written(name);
@@ -12761,6 +12807,56 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         self.param_val_str(x)
     }
 
+    /// `${v/#pat/repl}` / `${v/%pat/repl}` — the leading `#`/`%` is the
+    /// SHELL'S ANCHOR, not pattern text. Emitting it as a plain replacement
+    /// was silently wrong in both shapes: `replacen("#pat", …)` searches for
+    /// a literal `#` (so `v=abcabc`, `${v/#abc/X}` printed `abcabc` where
+    /// bash prints `Xabc`), and `__sh_replace` matches the anchor literally
+    /// too. The anchored forms therefore get their own shape — strip the
+    /// anchor, then `strip_prefix`/`strip_suffix` + a concat, which is exactly
+    /// what bash does (a miss passes the value through unchanged).
+    ///
+    /// Only the single-slash `${v/…}` form anchors (`//` reaches here too and
+    /// is refused): `${v//#a/X}` replaces the literal text `#a` everywhere.
+    /// The shared constant fold refuses anchored patterns for the same reason
+    /// (`copy_propagation.rs`: "the anchor belongs to the renderer").
+    ///
+    /// A glob pattern is left on the general helper path: fnmatch-based
+    /// ANCHORED matching is not what `__sh_replace` does, and half an
+    /// anchored matcher here would be a silent wrong answer rather than a
+    /// missing feature.
+    fn anchored_replace_expr(
+        &mut self,
+        var_expr: &str,
+        pat: &str,
+        repl: &str,
+        all: bool,
+    ) -> Option<String> {
+        if all {
+            return None;
+        }
+        let (prefix, rest) = if let Some(r) = pat.strip_prefix('#') {
+            (true, r)
+        } else if let Some(r) = pat.strip_prefix('%') {
+            (false, r)
+        } else {
+            return None;
+        };
+        if has_glob_meta(rest) {
+            return None;
+        }
+        let lit = Self::rust_str(&Self::unescape_operand(rest));
+        Some(if prefix {
+            format!(
+                "{{ let __sh_s = &{var_expr}; match __sh_s.strip_prefix({lit}) {{ Some(__sh_r) => {{ let mut __sh_o = {repl}; __sh_o.push_str(__sh_r); __sh_o }} None => __sh_s.to_string() }} }}"
+            )
+        } else {
+            format!(
+                "{{ let __sh_s = &{var_expr}; match __sh_s.strip_suffix({lit}) {{ Some(__sh_r) => {{ let mut __sh_o = __sh_r.to_string(); __sh_o.push_str(&{repl}); __sh_o }} None => __sh_s.to_string() }} }}"
+            )
+        })
+    }
+
     /// param(op, name, [val], [repl]) → String expr.
     fn param_str(&mut self, args: &[IrExpr]) -> String {
         let op = str_arg(args, 0).unwrap_or("");
@@ -12842,6 +12938,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     _ => {
                         let repl = args.get(3).map(|x| self.param_repl_str(x)).unwrap_or_else(|| "String::new()".to_string());
                         let all = op == "//";
+                        if let Some(e) =
+                            self.anchored_replace_expr(&var_expr, &pat, &repl, all)
+                        {
+                            return e;
+                        }
                         self.add_helper("replace");
                         format!("__sh_replace(&{var_expr}, {pat_expr}, &{repl}, {all})")
                     }
@@ -12871,10 +12972,12 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             "String::new()".to_string()
         } else if name == "#" {
             self.probe_wild();
-            "__SH_ARGV.lock().unwrap().len().to_string()".to_string()
+            self.add_helper("argv");
+            "__sh_argv().len().to_string()".to_string()
         } else if name == "@" || name == "*" {
             self.probe_wild();
-            "__SH_ARGV.lock().unwrap().join(\" \")".to_string()
+            self.add_helper("argv");
+            "__sh_argv().join(\" \")".to_string()
         } else if self.declared(name) || self.captured.contains_key(name) {
             self.getvar_str(name)
         } else {
@@ -12946,8 +13049,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             }
             "/" | "//" => {
                 let pat = str_arg(args, 2).unwrap_or("");
-                let pat_expr = self.param_pattern_expr(&pat);
                 let all = op == "//";
+                if let Some(e) = self.anchored_replace_expr(&var_expr, &pat, &repl, all) {
+                    return e;
+                }
+                let pat_expr = self.param_pattern_expr(&pat);
                 self.add_helper("replace");
                 format!("__sh_replace(&{var_expr}, {pat_expr}, &{repl}, {all})")
             }
@@ -15288,17 +15394,25 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                                     && self.ident_base(var) == *var
                                     && !self.local_vars.contains_key(var)
                                     && self.active_fn.is_none());
-                            // An underscore-prefixed binding is still an
-                            // ordinary binding: reads resolve through the
-                            // loop-bind stack to this same name, so a body
-                            // that does use the element keeps working. The
-                            // prefix only stops rustc reporting `unused
-                            // variable` for a shell var whose only "read"
-                            // was a literal `$var` inside a word (an env
-                            // lookup, not a use of the binding).
+                            // The binding takes the SOURCE name: `native`
+                            // already requires `u.reads`, so this binding is
+                            // read by the body and rustc never calls it
+                            // unused. An `_`-prefixed spelling would read as
+                            // "unused on purpose" in the output and would
+                            // also defeat the `non_snake_case` attribute
+                            // below (it compares the binding with the source
+                            // var, which the prefix could never equal).
                             let binding = if native {
-                                Some(if own_name {
+                                Some(if own_name && *var == "v" {
+                                    // `v` is the TLS accessor's own closure
+                                    // parameter (`__SHV_x.with(|v| …)`), so
+                                    // the store prologue would shadow a
+                                    // source-named `v` binding with the
+                                    // cell reference; that one name keeps
+                                    // the prefixed spelling.
                                     format!("_{var}")
+                                } else if own_name {
+                                    var.clone()
                                 } else {
                                     self.gensym("__sh_lv")
                                 })
@@ -16857,7 +16971,7 @@ const HELPER_ORDER: &[&str] = &[
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "echo_line", "printf_b",  "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "printf", "outbytes",
     "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "run", "run_argv", "readline", "read_fields", "split_ifs",
     "fnmatch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
-    "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "uid", "euid", "gid", "hostname", "grepmatches", "regex", "regex_posix",
+    "dirname", "env", "arg", "argv", "glob", "brace", "sleep", "rand", "uid", "euid", "gid", "hostname", "grepmatches", "regex", "regex_posix",
     "mtime", "access", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
     "div", "mod", "ret_rc", "capture", "run_traps", "lines",
@@ -18062,6 +18176,15 @@ fn helper_source(h: &str) -> &'static str {
 }"#,
         "arg" => r#"fn __sh_arg(i: usize) -> String {
     __SH_ARGV.lock().unwrap().get(i).cloned().unwrap_or_default()
+}"#,
+        // A snapshot of the positional parameters, taken WITHOUT leaving the
+        // guard at the call site: `lock()` in an argument list keeps its guard
+        // until the end of the whole statement, so
+        // `println!("{}", __SH_ARGV.lock().unwrap().len(), __sh_arg(0))`
+        // re-locks the mutex during its own arguments and DEADLOCKS. Every
+        // argv read calls this instead; the guard dies here.
+        "argv" => r#"fn __sh_argv() -> Vec<String> {
+    __SH_ARGV.lock().unwrap().clone()
 }"#,
         "glob" => r#"fn __sh_glob(pat: &str) -> Vec<String> {
     let cmd = format!("printf '%s\\n' {pat}");
@@ -25385,6 +25508,50 @@ mod tests {
         );
     }
 
+    /// Bash fills the positional parameters from the script's arguments
+    /// before the first command runs, and `$1`/`$#`/`$@`/`$*`/`shift` all read
+    /// the process-wide `__SH_ARGV`. Nothing seeded it, so every rendered
+    /// program behaved as if invoked bare — invisible to the gate, which runs
+    /// its examples with no arguments at all. The pin is behavioural: the same
+    /// render is run with arguments and compared with `bash -c … sh <argv…>`
+    /// on stdout, stderr and status — a word containing a space, a missing
+    /// `$3`, the empty word, and the bare invocation (where the seed must be a
+    /// no-op).
+    #[test]
+    fn positionals_are_seeded_from_the_process_arguments() {
+        let src = "echo \"n=$# 1=[$1] 2=[$2] 3=[$3]\"\n\
+echo \"all=[$*]\"\n\
+shift\n\
+echo \"n=$# 1=[$1]\"\n";
+        let prog = render_rs(src);
+        assert!(
+            prog.contains("std::env::args().skip(1)"),
+            "the positional parameters are never seeded from the process argv:\n{prog}"
+        );
+        for argv in [&["a b", "c"][..], &[""][..], &[][..]] {
+            let (rs_out, rs_err, rs_rc) = compile_and_run_full_args("positional_argv", &prog, argv);
+            let (sh_out, sh_err, sh_rc) = run_bash_full_args(src, argv);
+            assert_eq!(
+                String::from_utf8_lossy(&rs_out),
+                String::from_utf8_lossy(&sh_out),
+                "stdout differs from bash for argv {argv:?}\n--- rust ---\n{prog}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&rs_err),
+                String::from_utf8_lossy(&sh_err),
+                "stderr differs from bash for argv {argv:?}"
+            );
+            assert_eq!(rs_rc, sh_rc, "status differs from bash for argv {argv:?}");
+        }
+        // A program that reads no positional parameter keeps no argv at all:
+        // the seed must not keep the (then dead) static alive.
+        let plain = render_rs("echo hi\n");
+        assert!(
+            !plain.contains("__SH_ARGV") && !plain.contains("std::env::args().skip(1)"),
+            "a bare render grew an argv seed:\n{plain}"
+        );
+    }
+
     #[test]
     fn golf_statics_stay_uppercase() {
         // bare/`thread_local` statics without `#[allow]` rename into
@@ -25496,6 +25663,10 @@ mod tests {
             !out.contains("__SHV_n"),
             "dead loop-var static kept:\n{out}"
         );
+        // A shell read is String-typed, but a binding that IS the borrowed
+        // `&str` element hands it over bare (`{}` formats `&str` directly) —
+        // the extra `.to_string()` only appears where the read has to build a
+        // String (a concatenation, a `let`).
         assert!(
             out.contains("println!(\"{}\", n)"),
             "read not bound to the element:\n{out}"
@@ -26691,6 +26862,14 @@ mod tests {
         prog: &str,
         argv: &[&str],
     ) -> (Vec<u8>, Vec<u8>, Option<i32>) {
+        compile_and_run_io(case, prog, argv, None)
+    }
+
+    /// Compile `prog` into a throwaway temp dir and hand back the runnable
+    /// child plus that dir. Every battery below configures the child (argv,
+    /// stdin, env) on top and removes the dir when done: ONE rustc
+    /// invocation and one cleanup rule, not one per battery.
+    fn build_render(case: &str, prog: &str) -> (std::path::PathBuf, std::process::Command) {
         // Unique per INVOCATION: two witnesses (or a re-run of the same case)
         // may hold the same `case` name concurrently, and the remove/create at
         // the top would then delete the other's binary mid-run — which is what
@@ -26719,13 +26898,38 @@ mod tests {
             "{case}: rustc rejected the render:\n{}\n--- program ---\n{prog}",
             String::from_utf8_lossy(&build.stderr)
         );
-        let run = std::process::Command::new(&bin)
-            .args(argv)
-            .current_dir(&dir)
-            .output()
-            .expect("run render");
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.current_dir(&dir);
+        (dir, cmd)
+    }
+
+    /// The one run path: `stdin = Some` pipes those bytes into the child (the
+    /// spawn witnesses prove a child inherits them); `None` leaves stdin
+    /// closed, as `.output()` does.
+    fn compile_and_run_io(
+        case: &str,
+        prog: &str,
+        argv: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> (Vec<u8>, Vec<u8>, Option<i32>) {
+        use std::io::Write;
+        let (dir, mut cmd) = build_render(case, prog);
+        cmd.args(argv);
+        let out = match stdin {
+            None => cmd.output().expect("run render"),
+            Some(data) => {
+                let mut ch = cmd
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("run render");
+                ch.stdin.as_mut().unwrap().write_all(data).expect("stdin");
+                ch.wait_with_output().expect("wait")
+            }
+        };
         let _ = std::fs::remove_dir_all(&dir);
-        (run.stdout, run.stderr, run.status.code())
+        (out.stdout, out.stderr, out.status.code())
     }
 
     /// `compile_and_run_full` with the child's ENVIRONMENT controlled, for
@@ -26737,49 +26941,33 @@ mod tests {
         envs: &[(&str, &str)],
         unset: &[&str],
     ) -> (Vec<u8>, Vec<u8>, Option<i32>) {
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "sh2_text_nodes_env_{}_{}_{}",
-            std::process::id(),
-            case,
-            seq
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let src = dir.join("main.rs");
-        let bin = dir.join("main");
-        std::fs::write(&src, prog).expect("write render");
-        let build = std::process::Command::new("rustc")
-            .args(["--edition", "2021", "-A", "warnings", "-o"])
-            .arg(&bin)
-            .arg(&src)
-            .output()
-            .expect("rustc");
-        assert!(
-            build.status.success(),
-            "{case}: rustc rejected the render:\n{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let mut run_cmd = std::process::Command::new(&bin);
-        run_cmd.current_dir(&dir).envs(envs.iter().copied());
+        let (dir, mut cmd) = build_render(case, prog);
+        cmd.envs(envs.iter().copied());
         for k in unset {
-            run_cmd.env_remove(k);
+            cmd.env_remove(k);
         }
-        let run = run_cmd.output().expect("run render");
+        let run = cmd.output().expect("run render");
         let _ = std::fs::remove_dir_all(&dir);
         (run.stdout, run.stderr, run.status.code())
     }
 
     /// `run_bash_full` with the child's ENVIRONMENT controlled.
     fn run_bash_full_env(src: &str, envs: &[(&str, &str)], unset: &[&str]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
-        let mut cmd = std::process::Command::new("bash");
-        cmd.arg("-c").arg(src).arg("sh").envs(envs.iter().copied());
+        let mut cmd = bash_cmd(src, &[]);
+        cmd.envs(envs.iter().copied());
         for k in unset {
             cmd.env_remove(k);
         }
         let out = cmd.output().expect("bash");
         (out.stdout, out.stderr, out.status.code())
+    }
+
+    /// The `bash -c <src> sh <argv…>` shape every reference run uses: `sh`
+    /// fills `$0`, so `$1…` line up with a script invoked as `bash f a b`.
+    fn bash_cmd(src: &str, argv: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c").arg(src).arg("sh").args(argv);
+        cmd
     }
 
     /// Run a shell snippet under bash: `(stdout, code)`.
@@ -26794,17 +26982,86 @@ mod tests {
     }
 
     /// The same, with the positional parameters `$1…` the compiled program
-    /// reads through `__sh_arg`. `sh` fills `$0`, matching a script invoked
-    /// as `bash script.sh a b`.
+    /// reads through `__sh_arg`.
     fn run_bash_full_args(src: &str, argv: &[&str]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
-        let out = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(src)
-            .arg("sh")
-            .args(argv)
-            .output()
+        run_bash_io(src, argv, None)
+    }
+
+    /// The one bash path: `stdin = Some` pipes those bytes into `bash -c`,
+    /// `None` CLOSES it exactly as `.output()` does — the reference must never
+    /// inherit the test runner's stdin, or a `cat`/`read` reference blocks
+    /// forever on it instead of seeing EOF.
+    fn run_bash_io(src: &str, argv: &[&str], stdin: Option<&[u8]>) -> (Vec<u8>, Vec<u8>, Option<i32>) {
+        let mut cmd = bash_cmd(src, argv);
+        cmd.stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        });
+        let mut ch = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .expect("bash");
+        if let Some(data) = stdin {
+            use std::io::Write;
+            ch.stdin.as_mut().unwrap().write_all(data).expect("stdin");
+        }
+        let out = ch.wait_with_output().expect("wait");
         (out.stdout, out.stderr, out.status.code())
+    }
+
+    /// `${v/#pat/repl}` / `${v/%pat/repl}`: bash's leading `#`/`%` anchors the
+    /// match at the start/end, it is not pattern text. Both anchored forms
+    /// render as `strip_prefix`/`strip_suffix` plus a concat and match bash on
+    /// stdout and status — for a hit, a miss (the value passes through), an
+    /// empty pattern (which anchors the whole value: `PREabcabc` / `abcabcSUF`)
+    /// and a runtime subject. `${v//#a/Q}` must stay a LITERAL replace.
+    #[test]
+    fn anchored_replace_matches_bash() {
+        // `read` makes both subjects RUNTIME values, so the const fold cannot
+        // erase the shape being measured.
+        let src = "read v\n\
+read u\n\
+echo \"[${v/#abc/X}]\"\n\
+echo \"[${v/%abc/Y}]\"\n\
+echo \"[${v/#bc/X}]\"\n\
+echo \"[${v/%cb/Y}]\"\n\
+echo \"[${v/#/PRE}]\"\n\
+echo \"[${v/%/SUF}]\"\n\
+echo \"[${u//#a/Q}]\"\n";
+        let prog = render(src);
+        // the anchor is CONSUMED, never searched for
+        assert!(
+            !prog.contains("\"#abc\"") && !prog.contains("\"%abc\""),
+            "anchor left in the pattern:\n{prog}"
+        );
+        assert!(
+            prog.contains("strip_prefix") && prog.contains("strip_suffix"),
+            "no anchored replace shape:\n{prog}"
+        );
+        // `${u//#a/Q}` is the literal-text form: it must keep .replace
+        assert!(
+            prog.contains(".replace("),
+            "the all-occurrences form lost its literal replace:\n{prog}"
+        );
+        for input in [&b"abcabc\nx#ay#a\n"[..], &b"zzz\nnoanchor\n"[..]] {
+            let (rs_out, rs_err, rs_rc) = compile_and_run_stdin("anchored_replace", &prog, input);
+            let (bash_out, _bash_err, bash_rc) = run_bash_stdin(src, input);
+            assert_eq!(
+                String::from_utf8_lossy(&rs_out),
+                String::from_utf8_lossy(&bash_out),
+                "anchored replace drifted from bash (stdin {:?}), rust stderr: {}:\n{prog}",
+                String::from_utf8_lossy(input),
+                String::from_utf8_lossy(&rs_err)
+            );
+            assert_eq!(
+                rs_rc,
+                bash_rc,
+                "status drifted for stdin {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
     }
 
     /// A LITERAL affix strip — the one pattern `affix_strip_fold` builds an
@@ -28215,9 +28472,17 @@ mod tests {
         // them is the record the plan asks for: a NEW node cannot arrive
         // undeclared and unreasoned, because the assert below requires these
         // three sets to partition every node type the tree declares.
+        // `Argv` and `ErrLine` joined the tree with the argv-spawn and stderr
+        // rounds: both are GENERIC value nodes, and neither has a producer in
+        // this pipeline. Rust reaches argv where a shell shape needs it
+        // (`std::env::args()` in the positional/`$#` rendering), and its
+        // diagnostics are already `eprintln!`/the sink — `ErrLine`'s only
+        // renderer is the estree extension's `sh2.warn`. A fold that starts
+        // emitting either must declare an arm in `node_manifest`'s `rs` arm
+        // (and pin it) before this list lets it through.
         const NOT_OFFERED: &[&str] = &[
-            "AddressOf", "CgoCall", "CharExtract", "CloneDeep", "CutAt", "Deref",
-            "ElementRead", "FieldGrab", "FieldRead", "FieldStrip", "FieldStripEnd",
+            "AddressOf", "Argv", "CgoCall", "CharExtract", "CloneDeep", "CutAt", "Deref",
+            "ElementRead", "ErrLine", "FieldGrab", "FieldRead", "FieldStrip", "FieldStripEnd",
             "MapLiteral", "ReadLine", "Spread", "StrSplice",
             "Substitute", "TypeAssert",
         ];
@@ -28237,18 +28502,27 @@ mod tests {
             );
         }
         // Every node type in the tree is either declared for Rust, refused with
-        // the reason above, or documented as never offered. A new node that is
-        // none of the three fails here until someone records which it is.
+        // the reason above, or documented as never offered. The whole missing
+        // set is collected so one run names every unledgered node (a new node
+        // cannot arrive undeclared and unreasoned without saying so here).
         let refused: std::collections::HashSet<&str> = REFUSED.iter().copied().collect();
         let offered: std::collections::HashSet<&str> = NOT_OFFERED.iter().copied().collect();
+        let mut missing: Vec<&str> = Vec::new();
         for (tag, _) in crate::shir_nodes::all_expr_nodes() {
-            assert!(
-                declared.iter().any(|d| *d == tag)
-                    || refused.contains(&*tag)
-                    || offered.contains(&*tag),
-                "{tag} is neither declared for Rust, refused with a reason, nor listed as never offered"
-            );
+            if declared.iter().any(|d| *d == tag)
+                || refused.contains(&*tag)
+                || offered.contains(&*tag)
+            {
+                continue;
+            }
+            missing.push(tag);
         }
+        missing.sort_unstable();
+        missing.dedup();
+        assert!(
+            missing.is_empty(),
+            "neither declared for Rust, refused with a reason, nor listed as never offered: {missing:?}"
+        );
         // A refused node must leave the exact command in place.
         for src in [
             "echo a1b | sed 's/[0-9]/N/g'\n",
@@ -28892,58 +29166,12 @@ echo \"${w//[.]/-}\"\n";
     /// Compile `prog` and run it with `stdin` piped in (the spawn tests need
     /// to prove the child inherits the parent's stdin).
     fn compile_and_run_stdin(case: &str, prog: &str, stdin: &[u8]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
-        use std::io::Write;
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "sh2_stdin_{}_{}_{}",
-            std::process::id(),
-            case,
-            seq
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let src = dir.join("main.rs");
-        let bin = dir.join("main");
-        std::fs::write(&src, prog).expect("write render");
-        let build = std::process::Command::new("rustc")
-            .args(["--edition", "2021", "-A", "warnings", "-o"])
-            .arg(&bin)
-            .arg(&src)
-            .output()
-            .expect("rustc");
-        assert!(
-            build.status.success(),
-            "{case}: rustc rejected the render:\n{}\n--- program ---\n{prog}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let mut ch = std::process::Command::new(&bin)
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("run render");
-        ch.stdin.as_mut().unwrap().write_all(stdin).expect("stdin");
-        let run = ch.wait_with_output().expect("wait");
-        let _ = std::fs::remove_dir_all(&dir);
-        (run.stdout, run.stderr, run.status.code())
+        compile_and_run_io(case, prog, &[], Some(stdin))
     }
 
     /// The same battery for the bash side: `bash -c prog` with `stdin` piped.
     fn run_bash_stdin(prog: &str, stdin: &[u8]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
-        use std::io::Write;
-        let mut ch = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(prog)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("bash");
-        ch.stdin.as_mut().unwrap().write_all(stdin).expect("stdin");
-        let out = ch.wait_with_output().expect("wait");
-        (out.stdout, out.stderr, out.status.code())
+        run_bash_io(prog, &[], Some(stdin))
     }
 
     /// `__sh_q` exists to be embedded in a shell command, so the test does
@@ -28966,19 +29194,31 @@ echo \"${w//[.]/-}\"\n";
         let text = String::from_utf8_lossy(&rs_out).to_string();
         let quoted: Vec<&str> = text.split('\u{1}').collect();
         assert_eq!(quoted.len(), samples.len() + 1, "battery shape:\n{text}");
-        for (s, q) in samples.iter().zip(quoted.iter()) {
-            let script = format!("x={q}; printf '%s' \"$x\"");
-            let out = std::process::Command::new("bash")
-                .arg("-c")
-                .arg(&script)
-                .output()
-                .expect("bash");
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout),
-                *s,
-                "bash re-read {q:?} as something else (script: {script})"
-            );
+        // ONE bash process for the whole battery: every quoted form is
+        // ASSIGNED and printed back with a \\x01 separator, so one comparison
+        // is bash's verdict on all of them — and a form bash rejects fails on
+        // the status, not merely on the bytes.
+        let mut script = String::new();
+        for q in &quoted[..samples.len()] {
+            script.push_str(&format!("x={q}; printf '%s\\x01' \"$x\"\n"));
         }
+        let (sh_out, sh_err, sh_rc) = run_bash_full(&script);
+        assert_eq!(
+            sh_rc,
+            Some(0),
+            "bash rejected a quoted form: {}\n{script}",
+            String::from_utf8_lossy(&sh_err)
+        );
+        let mut expected = String::new();
+        for s in samples {
+            expected.push_str(s);
+            expected.push('\u{1}');
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&sh_out),
+            expected,
+            "bash re-read a quoted form as something else:\n{script}"
+        );
     }
 
     /// The non-negative arm of `__sh_pow` is `wrapping_pow` behind a clamp;
@@ -29029,18 +29269,12 @@ tm=$(mktemp /tmp/sh2tstpl.XXXXXX) || exit 10\n\
 case \"$tm\" in /tmp/sh2tstpl.*) echo tmplprefix-ok;; *) echo tmplprefix-bad;; esac\n\
 rm -f \"$tm\"\n";
         let out = render_rs(src);
+        // The call-site spelling and the single-creator rule are pinned by
+        // `mktemp_emits_one_helper_and_no_inline_loop`; this test is the RUN:
+        // the shapes below are what mktemp(1) does with the same call sites.
         assert!(
-            out.contains("fn __sh_mktemp(") && out.contains("__sh_mktemp(false, \"\")"),
+            out.contains("fn __sh_mktemp("),
             "the capture did not route through the registry helper:\n{out}"
-        );
-        assert!(
-            !out.contains("__sh_mkloop"),
-            "the inline uniqueness loop is back:\n{out}"
-        );
-        assert_eq!(
-            out.matches("create_new(true)").count(),
-            1,
-            "more than one creator: the helper must be the only one:\n{out}"
         );
         let (rs_out, rs_err, rs_rc) = compile_and_run_full("mktemp_shapes", &out);
         let (sh_out, sh_rc) = run_bash(src);
@@ -29060,10 +29294,13 @@ rm -f \"$tm\"\n";
     }
 
     /// The uniqueness loop is only reachable through a collision. Drive it
-    /// directly: with a two-X template the pool is 62², so filling all but
-    /// one name forces the loop to draw and lose many times before the one
-    /// free name; filling every name must exhaust and return `""` (the caller
-    /// then reports status 1) instead of overwriting an existing file.
+    /// directly: with a ONE-X template the pool is 62, so filling all but one
+    /// name forces the loop to draw and lose repeatedly before the one free
+    /// name; filling every name must exhaust and return `""` (the caller then
+    /// reports status 1) instead of overwriting an existing file. One X is the
+    /// smallest pool that can still collide: the earlier two-X pool was
+    /// 62² = 3844 file creations for these same two branches, which is load
+    /// the test does not need.
     ///
     /// GNU mktemp rejects fewer than three X's, so this contract cannot be
     /// compared against `mktemp(1)` — the ≥3-X contract is covered by the
@@ -29071,7 +29308,7 @@ rm -f \"$tm\"\n";
     #[test]
     fn mktemp_helper_retries_on_a_collision_and_fails_only_when_every_name_is_taken() {
         let prog = format!(
-            "{}\nfn main() {{\n    let dir = std::env::temp_dir().join(format!(\"sh2pool_{}\", std::process::id()));\n    let _ = std::fs::remove_dir_all(&dir);\n    std::fs::create_dir_all(&dir).unwrap();\n    let tmpl = format!(\"{{}}/p.XX\", dir.display());\n    let cs: &[u8] = b\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\";\n    let mut names: Vec<String> = Vec::new();\n    for &a in cs {{\n        for &b in cs {{\n            names.push(format!(\"{{}}/p.{{}}{{}}\", dir.display(), a as char, b as char));\n        }}\n    }}\n    let free = names.last().unwrap().clone();\n    for n in &names[..names.len() - 1] {{\n        std::fs::File::create(n).unwrap();\n    }}\n    let got = __sh_mktemp(false, &tmpl);\n    println!(\"got_matches_free={{}}\", got == free);\n    println!(\"got_exists={{}}\", std::path::Path::new(&got).exists());\n    let _ = std::fs::File::create(&free).unwrap();\n    let none = __sh_mktemp(false, &tmpl);\n    println!(\"exhausted_empty={{}}\", none.is_empty());\n    for n in &names {{\n        let _ = std::fs::remove_file(n);\n    }}\n    let _ = std::fs::remove_dir(&dir);\n}}\n",
+            "{}\nfn main() {{\n    let dir = std::env::temp_dir().join(format!(\"sh2pool_{}\", std::process::id()));\n    let _ = std::fs::remove_dir_all(&dir);\n    std::fs::create_dir_all(&dir).unwrap();\n    let tmpl = format!(\"{{}}/p.X\", dir.display());\n    let cs: &[u8] = b\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\";\n    let names: Vec<String> = cs.iter().map(|&c| format!(\"{{}}/p.{{}}\", dir.display(), c as char)).collect();\n    let free = names.last().unwrap().clone();\n    for n in &names[..names.len() - 1] {{\n        std::fs::File::create(n).unwrap();\n    }}\n    let got = __sh_mktemp(false, &tmpl);\n    println!(\"got_matches_free={{}}\", got == free);\n    println!(\"got_exists={{}}\", std::path::Path::new(&got).exists());\n    let _ = std::fs::File::create(&free).unwrap();\n    let none = __sh_mktemp(false, &tmpl);\n    println!(\"exhausted_empty={{}}\", none.is_empty());\n    for n in &names {{\n        let _ = std::fs::remove_file(n);\n    }}\n    let _ = std::fs::remove_dir(&dir);\n}}\n",
             helper_source("mktemp"),
             "{}"
         );
@@ -29192,19 +29429,49 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
     /// the argument-reuse and padding shapes against bash's `printf`.
     #[test]
     fn printf_helper_matches_bash_on_the_formats_it_supports() {
-        let cases: [(&str, &[&str]); 4] = [
+        // Every arm the renderer REFUSES to fold (and so ships the engine for)
+        // that bash and the helper agree on byte for byte — `%q` is left out on
+        // purpose: its quoting STYLE differs from bash's while re-reading the
+        // same string, and the q battery above pins that contract instead.
+        let cases: [(&str, &[&str]); 7] = [
             ("%s|%d\n", &["abc", "7"]),
             ("%s %s\n", &["a", "b", "c"]),
             ("plain\n", &[]),
             ("%05.2f\n", &["3.14159"]),
+            ("%b\n", &["a\\tb\\n"]),
+            ("%x %o %c\n", &["255", "8", "xy"]),
+            ("%5s|%-3s|\n", &["ab", "c"]),
         ];
-        // The body calls the argument converters (`%b` unescape, `%q` quoting,
-        // `%d` atoi), so the battery carries their emitted bodies too.
+        // The body calls the argument converters (`%b` unescape, `%d`/`%o`/`%x`
+        // integers, `%f` floats), so the battery carries their emitted bodies
+        // too. The list is DERIVED from the body, so it cannot go stale: a
+        // converter the helper stops calling drops out, and one it starts
+        // calling is a missing symbol (rustc fails this test) until it is added
+        // here — no hand-kept copy to drift.
+        let body = helper_source("printf");
+        let mut deps: Vec<&str> = Vec::new();
+        let mut rest = body;
+        while let Some(i) = rest.find("__sh_") {
+            let tail = &rest[i..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(tail.len());
+            let name = &tail[..end];
+            if name != "__sh_printf" && !deps.contains(&name) {
+                deps.push(name);
+            }
+            rest = &tail[end..];
+        }
+        // Completeness needs no hand-kept expectation: a converter the body
+        // calls and this scan misses is a missing symbol, so the build below
+        // fails; the scan cannot add one the body does not name.
         let mut prog = String::new();
-        for dep in ["echo_esc", "q_printf", "atoi", "atou", "atof", "printf"] {
-            prog.push_str(helper_source(dep));
+        for dep in &deps {
+            prog.push_str(helper_source(dep.trim_start_matches("__sh_")));
             prog.push('\n');
         }
+        prog.push_str(body);
+        prog.push('\n');
         prog.push_str("\nfn main() {\n");
         for (fmt, args) in cases {
             prog.push_str(&format!("    print!(\"{{}}\", __sh_printf({fmt:?}, &[{}]));\n", args
@@ -29215,34 +29482,27 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         }
         prog.push_str("}\n");
         let (rs_out, rs_err, rs_rc) = compile_and_run_full("printf_helper", &prog);
+        // ONE bash reference program for the whole battery, with every argument
+        // single-quoted (arguments may contain a tab, a newline or a quote). A
+        // no-arg format still prints once: bash re-applies a format only while
+        // arguments remain, and for that case there are none.
         let mut bash_src = String::new();
         for (fmt, args) in cases {
-            bash_src.push_str(&format!("printf {fmt:?}\n"));
-            if !args.is_empty() {
-                bash_src.push_str(&format!("printf {fmt:?} {}\n", args.join(" ")));
+            bash_src.push_str(&format!("printf {fmt:?}"));
+            for a in args {
+                bash_src.push_str(&format!(" '{}'", a.replace('\'', "'\\''")));
             }
+            bash_src.push('\n');
         }
         let (sh_out, sh_rc) = run_bash(&bash_src);
-        // The battery prints each case exactly once; the bash side prints the
-        // same format with no args first, so compare only the with-args runs.
-        let mut bash_expected = String::new();
-        for (fmt, args) in cases {
-            if args.is_empty() {
-                bash_expected.push_str(fmt);
-            } else {
-                let src = format!("printf {fmt:?} {}\n", args.join(" "));
-                let (o, _r) = run_bash(&src);
-                bash_expected.push_str(&String::from_utf8_lossy(&o));
-            }
-        }
         assert_eq!(
             String::from_utf8_lossy(&rs_out),
-            bash_expected,
+            String::from_utf8_lossy(&sh_out),
             "printf drifted from bash (rust stderr: {}):\n{prog}",
             String::from_utf8_lossy(&rs_err)
         );
         assert_eq!(rs_rc, Some(0));
-        assert_eq!(sh_rc, Some(0), "bash reference program failed");
+        assert_eq!(sh_rc, Some(0), "bash reference program failed:\n{bash_src}");
     }
 
     /// `x=$(… | wc -l)` counts newlines in place and the assignment keeps
@@ -29896,8 +30156,17 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
             .collect();
         let blanks = body.iter().filter(|l| l.trim().is_empty()).count();
         assert_eq!(blanks, 0, "stripped stores left blanks:\n{out}");
-        assert!(out.contains("let a = "), "binding lost:\n{out}");
-        assert!(out.contains("let b = "), "binding lost:\n{out}");
+        // Neither `a` nor `b` is ever read, so the dead-store pass keeps each
+        // write's VALUE and drops the name: the line survives as `let _ =`
+        // (never as a blank, and never as a dropped statement).
+        assert!(
+            out.contains("let _ = \"a\".to_string();"),
+            "binding lost:\n{out}"
+        );
+        assert!(
+            out.contains("let _ = \"b\".to_string();"),
+            "binding lost:\n{out}"
+        );
         assert!(!out.contains("__SH_RC"), "status kept:\n{out}");
     }
 
@@ -30173,6 +30442,17 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         assert!(out.contains("..="), "{out}");
         assert!(!out.contains("__SHV_i"), "dead static kept:\n{out}");
         assert!(!out.contains("__sh_lv"), "{out}");
+        // A loop var NAMED `v` keeps the prefixed spelling: the TLS store
+        // prologue is `__SHV_x.with(|v| …)`, so a source-named `v` would be
+        // shadowed by the closure's cell reference (`= v.clone()` on a
+        // RefCell is a type error). The exception is the only reason
+        // `own_name` has a name-specific arm, so it is pinned here.
+        let v_out = render("f() { echo \"w=$w\"; }\nfor v in a b; do w=$v; f; done\n");
+        assert!(v_out.contains("for _v in"), "loop var `v` lost its escape:\n{v_out}");
+        assert!(
+            v_out.contains("__SHV_w.with(|v| *v.borrow_mut() = _v.to_string())"),
+            "the store reads through the closure's cell name:\n{v_out}"
+        );
     }
 
     #[test]
@@ -30319,12 +30599,11 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
     #[test]
     fn if_arith_test() {
         let out = render("x=3\nif [ \"$x\" -gt 3 ]; then\ny=$((x+1))\necho \"$y\"\nfi\n");
-        assert!(out.contains("> 3"), "{out}");
-        // `x` is read only through the test text `"$x"`; the borrow walk
-        // reads those `$` references, so the verdict holds and x binds as a
-        // plain local instead of a thread_local.
-        assert!(out.contains("let x = 3;"), "{out}");
-        assert!(!out.contains("__SHV_x"), "x should be a local:\n{out}");
+        // The constant `x=3` now folds into the test and into `x+1`, so the
+        // render carries no `x` binding at all — and certainly no TLS.
+        assert!(out.contains("if 3 > 3"), "{out}");
+        assert!(!out.contains("let x"), "constant x did not fold away:\n{out}");
+        assert!(!out.contains("__SHV_x"), "x should not be a TLS:\n{out}");
         assert!(!out.contains("TODO"), "{out}");
         // A const `x` folds `x+1` to 4, so the arith SHAPE needs a value
         // only known at run time. The numeric read then supplies the
@@ -30332,6 +30611,18 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         // `x.trim().parse::<i64>()`, never `x.clone().trim()…`.
         let dyn_out = render("x=$1\nif [ \"$x\" -gt 3 ]; then\ny=$((x+1))\necho \"$y\"\nfi\n");
         assert!(dyn_out.contains("+ 1"), "arith lost:\n{dyn_out}");
+        // The dynamic shape is the one that still needs the plain local (the
+        // constant fold above removes the binding entirely): `x=$1` must bind
+        // as a local, never as a thread-local now that the `$` reference in
+        // the test text counts as a read.
+        assert!(
+            dyn_out.contains("let mut x") || dyn_out.contains("let x = "),
+            "dynamic x has no plain local:\n{dyn_out}"
+        );
+        assert!(
+            !dyn_out.contains("__SHV_x"),
+            "dynamic x should be a local, not a TLS:\n{dyn_out}"
+        );
         assert!(
             !dyn_out.contains(".clone().trim()"),
             "needless clone before a borrowing trim:\n{dyn_out}"

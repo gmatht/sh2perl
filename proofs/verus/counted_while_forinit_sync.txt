@@ -1,24 +1,15 @@
 # verus-sync-coverage manifest: counted_while_forinit
-# source sha: counted_while_forinit=a7edbea6c262  proof sha: 698948d4cdac
-# re-pinned 2026-11-26: the source gained `induction_guard`, an extra refusal
-# (init and step name the counter but the condition never mentions it ⇒ an
-# accumulator tally, not an induction variable). The proof now models it:
-# `accepted_loop_is_counter_driven` proves an accepted loop's condition mentions
-# the counter its step advances, and `pin_accumulator_refuses` shows that shape
-# refused while every older guard still passes; dropping the guard from the
-# acceptance predicate reports 15 verified, 2 errors. The recorded
-# 4308a4459399 names no revision of the file (all 6 versions checked, sha256 and
-# git blob).
+# source sha: counted_while_forinit=8b9bfb2290b5  proof sha: 698948d4cdac
 
 [pins]
-pin pin_accumulator_refuses -> UNMIRRORED (by design — the guard's own refusal, no source test)
+pin pin_accumulator_refuses -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_arith_step_folds -> test arith_wrapped_step_folds: MAPPED
 pin pin_binop_step_folds -> test binop_step_still_folds: MAPPED
 pin pin_body_write_refuses -> test body_write_refuses: MAPPED
-pin pin_counter_cond_accepted -> UNMIRRORED (by design — no source test)
+pin pin_counter_cond_accepted -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_declare_refuses -> test declare_in_body_refuses: MAPPED
 pin pin_dynamic_step_refuses -> test dynamic_arith_step_refuses: MAPPED
-pin pin_guard_is_the_mentions_test -> UNMIRRORED (by design — no source test)
+pin pin_guard_is_the_mentions_test -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_plain_while_untouched -> test plain_while_is_untouched: MAPPED
 pin pin_step_gate_load_bearing -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_trace_agrees -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
@@ -36,11 +27,12 @@ pins: 12
 # Verus obligation count — the gate asserts N verified separately.
 
 [exec]
-# A mapped test that fails or vanishes from the run is drift — FATAL.
 # Each MAPPED test above, EXECUTED against the live source (one
-# The checker RUNS each mapped test (one module-suite cargo test per
-# all suites built; per-test verdicts below
 # module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
 exec pin_accumulator_refuses: UNMIRRORED (not executed)
 exec pin_arith_step_folds (arith_wrapped_step_folds): PASS
 exec pin_binop_step_folds (binop_step_still_folds): PASS
@@ -53,4 +45,3 @@ exec pin_plain_while_untouched (plain_while_is_untouched): PASS
 exec pin_step_gate_load_bearing: UNMIRRORED (not executed)
 exec pin_trace_agrees: UNMIRRORED (not executed)
 exec pin_zero_step_refuses (zero_arith_step_refuses): PASS
-# source file) and records the per-test PASS/FAIL verdict below.

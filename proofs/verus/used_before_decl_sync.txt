@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: used_before_decl
-# source sha: used_before_decl=61a105c29270  proof sha: 7205fb78dd68
+# source sha: used_before_decl=3cb77eaf5e4c  proof sha: 7205fb78dd68
 
 [pins]
 pin pin_branch_both_arms_no_warn -> test branch_both_sides_define_is_clean: MAPPED

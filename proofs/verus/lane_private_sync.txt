@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: lane_private
-# source sha: lane_private=5e0ecba5e8fc  proof sha: eecfafe28191
+# source sha: lane_private=f1a9397e4761  proof sha: eecfafe28191
 
 [pins]
 pin pin_acc_in_chain_vetoes -> test acc_written_in_chain_vetoes: MAPPED

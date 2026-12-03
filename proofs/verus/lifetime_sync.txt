@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: lifetime
-# source sha: lifetime=2ba0c2739aeb  proof sha: 4fb2204c7ee1
+# source sha: lifetime=aa83643041ec  proof sha: 4fb2204c7ee1
 
 [pins]
 pin pin_escape_closure -> test closure_capture_escapes: MAPPED

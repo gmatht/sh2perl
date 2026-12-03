@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: isolate_accumulate
-# source sha: isolate_accumulate=cf2f599ac401  proof sha: edc9a3ebbb38
+# source sha: isolate_accumulate=207b8b75c2f8  proof sha: edc9a3ebbb38
 
 [pins]
 pin pin_carried_blocks -> test carried_temp_blocks: MAPPED
