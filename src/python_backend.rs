@@ -1214,53 +1214,13 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     // helper that returns `__sh_rc == 0`. The shared `status_reads` verdict
     // already produced that shape (`lazy_rc`: no reader and a tail that
     // leaves 0); what remains are the helper bodies' own bookkeeping
-    // (`__sh_cap` records a capture's status). When nothing reads the
-    // register, those writes are dead by construction and go.
-    if !r.status_read && r.lazy_rc {
-        // Dynamic code (`eval "…"`, sourced text) reads the status the text
-        // asks for — invisible here — so a program with an eval seam keeps
-        // its register.
-        let has_eval = r.out.iter().any(|l| l.contains("__sh_eval("));
-        let reads = has_eval
-            || r.out.iter().any(|l| {
-            let t = l.trim();
-            let store = t.starts_with("__sh_rc = ")
-                || t == "global __sh_rc"
-                || (t.starts_with("globals()[") && t.contains("__sh_rc"));
-            !store && l.contains("__sh_rc")
-        });
-        if !reads {
-            // A store can be the ONLY statement of a python block
-            // (`except OSError: __sh_rc = 127`), so removing it outright
-            // leaves an IndentationError — replace that one with `pass`.
-            let is_store = |l: &str| {
-                let t = l.trim();
-                t.starts_with("__sh_rc = ")
-                    || t == "global __sh_rc"
-                    || (t.starts_with("globals()[") && t.contains("__sh_rc"))
-            };
-            let indent = |l: &str| l.len() - l.trim_start().len();
-            let mut kept: Vec<String> = Vec::with_capacity(r.out.len());
-            for (i, l) in r.out.iter().enumerate() {
-                if !is_store(l) {
-                    kept.push(l.clone());
-                    continue;
-                }
-                let next = r
-                    .out
-                    .iter()
-                    .skip(i + 1)
-                    .find(|n| !n.trim().is_empty());
-                let ends_block = match next {
-                    None => true,
-                    Some(n) => indent(n) <= indent(l),
-                };
-                if ends_block {
-                    kept.push(format!("{}pass", " ".repeat(indent(l))));
-                }
-            }
-            r.out = kept;
-        }
+    // (`__sh_cap` records a capture's status). The decision itself — the
+    // store/read spellings, the eval seam, and the `pass` that keeps a python
+    // block non-empty — is `shir_passes::status_register`, unit-tested there.
+    if let Some(out) =
+        crate::shir_passes::status_register::strip_dead_stores(!r.status_read && r.lazy_rc, &r.out)
+    {
+        r.out = out;
     }
     let src = r.out.join("\n");
     // Non-UTF-8 source bytes ride as PUA markers (U+F800+byte — see

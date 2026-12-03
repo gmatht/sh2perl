@@ -61,6 +61,10 @@ pub mod list_profile;
 /// outside its own loop (`sole_loop_counters`)? Storage decision stays
 /// backend-owned; python consumes both for `for i in range(…)`.
 pub mod loop_range;
+/// Is the emitted status register (`__sh_rc`) ever read? Decides whether the
+/// renderer may drop helper-internal stores at emission (dead by
+/// construction when nothing observes them).
+pub mod status_register;
 pub mod loop_opt; // LICM-lite (estree-20260813-182436/201235): hoist loop-invariant runs into loop prologues
 pub mod metric;
 /// Numeric-string seeding: the joint vars × params fixpoint — which
