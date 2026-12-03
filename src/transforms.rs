@@ -623,8 +623,12 @@ pub fn apply(stmts: &mut Vec<IrStmt>) -> bool {
 /// otherwise `open("/dev/fb0")` or shell out a redirect that fails only at
 /// run time). The C backend keeps its `#error` inside the generated program;
 /// every other code target returns this as the compile error.
-pub fn unlifted_write_refusal(stmts: &[IrStmt], target: &str) -> Option<String> {
-    let writes = fbdev_frame::unlifted_writes(stmts);
+pub fn unlifted_write_refusal(
+    stmts: &[IrStmt],
+    stmt_lines: &[(usize, usize)],
+    target: &str,
+) -> Option<String> {
+    let writes = fbdev_frame::unlifted_writes(stmts, stmt_lines);
     if writes.is_empty() {
         return None;
     }

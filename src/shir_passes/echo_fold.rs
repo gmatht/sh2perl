@@ -377,6 +377,17 @@ pub fn redirected_output_to_writefile(st: &mut IrStmt) -> bool {
         "a" => true,
         _ => return false,
     };
+    // A write to the DEVICE is NOT folded here. The fbdev-frame lift owns
+    // `/dev/fb0` (it lowers a supported frame, or refuses), and the
+    // statement must keep the source line the parser recorded for it:
+    // rewriting it to `WriteFile` would replace it with a node on which
+    // the identity-aligned `stmt_lines` map has no entry, so the refusal
+    // could no longer name the shell line that carried the write.
+    // `fbdev_frame::unlifted_stmt` names the shape this fold would have
+    // produced, so the pinned sentence stays the same.
+    if crate::transforms::fbdev_frame::is_device(&r.target) {
+        return false;
+    }
     // `: > f` has no `Output` half to wait for — it produces nothing — so
     // give it the empty one and let the rest of this fold (target rules,
     // content building, status) apply unchanged: `w` truncates, `a`

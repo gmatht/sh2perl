@@ -46,9 +46,11 @@
 //!   no longer compiles to a doomed `fopen("/dev/fb0")`. `unlifted_writes`
 //!   is what the compiler asks AFTER this pass: every write still standing
 //!   is one this pass could not lower, and the C backend turns it into a
-//!   `#error` naming the producer (see `c_backend::shir_to_c`). A file write
-//!   that fails at run time on every box without a framebuffer is a guess;
-//!   REFUSE > GUESS.
+//!   `#error` naming the producer AND the shell source line (see
+//!   `c_backend::shir_to_c`). The line is the parser's top-level
+//!   `stmt_lines` entry; a statement it has none for says `line unknown:`
+//!   rather than guessing. A file write that fails at run time on every box
+//!   without a framebuffer is a guess; REFUSE > GUESS.
 //!
 //! ## The READ side
 //!
@@ -209,7 +211,7 @@ fn printf_v_message(name: &str, mode: &str) -> String {
 }
 
 /// Is this expression exactly the device node, with no expansion?
-fn is_device(e: &IrExpr) -> bool {
+pub(crate) fn is_device(e: &IrExpr) -> bool {
     matches!(e, IrExpr::Str(s, _) if s == DEVICE)
 }
 
@@ -471,13 +473,32 @@ fn lift_expr(e: &mut IrExpr) -> bool {
 /// generate the program (`#error`), because the alternative is a compiled
 /// binary whose only device write is a `fopen` that fails on every box
 /// without a framebuffer.
-pub fn unlifted_writes(stmts: &[IrStmt]) -> Vec<String> {
+pub fn unlifted_writes(stmts: &[IrStmt], stmt_lines: &[(usize, usize)]) -> Vec<String> {
     let vn = printf_v_targets(stmts);
     let mut out = Vec::new();
-    for st in stmts {
-        unlifted_stmt(st, &mut out, &vn);
+    for (i, st) in stmts.iter().enumerate() {
+        // The parser records a line per TOP-LEVEL statement only (the shIR
+        // `stmt_lines` markup). A write nested inside a body therefore has
+        // no line of its own, and says so ("line unknown") instead of
+        // claiming the enclosing statement's first line.
+        let line = stmt_lines
+            .iter()
+            .find(|(idx, _)| *idx == i)
+            .map(|(_, line)| *line);
+        unlifted_stmt(st, &mut out, &vn, line);
     }
     out
+}
+
+/// The source-line tag of a refusal sentence: `line N: ` when the parser
+/// recorded the statement's line, `line unknown: ` when it did not (a
+/// pass-synthesized statement, or a write nested inside a body). Named,
+/// never silently omitted.
+fn line_tag(line: Option<usize>) -> String {
+    match line {
+        Some(n) => format!("line {n}: "),
+        None => "line unknown: ".to_string(),
+    }
 }
 
 fn producer(inner: &[IrStmt]) -> String {
@@ -496,7 +517,8 @@ fn producer(inner: &[IrStmt]) -> String {
     "a statement".into()
 }
 
-fn push_once(out: &mut Vec<String>, msg: String) {
+fn push_once(out: &mut Vec<String>, line: Option<usize>, msg: String) {
+    let msg = format!("{}{}", line_tag(line), msg);
     if !out.iter().any(|m| m == &msg) {
         out.push(msg);
     }
@@ -557,7 +579,12 @@ fn argument_write(cmd: &str, args: &[String]) -> Option<String> {
 /// to, so these are refused exactly like the statement shapes — otherwise
 /// they would compile and only fail when the program runs, which is the
 /// `system()`-wrapped `>/dev/fb0` this pass exists to stop.
-fn scan_expr(e: &IrExpr, out: &mut Vec<String>, vn: &HashSet<String>) {
+fn scan_expr(
+    e: &IrExpr,
+    out: &mut Vec<String>,
+    vn: &HashSet<String>,
+    line: Option<usize>,
+) {
     match e {
         IrExpr::Call { func, args } => {
             if func == "redirect" {
@@ -596,7 +623,7 @@ fn scan_expr(e: &IrExpr, out: &mut Vec<String>, vn: &HashSet<String>) {
                                 producer(body), mode
                             )
                         };
-                        push_once(out, msg);
+                        push_once(out, line, msg);
                     }
                 }
             }
@@ -618,6 +645,7 @@ fn scan_expr(e: &IrExpr, out: &mut Vec<String>, vn: &HashSet<String>) {
                     if let Some(desc) = argument_write(cmd, &words) {
                         push_once(
                             out,
+                            line,
                             format!(
                                 "write to {DEVICE} from {desc}: only printf '%s'/'%b' > {DEVICE} is lowered to a frame"
                             ),
@@ -626,55 +654,55 @@ fn scan_expr(e: &IrExpr, out: &mut Vec<String>, vn: &HashSet<String>) {
                 }
             }
             for a in args {
-                scan_expr(a, out, vn);
+                scan_expr(a, out, vn, line);
             }
         }
         IrExpr::Arrow(body) => {
             for st in body.iter() {
-                unlifted_stmt(st, out, vn);
+                unlifted_stmt(st, out, vn, line);
             }
         }
         IrExpr::Array(items) => {
             for i in items {
-                scan_expr(i, out, vn);
+                scan_expr(i, out, vn, line);
             }
         }
         IrExpr::Object(props) => {
             for (_, v) in props {
-                scan_expr(v, out, vn);
+                scan_expr(v, out, vn, line);
             }
         }
         IrExpr::BinOp { lhs, rhs, .. } => {
-            scan_expr(lhs, out, vn);
-            scan_expr(rhs, out, vn);
+            scan_expr(lhs, out, vn, line);
+            scan_expr(rhs, out, vn, line);
         }
         IrExpr::Ternary { cond, then, else_ } => {
-            scan_expr(cond, out, vn);
-            scan_expr(then, out, vn);
-            scan_expr(else_, out, vn);
+            scan_expr(cond, out, vn, line);
+            scan_expr(then, out, vn, line);
+            scan_expr(else_, out, vn, line);
         }
         IrExpr::DefinedOr { expr, default } => {
-            scan_expr(expr, out, vn);
-            scan_expr(default, out, vn);
+            scan_expr(expr, out, vn, line);
+            scan_expr(default, out, vn, line);
         }
         IrExpr::Interpolate(parts) => {
             for p in parts {
                 if let InterpPart::Expr(x) = p {
-                    scan_expr(x, out, vn);
+                    scan_expr(x, out, vn, line);
                 }
             }
         }
-        IrExpr::Capture { expr, .. } => scan_expr(expr, out, vn),
-        IrExpr::Index { key, .. } => scan_expr(key, out, vn),
+        IrExpr::Capture { expr, .. } => scan_expr(expr, out, vn, line),
+        IrExpr::Index { key, .. } => scan_expr(key, out, vn, line),
         IrExpr::MethodCall { obj, args, .. } => {
-            scan_expr(obj, out, vn);
+            scan_expr(obj, out, vn, line);
             for a in args {
-                scan_expr(a, out, vn);
+                scan_expr(a, out, vn, line);
             }
         }
         IrExpr::Ext(n) => {
             for c in n.children() {
-                scan_expr(c, out, vn);
+                scan_expr(c, out, vn, line);
             }
         }
         _ => {}
@@ -684,48 +712,59 @@ fn scan_expr(e: &IrExpr, out: &mut Vec<String>, vn: &HashSet<String>) {
 /// The expression each statement carries, scanned for a device write the
 /// statement walk cannot see. Bodies are not re-entered here —
 /// `unlifted_stmt` owns that traversal — so nothing is visited twice.
-fn scan_stmt_exprs(st: &IrStmt, out: &mut Vec<String>, vn: &HashSet<String>) {
+fn scan_stmt_exprs(
+    st: &IrStmt,
+    out: &mut Vec<String>,
+    vn: &HashSet<String>,
+    line: Option<usize>,
+) {
     match st {
         IrStmt::Expr(e)
         | IrStmt::Die { expr: e, .. }
         | IrStmt::Warn { expr: e, .. }
-        | IrStmt::SetChildError(e) => scan_expr(e, out, vn),
-        IrStmt::Output { value, .. } => scan_expr(value, out, vn),
-        IrStmt::Assign { expr, .. } => scan_expr(expr, out, vn),
-        IrStmt::Declare { init: Some(e), .. } => scan_expr(e, out, vn),
+        | IrStmt::SetChildError(e) => scan_expr(e, out, vn, line),
+        IrStmt::Output { value, .. } => scan_expr(value, out, vn, line),
+        IrStmt::Assign { expr, .. } => scan_expr(expr, out, vn, line),
+        IrStmt::Declare { init: Some(e), .. } => scan_expr(e, out, vn, line),
         IrStmt::DeclareArray { elements, .. } => {
             for e in elements {
-                scan_expr(e, out, vn);
+                scan_expr(e, out, vn, line);
             }
         }
-        IrStmt::If { cond, .. } => scan_expr(cond, out, vn),
-        IrStmt::While { cond, .. } => scan_expr(cond, out, vn),
-        IrStmt::DoWhile { cond, .. } => scan_expr(cond, out, vn),
-        IrStmt::Case { discriminant, .. } => scan_expr(discriminant, out, vn),
-        IrStmt::Return(Some(e)) | IrStmt::Exit(Some(e)) => scan_expr(e, out, vn),
+        IrStmt::If { cond, .. } => scan_expr(cond, out, vn, line),
+        IrStmt::While { cond, .. } => scan_expr(cond, out, vn, line),
+        IrStmt::DoWhile { cond, .. } => scan_expr(cond, out, vn, line),
+        IrStmt::Case { discriminant, .. } => scan_expr(discriminant, out, vn, line),
+        IrStmt::Return(Some(e)) | IrStmt::Exit(Some(e)) => scan_expr(e, out, vn, line),
         IrStmt::Exec { cmd, args, .. } => {
             if let IrExpr::Str(c, _) = cmd {
                 let words: Vec<String> = args.iter().filter_map(static_word).collect();
                 if let Some(desc) = argument_write(c, &words) {
                     push_once(
                         out,
+                        line,
                         format!(
                             "write to {DEVICE} from {desc}: only printf '%s'/'%b' > {DEVICE} is lowered to a frame"
                         ),
                     );
                 }
             }
-            scan_expr(cmd, out, vn);
+            scan_expr(cmd, out, vn, line);
             for a in args {
-                scan_expr(a, out, vn);
+                scan_expr(a, out, vn, line);
             }
         }
         _ => {}
     }
 }
 
-fn unlifted_stmt(st: &IrStmt, out: &mut Vec<String>, vn: &HashSet<String>) {
-    scan_stmt_exprs(st, out, vn);
+fn unlifted_stmt(
+    st: &IrStmt,
+    out: &mut Vec<String>,
+    vn: &HashSet<String>,
+    line: Option<usize>,
+) {
+    scan_stmt_exprs(st, out, vn, line);
     match st {
         IrStmt::Redirect { inner, redirects } => {
             for r in redirects {
@@ -733,26 +772,61 @@ fn unlifted_stmt(st: &IrStmt, out: &mut Vec<String>, vn: &HashSet<String>) {
                     if let Some(name) = printf_payload(inner)
                         .and_then(|(_, payload)| printf_v_payload(&payload, vn))
                     {
-                        out.push(printf_v_message(&name, &r.mode));
+                        out.push(format!(
+                            "{}{}",
+                            line_tag(line),
+                            printf_v_message(&name, &r.mode)
+                        ));
+                        continue;
+                    }
+                    // A constant echo/printf fold in the A1 ingress no
+                    // longer rewrites a DEVICE redirect: it keeps the
+                    // statement (and with it the parser's source line).
+                    // The shape that fold WOULD have produced is named
+                    // here in the SAME sentence, so one pinned wording
+                    // carries the line for both spellings.
+                    // The ingress folds `printf '%s' "$var" > f` to
+                    // `Redirect { inner: [Output], .. }`, so the printf-v
+                    // indirection is read off the Output's value — the same
+                    // check the folded `WriteFile` arm makes. Without this
+                    // the folded spelling would lose the specific reason.
+                    if let [IrStmt::Output { value, .. }] = inner.as_slice() {
+                        if let Some(name) = printf_v_payload(value, vn) {
+                            out.push(format!(
+                                "{}{}",
+                                line_tag(line),
+                                printf_v_message(&name, &r.mode)
+                            ));
+                            continue;
+                        }
+                        out.push(format!(
+                            "{}write to {DEVICE} of a computed text value (a folded echo/printf): \
+                             only printf '%s'/'%b' > {DEVICE} is lowered to a frame",
+                            line_tag(line)
+                        ));
                         continue;
                     }
                     out.push(format!(
-                        "write to {DEVICE} from `{}` (mode '{}'): only printf '%s'/'%b' > {DEVICE} is lowered to a frame",
-                        producer(inner), r.mode
+                        "{}write to {DEVICE} from `{}` (mode '{}'): only printf '%s'/'%b' > {DEVICE} is lowered to a frame",
+                        line_tag(line), producer(inner), r.mode
                     ));
                 }
             }
+            // The redirect's inner commands ARE the same shell statement
+            // (`tee /dev/fb0 < in` is one statement), so they inherit its
+            // line; a control-flow BODY (below) does not.
             for st in inner {
-                unlifted_stmt(st, out, vn);
+                unlifted_stmt(st, out, vn, line);
             }
         }
         IrStmt::WriteFile { path, content, .. } if is_device(path) => {
             if let Some(name) = printf_v_payload(content, vn) {
-                out.push(printf_v_message(&name, "w"));
+                out.push(format!("{}{}", line_tag(line), printf_v_message(&name, "w")));
             } else {
                 out.push(format!(
-                    "write to {DEVICE} of a computed text value (a folded echo/printf): \
-                     only printf '%s'/'%b' > {DEVICE} is lowered to a frame"
+                    "{}write to {DEVICE} of a computed text value (a folded echo/printf): \
+                     only printf '%s'/'%b' > {DEVICE} is lowered to a frame",
+                    line_tag(line)
                 ));
             }
         }
@@ -765,26 +839,26 @@ fn unlifted_stmt(st: &IrStmt, out: &mut Vec<String>, vn: &HashSet<String>) {
         | IrStmt::Subshell(b)
         | IrStmt::Background(b) => {
             for st in b.iter() {
-                unlifted_stmt(st, out, vn);
+                unlifted_stmt(st, out, vn, None);
             }
         }
         IrStmt::If { then, elsifs, else_, .. } => {
             for st in then.iter() {
-                unlifted_stmt(st, out, vn);
+                unlifted_stmt(st, out, vn, None);
             }
             for (_, b) in elsifs.iter() {
                 for st in b.iter() {
-                    unlifted_stmt(st, out, vn);
+                    unlifted_stmt(st, out, vn, None);
                 }
             }
             for st in else_.iter() {
-                unlifted_stmt(st, out, vn);
+                unlifted_stmt(st, out, vn, None);
             }
         }
         IrStmt::Pipeline { stages, .. } => {
             for stage in stages.iter() {
                 for st in stage.iter() {
-                    unlifted_stmt(st, out, vn);
+                    unlifted_stmt(st, out, vn, None);
                 }
             }
         }
@@ -1034,12 +1108,34 @@ mod tests {
                 interpolate: false,
             }],
         }];
-        assert!(unlifted_writes(&stmts)[0].contains("`echo`"));
+        assert!(unlifted_writes(&stmts, &[])[0].contains("`echo`"));
         // …and after the pass the liftable forms are gone, so the detector
         // is about what is LEFT, not about device writes in general.
         let mut lifted = vec![printf_redirect(vec![s("%s"), var("frame")], "/dev/fb0")];
         assert!(transform(&mut lifted));
-        assert!(unlifted_writes(&lifted).is_empty());
+        assert!(unlifted_writes(&lifted, &[]).is_empty());
+    }
+
+    /// The refusal names WHERE in the shell source the write is, from the
+    /// parser's top-level `stmt_lines` markup — and names the ABSENCE when
+    /// there is no entry (a synthesized statement), rather than guessing.
+    #[test]
+    fn an_unlifted_write_names_the_shell_source_line() {
+        let stmts = vec![IrStmt::Redirect {
+            inner: cat(vec![s("payload.bin")]),
+            redirects: vec![crate::ir::IrRedirect {
+                fd: Some(1),
+                mode: "w".into(),
+                target: s("/dev/fb0"),
+                interpolate: false,
+            }],
+        }];
+        let named = unlifted_writes(&stmts, &[(0, 7)]);
+        assert!(named[0].starts_with("line 7: "), "{named:?}");
+        // No recorded line: the sentence says so; it never quietly omits
+        // the tag or reuses an index that no longer names this statement.
+        let unnamed = unlifted_writes(&stmts, &[]);
+        assert!(unnamed[0].starts_with("line unknown: "), "{unnamed:?}");
     }
 
     /// `printf -v frame '%b' …` DECODES bytes into a variable; a frame
@@ -1063,7 +1159,7 @@ mod tests {
             matches!(&stmts[1], IrStmt::Redirect { .. }),
             "the write is left standing for the refusal to name"
         );
-        let d = unlifted_writes(&stmts);
+        let d = unlifted_writes(&stmts, &[]);
         assert_eq!(d.len(), 1, "{d:?}");
         assert!(d[0].contains("`printf -v`"), "{}", d[0]);
         assert!(d[0].contains("${frame}"), "{}", d[0]);
@@ -1075,7 +1171,7 @@ mod tests {
             "/dev/fb0",
         )];
         assert!(transform(&mut plain));
-        assert!(unlifted_writes(&plain).is_empty());
+        assert!(unlifted_writes(&plain, &[]).is_empty());
     }
 
     #[test]
@@ -1099,7 +1195,7 @@ mod tests {
         set_target(Some("perl"));
         apply(&mut stmts);
         assert!(matches!(&stmts[0], IrStmt::Redirect { .. }));
-        assert_eq!(unlifted_writes(&stmts).len(), 1);
+        assert_eq!(unlifted_writes(&stmts, &[]).len(), 1);
         set_target(None);
     }
 }

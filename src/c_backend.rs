@@ -11779,7 +11779,7 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
     // painted the frames before it. An `#error` puts the refusal in front of
     // whoever wrote the program, names the producer, and cannot be ignored by
     // the build.
-    let unlifted = crate::transforms::fbdev_frame::unlifted_writes(&prog.stmts);
+    let unlifted = crate::transforms::fbdev_frame::unlifted_writes(&prog.stmts, &prog.stmt_lines);
     if !unlifted.is_empty() {
         // The generated source is a REFUSAL, not a program: emitting the
         // body would leave the very `fopen("/dev/fb0")` this check exists
