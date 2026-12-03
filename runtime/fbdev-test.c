@@ -1239,7 +1239,7 @@ static void wide_uv_probe(int px, int py, const char *what) {
      * yaw is 180 with no lens shift. */
     nx = 2.0 * ((double)px + 0.5) / 320.0 - 1.0;
     ny = 1.0 - 2.0 * ((double)py + 0.5) / 240.0;
-    rad = 180.0 * 3.14159265358979323846 / 180.0;
+    rad = 3.14159265358979323846;   /* the camera's yaw is 180 degrees */
     cs = cos(rad); sn = sin(rad);
     vx = nx / 0.7;              /* project(): ndcx = v.x*0.7/w */
     vy = ny / 0.45;             /* ... and ndcy = v.y*0.45/w, at w = 1 */

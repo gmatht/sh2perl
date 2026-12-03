@@ -2228,45 +2228,26 @@ static void draw_cube(double ox, double oy, double oz,
                             double u = d0 / (d0 - d1);
                             /* THE CROSSING CARRIES THE PERSPECTIVE PAIR.
                              *
-                             * u and v are NOT affine in screen space over
-                             * a triangle; u/w and 1/w are. Lerping u and v
-                             * directly here is the same screen-linear bug
-                             * tri_shaded used to have, moved into the clip
-                             * — and worse here, because a crossing vertex
-                             * feeds every triangle that touches it. On the
-                             * game's floor plane the crossing at
-                             * (-1, 139.4) carried v = 8.687 where the
-                             * plane's own point is 2.78, and the error
-                             * decayed across the interior of the quad:
-                             * measured at (100,140) as v = 4.425 against
-                             * the ray-plane 2.634, while a pixel in the
-                             * middle of the same face (140,140) came out
-                             * exact and hid the bug.
-                             *
-                             * bash's rb_face lerps RB_PU/PV (uv/w) and
-                             * RB_PW (1/w) along the crossing and divides
-                             * per pixel — its comment is "which is
-                             * exactly perspective-correct" — so the device
-                             * lerps the same pair and stores the plain u/v
-                             * the fragment stage expects, (u/w)/(1/w),
-                             * alongside the lerped 1/w. */
+                             * u and v are not affine in screen space; u/w
+                             * and 1/w are, so the crossing lerps that pair
+                             * and stores (u/w)/(1/w) with the lerped 1/w —
+                             * what bash's rb_face does with RB_PU/PV/PW.
+                             * Screen-lerping u/v here was wrong by 1.8 world
+                             * units on a clipped floor edge, decaying into
+                             * the face: (100,140) read v = 4.425 against the
+                             * ray-plane 2.634. Everything else about this
+                             * vertex (x, y, shade) is screen-linear. */
                             double iw = pi[e] + (pi[e2] - pi[e]) * u;
                             qx[m] = px[e] + (px[e2] - px[e]) * u;
                             qy[m] = py[e] + (py[e2] - py[e]) * u;
                             qs[m] = sh[e] + (sh[e2] - sh[e]) * u;
                             qi[m] = iw;
-                            if (iw != 0.0) {
-                                qu[m] = (pu[e] * pi[e] +
-                                         (pu[e2] * pi[e2] - pu[e] * pi[e]) * u) / iw;
-                                qv[m] = (pv[e] * pi[e] +
-                                         (pv[e2] * pi[e2] - pv[e] * pi[e]) * u) / iw;
-                            } else {
-                                /* 1/w == 0 is a point at infinity: the
-                                 * ratio is undefined, and the screen lerp
-                                 * is the only finite answer left. */
-                                qu[m] = pu[e] + (pu[e2] - pu[e]) * u;
-                                qv[m] = pv[e] + (pv[e2] - pv[e]) * u;
-                            }
+                            /* the near clip ran first, so every pi[] is > 0
+                             * and iw is a positive weight: no zero divide */
+                            qu[m] = (pu[e] * pi[e] +
+                                     (pu[e2] * pi[e2] - pu[e] * pi[e]) * u) / iw;
+                            qv[m] = (pv[e] * pi[e] +
+                                     (pv[e2] * pi[e2] - pv[e] * pi[e]) * u) / iw;
                             m++;
                         }
                     }

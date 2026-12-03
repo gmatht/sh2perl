@@ -19913,29 +19913,6 @@ fn param_copy_alias(
             self.emit("}");
             return;
         }
-        if false && name == "rb_dump_ppm" {
-            let sig = "static inline void rb_dump_ppm(void)";
-            self.fn_fwd_decls.push(format!("{sig};"));
-            self.emit(sig);
-            self.emit("{");
-            self.depth += 1;
-            self.emit("_sh_sset(&rbd_p, (char*)(((1 < _sh_argc && _sh_argv[1]) ? _sh_argv[1] : \"\")));");
-            self.emit("{ FILE *_f = fopen(rbd_p ? rbd_p : \"\", \"wb\"); if (_f) { fprintf(_f, \"P6\\n%lld %lld\\n255\\n\", RFBW, RFBH); long long n = RFBW * RFBH; for (long long i=0;i<n;i++){ uint32_t pv = RFB_PIX[i]; unsigned char px[3]; px[0]=(unsigned char)((pv>>16)&255); px[1]=(unsigned char)((pv>>8)&255); px[2]=(unsigned char)(pv&255); fwrite(px,1,3,_f);} fclose(_f);} }");
-            self.depth -= 1;
-            self.emit("}");
-            return;
-        }
-        if false && (name == "_rb_write_bgrx" || name == "_rb_write_ppm") {
-            let sig = if name == "_rb_write_bgrx" { "static inline void _rb_write_bgrx(char *_p1, long long _p2, long long _p3)" } else { "static inline void _rb_write_ppm(char *_p1, long long _p2, long long _p3)" };
-            self.fn_fwd_decls.push(format!("{sig};"));
-            self.emit(sig);
-            self.emit("{");
-            self.depth += 1;
-            self.emit("(void)_p1; (void)_p2; (void)_p3;");
-            self.depth -= 1;
-            self.emit("}");
-            return;
-        }
         let fname = self.c_ident(name);
         // param-copy aliasing (t86 `n = (_p1)` → the C parameter is
         // named `n` directly): lifted native-numeric fns only. The
