@@ -1471,29 +1471,14 @@ int _sh_gpu_flush(void) {
     return rc;
 }
 
-/* The transpiler's GPU/CPU split for fb_tris: the emitted C calls
- *   ((_sh_gpu_tris(payload)) ? (void)0 : (void)(fb_tris(payload)))
- * so _sh_gpu_tris must return 1 when the GPU path accepted, 0 when it
- * declined (CPU fill runs). The dispatch is owned by fbdev.c fb_tris:
- * fb_tris calls fb_gpu_draw_tris itself after checking fb_gpu_tris_ready,
- * and the returned pixel words are what fb_tris writes into the frame.
+/* The GPU arm of the transpiler split for fb_tris: the emitted C calls
+ *   ((_sh_gpu_tris(payload)) ? (void)0 : (void)(fb_tris(payload))).
+ * This entry calls fb_gpu_draw_tris — draw + blocking readback — and is the
+ * host split's GPU arm; fbdev.c fb_tris owns the rest of the dispatch.
  *
- * This entry point is the host split's GPU arm: it calls fb_gpu_draw_tris
- * directly when the device is ready, otherwise returns 0 so the CPU
- * fallthrough in fb_tris runs. This keeps the split contract identical
- * to _sh_gpu_blocks: one payload, one return, GPU-or-CPU.
- *
- * The transpiler generates this call site from the fb_tris device primitive
- * in the shell script — it is NOT hardcoded: the C backend's fb_gpu_split
- * recognises fb_tris (one string arg, int return) alongside fb_blocks and
- * emits the same split shape. Adding a new device primitive that is GPU-
- * dispatchable means adding its name to DRAW_CALLS + fb_gpu_split in the
- * transpiler, and its _sh_gpu_* entry here — all generated/templated, none
- * hardcoded per-frame constants.
- *
- * PROFILING: time _sh_gpu_tris from entry to return so we can see whether
- * the dispatch is the bottleneck or the readback/submit path. Optional —
- * compiled out when FB_PROF is not set.
+ * Stays on the blocking fb_gpu_draw_tris path (G_tris + G_read): the async
+ * submit/collect pair is for batched frames, and offers no overlap on Lavapipe
+ * for a single tris draw (the fence wait is the render time there).
  */
 int _sh_gpu_tris(const char *payload) {
     if (getenv("FB_PROF")) profile_tris_start();
@@ -1505,16 +1490,6 @@ int _sh_gpu_tris(const char *payload) {
     if (G_frame_bad) { C_refusals++; return 0; }
     if (!G_dev && !host_open(G_w, G_h)) { G_frame_bad = 1; return 0; }
     if (!fb_gpu_tris_ready(G_w, G_h)) { C_refusals++; return 0; }
-    /* fb_gpu_draw_tris returns 0 on refusal, non-zero when the GPU took
-     * the draw. The frame dimensions come from the device state; the
-     * fragment flags, view size, crack level and clear colour come from
-     * the fbdev state via the public API (fb_frag_state, fb_damage_state).
-     * The clear colour defaults to opaque black (same as fb_clear_black)
-     * because _sh_gpu_tris is called before fb_present reads back the frame,
-     * and the CPU path's fb_tris reads S_clear_argb directly (static in
-     * fbdev.c, not exposed via header). Using opaque black here matches the
-     * default that fb_clear sets on a fresh frame.
-     */
     int w = G_w, h = G_h;
     int crt_on = 0, corrupt_on = 0, vw = 0, vh = 0;
     int crack_level = 0, flash_on = 0;
@@ -1524,15 +1499,10 @@ int _sh_gpu_tris(const char *payload) {
     if (vw <= 0) vw = w;
     if (vh <= 0) vh = h;
     unsigned int clear = 0xFF000000u;   /* opaque black, same as fb_clear_black */
-    /* fb_gpu_draw_tris does its own readback into out via G_read(G_dev, out, need).
-     * It needs a writable buffer: prefer the zero-copy surface pointer if the
+    /* fb_gpu_draw_tris does its own readback into out via G_read(G_dev, out, need);
+     * it needs a writable buffer: prefer the zero-copy surface pointer if the
      * device is open and the surface matches, otherwise fall back to the pending
-     * malloc'd buffer that _sh_gpu_flush_collect normally uses.
-     *
-     * fb_surface_rw returns uint32_t* (4-byte pixels); fb_gpu_draw_tris wants
-     * unsigned char* (bytes). The cast is intentional: both are laid out as
-     * packed pixel bytes in device memory, and fb_gpu_draw_tris's readback
-     * writes bytes through this pointer.
+     * malloc'd buffer _sh_gpu_flush_collect normally uses.
      */
     unsigned char *out = (unsigned char *)G_pending_surf_rw;
     if (!out) {
@@ -1551,27 +1521,12 @@ int _sh_gpu_tris(const char *payload) {
             out = G_pending_buf;
         }
     }
-    /* The transpiler-generated split calls _sh_gpu_tris at the fb_tris
-     * draw site. fb_gpu_draw_tris draws via G_tris then reads back via
-     * G_read (blocking: submit + fence wait + readback in one call).
-     * This is the correct path for a single-draw-per-frame device draw:
-     * the async submit/collect pair (G_endframe_submit +
-     * G_endframe_collect) is designed for the BATCHED path where multiple
-     * draws are recorded into one command buffer and submitted together;
-     * using it for a single tris draw adds G_begin + fence-management
-     * overhead without overlap benefit (Lavapipe renders on the CPU, so
-     * the fence wait is the actual render time and cannot be overlapped).
-     *
-     * Profiling confirmed: the async path added ~1.8 ms/frame overhead
-     * on Lavapipe (G_begin reset/begin + fence create/destroy) with no
-     * throughput gain, dropping fps from 64.2 to 57.4. The blocking
-     * fb_gpu_draw_tris path is both simpler and faster for this case.
-     *
-     * The transpiler still generates the same split shape
-     * ((_sh_gpu_tris(P)) ? ... : (fb_tris(P))); this function dispatches
-     * GPU-or-CPU internally. On a future real dGPU the batched path
-     * (already used by _sh_gpu_blocks) would benefit from async overlap,
-     * but _sh_gpu_tris stays on the blocking path here. */
+    /* fb_gpu_draw_tris draws via G_tris then reads back via G_read (blocking:
+     * submit + fence wait + readback in one call). This is correct for a
+     * single-draw-per-frame device draw; the async submit/collect pair
+     * (G_endframe_submit + G_endframe_collect) is for batched frames and
+     * offers no overlap on Lavapipe for a single tris draw.
+     */
     int rc = fb_gpu_draw_tris(payload, w, h, flags, vw, vh, crack_level, clear, out);
     if (rc != 0) {
         G_frame_pending = 1;
