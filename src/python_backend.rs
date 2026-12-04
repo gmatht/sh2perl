@@ -3737,10 +3737,10 @@ impl Render {
     fn interp(&mut self, parts: &[InterpPart]) -> String {
         // Render every dynamic part ONCE, then pick the spelling. The
         // f-string is the idiomatic one (`f"i={i}"`), and it is chosen
-        // whenever every replacement field is legal before PEP 701: no
-        // backslash/newline (a pre-3.12 f-string cannot carry one) and no
-        // clash with the delimiter. A field that cannot be embedded keeps
-        // the `"a" + str(b)` chain.
+        // whenever every replacement field is legal in an f-string. With the
+        // 3.12 floor (PEP 701) that is nearly every field: escapes and quote
+        // reuse inside a field are ordinary tokens. Only a newline or `#` in
+        // a field keeps the `"a" + str(b)` chain.
         let mut pieces: Vec<FPart> = Vec::new();
         let mut lit = String::new();
         for p in parts {
@@ -3806,24 +3806,29 @@ impl Render {
         }
     }
 
-    /// `f"…"` for a rendered part list, or None when a field is not legal
-    /// before PEP 701 (a backslash, newline, brace or `#` in the expression,
-    /// or a quote the chosen delimiter cannot carry). A `Raw` piece is
-    /// already-complete python text whose spelling an f-string would have to
-    /// re-escape, so one disqualifies the whole list.
+    /// `f"…"` for a rendered part list, or None when a field is not legal in
+    /// an f-string. The output floor is Python 3.12 (PEP 701), so a
+    /// backslash, a brace or the delimiter's own quote INSIDE a field is now
+    /// an ordinary token — quote reuse and escapes were the two rules that
+    /// kept 21 `+ str(…)` chains alive. What still disqualifies a field is
+    /// what PEP 701 does not relax: a newline (`\n`/`\r`) because one
+    /// statement is one emitted line, and `#`, which opens a comment that
+    /// would need one. The delimiter is always `"`; [`Self::fstr_lit`]
+    /// escapes the literal parts for it. A `Raw` piece is already-complete
+    /// python text whose spelling an f-string would have to re-escape, so one
+    /// disqualifies the whole list.
     ///
-    /// Two passes because the delimiter depends on EVERY field: the first
-    /// collects the fields (stripped once) and rejects the list, the second
-    /// prints them in order. The second pass cannot see a `Raw` — the first
-    /// already returned on one — and `fields` holds exactly one entry per
-    /// `Expr`, which is what the index counts.
+    /// Two passes because the first collects the fields (stripped once) and
+    /// can reject the list, the second prints them in order. The second pass
+    /// cannot see a `Raw` — the first already returned on one — and `fields`
+    /// holds exactly one entry per `Expr`, which is what the index counts.
     fn fstring(pieces: &[FPart]) -> Option<String> {
         let mut fields: Vec<&str> = Vec::with_capacity(pieces.len());
         for p in pieces {
             match p {
                 FPart::Expr(c) => {
                     let e = Self::strip_str(c);
-                    if e.contains(['\\', '\n', '\r', '{', '}', '#']) {
+                    if e.contains(['\n', '\r', '#']) {
                         return None;
                     }
                     fields.push(e);
@@ -3832,13 +3837,7 @@ impl Render {
                 FPart::Raw(_) => return None,
             }
         }
-        let q = if !fields.iter().any(|f| f.contains('"')) {
-            '"'
-        } else if !fields.iter().any(|f| f.contains('\'')) {
-            '\''
-        } else {
-            return None;
-        };
+        let q = '"';
         let mut s = String::from("f");
         s.push(q);
         let mut next = 0usize;
@@ -9642,8 +9641,12 @@ impl Render {
                 let attrs = self.decl_flags.get(&nm).cloned().unwrap_or_default();
                 let py = self.py_ident(&nm);
                 self.emit(&format!(
-                    "print({} + chr(34) + str(globals().get({}, \"\")) + chr(34))",
-                    Self::py_str(&format!("declare -{attrs} {nm}=")),
+                    // An f-string with a `'` delimiter, so the two quotes
+                    // bash prints around the value are literal text and the
+                    // field can keep its own `"`. `chr(34)` concatenation
+                    // was the last hand-written `+ str(` site.
+                    "print(f'{}\"{{globals().get({}, \"\")}}\"')",
+                    Self::fstr_lit(&format!("declare -{attrs} {nm}="), '\''),
                     Self::py_str(&py)
                 ));
             }
@@ -15735,26 +15738,41 @@ mod tests {
         assert!(!py.contains("f = \"\""), "function name hoisted as var:\n{py}");
     }
 
-    /// W5: an interpolation prints as an f-string, and the delimiter follows
-    /// what the fields actually contain (`'` once a field has a `"`), so the
-    /// `+ str(...)` chain only survives where PEP 498 forbids the field.
+    /// W5: an interpolation prints as an f-string. With the 3.12 floor
+    /// (PEP 701) a field may carry a backslash, the delimiter's own quote, or
+    /// both quote kinds; the `+ str(...)` chain survives only where a field
+    /// carries a newline or `#`.
     #[test]
-    fn interpolation_prefers_an_fstring_and_picks_its_delimiter() {
+    fn interpolation_is_an_fstring_under_pep701() {
         let p = |lit: &str, code: &str| vec![FPart::Lit(lit.into()), FPart::Expr(code.into())];
         assert_eq!(Render::fstring_or_concat(&p("x=", "x")), "f\"x={x}\"");
-        // a field with a `"` moves the delimiter; the literal escapes its own `'`
+        // quote reuse is legal: the delimiter stays `"` and the literal keeps
+        // its own `'`
         assert_eq!(
             Render::fstring_or_concat(&p("it's ", "os.environ[\"A\"]")),
-            "f'it\\'s {os.environ[\"A\"]}'"
+            "f\"it's {os.environ[\"A\"]}\""
         );
-        // a backslash cannot appear in a pre-3.12 field: keep the concat
+        // a backslash is an ordinary token inside a 3.12 field
         assert_eq!(
             Render::fstring_or_concat(&p("a=", "v.rstrip(\"\\n\")")),
-            "(\"a=\" + str(v.rstrip(\"\\n\")))"
+            "f\"a={v.rstrip(\"\\n\")}\""
         );
-        // a field with BOTH quote kinds has no legal delimiter before 3.12
+        // both quote kinds in one field used to have no legal delimiter
         let both = vec![FPart::Expr("f(\"a\", 'b')".into())];
-        assert_eq!(Render::fstring_or_concat(&both), "str(f(\"a\", 'b'))");
+        assert_eq!(
+            Render::fstring_or_concat(&both),
+            "f\"{f(\"a\", 'b')}\""
+        );
+        // what PEP 701 does NOT relax: one statement is one line, and `#`
+        // opens a comment that would need the next one.
+        assert_eq!(
+            Render::fstring_or_concat(&p("a=", "x # note")),
+            "(\"a=\" + str(x # note))"
+        );
+        assert_eq!(
+            Render::fstring_or_concat(&p("a=", "f(\"x\ny\")")),
+            "(\"a=\" + str(f(\"x\ny\")))"
+        );
     }
 
     /// A whole `str(...)` wrapper is unwrapped inside a field (the f-string
