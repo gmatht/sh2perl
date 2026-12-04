@@ -3716,17 +3716,51 @@ fn cell_register(text: String) -> String {
     if !text.contains("__SH_RC") {
         return text;
     }
+    // Where the atomic declaration sits decides how the cell replaces it:
+    // inside a `thread_local!` block it is one line of that block; at module
+    // level it joins an existing block when the render has one (a second block
+    // costs its own two brace lines — 18 B — in every render), and otherwise it
+    // becomes a block of its own.
+    let lines_in: Vec<&str> = text.lines().collect();
+    let decl_at = lines_in
+        .iter()
+        .position(|l| l.trim() == "static __SH_RC: AtomicI32 = AtomicI32::new(0);");
+    let inside_block = decl_at.is_some_and(|at| {
+        let mut depth = 0i32;
+        for l in &lines_in[..at] {
+            if l.trim() == "thread_local! {" {
+                depth += 1;
+            } else if depth > 0 && l.trim() == "}" {
+                depth -= 1;
+            }
+        }
+        depth > 0
+    });
+    let block_at = lines_in.iter().position(|l| l.trim() == "thread_local! {");
+    let merge_into_block = !inside_block && decl_at.is_some() && block_at.is_some();
     let mut out = String::with_capacity(text.len());
     let mut replaced_decl = false;
-    for l in text.lines() {
+    let mut inserted = false;
+    for l in lines_in.iter().map(|l| *l) {
         if l.trim() == "static __SH_RC: AtomicI32 = AtomicI32::new(0);" {
-            out.push_str(CELL_REGISTER_DECL);
-            out.push('\n');
+            if inside_block {
+                out.push_str("static __SH_RC: Cell<i32> = Cell::new(0);\n");
+                inserted = true;
+            } else if !merge_into_block {
+                out.push_str(CELL_REGISTER_DECL);
+                out.push('\n');
+                inserted = true;
+            }
             replaced_decl = true;
             continue;
         }
         out.push_str(l);
         out.push('\n');
+        if merge_into_block && !inserted && l.trim() == "thread_local! {" {
+            out.push_str("static __SH_RC: Cell<i32> = Cell::new(0);\n");
+            inserted = true;
+            replaced_decl = true;
+        }
     }
     if !text.ends_with('\n') {
         out.pop();
@@ -3738,7 +3772,6 @@ fn cell_register(text: String) -> String {
     // scan past a later one on the first pass — and each pass that rewrites the
     // long call shortens it out of the way (`999_pwd` kept one `store(0)` until
     // the loop existed).
-    let mut out = out;
     for _ in 0..8 {
         if !out.contains("__SH_RC.store(") && !out.contains("__SH_RC.load(") {
             break;
@@ -3752,6 +3785,7 @@ fn cell_register(text: String) -> String {
     if !replaced_decl {
         return out;
     }
+    let out = ensure_cell_import(out);
     prune_atomic_imports(out)
 }
 
@@ -3759,7 +3793,7 @@ fn cell_register(text: String) -> String {
 /// zero-sized handle, one static — 7 lines in a render that touches the status
 /// at all, against 22 bytes at every write and 12 at every read it saves.
 const CELL_REGISTER_DECL: &str =
-    "thread_local! { static __SH_RC: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }";
+    "thread_local! {\nstatic __SH_RC: Cell<i32> = Cell::new(0);\n}";
 
 /// `__SH_RC.store(V, Ordering::Relaxed)` → `__SH_RC.set(V)`, and
 /// `__SH_RC.load(Ordering::Relaxed)` → `__SH_RC.get()`, wherever they sit.
@@ -3800,6 +3834,183 @@ fn rewrite_register_calls(l: &str) -> String {
         rest = &tail["__SH_RC".len()..];
     }
     out.push_str(rest);
+    out
+}
+
+/// A register whose every write is the literal `0` holds a constant.
+///
+/// The cell starts at 0 and nothing ever writes anything else, so every
+/// `__SH_RC.get()` is `0` by construction and every write is a no-op. Measured
+/// on the corpus: `case-double-semicolon` (a `bash -n` skip whose render is an
+/// empty `main`) carries a whole `thread_local!` block to return a constant
+/// zero, and `test-expr-colon`'s only write is the `set(0)` in one `else` arm.
+/// With the register gone those renders lose their whole module root.
+///
+/// Conservative: ANY write that is not a literal zero keeps everything, and a
+/// `__SH_RC` mention this pass does not recognise (a helper taking a reference,
+/// a `.with(…)`) also keeps everything.
+fn elide_constant_register(text: String) -> String {
+    if !text.contains("__SH_RC.get()") {
+        return text;
+    }
+    let is_zero = |v: &str| {
+        let v = v.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        let v = v.strip_suffix("as i32").map(str::trim).unwrap_or(v);
+        v == "0"
+    };
+    // every write must be a literal zero, and nothing else may touch the name
+    let mut rest = text.as_str();
+    let mut writes = 0usize;
+    while let Some(i) = rest.find("__SH_RC.set(") {
+        let tail = &rest[i..];
+        let Some(end) = tail.find(')') else { return text };
+        let value = &tail["__SH_RC.set(".len()..end];
+        if !is_zero(value) {
+            return text;
+        }
+        writes += 1;
+        rest = &tail[end..];
+    }
+    let mentions = text.matches("__SH_RC").count();
+    let decls = text.matches("static __SH_RC: Cell<i32>").count();
+    let gets = text.matches("__SH_RC.get()").count();
+    if mentions != writes + gets + decls {
+        // some other use of the name: leave the register alone
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines() {
+        let t = l.trim();
+        if t == "static __SH_RC: Cell<i32> = Cell::new(0);" || t == "thread_local! {" {
+            // the block's opening line is only removable together with the decl
+            if t == "thread_local! {" {
+                out.push_str(l);
+                out.push('\n');
+                continue;
+            }
+            continue;
+        }
+        let mut l = l.replace("__SH_RC.get()", "0");
+        while let Some(i) = l.find("__SH_RC.set(") {
+            let tail = l[i..].to_string();
+            let Some(end) = tail.find(')') else { break };
+            let end = i + end + 1;
+            let mut k = end;
+            let b = l.as_bytes();
+            while k < b.len() && b[k] == b' ' {
+                k += 1;
+            }
+            if k < b.len() && b[k] == b';' {
+                k += 1;
+                while k < b.len() && b[k] == b' ' {
+                    k += 1;
+                }
+            }
+            l.replace_range(i..k, "");
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    // an emptied `thread_local! {` block goes too — but only the one the
+    // register owned (a block still holding a `__SHV_` stays)
+    let mut cleaned = String::with_capacity(out.len());
+    let lines: Vec<&str> = out.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim() == "thread_local! {"
+            && i + 1 < lines.len()
+            && lines[i + 1].trim() == "}"
+        {
+            i += 2;
+            continue;
+        }
+        cleaned.push_str(lines[i]);
+        cleaned.push('\n');
+        i += 1;
+    }
+    if !out.ends_with('\n') {
+        cleaned.pop();
+    }
+    // and the import when `Cell` has no other user
+    if !cleaned.contains("Cell<") {
+        let mut out2 = String::with_capacity(cleaned.len());
+        for l in cleaned.lines() {
+            let t = l.trim();
+            if t == "use std::cell::Cell;" {
+                continue;
+            }
+            if t == "use std::cell::{Cell, RefCell};" {
+                out2.push_str("use std::cell::RefCell;\n");
+                continue;
+            }
+            out2.push_str(l);
+            out2.push('\n');
+        }
+        cleaned = out2;
+        if !cleaned.ends_with('\n') {
+            cleaned.pop();
+        }
+    }
+    cleaned
+}
+
+/// `Cell` must be in scope for `CELL_REGISTER_DECL`. Merge into an existing
+/// `use std::cell::…` line rather than adding a second one — the prelude budget
+/// counts the region, not the line, and a render that already holds the cell
+/// machinery (a `__SHV_` that is a `RefCell`) is the common case.
+fn ensure_cell_import(text: String) -> String {
+    if !text.contains("static __SH_RC: Cell<i32>") || text.contains("use std::cell::{") {
+        return text;
+    }
+    if text.contains("use std::cell::Cell;") {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut added = false;
+    for l in text.lines() {
+        if !added && l.trim_start().starts_with("use std::cell::") {
+            // `use std::cell::RefCell;` → `use std::cell::{Cell, RefCell};`
+            if let Some(name) = l.trim().strip_prefix("use std::cell::") {
+                let name = name.trim_end_matches(';');
+                out.push_str(&format!("use std::cell::{{Cell, {name}}};"));
+                out.push('\n');
+                added = true;
+                continue;
+            }
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !added {
+        // place it before the block that declares the register — never inside
+        // the `thread_local!` macro, which takes declarations, not items
+        let mut out2 = String::with_capacity(out.len() + 32);
+        let mut done = false;
+        let lines: Vec<&str> = out.lines().collect();
+        let decl_at = lines
+            .iter()
+            .position(|l| l.contains("static __SH_RC: Cell<i32>"))
+            .unwrap_or(0);
+        let open_at = lines[..=decl_at.min(lines.len() - 1)]
+            .iter()
+            .rposition(|l| l.trim() == "thread_local! {")
+            .unwrap_or(decl_at);
+        for (i, l) in lines.iter().enumerate() {
+            if !done && i == open_at {
+                out2.push_str("use std::cell::Cell;\n");
+                done = true;
+            }
+            out2.push_str(l);
+            out2.push('\n');
+        }
+        out = out2;
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
     out
 }
 
@@ -3904,6 +4115,450 @@ fn prune_atomic_imports(text: String) -> String {
     out
 }
 
+/// Fold the exit-status tail onto the store that feeds it.
+///
+/// `bash` exits with the status of its last command, so a render ends main with
+/// `ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)`. When the only other
+/// mention of the register is the store directly above, the read has no other
+/// consumer and the pair collapses into one `ExitCode::from(<value> as u8)`:
+/// this is the `Fuse` decision the plan makes inside a straight-line segment,
+/// applied to the last line of the program, where the "segment that reads
+/// before writing" is the tail itself. The declaration, its import and the
+/// whole status machinery then disappear from renders that keep no other store.
+///
+/// Two shapes fold:
+///   * a literal `0` reset at main's top level (four spaces — every emitter
+///     block adds one level), which is executed unconditionally on the path to
+///     the tail, so the program's status is 0 there whatever the branches
+///     stored: the tail becomes `ExitCode::SUCCESS`;
+///   * a store whose value is a command call or other `;`-free expression: the
+///     value moves into the tail as `ExitCode::from((<value>) as u8)`, keeping
+///     the very same truncation and the very same command.
+///
+/// Left alone: a reset inside a branch, a non-zero literal under a branch, a
+/// value with a statement separator, and any other mention of the register
+/// (a `$?` print, a helper), because then the tail is not the only reader.
+/// `__SH_OUTFILE_TL` is the "stdout is a FILE" cell: it starts `None` and only
+/// a shell file-redirect (`> f`) ever puts a file in it. In this corpus 182
+/// renders declare it and NONE writes it — every read of it is a `None` check,
+/// a `take()` that always yields `None` and a restore that always writes `None`
+/// back. Removing the declaration means making those reads literal, which is
+/// what this pass does; it is the same "scaffolding emitted but never used"
+/// cut as the dead `__SH_PIPESTATUS` vector, on the redirect machinery.
+///
+/// Sound by construction: any write at all (a `.set(`, a `*v.borrow_mut() =`,
+/// a `replace(`, a `with(|v| *…) = …`) leaves the render untouched, and the
+/// pass refuses to return anything that still mentions the name after the
+/// mechanical folding, so it can never dangle a reference.
+/// Fold the stdin-feed and trap cells when nothing ever writes them.
+///
+/// `__SH_STDIN` / `__SH_STDIN_PATH` hold a byte stream and a file that a
+/// here-document, a `<file` redirect or a process substitution would feed to
+/// the next command; `__SH_TRAPS` holds the commands an EXIT trap registered.
+/// A render can carry all three and never write one — the corpus has 178 files
+/// declaring `__SH_STDIN` and only a handful ever putting `Some` in it — in
+/// which case every read is a constant (`take()` always yields `None`, the
+/// `std::mem::take` always yields an empty vector) and the whole redirect/trap
+/// prelude is dead weight in the module root.
+///
+/// The pass bails out on ANY write (`.set(`, `.replace(`, `= Some(`, `.push(`)
+/// and refuses to return text that still mentions the name, so it cannot dangle
+/// a reference; the save/restore pairs around child commands are no-ops when
+/// the cell is always `None` and go with it.
+fn mentions_name(hay: &str, name: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(i) = hay[start..].find(name) {
+        let at = start + i;
+        let after = hay[at + name.len()..].chars().next();
+        if !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return true;
+        }
+        start = at + name.len();
+    }
+    false
+}
+
+fn strip_unwritten_prelude_cells(text: String) -> String {
+    struct Cell {
+        name: &'static str,
+        decls: &'static [&'static str],
+        writes: &'static [&'static str],
+        reads: &'static [(&'static str, &'static str)],
+    }
+    const CELLS: &[Cell] = &[
+        Cell {
+            name: "__SH_STDIN",
+            decls: &["static __SH_STDIN: Mutex<Option<Box<dyn std::io::Read + Send>>> = Mutex::new(None);"],
+            writes: &[
+                "__SH_STDIN.lock().unwrap().replace(",
+                "*__SH_STDIN.lock().unwrap() = Some",
+                "*__SH_STDIN.lock().unwrap() = std::fs::File",
+            ],
+            reads: &[(
+                "__SH_STDIN.lock().unwrap().take().map(|r| std::io::Read::bytes(r).map_while(Result::ok).collect())",
+                "None",
+            )],
+        },
+        Cell {
+            name: "__SH_STDIN_PATH",
+            decls: &["static __SH_STDIN_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);"],
+            writes: &[
+                "__SH_STDIN_PATH.lock().unwrap().replace(",
+                "*__SH_STDIN_PATH.lock().unwrap() = Some",
+                "*__SH_STDIN_PATH.lock().unwrap() = std::path::PathBuf",
+            ],
+            reads: &[(
+                "__SH_STDIN_PATH.lock().unwrap().clone()",
+                "None::<std::path::PathBuf>",
+            )],
+        },
+        Cell {
+            name: "__SH_TRAPS",
+            decls: &["static __SH_TRAPS: Mutex<Vec<String>> = Mutex::new(Vec::new());"],
+            writes: &[
+                "__SH_TRAPS.lock().unwrap().push(",
+                "__SH_TRAPS.lock().unwrap().extend(",
+                "*__SH_TRAPS.lock().unwrap() = vec!",
+            ],
+            reads: &[(
+                "std::mem::take(&mut *__SH_TRAPS.lock().unwrap())",
+                "Vec::<String>::new()",
+            )],
+        },
+    ];
+    let had_newline = text.ends_with('\n');
+    let mut out = text;
+    for cell in CELLS {
+        if !mentions_name(&out, cell.name) {
+            continue;
+        }
+        if cell.writes.iter().any(|w| out.contains(w)) {
+            continue;
+        }
+        let decl_line = |l: &str| cell.decls.iter().any(|d| l.trim() == *d);
+        // the save/restore pair around a child command
+        let pair_save = |l: &str| {
+            let t = l.trim();
+            t.starts_with("let ")
+                && t.ends_with(&format!(" = {}.lock().unwrap().take();", cell.name))
+        };
+        let pair_restore = |l: &str| {
+            let t = l.trim();
+            t.starts_with(&format!("*{}.lock().unwrap() = ", cell.name)) && t.ends_with(';')
+        };
+        let mut next = String::with_capacity(out.len());
+        for l in out.lines() {
+            if decl_line(l) || pair_save(l) || pair_restore(l) {
+                continue;
+            }
+            let mut l = l.to_string();
+            for (from, to) in cell.reads {
+                l = l.replace(from, to);
+            }
+            if mentions_name(&l, cell.name) {
+                // a shape this pass does not know: keep the render as it was
+                next = out.clone();
+                break;
+            }
+            next.push_str(&l);
+            next.push('\n');
+        }
+        if !out.ends_with('\n') {
+            next.pop();
+        }
+        if mentions_name(&next, cell.name) {
+            continue;
+        }
+        out = next;
+    }
+    if !out.ends_with('\n') && had_newline {
+        out.push('\n');
+    }
+    // a removed declaration leaves its blank line inside the block behind
+    let mut tidy = String::with_capacity(out.len());
+    let mut in_block = false;
+    for l in out.lines() {
+        if l.trim() == "thread_local! {" {
+            in_block = true;
+        } else if in_block && l.trim() == "}" {
+            in_block = false;
+        } else if in_block && l.trim().is_empty() {
+            continue;
+        }
+        tidy.push_str(l);
+        tidy.push('\n');
+    }
+    if !out.ends_with('\n') {
+        tidy.pop();
+    }
+    tidy
+}
+
+/// Drop `use` lines (and members of a grouped `use`) nothing in the render
+/// names any more — the redirect/trap folding above can take the last `Mutex`
+/// or `RefCell` use with it, and an import that is not used is pure module-root
+/// scaffolding.
+fn prune_unused_imports(text: String) -> String {
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines() {
+        let t = l.trim();
+        if t.starts_with("use std::cell::{") && t.ends_with("};") {
+            let inner = &t["use std::cell::{".len()..t.len() - 2];
+            let kept: Vec<&str> = inner
+                .split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && text.matches(*n).count() > 1)
+                .collect();
+            match kept.len() {
+                0 => continue,
+                1 => {
+                    out.push_str(&format!("use std::cell::{};\n", kept[0]));
+                    continue;
+                }
+                _ => {
+                    out.push_str(&format!("use std::cell::{{{}}};\n", kept.join(", ")));
+                    continue;
+                }
+            }
+        }
+        if let Some(name) = t.strip_prefix("use std::cell::").and_then(|r| r.strip_suffix(';')) {
+            if text.matches(name).count() <= 1 {
+                continue;
+            }
+        }
+        if t == "use std::sync::Mutex;" && text.matches("Mutex").count() <= 1 {
+            continue;
+        }
+        if let Some(inner) = t
+            .strip_prefix("use std::sync::{")
+            .and_then(|r| r.strip_suffix("};"))
+        {
+            // `{atomic::Ordering, Mutex}` and friends: keep only used members
+            let mut kept: Vec<&str> = Vec::new();
+            for m in inner.split(',') {
+                let m = m.trim();
+                if m.is_empty() {
+                    continue;
+                }
+                let last = m.rsplit("::").next().unwrap_or(m);
+                if text.matches(last).count() > 1 {
+                    kept.push(m);
+                }
+            }
+            match kept.len() {
+                0 => continue,
+                1 => {
+                    out.push_str(&format!("use std::sync::{};\n", kept[0]));
+                    continue;
+                }
+                _ => {
+                    out.push_str(&format!("use std::sync::{{{}}};\n", kept.join(", ")));
+                    continue;
+                }
+            }
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_dead_outfile_cell(text: String) -> String {
+    const NAME: &str = "__SH_OUTFILE_TL";
+    if !text.contains(NAME) {
+        return text;
+    }
+    // a writer anywhere keeps everything
+    for w in [
+        "__SH_OUTFILE_TL.set(",
+        "__SH_OUTFILE_TL.replace(",
+        "*__SH_OUTFILE_TL.lock().unwrap() =",
+        "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some",
+        "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File",
+    ] {
+        if text.contains(w) {
+            return text;
+        }
+    }
+    let decl_qualified = "static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };";
+    let decl_short =
+        "static __SH_OUTFILE_TL: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };";
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines() {
+        let t = l.trim();
+        // `if <cell> holds a file { write it; return; }` — never taken
+        if t.starts_with("if __SH_OUTFILE_TL.with(|v| v.borrow_mut().as_mut().is_some_and(") {
+            continue;
+        }
+        // the save/restore pair around a redirect: `let v = <cell>.take();` and
+        // `<cell> = v;` — always `None` in, `None` out
+        let pair_save = t.starts_with("let ")
+            && t.ends_with(" = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());");
+        if pair_save {
+            continue;
+        }
+        let pair_restore = t.starts_with("__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = ")
+            && t.ends_with(");");
+        if pair_restore {
+            continue;
+        }
+        // the one-line block that holds only this declaration
+        if l.starts_with("thread_local! {")
+            && (l.contains(decl_qualified) || l.contains(decl_short))
+            && l.matches("static ").count() == 1
+        {
+            continue;
+        }
+        let mut l = l.replace("__SH_OUTFILE_TL.with(|v| v.borrow().is_some())", "false");
+        l = l.replace(decl_qualified, "");
+        l = l.replace(decl_short, "");
+        if l.contains(NAME) {
+            // a shape this pass does not know: leave the render untouched
+            return text;
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    // a `thread_local! { … }` that only held the cell now holds nothing
+    let mut cleaned = String::with_capacity(out.len());
+    let lines: Vec<&str> = out.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim() == "thread_local! {"
+            && i + 1 < lines.len()
+            && lines[i + 1].trim() == "}"
+        {
+            i += 2;
+            continue;
+        }
+        cleaned.push_str(lines[i]);
+        cleaned.push('\n');
+        i += 1;
+    }
+    if !out.ends_with('\n') {
+        cleaned.pop();
+    }
+    // collapse the blank line the removed declaration left behind
+    let mut tidy = String::with_capacity(cleaned.len());
+    let mut prev_blank = false;
+    for l in cleaned.lines() {
+        let blank = l.trim().is_empty();
+        if blank && prev_blank {
+            continue;
+        }
+        prev_blank = blank;
+        tidy.push_str(l);
+        tidy.push('\n');
+    }
+    if !cleaned.ends_with('\n') {
+        tidy.pop();
+    }
+    tidy
+}
+
+fn fold_tail_register(text: String) -> String {
+    const CELL_TAIL: &str = "std::process::ExitCode::from(__SH_RC.get() as u8)";
+    const ATOMIC_TAIL: &str =
+        "std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)";
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(tail_at) = lines
+        .iter()
+        .position(|l| l.trim() == CELL_TAIL || l.trim() == ATOMIC_TAIL)
+    else {
+        return text;
+    };
+    // the last mention of the register before the tail must be a store
+    let Some(store_at) = (0..tail_at).rev().find(|i| lines[*i].contains("__SH_RC")) else {
+        return text;
+    };
+    // every mention must be that store (a `$?` print or a helper keeps it)
+    let stores = lines[..tail_at]
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            let t = l.trim();
+            t.starts_with("__SH_RC.set(") || t.starts_with("__SH_RC.store(")
+        })
+        .count();
+    let decls = lines
+        .iter()
+        .filter(|l| l.contains("static __SH_RC"))
+        .count();
+    // reads anywhere but the tail (a `$?` print, a helper) keep the register
+    let reads = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| *i != tail_at && (l.contains("__SH_RC.get()") || l.contains("__SH_RC.load(")))
+        .count();
+    let mentions = text.matches("__SH_RC").count();
+    if stores != 1 || reads != 0 || decls != 1 || mentions != stores + decls + 1 {
+        return text;
+    }
+    if !lines[store_at].starts_with("    __SH_RC.") || lines[store_at].starts_with("     ") {
+        return text;
+    }
+    // only blank lines may sit between the store and the tail
+    if lines[store_at + 1..tail_at]
+        .iter()
+        .any(|l| !l.trim().is_empty())
+    {
+        return text;
+    }
+    let t = lines[store_at].trim();
+    let value = if let Some(v) = t.strip_prefix("__SH_RC.set(") {
+        v.strip_suffix(");").map(str::to_string)
+    } else {
+        t.strip_prefix("__SH_RC.store(")
+            .and_then(|v| v.strip_suffix(");"))
+            .and_then(|v| v.strip_suffix(", Ordering::Relaxed"))
+            .map(str::to_string)
+    };
+    let Some(value) = value else { return text };
+    // a `;` OUTSIDE a literal would split the value into two statements; a `;`
+    // inside one (`perl -e 'use strict; …'`) is just text and folds fine
+    let mask = string_literal_mask(value.as_bytes());
+    let split = value
+        .bytes()
+        .enumerate()
+        .any(|(k, b)| b == b';' && !mask.get(k).copied().unwrap_or(false));
+    if split || value.contains("__SH_RC") {
+        return text;
+    }
+    let folded = {
+        let v = value.trim();
+        let bare = v.trim_start_matches('(').trim_end_matches(')').trim();
+        let bare = bare.strip_suffix("as i32").map(str::trim).unwrap_or(bare);
+        if bare == "0" {
+            "    std::process::ExitCode::SUCCESS".to_string()
+        } else {
+            format!("    std::process::ExitCode::from(({v}) as u8)")
+        }
+    };
+    let mut out = String::with_capacity(text.len());
+    for (i, l) in lines.iter().enumerate() {
+        if i == store_at || (i > store_at && i < tail_at) {
+            continue;
+        }
+        if i == tail_at {
+            out.push_str(&folded);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
 fn strip_dead_pipestatus(text: String) -> String {
     const NAME: &str = "__SH_PIPESTATUS";
     if !text.contains(NAME) {
@@ -3997,6 +4652,21 @@ fn drop_dead_rc_stores(text: String) -> String {
         loop_body: &|i: usize| keep_trailing.get(i).copied().unwrap_or(true),
     };
     let plan = plan_stores(&lines, &sp);
+    // Evidence hook: `SH2_RC_STATS=1` reports what the plan decided for THIS
+    // render on stderr, so the corpus run can say how many stores were fused or
+    // unstored on real text rather than only in unit tests.
+    if std::env::var_os("SH2_RC_STATS").is_some() {
+        let (mut d, mut u, mut f) = (0usize, 0usize, 0usize);
+        for a in &plan {
+            match a {
+                LineAction::Drop => d += 1,
+                LineAction::Unstore => u += 1,
+                LineAction::Fuse(_) => f += 1,
+                LineAction::Keep => {}
+            }
+        }
+        eprintln!("RCSTATS drop={d} unstore={u} fuse={f}");
+    }
     if plan.iter().all(|a| *a == LineAction::Keep) {
         // nothing is line-dead, but a file that never loads the register has
         // no line that can observe one either (measured: 9 renders kept a
@@ -5457,6 +6127,9 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     let text = compact_prelude(text);
     // Bash seeds the positionals before the first command (see the pass).
     let text = seed_positional_argv(text);
+    let text = strip_unwritten_prelude_cells(text);
+    let text = strip_dead_outfile_cell(text);
+    let text = prune_unused_imports(text);
     let text = drop_dead_rc_stores(text);
     // …which can orphan a static it was the only mention of: the first
     // prune saw a `__SH_RC.store(…)` line, `drop_dead_rc_stores` then
@@ -5464,10 +6137,16 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // that nothing reads. The pass is idempotent and name-based, so a
     // second run costs nothing and cannot dangle a reference.
     let text = prune_unused_statics(text);
+    // …and the tail, now that the plan has dropped every store it could: a
+    // render whose only surviving store feeds the tail read fuses into one
+    // `ExitCode::from(<value> as u8)`, which orphans the declaration (the prune
+    // below takes it and the import with it).
+    let text = fold_tail_register(text);
+    let text = prune_unused_statics(text);
     // …and the register's SPELLING last: every survivor of the plan becomes
     // `__sh_rc.set(…)` / `__sh_rc.get()` over a thread-local `Cell`, and the
     // atomic import the old spelling needed goes with it (PLAN v201).
-    let text = cell_register(text);
+    let text = elide_constant_register(cell_register(text));
     // `strip_str_lit_refs` ran early (before the comments were stripped and
     // before the prunes), and its ad-hoc byte scan can be desynced by a `&"`
     // that sits INSIDE a literal or a comment — text the prunes then delete.
@@ -28765,7 +29444,8 @@ echo \"n=$# 1=[$1]\"\n";
         let out = render("return 3\n");
         assert!(out.contains("fn main() -> std::process::ExitCode {"), "{out}");
         assert!(
-            out.contains("return std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8);"),
+            out.contains("return std::process::ExitCode::from(__SH_RC.get() as u8);")
+                || out.contains("return std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8);"),
             "{out}"
         );
         // nothing in main may be a bare `return;`
@@ -28927,7 +29607,10 @@ echo \"n=$# 1=[$1]\"\n";
             "numeric operand not stringified:\n{num}"
         );
         // an invalid pattern is status 2, not a plain non-match
-        assert!(num.contains("store(2"), "bad-pattern status missing:\n{num}");
+        assert!(
+            num.contains("set(2") || num.contains("store(2"),
+            "bad-pattern status missing:\n{num}"
+        );
         // `shopt -s nocasematch` was tracked for `==` but never reached `=~`
         let ci = render("shopt -s nocasematch\nif [[ ABC =~ ^abc$ ]]; then echo yes; fi\n");
         assert!(ci.contains("\"i\""), "nocasematch flag not passed:\n{ci}");
@@ -29327,8 +30010,13 @@ echo \"n=$# 1=[$1]\"\n";
     fn a_continue_and_a_function_tail_keep_bashs_exit_status() {
         let cont = "for i in 1 2 3; do [ \"$i\" = \"2\" ] || continue; echo \"$i\"; done\n";
         let rs = render_rs(cont);
+        // the register is a `Cell` since v201, so the store reads `set(0)` —
+        // the ASSERTION is that the arm's own store is still there, before the
+        // jump, whatever the spelling
         let store_then_jump = rs.lines().zip(rs.lines().skip(1)).any(|(a, b)| {
-            a.trim() == "__SH_RC.store(0, Ordering::Relaxed);" && b.trim() == "continue;"
+            (a.trim() == "__SH_RC.set(0);"
+                || a.trim() == "__SH_RC.store(0, Ordering::Relaxed);")
+                && b.trim() == "continue;"
         });
         assert!(store_then_jump, "the jump's own status store must survive:\n{rs}");
         let bash = run_bash_full(cont);
@@ -29358,7 +30046,10 @@ echo \"n=$# 1=[$1]\"\n";
     fn a_program_that_reads_status_keeps_the_register_and_matches_bash() {
         let src = "false || true\nif true; then false; fi\necho \"rc=$?\"\nf() { return 3; }\nf\necho \"fn=$?\"\n";
         let rs = render_rs(src);
-        assert!(rs.contains("__SH_RC.load"), "a read must survive: {rs}");
+        assert!(
+            rs.contains("__SH_RC.get()") || rs.contains("__SH_RC.load"),
+            "a read must survive: {rs}"
+        );
         let bash = run_bash_full(src);
         let rust = compile_and_run_full("rc-read", &rs);
         assert_eq!(bash, rust);
@@ -33407,9 +34098,10 @@ rmdir \"$d2\"\n";
             1,
             "the child runner was emitted more than once:\n{out}"
         );
-        assert_eq!(
-            out.matches("__SH_STDIN_PATH.lock()").count(),
-            1,
+        // at most one copy — and NONE when nothing ever feeds stdin, which is
+        // the case here (the unwritten-cell pass folds it away)
+        assert!(
+            out.matches("__SH_STDIN_PATH.lock()").count() <= 1,
             "the stdin-slot plumbing was duplicated:\n{out}"
         );
         let (rs_out, rs_rc) = compile_and_run("shared_runner", &out);
@@ -34714,8 +35406,15 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         // write the register.
         let dyn_out = render("if [ \"$1\" = x ]; then echo yes; fi\necho \"rc=$?\"\n");
         assert!(dyn_out.contains("} else {"), "status arm dropped:\n{dyn_out}");
+        // …and that arm still records the status the read sees. The register is
+        // a `Cell` since v201, and since then a register whose every write is
+        // the literal 0 is folded away entirely: the `else` writes 0, the
+        // success path leaves the initial 0, so the `$?` read is the constant
+        // 0 either way and the assertion accepts the folded form too.
         assert!(
-            dyn_out.contains("__SH_RC.store(0, Ordering::Relaxed);"),
+            dyn_out.contains("__SH_RC.set(0);")
+                || dyn_out.contains("__SH_RC.store(0, Ordering::Relaxed);")
+                || dyn_out.contains(r#"println!("rc={}", 0)"#),
             "{dyn_out}"
         );
     }
