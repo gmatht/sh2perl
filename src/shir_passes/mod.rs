@@ -85,6 +85,14 @@ pub mod py_globals; // `globals()["x"] = v` in a generated helper -> `global x` 
 /// Consumed by the python renderer at both pattern sites (the anchored arrow
 /// matcher stays as the fallback).
 pub mod glob_match;
+/// W7 (M6a): a static argv plus one stdin payload is a process run, not
+/// shell text. The renderer prints `subprocess.run([...], input=…)`; this
+/// module decides whether the statement has that shape at all.
+pub mod run_spec;
+/// W7 (M6b): the six `test` file predicates python can spell natively
+/// (`-nt/-ot/-ef/-O/-G/-N`). The verdict lives here; the spelling is the
+/// renderer's, because bash's missing-file rules are not `stat`'s.
+pub mod fs_predicate;
 pub mod status_site;
 pub mod loop_opt; // LICM-lite (estree-20260813-182436/201235): hoist loop-invariant runs into loop prologues
 pub mod metric;

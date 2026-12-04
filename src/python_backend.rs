@@ -8307,6 +8307,28 @@ impl Render {
                 Some(format!("bool(re.search({}, str({va})))", Self::py_str(&pat)))
             }
             [a, op, b] => {
+                // `a -nt b` / `-ot` / `-ef`: a file predicate, not an
+                // operator. Bash treats a missing operand as false (not an
+                // error), so `stat` cannot be used bare — the spellings
+                // below guard existence first (M6b).
+                if let Some(pred) = crate::shir_passes::fs_predicate::parse(op) {
+                    use crate::shir_passes::fs_predicate::FsPredicate as P;
+                    let pa = self.test_value(a);
+                    let pb = self.test_value(b);
+                    return Some(match pred {
+                        P::Newer => format!(
+                            "(os.path.exists({pa}) and (not os.path.exists({pb}) or os.path.getmtime({pa}) > os.path.getmtime({pb})))"
+                        ),
+                        P::Older => format!(
+                            "(os.path.exists({pb}) and (not os.path.exists({pa}) or os.path.getmtime({pa}) < os.path.getmtime({pb})))"
+                        ),
+                        P::SameFile => format!(
+                            "(os.path.exists({pa}) and os.path.exists({pb}) and os.path.samefile({pa}, {pb}))"
+                        ),
+                        // two-operand flags are the only ones this arm sees
+                        P::OwnedByUid | P::OwnedByGid | P::ModifiedSinceRead => return None,
+                    });
+                }
                 let py_op = match op.as_str() {
                     "-gt" => ">",
                     "-lt" => "<",
@@ -8405,7 +8427,8 @@ impl Render {
                 if matches!(
                     flag.as_str(),
                     "-f" | "-d" | "-e" | "-s" | "-r" | "-w" | "-x" | "-L" | "-h" | "-t"
-                        | "-b" | "-c" | "-p" | "-S" | "-u" | "-g" | "-k"
+                        | "-b" | "-c" | "-p" | "-S" | "-u" | "-g" | "-k" | "-O" | "-G"
+                        | "-N"
                 ) =>
             {
                 let p = self.test_value(v);
@@ -8432,6 +8455,17 @@ impl Render {
                     "-u" => Some(Self::stat_bit_test(&p, "0o4000")),
                     "-g" => Some(Self::stat_bit_test(&p, "0o2000")),
                     "-k" => Some(Self::stat_bit_test(&p, "0o1000")),
+                    // owner / group / mtime newer than atime: a missing
+                    // file is false in bash, and `os.stat` would raise.
+                    "-O" => Some(format!(
+                        "(os.path.exists({p}) and os.stat({p}).st_uid == os.geteuid())"
+                    )),
+                    "-G" => Some(format!(
+                        "(os.path.exists({p}) and os.stat({p}).st_gid == os.getegid())"
+                    )),
+                    "-N" => Some(format!(
+                        "(os.path.exists({p}) and os.stat({p}).st_mtime > os.stat({p}).st_atime)"
+                    )),
                     _ => None,
                 }
             }
@@ -12447,6 +12481,42 @@ impl Render {
                     .iter()
                     .find(|r| r.fd == Some(0) && r.mode == "herestring");
                 if let Some(r) = herestr {
+                    // A literal argv needs no shell for a herestring: the
+                    // payload IS fd 0 (`__sh_here` = subprocess.run with
+                    // `input=`), and the command's own status survives — the
+                    // text path below printed the capture and lost `$?`.
+                    // `run_spec` refuses a builtin head and a dynamic word.
+                    if let Some(spec) =
+                        crate::shir_passes::run_spec::run_spec_parts(inner, redirects)
+                    {
+                        if let Some(crate::shir_passes::run_spec::StdinPayload::HereString(
+                            payload,
+                        )) = &spec.stdin
+                        {
+                            let data = self.expr(payload);
+                            self.need_here = true;
+                            let argv: Vec<String> =
+                                spec.argv.iter().map(|w| Self::py_str(w)).collect();
+                            let call = match &spec.stdout {
+                                Some(t) => {
+                                    let p = self.expr(&t.path);
+                                    let mode = if t.append { "\"a\"" } else { "\"w\"" };
+                                    format!(
+                                        "__sh_here([{}], (({}) + chr(10)), __out=open({p}, {mode}))",
+                                        argv.join(", "),
+                                        data
+                                    )
+                                }
+                                None => format!(
+                                    "__sh_here([{}], (({}) + chr(10)))",
+                                    argv.join(", "),
+                                    data
+                                ),
+                            };
+                            self.rc_effect(&call);
+                            return;
+                        }
+                    }
                     if let Some(inner_text) = self.body_shell_text(inner) {
                         let data = self.expr(&r.target);
                         self.need_subprocess = true;
@@ -15800,3 +15870,5 @@ mod tests {
 
 #[cfg(test)]
 mod w6_tests;
+#[cfg(test)]
+mod w7_tests;

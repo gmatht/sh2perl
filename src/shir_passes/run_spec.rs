@@ -1,0 +1,301 @@
+//! W7 — a static argv is a process run, not shell text (M6a).
+//!
+//! `cmd <<< value` is three facts: an argv, one stdin payload and (optionally)
+//! one stdout file. The python renderer used to spell that whole statement as
+//! shell text and hand it to `bash -c`, which is both unreadable and
+//! unnecessary: the frontend already carries the argv words and the redirect
+//! targets as IR. This module is the shared *decision* — does this statement
+//! have the shape of a plain run? — so the renderer only has to print it
+//! (`subprocess.run([...], input=...)` via `__sh_here`).
+//!
+//! Deliberately conservative, because a wrong acceptance changes behaviour:
+//!
+//! - exactly one `exec`/`builtin` call with a *literal* command word and a
+//!   literal argv (`Str` words only; a splice/expansion/glob keeps the shell
+//!   path, since bash would split/expand it);
+//! - the head must not be a bash builtin (`readarray`, `wait`, `unset` …):
+//!   a builtin is not a program and `subprocess` cannot exec it;
+//! - stdin: at most one fd-0 `herestring` (its payload may be any expression
+//!   — that is the data, not the argv);
+//! - stdout: at most one fd-1 `w`/`a` file target;
+//! - anything else (fd 2, a dup, a heredoc, `;`/`&&`/`|`, a pipeline stage
+//!   wrapper) is refused. The herd/dup/compound classes are W7's later
+//!   RunSpec-as-value work, not this cut.
+
+use crate::ir::{IrExpr, IrRedirect, IrStmt};
+use crate::transforms::type_query::is_bash_builtin;
+
+/// A statement that is a plain process run plus representable redirections.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunSpec {
+    /// The command and its words, already literal (`["tr", "a-z", "A-Z"]`).
+    pub argv: Vec<String>,
+    /// `<<< value` — the value plus one trailing newline is the child's stdin.
+    pub stdin: Option<StdinPayload>,
+    /// `> file` / `>> file`.
+    pub stdout: Option<StdoutTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StdinPayload {
+    HereString(IrExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StdoutTarget {
+    pub path: IrExpr,
+    pub append: bool,
+}
+
+/// The literal argv of an `exec`/`builtin` call, or `None` when any word
+/// needs shell expansion (a splice, an interpolation, a dynamic command word)
+/// or the head is a bash builtin.
+pub fn literal_argv(args: &[IrExpr]) -> Option<Vec<String>> {
+    let cmd = match args.first() {
+        Some(IrExpr::Str(c, _)) => c,
+        _ => return None,
+    };
+    if is_bash_builtin(cmd) {
+        return None;
+    }
+    let words = match args.get(1) {
+        Some(IrExpr::Array(items)) => items,
+        _ => return None,
+    };
+    let mut argv = Vec::with_capacity(words.len() + 1);
+    argv.push(cmd.clone());
+    for w in words {
+        match w {
+            IrExpr::Str(s, _) => argv.push(s.clone()),
+            _ => return None,
+        }
+    }
+    Some(argv)
+}
+
+/// The spec for a destructured `IrStmt::Redirect` (this is the form the
+/// renderer's herestring arm already has in hand).
+pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunSpec> {
+    // `( cmd ) <<< x`: a group/subshell around ONE simple command adds no
+    // semantics to a run with no side effects of its own (bash forks, but a
+    // single external command has nothing whose state the fork protects), so
+    // unwrap it. A group with two statements is refused by the recursion.
+    if let [IrStmt::Expr(IrExpr::Call { func, args })] = inner {
+        if func == "subshell" || func == "group" {
+            if let Some(IrExpr::Arrow(body)) = args.first() {
+                return run_spec_parts(body, redirects);
+            }
+            return None;
+        }
+    }
+    let [IrStmt::Expr(IrExpr::Call { func, args })] = inner else {
+        return None;
+    };
+    if func != "exec" && func != "builtin" {
+        return None;
+    }
+    let argv = literal_argv(args)?;
+    let mut stdin = None;
+    let mut stdout = None;
+    for r in redirects {
+        let fd = r.fd.unwrap_or(1);
+        match (fd, r.mode.as_str()) {
+            (0, "herestring") if stdin.is_none() => {
+                stdin = Some(StdinPayload::HereString(r.target.clone()));
+            }
+            (1, "w") | (1, "a") if stdout.is_none() => {
+                // `2>&1` / `>&3` is a DESCRIPTOR DUP spelled as a target
+                // (`&2`); `open("&2", "w")` would create a file, so it is
+                // not a file target at all.
+                if matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) {
+                    return None;
+                }
+                stdout = Some(StdoutTarget {
+                    path: r.target.clone(),
+                    append: r.mode == "a",
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(RunSpec {
+        argv,
+        stdin,
+        stdout,
+    })
+}
+
+/// The spec for a whole statement list: a bare call, or one `Redirect` around
+/// it. Anything with more than one statement (a `;`/`&&` compound) is refused.
+pub fn run_spec(stmts: &[IrStmt]) -> Option<RunSpec> {
+    match stmts {
+        [IrStmt::Expr(IrExpr::Call { .. })] => run_spec_parts(stmts, &[]),
+        [IrStmt::Redirect { inner, redirects }] => run_spec_parts(inner, redirects),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::StrStyle;
+
+    fn s(x: &str) -> IrExpr {
+        IrExpr::Str(x.to_string(), StrStyle::SingleQuoted)
+    }
+    fn call(words: &[&str]) -> IrExpr {
+        IrExpr::Call {
+            func: "exec".to_string(),
+            args: vec![
+                s(words[0]),
+                IrExpr::Array(words[1..].iter().map(|w| s(w)).collect()),
+            ],
+        }
+    }
+    fn here(data: IrExpr) -> IrRedirect {
+        IrRedirect {
+            fd: Some(0),
+            mode: "herestring".to_string(),
+            target: data,
+            interpolate: true,
+        }
+    }
+    fn out(target: &str, mode: &str) -> IrRedirect {
+        IrRedirect {
+            fd: Some(1),
+            mode: mode.to_string(),
+            target: s(target),
+            interpolate: true,
+        }
+    }
+
+    #[test]
+    fn herestring_into_an_external_is_a_run() {
+        let inner = vec![IrStmt::Expr(call(&["tr", "a-z", "A-Z"]))];
+        let got = run_spec(&[IrStmt::Redirect {
+            inner,
+            redirects: vec![here(IrExpr::Int(7))],
+        }])
+        .expect("a herestring into a literal argv is a spec");
+        assert_eq!(got.argv, ["tr", "a-z", "A-Z"]);
+        assert_eq!(got.stdin, Some(StdinPayload::HereString(IrExpr::Int(7))));
+        assert!(got.stdout.is_none());
+    }
+
+    #[test]
+    fn stdout_target_carries_its_mode() {
+        let inner = vec![IrStmt::Expr(call(&["grep", "-m", "1"]))];
+        let got = run_spec(&[IrStmt::Redirect {
+            inner,
+            redirects: vec![here(s("x")), out("/dev/null", "w")],
+        }])
+        .expect("herestring + a stdout file");
+        assert_eq!(
+            got.stdout,
+            Some(StdoutTarget {
+                path: s("/dev/null"),
+                append: false
+            })
+        );
+        let got = run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["cat"]))],
+            redirects: vec![here(s("x")), out("log", "a")],
+        }])
+        .expect("append");
+        assert_eq!(got.stdout.expect("target").append, true);
+    }
+
+    #[test]
+    fn a_bash_builtin_head_is_refused() {
+        // `readarray` is not a program: `subprocess.run(["readarray"])` is
+        // ENOENT, so this must keep the shell path.
+        let inner = vec![IrStmt::Expr(call(&["readarray", "-t", "files"]))];
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner,
+            redirects: vec![here(s("a"))],
+        }])
+        .is_none());
+    }
+
+    #[test]
+    fn a_dynamic_argv_word_is_refused() {
+        let dyn_word = IrExpr::Call {
+            func: "param".to_string(),
+            args: vec![s(""), s("x")],
+        };
+        let inner = vec![IrStmt::Expr(IrExpr::Call {
+            func: "builtin".to_string(),
+            args: vec![s("grep"), IrExpr::Array(vec![s("-q"), dyn_word])],
+        })];
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner,
+            redirects: vec![here(s("a"))],
+        }])
+        .is_none());
+    }
+
+    #[test]
+    fn stderr_and_dup_redirects_are_refused() {
+        let mk = |fd: i32, mode: &str, target: &str| IrRedirect {
+            fd: Some(fd),
+            mode: mode.to_string(),
+            target: s(target),
+            interpolate: true,
+        };
+        let inner = vec![IrStmt::Expr(call(&["grep", "x"]))];
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner: inner.clone(),
+            redirects: vec![here(s("a")), mk(2, "w", "/dev/null")],
+        }])
+        .is_none());
+        // `2>&1` — a descriptor dup, not a file
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner,
+            redirects: vec![here(s("a")), mk(1, "w", "&2")],
+        }])
+        .is_none());
+    }
+
+    #[test]
+    fn a_compound_or_search_below_top_level_is_refused() {
+        // `cmd; cmd` and `cmd && cmd` arrive as two statements / a wrapper.
+        let two = [
+            IrStmt::Expr(call(&["tr", "a", "b"])),
+            IrStmt::Expr(call(&["cat"])),
+        ];
+        assert!(run_spec(&two).is_none());
+        let wrapped = [IrStmt::Expr(IrExpr::Call {
+            func: "and".to_string(),
+            args: vec![
+                IrExpr::Arrow(vec![IrStmt::Expr(call(&["tr", "a", "b"]))]),
+                s("x"),
+            ],
+        })];
+        assert!(run_spec(&wrapped).is_none());
+    }
+
+    #[test]
+    fn a_group_around_one_command_is_unwrapped() {
+        // `( grep -c '.*' ) <<<'test'` — the frontend spells the parens as a
+        // `subshell(Arrow[body])` Call; one command inside is still one run.
+        let inner = vec![IrStmt::Expr(IrExpr::Call {
+            func: "subshell".to_string(),
+            args: vec![IrExpr::Arrow(vec![IrStmt::Expr(call(&[
+                "grep", "-c", ".*",
+            ]))])],
+        })];
+        let got = run_spec(&[IrStmt::Redirect {
+            inner,
+            redirects: vec![here(s("test"))],
+        }])
+        .expect("a one-command group is unwrapped");
+        assert_eq!(got.argv, ["grep", "-c", ".*"]);
+    }
+
+    #[test]
+    fn a_bare_literal_command_is_a_run_without_stdin() {
+        let got = run_spec(&[IrStmt::Expr(call(&["cat"]))]).expect("plain run");
+        assert_eq!(got.argv, ["cat"]);
+        assert!(got.stdin.is_none() && got.stdout.is_none());
+    }
+}
