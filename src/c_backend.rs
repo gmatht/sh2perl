@@ -26364,7 +26364,7 @@ fn param_copy_alias(
     /// the lift exists to prevent.
     fn fb_gpu_split(&mut self, fb: &str) -> String {
         let head = fb.split('(').next().unwrap_or(fb);
-        if head != "fb_blocks" && head != "fb_tris" || !fb.ends_with(')') {
+        if head != "fb_blocks" && head != "fb_tris" && head != "fb_overlay" && head != "fb_overlay_flash" || !fb.ends_with(')') {
             return fb.to_string();
         }
         let args = &fb[head.len()..];
@@ -26377,6 +26377,16 @@ fn param_copy_alias(
             // only when the GPU path declines.
             return format!(
                 "((_sh_gpu_tris({inner})) ? (void)0 : (void)(fb_tris({inner})))"
+            );
+        }
+        if head == "fb_overlay" {
+            return format!(
+                "((_sh_gpu_overlay({inner})) ? (void)0 : (void)(fb_overlay({inner})))"
+            );
+        }
+        if head == "fb_overlay_flash" {
+            return format!(
+                "((_sh_gpu_overlay_flash({inner})) ? (void)0 : (void)(fb_overlay_flash({inner})))"
             );
         }
         format!("((_sh_gpu_blocks({inner})) ? (void)0 : (void)(fb_blocks({inner})))")
@@ -26395,10 +26405,11 @@ fn param_copy_alias(
             self.need_fb_gpu = true;
             return format!("(_sh_gpu_flush(), {ok})");
         }
-        // Only split the GPU-owned primitives: `fb_blocks` and `fb_tris`.
+        // Only split the GPU-owned primitives: `fb_blocks`, `fb_tris`,
+        // `fb_overlay` and `fb_overlay_flash`.
         // Other device primitives (fb_world, fb_span, ...) run on the CPU
         // and do not own a GPU frame, so no flush is owed before them.
-        if head == "fb_blocks" || head == "fb_tris" {
+        if head == "fb_blocks" || head == "fb_tris" || head == "fb_overlay" || head == "fb_overlay_flash" {
             self.need_fb_gpu = true;
         }
         ok

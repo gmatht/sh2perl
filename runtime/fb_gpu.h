@@ -163,11 +163,25 @@ int _sh_gpu_flush(void);
 int _sh_gpu_flush_submit(void);
 int _sh_gpu_flush_collect(void);
 int fb_gpu_frame_pending(void);
+/* The CPU firewall for the HUD overlay primitives. The emitter renders
+ *   ((_sh_gpu_overlay(payload)) ? (void)0 : (void)(fb_overlay(payload)))
+ *   ((_sh_gpu_overlay_flash(payload)) ? (void)0 : (void)(fb_overlay_flash(payload)))
+ * so the CPU overlay ALWAYS runs exactly when the GPU path declines the
+ * site. The overlay mini-language (R/E/I/T records) is owned by fbdev.c's
+ * ov_apply and composites at fb_present; there is no GPU overlay draw path
+ * in this runtime, so these always decline and the CPU layer wins — the
+ * HUD is byte-identical to a CPU-only run, and the frame still exists.
+ * Stays on the blocking-CPU path on purpose: a GPU overlay would require
+ * a new dispatch the device does not have, and the HUD is small relative
+ * to the world draw, so the correct move is to keep it on the CPU layer. */
+int _sh_gpu_overlay(const char *payload);
+int _sh_gpu_overlay_flash(const char *payload);
 /* Frames the device has LANDED (read-back pixels presented), cumulative.
  * One more after a collect means the GPU really resolved that frame; an
  * unchanged count means the CPU frame was kept (refusal or parity
  * mismatch). fbdev.c `fb_surface_claim` uses the delta. */
 int fb_gpu_landed_frames(void);
+
 /* fbdev.c: a device frame landed on the surface (satisfies its clear) */
 void fb_world_landed(void);
 

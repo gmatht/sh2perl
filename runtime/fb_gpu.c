@@ -1537,3 +1537,24 @@ int _sh_gpu_tris(const char *payload) {
     C_refusals++;
     return 0;
 }
+
+/* The CPU firewall for the HUD overlay primitives (fb_overlay /
+ * fb_overlay_flash). The emitted split is
+ *   ((_sh_gpu_overlay(payload)) ? (void)0 : (void)(fb_overlay(payload)))
+ *   ((_sh_gpu_overlay_flash(payload)) ? (void)0 : (void)(fb_overlay_flash(payload)))
+ * so the CPU overlay ALWAYS runs when this declines. There is no GPU
+ * overlay draw path in this runtime (the overlay mini-language is owned by
+ * fbdev.c ov_apply and composites at fb_present), so these always decline:
+ * the HUD is byte-identical to a CPU-only run and the frame still exists.
+ * Stays on the CPU path on purpose — a GPU overlay would need a dispatch
+ * the device does not have, and the HUD is small relative to the world draw.
+ */
+int _sh_gpu_overlay(const char *payload) {
+    C_refusals++;
+    return 0;
+}
+int _sh_gpu_overlay_flash(const char *payload) {
+    C_refusals++;
+    return 0;
+}
+
