@@ -3167,8 +3167,15 @@ impl Render {
                 // text is rewritten to `__sh_len_<name>` before parsing
                 // (see expand_arith_plen); the length is a plain int.
                 if let Some(rest) = name.strip_prefix("__sh_len_") {
-                    let t = self.py_ident(rest);
-                    return format!("len({t})");
+                    // `${#a[@]}` / `${#a}` of a name the program never writes
+                    // is 0 in bash, not a NameError. A written (or typed)
+                    // binding has a native python object, so keep `len(a)`;
+                    // an unwritten array folds to its empty store, exactly
+                    // like the sibling `${a[i]}` read above.
+                    if self.written.contains(rest) || self.var_types.contains_key(rest) {
+                        return format!("len({})", self.py_ident(rest));
+                    }
+                    return format!("len(globals().get({}, []))", Self::py_str(rest));
                 }
                 // `$N` rewritten by expand_arith_plen (see rewrite_pos)
                 if let Some(rest) = name.strip_prefix("__sh_pnum") {
@@ -9014,6 +9021,18 @@ impl Render {
         // `__sh_exec(["let", …])` — arithmetic-equality.sh).
         if Self::is_plain_name(name) {
             self.need_atoi = true;
+            // A name the program never writes has NO python binding; read
+            // the environment fold like the Arith walker does, instead of
+            // emitting a bare name that NameErrors on that branch (the
+            // `[[ $x =~ … && (( n > 0 )) ]]` / `[ -n "$l" ] && (( n < m ))`
+            // arms the static gate baselined).
+            if !self.written.contains(name) && !self.store_written.contains(name) {
+                return Some(format!(
+                    "__sh_atoi(os.environ.get({}, {}))",
+                    Self::py_str(name),
+                    Self::py_str("")
+                ));
+            }
             return Some(format!("__sh_atoi({})", self.py_ident(name)));
         }
         None
@@ -15062,6 +15081,38 @@ mod tests {
         // literal is already numeric and the coercion is not doubled.
         assert_eq!(r.arith(&ast), "(__sh_atoi(__sh_elem(a, 1)) + 1)");
         assert!(r.need_elem, "the `__sh_elem` helper must be emitted");
+    }
+
+    /// `${#a[@]}` of a never-written array inside arithmetic is 0 in bash,
+    /// not a NameError: the shared `expand_arith_plen` rewrite feeds the same
+    /// Arith walker, whose binding test must fold to the empty store.
+    #[test]
+    fn arith_len_of_never_written_array_folds_to_globals() {
+        let mut r = Render::default();
+        let text = Render::expand_arith_plen("i < ${#array[@]}");
+        let ast = crate::shir::parse_arith(&text).expect("parses");
+        let out = r.arith(&ast);
+        assert!(
+            out.contains("len(globals().get(\"array\", []))"),
+            "{out}"
+        );
+        // once the program ASSIGNS the array, the native binding is right
+        r.written.insert("array".to_string());
+        let bound = r.arith(&ast);
+        assert!(bound.contains("len(array)"), "{bound}");
+    }
+
+    /// The `let`-condition operand path (`(( … ))` inside `[[ … ]]` or a
+    /// `&&` chain) uses its own reader: a never-written name must fold to
+    /// the environment read, not a bare name that NameErrors on that branch.
+    #[test]
+    fn let_operand_never_written_reads_environment() {
+        let mut r = Render::default();
+        let cond = r.render_let_cond("var > 0").expect("cond");
+        assert_eq!(cond, "(__sh_atoi(os.environ.get(\"var\", \"\")) > 0)");
+        assert!(r.need_atoi, "the fold needs the coercion helper");
+        r.written.insert("var".to_string());
+        assert_eq!(r.render_let_cond("var > 0").expect("cond"), "(__sh_atoi(var) > 0)");
     }
 
     /// A nested `$(( … ))` is ARITHMETIC: it is spliced inline as a
