@@ -214,24 +214,71 @@ fn a_text_seam_keeps_the_environment() {
     );
 }
 
-/// The six file predicates have native spellings, and bash's missing-file
-/// rule (`a -nt b` is true when a exists and b does not) is preserved.
+/// Render `src` without running it (spelling assertions only).
+fn render(src: &str) -> String {
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    shir_to_python(&crate::shir::ast_to_ir(&cmds))
+}
+
+/// Each of the six predicates has its own spelling: the binary three take two
+/// operands and the unary three one, every one guards existence first (bash's
+/// missing-file rule — a bare `stat`/`getmtime` would raise where bash says
+/// false), and none of them leaves a bracket test for bash to read.
+#[test]
+fn file_predicates_spell_all_six_flags() {
+    let py = render("[ a -nt b ]\n[ a -ot b ]\n[ a -ef b ]\n[ -O a ]\n[ -G a ]\n[ -N a ]\n");
+    for want in [
+        "(os.path.exists(\"a\") and (not os.path.exists(\"b\") or os.path.getmtime(\"a\") > os.path.getmtime(\"b\")))",
+        "(os.path.exists(\"b\") and (not os.path.exists(\"a\") or os.path.getmtime(\"a\") < os.path.getmtime(\"b\")))",
+        "(os.path.exists(\"a\") and os.path.exists(\"b\") and os.path.samefile(\"a\", \"b\"))",
+        "(os.path.exists(\"a\") and os.stat(\"a\").st_uid == os.geteuid())",
+        "(os.path.exists(\"a\") and os.stat(\"a\").st_gid == os.getegid())",
+        "(os.path.exists(\"a\") and os.stat(\"a\").st_mtime > os.stat(\"a\").st_atime)",
+    ] {
+        assert!(py.contains(want), "missing spelling {want}:\n{py}");
+    }
+    for bad in ["__sh_bash(", "[ a -nt b ]", "[ -O a ]", "[ -N a ]"] {
+        assert!(!py.contains(bad), "the bracket test survived ({bad}):\n{py}");
+    }
+    // a bare comparison against a missing file is bash's `false`, not an
+    // exception: every `getmtime`/`stat` read sits behind an existence guard
+    for line in py.lines().filter(|l| l.contains("os.path.getmtime(")) {
+        assert!(line.contains("os.path.exists("), "unguarded getmtime: {line}");
+    }
+    for line in py.lines().filter(|l| l.contains("os.stat(")) {
+        assert!(line.contains("os.path.exists("), "unguarded stat: {line}");
+    }
+}
+
+/// The same six against bash on a real tree: old/new/missing operands, a
+/// symlink (bash's `-ef`/`-nt` follow it, and so must `samefile`/`getmtime`),
+/// and a missing file on either side.
 #[test]
 fn file_predicates_are_native_and_follow_bash() {
     let src = r#"d=$(mktemp -d)
 echo a > "$d/a"
 sleep 0.01
 echo b > "$d/b"
+ln -s "$d/a" "$d/link"
 [ "$d/a" -nt "$d/b" ] && echo "a newer" || echo "a not newer"
 [ "$d/b" -nt "$d/a" ] && echo "b newer" || echo "b not newer"
 [ "$d/a" -ot "$d/b" ] && echo "a older" || echo "a not older"
+[ "$d/a" -ot "$d/b" ] || [ "$d/b" -ot "$d/a" ]
 [ "$d/a" -ef "$d/a" ] && echo "same" || echo "different"
 [ "$d/a" -ef "$d/b" ] && echo "same" || echo "different"
+[ "$d/link" -ef "$d/a" ] && echo "link same" || echo "link different"
+[ "$d/link" -nt "$d/b" ] && echo "link newer" || echo "link not newer"
+[ "$d/link" -ot "$d/b" ] && echo "link older" || echo "link not older"
+[ "$d/missing" -ef "$d/missing2" ] && echo "same missing" || echo "different missing"
 [ "$d/missing" -nt "$d/a" ] && echo "missing newer" || echo "missing not newer"
 [ "$d/a" -nt "$d/missing" ] && echo "a newer than missing" || echo "a not newer than missing"
 [ "$d/missing" -ot "$d/a" ] && echo "missing older" || echo "missing not older"
 [ "$d/a" -ot "$d/missing" ] && echo "a older than missing" || echo "a not older than missing"
 [ -O "$d/a" ] && echo "owned" || echo "not owned"
+[ -G "$d/a" ] && echo "group" || echo "not group"
+[ -O "$d/missing" ] && echo "missing owned" || echo "missing not owned"
+[ -G "$d/missing" ] && echo "missing group" || echo "missing not group"
 [ -N "$d/a" ] && echo "modified" || echo "not modified"
 rm -rf "$d"
 "#;
@@ -240,6 +287,7 @@ rm -rf "$d"
         "os.path.getmtime(",
         "os.path.samefile(",
         "os.geteuid()",
+        "os.getegid()",
         "st_mtime > os.stat(",
     ] {
         assert!(py.contains(needle), "expected {needle}:\n{py}");
@@ -249,7 +297,7 @@ rm -rf "$d"
         "no shell round trip for a file test:\n{py}"
     );
     assert!(
-        !py.contains("[ -O") && !py.contains("[ a -nt b ]"),
+        !py.contains("[ -O") && !py.contains("[ -G") && !py.contains("[ -N"),
         "the bracket text is not emitted:\n{py}"
     );
 }
