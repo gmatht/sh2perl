@@ -817,6 +817,57 @@ fn fold_stmt(
     }
 }
 
+/// Whether `text` reads `$name` as a BARE reference — the trigger this fold
+/// has always used. A `${name}` on its own does not trigger it: an
+/// interpolated heredoc body's `"${V} m ${W} t"` is left for the backend's
+/// own brace rewriting (fish must turn it into `$V`; folding it to the
+/// literal would answer the same, but the rewrite is what the backends
+/// exercise), and a `"${V}"` heredoc still folds once a bare read makes the
+/// arm fire, exactly as before.
+fn has_bare_var_ref(text: &str, name: &str) -> bool {
+    find_bare_ref(text, &format!("${name}")).is_some()
+}
+
+/// Replace the `$name` / `${name}` reads in `text` with `esc`.
+///
+/// The bare form must not match a longer name. `TREASURE=7` and
+/// `TREASURE_TOTAL=10` are both foldable, and a textual
+/// `replace("$TREASURE", "7")` rewrote the guard
+/// `[ "$pt_t" -lt "$TREASURE_TOTAL" ]` into `"$pt_t" -lt "7_TOTAL"`,
+/// which the C emitter read as `atoll("7_TOTAL")` — 7 — so the level
+/// placed 7 of its 10 treasures. Which way that went depended on the
+/// `HashSet` iteration order, i.e. on the process.
+fn subst_var_refs(text: &str, name: &str, esc: &str) -> String {
+    let mut out = text.replace(&format!("${{{name}}}"), esc);
+    let needle = format!("${name}");
+    let mut from = 0;
+    while let Some(at) = find_bare_ref(&out[from..], &needle) {
+        let at = from + at;
+        out.replace_range(at..at + needle.len(), esc);
+        from = at + esc.len();
+    }
+    out
+}
+
+/// The offset of the first `needle` (`$name`) in `text` that is not
+/// followed by another name character, i.e. is not the prefix of a
+/// longer identifier.
+fn find_bare_ref(text: &str, needle: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(needle) {
+        let end = from + rel + needle.len();
+        let longer = text[end..]
+            .chars()
+            .next()
+            .map_or(false, |c| c.is_ascii_alphanumeric() || c == '_');
+        if !longer {
+            return Some(from + rel);
+        }
+        from = end;
+    }
+    None
+}
+
 fn fold_expr(
     e: &mut IrExpr,
     defs: &HashMap<String, Def>,
@@ -860,7 +911,7 @@ fn fold_expr(
             if !matches!(
                 style,
                 crate::ir::StrStyle::SingleQuoted | crate::ir::StrStyle::Raw
-            ) && foldable.iter().any(|n| t.contains(&format!("${n}")))
+            ) && foldable.iter().any(|n| has_bare_var_ref(t, n))
         => {
             let mut text = t.clone();
             for n in foldable.iter() {
@@ -872,8 +923,7 @@ fn fold_expr(
                         _ => continue,
                     };
                     let esc = lit.replace('\\', "\\\\").replace('"', "\\\"");
-                    text = text.replace(&format!("${{{n}}}"), &esc);
-                    text = text.replace(&format!("${n}"), &esc);
+                    text = subst_var_refs(&text, n, &esc);
                 }
             }
             if text != *t {
@@ -1358,6 +1408,43 @@ mod tests {
         let mut stmts = vec![assign("x", int_lit(5)), expr_stmt(getvar("x"))];
         assert!(transform(&mut stmts));
         assert_eq!(stmts[1], expr_stmt(int_lit(5)));
+    }
+
+    /// `TREASURE=7` next to `TREASURE_TOTAL=10`: a guard reading the LONGER
+    /// name folds to 10 and never to `7_TOTAL`. The bare `$TREASURE`
+    /// replace took the prefix whenever the `HashSet` came out with the
+    /// shorter name first, so the same source placed 10 treasures in one
+    /// build and 7 in the next.
+    #[test]
+    fn prefix_name_does_not_eat_longer_read() {
+        let mut stmts = vec![
+            assign("TREASURE", int_lit(7)),
+            assign("TREASURE_TOTAL", int_lit(10)),
+            expr_stmt(IrExpr::Call {
+                func: "test".to_string(),
+                args: vec![str_lit("\"$pt_t\" -lt \"$TREASURE_TOTAL\"")],
+            }),
+        ];
+        assert!(transform(&mut stmts));
+        assert_eq!(
+            stmts[2],
+            expr_stmt(IrExpr::Call {
+                func: "test".to_string(),
+                args: vec![str_lit("\"$pt_t\" -lt \"10\"")],
+            })
+        );
+    }
+
+    /// `${V}` alone is NOT what makes the arm fire — an interpolated heredoc
+    /// body keeps its braces for the backend (the fish brace rewrite).
+    #[test]
+    fn braced_read_alone_does_not_trigger_the_fold() {
+        let mut stmts = vec![
+            assign("V", str_lit("a")),
+            expr_stmt(str_lit("${V} m t")),
+        ];
+        assert!(!transform(&mut stmts));
+        assert_eq!(stmts[1], expr_stmt(str_lit("${V} m t")));
     }
 
     /// `echo $x; x=5` — the read BEFORE the def must NOT fold (it sees
