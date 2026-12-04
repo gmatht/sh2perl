@@ -20840,12 +20840,8 @@ impl<'a, 'r> TestParser<'a, 'r> {
                 };
                 format!("__sh_access(&{operand}, {want})")
             }
-            "-s" => format!(
-                "std::fs::metadata(&{operand}).is_ok_and(|__sh_mapped| __sh_mapped.len() > 0)"
-            ),
-            "-L" | "-h" => format!(
-                "std::fs::symlink_metadata(&{operand}).is_ok_and(|__sh_mapped| __sh_mapped.file_type().is_symlink())"
-            ),
+            "-s" => format!("std::fs::metadata(&{operand}).is_ok_and(|m| m.len() > 0)"),
+            "-L" | "-h" => format!("std::fs::symlink_metadata(&{operand}).is_ok_and(|m| m.file_type().is_symlink())"),
             "-p" | "-S" | "-b" | "-c" | "-u" | "-g" | "-k" => {
                 let bits = match op {
                     "-p" => "0o010000",
@@ -20857,7 +20853,7 @@ impl<'a, 'r> TestParser<'a, 'r> {
                     _ => "0o001000",
                 };
                 format!(
-                    "std::fs::metadata(&{operand}).is_ok_and(|__sh_mapped| {{ use std::os::unix::fs::MetadataExt; (__sh_mapped.mode() & {bits}) == {bits} }})"
+                    "std::fs::metadata(&{operand}).is_ok_and(|m| {{ use std::os::unix::fs::MetadataExt; (m.mode() & {bits}) == {bits} }})"
                 )
             }
             "-O" => {
