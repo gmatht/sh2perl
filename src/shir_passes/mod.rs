@@ -99,6 +99,10 @@ pub mod fs_predicate;
 /// dynamically (`${!…}`) and hands nothing over the env-only channels
 /// (`___tN`/`__ps_tmpN`, arrays, `$$`) answers no.
 pub mod child_env;
+/// W7: is this expansion one bash refuses to evaluate at all ("bad
+/// substitution": no stdout, status 1, script continues)? The verdict is
+/// shared; each renderer decides how its own spelling reports it.
+pub mod bad_substitution;
 pub mod status_site;
 pub mod loop_opt; // LICM-lite (estree-20260813-182436/201235): hoist loop-invariant runs into loop prologues
 pub mod metric;

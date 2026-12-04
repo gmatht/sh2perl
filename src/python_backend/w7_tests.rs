@@ -221,6 +221,30 @@ fn render(src: &str) -> String {
     shir_to_python(&crate::shir::ast_to_ir(&cmds))
 }
 
+/// `${!p*[@]:0:3}` — a `!`-prefixed name listing cannot be sliced, so bash
+/// reports "bad substitution", prints nothing for that command, continues
+/// with status 1, and a `$?` read sees 1.
+#[test]
+fn a_sliced_name_listing_is_a_bad_substitution() {
+    let py = render_and_compare(
+        "badsub",
+        "echo one\necho \"${!p*[@]:0:3}\"\necho \"rc=$?\"\necho two\n",
+    );
+    assert!(
+        !py.contains("sh2_getVar(\"!"),
+        "a `!` name must not be read as a variable:\n{py}"
+    );
+    assert!(py.contains("__sh_rc = 1"), "its status is 1:\n{py}");
+}
+
+/// A program that ENDS on a bad substitution exits 1 (bash's status is its
+/// last command's) — the tail cannot assume the `echo` succeeded.
+#[test]
+fn a_program_ending_on_a_bad_substitution_exits_one() {
+    let py = render_and_compare("badsub_tail", "echo one\necho \"${!p*[@]:0:3}\"\n");
+    assert!(py.contains("sys.exit("), "the exit carries the register:\n{py}");
+}
+
 /// Each of the six predicates has its own spelling: the binary three take two
 /// operands and the unary three one, every one guards existence first (bash's
 /// missing-file rule — a bare `stat`/`getmtime` would raise where bash says

@@ -5304,6 +5304,19 @@ impl Render {
                                     return format!("\" \".join(__sh_keys({src}))");
                                 }
                             }
+                            // `${!p*[@]:0:3}` / `${!p*:0:2}` / `${!ref:0:2}`
+                            // — a `!`-prefixed expansion that the branches
+                            // above did not claim is a variable-NAME listing
+                            // (or an indirect read), and bash cannot slice
+                            // either: "bad substitution", nothing printed,
+                            // status 1, the script continues. Falling through
+                            // to `getVar("!p*")` printed an empty line bash
+                            // never reached (063_04, 063_hard_to_parse).
+                            if crate::shir_passes::bad_substitution::slice_is_refused(name)
+                            {
+                                self.badsub_hit = true;
+                                return Self::py_str("");
+                            }
                             let v = self.call("getVar", &[IrExpr::Str(name.to_string(), crate::ir::StrStyle::DoubleQuoted)]);
                             let o = self.expr_as_num(&args[2]);
                             // An EMPTY length means "to the end of the
@@ -13162,10 +13175,28 @@ impl Render {
             if self.badsub_hit {
                 // a bad substitution skips the WHOLE command: bash printed
                 // no third line for 063_04's `echo "${!prefix*[@]:0:3}"`
-                // but kept going in 063_hard_to_parse.
+                // but kept going in 063_hard_to_parse. Its status is 1, so it
+                // rides the same store/defer path as a false test — which is
+                // also what makes a program ENDING on one exit 1 (bash's
+                // status is the last command's; the tail `sys.exit(…)` is
+                // fed by `pending_status`).
                 self.badsub_hit = false;
                 self.out.truncate(before);
-                self.emit("__sh_rc = 1");
+                // The skipped command's status is 1. Store it when anyone can
+                // observe it: a `$?` read, or the program tail — bash's exit
+                // status is its LAST command's, so a program ending on a bad
+                // substitution must leave 1 behind (063_04 exited 0 before,
+                // because the body still claimed "provably successful").
+                if self.rc_live() || idx + 1 == prog.stmts.len() {
+                    self.emit("__sh_rc = 1");
+                }
+                self.rc_zero = false;
+                // `status_reads` proved the tail "provably successful" from
+                // the IR (an `echo`), but this command has no status of 0: the
+                // program is not lazy, so the store above must survive
+                // `strip_dead_stores` and the tail must exit with the real
+                // register (`sys.exit(__sh_rc)`), not fall through to 0.
+                self.lazy_rc = false;
                 continue;
             }
             // Source-line comments are a debugging aid, not idiom: they put
