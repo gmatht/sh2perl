@@ -107,6 +107,62 @@ fn herestring_with_a_stdout_target_keeps_one_run() {
     );
 }
 
+/// `x=$(basename /usr/local/bin)` — a capture whose shell text is ONE static
+/// command is that command's argv, not a transcribed line for `bash -c`.
+#[test]
+fn a_static_capture_runs_without_a_shell() {
+    let py = render_and_compare(
+        "cap",
+        "x=$(basename /usr/local/bin)\ny=$(dirname a/b/c)\necho \"$x|$y\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"basename\", \"/usr/local/bin\"], "),
+        "the capture is a literal argv:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static capture:\n{py}"
+    );
+}
+
+/// `$(tr … <<< value)` — the herestring payload is the captured argv's
+/// stdin (`input=`), so the pipe needs no shell to spell it.
+#[test]
+fn a_herestring_capture_feeds_its_payload() {
+    let py = render_and_compare("caphere", "u=$(tr a-z A-Z <<< \"abc\")\necho \"u=$u\"\n");
+    assert!(
+        py.contains("__sh_cap([\"tr\", \"a-z\", \"A-Z\"], "),
+        "literal argv:\n{py}"
+    );
+    assert!(
+        py.contains("+ chr(10))")
+            || py.contains(", chr(10))")
+            || py.contains("\\n))\n"),
+        "the payload is the capture's stdin:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a herestring capture:\n{py}"
+    );
+}
+
+/// A FAILING static capture still reports the command's status through `$?`.
+#[test]
+fn a_capture_keeps_its_command_status() {
+    let py = render_and_compare(
+        "caprc",
+        "x=$(nonexistent-prog-sh2w7)\necho \"rc=$?\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"nonexistent-prog-sh2w7\"], "),
+        "literal argv capture:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static capture:\n{py}"
+    );
+}
+
 /// The six file predicates have native spellings, and bash's missing-file
 /// rule (`a -nt b` is true when a exists and b does not) is preserved.
 #[test]

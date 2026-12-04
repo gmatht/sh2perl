@@ -47,6 +47,15 @@ pub struct StdoutTarget {
     pub append: bool,
 }
 
+/// Is this `Str` a word the shell itself would still rewrite? A glob is
+/// spelled `\x01SH2GLOB\x01*.txt` (the arm that re-globs it is the CHILD
+/// bash), and a leading `~` is tilde expansion; neither is an argv word, so
+/// passing either to `subprocess` runs a literal `\x01SH2GLOB\x01…`/`~…`
+/// path that no file has.
+fn is_rewritten_word(s: &str) -> bool {
+    s.contains("\u{1}SH2GLOB\u{1}") || s.starts_with('~')
+}
+
 /// The literal argv of an `exec`/`builtin` call, or `None` when any word
 /// needs shell expansion (a splice, an interpolation, a dynamic command word)
 /// or the head is a bash builtin.
@@ -55,7 +64,7 @@ pub fn literal_argv(args: &[IrExpr]) -> Option<Vec<String>> {
         Some(IrExpr::Str(c, _)) => c,
         _ => return None,
     };
-    if is_bash_builtin(cmd) {
+    if is_bash_builtin(cmd) || is_rewritten_word(cmd) {
         return None;
     }
     let words = match args.get(1) {
@@ -66,7 +75,7 @@ pub fn literal_argv(args: &[IrExpr]) -> Option<Vec<String>> {
     argv.push(cmd.clone());
     for w in words {
         match w {
-            IrExpr::Str(s, _) => argv.push(s.clone()),
+            IrExpr::Str(s, _) if !is_rewritten_word(s) => argv.push(s.clone()),
             _ => return None,
         }
     }
@@ -76,6 +85,18 @@ pub fn literal_argv(args: &[IrExpr]) -> Option<Vec<String>> {
 /// The spec for a destructured `IrStmt::Redirect` (this is the form the
 /// renderer's herestring arm already has in hand).
 pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunSpec> {
+    // A redirect NESTED inside the shape (`( cmd <<< v )` arrives as
+    // subshell(Arrow[Redirect{cmd}]), whose redirect belongs to the same
+    // run): fold it into the list this call sees.
+    if let [IrStmt::Redirect {
+        inner: nested,
+        redirects: more,
+    }] = inner
+    {
+        let mut all: Vec<IrRedirect> = redirects.to_vec();
+        all.extend(more.iter().cloned());
+        return run_spec_parts(nested, &all);
+    }
     // `( cmd ) <<< x`: a group/subshell around ONE simple command adds no
     // semantics to a run with no side effects of its own (bash forks, but a
     // single external command has nothing whose state the fork protects), so
@@ -218,6 +239,23 @@ mod tests {
     }
 
     #[test]
+    fn a_glob_or_tilde_word_is_refused() {
+        // The shell still rewrites these words; a literal argv would hand
+        // `subprocess` the marker / the tilde itself.
+        let glob = format!("{}*.txt", "\u{1}SH2GLOB\u{1}");
+        assert!(literal_argv(&[
+            s("ls"),
+            IrExpr::Array(vec![IrExpr::Str(glob, StrStyle::SingleQuoted)]),
+        ])
+        .is_none());
+        assert!(literal_argv(&[
+            s("ls"),
+            IrExpr::Array(vec![s("~/.profile")]),
+        ])
+        .is_none());
+    }
+
+    #[test]
     fn a_dynamic_argv_word_is_refused() {
         let dyn_word = IrExpr::Call {
             func: "param".to_string(),
@@ -290,6 +328,22 @@ mod tests {
         }])
         .expect("a one-command group is unwrapped");
         assert_eq!(got.argv, ["grep", "-c", ".*"]);
+    }
+
+    #[test]
+    fn a_redirect_inside_the_group_belongs_to_the_run() {
+        // `( tr … <<< v )` — the frontend puts the herestring INSIDE the
+        // subshell body, so the outer list is empty.
+        let inner = vec![IrStmt::Expr(IrExpr::Call {
+            func: "subshell".to_string(),
+            args: vec![IrExpr::Arrow(vec![IrStmt::Redirect {
+                inner: vec![IrStmt::Expr(call(&["tr", "a-z", "A-Z"]))],
+                redirects: vec![here(s("abc"))],
+            }])],
+        })];
+        let got = run_spec(&inner).expect("one command in a group with its stdin");
+        assert_eq!(got.argv, ["tr", "a-z", "A-Z"]);
+        assert_eq!(got.stdin, Some(StdinPayload::HereString(s("abc"))));
     }
 
     #[test]

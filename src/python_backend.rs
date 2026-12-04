@@ -2711,6 +2711,11 @@ impl Render {
                 // (`$( (gzip …; gzip …) )` — forking statements that
                 // `redirect_stdout` cannot buffer).
                 if let IrExpr::Arrow(body) = expr {
+                    if let Some(cap) = self.static_capture(body) {
+                        return cap;
+                    }
+                }
+                if let IrExpr::Arrow(body) = expr {
                     if let Some(text) = self.body_shell_text(body) {
                         self.need_subprocess = true;
                         let (env, pos) = (self.bash_env(), self.bash_pos());
@@ -2744,6 +2749,17 @@ impl Render {
                 // flatten keeps the shape checks below working.
                 let flat = Self::flatten_subs(body);
                 let body = &flat;
+                // ONE static command is an argv, not shell text: capture it
+                // as a literal argv instead of transcribing the line and
+                // re-entering bash (`$(basename $(pwd))` ran `basename` on
+                // the string "'pwd'"). A stdout redirect inside `$( … )`
+                // empties the captured value and `__sh_cap` drops empty
+                // words, so both shapes keep the shell-text path.
+                if let [st] = body.as_slice() {
+                    if let Some(cap) = self.static_capture(std::slice::from_ref(st)) {
+                        return cap;
+                    }
+                }
                 // a command body as a value — bash -c capture fallback
                 if let Some(text) = self.body_shell_text(body) {
                     self.need_subprocess = true;
@@ -7144,6 +7160,28 @@ impl Render {
         }
         Some(argv)
     }
+    /// A capture whose body is ONE static command (`$(basename $x)` with a
+    /// literal argv, `$(tr … <<< value)`): the shared `run_spec` verdict, so
+    /// the value comes from a real run instead of a `bash -c` transcription.
+    /// `None` keeps the shell-text path (a compound body, fd 2, a glob).
+    fn static_capture(&mut self, body: &[IrStmt]) -> Option<String> {
+        let spec = crate::shir_passes::run_spec::run_spec(body)?;
+        if spec.stdout.is_some() || spec.argv.iter().any(|w| w.is_empty()) {
+            return None;
+        }
+        self.need_subprocess = true;
+        let env = self.bash_env();
+        let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
+        let argv = argv.join(", ");
+        Some(match spec.stdin {
+            Some(crate::shir_passes::run_spec::StdinPayload::HereString(ref d)) => {
+                let data = self.expr(d);
+                format!("__sh_cap([{argv}], {env}, {data} + chr(10))")
+            }
+            None => format!("__sh_cap([{argv}], {env})"),
+        })
+    }
+
     fn body_shell_text(&self, body: &[IrStmt]) -> Option<String> {
         let mut parts = Vec::new();
         for st in body {
@@ -7725,6 +7763,50 @@ impl Render {
                             Self::py_str(&path)
                         ));
                     }
+                }
+            }
+        }
+        // A run the shared `run_spec` can spell with no shell at all: a
+        // literal argv plus a herestring payload (`$(tr a-z A-Z <<< "x")`).
+        // fd 2, a file stdin and a descriptor dup are exactly what it
+        // refuses, so they keep the shell-text path below.
+        {
+            let mut conv: Vec<crate::ir::IrRedirect> = Vec::with_capacity(redirs.len());
+            let mut convertible = true;
+            for r in redirs {
+                let IrExpr::Object(props) = r else {
+                    convertible = false;
+                    break;
+                };
+                let (mut fd, mut mode, mut target) = (None, String::new(), None);
+                for (k, v) in props {
+                    match (k.as_str(), v) {
+                        ("fd", IrExpr::Int(n)) => fd = Some(*n as i32),
+                        ("mode", IrExpr::Str(m, _)) => mode = m.clone(),
+                        ("target", t) => target = Some(t.clone()),
+                        _ => {}
+                    }
+                }
+                match target {
+                    Some(t) => conv.push(crate::ir::IrRedirect {
+                        fd,
+                        mode,
+                        target: t,
+                        interpolate: true,
+                    }),
+                    None => {
+                        convertible = false;
+                        break;
+                    }
+                }
+            }
+            if convertible {
+                let stmt = IrStmt::Redirect {
+                    inner: flat.clone(),
+                    redirects: conv,
+                };
+                if let Some(cap) = self.static_capture(std::slice::from_ref(&stmt)) {
+                    return Some(cap);
                 }
             }
         }
@@ -14174,7 +14256,10 @@ impl Render {
                     .iter()
                     .filter_map(|n| Render::runtime_body(n.as_str())),
             );
-            self.emit("def __sh_cap(argv, env):");
+            // `__in` is the capture's stdin (`$(tr … <<< value)`): the
+            // herestring payload is a VALUE, not shell text, so the argv
+            // runs with `input=` and no shell is needed to wire the pipe.
+            self.emit("def __sh_cap(argv, env, __in=None):");
             self.emit("    import subprocess");
             if cap_rc {
                 self.emit("    global __sh_rc");
@@ -14188,7 +14273,9 @@ impl Render {
             // no command word (`$(>file)`): nothing runs, status 0 — the
             // same success store covers it (two `__sh_rc = 0` lines per
             // capture helper was pure noise)
-            self.emit("        out = subprocess.check_output(argv, env=env) if argv else b\"\"");
+            // `input=` is BYTES when text mode is off (the default), and a
+            // herestring payload is a shell STRING.
+            self.emit("        out = subprocess.check_output(argv, env=env, input=None if __in is None else str(__in).encode()) if argv else b\"\"");
             if cap_rc {
                 self.emit("        __sh_rc = 0");
             }
