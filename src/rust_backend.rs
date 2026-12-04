@@ -3524,176 +3524,205 @@ fn prune_unused_helpers(text: String) -> String {
     }
 }
 
-/// `__SH_RC` is bash's implicit "status of the last command": nothing
-/// may read it except a construct that asks for it — `$?`, `set -e`,
-/// `ERR`/`EXIT` traps, `&&`/`||`, a pipeline join — and every such read
-/// is an emitted `__SH_RC.load`. So a program whose rendered body holds
-/// no load at all never observes an intermediate value (drop every
-/// store), and one with a single load observes exactly one status: the
-/// last store BEFORE that load on the path that reaches it (every other
-/// store on that straight-line run is dead). Two or more
-/// loads mean the program does read status somewhere, and every store
-/// stays: without flow analysis a store may feed any of those reads.
+/// Remove every reference to the exit-status register from emitted text.
 ///
-/// Only a standalone `__SH_RC.store(…);` line is a candidate — a line
-/// that loads, branches, runs a command or does anything else is left
-/// untouched, so a store that shares a line with a check survives.
-///
-/// TWO SOUNDNESS BARRIERS (both were equivalence-reds, v171):
-///
-/// 1. **Control flow.** "The last store before the read" is only the
-///    observed value if every path reaches it. A `continue`/`break`/
-///    `return` or a block edge between two stores puts them on different
-///    paths — the earlier one can be the value a jump then observes
-///    (`[ "$i" = "2" ] || continue` stored 0 before the jump and the
-///    pass deleted it, so the loop left `__SH_RC` at the failed test's 1
-///    and the program exited 1 where bash exits 0). A store is dropped
-///    only when the lines up to the next kept store are plain straight-
-///    line code; anything that can transfer control keeps it.
-/// 2. **Function bodies.** The renderer emits user functions and helpers
-///    AFTER `main`, so "after the read" says nothing about execution
-///    order: a body runs at its call site, before the caller's next
-///    statement. A store inside any `fn` other than `main` is therefore
-///    never dropped by position (`get_file_size` ended in `echo`, its
-///    store was deleted as "after the read", and the function returned
-///    the failed `wc` capture's status instead of 0).
-fn drop_dead_rc_stores(text: String) -> String {
-    if !text.contains("__SH_RC.store(") {
-        return text;
-    }
-    let loads = text.matches("__SH_RC.load(").count();
-    if loads > 1 {
-        return text;
-    }
-    fn is_store(l: &str) -> bool {
-        // ONE statement on the line: the renderer also emits shapes like
-        // `__SH_RC.store(0, Ordering::Relaxed); println!("…");`, and the
-        // store there is load-bearing in no way but the PRINT is the
-        // program's output — dropping the line dropped the output (the
-        // `basename` operand witness caught it).
-        let t = l.trim();
-        if !t.starts_with("__SH_RC.store(") || !t.ends_with(");") || t.matches(';').count() != 1 {
-            return false;
-        }
-        // and the STORED VALUE must be inert: the renderer also emits
-        // `__SH_RC.store(__sh_run("'basename' '/' '.txt'"), …)`, where the
-        // command — and its output — lives inside the store's argument, so
-        // dropping the line drops the program's output (the `basename`
-        // operand witness caught exactly that).
-        let arg = &t["__SH_RC.store(".len()..];
-        let arg = arg.split(',').next().unwrap_or("").trim();
-        let arg = arg.strip_suffix("as i32").map(str::trim).unwrap_or(arg);
-        !arg.is_empty() && arg.chars().all(|c| c.is_ascii_digit() || " ()-".contains(c))
-    }
-    // A line that can leave the straight-line path (or is a block edge)
-    // makes the stores on either side different executions. Braces inside
-    // a string literal are text, not structure: the literal mask decides.
-    fn barrier(l: &str) -> bool {
-        let t = l.trim();
-        if t.is_empty() || t.starts_with("//") {
-            return false;
-        }
-        let mask = string_literal_mask(l.as_bytes());
-        let mut code = String::with_capacity(l.len());
-        for (i, b) in l.bytes().enumerate() {
-            code.push(if mask.get(i).copied().unwrap_or(false) { ' ' } else { b as char });
-        }
-        let c = code.trim();
-        c.contains('{')
-            || c.contains('}')
-            || c.contains("continue")
-            || c.contains("break")
-            || c.contains("return")
-            || c.starts_with("if ")
-            || c.starts_with("else")
-            || c.starts_with("for ")
-            || c.starts_with("while ")
-            || c.starts_with("loop")
-            || c.starts_with("match ")
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    // Lines inside a `fn` other than `main` (header + body): their stores
-    // run at a call site, wherever the definition sits in the file.
-    let mut in_fn = vec![false; lines.len()];
-    let mut fn_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let t = lines[i].trim_start();
-        if t.starts_with("fn ") && !t.starts_with("fn main(") {
-            // a ONE-LINE definition (a one-expression helper) ends on its own
-            // line — running the scan on would mark the NEXT function (or
-            // `main`) as part of this body
-            let mut j = i;
-            if !lines[i].trim_end().ends_with('}') {
-                j = i + 1;
-                while j < lines.len() && lines[j] != "}" {
-                    j += 1;
-                }
-            }
-            let end = j.min(lines.len().saturating_sub(1));
-            for flag in in_fn.iter_mut().take(end + 1).skip(i) {
-                *flag = true;
-            }
-            fn_ranges.push((i, end));
-            i = end + 1;
-        } else {
-            i += 1;
-        }
-    }
-    let candidates: Vec<usize> = (0..lines.len()).filter(|&i| is_store(lines[i])).collect();
-    let mut drop = vec![false; lines.len()];
-    // With one load, the value it observes is the LAST store BEFORE it —
-    // keeping "the last store in the file" instead dropped a store that fed
-    // the read (the `parse-crlf-shebang` snapshot: `print!`; store; load
-    // `$?`). Walking back from the read, a store is dead only when the lines
-    // up to the next kept store are plain straight-line code: a jump or a
-    // block edge in between means the two stores are on different paths and
-    // the earlier one can be the value the read sees.
-    //
-    // A function body is the same shape with its LAST store as the observed
-    // one (bash: a function's status is its last command's), so each body is
-    // collapsed the same way — which is what keeps the fix from becoming
-    // noise: every straight-line `println!; store(0)` pair in a body folds
-    // back to the one store that body can return.
-    let mut regions: Vec<(usize, usize)> = Vec::new();
-    let read_at = lines.iter().position(|l| l.contains("__SH_RC.load("));
-    // no load at all: nothing observes a store in `main`
-    let main_end = read_at.unwrap_or(0);
-    if read_at.is_some() {
-        regions.push((0, main_end));
-    }
-    for &(s, e) in &fn_ranges {
-        regions.push((s, e));
-    }
-    for &(start, end) in &regions {
-        let mut kept: Option<usize> = None;
-        for &i in candidates.iter().rev().filter(|&&i| i >= start && i < end) {
-            match kept {
-                None => kept = Some(i),
-                Some(k) => {
-                    if lines[i + 1..k].iter().any(|l| barrier(l)) {
-                        kept = Some(i);
-                    } else {
-                        drop[i] = true;
-                    }
-                }
-            }
-        }
-    }
-    for &i in &candidates {
-        if in_fn[i] {
+/// The consumer of this is the plan in `drop_dead_rc_stores` (a render whose
+/// final text holds no `__SH_RC.load` never observes a value) and the
+/// render-time `rc_disabled` path. Textual by construction: the register only
+/// ever appears as a `store(…, Ordering::Relaxed)` side effect or a
+/// `load(Ordering::Relaxed)` value, and a store's VALUE is kept when it has
+/// work in it (`let _ = <call>;`) because the call is the statement.
+fn strip_register_refs(s: &str) -> String {
+let mut out = String::with_capacity(s.len());
+let mut rest = s;
+while let Some(i) = rest.find("__SH_RC") {
+    out.push_str(&rest[..i]);
+    let tail = &rest[i..];
+    if tail.starts_with("__SH_RC.store(") {
+        // delete the whole call statement, optional ` { `/`;` kept
+        let Some(end) = match_paren(tail, "__SH_RC.store(".len() - 1) else {
+            out.push_str("__SH_RC");
+            rest = &tail["__SH_RC".len()..];
             continue;
+        };
+        // A store of a CALL is the STATEMENT itself — a status-only
+        // command such as `store(__sh_rm(…))` — not bookkeeping.
+        // Deleting it deletes the command (measured: `mkdir sub`,
+        // `touch a.sh` and `rm -rf $d` disappeared from every
+        // rc-disabled program, and three corpus examples went
+        // equivalence-red with the filesystem untouched). Keep the
+        // call, drop the register: `let _ = <call>;`. A store of a
+        // PLAIN value (identifier/number/bool) is bookkeeping and
+        // goes — the decision is the value's SHAPE, so a helper
+        // added later cannot silently become droppable.
+        if let Some(arg) = tail
+            .get("__SH_RC.store(".len()..end - 1)
+        {
+            if let Some(value) = split_args(arg).into_iter().next() {
+                let value = value.trim();
+                if value.contains('(') {
+                    let mut k = end;
+                    let bytes = tail.as_bytes();
+                    while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b';' {
+                        k += 1;
+                    }
+                    out.push_str(&format!("let _ = {value};"));
+                    rest = &tail[k..];
+                    continue;
+                }
+            }
         }
-        let in_region = regions.iter().any(|&(s, e)| i >= s && i < e);
-        // A store in `main` after the single read is dead at the end of the
-        // straight-line path; with no read at all every `main` store is.
-        if !in_region {
-            drop[i] = true;
+        let mut after = end;
+        // swallow the trailing `;` (and any whitespace before it)
+        let bytes = tail.as_bytes();
+        let mut k = end;
+        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+            k += 1;
         }
+        if k < bytes.len() && bytes[k] == b';' {
+            after = k + 1;
+        } else {
+            after = end;
+        }
+        // When the store was the ONLY content on its line, the
+        // removal leaves an empty line — a blank in the middle of a
+        // multi-line emit (`while { let __sh_field = …; <store>; __sh_gotline }`,
+        // the py read-loop). Swallow the trailing newline too, but
+        // never a leading one: the line we are on must not merge
+        // with the line before it.
+        let line_start = out.rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let prefix_blank = out[line_start..].trim().is_empty();
+        if prefix_blank {
+            let mut n = after;
+            while n < tail.len() && (tail.as_bytes()[n] == b' ' || tail.as_bytes()[n] == b'\t')
+            {
+                n += 1;
+            }
+            if n < tail.len() && tail.as_bytes()[n] == b'\n' {
+                after = n + 1;
+            }
+        }
+        rest = &tail[after..];
+    } else if tail.starts_with("__SH_RC.load(") {
+        let Some(end) = match_paren(tail, "__SH_RC.load(".len() - 1) else {
+            out.push('0');
+            rest = &tail["__SH_RC".len()..];
+            continue;
+        };
+        out.push('0');
+        rest = &tail[end..];
+    } else {
+        out.push_str("__SH_RC");
+        rest = &tail["__SH_RC".len()..];
+    }
+}
+
+    out.push_str(rest);
+    out
+}
+
+/// Index just past the `)` matching the `(` at `open` in `s`.
+fn match_paren(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices().skip_while(|(i, _)| *i < open) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `__SH_RC` is bash's implicit "status of the last command": nothing may read
+/// it except a construct that asks for it — `$?`, `set -e`, `ERR`/`EXIT`
+/// traps, `&&`/`||`, a pipeline join — and every such read is an emitted
+/// `__SH_RC.load`. So a store is observable only when a read can follow it on
+/// some path before another store overwrites it.
+///
+/// TWO SOUNDNESS BARRIERS (both were equivalence-reds, v171), both kept here
+/// as rules the shared plan is told about:
+///
+/// 1. **Control flow.** "The last store before the read" is only the observed
+///    value if every path reaches it. A `continue`/`break`/`return` or a block
+///    edge between two stores puts them on different paths — the earlier one
+///    can be the value a jump then observes (`[ "$i" = "2" ] || continue`
+///    stored 0 before the jump and the pass deleted it, so the loop left
+///    `__SH_RC` at the failed test's 1 and the program exited 1 where bash
+///    exits 0). Those lines are RUN BARRIERS in `rc_barrier`.
+/// 2. **Function bodies and loops.** A body runs at its call site, and the
+///    renderer emits user functions AFTER `main`, so "after the read" says
+///    nothing about execution order; a loop re-enters its body, so the read
+///    that observes a body's trailing store can sit BEFORE it in the text.
+///    `keep_trailing_flags` marks both, and a trailing store there is kept
+///    (`get_file_size` ended in `echo`, its store was deleted as "after the
+///    read", and the function returned the failed `wc` capture's status
+///    instead of 0).
+///
+/// Remove every status-register store the emitted text cannot observe, and
+/// fuse the producer→reader pairs that are adjacent — the same verdict
+/// `shir_passes::status_register::plan_stores` gives any backend that hands it
+/// its spelling.
+///
+/// It replaces a local straight-line collapse that BAILED at more than one
+/// load (`if loads > 1 { return text; }`), so 266 renders kept the whole
+/// register they never read. The shared plan walks runs between barriers, keeps
+/// the one store each read can observe, drops the ones a later store overwrites
+/// before anything looks, and — where the value is inert and the read is the
+/// very next line — moves the value to the read so both lines go.
+///
+/// Two refusals keep it sound: a store whose value is a CALL is not a candidate
+/// (the call IS the statement — `store(__sh_rm(…))`, and deleting it deleted
+/// `mkdir`/`touch`/`rm` from every rc-disabled program), and a store inside a
+/// loop body is kept when nothing after it reads, because the reader can be the
+/// next iteration, i.e. earlier in the text.
+/// `PIPESTATUS` is only observable if the program READS the vector.
+///
+/// The renderer pushes one entry per pipeline stage and clears the vector
+/// around every pipeline. Counted over the 556-render corpus: 203 pushes, 171
+/// clears, and exactly ONE line in ONE program that looks at the contents
+/// (`println!("ps={},{},…")`). A push nothing reads is a whole `Mutex` lock, a
+/// register load, and — because the push is the read that kept its producer
+/// alive — the store before it: dropping the push is what lets the status plan
+/// see those producers as dead.
+///
+/// The read test is deliberately broad: anything mentioning the static that is
+/// not the declaration, a `push(…)` or a `clear()` counts as a read, so an
+/// access shape added later can only make this pass MORE conservative.
+/// The register's SPELLING: a `thread_local! Cell<i32>` behind one static
+/// handle, so every site is `__sh_rc.set(v)` / `__sh_rc.get()` instead of
+/// `__SH_RC.store(v, Ordering::Relaxed)` / `__SH_RC.load(Ordering::Relaxed)`.
+///
+/// Why a `Cell` and a handle instead of the atomic: the register is bash's
+/// `$?`, which is per-process state read and written from the program's own
+/// thread — the atomic's `Ordering::Relaxed` ceremony bought nothing (nothing
+/// synchronises through it) and cost 22 bytes at every write and 12 at every
+/// read. The `SYNC` handle is a zero-sized struct, so `static __sh_rc` holds no
+/// data and stays `Sync`; the value itself is thread-local, which is closer to
+/// bash than a shared atomic: a background job cannot set its parent's `$?`.
+///
+/// Textual, and LAST in the pipeline, because the status plan above reasons
+/// about the old spelling (`__SH_RC.store(…)`) and this pass is what turns the
+/// survivors into the new one.
+fn cell_register(text: String) -> String {
+    if !text.contains("__SH_RC") {
+        return text;
     }
     let mut out = String::with_capacity(text.len());
-    for (i, l) in lines.iter().enumerate() {
-        if drop[i] {
+    let mut replaced_decl = false;
+    for l in text.lines() {
+        if l.trim() == "static __SH_RC: AtomicI32 = AtomicI32::new(0);" {
+            out.push_str(CELL_REGISTER_DECL);
+            out.push('\n');
+            replaced_decl = true;
             continue;
         }
         out.push_str(l);
@@ -3702,7 +3731,484 @@ fn drop_dead_rc_stores(text: String) -> String {
     if !text.ends_with('\n') {
         out.pop();
     }
+    // the calls are rewritten over the WHOLE text, not line by line: a store's
+    // value can span lines (`999_pwd`'s `$()` split expression does), and its
+    // closing `, Ordering::Relaxed)` is several lines below the `store(`.
+    // Repeated to a fixpoint, because one long multi-line call can swallow the
+    // scan past a later one on the first pass — and each pass that rewrites the
+    // long call shortens it out of the way (`999_pwd` kept one `store(0)` until
+    // the loop existed).
+    let mut out = out;
+    for _ in 0..8 {
+        if !out.contains("__SH_RC.store(") && !out.contains("__SH_RC.load(") {
+            break;
+        }
+        let next = rewrite_register_calls(&out);
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    if !replaced_decl {
+        return out;
+    }
+    prune_atomic_imports(out)
+}
+
+/// The declaration `cell_register` installs. One `thread_local!` cell, one
+/// zero-sized handle, one static — 7 lines in a render that touches the status
+/// at all, against 22 bytes at every write and 12 at every read it saves.
+const CELL_REGISTER_DECL: &str =
+    "thread_local! { static __SH_RC: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }";
+
+/// `__SH_RC.store(V, Ordering::Relaxed)` → `__SH_RC.set(V)`, and
+/// `__SH_RC.load(Ordering::Relaxed)` → `__SH_RC.get()`, wherever they sit.
+fn rewrite_register_calls(l: &str) -> String {
+    let mut out = String::with_capacity(l.len());
+    let mut rest = l;
+    while let Some(i) = rest.find("__SH_RC") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(after) = tail.strip_prefix("__SH_RC.load(Ordering::Relaxed)") {
+            out.push_str("__SH_RC.get()");
+            rest = after;
+            continue;
+        }
+        if tail.starts_with("__SH_RC.store(") {
+            let mask = string_literal_mask(tail.as_bytes());
+            let code: String = tail
+                .bytes()
+                .enumerate()
+                .map(|(k, b)| {
+                    if mask.get(k).copied().unwrap_or(false) {
+                        ' '
+                    } else {
+                        b as char
+                    }
+                })
+                .collect();
+            if let Some(end) = match_paren(&code, "__SH_RC.store(".len() - 1) {
+                let args = &tail["__SH_RC.store(".len()..end - 1];
+                if let Some(v) = args.strip_suffix(", Ordering::Relaxed") {
+                    out.push_str(&format!("__SH_RC.set({})", v.trim()));
+                    rest = &tail[end..];
+                    continue;
+                }
+            }
+        }
+        out.push_str("__SH_RC");
+        rest = &tail["__SH_RC".len()..];
+    }
+    out.push_str(rest);
     out
+}
+
+/// Drop `AtomicI32` (and `Ordering`, when nothing else takes one) from the
+/// module's `use` lines once the register no longer needs them.
+///
+/// The header is built from a NEED set before this pass exists, so after the
+/// rewrite the two names can be dead here; an unused import is only a warning,
+/// but leaving it would hand the prelude budget back the bytes this milestone
+/// just removed.
+fn prune_atomic_imports(text: String) -> String {
+    let body: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("use "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let need_ati32 = body.contains("AtomicI32");
+    let need_ordering = body.contains("Ordering::");
+    if need_ati32 && need_ordering {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines() {
+        if !l.trim_start().starts_with("use ") || !l.contains("atomic") {
+            out.push_str(l);
+            out.push('\n');
+            continue;
+        }
+        // split the atomic name group out of whichever `use` shape this is:
+        //   use std::sync::atomic::{A, B};      use std::sync::atomic::A;
+        //   use std::sync::{atomic::{A, B}, Mutex};
+        let (head, group, tail) = match l.split_once("atomic::{") {
+            Some((h, rest)) => match rest.split_once('}') {
+                Some((inner, post)) => (h, Some(inner), post),
+                None => (l, None, ""),
+            },
+            None => match l.split_once("atomic::") {
+                Some((h, rest)) => (h, None, rest),
+                None => (l, None, ""),
+            },
+        };
+        if group.is_none() && tail.is_empty() {
+            out.push_str(l);
+            out.push('\n');
+            continue;
+        }
+        let mut names: Vec<&str> = match group {
+            Some(inner) => inner.split(',').map(str::trim).filter(|n| !n.is_empty()).collect(),
+            None => vec![tail.trim_end_matches(';').trim()],
+        };
+        names.retain(|n| (*n != "AtomicI32" || need_ati32) && (*n != "Ordering" || need_ordering));
+        let atomic_item = match names.len() {
+            0 => String::new(),
+            1 => format!("atomic::{}", names[0]),
+            _ => format!("atomic::{{{}}}", names.join(", ")),
+        };
+        let rebuilt = if head.trim_end().ends_with('{') {
+            // the atomic group is one item of an outer group: keep the others
+            let others: Vec<&str> = tail
+                .trim_start_matches(',')
+                .trim()
+                .trim_end_matches("};")
+                .split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .collect();
+            let mut items: Vec<String> = Vec::new();
+            if !atomic_item.is_empty() {
+                items.push(atomic_item);
+            }
+            items.extend(others.iter().map(|s| s.to_string()));
+            match items.len() {
+                0 => continue,
+                1 => {
+                    let base = head.trim_end().trim_end_matches('{').trim_end_matches(':');
+                    format!("{}::{};", base, items[0])
+                }
+                _ => format!("{}{}}};", head, items.join(", ")),
+            }
+        } else if atomic_item.is_empty() {
+            continue;
+        } else {
+            format!("{}{};", head, atomic_item)
+        };
+        // `use std::sync::{Mutex};` → `use std::sync::Mutex;`
+        let rebuilt = match rebuilt.split_once("::{") {
+            Some((h, t)) => match t.strip_suffix("};") {
+                Some(inner) if !inner.contains(',') => format!("{}::{};", h, inner),
+                _ => rebuilt,
+            },
+            None => rebuilt,
+        };
+        if rebuilt.trim() == "use std::sync::;" || rebuilt.trim() == ";" {
+            continue;
+        }
+        out.push_str(&rebuilt);
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_dead_pipestatus(text: String) -> String {
+    const NAME: &str = "__SH_PIPESTATUS";
+    if !text.contains(NAME) {
+        return text;
+    }
+    let is_read = |l: &str| {
+        let t = l.trim();
+        t.contains(NAME)
+            && !t.starts_with("static ")
+            && !t.starts_with("thread_local!")
+            && !t.contains(".push(")
+            && !t.contains(".clear()")
+    };
+    if text.lines().any(is_read) {
+        return text;
+    }
+    let keep = |l: &str| {
+        let t = l.trim();
+        let dead = (t.contains(NAME) && (t.contains(".push(") || t.contains(".clear()")))
+            // a push that is the tail of a one-line block keeps the block's
+            // shape; only whole-statement lines may go
+            && (t.ends_with(");") || t.ends_with("); }"));
+        !dead
+    };
+    let trailing_newline = text.ends_with('\n');
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines().filter(|l| keep(l)) {
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !trailing_newline {
+        out.pop();
+    }
+    out
+}
+
+/// What a BARRIER line does to a status written before it (the renderer's half
+/// of `Spelling::edge`): does a read here see the pending value, does a write
+/// on every path kill it first, or does the line say nothing?
+///
+/// A barrier is where the straight line ends — a block edge, a jump, a loop
+/// header — and three shapes hide in it:
+///
+/// - `{ store(1); let v = load(); break }` writes BEFORE it reads, so a store
+///   from before the line is dead;
+/// - `}; store(if __sh_buf { 0 } else { 1 }); if !__sh_buf {` writes on the
+///   straight line (after a block closed), so the same is true;
+/// - `if !__sh_while_ran0 { store(0) } else { store(__sh_while_last1) }` writes
+///   on a BRANCH: neither arm necessarily runs, so it can prove nothing.
+///
+/// Getting this wrong once cost real exit statuses: with barrier lines skipped
+/// entirely, `return ExitCode::from(__SH_RC.load(…))` was invisible, the store
+/// feeding it was deleted, and every such program exited 0.
+fn rc_edge_verdict(l: &str) -> Option<bool> {
+    let t = l.trim();
+    let store_at = t.find("__SH_RC.store(");
+    let read_at = t.find("__SH_RC.load(");
+    match (store_at, read_at) {
+        // both: whichever comes first decides
+        (Some(s), Some(r)) => Some(s > r),
+        (None, Some(_)) => Some(true),
+        (Some(_), None) => {
+            let conditional = t.starts_with("if ")
+                || t.starts_with("else")
+                || t.starts_with("while ")
+                || t.starts_with("for ")
+                || t.starts_with("match ")
+                || t.starts_with("loop");
+            Some(!conditional)
+        }
+        (None, None) => None,
+    }
+}
+
+fn drop_dead_rc_stores(text: String) -> String {
+    use crate::shir_passes::status_register::{plan_stores, LineAction, Spelling};
+    let text = strip_dead_pipestatus(text);
+    if !text.contains("__SH_RC.store(") {
+        return text;
+    }
+    let trailing_newline = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let keep_trailing = keep_trailing_flags(&lines);
+    let sp = Spelling {
+        solo_store: &|l: &str| solo_rc_store_value(l),
+        store_line: &|l: &str| l.contains("__SH_RC.store("),
+        reads: &|l: &str| l.contains("__SH_RC.load("),
+        loads_on_line: &|l: &str| l.matches("__SH_RC.load(").count(),
+        edge: &|l: &str| rc_edge_verdict(l),
+        barrier: &|l: &str| rc_barrier(l),
+        loop_body: &|i: usize| keep_trailing.get(i).copied().unwrap_or(true),
+    };
+    let plan = plan_stores(&lines, &sp);
+    if plan.iter().all(|a| *a == LineAction::Keep) {
+        // nothing is line-dead, but a file that never loads the register has
+        // no line that can observe one either (measured: 9 renders kept a
+        // function body's store while the whole program never read it)
+        return if text.contains("__SH_RC.load(") {
+            text
+        } else {
+            strip_register_refs(&text)
+        };
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, l) in lines.iter().enumerate() {
+        match &plan[i] {
+            LineAction::Keep => {
+                out.push_str(l);
+                out.push('\n');
+            }
+            LineAction::Drop => {}
+            LineAction::Unstore => {
+                if let Some(line) = unstore_line(l) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+            LineAction::Fuse(v) => {
+                out.push_str(&l.replacen(
+                    "__SH_RC.load(Ordering::Relaxed)",
+                    &format!("({v})"),
+                    1,
+                ));
+                out.push('\n');
+            }
+        }
+    }
+    if !trailing_newline {
+        out.pop();
+    }
+    // What the line-level plan cannot reach is anything the register is
+    // mentioned inside of: `if`-guarded stores, a block that ends by reading.
+    // If the finished text loads the register NOWHERE, no value can ever be
+    // observed, so every remaining mention is removable by text alone.
+    if !out.contains("__SH_RC.load(") {
+        out = strip_register_refs(&out);
+    }
+    out
+}
+
+/// The value of a line that is nothing but `__SH_RC.store(V, Ordering::Relaxed);`
+/// — whatever `V` is. Whether the write may be deleted depends on the value's
+/// shape (`status_register::is_inert`); whether the value's WORK must be kept
+/// does too, and `unstore_line` is what keeps it.
+fn solo_rc_store_value(l: &str) -> Option<String> {
+    let t = l.trim();
+    // ONE statement on the line: the renderer also emits shapes like
+    // `__SH_RC.store(0, Ordering::Relaxed); println!("…");`, where the store is
+    // bookkeeping but the PRINT is the program's output.
+    if t.matches(';').count() != 1 {
+        return None;
+    }
+    let rest = t.strip_prefix("__SH_RC.store(")?;
+    let args = rest.strip_suffix(");")?;
+    args.strip_suffix(", Ordering::Relaxed")
+        .map(|v| v.trim().to_string())
+}
+
+/// Remove the register WRITE from one line, keeping whatever work the line
+/// carries — wherever on the line the write sits.
+///
+/// The renderer writes the register as a STATEMENT, so every occurrence can be
+/// replaced by `let _ = <value>;` (same evaluation, no register) — and when the
+/// value is inert (a literal, a plain name) the statement can go entirely. What
+/// must never happen is deleting a value with work in it: `store(__sh_rm(…))`
+/// IS the `rm`, and dropping the line dropped the command (v171).
+/// `None` means nothing is left of the line.
+fn unstore_line(l: &str) -> Option<String> {
+    use crate::shir_passes::status_register::is_inert;
+    let mut out = String::with_capacity(l.len());
+    let mut rest = l;
+    while let Some(i) = rest.find("__SH_RC.store(") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let mask = string_literal_mask(tail.as_bytes());
+        let code: String = tail
+            .bytes()
+            .enumerate()
+            .map(|(k, b)| {
+                if mask.get(k).copied().unwrap_or(false) {
+                    ' '
+                } else {
+                    b as char
+                }
+            })
+            .collect();
+        let Some(end) = match_paren(&code, "__SH_RC.store(".len() - 1) else {
+            out.push_str("__SH_RC");
+            rest = &tail["__SH_RC".len()..];
+            continue;
+        };
+        let args = &tail["__SH_RC.store(".len()..end - 1];
+        let Some(value) = args
+            .strip_suffix(", Ordering::Relaxed")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            // not the shape this pass understands: leave the text alone
+            out.push_str(&tail[..end]);
+            rest = &tail[end..];
+            continue;
+        };
+        let bytes = tail.as_bytes();
+        let mut k = end;
+        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+            k += 1;
+        }
+        if k < bytes.len() && bytes[k] == b';' {
+            k += 1;
+            // and one space after the statement, so the pieces do not collide
+            while k < bytes.len() && bytes[k] == b' ' {
+                k += 1;
+            }
+        }
+        if !is_inert(value) {
+            out.push_str(&format!("let _ = {value}; "));
+        }
+        rest = &tail[k..];
+    }
+    out.push_str(rest);
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// A line that can leave the straight line (or is a block edge), so the stores
+/// on either side are different executions. Braces inside a string literal are
+/// text, not structure: the literal mask decides.
+///
+/// STRUCTURAL braces only, which is the rule that makes this pass worth
+/// anything: this dialect puts a closure or a block in almost every statement
+/// (`__SHV_m.with(|v| { … });`, `let x = { … };`), so counting any brace as a
+/// barrier cut every line into its own run and left the collapse with nothing
+/// to collapse. A brace pair that BALANCES on the line is an expression — a
+/// closure, a returned block — and the straight line continues through it; an
+/// unbalanced one (a block that opens here or closes here) is an edge.
+fn rc_barrier(l: &str) -> bool {
+    let t = l.trim();
+    if t.is_empty() || t.starts_with("//") {
+        return false;
+    }
+    let mask = string_literal_mask(l.as_bytes());
+    let mut code = String::with_capacity(l.len());
+    for (i, b) in l.bytes().enumerate() {
+        code.push(if mask.get(i).copied().unwrap_or(false) { ' ' } else { b as char });
+    }
+    let c = code.trim();
+    let opens = c.matches('{').count();
+    let closes = c.matches('}').count();
+    let unbalanced = opens != closes;
+    c.starts_with('}')
+        || c.starts_with("if ")
+        || c.starts_with("else")
+        || c.starts_with("for ")
+        || c.starts_with("while ")
+        || c.starts_with("loop")
+        || c.starts_with("match ")
+        || c.ends_with('{')
+        || unbalanced
+        || c.contains("continue")
+        || c.contains("break")
+        || c.contains("return")
+}
+
+/// For every line, may a trailing store there be observed by a read that sits
+/// EARLIER in the text? Two regions answer yes: a loop body (the next iteration
+/// reads there) and any `fn` other than `main` (the body runs at its call site,
+/// which is not where it is written). Everywhere else a file-order scan is
+/// sound.
+///
+/// Literal-aware for the same reason `rc_barrier` is: a brace inside a string is
+/// text. A header this does not recognise can only UNDER-mark, and the corpus
+/// gates are what catch that.
+fn keep_trailing_flags(lines: &[&str]) -> Vec<bool> {
+    let mut flags = vec![false; lines.len()];
+    // brace depths at which a re-entrant region starts
+    let mut open: Vec<usize> = Vec::new();
+    let mut depth = 0usize;
+    for (i, l) in lines.iter().enumerate() {
+        let mask = string_literal_mask(l.as_bytes());
+        let code: String = l
+            .bytes()
+            .enumerate()
+            .map(|(k, b)| if mask.get(k).copied().unwrap_or(false) { ' ' } else { b as char })
+            .collect();
+        let t = code.trim_start();
+        let is_fn = t.starts_with("fn ") && !t.starts_with("fn main(");
+        let is_loop = t.starts_with("while ") || t.starts_with("loop") || t.starts_with("for ");
+        if is_fn || is_loop {
+            open.push(depth);
+        }
+        flags[i] = !open.is_empty();
+        depth += code.matches('{').count();
+        depth = depth.saturating_sub(code.matches('}').count());
+        while let Some(&d) = open.last() {
+            if depth <= d {
+                open.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    flags
 }
 
 /// Bash fills the positional parameters from the script's arguments BEFORE
@@ -3718,6 +4224,180 @@ fn drop_dead_rc_stores(text: String) -> String {
 /// what makes that test exact: a program that reads no positional parameter
 /// has no `__SH_ARGV` left at all (declaration pruned), so it gains no line
 /// and no dead static is kept alive by the seed itself.
+/// PLAN v200: helper-vs-inline for a metadata predicate, decided per RENDER by
+/// call count (the mktemp lesson: one implementation, and the cheaper SHAPE).
+///
+/// A predicate whose body is a single expression — no `return`, no
+/// `let … else` — is legal in EXPRESSION position, so a render that calls it
+/// once is smaller with the body inlined at that site than with a `fn` plus a
+/// call; a render that calls it twice or more is smaller with one body and two
+/// calls. Before this pass the shape was decided by which spelling the parser
+/// happened to produce, not by the count.
+///
+/// `access` is deliberately absent: its body opens with
+/// `let Ok(md) = … else { return false }`, and a `return` inside an inlined
+/// block would leave `main`, not the predicate — that text is not
+/// position-independent, so it stays a helper whatever the count.
+const INLINEABLE_PREDICATES: [&str; 5] = ["fowner", "fgroup", "uid", "gid", "samefile"];
+
+fn compact_predicates(text: String) -> String {
+    let mut out = text;
+    // `fowner`/`fgroup` call `uid`/`gid`, so they go first: by the time those
+    // are counted, the block that replaced the call is text they can see.
+    for name in INLINEABLE_PREDICATES {
+        out = inline_predicate_once(out, name);
+    }
+    out
+}
+
+/// One `__sh_<name>` definition, inlined at its single call site.
+///
+/// Only a definition at column 0 is touched (the registry emits helpers there),
+/// only a call whose argument list is plainly delimited is rewritten, and any
+/// shape this cannot read leaves the text byte-identical: the pass may only
+/// make a render smaller, never guess.
+fn inline_predicate_once(text: String, name: &str) -> String {
+    let sig = format!("fn __sh_{name}(");
+    let trailing_newline = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(def) = lines.iter().position(|l| l.starts_with(&sig)) else {
+        return text;
+    };
+    let Some(close) = (def + 1..lines.len()).find(|&i| lines[i] == "}") else {
+        return text;
+    };
+    let params: Vec<&str> = lines[def]
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(args, _)| {
+            args.split(',')
+                .filter_map(|a| a.split(':').next().map(str::trim))
+                .filter(|a| !a.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if params.len() > 2 {
+        return text;
+    }
+    let body: Vec<&str> = lines[def + 1..close]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if body.is_empty() || body.iter().any(|l| l.contains("return")) {
+        return text;
+    }
+    // The text WITHOUT the definition — the whole file once, since the
+    // replacement is written back into exactly this text (a first cut appended
+    // it to `lines[..def]` as well and emitted the file's head twice).
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i >= def && i <= close {
+            continue;
+        }
+        kept.push(*l);
+    }
+    // Helpers are separated by ONE blank line; the definition took its own with
+    // it, so a doubled blank where it used to be is collapsed back to one.
+    if def > 0 && def < kept.len() && kept[def - 1].is_empty() && kept[def].is_empty() {
+        kept.remove(def);
+    }
+    let outside: String = kept.join("\n");
+    let call = format!("__sh_{name}(");
+    let sites: Vec<usize> = outside.match_indices(&call).map(|(i, _)| i).collect();
+    if sites.len() != 1 {
+        return text;
+    }
+    let at = sites[0];
+    let arg_start = at + call.len();
+    let mut depth = 1usize;
+    let mut end = usize::MAX;
+    for (k, c) in outside[arg_start..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = arg_start + k;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if end == usize::MAX {
+        return text;
+    }
+    let arg = outside[arg_start..end].trim().to_string();
+    let mut inlined = body.join(" ");
+    // Split the call's arguments on TOP-LEVEL commas, so `__sh_q(&x)` as an
+    // argument is kept whole.
+    let mut pieces: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut cur = String::new();
+    for c in arg.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                pieces.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        pieces.push(cur.trim().to_string());
+    }
+    if pieces.len() != params.len() {
+        return text;
+    }
+    for (p, a) in params.iter().zip(pieces.iter()) {
+        inlined = replace_word(&inlined, p, a);
+    }
+    // A block expression is legal wherever the call was a value, and it keeps
+    // the callee's own `use`/`let` statements inside it.
+    let mut out = outside;
+    out.replace_range(at..end + 1, &format!("{{ {inlined} }}"));
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
+/// Whole-identifier replacement (`s` in `metadata(s)`, not the `s` of `is_ok`).
+fn replace_word(text: &str, word: &str, with: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(word) {
+        let before_ok = rest[..i]
+            .chars()
+            .next_back()
+            .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(true);
+        let after_ok = rest[i + word.len()..]
+            .chars()
+            .next()
+            .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(true);
+        out.push_str(&rest[..i]);
+        if before_ok && after_ok {
+            out.push_str(with);
+        } else {
+            out.push_str(word);
+        }
+        rest = &rest[i + word.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn seed_positional_argv(text: String) -> String {
     const MAIN: &str = "fn main() -> std::process::ExitCode {";
     const SEED: &str = "\n    *__SH_ARGV.lock().unwrap() = std::env::args().skip(1).collect();";
@@ -3742,6 +4422,551 @@ fn seed_positional_argv(text: String) -> String {
 /// rest of the file, so no reference can dangle. (Helper bodies are
 /// self-contained and only reach a static by name; user-var statics are
 /// only ever referenced by renderer-emitted reads/writes.)
+/// The std types whose fully-qualified spelling the prelude may replace with
+/// an import: `(qualified path, short name)`. The types NOT listed —
+/// `std::fs::File`, `std::path::PathBuf`, `std::process::Child`,
+/// `std::thread::JoinHandle` — occur once per declaration line, where the
+/// import line costs more than the prefix it saves (measured: PLAN v199), so
+/// `__SH_STDIN`, `__SH_STDIN_PATH`, `__SH_BG` and `__SH_BGTHREADS` keep those
+/// qualified and shorten only their `Mutex`.
+const PRELUDE_SHORT_TYPES: &[(&str, &str)] = &[
+    ("std::sync::atomic::AtomicI32", "AtomicI32"),
+    ("std::sync::atomic::AtomicBool", "AtomicBool"),
+    ("std::sync::Mutex", "Mutex"),
+    ("std::cell::RefCell", "RefCell"),
+    ("std::cell::Cell", "Cell"),
+    ("std::collections::BTreeMap", "BTreeMap"),
+];
+
+/// The `use` lines for one prelude: ONE line per module segment, its members in
+/// the caller's order, so the spelling is a function of the name set alone (an
+/// unordered container here would leak into the emitted text and break
+/// `rs-determinism`). `atomics` are members of `sync::atomic`; an empty group
+/// emits nothing.
+fn render_prelude_uses(sync: &[&str], atomics: &[&str], cells: &[&str], map: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    match sync.len() + atomics.len() {
+        0 => {}
+        1 if !atomics.is_empty() => out.push(format!("use std::sync::atomic::{};", atomics[0])),
+        1 => out.push(format!("use std::sync::{};", sync[0])),
+        _ if sync.is_empty() => out.push(format!("use std::sync::atomic::{{{}}};", atomics.join(", "))),
+        _ => {
+            let mut parts: Vec<String> = Vec::new();
+            if atomics.len() == 1 {
+                parts.push(format!("atomic::{}", atomics[0]));
+            } else if atomics.len() > 1 {
+                parts.push(format!("atomic::{{{}}}", atomics.join(", ")));
+            }
+            parts.extend(sync.iter().map(|s| s.to_string()));
+            out.push(format!("use std::sync::{{{}}};", parts.join(", ")));
+        }
+    }
+    match cells.len() {
+        0 => {}
+        1 => out.push(format!("use std::cell::{};", cells[0])),
+        _ => out.push(format!("use std::cell::{{{}}};", cells.join(", "))),
+    }
+    if map {
+        out.push("use std::collections::BTreeMap;".to_string());
+    }
+    out
+}
+
+/// A single-line `thread_local!` declaration yields its ITEM text
+/// (`static NAME: …;`) and whether it carried the per-item allow.
+fn thread_local_item(line: &str) -> Option<(String, bool)> {
+    let rest = line.trim_start().strip_prefix("thread_local! { ")?;
+    let (rest, allow) = match rest.strip_prefix("#[allow(non_upper_case_globals)] ") {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    let item = rest.strip_suffix(" }")?;
+    (item.starts_with("static ") && item.ends_with(';')).then(|| (item.to_string(), allow))
+}
+
+/// Is this `use` line one the prelude compactor OWNS — i.e. one it may drop
+/// and re-emit from the derived name set? The preamble emits exactly one
+/// (`use std::sync::atomic::Ordering;`), but a render can carry others
+/// (`use std::process::Stdio;`), and those are none of its business: dropping
+/// them left `Stdio` undeclared in 4 corpus renders, which the compile gate
+/// caught.
+fn owned_prelude_use(line: &str) -> bool {
+    let t = line.trim_start();
+    t == "use std::sync::atomic::Ordering;"
+        || t == "use std::sync::Mutex;"
+        || t.starts_with("use std::sync::atomic::{")
+        || t.starts_with("use std::sync::{")
+        || t == "use std::cell::RefCell;"
+        || t == "use std::cell::Cell;"
+        || t == "use std::cell::{Cell, RefCell};"
+        || t == "use std::collections::BTreeMap;"
+}
+
+/// A BARE identifier mention: `name` appears as a complete identifier that is
+/// not the tail of a `::`-qualified path. That distinction is the whole point —
+/// `std::sync::Mutex` is not a use of an imported `Mutex`, so a deliberately
+/// fully-qualified type is not mistaken for a reason to import it.
+fn mentions_bare_ident(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(k, _)| {
+        let before = line[..k].chars().last();
+        let after = line[k + name.len()..].chars().next();
+        !before
+            .map(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+            .unwrap_or(false)
+            && !after
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false)
+    })
+}
+
+/// Re-derive the prelude's `use` lines from the identifiers the program
+/// actually spells BARE.
+///
+/// `compact_prelude` imports a type only when its qualification costs more than
+/// the import, and a later prune can delete the last user of an imported name
+/// (a dead `static __SH_RC` takes `AtomicI32` with it), so the import set is
+/// DERIVED here rather than remembered: a name survives only while a bare
+/// reference to it survives outside the `use` lines. Idempotent, so both
+/// `prune_unused_statics` runs may call it.
+fn rebuild_prelude_imports(text: String) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let use_idx: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| owned_prelude_use(l))
+        .map(|(i, _)| i)
+        .collect();
+    if use_idx.is_empty() {
+        return text;
+    }
+    let bare = |n: &str| {
+        lines
+            .iter()
+            .enumerate()
+            .any(|(j, l)| !use_idx.contains(&j) && mentions_bare_ident(l, n))
+    };
+    let sync: Vec<&str> = if bare("Mutex") { vec!["Mutex"] } else { Vec::new() };
+    let mut atomics: Vec<&str> = Vec::new();
+    for n in ["AtomicBool", "AtomicI32", "Ordering"] {
+        if bare(n) {
+            atomics.push(n);
+        }
+    }
+    let mut cells: Vec<&str> = Vec::new();
+    for n in ["Cell", "RefCell"] {
+        if bare(n) {
+            cells.push(n);
+        }
+    }
+    let uses = render_prelude_uses(&sync, &atomics, &cells, bare("BTreeMap"));
+    let first = use_idx[0];
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut skip_blank = false;
+    for (i, l) in lines.iter().enumerate() {
+        if use_idx.contains(&i) {
+            if i == first {
+                out.extend(uses.iter().cloned());
+                skip_blank = uses.is_empty();
+            }
+            continue;
+        }
+        if skip_blank {
+            skip_blank = false;
+            if l.is_empty() {
+                continue;
+            }
+        }
+        out.push(l.to_string());
+    }
+    let mut rebuilt = out.join("\n");
+    if text.ends_with('\n') {
+        rebuilt.push('\n');
+    }
+    rebuilt
+}
+
+/// Compact the module-root PRELUDE (every line before the first top-level
+/// `fn`): short std type names behind one grouped `use` line per module
+/// segment, and ONE `thread_local!` block per render (PLAN v199).
+///
+/// Three rewrites, each applied only where THIS region pays for it:
+///
+/// 1. a shortenable type is imported only when its qualification costs more
+///    than the import line — `Mutex` pays in 184 renders, but a program whose
+///    only `Mutex` is one `__SH_ARGV` line keeps `std::sync::Mutex`, because
+///    the import is 22 B and the prefixes save 20;
+/// 2. the surviving single-line `thread_local!` declarations are merged into
+///    one block with one `#[allow]` — only when there are at least two, since
+///    a lone declaration is smaller left as it is (the 25 one-line renders
+///    stay byte-identical);
+/// 3. `Ordering` joins the grouped line, so a program needs one import line,
+///    not one per type.
+///
+/// Runs after the orphan prune (nothing is resurrected here); the second prune
+/// sees the block and grouped form and prunes inside them.
+fn compact_prelude(text: String) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(end) = lines.iter().position(|l| l.starts_with("fn ")) else {
+        return text;
+    };
+    let region = &lines[..end];
+    if region.is_empty() {
+        return text;
+    }
+    let decls: Vec<(usize, String, bool)> = region
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| thread_local_item(l).map(|(it, a)| (i, it, a)))
+        .collect();
+    let merge = decls.len() >= 2;
+    let is_decl = |i: usize| decls.iter().any(|(j, _, _)| *j == i);
+
+    // long-path occurrences over everything the region still spells
+    let mut occ = [0usize; PRELUDE_SHORT_TYPES.len()];
+    for (i, line) in region.iter().enumerate() {
+        if merge && is_decl(i) {
+            continue;
+        }
+        for (k, (long, _)) in PRELUDE_SHORT_TYPES.iter().enumerate() {
+            occ[k] += line.matches(long).count();
+        }
+    }
+    if merge {
+        for (_, item, _) in &decls {
+            for (k, (long, _)) in PRELUDE_SHORT_TYPES.iter().enumerate() {
+                occ[k] += item.matches(long).count();
+            }
+        }
+    }
+    let saving: Vec<i64> = (0..PRELUDE_SHORT_TYPES.len())
+        .map(|k| {
+            (occ[k] * (PRELUDE_SHORT_TYPES[k].0.len() - PRELUDE_SHORT_TYPES[k].1.len())) as i64
+        })
+        .collect();
+    let ordering = region
+        .iter()
+        .any(|l| l.trim_start().starts_with("use std::sync::atomic::Ordering;"));
+    const AI32: usize = 0;
+    const ABOOL: usize = 1;
+    const MUTEX: usize = 2;
+    const RCELL: usize = 3;
+    const CELL: usize = 4;
+    const MAP: usize = 5;
+
+    // the cheapest subset of {Mutex, AtomicI32, AtomicBool} to fold into the
+    // sync line: grouping is not additive (one `use std::sync::{…}` carries
+    // all of them), so the choice is enumerated and scored exactly
+    let mut sync_pick: Vec<usize> = Vec::new();
+    let mut best = if ordering {
+        "use std::sync::atomic::Ordering;".len() as i64 + 1
+    } else {
+        0
+    };
+    for mask in 0u8..8 {
+        let mut picked: Vec<usize> = Vec::new();
+        let mut benefit = 0i64;
+        for (bit, k) in [(1u8, MUTEX), (2, AI32), (4, ABOOL)] {
+            if mask & bit != 0 && occ[k] > 0 {
+                picked.push(k);
+                benefit += saving[k];
+            }
+        }
+        let sync: Vec<&str> = if picked.contains(&MUTEX) { vec!["Mutex"] } else { Vec::new() };
+        let mut atomics: Vec<&str> = Vec::new();
+        if picked.contains(&ABOOL) {
+            atomics.push("AtomicBool");
+        }
+        if picked.contains(&AI32) {
+            atomics.push("AtomicI32");
+        }
+        if ordering {
+            atomics.push("Ordering");
+        }
+        let cost: i64 = render_prelude_uses(&sync, &atomics, &[], false)
+            .iter()
+            .map(|l| l.len() as i64 + 1)
+            .sum();
+        let score = cost - benefit;
+        if score < best {
+            best = score;
+            sync_pick = picked;
+        }
+    }
+    let sync_sel: Vec<&str> = if sync_pick.contains(&MUTEX) { vec!["Mutex"] } else { Vec::new() };
+    let mut atomics_sel: Vec<&str> = Vec::new();
+    if sync_pick.contains(&ABOOL) {
+        atomics_sel.push("AtomicBool");
+    }
+    if sync_pick.contains(&AI32) {
+        atomics_sel.push("AtomicI32");
+    }
+    if ordering {
+        atomics_sel.push("Ordering");
+    }
+
+    // the same exact choice for {Cell, RefCell}
+    let mut cell_pick: Vec<usize> = Vec::new();
+    let mut cell_best = 0i64;
+    for mask in 0u8..4 {
+        let mut picked: Vec<usize> = Vec::new();
+        let mut benefit = 0i64;
+        for (bit, k) in [(1u8, RCELL), (2, CELL)] {
+            if mask & bit != 0 && occ[k] > 0 {
+                picked.push(k);
+                benefit += saving[k];
+            }
+        }
+        let names: Vec<&str> = [("Cell", CELL), ("RefCell", RCELL)]
+            .iter()
+            .filter(|(_, k)| picked.contains(k))
+            .map(|(n, _)| *n)
+            .collect();
+        let cost: i64 = render_prelude_uses(&[], &[], &names, false)
+            .iter()
+            .map(|l| l.len() as i64 + 1)
+            .sum();
+        let score = cost - benefit;
+        if score < cell_best {
+            cell_best = score;
+            cell_pick = picked;
+        }
+    }
+    let cells_sel: Vec<&str> = [("Cell", CELL), ("RefCell", RCELL)]
+        .iter()
+        .filter(|(_, k)| cell_pick.contains(k))
+        .map(|(n, _)| *n)
+        .collect();
+    let map_sel = occ[MAP] > 0 && saving[MAP] > "use std::collections::BTreeMap;".len() as i64 + 1;
+
+    let mut chosen = sync_pick.clone();
+    chosen.extend(cell_pick.iter().copied());
+    if map_sel {
+        chosen.push(MAP);
+    }
+    let uses = render_prelude_uses(&sync_sel, &atomics_sel, &cells_sel, map_sel);
+    let short = |line: &str| {
+        let mut s = line.to_string();
+        for k in &chosen {
+            s = s.replace(PRELUDE_SHORT_TYPES[*k].0, PRELUDE_SHORT_TYPES[*k].1);
+        }
+        s
+    };
+
+    let last_decl = decls.last().map(|(i, _, _)| *i);
+    let mut out: Vec<String> = Vec::new();
+    out.extend(uses.iter().cloned());
+    if !uses.is_empty() {
+        out.push(String::new());
+    }
+    // where the merged block goes: the position of the LAST declaration the
+    // single-line form had. Not the end of the region — a standalone
+    // `#[allow(non_upper_case_globals)]` that decorates `fn main` sits there,
+    // and putting the macro between the two would retarget the attribute.
+    let mut insert_at = None;
+    for (i, line) in region.iter().enumerate() {
+        if owned_prelude_use(line) {
+            continue;
+        }
+        if merge && is_decl(i) {
+            if Some(i) == last_decl {
+                insert_at = Some(out.len());
+            }
+            continue;
+        }
+        out.push(short(line));
+    }
+    // A generated static whose name carries a lower-case letter trips
+    // `non_upper_case_globals`, and the attribute that silences it only works in
+    // two places (measured with rustc, PLAN v199): on each item INSIDE the
+    // macro, or crate-wide as an inner attribute. On the macro invocation it is
+    // IGNORED ("the built-in attribute `allow` will be ignored, since it's
+    // applied to the macro invocation `thread_local`") — which is why the
+    // merged form cannot carry one `#[allow]` header. Per item costs 33 B per
+    // static (251 of them); the crate-level inner attribute costs 34 B per file
+    // and is emitted only where a merged block needs it.
+    let needs_crate_allow = merge
+        && decls.iter().any(|(_, it, _)| {
+            it["static ".len()..]
+                .split(':')
+                .next()
+                .map(|n| n.chars().any(|c| c.is_lowercase()))
+                .unwrap_or(false)
+        });
+    if merge {
+        let mut block: Vec<String> = Vec::new();
+        block.push("thread_local! {".to_string());
+        for (_, item, _) in &decls {
+            block.push(short(item));
+        }
+        block.push("}".to_string());
+        let at = insert_at.unwrap_or(out.len());
+        for (k, line) in block.into_iter().enumerate() {
+            out.insert(at + k, line);
+        }
+    }
+    if uses.is_empty() {
+        while out.first().map(|l| l.is_empty()).unwrap_or(false) {
+            out.remove(0);
+        }
+    }
+
+    let mut rebuilt = out.join("\n");
+    rebuilt.push('\n');
+    rebuilt.push_str(&lines[end..].join("\n"));
+    if text.ends_with('\n') {
+        rebuilt.push('\n');
+    }
+    while rebuilt.contains("\n\n\n") {
+        rebuilt = rebuilt.replace("\n\n\n", "\n\n");
+    }
+    if needs_crate_allow {
+        rebuilt = format!("#![allow(non_upper_case_globals)]\n{rebuilt}");
+    }
+    rebuilt
+}
+
+#[cfg(test)]
+mod prelude_compact_tests {
+    use super::*;
+
+    // The prelude of a program with two per-name statics: the single-line
+    // `thread_local!`s collapse into ONE block with one `#[allow]`, the std
+    // types whose import pays (`Mutex`, `AtomicI32`, `Ordering`, `RefCell`)
+    // go short behind two grouped lines, and `File` — one occurrence — stays
+    // qualified.
+    #[test]
+    fn prelude_compacts_into_one_block_and_grouped_imports() {
+        let src = "\
+use std::sync::atomic::Ordering;\n\
+\n\
+static __SH_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);\n\
+\n\
+static __SH_OUT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);\n\
+thread_local! { static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }\n\
+\n\
+thread_local! { #[allow(non_upper_case_globals)] static __SHV_d: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }\n\
+\n\
+fn main() -> std::process::ExitCode {\n\
+    __SH_RC.store(0, Ordering::Relaxed);\n\
+    __SH_OUT.lock().unwrap();\n\
+    __SH_OUTFILE_TL.with(|v| { let _ = v; });\n\
+    __SHV_d.with(|v| { let _ = v; });\n\
+    std::process::ExitCode::SUCCESS\n\
+}\n";
+        let out = compact_prelude(src.to_string());
+        assert!(
+            out.contains("use std::sync::{atomic::{AtomicI32, Ordering}, Mutex};\n"),
+            "{out}"
+        );
+        assert!(out.contains("use std::cell::RefCell;\n"), "{out}");
+        assert!(
+            out.contains("static __SH_RC: AtomicI32 = AtomicI32::new(0);\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("static __SH_OUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);\n"),
+            "{out}"
+        );
+        // the block carries no attribute of its own: one on the macro
+        // invocation is IGNORED by rustc, and per-item allows cost 3.5 KB more
+        // than the target allows, so the file gets ONE inner attribute
+        assert!(out.starts_with("#![allow(non_upper_case_globals)]\nuse "), "{out}");
+        assert!(
+            out.contains(
+                "thread_local! {\n\
+                 static __SH_OUTFILE_TL: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };\n\
+                 static __SHV_d: RefCell<String> = const { RefCell::new(String::new()) };\n}"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("non_upper_case_globals").count(), 1, "{out}");
+        assert!(!out.contains("thread_local! { static"), "one-line form must go: {out}");
+        assert!(!out.contains("std::sync::Mutex"), "{out}");
+        assert!(out.contains("std::fs::File"), "File stays qualified: {out}");
+        // the body is untouched
+        assert!(out.contains("__SH_RC.store(0, Ordering::Relaxed);"), "{out}");
+    }
+
+    // A lone declaration is cheaper left as it is: the import line and the
+    // block header would cost more than the wrapper they replace.
+    #[test]
+    fn single_declaration_and_unpaid_import_stay_put() {
+        let src = "\
+static __SH_ARGV: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());\n\
+\n\
+fn main() -> std::process::ExitCode {\n\
+    __SH_ARGV.lock().unwrap();\n\
+    std::process::ExitCode::SUCCESS\n\
+}\n";
+        assert_eq!(compact_prelude(src.to_string()), src);
+    }
+
+    // The block form's items are declarations of their own, so an orphaned one
+    // is pruned inside the block and an emptied block goes with its `#[allow]`.
+    #[test]
+    fn block_item_is_pruned_and_emptied_block_goes() {
+        let src = "\
+use std::sync::Mutex;\n\
+\n\
+static __SH_OUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);\n\
+\n\
+#[allow(non_upper_case_globals)]\n\
+thread_local! {\n\
+static __SHV_dead: RefCell<String> = const { RefCell::new(String::new()) };\n\
+}\n\
+\n\
+fn main() -> std::process::ExitCode {\n\
+    __SH_OUT.lock().unwrap();\n\
+    std::process::ExitCode::SUCCESS\n\
+}\n";
+        let out = prune_unused_statics(src.to_string());
+        assert!(!out.contains("__SHV_dead"), "{out}");
+        assert!(!out.contains("thread_local!"), "emptied block must go: {out}");
+        assert!(!out.contains("non_upper_case_globals"), "{out}");
+        assert!(out.contains("static __SH_OUT: Mutex"), "{out}");
+        assert!(out.contains("use std::sync::Mutex;\n"), "{out}");
+    }
+
+    // A block whose items are all still referenced keeps them.
+    #[test]
+    fn block_keeps_a_referenced_item() {
+        let src = "\
+#[allow(non_upper_case_globals)]\n\
+thread_local! {\n\
+static __SHV_live: RefCell<String> = const { RefCell::new(String::new()) };\n\
+static __SHV_dead: RefCell<String> = const { RefCell::new(String::new()) };\n\
+}\n\
+\n\
+fn main() -> std::process::ExitCode {\n\
+    __SHV_live.with(|v| { let _ = v; });\n\
+    std::process::ExitCode::SUCCESS\n\
+}\n";
+        let out = prune_unused_statics(src.to_string());
+        assert!(out.contains("__SHV_live"), "{out}");
+        assert!(!out.contains("__SHV_dead"), "{out}");
+        assert!(out.contains("thread_local! {"), "the block survives: {out}");
+    }
+
+    // `std::cmp::Ordering::Equal` is NOT a bare mention of an imported
+    // `Ordering`, so the dead `use std::sync::atomic::Ordering;` goes — the
+    // mistake this replaces was keeping it forever (33 B in every sort render).
+    #[test]
+    fn imports_are_derived_from_bare_mentions() {
+        let dead = "\
+use std::sync::atomic::Ordering;\n\
+\n\
+fn main() -> std::process::ExitCode {\n\
+    let _ = a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);\n\
+    std::process::ExitCode::SUCCESS\n\
+}\n";
+        let out = rebuild_prelude_imports(dead.to_string());
+        assert!(!out.contains("use std::sync"), "{out}");
+        let live = dead.replace("std::cmp::Ordering::Equal", "Ordering::Relaxed");
+        let out = rebuild_prelude_imports(live);
+        assert!(out.contains("use std::sync::atomic::Ordering;"), "{out}");
+    }
+}
+
 fn prune_unused_statics(text: String) -> String {
     const STATICS: &[&str] = &[
         "__SH_RC", "__SH_ARGV", "__SH_OUT", "__SH_OUTFILE_TL", "__SH_STDIN",
@@ -3794,8 +5019,59 @@ fn prune_unused_statics(text: String) -> String {
             drop.push(i);
         }
     }
-    if drop.is_empty() {
-        return text;
+    // The compacted form (`compact_prelude`, PLAN v199): `thread_local! {` on
+    // its own line, one `static NAME: …;` item per name, `}` at column 0.
+    // Every item declares one name, so each is pruned on its own, and a block
+    // whose items all go goes entirely — header, braces, and the `#[allow]`
+    // line that opened it.
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut b = 0;
+    while b < lines.len() {
+        if lines[b].trim_end() == "thread_local! {" {
+            let mut j = b + 1;
+            while j < lines.len() && lines[j].trim_end() != "}" {
+                j += 1;
+            }
+            if j < lines.len() {
+                blocks.push((b, j));
+                b = j + 1;
+                continue;
+            }
+        }
+        b += 1;
+    }
+    for (open, close) in &blocks {
+        for k in (open + 1)..*close {
+            let Some(rest) = lines[k].trim_start().strip_prefix("static ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !rest[name.len()..].starts_with(':') {
+                continue;
+            }
+            let used = lines
+                .iter()
+                .enumerate()
+                .any(|(i, l)| i != k && mentions_ident(l, &name));
+            if !used {
+                drop.push(k);
+            }
+        }
+    }
+    for (open, close) in &blocks {
+        let (open, close) = (*open, *close);
+        let any = ((open + 1)..close)
+            .any(|k| lines[k].trim_start().starts_with("static ") && !drop.contains(&k));
+        if !any {
+            drop.push(open);
+            drop.push(close);
+            if open > 0 && lines[open - 1].trim_end() == "#[allow(non_upper_case_globals)]" {
+                drop.push(open - 1);
+            }
+        }
     }
     let mut out = String::with_capacity(text.len());
     for (i, line) in lines.iter().enumerate() {
@@ -3811,12 +5087,11 @@ fn prune_unused_statics(text: String) -> String {
     while out.contains("\n\n\n") {
         out = out.replace("\n\n\n", "\n\n");
     }
-    // the Ordering import is only needed when an atomic is used
-    if !out.replace("use std::sync::atomic::Ordering;", "").contains("Ordering::") {
-        out = out.replace("use std::sync::atomic::Ordering;\n\n", "");
-        out = out.replace("use std::sync::atomic::Ordering;\n", "");
-    }
-    out
+    // The imports are DERIVED from what the surviving text spells bare: a
+    // pruned static can be the last user of an imported name, and an unused
+    // import is a warning (PLAN v199 replaced the `Ordering`-only check with
+    // this, which also covers a grouped line).
+    rebuild_prelude_imports(out)
 }
 
 #[cfg(test)]
@@ -4168,7 +5443,18 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // full extglob matcher must not also carry the small one.
     let text = route_simple_matches_to_the_full_engine(text);
     let text = prune_unused_helpers(text);
+    // PLAN v200: helper-vs-inline for a metadata predicate, by call count in
+    // THIS render — then prune again, because inlining `fowner` can leave the
+    // `uid` body it called with no remaining caller.
+    let text = compact_predicates(text);
+    let text = prune_unused_helpers(text);
     let text = prune_unused_statics(text);
+    // PLAN v199: compact the module-root prelude ONCE, after the first prune has
+    // decided which declarations survive. It must sit between the two prunes:
+    // the second one sees the block/grouped form (it prunes inside the block and
+    // re-derives the imports), so compacting later would leave that code dead
+    // and compacting earlier would fuse declarations the prune then cannot see.
+    let text = compact_prelude(text);
     // Bash seeds the positionals before the first command (see the pass).
     let text = seed_positional_argv(text);
     let text = drop_dead_rc_stores(text);
@@ -4178,6 +5464,10 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // that nothing reads. The pass is idempotent and name-based, so a
     // second run costs nothing and cannot dangle a reference.
     let text = prune_unused_statics(text);
+    // …and the register's SPELLING last: every survivor of the plan becomes
+    // `__sh_rc.set(…)` / `__sh_rc.get()` over a thread-local `Cell`, and the
+    // atomic import the old spelling needed goes with it (PLAN v201).
+    let text = cell_register(text);
     // `strip_str_lit_refs` ran early (before the comments were stripped and
     // before the prunes), and its ad-hoc byte scan can be desynced by a `&"`
     // that sits INSIDE a literal or a comment — text the prunes then delete.
@@ -4370,16 +5660,6 @@ impl Render {
         true
     }
 
-    /// Remove every reference to the exit-status register from ONE emitted
-    /// unit (`rc_disabled` only). Textual by construction: the register is
-    /// an `AtomicI32` that only ever appears as a `store(…, Ordering::Relaxed)`
-    /// side effect or a `load(Ordering::Relaxed)` value, and the arm that
-    /// emits it always keeps whichever of {the side effect, the value} the
-    /// host expression needs elsewhere (the stored value is never the
-    /// expression's only effect: shell-outs, spawns and captures all have
-    /// their own). A load becomes `0` — the register can hold nothing else
-    /// the source could have observed, and the program has no status read
-    /// by the verdict that set `rc_disabled`.
     /// Emit a statement's trailing `__SH_RC.store(0, …)` only when the
     /// shared Plan-4 liveness keeps it. A statement whose status write is
     /// provably unread (nothing observes `$?` before the register is
@@ -4392,117 +5672,17 @@ impl Render {
         self.emit("__SH_RC.store(0, Ordering::Relaxed);");
     }
 
+    /// A render whose source carries no status at all (`rc_disabled`): every
+    /// register mention in the emitted unit is bookkeeping, so the unit goes
+    /// through `strip_register_refs`.
     fn rc_strip(&self, s: &str) -> String {
-        if !self.rc_disabled || !s.contains("__SH_RC") {
+        if !self.rc_disabled {
             return s.to_string();
         }
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s;
-        while let Some(i) = rest.find("__SH_RC") {
-            out.push_str(&rest[..i]);
-            let tail = &rest[i..];
-            if tail.starts_with("__SH_RC.store(") {
-                // delete the whole call statement, optional ` { `/`;` kept
-                let Some(end) = Self::match_paren(tail, "__SH_RC.store(".len() - 1) else {
-                    out.push_str("__SH_RC");
-                    rest = &tail["__SH_RC".len()..];
-                    continue;
-                };
-                // A store of a CALL is the STATEMENT itself — a status-only
-                // command such as `store(__sh_rm(…))` — not bookkeeping.
-                // Deleting it deletes the command (measured: `mkdir sub`,
-                // `touch a.sh` and `rm -rf $d` disappeared from every
-                // rc-disabled program, and three corpus examples went
-                // equivalence-red with the filesystem untouched). Keep the
-                // call, drop the register: `let _ = <call>;`. A store of a
-                // PLAIN value (identifier/number/bool) is bookkeeping and
-                // goes — the decision is the value's SHAPE, so a helper
-                // added later cannot silently become droppable.
-                if let Some(arg) = tail
-                    .get("__SH_RC.store(".len()..end - 1)
-                {
-                    if let Some(value) = split_args(arg).into_iter().next() {
-                        let value = value.trim();
-                        if value.contains('(') {
-                            let mut k = end;
-                            let bytes = tail.as_bytes();
-                            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                                k += 1;
-                            }
-                            if k < bytes.len() && bytes[k] == b';' {
-                                k += 1;
-                            }
-                            out.push_str(&format!("let _ = {value};"));
-                            rest = &tail[k..];
-                            continue;
-                        }
-                    }
-                }
-                let mut after = end;
-                // swallow the trailing `;` (and any whitespace before it)
-                let bytes = tail.as_bytes();
-                let mut k = end;
-                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                    k += 1;
-                }
-                if k < bytes.len() && bytes[k] == b';' {
-                    after = k + 1;
-                } else {
-                    after = end;
-                }
-                // When the store was the ONLY content on its line, the
-                // removal leaves an empty line — a blank in the middle of a
-                // multi-line emit (`while { let __sh_field = …; <store>; __sh_gotline }`,
-                // the py read-loop). Swallow the trailing newline too, but
-                // never a leading one: the line we are on must not merge
-                // with the line before it.
-                let line_start = out.rfind('\n').map(|p| p + 1).unwrap_or(0);
-                let prefix_blank = out[line_start..].trim().is_empty();
-                if prefix_blank {
-                    let mut n = after;
-                    while n < tail.len() && (tail.as_bytes()[n] == b' ' || tail.as_bytes()[n] == b'\t')
-                    {
-                        n += 1;
-                    }
-                    if n < tail.len() && tail.as_bytes()[n] == b'\n' {
-                        after = n + 1;
-                    }
-                }
-                rest = &tail[after..];
-            } else if tail.starts_with("__SH_RC.load(") {
-                let Some(end) = Self::match_paren(tail, "__SH_RC.load(".len() - 1) else {
-                    out.push('0');
-                    rest = &tail["__SH_RC".len()..];
-                    continue;
-                };
-                out.push('0');
-                rest = &tail[end..];
-            } else {
-                out.push_str("__SH_RC");
-                rest = &tail["__SH_RC".len()..];
-            }
-        }
-        out.push_str(rest);
-        out
+        strip_register_refs(s)
     }
 
-    /// Index just past the `)` matching the `(` at `open` in `s`.
-    fn match_paren(s: &str, open: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        for (i, c) in s.char_indices().skip_while(|(i, _)| *i < open) {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
+
 
     /// Emit a MULTI-LINE statement unit, one line at a time so every line
     /// carries the current indent (a single `emit` prefixes only the first
@@ -17435,6 +18615,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 || (l.contains("fn main(") && !l.contains("fn main()"))
         });
         if seen_var {
+            // Measured (PLAN v199): removing this attribute puts 163
+            // `non_upper_case_globals` warnings into the corpus, so it stays.
             self.emit("#[allow(non_upper_case_globals)]");
             self.emit("fn main() -> std::process::ExitCode {");
             let decls = self.entry_decls(&crate::shir_passes::list_profile::Scope::Main);
@@ -17616,8 +18798,8 @@ const HELPER_ORDER: &[&str] = &[
     "match_simple", "match_simple_ch", "match_class", "match_class_ch", "match_esc", "match_esc_ch",
     "fnmatch", "fnmatch_ch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "argv", "glob", "brace", "sleep", "rand", "uid", "euid", "gid", "hostname", "grepmatches", "regex", "regex_posix",
-    "mtime", "access", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
-    "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
+    "access", "fowner", "fgroup", "samefile", "wait_all", "bg",
+    "aindex",
     "div", "mod", "ret_rc", "capture", "run_traps", "lines",
     "rm", "mkdir", "touch", "catf", "cat_stmt", "mktemp", "basename_args", "dirname_args",
     "sink",
@@ -19465,10 +20647,6 @@ fn helper_source(h: &str) -> &'static str {
         // NANOSECONDS, and `None` for a path that cannot be stat'd: bash's
         // `-nt`/`-ot` compare the full timestamp (two files created in the
         // same second still order) and treat a MISSING side specially.
-        "mtime" => r#"fn __sh_mtime_ns(s: &str) -> Option<i128> {
-    let t = std::fs::metadata(s).ok()?.modified().ok()?;
-    Some(t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0))
-}"#,
         "access" => r#"fn __sh_access(p: &str, want: u32) -> bool {
     // `test -r/-w/-x` is access(2): the requesting process's permission
     // CLASS, not `open()` — a directory is writable without being openable
@@ -19488,10 +20666,6 @@ fn helper_source(h: &str) -> &'static str {
         mode & 7
     };
     bits & want != 0
-}"#,
-        "fmode" => r#"fn __sh_fmode(s: &str, bits: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(s).map(|m| (m.mode() & bits) == bits).unwrap_or(false)
 }"#,
         "uid" => r#"fn __sh_uid() -> u32 {
     std::fs::read_to_string("/proc/self/status").ok()
@@ -19525,23 +20699,14 @@ fn helper_source(h: &str) -> &'static str {
     let uid = __sh_uid();
     std::fs::metadata(s).is_ok_and(|m| m.uid() == uid)
 }"#,
+        "samefile" => r#"fn __sh_samefile(p: &str, q: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(p), std::fs::metadata(q)) { (Ok(__sh_a), Ok(__sh_b)) => __sh_a.dev() == __sh_b.dev() && __sh_a.ino() == __sh_b.ino(), _ => false }
+}"#,
         "fgroup" => r#"fn __sh_fgroup(s: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     let gid = __sh_gid();
     std::fs::metadata(s).is_ok_and(|m| m.gid() == gid)
-}"#,
-        "fnewer" => r#"fn __sh_fnewer(s: &str) -> bool {
-    // -N: modified after last read — approximate with mtime > atime
-    std::fs::metadata(s).map(|m| {
-        m.modified().and_then(|mt| m.accessed().map(|at| mt > at)).unwrap_or(false)
-    }).unwrap_or(false)
-}"#,
-        "samefile" => r#"fn __sh_samefile(a: &str, b: &str) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
-        _ => false,
-    }
 }"#,
         "grepmatches" => r#"fn __sh_grepmatches(text: &str, pat: &str, flags: &str) -> (String, i32) {
     // grep -o without spawning grep: the pattern is POSIX BRE by default
@@ -19640,23 +20805,6 @@ fn helper_source(h: &str) -> &'static str {
         }
         Err(_) => {}
     }
-}"#,
-        "fexists" => r#"fn __sh_fexists(s: &str) -> bool { std::path::Path::new(s).exists() }"#,
-        "fdir" => r#"fn __sh_fdir(s: &str) -> bool { std::path::Path::new(s).is_dir() }"#,
-        "freg" => r#"fn __sh_freg(s: &str) -> bool { std::path::Path::new(s).is_file() }"#,
-        "fsym" => r#"fn __sh_fsym(s: &str) -> bool {
-    std::fs::symlink_metadata(s).map(|m| m.file_type().is_symlink()).unwrap_or(false)
-}"#,
-        "fread" => r#"fn __sh_fread(s: &str) -> bool { std::fs::File::open(s).is_ok() }"#,
-        "fwrite" => r#"fn __sh_fwrite(s: &str) -> bool {
-    std::fs::OpenOptions::new().write(true).open(s).is_ok()
-}"#,
-        "fexec" => r#"fn __sh_fexec(s: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(s).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-}"#,
-        "fsize" => r#"fn __sh_fsize(s: &str) -> i64 {
-    std::fs::metadata(s).map(|m| m.len() as i64).unwrap_or(0)
 }"#,
         "aindex" => r#"fn __sh_aindex(v: &[String], k: i64) -> String {
     v.get(k as usize).cloned().unwrap_or_default()
@@ -20602,12 +21750,28 @@ fn test_tokens(s: &str) -> Option<Vec<TTok>> {
                 }
                 let word: String = ch[start..i].iter().collect();
                 match word.as_str() {
-                    "-a" => out.push(TTok::And),
+                    // `-a` is BOTH spellings in bash: `[ -a FILE ]` is
+                    // "exists" (the obsolescent unary), `[ X -a Y ]` is AND.
+                    // It is the AND operator only where an operand could END
+                    // (an operand or `)` came just before); a leading `-a` is
+                    // the unary test. Treating it as AND always DROPPED the
+                    // whole condition for `[ -a f ]` — found by
+                    // `harness/rs-test-ops.sh` on its first run.
+                    "-a" => {
+                        if matches!(
+                            out.last(),
+                            Some(TTok::Operand(_)) | Some(TTok::RParen)
+                        ) {
+                            out.push(TTok::And)
+                        } else {
+                            out.push(TTok::Unary(word));
+                        }
+                    }
                     "-o" => out.push(TTok::Or),
                     "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt" | "-ot" | "-ef" => {
                         out.push(TTok::Bin(word));
                     }
-                    "-f" | "-d" | "-e" | "-r" | "-w" | "-x" | "-s" | "-L" | "-h" | "-n"
+                    "-f" | "-d" | "-e" | "-a" | "-r" | "-w" | "-x" | "-s" | "-L" | "-h" | "-n"
                     | "-z" | "-t" | "-p" | "-S" | "-b" | "-c" | "-u" | "-g" | "-k" | "-N"
                     | "-O" | "-G" => {
                         out.push(TTok::Unary(word));
@@ -20827,6 +21991,12 @@ impl<'a, 'r> TestParser<'a, 'r> {
             // Each spelling is the helper body specialised to the predicate
             // (`add_helper` is not called, so the definition is not emitted).
             "-f" => format!("std::path::Path::new(&{operand}).is_file()"),
+            // `-a` is bash's (obsolescent) FILE EXISTS, exactly `-e`: it follows
+            // symlinks, so a dangling link is FALSE. It used to fall through to
+            // the non-empty-string default, which made `[ -a missing ]` true —
+            // found by `harness/rs-test-ops.sh` on its first run (8 of 84 cells:
+            // every `-a` cell on a missing path or a dangling link).
+            "-a" => format!("std::path::Path::new(&{operand}).exists()"),
             "-d" => format!("std::path::Path::new(&{operand}).is_dir()"),
             "-e" => format!("std::path::Path::new(&{operand}).exists()"),
             // access(2) semantics, one helper for the three modes: the
@@ -20864,10 +22034,13 @@ impl<'a, 'r> TestParser<'a, 'r> {
                 self.render.add_helper("fgroup");
                 format!("__sh_fgroup(&{operand})")
             }
-            "-N" => {
-                self.render.add_helper("fnewer");
-                format!("__sh_fnewer(&{operand})")
-            }
+            // PLAN v200: ONE predicate text per operator. The `test` spelling
+            // used to call `__sh_fnewer` (a second implementation of the same
+            // stat question, which emitted in 0 of 556 corpus renders because
+            // every corpus `-N` uses the bracket form); it now renders the
+            // shared handler's text, so `test -N x` and `[ -N x ]` ship the
+            // same predicate. `add_helper` is not called: there is no body.
+            "-N" => crate::render_ext_expr::handlers::all_nodes::fs_modified_since_read_rust(operand),
             "-t" => {
                 // `[ -t N ]` — a TTY test; the gate's fds are not TTYs
                 "false".to_string()
@@ -21109,15 +22282,22 @@ impl<'a, 'r> TestParser<'a, 'r> {
             // b` is false when a is missing, TRUE when only b is missing,
             // and compares at nanosecond precision otherwise (measured);
             // `-ot` is the mirror image.
-            "-nt" | "-ot" => {
-                self.render.add_helper("mtime");
-                let cmp = if op == "-nt" { ">" } else { "<" };
-                let only_known = if op == "-nt" { "(Some(_), None) => true" } else { "(None, Some(_)) => true" };
-                format!(
-                    "(match (__sh_mtime_ns(&{lhs}), __sh_mtime_ns(&{rhs})) {{ (Some(__sh_l), Some(__sh_r)) => __sh_l {cmp} __sh_r, {only_known}, _ => false }})"
-                )
-            }
+            // PLAN v200: the shared handler is the ONLY implementation of
+            // `-nt`/`-ot`/`-ef` now. The `__sh_mtime_ns` / `__sh_samefile`
+            // bodies they used to call are retired (no registration path is
+            // left), so both spellings ship one text and one behaviour.
+            "-nt" | "-ot" => crate::render_ext_expr::handlers::all_nodes::fs_newer_than_rust(
+                lhs,
+                rhs,
+                op == "-nt",
+            ),
+            // `-ef` keeps a helper SHAPE for the ≥2-site render
+            // (`parse-samefile-operator` is the corpus's only one), but its
+            // body is the same device+inode chain the `[ ]` spelling inlines
+            // (measured: inlining both sites cost +107 B there, so the body is
+            // that chain with `p`/`q` where the operands go).
             "-ef" => {
+
                 self.render.add_helper("samefile");
                 format!("__sh_samefile(&{lhs}, &{rhs})")
             }
@@ -26651,8 +27831,10 @@ mod tests {
             out.contains("num_bigint"),
             "arith on the huge var lost its BigInt rendering:\n{out}"
         );
+        // the prelude imports `Cell` (PLAN v199), so the test pins the TYPE,
+        // not the qualified spelling: `x` must still be the i64 cell
         assert!(
-            out.contains("__SHV_x: std::cell::Cell<i64>"),
+            out.contains("__SHV_x: Cell<i64>"),
             "the unrelated small var left the i64 path:\n{out}"
         );
     }
@@ -27049,8 +28231,10 @@ mod tests {
         // `$?` observes the previous status — the write before it must
         // stay, so the register is not elided wholesale.
         let out = render("false\necho \"rc=$?\"\n");
+        // the write must not be elided before its reader: the reader carries
+        // the written value (`(1)`), whether through the register or fused
         assert!(
-            out.contains("__SH_RC.store(") && out.contains("__SH_RC.load"),
+            out.contains("println!(\"rc={}\", (1))"),
             "status read lost:\n{out}"
         );
     }
@@ -27526,7 +28710,7 @@ echo \"n=$# 1=[$1]\"\n";
         // text (the push loop's `cat(&[vec![c]])` IS `vec![c]`). Pin the
         // property directly — a static/borrowed list would fail both.
         assert!(
-            out.contains("static __SHV_xs: std::cell::RefCell<Vec<String>>"),
+            out.contains("static __SHV_xs: RefCell<Vec<String>>"),
             "owned home dropped:\n{out}"
         );
         assert!(out.contains(".push("), "owned append dropped:\n{out}");
@@ -27544,8 +28728,9 @@ echo \"n=$# 1=[$1]\"\n";
         // `false` stores 1 and can be the final status, so the register
         // and the exit epilogue must survive even with no `$?` read.
         let out = render("echo hi\nfalse\n");
-        assert!(out.contains("__SH_RC.store(1"), "{out}");
-        assert!(out.contains("ExitCode::from(__SH_RC.load"), "{out}");
+        // the store and the exit read are adjacent, so the value travels into
+        // the read (v201): same status, no register round trip
+        assert!(out.contains("ExitCode::from((1) as u8)"), "{out}");
     }
 
     #[test]
@@ -27556,15 +28741,17 @@ echo \"n=$# 1=[$1]\"\n";
         // bash (`exit 300` is 44) and what `process::exit` did anyway.
         let out = render("false\n");
         assert!(out.contains("fn main() -> std::process::ExitCode {"), "{out}");
+        // the tail read of the final status, with the last store's value fused
+        // into it (v201) — the register itself is gone from this program
         assert!(
-            out.contains("std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)"),
+            out.contains("std::process::ExitCode::from((1) as u8)"),
             "{out}"
         );
-        assert!(!out.contains("process::exit(__SH_RC.load"), "{out}");
+        assert!(!out.contains("__SH_RC"), "register kept for one status: {out}");
         // the tail is an EXPRESSION: a statement would fall off the end of
         // an `-> ExitCode` fn and fail to type-check
         assert!(
-            !out.contains("ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8);"),
+            !out.contains("as u8);\n}"),
             "tail carries a semicolon:\n{out}"
         );
     }
@@ -27762,9 +28949,10 @@ echo \"n=$# 1=[$1]\"\n";
 
     #[test]
     fn exit_status_kept_when_status_is_read() {
-        // A `$?` read keeps the register regardless of the store values.
+        // A `$?` read keeps the preceding status VALUE — here the adjacent
+        // store's `1` travels into the print (v201)
         let out = render("false\necho \"x$?\"\n");
-        assert!(out.contains("__SH_RC.load"), "{out}");
+        assert!(out.contains("println!(\"x{}\", (1))"), "{out}");
     }
 
     #[test]
@@ -28094,20 +29282,28 @@ echo \"n=$# 1=[$1]\"\n";
         // any second load may read any earlier store: nothing is dead
         let read = "fn main() {\n    __SH_RC.store(1, Ordering::Relaxed);\n    if __SH_RC.load(Ordering::Relaxed) != 0 { __SH_RC.store(2, Ordering::Relaxed); }\n    if __SH_RC.load(Ordering::Relaxed) == 2 { __SH_RC.store(0, Ordering::Relaxed); }\n    __SH_RC.store(0, Ordering::Relaxed);\n}\n";
         let out = super::drop_dead_rc_stores(read.to_string());
-        assert_eq!(out.matches("__SH_RC.store").count(), 4, "{out}");
-        // a store that SHARES its line with a statement is not a standalone
-        // store: the line must survive intact (it carries the output)
+        // the three in the straight line and behind the reads stay; the one
+        // AFTER every read is dead (v201: nothing observes it)
+        assert_eq!(out.matches("__SH_RC.store").count(), 3, "{out}");
+        // a store that SHARES its line with a statement: the LINE must survive
+        // (it carries the output) even though the WRITE in it is dead (v201 —
+        // the plan removes the write, never the rest of the line)
         let shared = "fn main() {\n    __SH_RC.store(0, Ordering::Relaxed); println!(\"kept\");\n}\n";
         let out = super::drop_dead_rc_stores(shared.to_string());
         assert!(out.contains("println!(\"kept\")"), "{out}");
-        assert!(out.contains("__SH_RC.store(0"), "{out}");
+        assert!(!out.contains("__SH_RC.store(0"), "{out}");
         // a store whose ARGUMENT runs the command keeps its line: the run
         // (and its output) would go with it
         // the single read observes the last store BEFORE it, even when
         // more stores follow it
         let late = "fn main() {\n    print!(\"a\");\n    __SH_RC.store(7, Ordering::Relaxed);\n    println!(\"{}\", __SH_RC.load(Ordering::Relaxed));\n    __SH_RC.store(0, Ordering::Relaxed);\n    return std::process::ExitCode::SUCCESS;\n}\n";
         let out = super::drop_dead_rc_stores(late.to_string());
-        assert!(out.contains("__SH_RC.store(7"), "the feeding store must stay: {out}");
+        // the feeding store's VALUE must reach the read — here it moves into
+        // the print (v201); the store itself is no longer needed
+        assert!(
+            out.contains("__SH_RC.store(7") || out.contains("println!(\"{}\", (7))"),
+            "the feeding value must stay: {out}"
+        );
         assert!(!out.contains("__SH_RC.store(0"), "the store after the read is dead: {out}");
         let runs = "fn main() {\n    __SH_RC.store(__sh_run(\"'basename\' \'/\'\"), Ordering::Relaxed);\n}\n";
         let out = super::drop_dead_rc_stores(runs.to_string());
@@ -28468,17 +29664,21 @@ echo \"n=$# 1=[$1]\"\n";
                 &["__sh_access(", "0o111"],
             ),
         ];
-        let helpers = [
-            "__sh_rm(", "__sh_mkdir(", "__sh_touch(", "__sh_sleep(", "__sh_freg(", "__sh_fdir(",
-            "__sh_fexists(", "__sh_fsym(", "__sh_fsize(", "__sh_fread(", "__sh_fwrite(",
-            "__sh_fexec(", "__sh_fmode(",
+        // PLAN v200: these bodies are RETIRED from the registry, so the
+        // absence below is structural, not the vacuous "nothing registered
+        // it" that the old list asserted while 1,344 B of bodies sat in
+        // `helper_source` (see `retired_metadata_bodies_are_gone_from_the_registry`).
+        let retired = [
+            "__sh_freg(", "__sh_fdir(", "__sh_fexists(", "__sh_fsym(", "__sh_fsize(",
+            "__sh_fread(", "__sh_fwrite(", "__sh_fexec(", "__sh_fmode(", "__sh_fnewer(",
+            "__sh_mtime_ns(",
         ];
         for (name, src, markers) in cases {
             let out = render_rs(src);
-            for helper in helpers {
+            for helper in retired {
                 assert!(
                     !out.contains(helper),
-                    "{name}: helper {helper} emitted:\n{out}"
+                    "{name}: retired body {helper} still emitted:\n{out}"
                 );
             }
             for marker in *markers {
@@ -29592,8 +30792,12 @@ echo \"[${u//#a/Q}]\"\n";
         }
         let prog = render_rs(&src);
         assert!(
-            prog.contains("__sh_mtime_ns("),
-            "the `test` spelling did not reach the timestamp arm:\n{prog}"
+            prog.contains("let __sh_a = std::fs::metadata("),
+            "the `test` spelling did not reach the shared timestamp predicate:\n{prog}"
+        );
+        assert!(
+            !prog.contains("__sh_mtime_ns("),
+            "the retired `__sh_mtime_ns` body is still called:\n{prog}"
         );
         assert!(
             !prog.contains("__sh_spawn(") && !prog.contains("/* TODO"),
@@ -30320,41 +31524,89 @@ echo \"[${u//#a/Q}]\"\n";
         }
     }
 
-    fn fs_predicates_refuse_what_std_cannot_name() {
-        for (name, src, keep) in [
-            ("owner", "if [ -O /dev/null ]; then echo o; fi\n", "__sh_fowner("),
-            ("group", "if [ -G /dev/null ]; then echo g; fi\n", "__sh_fgroup("),
-            // A variable with a SUFFIX is not a plain path operand: the
-            // rendered value is a format!, which the node cannot take as a
-            // static literal — the exact `__sh_samefile` call stays.
-            (
-                "suffixed operand",
-                "if [ \"$d/x\" -ef b ]; then echo s; fi\n",
-                "__sh_samefile(",
-            ),
-            // A compound `-a` test keeps the shell's own parse of BOTH
-            // operands; lifting only the `-ef` half would change the shape.
-            (
-                "compound -a",
-                "if [ \"$A\" -ef \"$B\" -a -e c ]; then echo c; fi\n",
-                "__sh_samefile(",
-            ),
-            // The COMMAND spelling, not the `[ … ]` builtin: its condition
-            // renderer runs the command for its exit status, and an Ext node
-            // there is evaluated as a string with the status write dropped —
-            // lifting it made parse-ef-test-operator print "same file" where
-            // bash prints nothing. The helper is exact, so it stays.
-            ("command spelling", "if test a -ef b; then echo t; fi\n", "__sh_samefile("),
+    /// PLAN v200: every spelling of a metadata predicate renders ONE text.
+    /// Before, the `test` builtin called a helper (`__sh_samefile`, or
+    /// `__sh_fnewer` for `-N`) whose body was a second implementation of the
+    /// same stat question that `[ … ]` answered with the shared chain — so the
+    /// behaviour of a program depended on the spelling it used. The TEXT is
+    /// now shared; only the SHAPE (inlined at one call site, a helper at two or
+    /// more) follows the call count.
+    fn fs_predicates_render_one_text_for_every_spelling() {
+        for (name, src, marker) in [
+            ("owner", "if [ -O /dev/null ]; then echo o; fi\n", "m.uid() == uid"),
+            ("group", "if [ -G /dev/null ]; then echo g; fi\n", "m.gid() == gid"),
+            ("suffixed operand", "if [ \"$d/x\" -ef b ]; then echo s; fi\n", "__sh_a.dev() == __sh_b.dev()"),
+            ("compound -a", "if [ \"$A\" -ef \"$B\" -a -e c ]; then echo c; fi\n", "__sh_a.dev() == __sh_b.dev()"),
+            ("command spelling", "if test a -ef b; then echo t; fi\n", "__sh_a.dev() == __sh_b.dev()"),
+            ("bracket spelling", "if [ a -ef b ]; then echo b; fi\n", "__sh_a.dev() == __sh_b.dev()"),
+            ("-N command", "if test -N a; then echo n; fi\n", "__sh_mt > __sh_at"),
+            ("-N bracket", "if [ -N a ]; then echo n; fi\n", "__sh_mt > __sh_at"),
+            ("-nt command", "a=/dev/null; if test \"$a\" -nt /dev/null; then echo n; fi\n", "let __sh_a = std::fs::metadata("),
+            ("-nt bracket", "a=/dev/null; if [ \"$a\" -nt /dev/null ]; then echo n; fi\n", "let __sh_a = std::fs::metadata("),
         ] {
             let prog = render_rs(src);
             assert!(
-                !prog.contains("MetadataExt; match") && !prog.contains("__sh_mt > __sh_at"),
-                "{name}: lifted a shape it must refuse:\n{prog}"
+                prog.contains(marker),
+                "{name}: the metadata predicate text {marker:?} is missing:\n{prog}"
             );
-            assert!(
-                prog.contains(keep) || prog.contains("__sh_spawn(") || prog.contains("__sh_run("),
-                "{name}: the refused shape lost its exact rendering (no {keep:?}):\n{prog}"
-            );
+            // ONE call site is the inline regime: no helper body may survive.
+            for gone in ["fn __sh_samefile(", "fn __sh_fnewer(", "fn __sh_mtime_ns(", "fn __sh_fowner("] {
+                assert!(
+                    !prog.contains(gone),
+                    "{name}: one call site kept a helper body ({gone}):\n{prog}"
+                );
+            }
+        }
+    }
+
+    /// PLAN v200 (item 2): the count decides the shape — one call site inlines
+    /// and drops the body, two keep one body and two calls. The corpus's only
+    /// two-site predicate is `parse-samefile-operator` (`-ef` twice).
+    #[test]
+    fn compact_predicates_keeps_a_helper_for_two_calls_and_inlines_one() {
+        // The `test` spelling, because that is the one that reaches the
+        // backend's `binary_test` arm and therefore has a helper to keep; the
+        // `[ … ]` spelling is answered by the shared handler, whose chain is
+        // inline by construction (same TEXT, see the test above).
+        let one = render_rs("a=/dev/null\nb=/dev/null\nif test \"$a\" -ef \"$b\"; then echo y; fi\n");
+        assert!(!one.contains("fn __sh_samefile("), "one site kept the body:\n{one}");
+        assert!(one.contains("__sh_a.dev() == __sh_b.dev()"), "one site did not inline:\n{one}");
+        let two = render_rs(
+            "a=/dev/null\nb=/dev/null\nif test \"$a\" -ef \"$b\"; then echo y; fi\nif test \"$b\" -ef \"$a\"; then echo z; fi\n",
+        );
+        assert!(two.contains("fn __sh_samefile("), "two sites lost the body:\n{two}");
+        // `strip_str_lit_refs` drops the `&` before a literal, so count the
+        // call statements rather than the `&` spelling.
+        assert_eq!(two.matches("if __sh_samefile(").count(), 2, "two sites did not call it twice:\n{two}");
+    }
+
+    /// An inlined predicate MOVES the operand text into the body; it must not
+    /// copy it (a duplicated operand would evaluate a substitution twice).
+    #[test]
+    fn inlined_predicate_moves_the_operand_expression_once() {
+        let text = "fn __sh_fowner(s: &str) -> bool {\n    use std::os::unix::fs::MetadataExt;\n    let uid = __sh_uid();\n    std::fs::metadata(s).is_ok_and(|m| m.uid() == uid)\n}\n\nfn main() {\n    let t = \"x\".to_string();\n    if __sh_fowner(&t) { print!(\"y\\n\"); }\n}\n";
+        let out = compact_predicates(text.to_string());
+        assert!(!out.contains("fn __sh_fowner("), "the body survived:\n{out}");
+        assert!(out.contains("std::fs::metadata(&t)"), "the body did not take the operand:\n{out}");
+        assert_eq!(out.matches("&t").count(), 1, "the operand text was duplicated:\n{out}");
+    }
+
+    /// PLAN v200 (item 3): the retired metadata bodies are not merely unused,
+    /// they are out of the registry. The old negative assertion listed their
+    /// `fn` names and asserted absence from a render — green for every one of
+    /// them, because no emitter ever registered them.
+    #[test]
+    fn retired_metadata_bodies_are_gone_from_the_registry() {
+        for name in [
+            "freg", "fdir", "fexists", "fsym", "fsize", "fread", "fwrite", "fexec", "fmode",
+            "fnewer", "mtime",
+        ] {
+            // `helper_source` PANICS for an unregistered name (the registry's
+            // own guard), so its absence from HELPER_ORDER is the whole proof:
+            // no emitter can ask for a body that cannot be looked up.
+            assert!(!HELPER_ORDER.contains(&name), "{name} is still in HELPER_ORDER");
+            let prog = render_rs("if [ -f x ]; then echo y; fi\n");
+            assert!(!prog.contains(&format!("fn __sh_{name}(")), "{name} still renders a body");
         }
     }
 
@@ -30712,12 +31964,17 @@ echo \"[${u//#a/Q}]\"\n";
             !plain.contains("__sh_mktemp"),
             "the helper was not pruned from a program that never calls it:\n{plain}"
         );
-        // every call site still stores the status bash's `mktemp` sets
+        // every call site still carries the status bash's `mktemp` sets — as
+        // the VALUE it computes (`1` on an empty name), which nothing reads in
+        // this program, so the register write itself is gone (v201)
         assert_eq!(
-            many.matches("__SH_RC.store(if __sh_ch.is_empty() { 1 } else { 0 }")
-                .count(),
+            many.matches("if __sh_ch.is_empty() { 1 } else { 0 }").count(),
             3,
-            "the call-site status store is gone:\n{many}"
+            "the call-site status expression is gone:\n{many}"
+        );
+        assert!(
+            many.matches("__SH_RC.store(if __sh_ch.is_empty()").count() <= 1,
+            "only the LAST capture's status can be read (the exit code):\n{many}"
         );
         // A variant the helper does NOT model is DELEGATED, not dropped:
         // `mktemp -u` prints a name without creating anything while the helper
@@ -32348,7 +33605,7 @@ rm -rf \"$d\"\n";
             "the argv glob word did not go through __sh_glob:\n{out}"
         );
         assert!(
-            out.contains("__SH_RC.store(__sh_run_argv(") && out.contains("print!(\"end\\n\")"),
+            out.contains("__sh_run_argv(") && out.contains("print!(\"end\\n\")"),
             "the `ls` command or the `echo` after it was dropped:\n{out}"
         );
         let (rs_out, rs_rc) = compile_and_run("argv_glob", &out);
@@ -32380,7 +33637,7 @@ cd /\n\
 rm -rf \"$d\"\n";
         let out = render_rs(src);
         assert!(
-            out.contains("__SH_RC.store(__sh_run_argv(&[\"ls\", \"a.txt\"])"),
+            out.contains("__sh_run_argv(&[\"ls\", \"a.txt\"])"),
             "the bare command was collapsed away:\n{out}"
         );
         assert!(
@@ -32419,7 +33676,7 @@ rm -rf \"$d\"\n";
             "the recursive grep word list is not in the render:\n{out}"
         );
         assert!(
-            out.contains("__SH_RC.store(__sh_run_argv("),
+            out.contains("let _ = __sh_run_argv(&"),
             "the grep command was collapsed away:\n{out}"
         );
         let (rs_out, rs_rc) = compile_and_run("grep_include", &out);
@@ -33097,7 +34354,7 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
     fn special_var_echoes_print_their_integer_directly() {
         let out = render("sleep 0\necho \"rc=$?\"\necho \"$#\"\n");
         assert!(
-            out.contains("println!(\"rc={}\", __SH_RC.load(Ordering::Relaxed))"),
+            out.contains("println!(\"rc={}\", (0))"),
             "{out}"
         );
         assert!(
