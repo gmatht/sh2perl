@@ -272,6 +272,9 @@ static int      FB_ZWRITE = 1;
 /* The canvas the fragment program was generated for, for the vignette's
  * centre. 0 = "the surface", which is right for a game that never
  * resizes. See frag_vignette for why this is a parameter. */
+/* fb_clear's last colour: the device pass clears to it and the verifying
+ * CPU replay starts from it, so both halves begin from the same surface. */
+static uint32_t S_clear_argb = 0xFF000000u;
 static int      T_vw = 0, T_vh = 0;
 
 int fb_tex_count(void) { return T_n; }
@@ -1393,6 +1396,7 @@ int fb_sync_device(void) {
 void fb_clear(uint32_t argb) {
     size_t n;
     if (!S_px) return;
+    S_clear_argb = argb;
     n = (size_t)S_w * (size_t)S_h;
     {
         size_t i;
@@ -2621,6 +2625,72 @@ static int tris_sample(const Tex *t, long long uu, long long vv,
 
 #define TRIS_MAX_BANDS 16
 
+/* ── the device half of the triangle fill ────────────────────────────
+ *
+ * tris_fill is the REFERENCE and the fallback; this is the accelerator. The
+ * first GPU frame of a process is compared, byte for byte, against the CPU
+ * fill of the same payload — and any difference, on that frame or on a later
+ * one, drops the process back to the CPU fill for the rest of the run rather
+ * than serving pixels nobody checked. */
+static int S_tris_gpu = -1;                  /* -1 untried, 0 off, 1 on */
+static int S_tris_verified = 0;              /* the first frame matched */
+static int S_tris_gpu_frames = 0;
+static unsigned char *S_tris_vfy = NULL;     /* verification readback */
+static unsigned int *S_tex_store = NULL;     /* shell-layout texel store */
+static int S_tex_store_words = 0;
+static int S_tex_store_dirty = 1;            /* T_dirty feeds this */
+
+/* Slot header (used, size, rgba, offset) + a fixed FB_TEX_MAXSZ^2 texel
+ * window per slot, texels packed r | g<<8 | b<<16 | a<<24 — the SHELL's
+ * channels, where an rgba slot's plane 3 is its blue AND its alpha. */
+static unsigned int *tris_tex_store_build(int *words_out)
+{
+    int slot, words = FB_TEX_MAX * 4 + FB_TEX_MAX * FB_TEX_MAXSZ * FB_TEX_MAXSZ;
+    unsigned int *w;
+    if (S_tex_store && S_tex_store_words == words && !S_tex_store_dirty) {
+        *words_out = words;
+        return S_tex_store;
+    }
+    w = (unsigned int *)calloc((size_t)words, sizeof(unsigned int));
+    if (!w) return NULL;
+    for (slot = 0; slot < FB_TEX_MAX; slot++) {
+        const Tex *t = &T_tex[slot];
+        unsigned int *hdr = w + (size_t)slot * 4u;
+        unsigned int *dst;
+        int i, total;
+        if (!t->used || t->size <= 0 || !t->px) continue;
+        total = t->size * t->size;
+        if (total > FB_TEX_MAXSZ * FB_TEX_MAXSZ) total = FB_TEX_MAXSZ * FB_TEX_MAXSZ;
+        hdr[0] = 1u;
+        hdr[1] = (unsigned int)t->size;
+        hdr[2] = t->rgba ? 1u : 0u;
+        hdr[3] = (unsigned int)(FB_TEX_MAX * 4 + slot * FB_TEX_MAXSZ * FB_TEX_MAXSZ);
+        dst = w + hdr[3];
+        for (i = 0; i < total; i++) {
+            unsigned int r = t->px[i * 4 + 0];
+            unsigned int g = t->px[i * 4 + 1];
+            unsigned int b = t->rgba ? t->px[i * 4 + 3] : t->px[i * 4 + 2];
+            unsigned int a = t->px[i * 4 + 3];
+            dst[i] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    }
+    free(S_tex_store);
+    S_tex_store = w;
+    S_tex_store_words = words;
+    S_tex_store_dirty = 0;
+    *words_out = words;
+    return w;
+}
+
+/* 1 when the device is open at this surface and has the tris pair. */
+static int tris_gpu_ready(void)
+{
+    if (S_tris_gpu == 0) return 0;
+    if (!fb_gpu_blocks_ready(S_w, S_h)) return 0;  /* opens the device once */
+    if (!fb_gpu_tris_ready(S_w, S_h)) return 0;
+    return 1;
+}
+
 /* Fill the triangles of `payload` for rows ylo..yhi only.
  *
  * A BAND, so the frame can be split across threads: every pixel belongs to
@@ -2819,6 +2889,54 @@ int fb_tris(const char *payload)
     pthread_t th[TRIS_MAX_BANDS];
     int nb, i, rc = 0;
     if (!payload || !S_px) return -1;
+    /* Device first. Same payload, same fragment rules, executed by the real
+     * rasterizer; the FIRST frame is compared byte for byte against the CPU
+     * fill below, and any mismatch (here or later) retires the device path
+     * for the rest of the run instead of serving pixels nobody checked. */
+    if (tris_gpu_ready()) {
+        int words = 0;
+        unsigned int *store = tris_tex_store_build(&words);
+        if (store && fb_gpu_upload_texstore(store, words)) {
+            int dbg = getenv("SH2_FB_GPU_LOG") != NULL || getenv("FB_TRIS_DEBUG") != NULL;
+            int flags = (T_crt ? 1 : 0) | (T_corrupt ? 2 : 0);
+            if (!S_tris_verified) {
+                size_t nbytes = (size_t)S_w * (size_t)S_h * 4u;
+                if (!S_tris_vfy) S_tris_vfy = (unsigned char *)malloc(nbytes);
+                if (S_tris_vfy &&
+                    fb_gpu_draw_tris(payload, S_w, S_h, flags, T_vw, T_vh, CRACK_TEX,
+                                     S_clear_argb, S_tris_vfy)) {
+                    /* this frame's REFERENCE */
+                    tris_fill(payload, 0, S_h - 1);
+                    if (memcmp(S_tris_vfy, S_px, nbytes) == 0) {
+                        S_tris_verified = 1;
+                        S_tris_gpu_frames++;
+                        if (dbg)
+                            fprintf(stderr, "fb_tris: GPU frame verified against the CPU fill "
+                                            "(%dx%d, %lu bytes identical)\n",
+                                    S_w, S_h, (unsigned long)nbytes);
+                        return 0;
+                    }
+                    if (dbg) {
+                        size_t k, diff = 0;
+                        for (k = 0; k < nbytes; k++)
+                            if (S_tris_vfy[k] != ((unsigned char *)S_px)[k]) diff++;
+                        fprintf(stderr, "fb_tris: GPU frame differs from the CPU fill "
+                                        "(%lu of %lu bytes) -> CPU fill kept, device path off\n",
+                                (unsigned long)diff, (unsigned long)nbytes);
+                    }
+                }
+            } else if (fb_gpu_draw_tris(payload, S_w, S_h, flags, T_vw, T_vh, CRACK_TEX,
+                                        S_clear_argb, (unsigned char *)S_px)) {
+                S_tris_gpu_frames++;
+                return 0;
+            }
+        }
+        S_tris_gpu = 0;
+        if (getenv("SH2_FB_GPU_LOG") || getenv("FB_TRIS_DEBUG")) {
+            fprintf(stderr, "fb_tris: device path OFF -> CPU fill (%s)\n",
+                    fb_gpu_reason()[0] ? fb_gpu_reason() : "no tris device path");
+        }
+    }
     nb = tris_band_count();
     /* one band per 8 rows at least — a thread that gets nothing but
      * triangle scans costs more than it saves */

@@ -817,55 +817,66 @@ fn fold_stmt(
     }
 }
 
-/// Whether `text` reads `$name` as a BARE reference — the trigger this fold
-/// has always used. A `${name}` on its own does not trigger it: an
-/// interpolated heredoc body's `"${V} m ${W} t"` is left for the backend's
-/// own brace rewriting (fish must turn it into `$V`; folding it to the
-/// literal would answer the same, but the rewrite is what the backends
-/// exercise), and a `"${V}"` heredoc still folds once a bare read makes the
-/// arm fire, exactly as before.
-fn has_bare_var_ref(text: &str, name: &str) -> bool {
-    find_bare_ref(text, &format!("${name}")).is_some()
-}
-
-/// Replace the `$name` / `${name}` reads in `text` with `esc`.
-///
-/// The bare form must not match a longer name. `TREASURE=7` and
-/// `TREASURE_TOTAL=10` are both foldable, and a textual
+/// The length of the name a bare `$name` at the start of `after` reads, or
+/// None when `after` starts with a different name, or with `name` followed
+/// by another name character (one that can continue a shell name). The
+/// boundary is the whole point: `TREASURE=7`
+/// and `TREASURE_TOTAL=10` are both foldable, and a textual
 /// `replace("$TREASURE", "7")` rewrote the guard
-/// `[ "$pt_t" -lt "$TREASURE_TOTAL" ]` into `"$pt_t" -lt "7_TOTAL"`,
-/// which the C emitter read as `atoll("7_TOTAL")` — 7 — so the level
-/// placed 7 of its 10 treasures. Which way that went depended on the
-/// `HashSet` iteration order, i.e. on the process.
-fn subst_var_refs(text: &str, name: &str, esc: &str) -> String {
-    let mut out = text.replace(&format!("${{{name}}}"), esc);
-    let needle = format!("${name}");
-    let mut from = 0;
-    while let Some(at) = find_bare_ref(&out[from..], &needle) {
-        let at = from + at;
-        out.replace_range(at..at + needle.len(), esc);
-        from = at + esc.len();
+/// `[ "$pt_t" -lt "$TREASURE_TOTAL" ]` into `"$pt_t" -lt "7_TOTAL"`, which
+/// the C emitter read as `atoll("7_TOTAL")` — 7 — so the level placed 7 of
+/// its 10 treasures. That rode on `HashSet` iteration order, i.e. on the
+/// process.
+fn bare_ref_len(after: &str, name: &str) -> Option<usize> {
+    let rest = after.strip_prefix(name)?;
+    let longer = rest
+        .chars()
+        .next()
+        .map_or(false, |c| c.is_ascii_alphanumeric() || c == '_');
+    if longer {
+        None
+    } else {
+        Some(name.len())
     }
-    out
 }
 
-/// The offset of the first `needle` (`$name`) in `text` that is not
-/// followed by another name character, i.e. is not the prefix of a
-/// longer identifier.
-fn find_bare_ref(text: &str, needle: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(rel) = text[from..].find(needle) {
-        let end = from + rel + needle.len();
-        let longer = text[end..]
-            .chars()
-            .next()
-            .map_or(false, |c| c.is_ascii_alphanumeric() || c == '_');
-        if !longer {
-            return Some(from + rel);
+/// The offset of the `$` in the first bare `$name` in `text`. This is the
+/// fold's trigger, and it stays a BARE read: `${name}` alone does not fire it
+/// (an interpolated heredoc body's `"${V} m ${W} t"` is the backend's brace
+/// rewrite to make — fish turns it into `$V` — and a `"${V}"` body still
+/// folds once a bare read fires the arm, exactly as before).
+fn find_bare_ref(text: &str, name: &str) -> Option<usize> {
+    text.match_indices('$')
+        .map(|(at, _)| at)
+        .find(|&at| bare_ref_len(&text[at + 1..], name).is_some())
+}
+
+/// Replace the `$name` / `${name}` reads in `text` with `esc`, in one pass.
+/// `esc` is never rescanned, so a value that reads a variable of its own
+/// cannot expand twice, and nothing is allocated per name.
+fn subst_var_refs(text: &str, name: &str, esc: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        if let Some(r) = after
+            .strip_prefix('{')
+            .and_then(|t| t.strip_prefix(name))
+            .and_then(|t| t.strip_prefix('}'))
+        {
+            out.push_str(esc);
+            rest = r;
+        } else if let Some(n) = bare_ref_len(after, name) {
+            out.push_str(esc);
+            rest = &after[n..];
+        } else {
+            out.push('$');
+            rest = after;
         }
-        from = end;
     }
-    None
+        out.push_str(rest);
+    out
 }
 
 fn fold_expr(
@@ -911,7 +922,7 @@ fn fold_expr(
             if !matches!(
                 style,
                 crate::ir::StrStyle::SingleQuoted | crate::ir::StrStyle::Raw
-            ) && foldable.iter().any(|n| has_bare_var_ref(t, n))
+            ) && foldable.iter().any(|n| find_bare_ref(t, n).is_some())
         => {
             let mut text = t.clone();
             for n in foldable.iter() {

@@ -26143,6 +26143,14 @@ fn param_copy_alias(
                     // bare call — no register, nothing for the rc
                     // passes to strip.
                     if Self::fb_is_void(&fb) {
+                        // void primitive: bare split, no register.
+                        format!("({})", self.fb_gpu_split(&fb))
+                    } else if fb.starts_with("fb_tris(") {
+                        // fb_tris returns the tri count as its int result;
+                        // the GPU split preserves that value (the GPU call
+                        // stands in for the CPU call's return when it runs),
+                        // so emit the split bare — just like the void path —
+                        // and let the caller test the result directly.
                         format!("({})", self.fb_gpu_split(&fb))
                     } else {
                         let ok = Self::fb_status(&fb);
@@ -26316,6 +26324,7 @@ fn param_copy_alias(
         )
     }
 
+
     /// An fb_* primitive's C return value, as a SHELL EXIT STATUS
     /// expression (0 = success, nonzero = failure) — the thing that
     /// belongs in `_sh_rc = <here>`, so that the `, _sh_rc == 0` the
@@ -26355,12 +26364,21 @@ fn param_copy_alias(
     /// the lift exists to prevent.
     fn fb_gpu_split(&mut self, fb: &str) -> String {
         let head = fb.split('(').next().unwrap_or(fb);
-        if head != "fb_blocks" || !fb.ends_with(')') {
+        if head != "fb_blocks" && head != "fb_tris" || !fb.ends_with(')') {
             return fb.to_string();
         }
         let args = &fb[head.len()..];
         let inner = &args[1..args.len() - 1];
         self.need_fb_gpu = true;
+        if head == "fb_tris" {
+            // fb_tris returns the tri count as its int result, so the
+            // split must preserve that value byte-for-byte: the GPU call
+            // stands in for the CPU call's return, the CPU call runs
+            // only when the GPU path declines.
+            return format!(
+                "((_sh_gpu_tris({inner})) ? (void)0 : (void)(fb_tris({inner})))"
+            );
+        }
         format!("((_sh_gpu_blocks({inner})) ? (void)0 : (void)(fb_blocks({inner})))")
     }
 
@@ -26376,6 +26394,12 @@ fn param_copy_alias(
         if head == "fb_present" || head == "fb_dump_ppm" {
             self.need_fb_gpu = true;
             return format!("(_sh_gpu_flush(), {ok})");
+        }
+        // Only split the GPU-owned primitives: `fb_blocks` and `fb_tris`.
+        // Other device primitives (fb_world, fb_span, ...) run on the CPU
+        // and do not own a GPU frame, so no flush is owed before them.
+        if head == "fb_blocks" || head == "fb_tris" {
+            self.need_fb_gpu = true;
         }
         ok
     }

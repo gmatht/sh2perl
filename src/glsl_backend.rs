@@ -366,7 +366,10 @@ pub struct ShGlslOptions {
     /// fragment colour (`gl_FragColor = vec4(out_buf[0..3]) / 255`), and
     /// two input bridges are seeded at main() start when referenced:
     ///   frag_x/frag_y       ← int(gl_FragCoord.xy)
-    ///   vcolor_r/g/b        ← int(vColor.rgb * 255.0)  (varying input)
+    ///   vcolor_r/g/b        ← int(vColor.rgb * 127.0)  (varying input;
+    ///                         0..127, NOT 0..255 — 127*255 = 32385 keeps
+    ///                         vcolor*tex inside mediump int, and every
+    ///                         consumer of this bridge must use that scale)
     /// `putb N` emits a single byte into out_buf.
     pub color_out: bool,
     /// Vertex mode: emit a **vertex shader** instead of a fragment

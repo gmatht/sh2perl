@@ -10,7 +10,8 @@ second implementation written from the other direction.
 
 The order this implements, and the order is load-bearing:
 
-    r = tint(aShade)            the vertex shader's vcolor
+    r = tint(aShade)            the vertex shader's vcolor, 0..1
+    r = int(r * 127)            the fragment bridge (0..127, NOT 0..255)
     r = r * tex_r / 128         the block texture through the tint
     r = r * 90 / 100            CRT scanline  (py % 6 == 0)     <- before
     r -= (r - cr_r) * mix / 128 the crack, mixed by damage        <- the crack
@@ -55,13 +56,17 @@ def frag(tex, crack, tr, tg, tb, shade, damage, px, py, u, v,
          corrupt_mod=97):
     """One pixel, transcribed from emit_fragment_shader."""
     # vcolor carries aShade, which the original's vertex shader multiplies
-    # in BEFORE the fragment stage runs.
-    tr = tr * shade // 1000
-    tg = tg * shade // 1000
-    tb = tb * shade // 1000
-    tr = max(0, min(255, tr))
-    tg = max(0, min(255, tg))
-    tb = max(0, min(255, tb))
+    # in BEFORE the fragment stage runs, and the fragment bridge opens with
+    # int(vColor*127) — 0..127, NOT 0..255 (sh2glsl's glsl_backend.rs;
+    # MIMEcroft_fb.sh rb_frag's *127/1000 is the same scale). `tr` arrives
+    # at the device's own tint quantization (draw_cube's int(r*255+.5)), so
+    # the float tint/255 * shade/1000 * 127, truncated once, is this.
+    tr = tr * shade * 127 // 255000
+    tg = tg * shade * 127 // 255000
+    tb = tb * shade * 127 // 255000
+    tr = max(0, min(127, tr))
+    tg = max(0, min(127, tg))
+    tb = max(0, min(127, tb))
 
     t = tex.sample(u, v)
     r = tr * t[0] // 128

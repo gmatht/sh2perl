@@ -81,7 +81,14 @@
 /// exist in the compiler and be missing from the CLI (or the reverse).
 /// `fb_present` is deliberately not here: present is device work, not a
 /// draw, and has no shader pair.
-pub const DRAW_CALLS: &[&str] = &["fb_blocks", "fb_overlay", "fb_overlay_flash"];
+//
+/// `fb_tris` is the device triangle-fill primitive: the C runtime owns its
+/// GPU and CPU paths and the transpiler emits a GPU/CPU split for it (see
+/// `fb_gpu_split` in `c_backend.rs`). It is listed here so the GPU lift
+/// pass recognises the call site as a device-owned draw (not a shell loop),
+/// which is what lets the proof-scene fps probe omit the overlay without the
+/// world draw being treated as a shell fallback.
+pub const DRAW_CALLS: &[&str] = &["fb_blocks", "fb_overlay", "fb_overlay_flash", "fb_tris"];
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
