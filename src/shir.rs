@@ -8200,6 +8200,17 @@ pub fn analyze_string_lengths(prog: &IrProgram) -> Vec<(String, Option<u64>)> {
                 | IrStmt::Background(body)
                 | IrStmt::Block(body)
                 | IrStmt::Redirect { inner: body, .. } => walk(body, assigns, trip, ranges),
+                // `case` arms are assignments too. Missing them left a
+                // variable whose ONLY visible write was a short literal
+                // (rbx_rv=255 in the clamp arm) with a 4-byte buffer, and
+                // its real ${plane%% *} writes were truncated to three
+                // characters: measured as the texture red channel reading
+                // 13 where the plane says 130.
+                IrStmt::Case { clauses, .. } => {
+                    for c in clauses {
+                        walk(&c.body, assigns, trip, ranges);
+                    }
+                }
                 IrStmt::Function { body, .. } => walk(body, assigns, trip, ranges),
                 IrStmt::Try {
                     body,

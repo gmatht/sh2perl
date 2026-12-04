@@ -36,6 +36,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <math.h>
 
 #if defined(__linux__)
@@ -275,10 +276,41 @@ static int      T_vw = 0, T_vh = 0;
 
 int fb_tex_count(void) { return T_n; }
 
+/* One texel-plane token, split exactly as the shell splits it.
+ *
+ * The game accumulates a plane as " v v v ..." and rb_tex_load strips ONE
+ * leading space; the shell's `${plane%% *}` then splits on SPACES ONLY, so
+ * a token may contain newlines — the texture stream is one pixel per line,
+ * and a field that ends at a line break carries the next pixel's first
+ * number after a newline. Shell arithmetic reads that token's LEADING
+ * integer and the rest of the token is discarded. A plain strtol walk
+ * instead reads every number in the plane, shifting the texture by one
+ * texel per line (measured: the floor's red sampled 130 in C where the
+ * bash rasterizer read 13 at the same texel — red only, because the shift
+ * lands in the R plane). This is that same split: one token per space,
+ * its leading integer. */
+static long tex_tok(const char **sp)
+{
+    const char *q = *sp;
+    const char *e;
+    long d = 0;
+    if (!q) return 0;
+    /* an EMPTY field (two spaces in a row — a generator that dropped one
+     * value) is a zero token in the shell and CONSUMES that space; letting
+     * strtol skip it instead would read the next value early and shift the
+     * whole plane by one texel per empty field. */
+    if (*q == ' ') { *sp = q + 1; return 0; }
+    if (*q) d = strtol(q, NULL, 10);
+    e = strchr(q, ' ');
+    *sp = e ? e + 1 : q + strlen(q);
+    return d;
+}
+
 int fb_texture(int idx, const char *r, const char *g, const char *b,
-               int n, int size, int rgba) {
+               int n, int size, int rgba)
+{
     const char *src[3];
-    int i, total;
+    int i, c, total;
     Tex *t;
     if (idx < 0 || idx >= FB_TEX_MAX || size <= 0 || size > FB_TEX_MAXSZ)
         return -1;
@@ -297,16 +329,11 @@ int fb_texture(int idx, const char *r, const char *g, const char *b,
      * fully replaced by the crack colour instead of blended with it. */
     t->px = (uint8_t *)malloc((size_t)total * 4);
     if (!t->px) { t->used = 0; return -1; }
+    for (c = 0; c < 3; c++)
+        if (src[c] && src[c][0] == ' ') src[c]++;   /* rb_tex_load's `${p# }` */
     for (i = 0; i < total; i++) {
-        int c;
         for (c = 0; c < 3; c++) {
-            char *end;
-            long d;
-            const char *q = src[c];
-            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
-            d = strtol(q, &end, 10);
-            if (end == q) d = 0;
-            src[c] = end;              /* this plane's cursor MOVES ON */
+            long d = tex_tok(&src[c]);
             if (d < 0) d = 0;
             if (d > 255) d = 255;
             t->px[i*4 + c] = (uint8_t)d;
@@ -350,15 +377,11 @@ int fb_texture_rgba4(int idx, const char *r, const char *g, const char *b,
     free(t->px);
     t->px = (uint8_t *)malloc((size_t)total * 4);
     if (!t->px) { t->used = 0; return -1; }
+    for (c = 0; c < 4; c++)
+        if (src[c] && src[c][0] == ' ') src[c]++;
     for (i = 0; i < total; i++) {
         for (c = 0; c < 4; c++) {
-            char *end;
-            long d;
-            const char *q = src[c] ? src[c] : "";
-            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
-            d = strtol(q, &end, 10);
-            if (end == q) d = 0;
-            src[c] = end;              /* this plane's cursor MOVES ON */
+            long d = tex_tok(&src[c]);
             if (d < 0) d = 0;
             if (d > 255) d = 255;
             t->px[i*4 + c] = (uint8_t)d;
@@ -2541,6 +2564,287 @@ void fb_span(int y, int x0, int n, int r, int g, int b) {
         return;
     }
     for (k = 0; k < n; k++) put_px(x0 + k, y, rgb);
+}
+
+/* ── the bash rasterizer, as one device primitive ────────────────────
+ *
+ * fb_tris(payload) is the bash rasterizer's per-pixel fill expressed as
+ * one call. Each payload line carries one clipped, winding-normalised
+ * triangle and its face's fixed-point shading inputs, exactly as rb_tri
+ * computes them:
+ *
+ *   x0 y0 s0 u0 v0 w0  x1 y1 s1 u1 v1 w1  x2 y2 s2 u2 v2 w2
+ *   area minx miny maxx maxy  tr tg tb tex dam
+ *
+ * (18 vertex words, the signed area, the clipped inclusive pixel box, the
+ * 1000-scale tint, the texture slot (-1 = flat) and the damage level).
+ *
+ * The arithmetic below is a line-for-line transcription of rb_tri +
+ * rb_frag + rb_tex_sample in 64-bit integers — inclusive `>= 0` edge
+ * tests at SSC-scaled pixel centres, truncating divides, the 0..127
+ * vcolor bridge, CRT/crack/corruption/vignette in the shader's order,
+ * and the flat path's own tint*255/128 colour with none of those passes.
+ * So a frame it draws is the frame the row-string path draws: the pixels
+ * are the bash program's, only the loop is C's. That is what lets the
+ * renderer be sped up without moving the picture.
+ *
+ * Returns 0 when every line was drawn, -1 on a malformed line (a
+ * refusal — a partial frame must not be presented as a whole one).
+ */
+static int tris_sample(const Tex *t, long long uu, long long vv,
+                       int *r, int *g, int *b, int *a)
+{
+    long long fu, fv, iu, iv, ti;
+    int sz;
+    if (!t || !t->used || t->size <= 0 || !t->px) return 0;
+    sz = t->size;
+    /* rb_tex_sample's fract wrap, per axis, in the texture's milli-uv. */
+    fu = uu;
+    while (fu < 0) fu += 1000;
+    while (fu >= 1000) fu -= 1000;
+    fv = vv;
+    while (fv < 0) fv += 1000;
+    while (fv >= 1000) fv -= 1000;
+    iu = fu * sz / 1000;
+    iv = fv * sz / 1000;
+    ti = (iv * (long long)sz + iu) * 4;
+    *r = t->px[ti];
+    *g = t->px[ti + 1];
+    /* bash's blue. rb_tex_load's 3-plane rgba form stores its third plane
+     * as the coverage (bash's B AND A), which fb_texture keeps in the
+     * alpha slot; only the shader-visible slots (blocks 1..8, crack 9)
+     * reach here, and the crack is the rgba one. */
+    *b = t->rgba ? t->px[ti + 3] : t->px[ti + 2];
+    *a = t->px[ti + 3];
+    return 1;
+}
+
+#define TRIS_MAX_BANDS 16
+
+/* Fill the triangles of `payload` for rows ylo..yhi only.
+ *
+ * A BAND, so the frame can be split across threads: every pixel belongs to
+ * exactly one band, and inside a band the triangles still apply in payload
+ * order (painter's order), so the pixels are identical to a single-threaded
+ * fill by construction. */
+static int tris_fill(const char *payload, int ylo, int yhi)
+{
+    const char *p = payload;
+    long long v[28];
+    int bad = 0, lines = 0, nbad = 0;
+    static int dbg = -1;
+    if (dbg < 0) dbg = getenv("FB_TRIS_DEBUG") ? 1 : 0;
+    if (!payload) return -1;
+    if (!S_px) return -1;
+    while (*p) {
+        int n = 0, x, y, tex, dam;
+        long long x0, y0, s0, u0, v0, w0;
+        long long x1, y1, s1, u1, v1, w1;
+        long long x2, y2, s2, u2, v2, w2;
+        long long area, minx, miny, maxx, maxy, ur, ug, ub;
+        const Tex *blk = 0;
+        int texd = 0;
+        while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        while (n < 28) {
+            char *end;
+            long long d = strtoll(p, &end, 10);
+            if (end == p) break;
+            v[n++] = d;
+            p = end;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '\n' || *p == '\r' || !*p) break;
+        }
+        if (n != 28) {
+            bad = 1;
+            nbad++;
+            if (dbg && nbad <= 3)
+                fprintf(stderr, "fb_tris: line %d has %d fields, expected 28\n",
+                        lines + 1, n);
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        lines++;
+        x0 = v[0]; y0 = v[1]; s0 = v[2]; u0 = v[3]; v0 = v[4]; w0 = v[5];
+        x1 = v[6]; y1 = v[7]; s1 = v[8]; u1 = v[9]; v1 = v[10]; w1 = v[11];
+        x2 = v[12]; y2 = v[13]; s2 = v[14]; u2 = v[15]; v2 = v[16]; w2 = v[17];
+        area = v[18];
+        minx = v[19]; miny = v[20]; maxx = v[21]; maxy = v[22];
+        ur = v[23]; ug = v[24]; ub = v[25];
+        tex = (int)v[26]; dam = (int)v[27];
+        if (area <= 0) continue;
+        if (tex >= 0 && tex < T_n && T_tex[tex].used && T_tex[tex].size > 0) {
+            blk = &T_tex[tex];
+            texd = 1;
+        }
+        {
+            int y_from = (int)miny > ylo ? (int)miny : ylo;
+            int y_to = (int)maxy < yhi ? (int)maxy : yhi;
+        for (y = y_from; y <= y_to; y++) {
+            long long cy = (long long)y * 1000 + 500;
+            for (x = (int)minx; x <= (int)maxx; x++) {
+                long long cx = (long long)x * 1000 + 500;
+                long long e0, e1, e2, bw0, bw1, q1, sh;
+                long long r, g, b;
+                e0 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0);
+                e1 = (x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1);
+                e2 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2);
+                if (e0 < 0 || e1 < 0 || e2 < 0) continue;
+                bw0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) / area;
+                bw1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) / area;
+                q1 = 1000 - bw0 - bw1;
+                sh = (bw0 * s0 + bw1 * s1 + q1 * s2) / 1000;
+                if (sh < 0) sh = 0;
+                if (sh > 1000) sh = 1000;
+                if (texd) {
+                    /* perspective-correct uv: sum(u/w) / sum(1/w) */
+                    long long uw, vw, iw, uu, vv, tr, tg, tb;
+                    int txr = 0, txg = 0, txb = 0, txa = 255;
+                    uw = bw0 * u0 + bw1 * u1 + q1 * u2;
+                    vw = bw0 * v0 + bw1 * v1 + q1 * v2;
+                    iw = bw0 * w0 + bw1 * w1 + q1 * w2;
+                    if (iw == 0) iw = 1;
+                    uu = uw / iw;
+                    vv = vw / iw;
+                    tris_sample(blk, uu, vv, &txr, &txg, &txb, &txa);
+                    tr = sh * ur / 1000; tr = tr * 127 / 1000; if (tr < 0) tr = 0;
+                    tg = sh * ug / 1000; tg = tg * 127 / 1000; if (tg < 0) tg = 0;
+                    tb = sh * ub / 1000; tb = tb * 127 / 1000; if (tb < 0) tb = 0;
+                    r = tr * txr / 128;
+                    g = tg * txg / 128;
+                    b = tb * txb / 128;
+                    if (T_crt && (y % 6) == 0) {
+                        r = r * 90 / 100; g = g * 90 / 100; b = b * 90 / 100;
+                    }
+                    if (dam > 0 && CRACK_TEX < T_n) {
+                        const Tex *ck = &T_tex[CRACK_TEX];
+                        if (ck->used && ck->size > 0) {
+                            int cr, cg, cb, ca;
+                            long long mix;
+                            tris_sample(ck, uu, vv, &cr, &cg, &cb, &ca);
+                            mix = (long long)dam * ca / 4;
+                            if (mix > 127) mix = 127;
+                            r = r - (r - cr) * mix / 128;
+                            g = g - (g - cg) * mix / 128;
+                            b = b - (b - cb) * mix / 128;
+                        }
+                    }
+                    if (T_corrupt) {
+                        long long h = (long long)x * 7 + (long long)y * 13;
+                        if (h % 97 == 0) { r = 255; g = g / 2; b = b / 2; }
+                    }
+                    if (T_crt) {
+                        long long vx = (long long)x - T_vw / 2;
+                        long long vy = (long long)y - T_vh / 2;
+                        long long edge, dim;
+                        if (vx < 0) vx = -vx;
+                        if (vy < 0) vy = -vy;
+                        edge = vx + vy;
+                        if (edge > 450) {
+                            dim = edge - 450;
+                            if (dim > 30) dim = 30;
+                            r = r - r * dim / 256;
+                            g = g - g * dim / 256;
+                            b = b - b * dim / 256;
+                        }
+                    }
+                    if (r < 0) r = 0;
+                    if (g < 0) g = 0;
+                    if (b < 0) b = 0;
+                } else {
+                    /* the flat path: the tint at 255/128 and NOTHING else
+                     * (rb_tri's flat branch does not call rb_frag). */
+                    long long vr, vg, vb;
+                    vr = sh * ur / 1000; vr = vr * 127 / 1000; if (vr < 0) vr = 0;
+                    vg = sh * ug / 1000; vg = vg * 127 / 1000; if (vg < 0) vg = 0;
+                    vb = sh * ub / 1000; vb = vb * 127 / 1000; if (vb < 0) vb = 0;
+                    r = vr * 255 / 128;
+                    g = vg * 255 / 128;
+                    b = vb * 255 / 128;
+
+                }
+                put_px(x, y, ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
+            }
+        }
+        }
+    }
+    if (dbg)
+        fprintf(stderr, "fb_tris: %d lines, %d malformed, %d bytes\n",
+                lines, nbad, (int)strlen(payload));
+    return bad ? -1 : 0;
+}
+
+/* The band split. 40 ms of a 50 ms 720p frame was this fill, and it is
+ * per-pixel independent work, so the rows are handed to the cores. The
+ * payload is re-parsed per band (a few tens of microseconds against
+ * milliseconds of fill) — that keeps the triangle parse and the fill in one
+ * place, and the result is byte-identical because the bands never share a
+ * row. */
+typedef struct {
+    const char *payload;
+    int ylo, yhi;
+    int rc;
+} Tris_band;
+
+static void *tris_band_main(void *arg)
+{
+    Tris_band *b = (Tris_band *)arg;
+    b->rc = tris_fill(b->payload, b->ylo, b->yhi);
+    return NULL;
+}
+
+static int tris_band_count(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("FB_TRIS_THREADS");
+        long c = e ? strtol(e, NULL, 10) : 0;
+        if (c <= 0) {
+#ifdef _SC_NPROCESSORS_ONLN
+            c = sysconf(_SC_NPROCESSORS_ONLN);
+#else
+            c = 1;
+#endif
+        }
+        if (c < 1) c = 1;
+        if (c > TRIS_MAX_BANDS) c = TRIS_MAX_BANDS;
+        n = (int)c;
+    }
+    return n;
+}
+
+int fb_tris(const char *payload)
+{
+    Tris_band bands[TRIS_MAX_BANDS];
+    pthread_t th[TRIS_MAX_BANDS];
+    int nb, i, rc = 0;
+    if (!payload || !S_px) return -1;
+    nb = tris_band_count();
+    /* one band per 8 rows at least — a thread that gets nothing but
+     * triangle scans costs more than it saves */
+    if (nb > S_h / 8) nb = S_h / 8;
+    if (nb < 1) nb = 1;
+    if (nb == 1) return tris_fill(payload, 0, S_h - 1);
+    for (i = 0; i < nb; i++) {
+        bands[i].payload = payload;
+        bands[i].ylo = (int)((long long)i * S_h / nb);
+        bands[i].yhi = (int)((long long)(i + 1) * S_h / nb) - 1;
+        bands[i].rc = 0;
+        th[i] = 0;
+    }
+    bands[nb - 1].yhi = S_h - 1;
+    for (i = 0; i < nb; i++) {
+        if (pthread_create(&th[i], NULL, tris_band_main, &bands[i]) != 0) {
+            /* no thread: run this band here, in order, nobody else has it */
+            tris_band_main(&bands[i]);
+            th[i] = 0;
+        }
+    }
+    for (i = 0; i < nb; i++)
+        if (th[i]) pthread_join(th[i], NULL);
+    for (i = 0; i < nb; i++)
+        if (bands[i].rc) rc = bands[i].rc;
+    return rc;
 }
 
 /* Source-over, integer, the row blender's own arithmetic and rounding. */

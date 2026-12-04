@@ -175,6 +175,15 @@ void fb_blocks(const char *payload);
  */
 void fb_span(int y, int x0, int n, int r, int g, int b);
 
+/* fb_tris: the bash rasterizer as ONE device primitive. Each payload line
+ * is a clipped, winding-normalised triangle plus its face's fixed-point
+ * inputs (x y s u v w x3, signed area, clipped inclusive pixel box, tint,
+ * texture slot, damage) — rb_tri's and rb_frag's own arithmetic, in 64-bit
+ * integers over the device surface. Returns 0 when every line drew, -1 on
+ * a malformed line. The per-pixel rules are the bash program's; only the
+ * loop moved (see the transcription note in fbdev.c). */
+int  fb_tris(const char *payload);
+
 /* Draw one frame's world payload and flush it NOW: the GPU path when
  * SH2_FB_GPU=1 and the host is usable, the CPU rasterizer otherwise.
  * Distinct from `fb_blocks` (always CPU) because a caller that draws its

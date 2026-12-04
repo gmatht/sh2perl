@@ -7940,16 +7940,31 @@ fn array_fixed_caps(
     }
 
     // Per-array counter classification: literal max+1 (static-exact),
-    // dynamic bounds seen (vec-route candidates), dirty (an index write
-    // no classifier understood — keeps poison semantics), dense0 (every
-    // classified write covers [0, max] contiguously — the vec
-    // zero-parity requirement, since heap slots lack static zero-init).
+    // dynamic bounds seen, dirty (an index write no classifier
+    // understood — keeps poison semantics), and the DENSE-COVERAGE
+    // PROOF (walk order): `reach` is the provable contiguous prefix
+    // [0, reach). A counted fill is dense only when its own start joins
+    // that prefix; once anchored, `dyn_sig` records the (start, bound)
+    // of the run, and any later write the proof cannot order poisons
+    // the route. This is what makes the growable vec both correct (its
+    // `_len` IS the element count — no hole below it, so the missing
+    // presence marker cannot be observed) and cheap (no 8 KiB fixed
+    // table; growth instead of the exit-127 cap).
     #[derive(Default)]
     struct CounterCell {
         max: u64,
         dirty: bool,
         dyn_bounds: Vec<(String, String)>,
-        dense0: bool,
+        reach: Option<u64>,
+        dyn_sig: Option<(u64, Vec<(String, String)>)>,
+        dyn_poison: bool,
+    }
+
+    // Fresh per-array cell: an empty array is the one trivially covered
+    // prefix (reach 0). `Default` would give `None` (no prefix at all),
+    // so every creation goes through here.
+    fn counter_cell_new() -> CounterCell {
+        CounterCell { reach: Some(0), ..Default::default() }
     }
 
     // max VALUE of a counted-For counter (not trips: indices equal
@@ -7994,12 +8009,18 @@ fn array_fixed_caps(
         }
     }
 
-    // Dense-from-0 for a For iter: Range starting at 0, or int-literal
-    // arrays whose sorted values are exactly 0..=max (every slot
-    // covered — the vec zero-parity requirement).
-    fn for_counter_dense0(iter: &IrExpr) -> bool {
+    // Dense start of a For iter: the lowest index it enumerates, when
+    // the enumeration is one contiguous run — a Range, or int-literal
+    // arrays whose sorted values are exactly start..=max (no gaps, no
+    // duplicates). `None` = contiguity unproven, so the writes get no
+    // dense-coverage credit. The start (not just "is it 0?") is what
+    // lets a seeded array join its prefix to a loop that begins where
+    // the seed ends.
+    fn for_counter_start(iter: &IrExpr) -> Option<u64> {
         match iter {
-            IrExpr::Range { start, end } => *start == 0 && *end >= *start,
+            IrExpr::Range { start, end } if *start >= 0 && *end >= *start => {
+                Some(*start as u64)
+            }
             IrExpr::Array(items) => {
                 let mut vals: Vec<u64> = Vec::new();
                 for it in items {
@@ -8011,21 +8032,24 @@ fn array_fixed_caps(
                             }
                             match t.parse::<i64>() {
                                 Ok(n) if n >= 0 => vals.push(n as u64),
-                                _ => return false,
+                                _ => return None,
                             }
                         }
                         IrExpr::Int(n) if *n >= 0 => vals.push(*n as u64),
-                        _ => return false,
+                        _ => return None,
                     }
                 }
                 if vals.is_empty() {
-                    return false;
+                    return None;
                 }
                 vals.sort_unstable();
-                // exactly 0..=max with no gaps or duplicates
-                vals.iter().enumerate().all(|(i, v)| *v as usize == i)
+                let first = *vals.first()?;
+                vals.iter()
+                    .enumerate()
+                    .all(|(i, v)| *v == first.saturating_add(i as u64))
+                    .then_some(first)
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -8141,58 +8165,77 @@ fn array_fixed_caps(
         Some(CountedLoop { var: var.to_string(), bound, step })
     }
 
-    // `v = 0`-literal stmt (dense0 init proof for While's external init):
-    // plain Int(0), Arith Num(0), or Arith `v = 0`.
-    fn zero_assign_var(s: &IrStmt) -> Option<String> {
+    // `v = <non-negative literal>` stmt (the start proof for a While's
+    // external init / a ForInit init): plain Int(n), Arith Num(n), or
+    // Arith `v = n`. Returns (name, value).
+    fn start_assign_var(s: &IrStmt) -> Option<(String, u64)> {
         match s {
             IrStmt::Assign { targets, expr, .. } => {
                 if targets.len() != 1 || !targets[0].indices.is_empty() {
                     return None;
                 }
                 let v = targets[0].var.split('[').next().unwrap_or(&targets[0].var);
-                let is_zero = match expr {
-                    IrExpr::Int(0) => true,
+                let lit = match expr {
+                    IrExpr::Int(n) if *n >= 0 => Some(*n as u64),
                     IrExpr::Arith(a) => match a.as_ref() {
-                        crate::ir::ArithAst::Num(0) => true,
+                        crate::ir::ArithAst::Num(n) if *n >= 0 => Some(*n as u64),
                         crate::ir::ArithAst::Assign { var: av, op, rhs }
                             if av == v && op == "=" =>
                         {
-                            matches!(rhs.as_ref(), crate::ir::ArithAst::Num(0))
+                            match rhs.as_ref() {
+                                crate::ir::ArithAst::Num(n) if *n >= 0 => Some(*n as u64),
+                                _ => None,
+                            }
                         }
-                        _ => false,
+                        _ => None,
                     },
-                    _ => false,
+                    _ => None,
                 };
-                if is_zero && !v.is_empty() {
-                    Some(v.to_string())
-                } else {
-                    None
+                match (v.is_empty(), lit) {
+                    (false, Some(n)) => Some((v.to_string(), n)),
+                    _ => None,
                 }
             }
             _ => None,
         }
     }
 
-    // ForInit `v = 0`-literal init is read off the last init stmt with
-    // zero_assign_var at the use site (which also checks the var name),
+    // ForInit `v = <literal>` init is read off the last init stmt with
+    // start_assign_var at the use site (which also checks the var name),
     // so no separate helper is needed.
+
+    // A live counted loop on the walk stack.
+    #[derive(Clone)]
+    struct LiveCounter {
+        var: String,
+        bound: CounterBound,
+        /// Lowest index the loop can store at: its literal start when the
+        /// step is 1 (`v = k` before a While, `v = k` in a ForInit init,
+        /// the first value of a For iter). `None` = start unproven.
+        start: Option<u64>,
+        /// A literal-count For/ForInit always runs its trips, so it may
+        /// extend the dense prefix (a While may run zero times and may
+        /// not; a `break` only shortens a dense run, so it is still fine).
+        guaranteed: bool,
+    }
 
     // Index var name when it is exactly a live counter (`$v`, `v`,
     // `${v}` flattened, or single structured Var/Ident/Str). Returns the
     // array base plus every matching stack entry's claim: literal needs
-    // (maxed) and dynamic bounds (deduped), and whether the write is
-    // dense-contributing (unconditional position + every live binding
-    // from a dense0-proven loop).
+    // (maxed), dynamic bounds (deduped), and the lowest index the write
+    // can reach — `start` is `None` when the position is conditional or
+    // any enclosing loop's start is unproven (no coverage credit).
     struct CounterMatch {
         arr: String,
         lit_need: Option<u64>,
         dyn_bounds: Vec<(String, String)>,
-        dense_ok: bool,
+        start: Option<u64>,
+        guaranteed: bool,
     }
 
     fn counter_index_match(
         t: &crate::ir::AssignTarget,
-        stack: &[(String, CounterBound, bool)],
+        stack: &[LiveCounter],
         ctx: bool,
     ) -> Option<CounterMatch> {
         fn bare(w: &str) -> Option<&str> {
@@ -8232,14 +8275,15 @@ fn array_fixed_caps(
         let v = iname?;
         let mut lit_need: Option<u64> = None;
         let mut dyn_bounds: Vec<(String, String)> = Vec::new();
-        let mut dense_ok = ctx;
+        let mut start: Option<u64> = ctx.then_some(0);
+        let mut guaranteed = true;
         let mut matched = false;
-        for (name, bound, loop_dense) in stack {
-            if name != &v {
+        for live in stack {
+            if live.var != v {
                 continue;
             }
             matched = true;
-            match bound {
+            match &live.bound {
                 CounterBound::Max(m) => {
                     lit_need = Some(lit_need.unwrap_or(0).max(m.saturating_add(1)));
                 }
@@ -8250,39 +8294,83 @@ fn array_fixed_caps(
                     }
                 }
             }
-            dense_ok = dense_ok && *loop_dense;
+            start = match (start, live.start) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+            guaranteed = guaranteed && live.guaranteed;
         }
         if !matched {
             return None;
         }
-        Some(CounterMatch { arr: base.to_string(), lit_need, dyn_bounds, dense_ok })
+        Some(CounterMatch {
+            arr: base.to_string(),
+            lit_need,
+            dyn_bounds,
+            start,
+            guaranteed,
+        })
     }
 
     // record a counter-classified array write: literal needs max-combine
     // (independent upper bounds never shrink each other), dynamic bounds
-    // union, dense0 ANDs (any non-dense coverage breaks contiguity).
+    // union, and the dense-coverage claim — the site's own run must join
+    // the provable prefix (or start at 0, which is dense by itself).
+    // A site whose start is unproven poisons the route: it may store at
+    // an index the prefix does not reach, leaving a hole under `_len`.
     fn counter_classify(
         out: &mut HashMap<String, CounterCell>,
         m: CounterMatch,
     ) {
-        let CounterMatch { arr, lit_need, dyn_bounds, dense_ok } = m;
-        let fresh = !out.contains_key(&arr);
-        let e = out.entry(arr).or_default();
+        let CounterMatch { arr, lit_need, dyn_bounds, start, guaranteed } = m;
+        let is_dyn = !dyn_bounds.is_empty();
+        let e = out.entry(arr).or_insert_with(counter_cell_new);
         if let Some(n) = lit_need {
             e.max = e.max.max(n);
         }
+        let bounds = dyn_bounds.clone();
         for b in dyn_bounds {
             if !e.dyn_bounds.contains(&b) {
                 e.dyn_bounds.push(b);
             }
         }
-        e.dense0 = if fresh { dense_ok } else { e.dense0 && dense_ok };
+        let Some(s) = start else {
+            e.dyn_poison = true;
+            return;
+        };
+        // `reach` starts at 0 (empty array) and becomes `None` on any
+        // unordered write, so a from-0 fill anchors only while the
+        // prefix is still a proved prefix (a high literal write such as
+        // a[7] followed by an unknown-bound from-0 fill leaves 0..6
+        // unwritten once the fill stops short).
+        let anchored = e.reach.is_some_and(|r| s <= r);
+        if is_dyn {
+            // The run fills [s, runtime bound): anchored means the proof
+            // reaches its first slot. A second, different run has an
+            // unknown gap between the two runtime extents.
+            let sig = (s, bounds);
+            match (&e.dyn_sig, anchored) {
+                (None, true) if !e.dyn_poison => e.dyn_sig = Some(sig),
+                (Some(old), true) if *old == sig => {}
+                _ => e.dyn_poison = true,
+            }
+        } else if let Some(n) = lit_need {
+            if !anchored {
+                // a literal loop that starts past the prefix may leave a
+                // hole before itself
+                e.dyn_poison = true;
+            } else if guaranteed {
+                // a literal-count loop runs exactly its trips; its own
+                // run extends the prefix to the bound
+                e.reach = Some(e.reach.unwrap_or(0).max(n));
+            }
+        }
     }
 
     // an index write no classifier understands (keeps poison semantics:
     // static override and vec-route both need a fully-classified array).
     fn counter_dirty(out: &mut HashMap<String, CounterCell>, arr: String) {
-        out.entry(arr).or_default().dirty = true;
+        out.entry(arr).or_insert_with(counter_cell_new).dirty = true;
     }
 
     // a scalar rebind of a tracked array name (Assign/Declare/loop-var/
@@ -8293,16 +8381,134 @@ fn array_fixed_caps(
         }
     }
 
-    // a literal index write: classified but never dense-proven (a single
-    // slot can't prove contiguity — the init-then-loop shape stays a
-    // documented miss for routing; static-exact still applies).
-    fn counter_literal_write(out: &mut HashMap<String, CounterCell>, arr: String) {
-        out.entry(arr).or_default().dense0 = false;
+    // A literal index write covers exactly that slot. It is the seed a
+    // following counted fill joins (`a[0]=x; for ((i=1;...)); a[i]=y`),
+    // which is the init-then-loop shape a per-write from-zero boolean
+    // could not prove. A conditional literal write can land anywhere, so
+    // it poisons instead of crediting.
+    fn counter_literal_write(
+        out: &mut HashMap<String, CounterCell>,
+        arr: String,
+        idx: u64,
+        ctx: bool,
+    ) {
+        let e = out.entry(arr).or_insert_with(counter_cell_new);
+        if !ctx {
+            e.dyn_poison = true;
+            return;
+        }
+        e.reach = match e.reach {
+            Some(r) if idx <= r => Some(r.max(idx + 1)),
+            _ => None,
+        };
+    }
+
+    // The bulk-call form the shell frontend emits for `a=(...)` and
+    // `a+=(...)`: (name, elements, is_append).
+    fn counter_bulk(expr: &IrExpr) -> Option<(&str, &[IrExpr], bool)> {
+        let IrExpr::Call { func, args } = expr else { return None };
+        if func != "setArray" && func != "setArrayAppend" {
+            return None;
+        }
+        let IrExpr::Str(name, _) = args.first()? else { return None };
+        let IrExpr::Array(items) = args.get(1)? else { return None };
+        Some((name.as_str(), items.as_slice(), func == "setArrayAppend"))
+    }
+
+    // A whole-array fill (`declare -a a=(...)`, `a=(...)`) writes
+    // indices 0..len-1, so it re-anchors the dense prefix at its length
+    // and starts a fresh coverage chain. A runtime-unknown element count
+    // (split/capture) still fills densely but proves only the empty
+    // prefix. Under a conditional the fill may not run: keep the weaker
+    // of the old and new prefixes.
+    fn counter_reset(
+        out: &mut HashMap<String, CounterCell>,
+        name: &str,
+        items: &[IrExpr],
+        ctx: bool,
+    ) {
+        let known = items.iter().all(|it| !is_multi(it));
+        let new = Some(if known { items.len() as u64 } else { 0 });
+        let e = out.entry(name.to_string()).or_insert_with(counter_cell_new);
+        e.reach = match (ctx, e.reach, new) {
+            (true, _, n) => n,
+            (false, Some(a), Some(b)) => Some(a.min(b)),
+            (false, _, _) => None,
+        };
+        if ctx {
+            e.dyn_sig = None;
+            e.dyn_poison = false;
+        }
     }
 
     // drop stack counters clobbered by `names`.
-    fn counter_drop(stack: &mut Vec<(String, CounterBound, bool)>, names: &BTreeSet<String>) {
-        stack.retain(|(n, _, _)| !names.contains(n));
+    fn counter_drop(stack: &mut Vec<LiveCounter>, names: &BTreeSet<String>) {
+        stack.retain(|c| !names.contains(&c.var));
+    }
+
+    // Expressions that only READ shell state: pure calls per `lic` plus
+    // the string/array consumers (`join`, the sorted joins, the
+    // reductions, `arrayLen`/`arrayItems`/`arrayIndex`). A mention of an
+    // array through one of these cannot alias a write.
+    fn counter_reads_only(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Call { func, args } => {
+                // `builtin echo` / `exec printf`: the command word names
+                // the real callee, so purity follows that word.
+                let inner_pure = if func == "builtin" || func == "exec" {
+                    match args.first() {
+                        Some(IrExpr::Str(c, _)) => lic_call_pure(c, &args[1..]),
+                        _ => false,
+                    }
+                } else {
+                    lic_call_pure(func, args)
+                };
+                (inner_pure
+                    || matches!(
+                        func.as_str(),
+                        "join"
+                            | "sortedIntJoin"
+                            | "sortedBigintJoin"
+                            | "max"
+                            | "min"
+                            | "sum"
+                            | "arrayIndex"
+                            | "arrayItems"
+                            | "arrayLen"
+                    ))
+                    && args.iter().all(counter_reads_only)
+            }
+            IrExpr::Interpolate(parts) => parts.iter().all(|p| match p {
+                crate::ir::InterpPart::Expr(x) => counter_reads_only(x),
+                _ => true,
+            }),
+            IrExpr::Array(items) => items.iter().all(counter_reads_only),
+            IrExpr::BinOp { lhs, rhs, .. } => {
+                counter_reads_only(lhs) && counter_reads_only(rhs)
+            }
+            IrExpr::Ternary { cond, then, else_ } => {
+                counter_reads_only(cond)
+                    && counter_reads_only(then)
+                    && counter_reads_only(else_)
+            }
+            IrExpr::DefinedOr { expr, default } => {
+                counter_reads_only(expr) && counter_reads_only(default)
+            }
+            IrExpr::Index { key, .. } => counter_reads_only(key),
+            IrExpr::Object(items) => items.iter().all(|(_, v)| counter_reads_only(v)),
+            IrExpr::Splice(x) => counter_reads_only(x),
+            // closures, method calls, raw/foreign code, command
+            // capture and comprehensions can hide writers: not read-only
+            IrExpr::Capture { .. }
+            | IrExpr::Lambda { .. }
+            | IrExpr::Arrow(_)
+            | IrExpr::MethodCall { .. }
+            | IrExpr::RawExpr(_)
+            | IrExpr::Ext(_)
+            | IrExpr::ArrayComp { .. } => false,
+            // atoms (Str/Int/Bool/Var/Ident/Range/Regex/Json): reads
+            _ => true,
+        }
     }
 
     // scan an expr for parent-visible writes (ArithAssign/IncDec targets;
@@ -8671,10 +8877,16 @@ fn array_fixed_caps(
     // eval/read -a/user-fns/nameref-declare; opaque nodes dirty all).
     fn counter_note_expr(
         e: &IrExpr,
-        stack: &mut Vec<(String, CounterBound, bool)>,
+        stack: &mut Vec<LiveCounter>,
         out: &mut HashMap<String, CounterCell>,
     ) {
         match counter_scan_expr(e) {
+            // Pure readers (`join`, `arrayLen`, `${a[*]}`'s `param`, the
+            // reduce/join consumers) cannot store, so a mention through
+            // them must not dirty the coverage proof and must not drop
+            // live counters. Everything else keeps the conservative
+            // mention rule below.
+            Err(_) if counter_reads_only(e) => {}
             Err(_) => {
                 stack.clear();
                 if counter_has_opaque(e) {
@@ -8716,32 +8928,44 @@ fn array_fixed_caps(
     // coverage breaks contiguity).
     fn counter_walk_stmts(
         stmts: &[IrStmt],
-        stack: &mut Vec<(String, CounterBound, bool)>,
+        stack: &mut Vec<LiveCounter>,
         out: &mut HashMap<String, CounterCell>,
         ctx: bool,
     ) {
         for (idx, s) in stmts.iter().enumerate() {
-            let prev_zero = if idx > 0 {
-                zero_assign_var(&stmts[idx - 1])
+            let prev_start = if idx > 0 {
+                start_assign_var(&stmts[idx - 1])
             } else {
                 None
             };
-            counter_walk_stmt(s, stack, out, ctx, prev_zero);
+            counter_walk_stmt(s, stack, out, ctx, prev_start);
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn counter_walk_stmt(
         s: &IrStmt,
-        stack: &mut Vec<(String, CounterBound, bool)>,
+        stack: &mut Vec<LiveCounter>,
         out: &mut HashMap<String, CounterCell>,
         ctx: bool,
-        prev_zero: Option<String>,
+        prev_start: Option<(String, u64)>,
     ) {
         match s {
             IrStmt::Assign { targets, expr, asm, .. } => {
-                // value first (evaluation order), then targets.
-                counter_note_expr(expr, stack, out);
+                // `a=(...)` / `a+=(...)` arrive as a setArray call whose
+                // first arg NAMES the array: that is a fill (coverage),
+                // not an opaque write, so it must not dirty the array
+                // through the mention scan. Note the element expressions
+                // only (side effects inside them still count).
+                let bulk = counter_bulk(expr);
+                match &bulk {
+                    Some((_, items, _)) => {
+                        for it in *items {
+                            counter_note_expr(it, stack, out);
+                        }
+                    }
+                    None => counter_note_expr(expr, stack, out),
+                }
                 for t in targets {
                     let base = t.var.split('[').next().unwrap_or(&t.var).to_string();
                     if !t.indices.is_empty() || t.var.contains('[') {
@@ -8751,13 +8975,29 @@ fn array_fixed_caps(
                                 // literal exact indices stay with the
                                 // existing term (but never dense-proven);
                                 // anything else dirties.
-                                if literal_write_index(t).is_some() {
-                                    counter_literal_write(out, base.clone());
+                                if let Some(k) = literal_write_index(t) {
+                                    counter_literal_write(out, base.clone(), k, ctx);
                                 } else {
                                     counter_dirty(out, base.clone());
                                 }
                             }
                         }
+                    } else if let Some((name, items, append)) = &bulk {
+                        if *name == base {
+                            // `a=(...)` is a dense fill of indices
+                            // 0..len-1, so it re-anchors the prefix;
+                            // `a+=(...)` appends at len, which preserves
+                            // density (no credit, no hole).
+                            if !*append {
+                                counter_reset(out, &base, items, ctx);
+                            }
+                        } else if out.contains_key(&base) {
+                            counter_rebind(out, &base);
+                        }
+                    } else if let IrExpr::Array(items) = expr {
+                        // whole-array reset (`a=(...)`): a dense fill of
+                        // indices 0..len-1, so it re-anchors the prefix.
+                        counter_reset(out, &base, items, ctx);
                     } else if out.contains_key(&base) {
                         // scalar rebind of a tracked array name.
                         counter_rebind(out, &base);
@@ -8797,7 +9037,9 @@ fn array_fixed_caps(
                 }
             }
             IrStmt::DeclareArray { var, elements, .. } => {
-                counter_rebind(out, var);
+                // a declare with elements is a full reset/fill: it covers
+                // indices 0..len-1 and re-anchors the dense prefix
+                counter_reset(out, var, elements, ctx);
                 counter_drop(
                     stack,
                     &{
@@ -8837,9 +9079,16 @@ fn array_fixed_caps(
                     .and_then(|last| counted_loop_info(cond, last));
                 match rec {
                     Some(cl) => {
-                        let dense_loop = prev_zero.as_deref() == Some(cl.var.as_str())
-                            && cl.step == 1;
-                        stack.push((cl.var, cl.bound, dense_loop));
+                        let start = match (&prev_start, cl.step) {
+                            (Some((n, v)), 1) if *n == cl.var => Some(*v),
+                            _ => None,
+                        };
+                        stack.push(LiveCounter {
+                            var: cl.var,
+                            bound: cl.bound,
+                            start,
+                            guaranteed: false,
+                        });
                         counter_walk_stmts(body, stack, out, ctx);
                         stack.pop();
                     }
@@ -8851,8 +9100,13 @@ fn array_fixed_caps(
                 counter_rebind(out, var);
                 match for_counter_max(iter) {
                     Some(m) => {
-                        let dense_loop = for_counter_dense0(iter);
-                        stack.push((var.clone(), CounterBound::Max(m), dense_loop));
+                        stack.push(LiveCounter {
+                            var: var.clone(),
+                            bound: CounterBound::Max(m),
+                            start: for_counter_start(iter),
+                            // a For has a literal iter: it runs its trips
+                            guaranteed: true,
+                        });
                         counter_walk_stmts(body, stack, out, ctx);
                         stack.pop();
                     }
@@ -8884,13 +9138,20 @@ fn array_fixed_caps(
                 };
                 match rec {
                     Some(cl) => {
-                        let dense_loop = init
-                            .last()
-                            .and_then(zero_assign_var)
-                            .as_deref()
-                            == Some(cl.var.as_str())
-                            && cl.step == 1;
-                        stack.push((cl.var, cl.bound, dense_loop));
+                        let start = if cl.step == 1 {
+                            init.last()
+                                .and_then(start_assign_var)
+                                .filter(|(n, _)| *n == cl.var)
+                                .map(|(_, v)| v)
+                        } else {
+                            None
+                        };
+                        stack.push(LiveCounter {
+                            var: cl.var,
+                            bound: cl.bound,
+                            start,
+                            guaranteed: true,
+                        });
                         counter_walk_stmts(body, stack, out, ctx);
                         stack.pop();
                         // step runs after the body with the stepped value
@@ -8943,10 +9204,10 @@ fn array_fixed_caps(
                 // Coverage when executed is still contiguous (zero or
                 // full execution preserves contiguity), so the block
                 // top-level starts dense.
-                let mut inner: Vec<(String, CounterBound, bool)> = Vec::new();
+                let mut inner: Vec<LiveCounter> = Vec::new();
                 counter_walk_stmts(body, &mut inner, out, true);
                 for (_, b) in named_blocks {
-                    let mut inner2: Vec<(String, CounterBound, bool)> = Vec::new();
+                    let mut inner2: Vec<LiveCounter> = Vec::new();
                     counter_walk_stmts(b, &mut inner2, out, true);
                 }
             }
@@ -9350,15 +9611,15 @@ fn array_fixed_caps(
     // is present (dynamic loops route to growable vecs instead — the
     // static decl must keep its poison backstop there). Runs after the
     // ext bail (fail-closed, mirroring the poison scan).
-    // The same walk also yields the vec-route set (clean + dense0 +
-    // dynamic bound); the caller unions it into vec_arrays.
+    // The same walk also yields the vec-route set (clean + an anchored
+    // dense-coverage chain); the caller unions it into vec_arrays.
     let mut routed: HashSet<String> = HashSet::new();
     {
         let mut counter: HashMap<String, CounterCell> = HashMap::new();
-        let mut stack: Vec<(String, CounterBound, bool)> = Vec::new();
+        let mut stack: Vec<LiveCounter> = Vec::new();
         counter_walk_stmts(&prog.stmts, &mut stack, &mut counter, true);
         for sub in &prog.subs {
-            let mut inner: Vec<(String, CounterBound, bool)> = Vec::new();
+            let mut inner: Vec<LiveCounter> = Vec::new();
             counter_walk_stmts(&sub.body, &mut inner, &mut counter, true);
         }
         for (name, cell) in &counter {
@@ -9374,9 +9635,19 @@ fn array_fixed_caps(
             // there is no sized decl to adjust; creating one would
             // invent sizing the existing analysis left absent.)
         }
+        if std::env::var_os("SH2_DBG_COVER").is_some() {
+            let mut dbg: Vec<_> = counter.iter().collect();
+            dbg.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, c) in dbg {
+                eprintln!(
+                    "COVER {name}: dirty={} reach={:?} dyn_sig={:?} poison={} bounds={:?}",
+                    c.dirty, c.reach, c.dyn_sig, c.dyn_poison, c.dyn_bounds
+                );
+            }
+        }
         routed = counter
             .into_iter()
-            .filter(|(_, c)| !c.dirty && c.dense0 && !c.dyn_bounds.is_empty())
+            .filter(|(_, c)| !c.dirty && !c.dyn_poison && c.dyn_sig.is_some())
             .map(|(n, _)| n)
             // fn-return/bigint exclusions apply to routing too (separate
             // decls/paths that must not ride vec storage).
@@ -9395,13 +9666,18 @@ fn array_fixed_caps(
         // still emitted `char *c[1024]`). `defined` is required: a name
         // seen only as a read has no storage of its own.
         //
-        // NOT extended to `indexed_write` (a dynamic index write): those
-        // arrays keep the fixed ARR_CAP backstop deliberately. A sparse
-        // dynamic fill only ever touches low indices, so a fixed table
-        // works up to the cap and exits 127 past it — never garbage —
-        // whereas routing it changes that documented backstop (see the
-        // counter_forinit_*_keeps_fixed tests). Doing it properly needs
-        // the dense-coverage proof that `routed` above already collects.
+        // `indexed_write` (a dynamic index write) no longer forces the
+        // fixed table by itself: the array routes to vec when the
+        // DENSE-COVERAGE proof holds (see CounterCell) — every slot
+        // below the final len was provably written, so the vec form's
+        // missing presence marker cannot be observed (a hole would read
+        // as 0 and count as an element, where bash has "" and no
+        // element). The proof is what makes the vec both correct (its
+        // `_len` IS the element count) and cheap (no 8 KiB .bss table;
+        // growth instead of the exit-127 cap). A sparse or conditional
+        // fill has no anchored chain and keeps the fixed ARR_CAP
+        // backstop (see counter_forinit_dyn_sparse_keeps_fixed /
+        // counter_forinit_conditional_write_keeps_fixed).
         if info.unbounded && info.defined && !info.escaped && !exclude.contains(name) {
             routed.insert(name.clone());
         }
@@ -19868,51 +20144,6 @@ fn param_copy_alias(
     }
 
     fn emit_function(&mut self, name: &str, body: &[IrStmt], main_vars: &BTreeSet<String>) {
-        // Fast rb_clear/rb_putrun for RFB_PIX linear framebuffer.
-        if name == "rb_clear" && (self.arrays.contains("RFB_PIX") || self.int_arrays.contains("RFB_PIX")) {
-            let sig = "static inline void rb_clear(long long rbc_a)";
-            self.fn_fwd_decls.push(format!("{sig};"));
-            self.emit(sig); self.emit("{"); self.depth += 1;
-            self.emit("long long _r=(rbc_a>>16)&255,_g=(rbc_a>>8)&255,_b=rbc_a&255;");
-            self.emit("long long _px=(_r<<16)|(_g<<8)|_b;");
-            self.emit("rb_pxval=_px;");
-            self.emit("long long _n=RFBW*RFBH; for(long long _i=0;_i<_n;_i++) RFB_PIX[_i]=_px;");
-            self.emit("if ((size_t)_n > RFB_PIX_len) RFB_PIX_len = (size_t)_n;");
-            self.depth -= 1; self.emit("}"); return;
-        }
-        if name == "rb_putrun" && (self.arrays.contains("RFB_PIX") || self.int_arrays.contains("RFB_PIX")) {
-            let sig = "static inline void rb_putrun(long long rbp_y, long long rbp_x0, long long rbp_n, long long rbp_p)";
-            self.fn_fwd_decls.push(format!("{sig};"));
-            self.emit(sig); self.emit("{"); self.depth += 1;
-            self.emit("if (rbp_n<=0 || rbp_y<0 || rbp_y>=RFBH) return;");
-            self.emit("if (rbp_x0<0) { rbp_n+=rbp_x0; rbp_x0=0; }");
-            self.emit("if (rbp_x0>=RFBW) return;");
-            self.emit("if (rbp_x0+rbp_n>RFBW) rbp_n=RFBW-rbp_x0;");
-            self.emit("if (rbp_n<=0) return;");
-            self.emit("long long _base = rbp_y*RFBW + rbp_x0;");
-            self.emit("for (long long _i=0; _i<rbp_n; _i++) RFB_PIX[_base+_i]=rbp_p;");
-            self.emit("if ((size_t)(_base+rbp_n) > RFB_PIX_len) RFB_PIX_len = (size_t)(_base+rbp_n);");
-            self.depth -= 1; self.emit("}"); return;
-        }
-
-        if false && name == "rb_present" {
-            let sig = "static inline void rb_present(void)";
-            self.fn_fwd_decls.push(format!("{sig};"));
-            self.emit(sig);
-            self.emit("{");
-            self.depth += 1;
-            self.emit("if ((strcmp((RFB_PATH ? RFB_PATH : \"\"), \"\") == 0)) {");
-            self.depth += 1;
-            self.emit("_sh_rc = 1; if (!_sh_noecho) printf(\"1\\n\");");
-            self.emit("return;");
-            self.depth -= 1;
-            self.emit("}");
-            self.emit("{ FILE *_f = fopen(RFB_PATH, \"wb\"); if (_f) { long long n = RFBW * RFBH; for (long long i=0;i<n;i++){ uint32_t pv = RFB_PIX[i]; unsigned char px[4]; px[0]=(unsigned char)(pv&255); px[1]=(unsigned char)((pv>>8)&255); px[2]=(unsigned char)((pv>>16)&255); px[3]=0; fwrite(px,1,4,_f);} fclose(_f);} }");
-            self.emit("_sh_rc = 0; if (!_sh_noecho) printf(\"0\\n\");");
-            self.depth -= 1;
-            self.emit("}");
-            return;
-        }
         let fname = self.c_ident(name);
         // param-copy aliasing (t86 `n = (_p1)` → the C parameter is
         // named `n` directly): lifted native-numeric fns only. The
@@ -25973,6 +26204,10 @@ fn param_copy_alias(
             // the world instead of under the next flush.
             "fb_world" => Some(&['s']),
             "fb_world_collect" => Some(&[]),
+            // the rasterizer's clipped triangles, filled by the device's own
+            // integer rasterizer (runtime/fbdev.c fb_tris). One payload, the
+            // same geometry the row-string path draws itself.
+            "fb_tris" => Some(&['s']),
             // frame pacing: one microsecond count, nanosleep in the runtime
             // (the shell's `sleep` forks /bin/sleep and overshoots the slot).
             "fb_sleep_us" => Some(&['l']),
@@ -56346,7 +56581,12 @@ mod tests {
 
     // A ForInit counted loop (the C-for shape): init/step/cond inline.
     fn counter_forinit(cond_text: &str, init_zero: bool) -> IrProgram {
-        let init_val = if init_zero { 0 } else { 5 };
+        counter_forinit_from(cond_text, if init_zero { 0 } else { 5 })
+    }
+
+    // Same ForInit shape, with the counter's literal start spelled out
+    // (the dense-coverage tests seed a prefix the loop then joins).
+    fn counter_forinit_from(cond_text: &str, init_val: i64) -> IrProgram {
         IrProgram {
             imports: vec![],
             requires: vec![],
@@ -56428,6 +56668,76 @@ mod tests {
             !out.contains("*a = NULL"),
             "sparse dynamic loop vec-routed:\n{out}"
         );
+    }
+
+    // `a=(...)` seed statement for the coverage tests (an indexed
+    // literal fill; `DeclareArray` is the assoc declaration form here).
+    fn declare_a(vals: &[i64]) -> IrStmt {
+        IrStmt::Assign {
+            targets: vec![crate::ir::AssignTarget {
+                var: "a".to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr: IrExpr::Array(vals.iter().map(|n| IrExpr::Int(*n)).collect()),
+            asm: None,
+        }
+    }
+
+    #[test]
+    fn seeded_array_then_counter_loop_routes_to_vec() {
+        // `a=(1 2 3); for ((i=3;i<n;i++)); a[i]=0; done`: the loop alone
+        // starts at 3, but the literal seed unconditionally covers
+        // [0,3), so the dense-coverage proof joins them and the array
+        // becomes a vec — correct (no hole under `_len`) and cheap (no
+        // 1024-slot table).
+        let mut prog = counter_forinit_from("i<n", 3);
+        prog.stmts.insert(0, declare_a(&[1, 2, 3]));
+        let out = shir_to_c(&prog);
+        assert!(
+            out.contains("long long *a = NULL"),
+            "seeded fill not vec-routed:\n{out}"
+        );
+        assert!(!out.contains("a[1024]"), "fixed table survives:\n{out}");
+    }
+
+    #[test]
+    fn literal_prefix_then_counter_loop_routes_to_vec() {
+        // `a[0]=0; for ((i=1;i<n;i++)); a[i]=0; done`: one literal write
+        // is enough to seed the prefix for a loop that starts at 1.
+        let mut prog = counter_forinit_from("i<n", 1);
+        prog.stmts.insert(0, counter_idx_write("a", IrExpr::Int(0)));
+        let out = shir_to_c(&prog);
+        assert!(
+            out.contains("long long *a = NULL"),
+            "literal-prefixed fill not vec-routed:\n{out}"
+        );
+    }
+
+    #[test]
+    fn gap_before_from_zero_fill_keeps_fixed() {
+        // `a[7]=0; for ((i=0;i<n;i++)); a[i]=0; done`: the seed write
+        // leaves 0..6 unwritten, and an unknown bound cannot prove the
+        // loop reaches past 7, so the hole above the fill is real.
+        let mut prog = counter_forinit_from("i<n", 0);
+        prog.stmts.insert(0, counter_idx_write("a", IrExpr::Int(7)));
+        let out = shir_to_c(&prog);
+        assert!(
+            out.contains("a[1024]"),
+            "gapped from-0 fill vec-routed:\n{out}"
+        );
+        assert!(!out.contains("*a = NULL"), "gapped fill vec-routed:\n{out}");
+    }
+
+    #[test]
+    fn coverage_gap_keeps_fixed() {
+        // Seed covers [0,2) but the fill starts at 3: slot 2 would be a
+        // hole, so the proof refuses and the fixed backstop stays.
+        let mut prog = counter_forinit_from("i<n", 3);
+        prog.stmts.insert(0, declare_a(&[1, 2]));
+        let out = shir_to_c(&prog);
+        assert!(out.contains("a[1024]"), "gapped fill vec-routed:\n{out}");
+        assert!(!out.contains("*a = NULL"), "gapped fill vec-routed:\n{out}");
     }
 
     #[test]
