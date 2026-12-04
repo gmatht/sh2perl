@@ -181,6 +181,10 @@ typedef int   (*gpu_read_fn)(void *, unsigned char *, size_t);
 typedef int   (*gpu_atlas_fn)(void *, const unsigned char *, size_t, unsigned, unsigned);
 typedef int   (*gpu_stages_fn)(void *, const unsigned char *, unsigned long,
                                const unsigned char *, unsigned long);
+/* The `tris` stage pair (optional: a host without these keeps the CPU fill,
+ * which is the reference for the comparison anyway). */
+typedef int   (*gpu_tris_fn)(void *, const char *, int, int, int, int, int, int, unsigned);
+typedef int   (*gpu_texstore_fn)(void *, const unsigned *, unsigned long);
 typedef void  (*gpu_err_fn)(char *, size_t);
 typedef int   (*gpu_devinfo_fn)(char *, size_t);
 typedef void  (*gpu_close_fn)(void *);
@@ -200,6 +204,8 @@ static gpu_draw_fn G_draw = NULL;
 static gpu_read_fn G_read = NULL;
 static gpu_atlas_fn G_atlas = NULL;
 static gpu_stages_fn G_stages = NULL;
+static gpu_tris_fn G_tris = NULL;
+static gpu_texstore_fn G_texstore = NULL;
 static gpu_err_fn  G_err = NULL;
 static gpu_devinfo_fn G_devinfo = NULL;
 /* The device the host actually opened ("NVIDIA GeForce ..." type=discrete,
@@ -372,6 +378,16 @@ int fb_gpu_try_init(int w, int h)
      * host/device/capability failure is a reason string and a CPU frame. */
     if (!host_open(w, h)) { G_active = 0; C_fallback++; return 0; }
     G_active = 1;
+    /* Load the tris path symbols eagerly so fb_gpu_tris_ready can succeed
+     * without requiring _sh_gpu_stages to have been called first. The tris
+     * path (fb_tris in fbdev.c) does not emit _sh_gpu_stages, so without
+     * this the tris symbols would only be loaded if a stage split happened
+     * to run first — which is not the case for a pure tris frame. */
+    if (!G_stages) {
+        G_stages = (gpu_stages_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_stages_spv");
+        G_tris = (gpu_tris_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_tris");
+        G_texstore = (gpu_texstore_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_texstore");
+    }
     {
         char buf[384];
         snprintf(buf, sizeof buf, "dispatch ready %dx%d (offscreen draw + readback) on %s",
@@ -410,6 +426,60 @@ int fb_gpu_blocks_ready(int w, int h) {
     return G_blocks_ok;
 }
 const char *fb_gpu_reason(void) { return G_reason; }
+
+/* ── the `tris` device path ──────────────────────────────────────────
+ *
+ * fb_tris (fbdev.c) owns the geometry and the fragment RULES; this file only
+ * moves the payload to the device and the frame back. The caller compares
+ * that frame against its own CPU fill before trusting it, so this function
+ * reporting success means "the device produced a frame", never "the frame is
+ * correct".
+ *
+ * Every refusal sets a reason and leaves the caller on the CPU fill: there is
+ * no path that reports a dispatch it did not make. */
+int fb_gpu_tris_ready(int w, int h) {
+    if (!G_active || !G_dev || !G_tris || !G_texstore || !G_read) return 0;
+    return (w == G_w && h == G_h);
+}
+
+int fb_gpu_upload_texstore(const unsigned int *data, int words) {
+    char buf[256];
+    if (!G_active || !G_texstore || !data || words <= 0) return 0;
+    if (G_texstore(G_dev, data, (unsigned long)words) != 0) {
+        char err[512];
+        host_error(err, sizeof err);
+        snprintf(buf, sizeof buf, "texstore upload refused [step:texstore]: %s", err);
+        set_reason(buf);
+        return 0;
+    }
+    return 1;
+}
+
+int fb_gpu_draw_tris(const char *payload, int w, int h, int flags, int vw,
+                     int vh, int crack, unsigned int clear, unsigned char *out) {
+    char buf[512];
+    size_t need = (size_t)w * (size_t)h * 4u;
+    if (!payload || !out) return 0;
+    if (!fb_gpu_tris_ready(w, h)) return 0;
+    if (G_tris(G_dev, payload, w, h, flags, vw, vh, crack, clear) != 0) {
+        char err[512];
+        host_error(err, sizeof err);
+        snprintf(buf, sizeof buf, "tris draw refused [step:draw_tris]: %s", err);
+        set_reason(buf);
+        return 0;
+    }
+    if (G_read(G_dev, out, need) != 0) {
+        char err[512];
+        host_error(err, sizeof err);
+        snprintf(buf, sizeof buf, "tris readback refused [step:readback]: %s", err);
+        set_reason(buf);
+        return 0;
+    }
+    C_readback++;
+    C_frame_readback++;
+    C_frame_submit += C_frame_ops + 1u;
+    return 1;
+}
 
 static unsigned char *G_atlas_pending = NULL;
 static int G_atlas_n = 0, G_atlas_size = 0, G_atlas_dirty = 0;
@@ -937,6 +1007,10 @@ int _sh_gpu_stages(const unsigned char *vspv, unsigned long vlen,
     }
     if (!G_stages) {
         G_stages = (gpu_stages_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_stages_spv");
+        /* Optional pair: a host without them (or a device without
+         * shaderInt64) leaves the game on the CPU triangle fill. */
+        G_tris = (gpu_tris_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_tris");
+        G_texstore = (gpu_texstore_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_texstore");
     }
     if (!G_stages) {
         set_reason("GPU host lacks bash_o4_fb_gpu_draw_stages_spv [step:host_symbols]");
