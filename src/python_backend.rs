@@ -221,6 +221,17 @@ pub struct Render {
     /// Names bound as ARRAYS (`a=(…)`, `declare -a`). Interpolation may not
     /// treat these as scalars: `${a}` names element 0, not the list.
     array_names: HashSet<String>,
+    /// W6 containers: names whose EVERY write is a list write — the shared
+    /// `list_profile::list_only_names` verdict. Only such a name may be
+    /// grown with `a.append`/`a.extend`: a name the shell also uses as a
+    /// string (or a `for` rebinds) keeps the `__sh_arr_add` helper, which
+    /// handles the unset-scalar and word-splitting shapes.
+    list_only: BTreeSet<String>,
+    /// Names this render has already emitted a list literal for (`a = […]`,
+    /// `a = {}`), in emission order — the "before" half of an append.
+    /// A name in `list_only` that has not been initialised yet is `unset` in
+    /// the shell, and `.append` on it would raise NameError.
+    list_init: HashSet<String>,
     /// The program observes `$?` somewhere (shared `status_reads` verdict),
     /// so every status store is observable.
     status_read: bool,
@@ -1263,6 +1274,12 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     // (`shir_passes::glob_match`). Program-wide on purpose: the flags are read
     // at the match site, so one `shopt -s extglob` anywhere vetoes them all.
     r.shopt_default = !crate::shir_passes::glob_match::program_changes_shopt(&prog);
+    // W6 containers: the shared whole-program verdict "this name is only ever
+    // a list" (every write is a list write) — unit-tested in
+    // `shir_passes::list_profile::list_only`. The renderer decides nothing
+    // about it; it only refuses the native `.append`/`.extend` idiom for a
+    // name the verdict does not cover.
+    r.list_only = crate::shir_passes::list_profile::list_only_names(&prog);
     r.collect_writes(&prog.stmts);
     r.program(&prog);
     // A program whose emitted text never READS the status register cannot
@@ -9559,6 +9576,10 @@ impl Render {
         Some(format!("{} () \n{{ \n{}\n}}", name, lines.join("\n")))
     }
 
+    /// A bulk array initializer as a python RHS. A list TEMPLATE is already
+    /// a fresh list (bash copies an array by value, so no `list()` wrapper is
+    /// needed); every other operand (`_sh_args`, `sys.argv[1:]`, a Var) is
+    /// copied so the by-value semantics survive.
     fn array_init_expr(&mut self, e: &IrExpr) -> String {
         if let IrExpr::Call { func, args } = e {
             if func == "listVar" {
@@ -9573,7 +9594,12 @@ impl Render {
                 }
             }
         }
-        self.expr(e)
+        let v = self.expr(e);
+        if matches!(e, IrExpr::Array(_)) {
+            v
+        } else {
+            format!("list({v})")
+        }
     }
 
     fn render_declare_call(&mut self, args: &[IrExpr]) -> String {
@@ -9681,12 +9707,15 @@ impl Render {
                                 pure = false;
                             }
                             if pure {
+                                self.list_init.insert(name.to_string());
                                 self.emit(&format!("{name_py} = {{{}}}", pairs.join(", ")));
                             } else {
-                                self.emit(&format!("{name_py} = list({elems})"));
+                                self.list_init.insert(name.to_string());
+                                self.emit(&format!("{name_py} = {elems}"));
                             }
                         } else {
-                            self.emit(&format!("{name_py} = list({elems})"));
+                            self.list_init.insert(name.to_string());
+                            self.emit(&format!("{name_py} = {elems}"));
                         }
                     }
                     continue;
@@ -11031,6 +11060,7 @@ impl Render {
                                 }
                             };
                             if !known {
+                                self.list_init.insert(base.to_string());
                                 self.emit(&format!("{m} = {{}}"));
                             }
                             self.emit(&format!("{m}[{key}] = {rhs}"));
@@ -11044,6 +11074,7 @@ impl Render {
                         // name = 0), and an unwritten base starts empty.
                         let idx = "0".to_string();
                         if !known {
+                            self.list_init.insert(base.to_string());
                             self.emit(&format!("{m} = []"));
                         }
                         self.emit(&format!(
@@ -11052,6 +11083,90 @@ impl Render {
                         self.emit(&format!("{m}[{idx}] = {rhs}"));
                         self.rc_reset();
                         return;
+                    }
+                }
+                // W6 containers: a BULK LIST DEFINE is a python list
+                // LITERAL, and the assign target is written exactly once. The
+                // generic expression path spells `setArray` as a full
+                // statement (`a = list([...])`), which the wrapper then
+                // prefixed with the target again — `a = a = list([...])`.
+                // `list(...)` around a template of literals is noise; a
+                // non-literal operand (a `listVar` splice) keeps `list()` so
+                // the shell's by-value array copy survives.
+                if let IrExpr::Call { func, args } = expr {
+                    if func == "setArray" {
+                        // The store target IS the defined array; anything
+                        // else is a shape this arm does not own.
+                        if let Some(IrExpr::Str(nm, _)) = args.first() {
+                          if nm == &t.var {
+                            let m = self.py_ident(nm);
+                            let empty_lit = matches!(
+                                args.get(1),
+                                Some(IrExpr::Array(items)) if items.is_empty()
+                            );
+                            let rhs = match args.get(1) {
+                                // The expression path already spells an Array
+                                // as a bracketed literal WITH its splices
+                                // (`[*words]`); rebuilding item by item nested
+                                // a one-splice list into a list of one list.
+                                Some(a @ IrExpr::Array(_)) => self.expr(a),
+                                Some(a) => {
+                                    let e = self.expr(a);
+                                    format!("list({e})")
+                                }
+                                None => "[]".to_string(),
+                            };
+                            // `declare -A m=()` is a DICT, not a list.
+                            let rhs = if empty_lit && self.assoc.contains(nm) {
+                                "{}".to_string()
+                            } else {
+                                rhs
+                            };
+                            self.written.insert(nm.clone());
+                            self.array_names.insert(nm.clone());
+                            self.list_init.insert(nm.clone());
+                            self.emit(&format!("{m} = {rhs}"));
+                            self.rc_reset();
+                            return;
+                          }
+                        }
+                    }
+                    // W6 containers: `a+=(x)` grows the list natively when
+                    // the SHARED verdict proves the name is only ever a list
+                    // and this render already bound it. Every other shape
+                    // keeps `__sh_arr_add`: it is the form that copes with an
+                    // unset name, a scalar RHS that must stay ONE word, and a
+                    // multi-word expansion bash splits.
+                    if func == "setArrayAppend" {
+                        if let Some(IrExpr::Str(nm, _)) = args.first() {
+                            if let Some(IrExpr::Array(items)) = args.get(1) {
+                                if !items.is_empty()
+                                    && nm == &t.var
+                                    && self.list_only.contains(nm)
+                                    && self.list_init.contains(nm)
+                                    && !self.assoc.contains(nm)
+                                {
+                                    let m = self.py_ident(nm);
+                                    match items.as_slice() {
+                                        // A SPLICE (`a+=($(cmd))`) is not one
+                                        // element: it must stay a spread, so it
+                                        // takes the extend form.
+                                        [one] if !matches!(one, IrExpr::Splice(_)) => {
+                                            let v = self.expr(one);
+                                            self.emit(&format!("{m}.append({v})"));
+                                        }
+                                        _ => {
+                                            let lit = self.expr(
+                                                args.get(1).expect("array operand"),
+                                            );
+                                            self.emit(&format!("{m}.extend({lit})"));
+                                        }
+                                    }
+                                    self.rc_reset();
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
                 let name = self.py_ident(&t.var);
@@ -11225,6 +11340,9 @@ impl Render {
                 let name = self.py_ident(var);
                 let elems: Vec<String> = elements.iter().map(|e| self.expr(e)).collect();
                 self.emit(&format!("{name} = [{}]", elems.join(", ")));
+                // W6: the name now holds a list, so a later `a+=(v)` on a
+                // list-only name may grow it natively.
+                self.list_init.insert(var.clone());
                 self.rc_reset();
             }
             IrStmt::Output {
@@ -11567,19 +11685,16 @@ impl Render {
                                                 "sys.stdin.read().splitlines()".to_string()
                                             }
                                         };
-                                        self.emit(&format!(
-                                            "__sh_stdin_iter = iter({srcexpr})"
-                                        ));
-                                        self.emit("while True:");
+                                        // W6 loop form: a line loop IS a
+                                        // python `for` over its lines source.
+                                        // The old `while True` + `next()` +
+                                        // `except StopIteration: break` scaffold
+                                        // spelled the same iteration and cost a
+                                        // `while` the reader had to decode; a
+                                        // body `break`/`continue` binds the same
+                                        // way in either form.
+                                        self.emit(&format!("for __sh_line in {srcexpr}:"));
                                         self.depth += 1;
-                                        self.emit("try:");
-                                        self.depth += 1;
-                                        self.emit("__sh_line = next(__sh_stdin_iter)");
-                                        self.depth -= 1;
-                                        self.emit("except StopIteration:");
-                                        self.depth += 1;
-                                        self.emit("break");
-                                        self.depth -= 1;
                                         let split = self.ifs_split(ifs, "__sh_line");
                                         self.emit(&format!("__sh_words = {split}"));
                                         for (i, nm) in names.iter().enumerate() {
@@ -12584,6 +12699,50 @@ impl Render {
                 }
                 self.emit("sys.stdout = _f_old");
                 self.emit("_f.close()");
+            }
+            // W6 loop form: the shared `cat_read` lowering of a STREAMING
+            // file read (`cat FILE`, `cat -n FILE`) arrives as the shIR
+            // `ForEachLine` node. Python iterates the same lines with a plain
+            // `for`, so the node is native here instead of falling through to
+            // the `# TODO(unsupported)` marker — which DROPPED the whole
+            // statement, and with it `cat`'s output (070_gnuisms_thorough).
+            IrStmt::Ext(node) if node.tag() == "ForEachLine" => {
+                let fl = node
+                    .as_any()
+                    .downcast_ref::<crate::shir_nodes::ForEachLine>()
+                    .expect("tag/type agree");
+                let src = self.expr(&fl.source);
+                let var = self.py_ident(&fl.var);
+                self.written.insert(fl.var.clone());
+                // The shared tolerant reader — a missing file is [] (bash
+                // continues on empty stdin) rather than a crash — and it
+                // strips the trailing newline, as `read`/`cat` see lines.
+                self.need_read_lines = true;
+                match &fl.limit {
+                    Some(lim) => {
+                        // `enumerate` counts iterations, so a body `continue`
+                        // cannot desynchronise the limit from the line index.
+                        let l = self.expr(lim);
+                        self.emit(&format!(
+                            "for __sh_fl_i, {var} in enumerate(__sh_read_lines({src})):"
+                        ));
+                        self.depth += 1;
+                        self.emit(&format!("if __sh_fl_i >= ({l}):"));
+                        self.depth += 1;
+                        self.emit("break");
+                        self.depth -= 1;
+                    }
+                    None => {
+                        self.emit(&format!("for {var} in __sh_read_lines({src}):"));
+                        self.depth += 1;
+                    }
+                }
+                self.loop_depth += 1;
+                for b in &fl.body {
+                    self.stmt(b);
+                }
+                self.loop_depth -= 1;
+                self.depth -= 1;
             }
             other => self.mark_todo(&format!("stmt {:?}", other)),
         }
@@ -15620,3 +15779,6 @@ mod tests {
         assert_eq!(Render::strip_str("v.rstrip(\"x\")"), "v.rstrip(\"x\")");
     }
 }
+
+#[cfg(test)]
+mod w6_tests;
