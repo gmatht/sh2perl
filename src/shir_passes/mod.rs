@@ -93,6 +93,12 @@ pub mod run_spec;
 /// (`-nt/-ot/-ef/-O/-G/-N`). The verdict lives here; the spelling is the
 /// renderer's, because bash's missing-file rules are not `stat`'s.
 pub mod fs_predicate;
+/// W7: may an ARGV child inherit the renderer's own environment, i.e. is
+/// `__sh_env()` (and the `__sh_names` map it consults) worth emitting at all?
+/// A program that marks no names for its children (`export`), reads no name
+/// dynamically (`${!…}`) and hands nothing over the env-only channels
+/// (`___tN`/`__ps_tmpN`, arrays, `$$`) answers no.
+pub mod child_env;
 pub mod status_site;
 pub mod loop_opt; // LICM-lite (estree-20260813-182436/201235): hoist loop-invariant runs into loop prologues
 pub mod metric;

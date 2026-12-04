@@ -71,6 +71,12 @@ pub struct Render {
     need_rc: bool,
     /// needs the `__sh_strip` helper (a `${x##pat}` test operand)
     need_strip: bool,
+    /// The shared `child_env` verdict: an ARGV child may INHERIT the
+    /// process environment (`export` already writes `os.environ`), so
+    /// `__sh_cap` call sites drop their `env=` argument. A `bash -c` TEXT
+    /// seam keeps it regardless — its text is the original shell line and
+    /// reads the shell's own scalars.
+    inherit_env: bool,
     /// needs `import re` (the grepMatches lift)
     need_re: bool,
     /// needs `import sys` (exit)
@@ -1258,6 +1264,7 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
         .filter(|n| !prog.var_types.iter().any(|(k, _)| k == n))
         .collect();
     let mut r = Render::default();
+    r.inherit_env = !crate::shir_passes::child_env::analyze(&prog).needed();
     r.var_types = prog.var_types.iter().cloned().collect();
     for n in &homed {
         r.var_types.insert(n.clone(), IrType::Int);
@@ -2573,9 +2580,9 @@ impl Render {
                                 }
                                 let argv = self.build_argv(args);
                                 self.need_subprocess = true;
-                                let env = self.bash_env();
+                                let env = self.cap_env();
                                 return format!(
-                                    "__sh_cap([{}], {env})",
+                                    "__sh_cap([{}]{env})",
                                     argv.join(", ")
                                 );
                             }
@@ -2811,9 +2818,9 @@ impl Render {
                             argv.push(self.expr(a));
                         }
                         self.need_subprocess = true;
-                        let env = self.bash_env();
+                        let env = self.cap_env();
                         return format!(
-                            "__sh_cap([{}], {env})",
+                            "__sh_cap([{}]{env})",
                             argv.join(", ")
                         );
                     }
@@ -7116,6 +7123,17 @@ impl Render {
             _ => None,
         }
     }
+    /// The `, env` suffix for an ARGV child (`__sh_cap`). Empty when the
+    /// shared `child_env` verdict licenses inheritance: the child then gets
+    /// the process environment, which is exactly what bash's fork+exec
+    /// would give it, instead of every shell scalar `__sh_env` sweeps up.
+    fn cap_env(&self) -> String {
+        if self.inherit_env {
+            String::new()
+        } else {
+            format!(", {}", self.bash_env())
+        }
+    }
     /// The `env=` expression for `bash -c` fallbacks: the merged
     /// shell environment. Module level it is just `__sh_env()` (scalar
     /// globals); inside a function body the shell variables are python
@@ -7170,15 +7188,20 @@ impl Render {
             return None;
         }
         self.need_subprocess = true;
-        let env = self.bash_env();
+        let env = self.cap_env();
         let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
         let argv = argv.join(", ");
         Some(match spec.stdin {
             Some(crate::shir_passes::run_spec::StdinPayload::HereString(ref d)) => {
                 let data = self.expr(d);
-                format!("__sh_cap([{argv}], {env}, {data} + chr(10))")
+                if env.is_empty() {
+                    // no env: the payload is the helper's KEYWORD argument
+                    format!("__sh_cap([{argv}], __in={data} + chr(10))")
+                } else {
+                    format!("__sh_cap([{argv}]{env}, {data} + chr(10))")
+                }
             }
-            None => format!("__sh_cap([{argv}], {env})"),
+            None => format!("__sh_cap([{argv}]{env})"),
         })
     }
 
@@ -12097,9 +12120,9 @@ impl Render {
                 if let Some(var) = capture {
                     let v = self.py_ident(var);
                     self.need_subprocess = true;
-                    let env = self.bash_env();
+                    let env = self.cap_env();
                     self.emit(&format!(
-                        "{v} = __sh_cap([{}], {env})",
+                        "{v} = __sh_cap([{}]{env})",
                         argv.join(", ")
                     ));
                 } else {
@@ -14259,7 +14282,9 @@ impl Render {
             // `__in` is the capture's stdin (`$(tr … <<< value)`): the
             // herestring payload is a VALUE, not shell text, so the argv
             // runs with `input=` and no shell is needed to wire the pipe.
-            self.emit("def __sh_cap(argv, env, __in=None):");
+            // `env=None` = the child inherits (see `Render::cap_env`):
+            // `subprocess` treats a None env as "keep mine".
+            self.emit("def __sh_cap(argv, env=None, __in=None):");
             self.emit("    import subprocess");
             if cap_rc {
                 self.emit("    global __sh_rc");
