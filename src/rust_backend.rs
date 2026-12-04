@@ -343,6 +343,17 @@ pub struct Render {
     fd_dups: HashMap<i64, i64>,
     /// runtime helper fns needed (dependency closure)
     helpers: BTreeSet<String>,
+    /// The `__sh_fnmatch` engine arms the program's STATIC patterns can reach
+    /// (v195). The engine body is emitted from pieces, so this is what keeps
+    /// an `!(*.min)`-only program from carrying the POSIX-class table, the
+    /// bracket arm and 76 lines of extglob it never evaluates.
+    fnmatch_need: FnmatchNeed,
+    /// Some engine request could not be read at render time — a `$pat`, a
+    /// `$(…)` pattern, `nocase` folding — so the whole body is emitted.
+    /// Set by `add_helper("fnmatch")` too: asking for the engine WITHOUT
+    /// naming the patterns keeps every arm, so a caller that forgets to say
+    /// can only cost lines, never correctness.
+    fnmatch_opaque: bool,
     /// Rust identifier per shell var name (sanitize + de-dup)
     mangle: HashMap<String, String>,
     loop_depth: usize,
@@ -1337,6 +1348,44 @@ fn strip_str_lit_refs(text: &str) -> String {
     out
 }
 
+/// Byte i is inside a string literal (quotes included)?
+///
+/// Every post-render scanner below compares BYTES against these offsets,
+/// never `&str` slices at a guessed offset, so a non-ASCII literal cannot
+/// land on a char boundary. Built once per pass (they all walk the same
+/// rendered text) and shared, so the two passes cannot drift apart on what
+/// counts as code versus literal content.
+fn string_literal_mask(b: &[u8]) -> Vec<bool> {
+    let n = b.len();
+    let mut in_lit = vec![false; n];
+    let mut i = 0;
+    let mut inside = false;
+    while i < n {
+        let c = b[i];
+        if inside {
+            in_lit[i] = true;
+            if c == b'\\' {
+                if i + 1 < n {
+                    in_lit[i + 1] = true;
+                }
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                inside = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            inside = true;
+            in_lit[i] = true;
+        }
+        i += 1;
+    }
+    in_lit
+}
+
 /// Fold `"literal".to_string()` to `"literal"` when the literal is a
 /// **direct argument of a formatting macro** (`format!`, `print!`,
 /// `println!`, `write!`, `panic!`, the asserts) or of a call whose callee
@@ -1370,6 +1419,122 @@ fn strip_str_lit_refs(text: &str) -> String {
 /// other 101 the folded value only compiles because a `let`/`vec!`/`==`
 /// operand tolerates `&str` — changing a program's data type rather than
 /// dropping a dead allocation.
+/// The `.to_string()` calls on a string literal that are DEAD ALLOCATIONS —
+/// two shapes, both measured across the corpus (154 sites) and both folding
+/// **without changing a single type**:
+///
+/// * `x == "lit".to_string()` and `x != "lit".to_string()` → `x == "lit"`
+///   (113 sites). `String: PartialEq<&str>` and `&str: PartialEq<&str>` both
+///   hold, so this is the same comparison with one fewer owned copy:
+///   `[[ -z $v ]]` and `[[ $v = "" ]]` over a `String` home. Only when the
+///   call ENDS the operand — `== "lit".to_string().len()` keeps the call.
+/// * a string-returning method chained onto the literal (41 sites):
+///   `"lit".to_string().to_lowercase()` (and `to_uppercase`) →
+///   `"lit".to_lowercase()`, since `str::to_lowercase` already returns
+///   `String`; and `"lit".to_string().to_string()` → `"lit".to_string()`,
+///   where the second call re-allocates the bytes the first one produced.
+///   The parenthesised spelling `("lit".to_string())` is the same fold, but
+///   only when that `(` OPENS the group right before the literal: a `(` that
+///   closes a call (`f("lit".to_string()).to_lowercase()`) belongs to a
+///   callee whose parameter type is not ours to change.
+///
+/// Nothing else is touched. A fold on a BINDING (`let x = "lit".to_string()`),
+/// a `vec![…]` element or a `RefCell<String>` store changes the data type and
+/// is the 146-of-260-renders breakage `fold_lit_to_string_in_fmt_args`
+/// documents; a receiver chain is `strip_str_lit_refs`'s shape. The scan is
+/// byte-based over a string-literal mask, so a literal that CONTAINS one of
+/// these shapes (`__sh_spawn("echo 'x == \"\".to_string()'")`) is never read
+/// as code.
+fn fold_dead_string_alloc(text: String) -> String {
+    const SUF: &str = ".to_string()";
+    // Methods a `&str` answers just as well: `"lit".to_string().as_bytes()`
+    // builds a String only to borrow its bytes (the heredoc `Some("…")`
+    // argument does exactly that), and `"lit".as_bytes()` is `&'static [u8]`.
+    const CASE: [&str; 3] = [".to_lowercase()", ".to_uppercase()", ".as_bytes()"];
+    let b = text.as_bytes();
+    let n = b.len();
+    // The shared string-literal mask, so offsets never split a char.
+    let in_lit = string_literal_mask(b);
+    // End of the string literal that OPENS at `k` (exclusive), or None.
+    let lit_end = |k: usize| -> Option<usize> {
+        let mut j = k + 1;
+        while j < n {
+            match b[j] {
+                b'\\' => j += 2,
+                b'"' => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
+        None
+    };
+    // Does a call ending at `p` END the expression? Spaces are skipped first
+    // because the common shape is a condition's trailing ` {`. A further
+    // method is not a terminator, so that call is kept.
+    let ends = |mut p: usize| -> bool {
+        while matches!(b.get(p), Some(b' ' | b'\t')) {
+            p += 1;
+        }
+        matches!(b.get(p), Some(b')' | b',' | b';' | b'\n' | b'{' | b'}' | b'&' | b'|'))
+    };
+    // Is the literal at `k` the right-hand operand of `==` / `!=`? That is
+    // the one place a literal's `&str` stands in for the owned String.
+    let compared = |k: usize| -> bool {
+        let mut p = k;
+        while p > 0 && matches!(b[p - 1], b' ' | b'\t') {
+            p -= 1;
+        }
+        p >= 2 && b[p - 1] == b'=' && matches!(b[p - 2], b'=' | b'!')
+    };
+    let mut cut: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Inside a literal, the only position worth reading is its OPENING
+        // quote (the byte before it is outside) — every other in-lit byte is
+        // text, never code.
+        if in_lit[i] && !(b[i] == b'"' && (i == 0 || !in_lit[i - 1])) {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' {
+            if let Some(end) = lit_end(i) {
+                if b[end..].starts_with(SUF.as_bytes()) {
+                    let after = end + SUF.len();
+                    let grouped = i > 0
+                        && b[i - 1] == b'('
+                        && (i < 2
+                            || !(b[i - 2].is_ascii_alphanumeric()
+                                || b[i - 2] == b'_'
+                                || b[i - 2] == b')'));
+                    let mut tail = after;
+                    if grouped && b.get(tail) == Some(&b')') {
+                        tail += 1;
+                    }
+                    let chained = CASE.iter().any(|c| b[tail..].starts_with(c.as_bytes()))
+                        || b[tail..].starts_with(SUF.as_bytes());
+                    if chained || (compared(i) && ends(after)) {
+                        cut.push((end, after));
+                        i = tail;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if cut.is_empty() {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    // The scan only moves forward, so the spans are ordered and disjoint.
+    for (s, e) in cut {
+        out.push_str(&text[last..s]);
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 fn fold_lit_to_string_in_fmt_args(text: String) -> String {
     const MACROS: &[&str] = &[
         "format", "print", "println", "eprint", "eprintln", "write", "writeln", "panic",
@@ -1391,37 +1556,9 @@ fn fold_lit_to_string_in_fmt_args(text: String) -> String {
     if n == 0 {
         return text;
     }
-    // Byte i is inside a string literal (quotes included)? Everything below
-    // compares BYTES, never &str slices at a guessed offset, so a non-ASCII
-    // literal cannot land on a char boundary.
-    let mut in_lit = vec![false; n];
-    {
-        let mut i = 0;
-        let mut inside = false;
-        while i < n {
-            let c = b[i];
-            if inside {
-                in_lit[i] = true;
-                if c == b'\\' {
-                    if i + 1 < n {
-                        in_lit[i + 1] = true;
-                    }
-                    i += 2;
-                    continue;
-                }
-                if c == b'"' {
-                    inside = false;
-                }
-                i += 1;
-                continue;
-            }
-            if c == b'"' {
-                inside = true;
-                in_lit[i] = true;
-            }
-            i += 1;
-        }
-    }
+    // The shared string-literal mask: everything below compares BYTES, never
+    // &str slices at a guessed offset.
+    let in_lit = string_literal_mask(b);
     let mut cut: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < n {
@@ -2267,8 +2404,9 @@ fn inline_static_shell_quotes(text: &str) -> String {
         from = at + repl.len();
     }
 
-    // Phase 2: `__sh_wq(&vec![LIT, …])` → the joined quoted line.
-    let pat_w = "__sh_wq(&vec![";
+    // Phase 2: `__sh_wq(&[LIT, …])` → the joined quoted line. A borrowed
+    // word (`&*(…)`) is not a literal, so a mixed array refuses the fold.
+    let pat_w = "__sh_wq(&[";
     let mut from = 0usize;
     loop {
         let at = match out[from..].find(&pat_w) {
@@ -2296,13 +2434,6 @@ fn inline_static_shell_quotes(text: &str) -> String {
             };
             items.push(lit);
             j = tok_end;
-            let b = out.as_bytes();
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if out[j..].starts_with(".to_string()") {
-                j += ".to_string()".len();
-            }
             let b = out.as_bytes();
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
@@ -2883,8 +3014,35 @@ fn has_glob_meta(s: &str) -> bool {
         .any(|c| matches!(c, '*' | '?' | '[' | '!' | '@' | '+' | '(' | '|'))
 }
 
-/// `__sh_replace(&VAR, "PAT", "REPL", bool)` → `VAR.replace("PAT","REPL")` /
-/// `VAR.replacen("PAT","REPL",1)` when PAT is a literal with no glob characters.
+/// Decode the BODY of a Rust string literal (`"\\"` → `\\`, `"\""` → `"`),
+/// so a fold that reads rendered TEXT can compare it with shell-level text.
+fn decode_rust_literal(s: &str) -> String {
+    let ch: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < ch.len() {
+        if ch[i] == '\\' && i + 1 < ch.len() {
+            out.push(match ch[i + 1] {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                c => c,
+            });
+            i += 2;
+        } else {
+            out.push(ch[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `__sh_replace(&VAR, "PAT", "REPL", bool, MATCHER)` →
+/// `VAR.replace("PAT","REPL")` / `VAR.replacen("PAT","REPL",1)` when PAT is a
+/// literal with no glob characters. The trailing MATCHER is the fn pointer the
+/// helper would call; a glob-free PAT never needs it, so the fold ignores it
+/// (and the orphan prune then drops the matcher the site had requested).
 fn inline_sh_replace(text: &str) -> String {
     let mut out = text.to_string();
     let prefix = "__sh_replace(";
@@ -2897,14 +3055,20 @@ fn inline_sh_replace(text: &str) -> String {
         };
         let end = at + prefix.len() + end_rel;
         let args = split_args(inner_rel);
-        let ok = args.len() == 4
+        let ok = (args.len() == 4 || args.len() == 5)
             && args[0].starts_with('&')
             && args[1].starts_with('"') && args[1].ends_with('"') && args[1].len() >= 2
             && args[2].starts_with('"') && args[2].ends_with('"')
             && (args[3] == "true" || args[3] == "false");
         if ok {
             let pat_content = &args[1][1..args[1].len() - 1];
-            if has_glob_meta(pat_content) {
+            // The literal is a RUST string body, and the pattern it carries may
+            // hold the shell's own escape (`\.` is `.`): decode both layers
+            // before deciding, so the fold keeps `${v/\.txt/X}` and still
+            // refuses `${v/\*/X}` (whose `*` is a LITERAL, not a glob — the
+            // walker owns that one).
+            let shell_pat = Render::unescape_operand(&decode_rust_literal(pat_content));
+            if has_glob_meta(&shell_pat) {
                 pos = end;
                 continue;
             }
@@ -2912,6 +3076,7 @@ fn inline_sh_replace(text: &str) -> String {
             let pat = args[1];
             let repl = args[2];
             let all = args[3] == "true";
+            let pat = Render::rust_str(&shell_pat);
             let replacement = if all {
                 format!("{var}.replace({pat}, {repl})")
             } else {
@@ -3324,10 +3489,16 @@ fn prune_unused_helpers(text: String) -> String {
             });
             if !called {
                 // drop the whole definition: the signature line + body until
-                // the matching closing brace at column 0
-                let mut j = i + 1;
-                while j < lines.len() && lines[j] != "}" {
-                    j += 1;
+                // the matching closing brace at column 0. A ONE-LINE
+                // definition (a one-expression helper such as `__sh_q`)
+                // closes on its own line: the scan must not run on to the
+                // next definition's brace and take that function with it.
+                let mut j = i;
+                if !lines[i].trim_end().ends_with('}') {
+                    j = i + 1;
+                    while j < lines.len() && lines[j] != "}" {
+                        j += 1;
+                    }
                 }
                 for k in i..=j.min(lines.len().saturating_sub(1)) {
                     drop.push(k);
@@ -3359,14 +3530,33 @@ fn prune_unused_helpers(text: String) -> String {
 /// is an emitted `__SH_RC.load`. So a program whose rendered body holds
 /// no load at all never observes an intermediate value (drop every
 /// store), and one with a single load observes exactly one status: the
-/// last store BEFORE that load (every other store is dead, before or
-/// after it). Two or more
+/// last store BEFORE that load on the path that reaches it (every other
+/// store on that straight-line run is dead). Two or more
 /// loads mean the program does read status somewhere, and every store
 /// stays: without flow analysis a store may feed any of those reads.
 ///
 /// Only a standalone `__SH_RC.store(…);` line is a candidate — a line
 /// that loads, branches, runs a command or does anything else is left
 /// untouched, so a store that shares a line with a check survives.
+///
+/// TWO SOUNDNESS BARRIERS (both were equivalence-reds, v171):
+///
+/// 1. **Control flow.** "The last store before the read" is only the
+///    observed value if every path reaches it. A `continue`/`break`/
+///    `return` or a block edge between two stores puts them on different
+///    paths — the earlier one can be the value a jump then observes
+///    (`[ "$i" = "2" ] || continue` stored 0 before the jump and the
+///    pass deleted it, so the loop left `__SH_RC` at the failed test's 1
+///    and the program exited 1 where bash exits 0). A store is dropped
+///    only when the lines up to the next kept store are plain straight-
+///    line code; anything that can transfer control keeps it.
+/// 2. **Function bodies.** The renderer emits user functions and helpers
+///    AFTER `main`, so "after the read" says nothing about execution
+///    order: a body runs at its call site, before the caller's next
+///    statement. A store inside any `fn` other than `main` is therefore
+///    never dropped by position (`get_file_size` ended in `echo`, its
+///    store was deleted as "after the read", and the function returned
+///    the failed `wc` capture's status instead of 0).
 fn drop_dead_rc_stores(text: String) -> String {
     if !text.contains("__SH_RC.store(") {
         return text;
@@ -3395,20 +3585,115 @@ fn drop_dead_rc_stores(text: String) -> String {
         let arg = arg.strip_suffix("as i32").map(str::trim).unwrap_or(arg);
         !arg.is_empty() && arg.chars().all(|c| c.is_ascii_digit() || " ()-".contains(c))
     }
+    // A line that can leave the straight-line path (or is a block edge)
+    // makes the stores on either side different executions. Braces inside
+    // a string literal are text, not structure: the literal mask decides.
+    fn barrier(l: &str) -> bool {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with("//") {
+            return false;
+        }
+        let mask = string_literal_mask(l.as_bytes());
+        let mut code = String::with_capacity(l.len());
+        for (i, b) in l.bytes().enumerate() {
+            code.push(if mask.get(i).copied().unwrap_or(false) { ' ' } else { b as char });
+        }
+        let c = code.trim();
+        c.contains('{')
+            || c.contains('}')
+            || c.contains("continue")
+            || c.contains("break")
+            || c.contains("return")
+            || c.starts_with("if ")
+            || c.starts_with("else")
+            || c.starts_with("for ")
+            || c.starts_with("while ")
+            || c.starts_with("loop")
+            || c.starts_with("match ")
+    }
     let lines: Vec<&str> = text.lines().collect();
+    // Lines inside a `fn` other than `main` (header + body): their stores
+    // run at a call site, wherever the definition sits in the file.
+    let mut in_fn = vec![false; lines.len()];
+    let mut fn_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim_start();
+        if t.starts_with("fn ") && !t.starts_with("fn main(") {
+            // a ONE-LINE definition (a one-expression helper) ends on its own
+            // line — running the scan on would mark the NEXT function (or
+            // `main`) as part of this body
+            let mut j = i;
+            if !lines[i].trim_end().ends_with('}') {
+                j = i + 1;
+                while j < lines.len() && lines[j] != "}" {
+                    j += 1;
+                }
+            }
+            let end = j.min(lines.len().saturating_sub(1));
+            for flag in in_fn.iter_mut().take(end + 1).skip(i) {
+                *flag = true;
+            }
+            fn_ranges.push((i, end));
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    let candidates: Vec<usize> = (0..lines.len()).filter(|&i| is_store(lines[i])).collect();
+    let mut drop = vec![false; lines.len()];
     // With one load, the value it observes is the LAST store BEFORE it —
     // keeping "the last store in the file" instead dropped a store that fed
     // the read (the `parse-crlf-shebang` snapshot: `print!`; store; load
-    // `$?`). Nothing after the read can be observed, so it goes.
-    let keep = if loads == 1 {
-        let at = lines.iter().position(|l| l.contains("__SH_RC.load("));
-        at.and_then(|li| lines[..li].iter().rposition(|l| is_store(l)))
-    } else {
-        None
-    };
+    // `$?`). Walking back from the read, a store is dead only when the lines
+    // up to the next kept store are plain straight-line code: a jump or a
+    // block edge in between means the two stores are on different paths and
+    // the earlier one can be the value the read sees.
+    //
+    // A function body is the same shape with its LAST store as the observed
+    // one (bash: a function's status is its last command's), so each body is
+    // collapsed the same way — which is what keeps the fix from becoming
+    // noise: every straight-line `println!; store(0)` pair in a body folds
+    // back to the one store that body can return.
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let read_at = lines.iter().position(|l| l.contains("__SH_RC.load("));
+    // no load at all: nothing observes a store in `main`
+    let main_end = read_at.unwrap_or(0);
+    if read_at.is_some() {
+        regions.push((0, main_end));
+    }
+    for &(s, e) in &fn_ranges {
+        regions.push((s, e));
+    }
+    for &(start, end) in &regions {
+        let mut kept: Option<usize> = None;
+        for &i in candidates.iter().rev().filter(|&&i| i >= start && i < end) {
+            match kept {
+                None => kept = Some(i),
+                Some(k) => {
+                    if lines[i + 1..k].iter().any(|l| barrier(l)) {
+                        kept = Some(i);
+                    } else {
+                        drop[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    for &i in &candidates {
+        if in_fn[i] {
+            continue;
+        }
+        let in_region = regions.iter().any(|&(s, e)| i >= s && i < e);
+        // A store in `main` after the single read is dead at the end of the
+        // straight-line path; with no read at all every `main` store is.
+        if !in_region {
+            drop[i] = true;
+        }
+    }
     let mut out = String::with_capacity(text.len());
     for (i, l) in lines.iter().enumerate() {
-        if is_store(l) && Some(i) != keep {
+        if drop[i] {
             continue;
         }
         out.push_str(l);
@@ -3594,7 +3879,7 @@ fn __sh_q(s: &str) -> String {
     s.to_string()
 }
 
-fn __sh_wq(ws: &[String]) -> String {
+fn __sh_wq(ws: &[&str]) -> String {
     ws.iter().map(|w| __sh_q(w)).collect()
 }
 
@@ -3875,11 +4160,32 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // is left untouched.
     let text = inline_simple_helpers(&text, r.runtime_free, &r.var_types);
     let text = strip_helper_comments(text);
+    // Dead `.to_string()` allocations on a literal (see the pass): runs after
+    // the comments are gone, so a quote in prose can never unbalance the
+    // string-literal mask the scan relies on.
+    let text = fold_dead_string_alloc(text);
+    // One pattern engine per program (see the pass): a render that needs the
+    // full extglob matcher must not also carry the small one.
+    let text = route_simple_matches_to_the_full_engine(text);
     let text = prune_unused_helpers(text);
     let text = prune_unused_statics(text);
     // Bash seeds the positionals before the first command (see the pass).
     let text = seed_positional_argv(text);
     let text = drop_dead_rc_stores(text);
+    // …which can orphan a static it was the only mention of: the first
+    // prune saw a `__SH_RC.store(…)` line, `drop_dead_rc_stores` then
+    // removed it, leaving a `static __SH_RC` (and its `Ordering` import)
+    // that nothing reads. The pass is idempotent and name-based, so a
+    // second run costs nothing and cannot dangle a reference.
+    let text = prune_unused_statics(text);
+    // `strip_str_lit_refs` ran early (before the comments were stripped and
+    // before the prunes), and its ad-hoc byte scan can be desynced by a `&"`
+    // that sits INSIDE a literal or a comment — text the prunes then delete.
+    // Measured on the `=~` emitter's `&{lhs}` form: the early call leaves
+    // `__sh_regex(&"file.txt".to_string(), …)` in place in 26 renders, the
+    // same pass on this final text removes it. Idempotent, so it is re-run
+    // here — after every pruning pass, so what is scanned is what ships.
+    let text = strip_str_lit_refs(&text);
     // `-Oz` golf: strip comments/whitespace and shorten every
     // renderer-owned identifier. Runs LAST (after all pruning passes,
     // so only live names enter the short pool).
@@ -3947,6 +4253,66 @@ impl Render {
             // stays conservative (its text is discarded anyway).
             None => !self.in_function,
         }
+    }
+
+    /// The stored VALUE of a `__SH_RC.store(<value>, Ordering::Relaxed)` line
+    /// is INERT when it asks for no work: a literal (`0`, `-1`) or a plain
+    /// read of a variable already computed (`__sh_status`, `__sh_res`). A
+    /// call (`__sh_run_argv(…)`, `__sh_spawn(…)`, `__sh_capture_rc(…)`, a
+    /// native fs helper) or a block IS the line's purpose — the store is
+    /// just how its result is recorded — so the line must never be collapsed
+    /// as dead status bookkeeping.
+    ///
+    /// This is the rule the post-render [`drop_dead_rc_stores`] already
+    /// applies to its candidates ("the STORED VALUE must be inert"); the
+    /// render-time collapse was a list of helper names instead, so every
+    /// argv-form command (`__sh_run_argv`, `__sh_spawn_argv`) escaped it: a
+    /// bare extern followed by any status-storing statement lost its
+    /// statement (`ls x; echo end` rendered only the `echo`, and the
+    /// `017_grep_context` row's `grep -r … --include="*.txt"` printed
+    /// nothing at all).
+    fn rc_store_is_inert(line: &str) -> bool {
+        let Some(at) = line.find("__SH_RC.store(") else {
+            return false;
+        };
+        let tail = &line[at + "__SH_RC.store(".len()..];
+        // the value ends at the first depth-0 comma inside the call
+        let mut depth = 0usize;
+        let mut end = tail.len();
+        for (i, c) in tail.char_indices() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ',' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut value = tail[..end].trim();
+        // `(0) as i32` is a literal with a cast the emitter sometimes adds
+        for cast in ["as i32", "as i64", "as u8"] {
+            if let Some(v) = value.strip_suffix(cast) {
+                value = v.trim();
+            }
+        }
+        if value.is_empty() || value.contains('{') {
+            return false;
+        }
+        // a parenthesised literal (`(0)`) is still a literal; anything else
+        // with a paren is a call, and a call is work
+        if value.contains('(') {
+            return value
+                .chars()
+                .all(|c| c.is_ascii_digit() || " ()-+".contains(c));
+        }
+        true
     }
 
     fn rc_plain(&self, line: &str) -> bool {
@@ -4163,10 +4529,15 @@ impl Render {
             self.local_slots.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (name, slot) in slots {
             let tls = self.tls(&name);
+            // The arm that exists only to be empty is what says "this is an
+            // `if let`": the restore is `match slot.take() { Some(v) =>
+            // { … } _ => {} }`, whose catch-all does nothing (v189 — 31 sites
+            // over 17 renders, 11 B each, and the idiom the rest of the
+            // emitted code already uses).
             let line = if self.is_num(&name) {
-                format!("match {slot}.take() {{ Some(__sh_loc) => {{ {tls}.with(|v| v.set(__sh_loc)); }} _ => {{}} }};")
+                format!("if let Some(__sh_loc) = {slot}.take() {{ {tls}.with(|v| v.set(__sh_loc)); }}")
             } else {
-                format!("match {slot}.take() {{ Some(__sh_loc) => {{ {tls}.with(|v| *v.borrow_mut() = __sh_loc); }} _ => {{}} }};")
+                format!("if let Some(__sh_loc) = {slot}.take() {{ {tls}.with(|v| *v.borrow_mut() = __sh_loc); }}")
             };
             self.emit(&line);
         }
@@ -4199,7 +4570,13 @@ impl Render {
                 idx -= 1;
                 let prev = self.out[idx].as_str();
                 if prev.contains("__SH_RC.store(") {
-                    if self.rc_plain(prev) {
+                    // …and the stored VALUE must be inert. `rc_plain` is a
+                    // hand-kept deny-list of spellings that run something,
+                    // which is how `__SH_RC.store(__sh_run_argv(&["ls",
+                    // "x"]), …)` read as bookkeeping: collapsing it DELETED
+                    // the command. A value that asks for work (a call, a
+                    // block) makes the line a statement, never a store.
+                    if self.rc_plain(prev) && Self::rc_store_is_inert(prev) {
                         self.out.remove(idx);
                     }
                     break;
@@ -4360,6 +4737,18 @@ impl Render {
     }
 
     fn add_helper(&mut self, h: &str) {
+        // The engine's body is emitted from pieces, so a bare request for it
+        // — one that did not say which patterns it matches — keeps the whole
+        // 136-line body. `use_fnmatch` is the reported path and bypasses this.
+        if h == "fnmatch" {
+            self.fnmatch_opaque = true;
+        }
+        self.request_helper(h);
+    }
+
+    /// Insert `h` and its dependency closure, with no verdict attached — the
+    /// half of `add_helper` that the reported entry points share.
+    fn request_helper(&mut self, h: &str) {
         // The two sink-aware print helpers route output through
         // `__SH_OUT`/`__SH_OUTFILE_TL`; requesting either means some print
         // site could see an active sink, so the check must survive
@@ -4369,9 +4758,31 @@ impl Render {
         }
         if self.helpers.insert(h.to_string()) {
             for dep in helper_deps(h) {
-                self.add_helper(dep);
+                self.request_helper(dep);
             }
         }
+    }
+
+    /// Ask for the full engine AND say which of its arms the patterns can
+    /// reach: a STATIC pattern narrows the emitted body, `None` (a `$pat`, a
+    /// `$(…)` pattern, `nocase` folding — anything the renderer cannot read)
+    /// keeps every arm.
+    fn use_fnmatch(&mut self, pat: Option<&str>) {
+        self.request_helper("fnmatch");
+        match pat {
+            Some(p) => self.record_fn_arms(p),
+            None => self.fnmatch_opaque = true,
+        }
+    }
+
+    /// Record the engine arms a STATIC pattern can reach. Called at EVERY
+    /// static matcher decision, not just the ones that emit the engine:
+    /// `route_simple_matches_to_the_full_engine` rewrites every narrower CALL
+    /// to `__sh_fnmatch` once the render emits the engine anyway, so a
+    /// bracket-list pattern that keeps `__sh_match_class` today can reach the
+    /// engine's bracket arm in the same program (v195).
+    fn record_fn_arms(&mut self, pat: &str) {
+        self.fnmatch_need = self.fnmatch_need.union(FnmatchNeed::of_pattern(pat));
     }
 
     /// A fresh block/loop temporary name (kept out of the `sh2*` stub-gate
@@ -6247,6 +6658,20 @@ impl Render {
             || matches!(e, IrExpr::Call { func: f, .. } if f.as_str() == "arith")
     }
 
+    /// Render as an expression usable where a `&str` is enough. `sleep` is
+    /// the one builtin that only READS its operand — `({v}).trim()
+    /// .parse::<f64>()` — and `.trim()` resolves through `Deref`, so a
+    /// literal word needs no `String` at all: `("1")`, not
+    /// `("1".to_string())` (v189; 9 corpus sites, 11 B each). Every other
+    /// `expr_str` consumer binds or passes an owned `String`, which is why
+    /// the stringifying form stays the default.
+    fn expr_str_borrowed(&mut self, e: &IrExpr) -> String {
+        match e {
+            IrExpr::Str(s, _) => Self::rust_str(s),
+            _ => self.expr_str(e),
+        }
+    }
+
     /// Render as a String-typed expression.
     fn expr_str(&mut self, e: &IrExpr) -> String {
         match e {
@@ -7037,7 +7462,6 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             // `caseMatch(value, [patterns])` (py startswith/in, t68):
             // true if ANY pattern fnmatches (shared glob helper).
             IrExpr::Call { func, args } if func == "caseMatch" => {
-                self.add_helper("fnmatch");
                 let v = match args.first() {
                     Some(e) => self.expr_str(e),
                     None => "String::new()".to_string(),
@@ -7051,11 +7475,12 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                                 // helper at all (`s.startswith("h")` is
                                 // `s.starts_with("h")`, "l" is `== "l"`)
                                 Some(t) => t,
-                                None => format!(
-                                    "__sh_fnmatch({}, &{})",
-                                    Self::rust_str(s),
-                                    v
-                                ),
+                                // the leftover is a STATIC pattern, so its
+                                // class is decidable here: `*`/`?`/literals
+                                // take the small matcher, the rest the engine.
+                                None => {
+                                    format!("{}({}, &{})", self.glob_engine(s), Self::rust_str(s), v)
+                                }
                             }),
                             _ => None,
                         })
@@ -7122,10 +7547,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             // case-lowering transform's glob clauses) — boolean, not the
             // "1"/"0" string form, exactly like contains above.
             IrExpr::Call { func, args } if func == "globMatch" => {
-                self.add_helper("fnmatch");
                 let text = args.first().map(|a| self.expr_str(a)).unwrap_or_default();
                 let pat = args.get(1).map(|a| self.expr_str(a)).unwrap_or_default();
-                format!("(__sh_fnmatch(&{pat}, &{text}))")
+                let m = self.glob_match_engine(args.get(1));
+                format!("({m}(&{pat}, &{text}))")
             }
             IrExpr::Call { func, args } if func == "arith" => {
                 let text = str_arg(args, 0).unwrap_or("").replace(GLOB_SENTINEL, "");
@@ -7369,7 +7794,14 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     // bytes == chars (ASCII). Taking `.chars().count()` here would
                     // trade that for a WRONG `wc -c` on every non-ASCII byte, so
                     // the byte reading stays and the divergence is this comment.
-                    format!("({}.len() as i64)", self.expr_str(&x.text))
+                    //
+                    // This arm is `expr_any` — a STRING position — so the i64
+                    // must be stringified here: `len=${#s}` binds `len` to
+                    // whatever this returns, and without the `.to_string()`
+                    // the local was an `i64` while every later read parsed it
+                    // as text (`len.trim().parse::<i64>()`, E0599 —
+                    // 010_substring_loop).
+                    format!("({}.len() as i64).to_string()", self.expr_str(&x.text))
                 }
                 "CaseTransform" => {
                     let x = n.as_any().downcast_ref::<crate::shir_nodes::CaseTransform>()
@@ -7576,6 +8008,71 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
     ///
     /// `subject` is the rendered value expression (already a `String`); the
     /// tests borrow it, so no clone is needed.
+    /// Which matcher a STATIC pattern needs, adding the helper it names
+    /// (`class_matcher` is the ONE class→name table, shared with the `[[ ]]`
+    /// binary test): literals/`*`/`?` take the 14-line walker, a well-formed
+    /// bracket list the 34-line `__sh_match_class`, an escape the SAME walker
+    /// plus one arm (35 lines), and everything else the 136-line extglob engine.
+    fn glob_engine(&mut self, pat: &str) -> &'static str {
+        // recorded whatever class it lands in — the tier routing below can
+        // still send this call to the engine (see `record_fn_arms`)
+        self.record_fn_arms(pat);
+        class_matcher(self, pattern_class(pat), Some(pat))
+    }
+
+    /// The matcher a `${v#pat}` / `${v%pat}` / `${v/pat/rep}` site passes to
+    /// its helper. A STATIC pattern names the smallest matcher exact for it
+    /// (`glob_engine`); a pattern built from a variable has no class at render
+    /// time, so it keeps the engine. The helper takes the matcher as an
+    /// ARGUMENT — that is what lets a program whose only pattern use is a
+    /// static strip ship the small walker instead of the 136-line engine.
+    /// A strip/substitute site passes the SLICE entry of the tier its STATIC
+    /// pattern needs (v190): the helper already holds the subject as `&[char]`,
+    /// so the string entry would re-collect pattern AND subject on every probe.
+    /// When the same render also calls a string entry directly, that entry is
+    /// reused instead — one body per render, even though it probes slower —
+    /// because a second copy of the walker is what v186 removed.
+    fn param_matcher(&mut self, raw_pat: &str) -> &'static str {
+        let pat = Self::pattern_text(raw_pat);
+        let dynamic = raw_pat.contains('$');
+        let class = if dynamic { PatternClass::Complex } else { pattern_class(&pat) };
+        let (fast, key) = match class {
+            PatternClass::Simple => ("__sh_match_simple_ch", "match_simple_ch"),
+            PatternClass::Bracket => ("__sh_match_class_ch", "match_class_ch"),
+            PatternClass::Escape => ("__sh_match_esc_ch", "match_esc_ch"),
+            PatternClass::Complex => ("__sh_fnmatch_ch", "fnmatch_ch"),
+        };
+        // ONE walker per render: the bracket walker is the widest small class
+        // (it covers literals, `*`/`?` and escapes), so a simple or escape
+        // site in a render that already ships it routes there instead of
+        // asking for a second body.
+        if matches!(class, PatternClass::Simple | PatternClass::Escape)
+            && self.helpers.contains("match_class_ch")
+        {
+            return "__sh_match_class_ch";
+        }
+        // The engine is sized to the pattern: a static strip pattern names the
+        // arms it can reach, a `$pat` keeps every one (v195).
+        if matches!(class, PatternClass::Complex) {
+            self.use_fnmatch(if dynamic { None } else { Some(&pat) });
+        }
+        self.add_helper(key);
+        fast
+    }
+
+    /// `globMatch`'s arm: the pattern is an EXPRESSION, so only a render-time
+    /// literal has a decidable class; a dynamic pattern keeps the engine.
+    fn glob_match_engine(&mut self, pat: Option<&IrExpr>) -> &'static str {
+        match pat {
+            Some(IrExpr::Str(s, _)) => self.glob_engine(s),
+            _ => {
+                // a runtime pattern: no arm is decidable
+                self.use_fnmatch(None);
+                "__sh_fnmatch"
+            }
+        }
+    }
+
     fn simple_glob_test(pat: &str, subject: &str) -> Option<String> {
         let meta = |s: &str| s.chars().any(|c| matches!(c, '?' | '[' | ']' | '\\' | '*'));
         // a bare literal: no metacharacter at all
@@ -8100,7 +8597,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 // the seconds string is parsed as f64 exactly like the old
                 // helper did (an unparseable word sleeps 0 and exits 0).
                 let v = match words.first() {
-                    Some(w) => self.expr_str(w),
+                    Some(w) => self.expr_str_borrowed(w),
                     None => "\"0\"".to_string(),
                 };
                 self.emit(&format!(
@@ -8278,8 +8775,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 // unknown builtin or external command — bash -c shell-out
                 if let Some(argv) = static_argv_words(cmd, &words, env.as_deref()) {
                     self.add_helper("run_argv");
-                    let arr = argv.iter().map(|w| Self::rust_str(w)).collect::<Vec<_>>().join(", ");
-                    self.emit(&format!("__SH_RC.store(__sh_run_argv(&[{}]), Ordering::Relaxed);", arr));
+                    let arr = self.argv_slice(&argv);
+                    self.emit(&format!("__SH_RC.store(__sh_run_argv({arr}), Ordering::Relaxed);"));
                 } else {
                     let cmd_word = IrExpr::Str(cmd.to_string(), crate::ir::StrStyle::DoubleQuoted);
                     let mut all: Vec<&IrExpr> = vec![&cmd_word];
@@ -8716,11 +9213,19 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             "mktemp" => {
                 let mut dir = false;
                 let mut tmpl: Option<String> = None;
+                let mut end_opts = false;
                 for w in &words {
                     let s = str_arg(&[(*w).clone()], 0)?.to_string();
-                    if s == "-d" || s == "--directory" {
+                    // `--` ends the option list, exactly as `mktemp_flags_ok`
+                    // already allowed: without this arm the flag check said
+                    // "foldable" and this loop said "no", so `mktemp -- T=X`
+                    // silently fell back to spawning the binary while the
+                    // plain form folded — one variant handling two ways.
+                    if !end_opts && s == "--" {
+                        end_opts = true;
+                    } else if !end_opts && (s == "-d" || s == "--directory") {
                         dir = true;
-                    } else if s.starts_with('-') {
+                    } else if !end_opts && s.starts_with('-') {
                         return None;
                     } else if tmpl.is_some() {
                         return None;
@@ -8823,7 +9328,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             }
             "sleep" => {
                 let v = match words.first() {
-                    Some(w) => self.expr_str(w),
+                    Some(w) => self.expr_str_borrowed(w),
                     None => "\"0\"".to_string(),
                 };
                 format!(
@@ -9734,9 +10239,27 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
     /// expression; runtime values are shell-quoted).
     fn cmd_text(&mut self, words: &[&IrExpr], env: Option<&[(String, IrExpr)]>) -> String {
         let ws: Vec<String> = words.iter().map(|w| self.words_expr(w)).collect();
-        self.add_helper("cat");
         self.add_helper("wq");
-        let body = format!("__sh_wq(&__sh_cat(&[{}]))", ws.join(", "));
+        // `__sh_wq` takes `&[&str]` (the same slice every other argv helper
+        // takes), so a command line is a LITERAL ARRAY with its runtime
+        // words borrowed — `__sh_wq(&["diff", &*a])` — instead of
+        // `vec!["diff".to_string(), a.clone()]`: no per-word `to_string`,
+        // no `Vec` allocation, and the shell words are readable in place.
+        // A word that expands to MANY values (a glob, `$@`, `${arr[@]}`) has
+        // no single `&str` to name, so those keep the flattening `__sh_cat`
+        // and borrow its result.
+        let single: Option<Vec<String>> =
+            ws.iter().map(|w| Self::one_word_borrowed(w)).collect();
+        let body = match single {
+            Some(elems) => format!("__sh_wq(&[{}])", elems.join(", ")),
+            None => {
+                self.add_helper("cat");
+                format!(
+                    "__sh_wq(&__sh_cat(&[{}]).iter().map(String::as_str).collect::<Vec<_>>())",
+                    ws.join(", ")
+                )
+            }
+        };
         if let Some(env) = env {
             let mut parts = Vec::new();
             for (k, v) in env {
@@ -9752,6 +10275,58 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
     }
 
     // ── word expansion (Vec<String>-typed expressions) ───────────────
+
+    /// The `&str` element for a word that expands to EXACTLY ONE value —
+    /// the `vec![x]` shape `words_expr` emits — or `None` when the word is
+    /// a list (several elements, or a shape that is not a `vec![…]`), which
+    /// the caller must flatten instead.
+    ///
+    /// A string literal becomes itself (`"diff"`); every other value is
+    /// borrowed with `&*`, which is `&str` for a `String` place, a `String`
+    /// temporary AND an `&str` word alike. `.as_str()` is not an option:
+    /// `str` has no such method, and a word CAN already be `&str` (a
+    /// `StrRef` parameter), so the textual rewrite must not assume `String`.
+    fn one_word_borrowed(w: &str) -> Option<String> {
+        /// The bytes of a Rust string literal starting at `s[0]`, or None.
+        fn lit_end(s: &str) -> Option<usize> {
+            let b = s.as_bytes();
+            if b.first() != Some(&b'"') {
+                return None;
+            }
+            let mut i = 1usize;
+            while i < b.len() {
+                match b[i] {
+                    b'\\' => i += 2,
+                    b'"' => return Some(i + 1),
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        let inner = w.strip_prefix("vec![")?.strip_suffix(']')?.trim();
+        // one element only: no depth-0 comma outside a literal
+        let b = inner.as_bytes();
+        let mut depth = 0i32;
+        let mut i = 0usize;
+        while i < b.len() {
+            match b[i] {
+                b'"' => {
+                    i = lit_end(&inner[i..])? + i;
+                    continue;
+                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => return None,
+                _ => {}
+            }
+            i += 1;
+        }
+        let bare = inner.strip_suffix(".to_string()").unwrap_or(inner).trim();
+        if lit_end(bare) == Some(bare.len()) {
+            return Some(bare.to_string());
+        }
+        Some(format!("&*({inner})"))
+    }
 
     /// Render a WORD as a Vec<String> runtime expression. Unquoted globs
     /// (SH2GLOB), split/brace/listVar/capture words expand to multiple
@@ -10642,10 +11217,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 if !self.is_fn_capture(stmts) {
                     if let Some(argv) = self.stage_argv(stmts) {
                         self.add_helper("capture_rc_argv");
-                        let arr = argv.iter().map(|w| Self::rust_str(w)).collect::<Vec<_>>().join(", ");
+                        let arr = self.argv_slice(&argv);
                         return format!(
-                            "{{ let (__sh_ch, __sh_res) = __sh_capture_rc_argv(&[{}]); __SH_RC.store(__sh_res, Ordering::Relaxed); __sh_ch }}",
-                            arr
+                            "{{ let (__sh_ch, __sh_res) = __sh_capture_rc_argv({arr}); __SH_RC.store(__sh_res, Ordering::Relaxed); __sh_ch }}"
                         );
                     }
                     if let Some(text) = self.stage_text(stmts) {
@@ -10674,10 +11248,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 if !self.is_fn_capture(stmts) {
                     if let Some(argv) = self.stage_argv(stmts) {
                         self.add_helper("capture_rc_argv");
-                        let arr = argv.iter().map(|w| Self::rust_str(w)).collect::<Vec<_>>().join(", ");
+                        let arr = self.argv_slice(&argv);
                         return format!(
-                            "{{ let (__sh_ch, __sh_res) = __sh_capture_rc_argv(&[{}]); __SH_RC.store(__sh_res, Ordering::Relaxed); __sh_ch }}",
-                            arr
+                            "{{ let (__sh_ch, __sh_res) = __sh_capture_rc_argv({arr}); __SH_RC.store(__sh_res, Ordering::Relaxed); __sh_ch }}"
                         );
                     }
                     if let Some(text) = self.stage_text(stmts) {
@@ -10877,8 +11450,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             if last {
                 if let Some(argv) = self.stage_argv(st) {
                     self.add_helper("spawn_argv");
-                    let arr = argv.iter().map(|w| Self::rust_str(w)).collect::<Vec<_>>().join(", ");
-                    self.emit(&format!("__SH_RC.store(__sh_spawn_argv(&[{}], Some(&{buf})), Ordering::Relaxed);", arr));
+                    let arr = self.argv_slice(&argv);
+                    self.emit(&format!("__SH_RC.store(__sh_spawn_argv({arr}, Some(&{buf})), Ordering::Relaxed);"));
                     self.emit("__SH_PIPESTATUS.lock().unwrap().push(__SH_RC.load(Ordering::Relaxed));");
                     idx += 1;
                     continue;
@@ -12769,6 +13342,46 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         format!("&({e})")
     }
 
+    /// The PATTERN operand for a matcher call (`__sh_strippre`/`_stripsuf`/
+    /// `_replace` take it as source text and hand it to the walker): the shell's
+    /// `\X` is the escape the PATTERN language owns (`__sh_match_esc` matches a
+    /// literal `X`), so it must survive to the walker. `param_pattern_expr`
+    /// consumes it — right for a literal `.replace`, wrong here: `${v#\*}`
+    /// strips up to a literal `*`, and unescaping first turned it into the glob
+    /// `*`, which strips the whole value (and picked the Simple tier, so the
+    /// emitted program shipped a different walker than its `case` arm).
+    /// A quoted or `$`-bearing operand keeps the old path, where quote removal
+    /// and interpolation are the shell's business.
+    fn param_pattern_operand(&mut self, raw: &str) -> String {
+        if raw.contains('$') {
+            return self.param_pattern_expr(raw);
+        }
+        Self::rust_str(&Self::pattern_text(raw))
+    }
+
+    /// The pattern TEXT the matcher sees — the ONE decision both the walker
+    /// choice (`param_matcher`) and the emitted literal make, so a call can
+    /// never name a walker for a pattern it does not pass. An unquoted operand
+    /// carrying `\` keeps the escape (the pattern language owns it); every
+    /// other shape takes the once-consume policy the IR pins for operands.
+    fn pattern_text(raw: &str) -> String {
+        if raw.contains('\\') && !Self::is_fully_quoted(raw) && !raw.contains('$') {
+            raw.to_string()
+        } else {
+            Self::unescape_operand(raw)
+        }
+    }
+
+    /// A FULLY quoted operand (`"…"` / `'…'`): quote removal is the shell's
+    /// job there, so the text inside carries no pattern escape of its own. A
+    /// bare `\"` is NOT that — it is one escaped character (`${3//\"/\\\"}`),
+    /// and treating any `"` as quoting there cost the Escape tier two files
+    /// their small walker and shipped the engine instead.
+    fn is_fully_quoted(raw: &str) -> bool {
+        let b = raw.as_bytes();
+        b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0]
+    }
+
     /// Consume the shell's escape in a substitution operand EXACTLY once:
     /// `\X` → `X` (so `\\` → `\`, `\"` → `"`). Mirrors perl's
     /// `repl_for_regex` source table minus perl's re-escaping — rust's
@@ -12917,23 +13530,25 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 let var_expr = self.array_index_name(name);
                 let pat = str_arg(args, 2).unwrap_or("");
                 let lit_pat = literal_strip_pat(&pat);
-                let pat_expr = self.param_pattern_expr(&pat);
+                let pat_expr = self.param_pattern_operand(&pat);
                 return match op {
                     "#" | "##" => {
                         if let Some(lit) = &lit_pat {
                             return Self::strip_lit(&var_expr, lit, true);
                         }
                         let greedy = op == "##";
+                        let m = self.param_matcher(&pat);
                         self.add_helper("strippre");
-                        format!("__sh_strippre(&{var_expr}, {pat_expr}, {greedy})")
+                        format!("__sh_strippre(&{var_expr}, {pat_expr}, {greedy}, {m})")
                     }
                     "%" | "%%" => {
                         if let Some(lit) = &lit_pat {
                             return Self::strip_lit(&var_expr, lit, false);
                         }
                         let greedy = op == "%%";
+                        let m = self.param_matcher(&pat);
                         self.add_helper("stripsuf");
-                        format!("__sh_stripsuf(&{var_expr}, {pat_expr}, {greedy})")
+                        format!("__sh_stripsuf(&{var_expr}, {pat_expr}, {greedy}, {m})")
                     }
                     _ => {
                         let repl = args.get(3).map(|x| self.param_repl_str(x)).unwrap_or_else(|| "String::new()".to_string());
@@ -12943,8 +13558,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         {
                             return e;
                         }
+                        let m = self.param_matcher(&pat);
                         self.add_helper("replace");
-                        format!("__sh_replace(&{var_expr}, {pat_expr}, &{repl}, {all})")
+                        format!("__sh_replace(&{var_expr}, {pat_expr}, &{repl}, {all}, {m})")
                     }
                 };
             }
@@ -13032,20 +13648,22 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 if let Some(lit) = literal_strip_pat(&pat) {
                     return Self::strip_lit(&var_expr, &lit, true);
                 }
-                let pat_expr = self.param_pattern_expr(&pat);
+                let pat_expr = self.param_pattern_operand(&pat);
                 let greedy = op.starts_with("##");
+                let m = self.param_matcher(&pat);
                 self.add_helper("strippre");
-                format!("__sh_strippre(&{var_expr}, {pat_expr}, {greedy})")
+                format!("__sh_strippre(&{var_expr}, {pat_expr}, {greedy}, {m})")
             }
             "%" | "%%" | "%:" | "%%:" => {
                 let pat = str_arg(args, 2).unwrap_or("");
                 if let Some(lit) = literal_strip_pat(&pat) {
                     return Self::strip_lit(&var_expr, &lit, false);
                 }
-                let pat_expr = self.param_pattern_expr(&pat);
+                let pat_expr = self.param_pattern_operand(&pat);
                 let greedy = op.starts_with("%%");
+                let m = self.param_matcher(&pat);
                 self.add_helper("stripsuf");
-                format!("__sh_stripsuf(&{var_expr}, {pat_expr}, {greedy})")
+                format!("__sh_stripsuf(&{var_expr}, {pat_expr}, {greedy}, {m})")
             }
             "/" | "//" => {
                 let pat = str_arg(args, 2).unwrap_or("");
@@ -13053,9 +13671,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 if let Some(e) = self.anchored_replace_expr(&var_expr, &pat, &repl, all) {
                     return e;
                 }
-                let pat_expr = self.param_pattern_expr(&pat);
+                let pat_expr = self.param_pattern_operand(&pat);
+                let m = self.param_matcher(&pat);
                 self.add_helper("replace");
-                format!("__sh_replace(&{var_expr}, {pat_expr}, &{repl}, {all})")
+                format!("__sh_replace(&{var_expr}, {pat_expr}, &{repl}, {all}, {m})")
             }
             "slice" => {
                 // `${!prefix*[@]:off:len}` — a slice of the INDIRECT key
@@ -13308,10 +13927,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             // re-translation) while the DISPATCH becomes one shared
             // condition every backend can render.
             "globMatch" => {
-                self.add_helper("fnmatch");
                 let text = args.first().map(|a| self.expr_str(a)).unwrap_or_default();
                 let pat = args.get(1).map(|a| self.expr_str(a)).unwrap_or_default();
-                format!("(if __sh_fnmatch(&{pat}, &{text}) {{ \"1\" }} else {{ \"0\" }}).to_string()")
+                let m = self.glob_match_engine(args.get(1));
+                format!("(if {m}(&{pat}, &{text}) {{ \"1\" }} else {{ \"0\" }}).to_string()")
             }
             "setArray" | "setArrayAppend" => {
                 // an array assign in expr context — run it, yield ""
@@ -15746,7 +16365,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             // (an unescaped `$(` — `\$(` is a literal)
                             if contains_unescaped_dollar_paren(&unquoted) {
                                 self.add_helper("capture_rc");
-                                self.add_helper("fnmatch");
+                                // the pattern is evaluated at run time: every
+                                // engine arm stays
+                                self.use_fnmatch(None);
                                 let interp = self.dollar_interp(&unquoted);
                                 // cmdsub strips trailing newlines; the
                                 // value stays GLOB-ACTIVE (measured:
@@ -15780,7 +16401,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                                 if was_quoted {
                                     format!("({val} == {dg})")
                                 } else {
-                                    self.add_helper("fnmatch");
+                                    self.use_fnmatch(None);
                                     format!("__sh_fnmatch(&({val}), &{dg})")
                                 }
                             } else if !unquoted.contains('\\') && !glob_like(&unquoted) {
@@ -15789,8 +16410,12 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                                 // matcher (the same fold `[[ ]]` already does).
                                 format!("({dg} == {})", Self::rust_str(&unquoted))
                             } else {
-                                self.add_helper("fnmatch");
-                                format!("__sh_fnmatch({}, &{dg})", Self::rust_str(&unquoted))
+                                // a STATIC pattern, so its class is decidable
+                                // here: `*`/`?`/literals take the small
+                                // matcher, bracket lists the bracket matcher,
+                                // everything else the extglob engine.
+                                let m = self.glob_engine(&unquoted);
+                                format!("{m}({}, &{dg})", Self::rust_str(&unquoted))
                             }
                         })
                         .collect();
@@ -16776,7 +17401,25 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 continue;
             }
             if self.helpers.contains(*h) {
-                let src = helper_source(h);
+                if *h == "fnmatch" {
+                    // The engine is the one body emitted from PIECES: only the
+                    // arms this program's patterns can evaluate (v195). An
+                    // opaque request keeps every arm, which is exactly what
+                    // `FnmatchNeed::ALL` reassembles.
+                    let need = if self.fnmatch_opaque { FnmatchNeed::ALL } else { self.fnmatch_need };
+                    let body = fnmatch_body(need);
+                    self.emit(&body);
+                    self.emit("");
+                    continue;
+                }
+                // A render that needs BOTH the `&str` entry (a direct `case` /
+                // `[[ ]]` test) and the slice core (a strip/substitute site)
+                // gets a ONE-LINE wrapper over the core, not a second copy of
+                // the same walker (v190).
+                let src = match matcher_wrapper(h) {
+                    Some((wrap, core)) if self.helpers.contains(core) => wrap,
+                    _ => helper_source(h),
+                };
                 self.emit(src);
                 self.emit("");
             }
@@ -16969,8 +17612,9 @@ struct IrRedirectInfo {
 
 const HELPER_ORDER: &[&str] = &[
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "echo_line", "printf_b",  "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "printf", "outbytes",
-    "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "run", "run_argv", "readline", "read_fields", "split_ifs",
-    "fnmatch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
+    "exec_child", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "run", "run_argv", "readline", "read_fields", "split_ifs",
+    "match_simple", "match_simple_ch", "match_class", "match_class_ch", "match_esc", "match_esc_ch",
+    "fnmatch", "fnmatch_ch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "argv", "glob", "brace", "sleep", "rand", "uid", "euid", "gid", "hostname", "grepmatches", "regex", "regex_posix",
     "mtime", "access", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
@@ -17074,6 +17718,437 @@ fn glob_like(s: &str) -> bool {
     false
 }
 
+/// The pattern classes the renderer can price out, narrowest first — each one
+/// is a superset of the class above it, which is what keeps ONE matcher per
+/// program possible.
+/// `Simple` — literals, `*`, `?` — is `__sh_match_simple`'s class; `Bracket`
+/// adds WELL-FORMED bracket lists (`[a-z]`, `[!0-9]`, `[^_]`, `[CDFISUWXx]`)
+/// and is `__sh_match_class`'s; `Escape` adds `\c` — the character `c` matched
+/// LITERALLY (`*\$\(*\)*` is bash's own spelling of "contains `$(`") — and is
+/// `__sh_match_esc`'s, which is the bracket walk plus that one arm (so it is
+/// exact for the two classes below it too). Everything else — an extglob group
+/// (`?(…)`, `@(…)`, `!(…)`, `+(…)`), a POSIX `[:alpha:]` class, an
+/// unterminated list, a brace — needs the full 136-line engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PatternClass {
+    Simple,
+    Bracket,
+    Escape,
+    Complex,
+}
+
+/// A character a pattern may carry literally (the `Simple` set).
+fn is_pattern_literal(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            '/' | '.' | '_' | '-' | ':' | ',' | '=' | '+' | '@' | '%' | '~' | '^' | ' ' | '$'
+        )
+}
+
+/// The class of a STATIC pattern, decided conservatively: a construct this
+/// function does not recognise answers `Complex` ("keep `__sh_fnmatch`"), never
+/// `Bracket`. `(` is deliberately absent, which is also what rejects every
+/// extglob leader in one clause. A bracket list is admitted only when the
+/// MATCHER'S OWN parse finds its closing `]` (`]` right after `[`/`[!` is a
+/// literal, `a-z` is a range, a `-` at an edge is a literal) and it holds no
+/// nested `[` — that is a POSIX class, which stays the engine's job.
+fn pattern_class(p: &str) -> PatternClass {
+    let ch: Vec<char> = p.chars().collect();
+    let mut bracket = false;
+    let mut escape = false;
+    let mut i = 0;
+    while i < ch.len() {
+        match ch[i] {
+            '*' | '?' => i += 1,
+            // `\c` is `c`, matched literally (bash's `*\$\(*`) — the engine's
+            // own rule, `t[0] == p[1] && rest`, one subject character later.
+            // A TRAILING lone `\` is admitted too: the engine cannot match it
+            // at all, and neither can the small matcher's `None`, so the two
+            // agree on "this pattern matches nothing" without the engine.
+            '\\' => {
+                escape = true;
+                i += 2;
+            }
+            '[' => {
+                // The MATCHER's own list parse (`bracket_walker!`), so the
+                // verdict admits exactly the lists the walker stops at: a
+                // closing `]` is one the walker would end on, and a nested
+                // `[` (a POSIX class) is the engine's job.
+                let mut j = i + 1;
+                if j < ch.len() && matches!(ch[j], '!' | '^') {
+                    j += 1;
+                }
+                let mut first = true;
+                while j < ch.len() && (ch[j] != ']' || first) {
+                    if ch[j] == '[' {
+                        return PatternClass::Complex;
+                    }
+                    first = false;
+                    j += if j + 2 < ch.len() && ch[j + 1] == '-' && ch[j + 2] != ']' { 3 } else { 1 };
+                }
+                if j >= ch.len() {
+                    return PatternClass::Complex;
+                }
+                bracket = true;
+                i = j + 1;
+            }
+            c if is_pattern_literal(c) => i += 1,
+            _ => return PatternClass::Complex,
+        }
+    }
+    // the WIDEST construct names the class: `__sh_match_esc` walks bracket
+    // lists and plain metacharacters too
+    if escape {
+        PatternClass::Escape
+    } else if bracket {
+        PatternClass::Bracket
+    } else {
+        PatternClass::Simple
+    }
+}
+
+/// `true` when the pattern is in the CHEAPEST class (`__sh_match_simple`),
+/// i.e. literals, `*` and `?` only.
+fn simple_glob_pattern(p: &str) -> bool {
+    pattern_class(p) == PatternClass::Simple
+}
+
+/// The matcher a STATIC pattern's CLASS needs, adding the helper it names — the
+/// ONE place a verdict turns into an emitted name. `glob_engine` (a `case`
+/// pattern) and the `[[ ]]` binary test both ask here, so the four-arm mapping
+/// cannot drift between the two sites.
+fn class_matcher(render: &mut Render, class: PatternClass, pat: Option<&str>) -> &'static str {
+    match class {
+        PatternClass::Simple => { render.add_helper("match_simple"); "__sh_match_simple" }
+        PatternClass::Bracket => { render.add_helper("match_class"); "__sh_match_class" }
+        PatternClass::Escape => { render.add_helper("match_esc"); "__sh_match_esc" }
+        // The engine is the only matcher whose BODY is sized to the pattern:
+        // `pat` is the static text when there is one (v195).
+        PatternClass::Complex => { render.use_fnmatch(pat); "__sh_fnmatch" }
+    }
+}
+
+/// ONE bracket walker, emitted as two tiers. `__sh_match_class` and
+/// `__sh_match_esc` are the SAME match — literals, `*`, `?`, and a well-formed
+/// list parsed with the engine's own rules (`]` right after `[`/`[!` is a
+/// literal, `a-z` is a range, an edge `-` is a literal, a leading `!`/`^`
+/// negates) — and differ by exactly one arm: `\c`, the character `c` matched
+/// literally, which is the whole escape tier (bash spells "contains `$(`" as
+/// `*\$\(*\)*`). Writing the body once is what keeps the two tiers from
+/// drifting apart; the arm and the name are literals, so `concat!` still hands
+/// out the `&'static str` the registry promises.
+macro_rules! bracket_walker {
+    ($head:literal, $tinit:literal, $escape:literal $(,)?) => {
+        concat!(
+            $head,
+            r#"    fn one(p: &[char], pi: usize, c: char) -> Option<usize> {
+        match *p.get(pi)? {
+            '*' => None,
+            '?' => Some(pi + 1),
+"#,
+            $escape,
+            r#"            '[' => {
+                let mut j = pi + 1;
+                let neg = j < p.len() && (p[j] == '!' || p[j] == '^');
+                j += neg as usize;
+                let (mut hit, mut first) = (false, true);
+                while j < p.len() && (p[j] != ']' || first) {
+                    let step = if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' { 3 } else { 1 };
+                    if p[j] <= c && c <= p[j + step - 1] { hit = true; }
+                    first = false; j += step;
+                }
+                if hit != neg { Some(if j < p.len() { j + 1 } else { j }) } else { None }
+            }
+            ch => if ch == c { Some(pi + 1) } else { None },
+        }
+    }
+"#,
+            $tinit,
+            r#"    let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
+    while ti < t.len() {
+        if let Some(next) = one(&p, pi, t[ti]) { pi = next; ti += 1; }
+        else if p.get(pi) == Some(&'*') { star = pi; mark = ti; pi += 1; }
+        else if star != usize::MAX { pi = star + 1; mark += 1; ti = mark; }
+        else { return false; }
+    }
+    while p.get(pi) == Some(&'*') { pi += 1; }
+    pi == p.len()
+}"#,
+        )
+    };
+}
+
+/// The SMALL matcher's body, once: `__sh_match_simple` and its slice entry
+/// are the SAME walk over `p`/`t` (v190), so the two shapes differ only in
+/// their head and subject setup — exactly the `bracket_walker!` shape.
+/// The star-first arm order is load-bearing: the literal/`?` arm below compares
+/// `p[pi] == t[ti]`, and a SUBJECT character that happens to be `*` made a
+/// pattern `*` match itself as a LITERAL — `*?` against a subject `*` then
+/// walked off the pattern end and answered false where bash answers true
+/// (found by the generated corpus, which is the only place a `*` subject meets
+/// a `*?` pattern). `*` is tested before any comparison, so a pattern star can
+/// never be mistaken for text.
+macro_rules! simple_walker {
+    ($head:literal, $tinit:literal $(,)?) => {
+        concat!(
+            $head,
+            $tinit,
+            r#"    let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' { star = pi; mark = ti; pi += 1; }
+        else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) { pi += 1; ti += 1; }
+        else if star != usize::MAX { pi = star + 1; mark += 1; ti = mark; }
+        else { return false; }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+"#,
+        )
+    };
+}
+
+/// ONE pattern engine per program. When the full extglob matcher is emitted
+/// anyway (a complex pattern, `nocasematch` folding, or a pattern the renderer
+/// cannot see), the small call sites were a false economy: route them to the
+/// full engine and let `prune_unused_helpers` drop the small matchers, so no
+/// render ever carries two. The same rule applies between the small tiers, and
+/// it is what makes the tiering safe to grow: each matcher is EXACT for every
+/// class beneath it (one walk, one more element kind), so a render that needs
+/// `Escape` somewhere routes its `Bracket` and `Simple` sites to
+/// `__sh_match_esc` and ships that one body.
+fn route_simple_matches_to_the_full_engine(text: String) -> String {
+    // The tiers, widest body first: each is EXACT for every tier below it (one
+    // walk, one more element kind), so when a wider body is emitted anyway the
+    // narrower call sites are routed to it and the narrow body is pruned. The
+    // loops ARE the rule — every tier is routed to every wider one — so a new
+    // tier is a row in this table, not six more calls in a hand-kept order.
+    const TIERS: [(&str, &str); 4] = [
+        ("__sh_fnmatch", "fn __sh_fnmatch("),
+        ("__sh_match_esc", "fn __sh_match_esc("),
+        ("__sh_match_class", "fn __sh_match_class("),
+        ("__sh_match_simple", "fn __sh_match_simple("),
+    ];
+    let mut text = text;
+    for (wider, &(to, trigger)) in TIERS.iter().enumerate() {
+        for &(needle, _) in TIERS.iter().skip(wider + 1) {
+            text = route_matcher_sites(text, needle, trigger, to);
+        }
+    }
+    /// The SLICE entries obey the same rule, but only where the wider walker is
+    /// EXACT for the narrower class: the bracket walker shares the small
+    /// walker's `one()` and star fallback (v190), while an escape pattern is
+    /// NOT a bracket walk (the class mode compares `\\` as a plain char).
+    fn route_slice_tiers(text: String) -> String {
+        if text.contains("fn __sh_match_class_ch(") {
+            route_matcher_sites(
+                text,
+                "__sh_match_simple_ch",
+                "fn __sh_match_class_ch(",
+                "__sh_match_class_ch",
+            )
+        } else {
+            text
+        }
+    }
+    text = route_slice_tiers(text);
+    // A render that needs a `&str` site AND the slice core used to carry both
+    // entries (a one-line wrapper plus the core, two helper instances). Send
+    // the string CALLS to the core — the subject is collected at the call,
+    // once — so the file keeps ONE matcher instance (v190). This runs AFTER the
+    // routing above, because that routing is what moves a simple-site call onto
+    // the class tier's STRING name; demoting first would leave those calls
+    // behind and the wrapper with a caller.
+    for (str_name, core) in [
+        ("__sh_match_class", "__sh_match_class_ch"),
+        ("__sh_match_simple", "__sh_match_simple_ch"),
+        ("__sh_match_esc", "__sh_match_esc_ch"),
+    ] {
+        text = demote_matcher_calls(text, str_name, core);
+    }
+    // A demoted simple site is a `__sh_match_simple_ch` call, which the class
+    // core can serve when the render ships it.
+    route_slice_tiers(text)
+}
+
+/// The byte index of the `)` matching the `(` at `open` in `text`, walking
+/// nesting and skipping string/char literals — the call rewriter below must not
+/// stop at a `)` inside an argument.
+fn matcher_call_close(text: &str, open: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let (mut depth, mut i, mut in_str, mut esc) = (0i32, open, 0u8, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_str != 0 {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == in_str {
+                in_str = 0;
+            }
+        } else {
+            match c {
+                b'"' | b'\'' => in_str = c,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split a call's argument list at its TOP-LEVEL commas (`nesting` and string
+/// literals respected). A shape this cannot parse yields one argument, and the
+/// caller then leaves the call alone instead of guessing.
+fn split_top_level_args(inner: &str) -> Vec<&str> {
+    let b = inner.as_bytes();
+    let (mut depth, mut i, mut in_str, mut esc, mut start) = (0i32, 0usize, 0u8, false, 0usize);
+    let mut args = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if in_str != 0 {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == in_str {
+                in_str = 0;
+            }
+        } else {
+            match c {
+                b'"' | b'\'' => in_str = c,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    args.push(&inner[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    args.push(&inner[start..]);
+    args
+}
+
+/// Send every CALL of a `&str` matcher to its SLICE core when the core is
+/// emitted anyway, collecting the subject at the call site: a render that needs
+/// BOTH arities (a `case` arm beside a strip/substitute site) then carries ONE
+/// instance of the walker instead of two (v190). The `&str` entry that no
+/// longer has a caller is dropped by `prune_unused_helpers`, so the file keeps
+/// a single matcher body and a single matcher name.
+fn demote_matcher_calls(text: String, needle: &str, core: &str) -> String {
+    if !text.contains(needle) || !text.contains(&format!("fn {core}(")) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 128);
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(needle) {
+        let (head, tail) = rest.split_at(i);
+        out.push_str(head);
+        let after = tail[needle.len()..].chars().next().unwrap_or(' ');
+        let whole = after != '_' && !after.is_alphanumeric();
+        let callable = whole && after == '(' && !head.ends_with("fn ");
+        let close = if callable { matcher_call_close(tail, needle.len()) } else { None };
+        let Some(close) = close else {
+            out.push_str(needle);
+            rest = &tail[needle.len()..];
+            continue;
+        };
+        let args = split_top_level_args(&tail[needle.len() + 1..close]);
+        match args.as_slice() {
+            // A matcher call is `(pattern, subject)`: the core wants the
+            // subject as a char slice, so collect it here — once per CALL, not
+            // per probe, which is the whole point of the slice entry.
+            [pat, subj] => {
+                let subj = subj.trim();
+                let subj = subj.strip_prefix('&').unwrap_or(subj);
+                out.push_str(core);
+                out.push('(');
+                out.push_str(pat);
+                out.push_str(", &");
+                out.push_str(subj);
+                // A bare `collect()` cannot infer `Vec<char>` through the
+                // `&Vec<char> -> &[char]` coercion (E0277: `[char]` has no
+                // definite size), so the element type is spelled out —
+                // `Vec::from_iter` was one byte shorter but silently needed
+                // `use std::iter::FromIterator;`, which the preamble never
+                // emits, so the demoted call only compiled by luck of the
+                // corpus never reaching it.
+                out.push_str(".chars().collect::<Vec<_>>())");
+            }
+            _ => {
+                out.push_str(&tail[..=close]);
+            }
+        }
+        rest = &tail[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rename every CALL site of `needle` to `to` when `trigger` is in the text.
+/// The DEFINITION (`fn <needle`) keeps its name, so the orphan prune can drop
+/// the body that no longer has a caller. `needle`/`to` are BARE names, not
+/// calls, because a matcher is also passed as an ARGUMENT (`__sh_strippre`,
+/// `__sh_stripsuf` and `__sh_replace` take `fn(&str, &str) -> bool`): that
+/// spelling must be routed with the calls, or one render would ship two
+/// matchers — the wide one for the calls and the narrow one for the argument.
+fn route_matcher_sites(text: String, needle: &str, trigger: &str, to: &str) -> String {
+    if !text.contains(trigger) || !text.contains(needle) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(needle) {
+        let (head, tail) = rest.split_at(i);
+        out.push_str(head);
+        // `needle` must be a WHOLE name: `__sh_match_class` is a prefix of
+        // its slice entry `__sh_match_class_ch`, and a substring rename would
+        // rename the SLICE definition (and its calls) into a name that may
+        // never be emitted (v190).
+        let after = tail[needle.len()..].chars().next().unwrap_or(' ');
+        let whole = after != '_' && !after.is_alphanumeric();
+        out.push_str(if whole && !head.ends_with("fn ") { to } else { needle });
+        rest = &tail[needle.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The one-line `&str` entry of a tier whose SLICE core is also emitted, and
+/// the core's registry key: `__sh_match_class(pat, s)` becomes a ONE-LINE
+/// wrapper over `__sh_match_class_ch`, because a strip site already holds the
+/// subject as `&[char]` while a direct `case` site holds a `&str` (v190). Two
+/// entries, ONE walker: the wrapper is a single line and never a second copy
+/// of the body.
+fn matcher_wrapper(h: &str) -> Option<(&'static str, &'static str)> {
+    Some(match h {
+        "match_simple" => (
+            "fn __sh_match_simple(pat: &str, s: &str) -> bool { __sh_match_simple_ch(pat, &s.chars().collect::<Vec<_>>()) }",
+            "match_simple_ch",
+        ),
+        "match_class" => (
+            "fn __sh_match_class(pat: &str, s: &str) -> bool { __sh_match_class_ch(pat, &s.chars().collect::<Vec<_>>()) }",
+            "match_class_ch",
+        ),
+        "match_esc" => (
+            "fn __sh_match_esc(pat: &str, s: &str) -> bool { __sh_match_esc_ch(pat, &s.chars().collect::<Vec<_>>()) }",
+            "match_esc_ch",
+        ),
+        _ => return None,
+    })
+}
+
 fn helper_deps(h: &str) -> &'static [&'static str] {
     match h {
         "wq" => &["q"],
@@ -17083,8 +18158,8 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         // support is compiled out of the helper when no echo used it
         "print_words_noesc" => &["sink"],
         "sink" => &[],
-        "spawn" => &["sink"],
-        "spawn_argv" => &["sink"],
+        "spawn" => &["sink", "exec_child"],
+        "spawn_argv" => &["sink", "exec_child"],
         "run_argv" => &["spawn_argv"],
         "capture_rc_argv" => &["cap_bytes"],
         "puts" => &["sink"],
@@ -17098,7 +18173,13 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "run" => &["spawn"],
         "cat_stmt" => &["sink"],
         "run_traps" => &["spawn"],
-        "strippre" | "stripsuf" | "replace" => &["fnmatch"],
+        // The strip/substitute helpers take their MATCHER as an argument
+        // (`fn(&[char], &[char]) -> bool`), so a program whose patterns are
+        // all in a small class ships `__sh_match_simple_ch`/`__sh_match_class_ch`
+        // and never the 136-line extglob engine. The engine's slice entry is
+        // an adapter over the engine itself.
+        "strippre" | "stripsuf" | "replace" => &[],
+        "fnmatch_ch" => &["fnmatch"],
         "glob" => &["cap_bytes"],
         "rand" => &["cap_bytes"],
         "capture" => &[],
@@ -17111,14 +18192,324 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
     }
 }
 
+/// Which arms of `__sh_fnmatch`'s engine a program can reach.
+///
+/// The engine is the ONE helper whose body is not a single string: its
+/// POSIX-class table (with the sub-block that calls it) costs 34 emitted
+/// lines, its bracket arm 34, its extglob arm 76. A pattern is STATIC text at
+/// render time, so which of those it can hit is a property of the PROGRAM —
+/// the same judgement `PatternClass` makes about which matcher, one level
+/// down. `__sh_match_class`/`__sh_match_esc`/`__sh_match_simple` are already
+/// three sizes of one walk for exactly this reason (v190); this is the same
+/// tiering applied INSIDE the widest one (v195).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct FnmatchNeed {
+    /// `[[:digit:]]` — the POSIX name table and the bracket arm's sub-block
+    posix: bool,
+    /// `[a-z]` — the bracket arm (and the class table when `posix`)
+    bracket: bool,
+    /// `\c` — the one-line escape arm
+    escape: bool,
+    /// `@(…)`, `+(…)`, `!(…)` — the extglob arm
+    extglob: bool,
+}
+
+impl FnmatchNeed {
+    const ALL: Self = Self { posix: true, bracket: true, escape: true, extglob: true };
+
+    const fn union(self, o: Self) -> Self {
+        Self {
+            posix: self.posix || o.posix,
+            bracket: self.bracket || o.bracket,
+            escape: self.escape || o.escape,
+            extglob: self.extglob || o.extglob,
+        }
+    }
+
+    /// The arms a STATIC pattern can reach, read with the engine's own rules:
+    /// `\c` is an escape (so `c` matches literally), `]` right after
+    /// `[`/`[!` is a list element, `a-z` is a range, and `[:name:]` inside a
+    /// list is a POSIX class the engine skips whole.
+    ///
+    /// The reader errs in ONE direction only: a construct whose arm it does
+    /// not model is reported as REACHED, and an unreadable pattern keeps the
+    /// whole body anyway (`Render::use_fnmatch(None)`), so a mis-read can
+    /// cost lines but can never drop an arm a pattern uses.
+    fn of_pattern(p: &str) -> Self {
+        let ch: Vec<char> = p.chars().collect();
+        let mut n = Self::default();
+        let mut i = 0;
+        while i < ch.len() {
+            match ch[i] {
+                '\\' => {
+                    n.escape = true;
+                    i += 2;
+                }
+                '[' => {
+                    // An unterminated list still ENTERS the bracket arm (the
+                    // engine's scan runs off the end and fails the match), so
+                    // the arm counts as reached even with no closing `]`.
+                    n.bracket = true;
+                    let mut j = i + 1;
+                    if j < ch.len() && matches!(ch[j], '!' | '^') {
+                        j += 1;
+                    }
+                    let mut first = true;
+                    while j < ch.len() && (ch[j] != ']' || first) {
+                        if ch[j] == '[' && j + 1 < ch.len() && ch[j + 1] == ':' {
+                            // `[:name:]` — the engine skips the whole class
+                            if let Some(rel) = ch[j + 2..].windows(2).position(|w| w == [':', ']']) {
+                                n.posix = true;
+                                first = false;
+                                j += rel + 4;
+                                continue;
+                            }
+                        }
+                        first = false;
+                        j += if j + 2 < ch.len() && ch[j + 1] == '-' && ch[j + 2] != ']' { 3 } else { 1 };
+                    }
+                    i = j + 1;
+                }
+                // An EXTGLOB leader. A leading `*` or `?` never reaches that
+                // arm — the star and qmark arms are matched first — so those
+                // spellings need nothing extra (`*(a|b)` is the star arm).
+                '@' | '+' | '!' if i + 1 < ch.len() && ch[i + 1] == '(' => {
+                    n.extglob = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        n
+    }
+}
+
+// The engine in emission order. `ALL` reassembles the 136-line body that
+// `--write-budget` measured; `fnmatch_body` drops the arms a render cannot
+// reach.
+const FNMATCH_HEAD: &str = r#"fn __sh_fnmatch(pat: &str, s: &str) -> bool {
+    // bash's pattern matcher treats the pattern as a C string — a NUL
+    // truncates it (so `*$'\x00'*` is effectively just `*` and always
+    // matches)
+    let pat = pat.split('\0').next().unwrap_or(pat);
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = s.chars().collect();
+"#;
+/// `class_pred`: POSIX class name -> predicate. Only the bracket arm's
+/// POSIX sub-block calls it.
+const FNMATCH_CLASS_PRED: &str = r#"    // The POSIX class names glob(7)/bash accept. Unicode-aware like the rest
+    // of this runtime; `print`/`graph` are approximated over `char` (the
+    // frontend only admits ASCII text today).
+    fn class_pred(n: &str) -> Option<fn(char) -> bool> {
+        Some(match n {
+            "alnum" => |c: char| c.is_alphanumeric(),
+            "alpha" => |c: char| c.is_alphabetic(),
+            "blank" => |c: char| c == ' ' || c == '\t',
+            "cntrl" => |c: char| c.is_control(),
+            "digit" => |c: char| c.is_ascii_digit(),
+            "graph" => |c: char| !c.is_whitespace() && !c.is_control(),
+            "lower" => |c: char| c.is_lowercase(),
+            "print" => |c: char| !c.is_control(),
+            "punct" => |c: char| c.is_ascii_punctuation(),
+            "space" => |c: char| c.is_whitespace(),
+            "upper" => |c: char| c.is_uppercase(),
+            "xdigit" => |c: char| c.is_ascii_hexdigit(),
+            _ => return None,
+        })
+    }
+"#;
+const FNMATCH_M_HEAD: &str = r#"    fn m(p: &[char], t: &[char]) -> bool {
+        if p.is_empty() { return t.is_empty(); }
+        match p[0] {
+            '*' => {
+                for i in 0..=t.len() { if m(&p[1..], &t[i..]) { return true; } }
+                false
+            }
+            '?' => !t.is_empty() && m(&p[1..], &t[1..]),
+"#;
+/// The bracket arm WITHOUT its POSIX sub-block (a list like `[a-z0-9_]`).
+const FNMATCH_BRACKET: &str = r#"            '[' => {
+                if t.is_empty() { return false; }
+                let mut j = 1;
+                let neg = j < p.len() && (p[j] == '!' || p[j] == '^');
+                j += neg as usize;
+                let mut matched = false;
+                let mut first = true;
+                while j < p.len() && (p[j] != ']' || first) {
+                    first = false;
+                    if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                        if t[0] >= p[j] && t[0] <= p[j + 2] { matched = true; }
+                        j += 3;
+                    } else {
+                        if t[0] == p[j] { matched = true; }
+                        j += 1;
+                    }
+                }
+                if j < p.len() && p[j] == ']' { j += 1; }
+                if matched != neg { m(&p[j..], &t[1..]) } else { false }
+            }
+"#;
+/// The same arm WITH the sub-block (`[[:digit:]]`), which is what pulls
+/// `FNMATCH_CLASS_PRED` in.
+const FNMATCH_BRACKET_POSIX: &str = r#"            '[' => {
+                if t.is_empty() { return false; }
+                let mut j = 1;
+                let neg = j < p.len() && (p[j] == '!' || p[j] == '^');
+                j += neg as usize;
+                let mut matched = false;
+                let mut first = true;
+                while j < p.len() && (p[j] != ']' || first) {
+                    first = false;
+                    // POSIX character class inside the bracket list:
+                    // `[[:space:]]`, `[![:digit:]]`, … — bash (glob(7))
+                    // folds the same names. An unknown name is NOT a class:
+                    // it stays the literal `[` the old scan would match.
+                    if p[j] == '[' && j + 1 < p.len() && p[j + 1] == ':' {
+                        if let Some(rel) = p[j + 2..].windows(2).position(|w| w == [':', ']']) {
+                            let name: String = p[j + 2..j + 2 + rel].iter().collect();
+                            if let Some(pred) = class_pred(&name) {
+                                if pred(t[0]) { matched = true; }
+                                j += rel + 4;
+                                continue;
+                            }
+                        }
+                    }
+                    if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                        if t[0] >= p[j] && t[0] <= p[j + 2] { matched = true; }
+                        j += 3;
+                    } else {
+                        if t[0] == p[j] { matched = true; }
+                        j += 1;
+                    }
+                }
+                if j < p.len() && p[j] == ']' { j += 1; }
+                if matched != neg { m(&p[j..], &t[1..]) } else { false }
+            }
+"#;
+const FNMATCH_ESC_ARM: &str = r#"            '\\' => p.len() > 1 && !t.is_empty() && t[0] == p[1] && m(&p[2..], &t[1..]),
+"#;
+const FNMATCH_EXTGLOB_ARM: &str = r#"            c if (c == '@' || c == '?' || c == '*' || c == '+' || c == '!')
+                && p.len() > 1 && p[1] == '(' => {
+                // extglob: parse the group's alternatives
+                let mut depth = 1;
+                let mut j = 2;
+                let mut alts: Vec<Vec<char>> = Vec::new();
+                let mut cur: Vec<char> = Vec::new();
+                while j < p.len() && depth > 0 {
+                    match p[j] {
+                        '(' => { depth += 1; cur.push(p[j]); }
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                alts.push(cur.clone());
+                            } else { cur.push(p[j]); }
+                        }
+                        '|' if depth == 1 => { alts.push(std::mem::take(&mut cur)); }
+                        ch => cur.push(ch),
+                    }
+                    j += 1;
+                }
+                if depth != 0 { return false; }
+                let rest = &p[j..];
+                match c {
+                    '@' => {
+                        for a in &alts {
+                            let mut joined = a.clone();
+                            joined.extend_from_slice(rest);
+                            if m(&joined, t) { return true; }
+                        }
+                        false
+                    }
+                    '?' => {
+                        if m(rest, t) { return true; }
+                        for a in &alts {
+                            let mut joined = a.clone();
+                            joined.extend_from_slice(rest);
+                            if m(&joined, t) { return true; }
+                        }
+                        false
+                    }
+                    '*' => {
+                        // *(alts)rest  =  rest  |  a ++ *(alts)rest  (some alt a)
+                        if m(rest, t) { return true; }
+                        for a in &alts {
+                            for i in 1..=t.len() {
+                                if m(a, &t[..i]) && m(p, &t[i..]) { return true; }
+                            }
+                        }
+                        false
+                    }
+                    '+' => {
+                        // +(alts)rest  =  a ++ *(alts)rest  (at least one alt a)
+                        for a in &alts {
+                            for i in 1..=t.len() {
+                                if m(a, &t[..i]) && m(p, &t[i..]) { return true; }
+                            }
+                        }
+                        false
+                    }
+                    _ => {
+                        // !(alts)rest: t = t1 ++ t2 with t2 matching rest
+                        // and t1 matching NO alternative
+                        for i in 0..=t.len() {
+                            if m(rest, &t[i..]) {
+                                let mut ok = true;
+                                for a in &alts {
+                                    if m(a, &t[..i]) { ok = false; break; }
+                                }
+                                if ok { return true; }
+                            }
+                        }
+                        false
+                    }
+                }
+            }
+"#;
+const FNMATCH_TAIL: &str = r#"            c => !t.is_empty() && t[0] == c && m(&p[1..], &t[1..]),
+        }
+    }
+    m(&p, &t)
+}"#;
+
+/// `__sh_fnmatch` with only the arms `need` can reach. `FnmatchNeed::ALL`
+/// returns the shipped body byte for byte (pinned by a unit test, so the
+/// pieces cannot drift from what the budget records).
+fn fnmatch_body(need: FnmatchNeed) -> String {
+    let mut s = String::from(FNMATCH_HEAD);
+    if need.posix {
+        s.push_str(FNMATCH_CLASS_PRED);
+    }
+    s.push_str(FNMATCH_M_HEAD);
+    if need.bracket {
+        s.push_str(if need.posix { FNMATCH_BRACKET_POSIX } else { FNMATCH_BRACKET });
+    }
+    if need.escape {
+        s.push_str(FNMATCH_ESC_ARM);
+    }
+    if need.extglob {
+        s.push_str(FNMATCH_EXTGLOB_ARM);
+    }
+    s.push_str(FNMATCH_TAIL);
+    s
+}
+
+/// The registry's `fnmatch` body: every arm, i.e. the pre-v195 engine. Cached
+/// because `helper_source` hands out a `&'static str`.
+fn fnmatch_full() -> &'static str {
+    static FULL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FULL.get_or_init(|| fnmatch_body(FnmatchNeed::ALL))
+}
+
 fn helper_source(h: &str) -> &'static str {
     match h {
         "lines" => r#"fn __sh_lines(s: &str) -> Vec<String> {
     s.split('\n').map(str::to_string).collect()
 }"#,
-        "q" => r#"fn __sh_q(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}"#,
+        // ONE expression: bash's single-quote escape is exactly
+        // `'` + s with every `'` written `'\''` + `'`, which
+        // `str::replace` does in one pass (the manual push loop this file
+        // used to emit was that same algorithm spelled out).
+        "q" => r#"fn __sh_q(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }"#,
         "q_printf" => r#"fn __sh_q_printf(s: &str) -> String {
     if s.is_empty() { return "''".to_string(); }
     let mut ansi = false;
@@ -17151,7 +18542,7 @@ fn helper_source(h: &str) -> &'static str {
     }
     o
 }"#,
-"wq" => r#"fn __sh_wq(ws: &[String]) -> String {
+"wq" => r#"fn __sh_wq(ws: &[&str]) -> String {
     ws.iter().map(|w| __sh_q(w)).collect::<Vec<_>>().join(" ")
 }"#,
         "cat" => r#"fn __sh_cat(ws: &[Vec<String>]) -> Vec<String> {
@@ -17325,9 +18716,7 @@ fn helper_source(h: &str) -> &'static str {
     let _ = std::io::stdout().lock().write_all(&buf);
 }"#,
         "sink" => r#"fn __sh_sink(b: &[u8]) {
-    let mut used = false;
-    __SH_OUTFILE_TL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { let _ = std::io::Write::write_all(f, b); used = true; } });
-    if used { return; }
+    if __SH_OUTFILE_TL.with(|v| v.borrow_mut().as_mut().is_some_and(|f| { let _ = std::io::Write::write_all(f, b); true })) { return; }
     if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }
     let _ = std::io::Write::write_all(&mut std::io::stdout(), b);
 }"#,
@@ -17543,33 +18932,20 @@ fn helper_source(h: &str) -> &'static str {
     Some(out.join("\n"))
 }"#,
         "mktemp" => r#"fn __sh_mktemp(dir: bool, tmpl: &str) -> String {
-    let t = if tmpl.is_empty() {
-        let d = std::env::var("TMPDIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/tmp".to_string());
-        format!("{}/tmp.XXXXXXXXXX", d.trim_end_matches('/'))
-    } else {
-        tmpl.to_string()
-    };
+    let tmpdir = std::env::var("TMPDIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/tmp".to_string());
+    let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXXXXXX", tmpdir.trim_end_matches('/')) } else { tmpl.to_string() };
     let base = t.trim_end_matches('X').to_string();
-    let nx = t.len() - base.len();
-    let nx = if nx == 0 { 10 } else { nx };
+    let nx = match t.len() - base.len() { 0 => 10, n => n };
     let cs: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     for n in 0..100000u64 {
-        let seed = (std::process::id() as u64).wrapping_mul(1_000_003)
-            ^ n.wrapping_mul(7_919)
-            ^ std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as u64)
-                .unwrap_or(0);
-        let mut x = seed | 1;
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64).unwrap_or(0);
+        let mut x = ((std::process::id() as u64).wrapping_mul(1_000_003) ^ n.wrapping_mul(7_919) ^ ns) | 1;
         let mut s = base.clone();
         for _ in 0..nx { s.push(cs[(x % 62) as usize] as char); x /= 62; }
         // create_new / create_dir are atomic: an existing name fails and the
         // loop draws another (the uniqueness mktemp(1) guarantees).
-        let ok = if dir {
-            std::fs::create_dir(&s).is_ok()
-        } else {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(&s).is_ok()
-        };
+        let ok = if dir { std::fs::create_dir(&s).is_ok() } else { std::fs::OpenOptions::new().write(true).create_new(true).open(&s).is_ok() };
         if ok { return s; }
     }
     String::new()
@@ -17710,19 +19086,58 @@ fn helper_source(h: &str) -> &'static str {
         Err(_) => String::new(),
     }
 }"#,
+        // ONE child runner for the two SPAWN entry points. `__sh_spawn` (a
+        // `bash -c` shell-out) and `__sh_spawn_argv` (a direct argv exec)
+        // carried the same stdin/want-out/piped-read/sink block verbatim, so
+        // a program reaching both emitted it twice (26 corpus renders, 36
+        // lines each). They are thin wrappers over this runner now, which
+        // encodes bash's rules once: an explicit byte input wins over the
+        // redirect file, which wins over the parent's pipe slot (a shell-out
+        // inside a native stage inherits the stage's stdin — `echo x |
+        // grep -f <(…)` has the grep read the echo's buffer); a spawn under
+        // an active sink pipes stdout so the sink can honour it, a bare spawn
+        // inherits fd 1 (flushing Rust's buffered stdout first so prints
+        // BEFORE the child are not overtaken); the redirect file is opened
+        // and handed over as a real fd because the child may need isatty
+        // (`tty < /dev/pts/5`), which a byte pipe lacks. The body carries no
+        // comments of its own: it is emitted into 151 programs and the
+        // reasoning belongs here, once.
+        //
+        // `__sh_cap_bytes` deliberately does NOT use this runner: measured,
+        // it never had the slot/want-out/sink plumbing (it always pipes and
+        // reads no slot — a capture that drained the enclosing pipeline's
+        // stage input would be wrong), so routing it here bought the 151
+        // spawn-using renders ~2 extra lines each and cost the one
+        // cap-bytes-only render 20 lines plus two unused statics. Sharing
+        // only what is actually shared wins on every file.
+        "exec_child" => r#"fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {
+    use std::process::Stdio;
+    let mut data = input.map(<[u8]>::to_vec);
+    let path = __SH_STDIN_PATH.lock().unwrap().clone();
+    if let (None, None) = (&data, &path) {
+        data = __SH_STDIN.lock().unwrap().take().map(|r| std::io::Read::bytes(r).map_while(Result::ok).collect());
+    }
+    let pipe = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+    if pipe { c.stdout(Stdio::piped()); } else { let _ = std::io::Write::flush(&mut std::io::stdout()); }
+    if let (None, Some(p)) = (&data, &path) {
+        if let Ok(f) = std::fs::File::open(p) { c.stdin(Stdio::from(f)); }
+    }
+    if data.is_some() { c.stdin(Stdio::piped()); }
+    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
+    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = std::io::Write::write_all(&mut si, d); }
+    let mut out = Vec::new();
+    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
+    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))
+}"#,
         "cap_bytes" => r#"fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
     c.stdout(std::process::Stdio::piped());
     if input.is_some() { c.stdin(std::process::Stdio::piped()); }
     let Ok(mut ch) = c.spawn() else { return Vec::new() };
-    if let Some(data) = input {
-        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, data); }
-    }
+    if let (Some(data), Some(mut si)) = (input, ch.stdin.take()) { let _ = std::io::Write::write_all(&mut si, data); }
     let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut so, &mut out);
-    }
+    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
     let _ = ch.wait();
     out
 }"#,
@@ -17731,50 +19146,19 @@ fn helper_source(h: &str) -> &'static str {
         // which is why `capture` has to say so explicitly.)
         "capture_rc" => r#"fn __sh_capture_rc(cmd: &str) -> (String, i32) {
     let mut c = std::process::Command::new("bash");
-    c.arg("-c").arg(cmd);
-    c.stdout(std::process::Stdio::piped());
+    c.args(["-c", cmd]).stdout(std::process::Stdio::piped());
     let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
     let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut so, &mut out);
-    }
-    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
+    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
     let s = String::from_utf8_lossy(&out).trim_end_matches('\n').to_string();
     (s, rc)
 }"#,
         "spawn_argv" => r#"fn __sh_spawn_argv(argv: &[&str], input: Option<&[u8]>) -> i32 {
     if argv.is_empty() { return 0; }
-    let mut input = input.map(|d| d.to_vec());
-    let stdin_path = __SH_STDIN_PATH.lock().unwrap().clone();
-    if input.is_none() && stdin_path.is_none() {
-        if let Some(mut r) = __SH_STDIN.lock().unwrap().take() {
-            let mut d = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut r, &mut d);
-            input = Some(d);
-        }
-    }
-    let want_out = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
     let mut c = std::process::Command::new(argv[0]);
     c.args(&argv[1..]);
-    if !want_out {
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-    }
-    if want_out { c.stdout(std::process::Stdio::piped()); }
-    if let (None, Some(p)) = (&input, &stdin_path) {
-        if let Ok(f) = std::fs::File::open(p) {
-            c.stdin(std::process::Stdio::from(f));
-        }
-    }
-    if input.is_some() { c.stdin(std::process::Stdio::piped()); }
-    let Ok(mut ch) = c.spawn() else { return 1 };
-    if let Some(data) = input {
-        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
-    }
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut so, &mut out);
-    }
-    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+    let (out, rc) = __sh_exec_child(c, input);
     if !out.is_empty() { __sh_sink(&out); }
     rc
 }"#,
@@ -17788,54 +19172,15 @@ fn helper_source(h: &str) -> &'static str {
     c.stdout(std::process::Stdio::piped());
     let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
     let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut so, &mut out);
-    }
+    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
     let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
     let s = String::from_utf8_lossy(&out).trim_end_matches('\n').to_string();
     (s, rc)
 }"#,
         "spawn" => r#"fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
-    use std::process::Stdio;
-    // a shell-out inside a native stage inherits the stage's stdin
-    // (`echo x | grep -f <(…)` — the grep reads the echo's buffer)
-    let mut input = input.map(|d| d.to_vec());
-    let stdin_path = __SH_STDIN_PATH.lock().unwrap().clone();
-    if input.is_none() && stdin_path.is_none() {
-        if let Some(mut r) = __SH_STDIN.lock().unwrap().take() {
-            let mut d = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut r, &mut d);
-            input = Some(d);
-        }
-    }
-    let want_out = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
     let mut c = std::process::Command::new("bash");
-    c.arg("-c").arg(cmd);
-    if !want_out {
-        // the child inherits fd 1 raw — flush Rust's buffered stdout
-        // first so prints BEFORE the child hit the pipe first
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-    }
-    // one expression instead of an `if` over the builder: `inherit` IS the
-    // builder's default, so the arms differ only in whether stdout is a pipe
-    c.stdout(if want_out { Stdio::piped() } else { Stdio::inherit() });
-    // the child must see the REAL device fd (`tty < /dev/pts/5` needs
-    // isatty, which a byte pipe lacks)
-    if let (None, Some(p)) = (&input, &stdin_path) {
-        if let Ok(f) = std::fs::File::open(p) {
-            c.stdin(Stdio::from(f));
-        }
-    }
-    if input.is_some() { c.stdin(Stdio::piped()); }
-    let Ok(mut ch) = c.spawn() else { return 1 };
-    if let Some(data) = input {
-        if let Some(mut si) = ch.stdin.take() { let _ = std::io::Write::write_all(&mut si, &data); }
-    }
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut so, &mut out);
-    }
-    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+    c.args(["-c", cmd]);
+    let (out, rc) = __sh_exec_child(c, input);
     if !out.is_empty() { __sh_sink(&out); }
     rc
 }"#,
@@ -17912,240 +19257,133 @@ fn helper_source(h: &str) -> &'static str {
     }
     false
 }"#,
-        "fnmatch" => r#"fn __sh_fnmatch(pat: &str, s: &str) -> bool {
-    // bash's pattern matcher treats the pattern as a C string — a NUL
-    // truncates it (so `*$'\x00'*` is effectively just `*` and always
-    // matches)
-    let pat = pat.split('\0').next().unwrap_or(pat);
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = s.chars().collect();
-    // The POSIX class names glob(7)/bash accept. Unicode-aware like the rest
-    // of this runtime; `print`/`graph` are approximated over `char` (the
-    // frontend only admits ASCII text today).
-    fn class_pred(n: &str) -> Option<fn(char) -> bool> {
-        Some(match n {
-            "alnum" => |c: char| c.is_alphanumeric(),
-            "alpha" => |c: char| c.is_alphabetic(),
-            "blank" => |c: char| c == ' ' || c == '\t',
-            "cntrl" => |c: char| c.is_control(),
-            "digit" => |c: char| c.is_ascii_digit(),
-            "graph" => |c: char| !c.is_whitespace() && !c.is_control(),
-            "lower" => |c: char| c.is_lowercase(),
-            "print" => |c: char| !c.is_control(),
-            "punct" => |c: char| c.is_ascii_punctuation(),
-            "space" => |c: char| c.is_whitespace(),
-            "upper" => |c: char| c.is_uppercase(),
-            "xdigit" => |c: char| c.is_ascii_hexdigit(),
-            _ => return None,
-        })
-    }
-    fn m(p: &[char], t: &[char]) -> bool {
-        if p.is_empty() { return t.is_empty(); }
-        match p[0] {
-            '*' => {
-                for i in 0..=t.len() { if m(&p[1..], &t[i..]) { return true; } }
-                false
-            }
-            '?' => !t.is_empty() && m(&p[1..], &t[1..]),
-            '[' => {
-                if t.is_empty() { return false; }
-                let mut j = 1;
-                let neg = j < p.len() && (p[j] == '!' || p[j] == '^');
-                if neg { j += 1; }
-                let mut matched = false;
-                let mut first = true;
-                while j < p.len() && (p[j] != ']' || first) {
-                    first = false;
-                    // POSIX character class inside the bracket list:
-                    // `[[:space:]]`, `[![:digit:]]`, … — bash (glob(7))
-                    // folds the same names. An unknown name is NOT a class:
-                    // it stays the literal `[` the old scan would match.
-                    if p[j] == '[' && j + 1 < p.len() && p[j + 1] == ':' {
-                        if let Some(rel) = p[j + 2..].windows(2).position(|w| w == [':', ']']) {
-                            let name: String = p[j + 2..j + 2 + rel].iter().collect();
-                            if let Some(pred) = class_pred(&name) {
-                                if pred(t[0]) { matched = true; }
-                                j += rel + 4;
-                                continue;
-                            }
-                        }
-                    }
-                    if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
-                        if t[0] >= p[j] && t[0] <= p[j + 2] { matched = true; }
-                        j += 3;
-                    } else {
-                        if t[0] == p[j] { matched = true; }
-                        j += 1;
-                    }
-                }
-                if j < p.len() && p[j] == ']' { j += 1; }
-                if matched != neg { m(&p[j..], &t[1..]) } else { false }
-            }
-            '\\' => p.len() > 1 && !t.is_empty() && t[0] == p[1] && m(&p[2..], &t[1..]),
-            c if (c == '@' || c == '?' || c == '*' || c == '+' || c == '!')
-                && p.len() > 1 && p[1] == '(' => {
-                // extglob: parse the group's alternatives
-                let mut depth = 1;
-                let mut j = 2;
-                let mut alts: Vec<Vec<char>> = Vec::new();
-                let mut cur: Vec<char> = Vec::new();
-                while j < p.len() && depth > 0 {
-                    match p[j] {
-                        '(' => { depth += 1; cur.push(p[j]); }
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                alts.push(cur.clone());
-                            } else { cur.push(p[j]); }
-                        }
-                        '|' if depth == 1 => { alts.push(std::mem::take(&mut cur)); }
-                        ch => cur.push(ch),
-                    }
-                    j += 1;
-                }
-                if depth != 0 { return false; }
-                let rest = &p[j..];
-                match c {
-                    '@' => {
-                        for a in &alts {
-                            let mut joined = a.clone();
-                            joined.extend_from_slice(rest);
-                            if m(&joined, t) { return true; }
-                        }
-                        false
-                    }
-                    '?' => {
-                        if m(rest, t) { return true; }
-                        for a in &alts {
-                            let mut joined = a.clone();
-                            joined.extend_from_slice(rest);
-                            if m(&joined, t) { return true; }
-                        }
-                        false
-                    }
-                    '*' => {
-                        // *(alts)rest  =  rest  |  a ++ *(alts)rest  (some alt a)
-                        if m(rest, t) { return true; }
-                        for a in &alts {
-                            for i in 1..=t.len() {
-                                if m(a, &t[..i]) && m(p, &t[i..]) { return true; }
-                            }
-                        }
-                        false
-                    }
-                    '+' => {
-                        // +(alts)rest  =  a ++ *(alts)rest  (at least one alt a)
-                        for a in &alts {
-                            for i in 1..=t.len() {
-                                if m(a, &t[..i]) && m(p, &t[i..]) { return true; }
-                            }
-                        }
-                        false
-                    }
-                    _ => {
-                        // !(alts)rest: t = t1 ++ t2 with t2 matching rest
-                        // and t1 matching NO alternative
-                        for i in 0..=t.len() {
-                            if m(rest, &t[i..]) {
-                                let mut ok = true;
-                                for a in &alts {
-                                    if m(a, &t[..i]) { ok = false; break; }
-                                }
-                                if ok { return true; }
-                            }
-                        }
-                        false
-                    }
-                }
-            }
-            c => !t.is_empty() && t[0] == c && m(&p[1..], &t[1..]),
-        }
-    }
-    m(&p, &t)
+        // The SMALL matcher: literals, `*` and `?` only — the class
+        // `simple_glob_pattern` admits. Same semantics as the full engine for
+        // that class (a NUL truncates the pattern; `*` matches ANY sequence
+        // including `/` and the empty one; `?` is exactly one char), at 14
+        // emitted lines instead of 136. Iterative with one backtrack point
+        // instead of the engine's recursive split search.
+        "match_simple" => simple_walker!(
+            "fn __sh_match_simple(pat: &str, s: &str) -> bool {\n    let pat = pat.split('\\0').next().unwrap_or(pat);\n    let p: Vec<char> = pat.chars().collect();\n",
+            "    let t: Vec<char> = s.chars().collect();\n"
+        ),
+        // The SLICE entry: the same walk over `&[char]`, which is what a
+        // `${v#pat}` / `${v%pat}` / `${v/pat/rep}` site passes — it holds
+        // pattern and subject ONCE per call, so the probe loop allocates no
+        // `Vec<char>` at all, where the string entry rebuilt both per probe
+        // (v190: 12 of the corpus's 18 `match_simple` prologues are this
+        // duplicated pair, and the strip helpers probe O(n) times).
+        "match_simple_ch" => simple_walker!(
+            "fn __sh_match_simple_ch(pat: &str, t: &[char]) -> bool {\n    let p: Vec<char> = pat.split('\\0').next().unwrap_or(pat).chars().collect();\n",
+            ""
+        ),
+        // The BRACKET matcher: literals, `*`, `?` and WELL-FORMED bracket
+        // lists (`[a-z]`, `[!0-9]`, `[^_]`, `[CDFISUWXx]`) -- the class
+        // `pattern_class` admits as `Bracket`. The body is `bracket_walker!`
+        // (above), which is ALSO `__sh_match_esc`'s: the two tiers are one
+        // walk with one extra arm, so this is a TIER of that walk, not a second
+        // copy of the list rule. A POSIX `[:alpha:]` class, an escape or an
+        // unterminated list is NOT in the class and keeps the engine.
+        "match_class" => bracket_walker!(
+            "fn __sh_match_class(pat: &str, s: &str) -> bool {\n    let pat = pat.split('\\0').next().unwrap_or(pat);\n    let p: Vec<char> = pat.chars().collect();\n",
+            "    let t: Vec<char> = s.chars().collect();\n",
+            "",
+        ),
+        // The SLICE entry: the same walk over `&[char]` — what a `${v#pat}` /
+        // `${v%pat}` / `${v/pat/rep}` site passes, because it already holds
+        // pattern and subject once per call instead of per probe (v190).
+        "match_class_ch" => bracket_walker!(
+            "fn __sh_match_class_ch(pat: &str, t: &[char]) -> bool {\n    let p: Vec<char> = pat.split('\\0').next().unwrap_or(pat).chars().collect();\n",
+            "",
+            "",
+        ),
+        // The ESCAPE matcher: the SAME walker plus ONE arm — `\c`, which is the
+        // character `c` matched LITERALLY. bash spells "contains `$(`" as
+        // `*\$\(*\)*`, and every escape there is exactly the engine's rule
+        // `t[0] == p[1] && m(&p[2..], &t[1..])`, so the arm is two characters of
+        // pattern for one character of subject. It stays exact for the classes
+        // beneath it and a trailing lone `\` answers `None` — the engine cannot
+        // match that pattern either. A POSIX `[:alpha:]` class, an unterminated
+        // list and every extglob group are still outside the class.
+        "match_esc" => bracket_walker!(
+            "fn __sh_match_esc(pat: &str, s: &str) -> bool {\n    let pat = pat.split('\\0').next().unwrap_or(pat);\n    let p: Vec<char> = pat.chars().collect();\n",
+            "    let t: Vec<char> = s.chars().collect();\n",
+            "            '\\\\' => if pi + 1 < p.len() && p[pi + 1] == c { Some(pi + 2) } else { None },\n"
+        ),
+        "match_esc_ch" => bracket_walker!(
+            "fn __sh_match_esc_ch(pat: &str, t: &[char]) -> bool {\n    let p: Vec<char> = pat.split('\\0').next().unwrap_or(pat).chars().collect();\n",
+            "",
+            "            '\\\\' => if pi + 1 < p.len() && p[pi + 1] == c { Some(pi + 2) } else { None },\n"
+        ),
+        "fnmatch" => fnmatch_full(),
+        // The engine's SLICE entry: a one-line adapter. A strip site with a
+        // COMPLEX pattern (`nocasematch`, a class the renderer cannot decide)
+        // is the only caller that needs it, so it is emitted only when asked
+        // and no corpus render carries it (every strip pattern here is a
+        // literal, `*`/`?` or a bracket list — the tiers above).
+        "fnmatch_ch" => r#"fn __sh_fnmatch_ch(pat: &str, t: &[char]) -> bool {
+    __sh_fnmatch(pat, &t.iter().collect::<String>())
 }"#,
-        "strippre" => r#"fn __sh_strippre(s: &str, pat: &str, greedy: bool) -> String {
+        // The pattern is collected ONCE per call and every probe passes a
+        // BORROWED slice — `&ch[..l]` — so the O(n) probes allocate nothing
+        // at all. That is what the matcher's `&[char]` parameter is for: the
+        // string form rebuilt pattern AND subject inside every probe (v190).
+        "strippre" => r#"fn __sh_strippre(s: &str, pat: &str, greedy: bool, m: fn(&str, &[char]) -> bool) -> String {
     let ch: Vec<char> = s.chars().collect();
-    if greedy {
-        let mut l = ch.len();
-        loop {
-            let pre: String = ch[..l].iter().collect();
-            if __sh_fnmatch(pat, &pre) { return ch[l..].iter().collect(); }
-            if l == 0 { break; }
-            l -= 1;
-        }
-    } else {
-        let mut l = 0;
-        while l <= ch.len() {
-            let pre: String = ch[..l].iter().collect();
-            if __sh_fnmatch(pat, &pre) { return ch[l..].iter().collect(); }
-            l += 1;
-        }
-    }
-    s.to_string()
+    let n = ch.len();
+    // `#` takes the SHORTEST prefix, `##` the longest: the same scan, walked
+    // from either end.
+    let hit = if greedy { (0..=n).rev().find(|&l| m(pat, &ch[..l])) } else { (0..=n).find(|&l| m(pat, &ch[..l])) };
+    match hit { Some(l) => ch[l..].iter().collect(), None => s.to_string() }
 }"#,
-        "stripsuf" => r#"fn __sh_stripsuf(s: &str, pat: &str, greedy: bool) -> String {
+        "stripsuf" => r#"fn __sh_stripsuf(s: &str, pat: &str, greedy: bool, m: fn(&str, &[char]) -> bool) -> String {
     let ch: Vec<char> = s.chars().collect();
-    if greedy {
-        // longest suffix = smallest prefix index
-        let mut l = 0;
-        while l <= ch.len() {
-            let suf: String = ch[l..].iter().collect();
-            if __sh_fnmatch(pat, &suf) { return ch[..l].iter().collect(); }
-            l += 1;
-        }
-    } else {
-        let mut l = ch.len();
-        loop {
-            let suf: String = ch[l..].iter().collect();
-            if __sh_fnmatch(pat, &suf) { return ch[..l].iter().collect(); }
-            if l == 0 { break; }
-            l -= 1;
-        }
-    }
-    s.to_string()
+    let n = ch.len();
+    // a prefix index IS a suffix length: `%` takes the shortest suffix
+    // (largest index), `%%` the longest (smallest index).
+    let hit = if greedy { (0..=n).find(|&l| m(pat, &ch[l..])) } else { (0..=n).rev().find(|&l| m(pat, &ch[l..])) };
+    match hit { Some(l) => ch[..l].iter().collect(), None => s.to_string() }
 }"#,
-        "replace" => r#"fn __sh_replace(s: &str, pat0: &str, repl: &str, all: bool) -> String {
-    let anchored_s = pat0.starts_with('#');
-    let anchored_e = pat0.starts_with('%');
+        "replace" => r#"fn __sh_replace(s: &str, pat0: &str, repl: &str, all: bool, m: fn(&str, &[char]) -> bool) -> String {
+    let (anchored_s, anchored_e) = (pat0.starts_with('#'), pat0.starts_with('%'));
     let pat = pat0.trim_start_matches('#').trim_start_matches('%');
     // char boundaries, so every probe is a BORROWED slice: the scan still
-    // asks `__sh_fnmatch` O(n²) times, but it no longer allocates a String
-    // (and a throwaway Vec<char>) per probe.
-    let mut b: Vec<usize> = s.char_indices().map(|(k, _)| k).collect();
-    b.push(s.len());
-    let n = b.len() - 1;
-    let mut out = String::new();
-    let mut i = 0;
-    let mut done = false;
-    while i <= n {
-        if anchored_s && i > 0 { break; }
-        // the SHORTEST prefix that matches, then the `%`-anchored test
-        let hit = (i..=n).find(|&e| __sh_fnmatch(pat, &s[b[i]..b[e]]))
-            .filter(|&e| !anchored_e || e == n);
+    // asks the matcher O(n²) times, but allocates nothing per probe.
+    let ch: Vec<char> = s.chars().collect();
+    let n = ch.len();
+    let (mut out, mut i, mut done) = (String::new(), 0usize, false);
+    // `anchored_s` allows ONE pass, so the `#` guard belongs in the loop head
+    // (`i > 0` is false on the first pass); the `None` arm below then needs no
+    // second `break`.
+    while i <= n && !(anchored_s && i > 0) {
+        // bash replaces the LONGEST match at the LEFTMOST start; the `%` test
+        let hit = (i..=n).rev().find(|&e| m(pat, &ch[i..e])).filter(|&e| !anchored_e || e == n);
         match hit {
             Some(e) => {
                 out.push_str(repl);
-                i = e;
+                i = if e > i { e } else { if i < n { out.push(ch[i]); i + 1 } else { i } };
                 done = true;
-                if !all {
-                    out.push_str(&s[b[i]..]);
-                    break;
-                }
+                if !all { out.extend(&ch[i..]); break; }
                 if i >= n { break; }
             }
             None => {
-                if i < n { out.push_str(&s[b[i]..b[i + 1]]); }
+                if i < n { out.push(ch[i]); }
                 i += 1;
-                if anchored_s { break; }
             }
         }
     }
-    if done { out } else { s.to_string() }
+    if done { out } else { s.into() }
 }"#,
+        // `n + off` and `n + len` cannot overflow for a negative second
+        // operand (the sum is >= i64::MIN), but `n + len - o` could underflow
+        // when the length is hugely negative — hence `saturating_sub`, which
+        // also makes the old `len == i64::MIN` arm unnecessary: a length that
+        // huge is simply the empty substring (bash refuses that expansion
+        // outright, so `the rest` was never bash's answer either).
         "substr" => r#"fn __sh_substr(s: &str, off: i64, len: i64) -> String {
     let n = s.chars().count() as i64;
     let o = (if off < 0 { n + off } else { off }).clamp(0, n);
-    let l = if len == i64::MIN { n - o } else if len < 0 { n + len - o } else { len };
+    let l = if len < 0 { (n + len).saturating_sub(o) } else { len };
     s.chars().skip(o as usize).take(l.clamp(0, n - o) as usize).collect()
 }"#,
         "case" => r#"fn __sh_case(s: &str, mode: &str) -> String {
@@ -18285,12 +19523,12 @@ fn helper_source(h: &str) -> &'static str {
         "fowner" => r#"fn __sh_fowner(s: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     let uid = __sh_uid();
-    std::fs::metadata(s).map(|m| m.uid() == uid).unwrap_or(false)
+    std::fs::metadata(s).is_ok_and(|m| m.uid() == uid)
 }"#,
         "fgroup" => r#"fn __sh_fgroup(s: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     let gid = __sh_gid();
-    std::fs::metadata(s).map(|m| m.gid() == gid).unwrap_or(false)
+    std::fs::metadata(s).is_ok_and(|m| m.gid() == gid)
 }"#,
         "fnewer" => r#"fn __sh_fnewer(s: &str) -> bool {
     // -N: modified after last read — approximate with mtime > atime
@@ -18638,7 +19876,25 @@ fn is_native_cmd(cmd: &str) -> bool {
 /// A single shell-out exec as command text (String expr).
 /// Returns the argv words (cmd + args) when a single exec statement is a
 /// plain all-static non-interpreter command, suitable for argv-spawn.
-fn static_argv_words(cmd: &str, words: &[&IrExpr], env: Option<&[(String, IrExpr)]>) -> Option<Vec<String>> {
+/// One word of a static argv: a literal, or a glob pattern the RUNTIME must
+/// expand (the `\x01SH2GLOB\x01` marker the core puts on an unquoted glob
+/// word). Keeping the two apart is what stops the marker reaching a child as
+/// text: `ls file_*.txt` used to spawn `ls $'\x01SH2GLOB\x01file_*.txt'`
+/// and print `ls: cannot access '\x01SH2GLOB\x01file_*.txt'`.
+enum ArgWord {
+    Lit(String),
+    Glob(String),
+}
+
+impl ArgWord {
+    fn text(&self) -> &str {
+        match self {
+            ArgWord::Lit(s) | ArgWord::Glob(s) => s,
+        }
+    }
+}
+
+fn static_argv_words(cmd: &str, words: &[&IrExpr], env: Option<&[(String, IrExpr)]>) -> Option<Vec<ArgWord>> {
     // argv-spawn is only for genuinely external commands: sh2 builtins,
     // native commands, and the commands with dedicated render arms keep
     // their own (non-forking or helper-based) route.
@@ -18654,10 +19910,13 @@ fn static_argv_words(cmd: &str, words: &[&IrExpr], env: Option<&[(String, IrExpr
     if env.map(|e| !e.is_empty()).unwrap_or(false) {
         return None;
     }
-    let mut out = vec![cmd.to_string()];
+    let mut out = vec![ArgWord::Lit(cmd.to_string())];
     for w in words {
         match w {
-            IrExpr::Str(s, _) => out.push(s.clone()),
+            IrExpr::Str(s, _) if s.contains(GLOB_SENTINEL) => {
+                out.push(ArgWord::Glob(s.replace(GLOB_SENTINEL, "")))
+            }
+            IrExpr::Str(s, _) => out.push(ArgWord::Lit(s.clone())),
             _ => return None,
         }
     }
@@ -18666,7 +19925,38 @@ fn static_argv_words(cmd: &str, words: &[&IrExpr], env: Option<&[(String, IrExpr
 
 /// Like stage_text but returns argv words for argv-spawn (single exec only).
 impl Render {
-    fn stage_argv(&mut self, stmts: &[IrStmt]) -> Option<Vec<String>> {
+    /// The `&[&str]` argv expression for a static word list. With no glob
+    /// word it is the literal array (`&["ls", "file.txt"]`); a glob-tagged
+    /// word expands at run time the way bash expands it — one `__sh_glob`
+    /// list per tagged word, flattened and borrowed — so the child sees the
+    /// matched paths, never the marker. An unmatched pattern stays literal
+    /// (`__sh_glob` returns the pattern itself).
+    fn argv_slice(&mut self, argv: &[ArgWord]) -> String {
+        if !argv.iter().any(|w| matches!(w, ArgWord::Glob(_))) {
+            return format!(
+                "&[{}]",
+                argv.iter()
+                    .map(|w| Self::rust_str(w.text()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        self.add_helper("glob");
+        self.add_helper("cat");
+        let parts: Vec<String> = argv
+            .iter()
+            .map(|w| match w {
+                ArgWord::Lit(s) => format!("vec![{}.to_string()]", Self::rust_str(s)),
+                ArgWord::Glob(p) => format!("__sh_glob({})", Self::rust_str(p)),
+            })
+            .collect();
+        format!(
+            "&__sh_cat(&[{}]).iter().map(String::as_str).collect::<Vec<_>>()",
+            parts.join(", ")
+        )
+    }
+
+    fn stage_argv(&mut self, stmts: &[IrStmt]) -> Option<Vec<ArgWord>> {
         match stmts {
             [IrStmt::Expr(IrExpr::Call { func, args })] if func == "exec" || func == "builtin" => {
                 let cmd = str_arg(args, 0)?;
@@ -19551,10 +20841,10 @@ impl<'a, 'r> TestParser<'a, 'r> {
                 format!("__sh_access(&{operand}, {want})")
             }
             "-s" => format!(
-                "std::fs::metadata(&{operand}).map(|__sh_mapped| __sh_mapped.len() > 0).unwrap_or(false)"
+                "std::fs::metadata(&{operand}).is_ok_and(|__sh_mapped| __sh_mapped.len() > 0)"
             ),
             "-L" | "-h" => format!(
-                "std::fs::symlink_metadata(&{operand}).map(|__sh_mapped| __sh_mapped.file_type().is_symlink()).unwrap_or(false)"
+                "std::fs::symlink_metadata(&{operand}).is_ok_and(|__sh_mapped| __sh_mapped.file_type().is_symlink())"
             ),
             "-p" | "-S" | "-b" | "-c" | "-u" | "-g" | "-k" => {
                 let bits = match op {
@@ -19567,7 +20857,7 @@ impl<'a, 'r> TestParser<'a, 'r> {
                     _ => "0o001000",
                 };
                 format!(
-                    "std::fs::metadata(&{operand}).map(|__sh_mapped| {{ use std::os::unix::fs::MetadataExt; (__sh_mapped.mode() & {bits}) == {bits} }}).unwrap_or(false)"
+                    "std::fs::metadata(&{operand}).is_ok_and(|__sh_mapped| {{ use std::os::unix::fs::MetadataExt; (__sh_mapped.mode() & {bits}) == {bits} }})"
                 )
             }
             "-O" => {
@@ -19633,7 +20923,25 @@ impl<'a, 'r> TestParser<'a, 'r> {
                 let rhs_glob = !rhs_quoted;
                 if self.style == "[[" && rhs_glob {
                     // pattern match (glob) in [[ ]]
-                    self.render.add_helper("fnmatch");
+                    // A STATIC rhs takes its class's matcher (literals/`*`/`?`
+                    // the small one, bracket lists the bracket one); a dynamic
+                    // one, or anything outside both classes (an escape, a
+                    // POSIX class, extglob), keeps the engine.
+                    // `nocasematch` folds case inside the engine, so it is the
+                    // Complex class whatever the pattern says
+                    let class = if self.render.nocasematch {
+                        PatternClass::Complex
+                    } else {
+                        rhs_lit.map(pattern_class).unwrap_or(PatternClass::Complex)
+                    };
+                    // `nocasematch` folds case inside the engine at RUN time,
+                    // so only a static rhs under a plain match narrows the
+                    // emitted arms.
+                    let arms_pat = if self.render.nocasematch { None } else { rhs_lit };
+                    if let Some(p) = arms_pat {
+                        self.render.record_fn_arms(p);
+                    }
+                    let m = class_matcher(self.render, class, arms_pat);
                     let l = if lhs_num { format!("{lhs}.to_string()") } else { lhs.to_string() };
                     let r = if rhs_num { format!("{rhs}.to_string()") } else { rhs.to_string() };
                     if self.render.nocasematch {
@@ -19642,7 +20950,7 @@ impl<'a, 'r> TestParser<'a, 'r> {
                             if eq { "" } else { "!" }
                         )
                     } else {
-                        format!("({} __sh_fnmatch(&{r}, &{l}))", if eq { "" } else { "!" })
+                        format!("({} {m}(&{r}, &{l}))", if eq { "" } else { "!" })
                     }
                 } else {
                     // the sh2.* runtime's evalTest contract
@@ -19741,7 +21049,9 @@ impl<'a, 'r> TestParser<'a, 'r> {
                             format!("({l} != {r})")
                         };
                     }
-                    self.render.add_helper("fnmatch");
+                    // the pattern is the VALUE of the rhs, so no arm is
+                    // decidable here
+                    self.render.use_fnmatch(None);
                     // The LHS text appears in BOTH branches but only one
                     // branch runs. A COMPLEX lhs (`format!(…)` / a
                     // capture / a method chain) would be emitted — and
@@ -23534,6 +24844,14 @@ fn scan_expr(e: &IrExpr, var: &str, ev: &mut Vec<bool>, muted: bool) {
                 scan_expr(c, var, ev, muted);
             }
         }
+        // A `test` operand list arrives as raw shell SOURCE TEXT —
+        // `Call{func:"test", args:[Str("${v% *} -gt ${v#* }")]}` — so the
+        // read of `v` exists only inside that text, not as a `Var` child.
+        // Missing it made the store that feeds the condition look dead
+        // (`let _ = "20 10";`) while the condition still read the name, which
+        // was then never declared (E0425: param-expand-hash,
+        // param-expand-hash-sameline, and `${p##*/}` inside `[[ … ]]` in
+        // parse-dollar-brace-hash-hash).
         IrExpr::Call { func, args } if func == "setVar" || func == "assign" => {
             let store = matches!(args.first(), Some(IrExpr::Str(n, _)) if n == var);
             if store {
@@ -23563,35 +24881,22 @@ fn scan_expr(e: &IrExpr, var: &str, ev: &mut Vec<bool>, muted: bool) {
             scan_expr(rhs, var, ev, muted);
         }
         IrExpr::Call { func, args } => {
-            // A NAME ARGUMENT is a read: `getVar("x")` is `$x`, and
-            // `param("", "x")` is the variable READ a lowered `${x:0:2}`
-            // node is built on (the shIR passes the name, not a `Var`).
-            // Missing these made the store that feeds the node look dead,
-            // so it rendered as `let _ = …` and the read had no binding.
-            if matches!(
-                func.as_str(),
-                "getVar"
-                    | "setVar"
-                    | "param"
-                    | "join"
-                    | "arrayIndex"
-                    | "arrayLen"
-                    | "arrayItems"
-                    | "arrayKeys"
-                    | "listVar"
-                    | "split"
-                    | "assocGet"
-                    | "assocSet"
-                    | "capture"
-                    | "captureWords"
-                    | "setArray"
-                    | "setArrayAppend"
-                    | "arrayStore"
-            ) && !muted
-            {
+            // A `Call`'s Str argument can carry a reference to `var` two
+            // ways, and BOTH are reads of the name (see
+            // `str_arg_reads_var`): as a NAME argument — `getVar("x")` is
+            // `$x`, `param("", "x")` is the variable a lowered `${x:0:2}`
+            // node is built on, `arrayIndex("a", "i")` names the array —
+            // and as SOURCE TEXT, where the reference is a `$` inside the
+            // string. The name form used to be a hand-maintained list of
+            // func names and the text form was honoured for `test` alone, so
+            // any func missing from either hid its reads and the store
+            // feeding it was dropped as dead — the v159 class. Both rules
+            // now apply to EVERY func: over-counting a read only keeps a
+            // store alive, while missing one is an E0425 in the output.
+            if !muted {
                 for a in args {
-                    if let IrExpr::Str(n, _) = a {
-                        if n == var {
+                    if let IrExpr::Str(s, _) = a {
+                        if str_arg_reads_var(func, s, var) {
                             ev.push(false);
                         }
                     }
@@ -23632,6 +24937,95 @@ fn scan_expr(e: &IrExpr, var: &str, ev: &mut Vec<bool>, muted: bool) {
         }
         _ => {}
     }
+}
+
+/// Does `Call{func, …}`'s Str argument carry a reference to `var`? The walk
+/// sees structured children, but a call can name a variable in its TEXT, so
+/// this is the rule that decides. Three forms, in the order they can appear:
+///
+///  * the whole argument IS the name — `getVar("x")`, `param("", "x", …)`,
+///    `arrayIndex("a", "i")`, `join("arr")`, `assocGet("m", "k")` … ;
+///  * a parameter reference inside shell SOURCE TEXT —
+///    `test("${x% *} -gt 1")`, `arith("$x + 1")` — which
+///    `text_mentions_var` recognises;
+///  * a BARE identifier inside ARITHMETIC text — `arith("x + 1")`, the shape
+///    `$(( x + 1 ))` lowers to when it cannot be structured — where `x` is
+///    the variable, not a string operand.
+///
+/// Only the arithmetic-text funcs get the bare-identifier rule: in `test`
+/// text a bare word is a string operand (`[[ x -gt 1 ]]` compares the
+/// literal), so `text_mentions_var` stays the rule there. Everything here
+/// errs toward counting a read, which keeps a store alive; the reverse
+/// error drops a store that is still read (the v159 E0425 class).
+fn str_arg_reads_var(func: &str, s: &str, var: &str) -> bool {
+    if var.is_empty() {
+        return false;
+    }
+    if s == var || text_mentions_var(s, var) {
+        return true;
+    }
+    matches!(func, "arith" | "testArith") && arith_text_mentions_ident(s, var)
+}
+
+/// A bare identifier occurrence of `var` in arithmetic SOURCE TEXT — the read
+/// `$(( n + 1 ))` carries when the arithmetic arrives as text (`arith("n + 1")`)
+/// rather than as an `ArithAst`. Word boundaries are ASCII identifier rules, so
+/// `n` matches in `n + 1` but not in `nn`, `n1` or `_n`.
+fn arith_text_mentions_ident(text: &str, var: &str) -> bool {
+    if var.is_empty() || var.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let b = text.as_bytes();
+    let v = var.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0usize;
+    while i + v.len() <= b.len() {
+        if &b[i..i + v.len()] == v
+            && (i == 0 || !ident(b[i - 1]))
+            && (i + v.len() == b.len() || !ident(b[i + v.len()]))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Does shell SOURCE TEXT mention `var` as a parameter reference? A `test`
+/// node carries its operand list as text (see `scan_expr`), so this is the
+/// only way the ordered read/write walk can see a condition's reads. Only
+/// `$var`, `${var…}` and `${#var}` count — a plain `var` inside arithmetic
+/// text (`$(( n + 1 ))`) is invisible, which errs toward keeping a store
+/// alive rather than dropping one that is read.
+fn text_mentions_var(text: &str, var: &str) -> bool {
+    if var.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut k = i + 1;
+            if bytes.get(k) == Some(&b'{') {
+                k += 1;
+                if bytes.get(k) == Some(&b'#') {
+                    k += 1;
+                }
+            }
+            if text[k..].starts_with(var) {
+                let after = k + var.len();
+                let boundary = text[after..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                if boundary {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Model the next iteration of a loop whose events start at `mark`: if the
@@ -24872,6 +26266,194 @@ mod tests {
         shir_to_rust(&prog)
     }
 
+    /// `${#s}` is an INTEGER in `$((…))` but a STRING as a shell value, so
+    /// `len=${#s}` must bind text. The `StrLen` node in `expr_any` used to
+    /// render bare `s.len() as i64`: the local was an i64 while every numeric
+    /// read of it parsed text, and rustc rejected the program (E0599 on
+    /// `len.trim()` — corpus example 010_substring_loop).
+    #[test]
+    fn a_length_binding_is_text_not_a_bare_i64() {
+        // `render_rs`: `${#s}` becomes a `StrLen` node only under the rs
+        // target (the transform offer is target-gated), and a bare `render`
+        // const-folds the length away entirely.
+        let out = render_rs("s=\"HELLO\"\nlen=${#s}\nif [ \"$len\" -lt 3 ]; then echo y; fi\n");
+        assert!(
+            out.contains("as i64).to_string()"),
+            "a length binding is not text:\n{out}"
+        );
+    }
+
+    /// A `test` condition carries its operand list as raw shell TEXT
+    /// (`Call{func:"test", args:[Str("${v% *} -gt ${v#* }")]}`), so its
+    /// variable reads are invisible to the ordered read/write walk. Not
+    /// counting them made the store that feeds the condition look dead —
+    /// `let _ = "20 10";` — while the condition still read the name, which
+    /// then had no binding at all (E0425: param-expand-hash,
+    /// param-expand-hash-sameline, parse-dollar-brace-hash-hash).
+    #[test]
+    fn a_test_conditions_parameter_read_keeps_its_store() {
+        let out = render("MAXWAIT=\"20 10\"\nif [ ${MAXWAIT% *} -gt ${MAXWAIT#* } ]; then echo done; fi\n");
+        assert!(
+            !out.contains("let _ = \"20 10\""),
+            "the store feeding a test condition was dropped:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_strippre(&MAXWAIT"),
+            "the condition lost its read:\n{out}"
+        );
+    }
+
+    /// The text scan is a parameter-reference scan, not a substring search:
+    /// `${v}` reads `v`, `${vv}` does not, and a bare `v` (arithmetic text
+    /// inside `$((…))`) is deliberately not a read — that errs toward keeping
+    /// a store alive, never toward dropping one that is read.
+    #[test]
+    fn text_mentions_var_only_sees_parameter_references() {
+        assert!(text_mentions_var("${v% *} -gt ${v#* }", "v"));
+        assert!(text_mentions_var("$v -gt 1", "v"));
+        assert!(text_mentions_var("${#v}", "v"));
+        assert!(!text_mentions_var("${vv} -gt 1", "v"));
+        assert!(!text_mentions_var("$w -gt 1", "v"));
+        assert!(!text_mentions_var("v -gt 1", "v"));
+    }
+
+    /// The dead-store walk sees a call's Str arguments, and one can carry a
+    /// read of `var` as a NAME (`getVar("x")`, `param("", "x", …)`,
+    /// `arrayIndex("a", "i")`) or inside SOURCE TEXT (`${x}` in a `test`
+    /// operand, `$x` or a bare `x` in `arith` text). `str_arg_reads_var` is
+    /// the single rule the walk applies to EVERY func: the name set used to be
+    /// a hand-maintained list and text was honoured for `test` alone, so a
+    /// func missing from either hid its read and the store feeding it was
+    /// dropped as dead (the v159 E0425 class).
+    #[test]
+    fn str_arg_reads_var_sees_names_text_and_arithmetic_idents() {
+        // a NAME argument, for every func the shIR hands a name to
+        for func in [
+            "getVar",
+            "param",
+            "join",
+            "arrayIndex",
+            "arrayLen",
+            "arrayItems",
+            "arrayKeys",
+            "listVar",
+            "split",
+            "assocGet",
+            "assocSet",
+            "capture",
+            "captureWords",
+            "setArray",
+            "setArrayAppend",
+            "arrayStore",
+            "idxassign",
+        ] {
+            assert!(
+                str_arg_reads_var(func, "v", "v"),
+                "`{func}` lost its name-argument read"
+            );
+        }
+        // shell SOURCE TEXT, for any func: parameter references
+        assert!(str_arg_reads_var("test", "${v% *} -gt 1", "v"));
+        assert!(str_arg_reads_var("test", "${#v} -gt 1", "v"));
+        assert!(str_arg_reads_var("arith", "$v + 1", "v"));
+        assert!(str_arg_reads_var("capture", "echo $v", "v"));
+        // arithmetic text reads a BARE identifier too — `$(( v + 1 ))` arrives
+        // as `arith("v + 1")` when it cannot be structured
+        assert!(str_arg_reads_var("arith", "v + 1", "v"));
+        assert!(str_arg_reads_var("arith", "1 + v*2", "v"));
+        assert!(str_arg_reads_var("testArith", "v * 2", "v"));
+        // …but `test` text is not arithmetic: a bare word there is a string
+        // operand (`[[ x -gt 1 ]]` compares the literal), so it is not a read
+        assert!(!str_arg_reads_var("test", "v -gt 1", "v"));
+        // no read: another name, a longer name, an empty name, an unrelated
+        // literal, and a positional (never a local binding)
+        assert!(!str_arg_reads_var("echo", "w", "v"));
+        assert!(!str_arg_reads_var("test", "${vv} -gt 1", "v"));
+        assert!(!str_arg_reads_var("arith", "vv + v1 + _v", "v"));
+        assert!(!str_arg_reads_var("param", "", "v"));
+        assert!(!str_arg_reads_var("param", "v", ""));
+        assert!(!str_arg_reads_var("arith", "1 + 1", "v"));
+    }
+
+    /// One case per func: the ordered walk records a READ for each of these,
+    /// so the store that feeds it is kept as a binding instead of being folded
+    /// into `let _ = …`. A func dropped from the rule names itself here.
+    #[test]
+    fn a_store_read_by_a_call_argument_is_not_dead() {
+        let s = |t: &str| IrExpr::Str(t.to_string(), crate::ir::StrStyle::DoubleQuoted);
+        let cases: Vec<(&str, Vec<IrExpr>)> = vec![
+            ("getVar", vec![s("v")]),
+            ("param", vec![s(""), s("v"), s("0"), s("2")]),
+            ("join", vec![s("v"), s(" ")]),
+            ("arrayIndex", vec![s("v"), s("0")]),
+            ("arrayLen", vec![s("v")]),
+            ("arrayItems", vec![s("v")]),
+            ("arrayKeys", vec![s("v")]),
+            ("listVar", vec![s("v")]),
+            ("split", vec![s("v"), s(" ")]),
+            ("assocGet", vec![s("v"), s("k")]),
+            ("assocSet", vec![s("v"), s("k"), s("1")]),
+            ("capture", vec![s("echo $v")]),
+            ("captureWords", vec![s("$v")]),
+            ("setArray", vec![s("v"), s("0"), s("1")]),
+            ("setArrayAppend", vec![s("v"), s("1")]),
+            ("arrayStore", vec![s("v"), s("0"), s("1")]),
+            ("idxassign", vec![s("v"), s("0"), s("1")]),
+            ("test", vec![s("${v% *} -gt 1")]),
+            ("arith", vec![s("$v + 1")]),
+            ("arith", vec![s("v + 1")]),
+            ("testArith", vec![s("v * 2")]),
+        ];
+        for (func, args) in cases {
+            let mut ev = Vec::new();
+            scan_expr(
+                &IrExpr::Call { func: func.to_string(), args },
+                "v",
+                &mut ev,
+                false,
+            );
+            assert!(
+                ev.iter().any(|is_store| !*is_store),
+                "`{func}` lost the read of `v` — the store feeding it would be dropped as dead"
+            );
+        }
+        // a call that does NOT mention the name must not count a read, or the
+        // walk would keep every store alive forever
+        let mut ev = Vec::new();
+        scan_expr(
+            &IrExpr::Call { func: "echo".to_string(), args: vec![s("w")] },
+            "v",
+            &mut ev,
+            false,
+        );
+        assert!(ev.is_empty(), "an unrelated literal counted as a read of `v`");
+    }
+
+    /// End-to-end for the NAME-argument rule: `${v:0:2}` reaches the renderer
+    /// as `param("", "v", …)` — the name in a Str, not a `Var` — so the store
+    /// that feeds it is only kept because the walk counts that Str as a read.
+    #[test]
+    fn a_param_name_argument_keeps_the_store_it_reads() {
+        let src = "v=$(printf abcdef)\necho \"${v:0:2}\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("let v = "),
+            "the store feeding `${{v:0:2}}` was folded away:\n{out}"
+        );
+        assert!(
+            out.contains(".chars().skip((0) as usize).take((2) as usize)"),
+            "the slice lost its source binding:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("param_name_arg", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "output drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
     /// DoWhile is never produced by the shell parser (no corpus example
     /// lowers to it — it arrives from other frontends), so its
     /// status-bookkeeping gate is pinned here: with no observable `$?`
@@ -25358,6 +26940,34 @@ mod tests {
         // declaration and use renamed consistently
         assert!(out.contains("fn __a("), "helper not shortened:\n{out}");
         assert!(out.contains("__a(&[vec!["), "call site not renamed:\n{out}");
+    }
+
+    /// A matcher passed as an ARGUMENT must survive the `-Oz` rewrite exactly
+    /// as a call does: the pass renames renderer-owned identifiers, so a
+    /// helper whose signature got shortened while its `fn`-pointer argument
+    /// did not would stop compiling. The golfed render must still run and
+    /// answer as bash.
+    #[test]
+    fn golf_shortens_a_matcher_passed_as_an_argument() {
+        let src = "p=/a/b/c\nif [ \"${p##*/}\" = c ]; then echo one; fi\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("__sh_strippre") && out.contains(", __sh_match_simple_ch)"),
+            "setup: the small matcher is not passed as an argument:\n{out}"
+        );
+        let g = super::golf_rust(&out);
+        assert!(
+            !g.contains("__sh_strippre") && !g.contains("__sh_match_simple"),
+            "a long renderer-owned name survived the golf:\n{g}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("golf_strip", &g);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "the golfed strip render drifted from bash:\n{g}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{g}");
     }
 
     #[test]
@@ -26506,6 +28116,48 @@ echo \"n=$# 1=[$1]\"\n";
         let runs = "fn main() {\n    __SH_RC.store(__sh_run(\"'basename\' \'/\'\"), Ordering::Relaxed);\n}\n";
         let out = super::drop_dead_rc_stores(runs.to_string());
         assert!(out.contains("__sh_run("), "{out}");
+    }
+
+    /// The pass's two SOUNDNESS barriers, end to end (both were v170
+    /// exit-status equivalence-reds):
+    ///
+    /// 1. `[ "$i" = "2" ] || continue` — the `continue` arm stores 0 before
+    ///    jumping, and the next store (after `echo`) is the one the exit read
+    ///    reaches. They are separated by the jump and a block edge, so the
+    ///    arm's store is the value the loop leaves on the `continue`
+    ///    iteration; the pass deleted it as "not the last store before the
+    ///    read" and the program exited 1 where bash exits 0.
+    /// 2. A function whose last command is a successful `echo` after a failed
+    ///    capture — the renderer emits the body BELOW `main`, so its tail
+    ///    store looked like it came "after the read"; bash gives the
+    ///    function (and the script) 0.
+    #[test]
+    fn a_continue_and_a_function_tail_keep_bashs_exit_status() {
+        let cont = "for i in 1 2 3; do [ \"$i\" = \"2\" ] || continue; echo \"$i\"; done\n";
+        let rs = render_rs(cont);
+        let store_then_jump = rs.lines().zip(rs.lines().skip(1)).any(|(a, b)| {
+            a.trim() == "__SH_RC.store(0, Ordering::Relaxed);" && b.trim() == "continue;"
+        });
+        assert!(store_then_jump, "the jump's own status store must survive:\n{rs}");
+        let bash = run_bash_full(cont);
+        let rust = compile_and_run_full("continue_status", &rs);
+        assert_eq!(
+            (&bash.0, bash.2),
+            (&rust.0, rust.2),
+            "`|| continue` must leave bash's 0 in the register:\n{rs}"
+        );
+        assert_eq!(rust.2, Some(0));
+
+        let func = "g() { local size=`false`; echo \"size=$size\"; }\ng\n";
+        let rs = render_rs(func);
+        let bash = run_bash_full(func);
+        let rust = compile_and_run_full("function_tail_status", &rs);
+        assert_eq!(
+            (&bash.0, bash.2),
+            (&rust.0, rust.2),
+            "a function's status is its last command's, not the failed capture's:\n{rs}"
+        );
+        assert_eq!(rust.2, Some(0));
     }
 
     /// (b) end to end: `$?` after a failure and after a function `return`
@@ -28357,7 +30009,21 @@ echo \"[${u//#a/Q}]\"\n";
         // executes in its build dir while bash runs in the crate dir, so a
         // relative `a`/`b` is a different file per side (and a parallel test
         // touching `a`/`b` there would race the comparison).
-        let fsdir = std::env::temp_dir().join(format!("sh2_fs_nodes_{}", std::process::id()));
+        // `cargo test --lib` registers this test TWICE (measured: `--exact
+        // …offered_text_nodes_execute_like_bash` reports "running 2 tests"),
+        // so both copies run in PARALLEL inside one process. A
+        // `process::id()`-keyed fixture tree is then ONE tree for two
+        // runners: either copy's `remove_dir_all` deletes the files the other
+        // is comparing, and `-ot`/`-nt` stop seeing an operand that exists
+        // (measured — a `--release` run failed `FsOlderThan` exactly this way,
+        // while the same test passed in isolation). A sequence number gives
+        // every invocation its own tree; the assertions are unchanged.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let fsdir = std::env::temp_dir().join(format!(
+            "sh2_fs_nodes_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_dir_all(&fsdir);
         std::fs::create_dir_all(&fsdir).expect("fs fixture");
         let d = fsdir.display();
@@ -29002,30 +30668,72 @@ echo \"[${u//#a/Q}]\"\n";
     /// same `__SH_RC` store, so a failed `mktemp` still reports 1.
     #[test]
     fn mktemp_emits_one_helper_and_no_inline_loop() {
-        let out = render_rs("a=$(mktemp)\nb=$(mktemp -d)\n");
+        // Every foldable shape routes to the SAME helper: default dir, `-d`
+        // and its long form, an explicit template, `-d` + template, and the
+        // end-of-options marker (`mktemp -- T`, where the word after `--` is
+        // the template even when it looks like a flag).
+        for (src, call) in [
+            ("x=$(mktemp)\n", "__sh_mktemp(false, \"\")"),
+            ("x=$(mktemp -d)\n", "__sh_mktemp(true, \"\")"),
+            ("x=$(mktemp --directory)\n", "__sh_mktemp(true, \"\")"),
+            ("x=$(mktemp /tmp/a.XXXXXX)\n", "__sh_mktemp(false, \"/tmp/a.XXXXXX\")"),
+            ("x=$(mktemp -d /tmp/a.XXXXXX)\n", "__sh_mktemp(true, \"/tmp/a.XXXXXX\")"),
+            ("x=$(mktemp -- /tmp/a.XXXX)\n", "__sh_mktemp(false, \"/tmp/a.XXXX\")"),
+            ("x=$(mktemp -- -d)\n", "__sh_mktemp(false, \"-d\")"),
+        ] {
+            let out = render_rs(src);
+            assert_eq!(
+                out.matches("fn __sh_mktemp(").count(),
+                1,
+                "helper not emitted exactly once for {src:?}:\n{out}"
+            );
+            assert_eq!(
+                out.matches("create_new(true)").count(),
+                1,
+                "the uniqueness loop is spelled inline for {src:?}:\n{out}"
+            );
+            assert!(
+                !out.contains("__sh_mkloop"),
+                "inline loop marker came back for {src:?}:\n{out}"
+            );
+            assert!(out.contains(call), "{src:?} did not route to `{call}`:\n{out}");
+        }
+        // ONE helper per FILE however many call sites
+        let many = render_rs("a=$(mktemp)\nb=$(mktemp -d)\nc=$(mktemp /tmp/z.XXXXXX)\n");
         assert_eq!(
-            out.matches("fn __sh_mktemp(").count(),
+            many.matches("fn __sh_mktemp(").count(),
             1,
-            "helper not emitted exactly once:\n{out}"
+            "helper emitted more than once:\n{many}"
         );
         assert_eq!(
-            out.matches("create_new(true)").count(),
-            1,
-            "the uniqueness loop is spelled inline as well:\n{out}"
+            many.matches("__sh_mktemp(").count(),
+            4,
+            "one definition plus three call sites:\n{many}"
         );
-        assert_eq!(
-            out.matches("__sh_mktemp(").count(),
-            3,
-            "one helper plus two call sites:\n{out}"
+        // and PRUNED from a program that never calls it
+        let plain = render_rs("echo hi\n");
+        assert!(
+            !plain.contains("__sh_mktemp"),
+            "the helper was not pruned from a program that never calls it:\n{plain}"
         );
-        assert!(!out.contains("__sh_mkloop"), "inline loop marker came back:\n{out}");
-        assert!(out.contains("__sh_mktemp(false, \"\")"), "plain call site changed:\n{out}");
-        assert!(out.contains("__sh_mktemp(true, \"\")"), "-d call site changed:\n{out}");
+        // every call site still stores the status bash's `mktemp` sets
         assert_eq!(
-            out.matches("__SH_RC.store(if __sh_ch.is_empty() { 1 } else { 0 }")
+            many.matches("__SH_RC.store(if __sh_ch.is_empty() { 1 } else { 0 }")
                 .count(),
-            2,
-            "the call-site status store is gone:\n{out}"
+            3,
+            "the call-site status store is gone:\n{many}"
+        );
+        // A variant the helper does NOT model is DELEGATED, not dropped:
+        // `mktemp -u` prints a name without creating anything while the helper
+        // always creates, so it must still run the real mktemp(1).
+        let dry = render_rs("x=$(mktemp -u)\n");
+        assert!(
+            !dry.contains("fn __sh_mktemp("),
+            "mktemp -u must not fold into a helper that creates the file:\n{dry}"
+        );
+        assert!(
+            dry.contains("'mktemp' '-u'"),
+            "mktemp -u must still run mktemp(1) rather than vanish:\n{dry}"
         );
     }
 
@@ -29081,12 +30789,43 @@ echo \"[${u//#a/Q}]\"\n";
             "helper not emitted:\n{out}"
         );
         assert!(
-            out.contains("(i..=n).find(|&e| __sh_fnmatch(pat, &s[b[i]..b[e]]))\n"),
+            out.contains("(i..=n).rev().find(|&e| m(pat, &ch[i..e])).filter(|&e| !anchored_e || e == n);"),
             "the probe is no longer a borrowed char-boundary slice:\n{out}"
         );
         assert!(
             !out.contains(".iter().collect::<String>()"),
             "a per-probe String came back:\n{out}"
+        );
+        // The emitted BODY itself: ONE char-boundary table per call, and no
+        // String/Vec<char> anywhere — every probe after it is a borrow of the
+        // original haystack (`&s[b[i]..b[e]]`), and the only allocation left is
+        // the result `out` and the `s.into()` fallback when nothing matched.
+        let start = out.find("fn __sh_replace(").expect("helper body");
+        let rest = &out[start..];
+        let end = rest.find("\n}\n").map(|e| e + 3).unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("let ch: Vec<char> = s.chars().collect();"),
+            "the subject is not collected once:\n{body}"
+        );
+        assert_eq!(
+            body.matches("chars().collect()").count(),
+            1,
+            "the subject must be walked once, not per probe:\n{body}"
+        );
+        assert_eq!(
+            body.matches("Vec<char>").count(),
+            1,
+            "one `Vec<char>` subject, no pattern copy:\n{body}"
+        );
+        assert!(
+            !body.contains("to_string()") && !body.contains("collect::<String>()"),
+            "no per-probe allocation may appear in the body:\n{body}"
+        );
+        assert!(
+            body.lines().count() < 34,
+            "the body must stay shorter than v172's 34 lines, got {}:\n{body}",
+            body.lines().count()
         );
         let (rs_out, rs_rc) = compile_and_run("replace_helper", &out);
         let (sh_out, sh_rc) = run_bash(src);
@@ -29126,6 +30865,20 @@ echo \"${w//[.]/-}\"\n";
             "replace shapes drifted from bash:\n{out2}"
         );
         assert_eq!(rc2, sh2_rc, "status drifted from bash:\n{out2}");
+
+        // A no-match, an anchored MISS, and a two-char wildcard: the scan
+        // leaves the haystack untouched, honours `#`, and probes one
+        // position per step (`${v//??/Q}` is `QQQQY` in bash here).
+        let src3 = "v=\"aXaX bYbY\"\necho \"${v//ZZ/}\"\necho \"${v/#ZZ/--}\"\necho \"${v//??/Q}\"\n";
+        let out3 = render_rs(src3);
+        let (rs3, rc3) = compile_and_run("replace_edge", &out3);
+        let (sh3, sh3_rc) = run_bash(src3);
+        assert_eq!(
+            String::from_utf8_lossy(&rs3),
+            String::from_utf8_lossy(&sh3),
+            "replace edges drifted from bash:\n{out3}"
+        );
+        assert_eq!(rc3, sh3_rc, "status drifted from bash:\n{out3}");
     }
 
     /// The `substr` polyfill is unreachable from the renderer (`${v:off:len}`
@@ -29146,16 +30899,973 @@ echo \"${w//[.]/-}\"\n";
             !body.contains("Vec<char>"),
             "the per-call char snapshot came back:\n{body}"
         );
-        let prog = format!(
-            "{body}\nfn main() {{\n    for (o, l) in [(0i64, 3i64), (2, i64::MAX), (-2, 2), (1, -1), (9, 1)] {{\n        print!(\"[{{}}]\", __sh_substr(\"abcdef\", o, l));\n    }}\n    println!();\n}}\n"
+        // A hugely negative LENGTH is the empty substring, not "the rest" (the
+        // old `len == i64::MIN` arm said the latter) — and `n + len - o` has to
+        // saturate on the way there instead of underflowing.
+        assert!(
+            !body.contains("len == i64::MIN") && body.contains("(n + len).saturating_sub(o)"),
+            "the length clamp regressed:\n{body}"
+        );
+        // Offsets and lengths are CHARACTER indices — `abädef` is 6 chars in 7
+        // bytes — so every split below has to land on a char boundary. bash's
+        // `${s:off:len}` is the reference for the clamped range; a NEGATIVE
+        // offset needs the space (`${s: -2:2}`), or bash reads `:-` as the
+        // default-value operator instead of an offset.
+        let cases: [(&str, i64, i64); 14] = [
+            ("abcdef", 0, 3),
+            ("abcdef", 2, i64::MAX),
+            ("abcdef", -2, 2),
+            ("abcdef", -6, 2),
+            ("abcdef", 1, -1),
+            ("abcdef", 0, 0),
+            ("abcdef", 9, 1),
+            ("abcdef", i64::MAX, 2),
+            ("abädef", 0, 3),
+            ("abädef", 2, 2),
+            ("abädef", -2, 2),
+            ("abädef", 1, -1),
+            ("abädef", -1, -1),
+            ("abädef", -6, 6),
+        ];
+        let lit = |v: i64| match v {
+            i64::MIN => "i64::MIN".to_string(),
+            i64::MAX => "i64::MAX".to_string(),
+            _ => format!("{v}i64"),
+        };
+        let mut prog = format!("{body}\nfn main() {{\n");
+        let mut script = String::new();
+        for (s, o, l) in cases {
+            prog.push_str(&format!(
+                "    print!(\"{{}}\\u{{1}}\", __sh_substr({s:?}, {}, {}));\n",
+                lit(o),
+                lit(l)
+            ));
+            // the space keeps a negative offset an offset, not `:-`
+            let pad = if o < 0 { " " } else { "" };
+            script.push_str(&format!("s={s:?}; printf '%s\\x01' \"${{s:{pad}{o}:{l}}}\"\n"));
+        }
+        // bash refuses these expansions outright ("substring expression < 0")
+        // or reads an offset below -n as empty, so the helper's own documented
+        // clamp is pinned here instead: negative offset -> 0, huge negative
+        // length -> empty, exactly like any other negative.
+        prog.push_str(
+            "    print!(\"|\");\n    print!(\"[{}][{}][{}]\", __sh_substr(\"abcdef\", -9, 2), __sh_substr(\"abädef\", i64::MIN, 2), __sh_substr(\"abädef\", 0, i64::MIN));\n}\n",
         );
         let (out, _rc) = compile_and_run("substr_helper", &prog);
-        // bash: ${s:0:3}=abc  ${s:2}=cdef  ${s: -2:2}=ef  ${s:1:-1}=bcde  ${s:9:1}=
+        let text = String::from_utf8_lossy(&out).to_string();
+        let (quoted, extremes) = text.split_once('|').expect("no separator in substring output");
+        let (sh_out, sh_err, sh_rc) = run_bash_full(&script);
         assert_eq!(
-            String::from_utf8_lossy(&out),
-            "[abc][cdef][ef][bcde][]\n",
-            "substring results drifted from bash:\n{prog}"
+            sh_rc,
+            Some(0),
+            "bash rejected a clamped case: {}\n{script}",
+            String::from_utf8_lossy(&sh_err)
         );
+        let bash = String::from_utf8_lossy(&sh_out);
+        assert_eq!(
+            quoted,
+            &*bash,
+            "substring results drifted from bash:\n{script}\nrust:\n{prog}"
+        );
+        assert_eq!(
+            extremes, "[ab][ab][]",
+            "the i64/out-of-range clamps drifted (bash's own answer there is empty/refusal):\n{prog}"
+        );
+    }
+
+    /// The verdict IS the safety argument for the small matcher, so it is
+    /// pinned both ways: literals/`*`/`?` are admitted, every other pattern
+    /// construct keeps the full engine.
+    #[test]
+    fn simple_glob_pattern_admits_only_stars_questions_and_literals() {
+        for p in [
+            "", "abc", "*", "?", "**", "*.txt", "i*86", "5.4.*", "?*", "*--view*", "a/b*c",
+            "x y", "file.tar.gz",
+        ] {
+            assert!(simple_glob_pattern(p), "{p:?} is in the small matcher's class");
+        }
+        for p in [
+            "[a-z]*", "[0-9]", "*[0-9]*", "-[CDFISUWXx]", "!(*.min).js", "@(a|b)", "?(a)",
+            "+(a)", "a\\*", "a[b]", "a{b,c}", "*$\\{*\\}*", "a!b", "*'\\n'*", "a(ä)",
+        ] {
+            assert!(!simple_glob_pattern(p), "{p:?} must keep the extglob engine");
+        }
+    }
+
+    /// The small matcher must be EXACT for its class — not merely "usually
+    /// right". Compile both bodies (the exact emitted text) and compare them
+    /// on every pattern × subject pair, including the backtracking corners the
+    /// iterative rewrite could get wrong and a pattern with a NUL (bash
+    /// truncates the pattern there; both helpers must).
+    #[test]
+    fn the_small_matcher_agrees_with_the_engine_on_its_class() {
+        let pats = [
+            "", "abc", "*", "**", "?", "??", "*.txt", "i*86", "5.4.*", "?*", "*a*b*", "a*a*a",
+            "*ab*ab", "a?c", "*b", "b*", "x*y*z", "a*b*c*", "*a*a*a*a*b", "a\0b",
+            // a subject that IS a star: the pattern star must never be read as
+            // text (`*?` against `*` is the witness for the star-first arm)
+            "*?", "**?", "*",
+        ];
+        let subjects = [
+            "", "a", "b", "abc", "aaa", "ababc", "file.txt", "x.txt", "i386", "5.4.0", "5.4.",
+            "xaayb", "aXc", "\u{00e4}", "aaab", "aaaaaaaaaaaa", "a\0b", "dir/file", "*", "?",
+        ];
+        let mut prog = String::new();
+        prog.push_str(helper_source("match_simple"));
+        prog.push('\n');
+        prog.push_str(helper_source("fnmatch"));
+        prog.push_str(&format!(
+            "\nfn main() {{\n    let (pats, subs) = ({pats:?}, {subjects:?});\n    let mut n = 0;\n    for p in pats {{\n        for s in subs {{\n            if __sh_match_simple(p, s) != __sh_fnmatch(p, s) {{\n                println!(\"MISMATCH {{p:?}} {{s:?}}\");\n                n += 1;\n            }}\n        }}\n    }}\n    println!(\"{{}}/{{}}\", n, pats.len() * subs.len());\n}}\n"
+        ));
+        let (out, rc) = compile_and_run("match_simple_agrees", &prog);
+        assert_eq!(rc, Some(0), "the comparison program failed:\n{prog}");
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(
+            text.trim().lines().last().unwrap_or(""),
+            "0/460",
+            "the small matcher disagrees with the engine:\n{text}"
+        );
+    }
+
+    /// The slice entries are the SAME walk as their string twin, one
+    /// `Vec<char>` subject lighter: the pattern stays the shell's `&str` and
+    /// the subject is collected ONCE per call, so the probe loop allocates
+    /// nothing (v190). A strip/substitute site passes exactly this pair,
+    /// which must answer as the engine does on the class it claims.
+    #[test]
+    fn the_slice_entries_agree_with_the_engine_on_their_class() {
+        let cases: [(&&str, &[&str]); 3] = [
+            (&"match_simple_ch", &["", "abc", "*", "?*", "*a*b*", "*ab*ab", "a\0b", "*.txt"]),
+            (&"match_class_ch", &["[a-z]*", "*[0-9]*", "[!a-z]*", "[abc]", "*[!abc][abc]", "x[ab]y[0-9]", "[^0-9]*"]),
+            (&"match_esc_ch", &["a\\*", "\\*", "*\\?*", "\\\\", "[a-z]\\.", "-\\-", "*\\]*"]),
+        ];
+        let subjects = [
+            "", "a", "abc", "aaa", "ababc", "file.txt", "x.txt", "i386", "5.4.0", "a\0b", "a*", "\\", "$(", "]", "-",
+        ];
+        for (helper, pats) in cases {
+            let pats: Vec<&str> = pats.to_vec();
+            let mut prog = String::new();
+            prog.push_str(helper_source(helper));
+            prog.push('\n');
+            prog.push_str(helper_source("fnmatch"));
+            prog.push_str(&format!(
+                "\nfn main() {{\n    let (pats, subs) = ({pats:?}, {subjects:?});\n    let mut n = 0;\n    for p in pats {{\n        for s in subs {{\n            if __sh_{helper}(p, &s.chars().collect::<Vec<char>>()) != __sh_fnmatch(p, s) {{\n                println!(\"MISMATCH {{p:?}} {{s:?}}\");\n                n += 1;\n            }}\n        }}\n    }}\n    println!(\"{{}}/{{}}\", n, pats.len() * subs.len());\n}}\n"
+            ));
+            let (out, rc) = compile_and_run("slice_agrees", &prog);
+            assert_eq!(rc, Some(0), "the {helper} comparison program failed:\n{prog}");
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!(
+                text.trim().lines().last().unwrap_or(""),
+                &format!("0/{}", pats.len() * subjects.len()),
+                "the {helper} slice entry disagrees with the engine:\n{text}"
+            );
+        }
+    }
+
+    /// A deterministic PRNG for the generated corpus: the same patterns on every
+    /// run and machine, so an agreement pin is a NUMBER and not a sample. A
+    /// 64-bit LCG is all this needs — indices, nothing statistical — and it is
+    /// local to the tests on purpose: the backend gains no dependency and no
+    /// emitted program links a test helper.
+    struct Gen(u64);
+
+    impl Gen {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // the HIGH bits: an LCG's low bits are the weak ones
+            ((self.0 >> 33) % n as u64) as usize
+        }
+        fn pick(&mut self, xs: &[char]) -> char {
+            xs[self.below(xs.len())]
+        }
+    }
+
+    /// The alphabet `is_pattern_literal` admits — the Simple tier's chars. Four
+    /// marks that are literals and nothing else (`%`, `+`, `,`, `=`) were
+    /// dropped: one literal exercises the branch as well as five, and the pool
+    /// keeps the ones with a second meaning somewhere (`-` a range edge, `^` a
+    /// negation, `@` an extglob leader, `[`/`]` a list, `$` and a space the
+    /// shell's).
+    const GEN_LIT: &[char] = &[
+        'a', 'b', 'c', 'x', '0', '9', '-', '.', '/', '_', ':', '@', '~', '^', '$', ' ',
+    ];
+    /// Where a generated range starts: a digit runs to `9`, a letter to `z`.
+    /// `A-z` is the one spelling whose meaning depends on bash's collation,
+    /// which is why the selection test drops it (the walkers compare code
+    /// points).
+    const GEN_RANGE_LO: &[char] = &['a', 'b', 'x', '0', 'A'];
+    /// The alternatives a generated extglob group is built from: letters and
+    /// digits ONLY, so the engine (which matches the alternative) and the widest
+    /// walker (which matches the literal `@`/`+`/`!`) MUST disagree on a
+    /// generated group — that disagreement is the witness the out-of-class half
+    /// asserts, and a group whose alternatives the walker happened to accept on
+    /// every probe would assert nothing.
+    const GEN_ALT: &[char] = &['a', 'b', 'x', '0', '9', 'z'];
+    /// What a generated `\c` escapes: metacharacters AND ordinary chars, since
+    /// `\c` is the literal `c` either way.
+    const GEN_ESC: &[char] = &['*', '?', '[', ']', '\\', '-', 'a', '$', '(', ')', '{', '}', '.'];
+
+    /// The subject pool every comparison runs over: one of each generated char,
+    /// the metacharacters, multi-char words, a space, a multi-byte char and the
+    /// two spellings an extglob group is made of.
+    const GEN_SUBS: &[&str] = &[
+        "", "a", "b", "c", "x", "0", "5", "9", "A", "z", "-", ".", "/", "_", ":", "@", "%", "+", "~", "^",
+        "$", " ", ",", "=", "*", "?", "[", "]", "\\", "(", ")", "{", "}", "abc", "a-b", "x.txt", "5.4.0",
+        "a b", "é", "@(a|b)", "a(b",
+    ];
+
+    fn gen_simple(g: &mut Gen) -> String {
+        (0..g.below(7))
+            .map(|_| match g.below(6) {
+                0 => '*',
+                1 => '?',
+                _ => g.pick(GEN_LIT),
+            })
+            .collect()
+    }
+
+    /// One well-formed list in the MATCHER's own grammar: `]` may be the first
+    /// element, `a-z` is a range, a `-` at either edge is a literal, a leading
+    /// `!`/`^` negates. No nested `[` — that is a POSIX class, which must stay
+    /// Complex.
+    fn gen_list(g: &mut Gen) -> String {
+        let mut s = String::from("[");
+        match g.below(4) {
+            0 => s.push('!'),
+            1 => s.push('^'),
+            _ => {}
+        }
+        for k in 0..1 + g.below(3) {
+            match g.below(4) {
+                0 if k == 0 => s.push(']'),
+                1 => {
+                    let lo = g.pick(GEN_RANGE_LO);
+                    s.push(lo);
+                    s.push('-');
+                    s.push(if lo.is_ascii_digit() { '9' } else { 'z' });
+                }
+                2 => s.push('-'),
+                _ => s.push(g.pick(GEN_LIT)),
+            }
+        }
+        s.push(']');
+        s
+    }
+
+    /// A pattern with AT LEAST one list — otherwise it is not the Bracket tier.
+    /// The invariant is stated once, up front, rather than chased with a
+    /// "did I add one yet" flag plus a fallback that appends a second list when
+    /// the loop happened not to.
+    fn gen_bracket(g: &mut Gen) -> String {
+        let mut s = gen_list(g);
+        for _ in 0..g.below(3) {
+            match g.below(4) {
+                0 => s.push('*'),
+                1 => s.push('?'),
+                2 => s.push_str(&gen_list(g)),
+                _ => s.push(g.pick(GEN_LIT)),
+            }
+        }
+        s
+    }
+
+    /// A pattern with exactly one `\c`, at a position drawn up front so it can
+    /// sit before, between or after the other pieces (`\.` and `[a-z]\.` are
+    /// different walks) — again one invariant, no flag and no fallback.
+    fn gen_escape(g: &mut Gen) -> String {
+        let n = 1 + g.below(4);
+        let esc_at = g.below(n);
+        let mut s = String::new();
+        for k in 0..n {
+            if k == esc_at {
+                s.push('\\');
+                s.push(g.pick(GEN_ESC));
+                continue;
+            }
+            match g.below(4) {
+                0 => s.push('*'),
+                1 => s.push('?'),
+                2 => s.push_str(&gen_list(g)),
+                _ => s.push(g.pick(GEN_LIT)),
+            }
+        }
+        s
+    }
+
+    /// The three tiers: what a pattern of this tier may be generated from, the
+    /// class it must land in, and the emitted walker that class ships. One
+    /// table, so the corpus, the verdict it is asserted into and the walker name
+    /// cannot drift apart.
+    const GEN_TIERS: [(&str, fn(&mut Gen) -> String, &str, PatternClass); 3] = [
+        ("simple", gen_simple, "__sh_match_simple", PatternClass::Simple),
+        ("bracket", gen_bracket, "__sh_match_class", PatternClass::Bracket),
+        ("escape", gen_escape, "__sh_match_esc", PatternClass::Escape),
+    ];
+
+    /// `pattern_class` is the safety boundary for three emitted walkers, so
+    /// "twenty hand-picked patterns per tier" is not evidence that a tier is
+    /// EXACT for its class. Both halves are GENERATED and both are pinned.
+    ///
+    /// IN class: the pattern must land in the tier it was generated for, and
+    /// both compiled entries of that tier — the `&str` walker and its `&[char]`
+    /// core — must answer exactly as `__sh_fnmatch` over the subject pool. A
+    /// tier widened one arm too far fails HERE, with the pattern and subject
+    /// named.
+    ///
+    /// OUT of class: a construct no small walker reproduces exactly (a POSIX
+    /// class, an extglob group, an unterminated list, a brace, a bare group
+    /// char) must answer `Complex`; for the two families the widest walker
+    /// genuinely gets WRONG the run must also show at least one engine/walker
+    /// disagreement, so the verdict is evidence rather than caution. A brace, a
+    /// bare `(` and an unterminated list stay `Complex` even though the widest
+    /// walker happens to agree with the engine on them, so those assert the
+    /// classification only.
+    #[test]
+    fn generated_patterns_are_classified_into_exact_tiers() {
+        // ---- IN class: every tier's walkers against the engine ---------------
+        let mut g = Gen(0x5EED_1234_ABCD_0001);
+        let mut corpus: Vec<(&str, &str, Vec<String>)> = Vec::new();
+        for (tier, gen, walker, class) in GEN_TIERS {
+            let pats: Vec<String> = (0..40).map(|_| gen(&mut g)).collect();
+            for p in &pats {
+                assert_eq!(pattern_class(p), class, "{tier}: {p:?} left its tier");
+            }
+            corpus.push((tier, walker, pats));
+        }
+        let mut prog = String::new();
+        for (_, walker, _) in &corpus {
+            let key = walker.trim_start_matches("__sh_");
+            for h in [key.to_string(), format!("{key}_ch")] {
+                prog.push_str(helper_source(&h));
+                prog.push('\n');
+            }
+        }
+        prog.push_str(helper_source("fnmatch"));
+        prog.push_str(&format!(
+            "\nfn main() {{\n    let subs: &[&str] = &{GEN_SUBS:?};\n"
+        ));
+        for (tier, walker, pats) in &corpus {
+            prog.push_str(&format!(
+                "    let {tier}: &[&str] = &{pats:?};\n    let mut n = 0;\n    for p in {tier} {{ for s in subs {{\n        let ch: Vec<char> = s.chars().collect();\n        if {walker}(p, s) != __sh_fnmatch(p, s) {{ println!(\"{tier} entry {{p:?}} {{s:?}}\"); n += 1; }}\n        if {walker}_ch(p, &ch) != __sh_fnmatch(p, s) {{ println!(\"{tier} slice {{p:?}} {{s:?}}\"); n += 1; }}\n    }} }}\n    println!(\"{tier} {{}}/{{}}\", n, 2 * {tier}.len() * subs.len());\n"
+            ));
+        }
+        prog.push_str("}\n");
+        let (out, rc) = compile_and_run("generated_tiers", &prog);
+        assert_eq!(rc, Some(0), "the generated comparison program failed:\n{prog}");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        for (tier, _, pats) in &corpus {
+            let want = format!("{tier} 0/{}", 2 * pats.len() * GEN_SUBS.len());
+            assert!(
+                text.lines().any(|l| l == want),
+                "the {tier} tier disagrees with the engine (want `{want}`):\n{text}"
+            );
+        }
+
+        // ---- OUT of class: the verdict must be load-bearing -------------------
+        let mut g = Gen(0xC0FF_EE11_2233_4455);
+        let mut must_differ: Vec<String> = Vec::new();
+        let mut complex_only: Vec<String> = Vec::new();
+        for _ in 0..12 {
+            let name = ["alpha", "digit", "space", "alnum", "upper", "xdigit", "blank"][g.below(7)];
+            let p = format!("*[[:{name}:]]*");
+            assert_eq!(pattern_class(&p), PatternClass::Complex, "{p:?} is a POSIX class");
+            must_differ.push(p);
+        }
+        // `@(…)` and `!(…)` are the two extglob leaders the ENGINE actually
+        // reaches: its `*`/`?` arms shadow `*(`/`?(`, and its `+` arm recurses on
+        // the group itself, so a bare `+(…)` matches nothing. Those two provably
+        // differ from the walker on the pool; the shadowed and self-recursive
+        // spellings stay Complex, so they are classification-only.
+        for _ in 0..6 {
+            for lead in ['@', '!'] {
+                let (a, b) = (g.pick(GEN_ALT), g.pick(GEN_ALT));
+                let p = format!("{lead}({a}|{b})");
+                assert_eq!(pattern_class(&p), PatternClass::Complex, "{p:?} is an extglob group");
+                must_differ.push(p);
+            }
+        }
+        for _ in 0..3 {
+            for lead in ['+', '?', '*'] {
+                let (a, b) = (g.pick(GEN_ALT), g.pick(GEN_ALT));
+                let p = format!("{lead}({a}|{b})");
+                assert_eq!(pattern_class(&p), PatternClass::Complex, "{p:?} is an extglob group");
+                complex_only.push(p);
+            }
+        }
+        for _ in 0..6 {
+            let mut p = format!("[{}", g.pick(GEN_LIT));
+            assert_eq!(pattern_class(&p), PatternClass::Complex, "{p:?} is an unterminated list");
+            complex_only.push(p.clone());
+            p.push('x');
+            assert_eq!(pattern_class(&p), PatternClass::Complex, "{p:?} is an unterminated list");
+            complex_only.push(p);
+        }
+        for p in ["a{b,c}", "a(b", "[[:alpha:]][[:digit:]]"] {
+            assert_eq!(pattern_class(p), PatternClass::Complex, "{p:?} is outside every tier");
+            complex_only.push(p.to_string());
+        }
+        let probes: Vec<&String> = must_differ.iter().chain(complex_only.iter()).collect();
+        let mut prog = String::new();
+        prog.push_str(helper_source("match_esc_ch"));
+        prog.push('\n');
+        prog.push_str(helper_source("fnmatch"));
+        prog.push_str(&format!(
+            "\nfn main() {{\n    let subs: &[&str] = &{GEN_SUBS:?};\n    let pats: &[&str] = &{probes:?};\n    for (i, p) in pats.iter().enumerate() {{\n        let mut d = 0;\n        for s in subs {{\n            let ch: Vec<char> = s.chars().collect();\n            if __sh_match_esc_ch(p, &ch) != __sh_fnmatch(p, s) {{ d += 1; }}\n        }}\n        println!(\"{{i}} {{d}}\");\n    }}\n}}\n"
+        ));
+        let (out, rc) = compile_and_run("out_of_class", &prog);
+        assert_eq!(rc, Some(0), "the out-of-class comparison program failed:\n{prog}");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        for (i, p) in must_differ.iter().enumerate() {
+            let d: usize = text
+                .lines()
+                .nth(i)
+                .and_then(|l| l.split(' ').nth(1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            assert!(
+                d > 0,
+                "{p:?} is classified Complex, but the widest small walker agrees with the engine on every probe — \
+                 if a walker now handles this construct, the verdict must say so:\n{text}"
+            );
+        }
+    }
+
+    /// A generated pattern the SELECTION test can hand to bash and to the case
+    /// renderer unchanged: no `$`, space, brace, quote or group bracket (the
+    /// shell would expand or swallow it), no leading `~` (tilde expansion), no
+    /// `A-z` (a range whose meaning depends on the locale's collation, which the
+    /// walkers do not model), and at least one metacharacter — a literal-only
+    /// pattern is compared with `==` and never reaches a matcher. Allow-list
+    /// rather than deny-list: the generators emit exactly these characters.
+    fn selection_safe(p: &str) -> bool {
+        if p.is_empty() || p == "*" || p.starts_with('~') || p.contains("A-z") {
+            return false;
+        }
+        p.chars().any(|c| matches!(c, '*' | '?' | '[' | '\\'))
+            && p.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '*' | '?' | '[' | ']' | '!' | '^' | '\\' | '-' | '.' | '_' | '/' | ':' | '@' | '~')
+            })
+    }
+
+    /// The subjects the selection script loops over: the generated pool, minus
+    /// the multi-byte entry — bash's collation is the oracle there and it does
+    /// not follow code points. Every subject is single-quoted in the script, so
+    /// nothing else needs filtering.
+    fn selection_subs() -> Vec<&'static str> {
+        GEN_SUBS.iter().copied().filter(|s| s.is_ascii()).collect()
+    }
+
+    /// bash's `${v/pat/repl}` gives up on a NEGATED class whose member list
+    /// starts with a literal `]`: with `v=ab`, both `[!]]b` and `[^]x]b` match
+    /// in a `case` arm and strip the whole prefix, yet the substitution returns
+    /// `ab` untouched (measured against bash 5.x). The renderer parses the
+    /// pattern once for every site, so it agrees with bash's `case` there — and
+    /// that column keeps its oracle; only the substitution column goes
+    /// uncompared for these patterns, which still exercise the render site.
+    fn sub_oracle(p: &str) -> bool {
+        // ... and a `/` cannot be spelled in the pattern at all: the shell takes
+        // the FIRST `/` after the variable as its pattern/replacement
+        // separator, so `${v/*?/0/X}` means pattern `*?` and replacement `0/X`
+        // (measured). The `case` and strip columns still cover these patterns.
+        !p.contains("[^]") && !p.contains("[!]") && !p.contains('/')
+    }
+
+    /// One output line of the selection script, split into its three columns.
+    fn columns(line: &str) -> (&str, &str, &str) {
+        let mut it = line.splitn(3, '|');
+        (
+            it.next().unwrap_or(""),
+            it.next().unwrap_or(""),
+            it.next().unwrap_or(""),
+        )
+    }
+
+    /// One selection script: every pattern gets its own `case` arm and its own
+    /// prefix strip and substitution, over the whole subject pool, so the run
+    /// exercises the walker through BOTH renderer paths (the `case` dispatcher
+    /// and the `${v#pat}` / `${v/pat/rep}` helpers) at once.
+    fn selection_script(pats: &[String], subs: &[&str]) -> String {
+        let mut src = String::new();
+        for p in pats {
+            src.push_str("for v in");
+            for s in subs {
+                src.push_str(&format!(" '{s}'"));
+            }
+            src.push_str(&format!(
+                "; do\n  case \"$v\" in\n    {p}) echo \"1|${{v#{p}}}|${{v/{p}/X}}\" ;;\n    *) echo \"0|${{v#{p}}}|${{v/{p}/X}}\" ;;\n  esac\ndone\n"
+            ));
+        }
+        src
+    }
+
+    /// The walkers are only a win if the RENDERER picks them: `pattern_class`
+    /// decides the tier, `glob_engine`/`param_matcher` turn it into an emitted
+    /// name, and the tier routing can still move a call. This renders every
+    /// generated in-class pattern through a `case` arm AND a strip/substitute
+    /// site, asserts the program ships THAT tier's walker and no engine, and
+    /// then compares the program's answers with bash's on the whole subject pool
+    /// — matching, prefix stripping and substitution together, pinned to the C
+    /// locale so a bracket range means the same thing on both sides.
+    #[test]
+    fn the_renderer_selects_the_tier_its_pattern_generated_for() {
+        let mut g = Gen(0x7A11_5E1E_C7ED_0003);
+        let subs = selection_subs();
+        for (tier, gen, walker, class) in GEN_TIERS {
+            let mut picked: Vec<String> = Vec::new();
+            while picked.len() < 12 {
+                let p = gen(&mut g);
+                if selection_safe(&p) && !picked.contains(&p) {
+                    picked.push(p);
+                }
+            }
+            for p in &picked {
+                assert_eq!(pattern_class(p), class, "{tier}: {p:?} left its tier");
+            }
+            let src = selection_script(&picked, &subs);
+            let out = render_rs(&src);
+            let walked = format!("fn {walker}");
+            if !out.contains(&walked) || out.contains("fn __sh_fnmatch(") {
+                // name the culprit instead of blaming the batch
+                let mut engine: Vec<String> = Vec::new();
+                for p in &picked {
+                    let one = render_rs(&selection_script(&[p.clone()], &subs));
+                    if !one.contains(&walked) || one.contains("fn __sh_fnmatch(") {
+                        engine.push(p.clone());
+                    }
+                }
+                panic!(
+                    "{tier}: the renderer did not ship `{walked}` for {engine:?} (asked: {picked:?})\n--- source ---\n{src}\n--- emitted ---\n{out}"
+                );
+            }
+            for (_, _, other, _) in GEN_TIERS {
+                assert!(
+                    other == walker || !out.contains(&format!("fn {other}")),
+                    "{tier}: a second small walker ({other}) came along:\n{out}"
+                );
+            }
+            let (rs_out, rs_rc) = compile_and_run(&format!("select_{tier}"), &out);
+            let (sh_out, sh_err, sh_rc) = run_bash_full_env(&src, &[("LC_ALL", "C")], &[]);
+            assert_eq!(
+                rs_rc, sh_rc,
+                "{tier}: exit status differs from bash (rs={rs_rc:?} sh={sh_rc:?} {sh_err:?}):\n{src}"
+            );
+            let rs_text = String::from_utf8_lossy(&rs_out).into_owned();
+            let sh_text = String::from_utf8_lossy(&sh_out).into_owned();
+            let (rs_lines, sh_lines): (Vec<&str>, Vec<&str>) =
+                (rs_text.lines().collect(), sh_text.lines().collect());
+            let want_lines = picked.len() * subs.len();
+            assert_eq!(
+                (rs_lines.len(), sh_lines.len()),
+                (want_lines, want_lines),
+                "{tier}: expected one output line per (pattern, subject):\n--- emitted ---\n{out}"
+            );
+            let (mut matched, mut stripped, mut subs_ok) = (0, 0, 0);
+            for (n, (r, s)) in rs_lines.iter().zip(sh_lines.iter()).enumerate() {
+                let (pat, subj) = (&picked[n / subs.len()], subs[n % subs.len()]);
+                let (rc, rs, rr) = columns(r);
+                let (sc, ss, sr) = columns(s);
+                assert_eq!(rc, sc, "{tier}: `case` disagrees with bash on {pat:?} / {subj:?}");
+                matched += 1;
+                assert_eq!(rs, ss, "{tier}: `#` strip disagrees with bash on {pat:?} / {subj:?}");
+                stripped += 1;
+                if sub_oracle(pat) {
+                    assert_eq!(rr, sr, "{tier}: `/pat/repl` disagrees with bash on {pat:?} / {subj:?}");
+                    subs_ok += 1;
+                }
+            }
+            println!(
+                "{tier}: case {matched}, strip {stripped}, substitute {subs_ok} ({} pairs carried no oracle)",
+                matched - subs_ok
+            );
+        }
+    }
+
+    /// The three-tier verdict, pinned in every direction: bracket lists are
+    /// `Bracket` (their own matcher), literals/`*`/`?` stay `Simple`, and every
+    /// construct the bracket matcher cannot reproduce exactly (an escape, a
+    /// POSIX class, an extglob group, a brace, an unterminated list) is
+    /// `Complex`, so widening a tier later is a deliberate edit.
+    #[test]
+    fn pattern_class_separates_brackets_from_simple_and_complex() {
+        for p in [
+            "[a-z]*", "*[0-9]*", "-[CDFISUWXx]", "[!a-z]*", "[^0-9]*", "[abc]", "[]-a]",
+            "[a-]", "[-a]*", "x[ab]y[0-9]", "*[!abc][abc]", "[]a]*",
+        ] {
+            assert_eq!(pattern_class(p), PatternClass::Bracket, "{p:?} is a bracket list");
+            assert!(!simple_glob_pattern(p), "{p:?} is not the cheapest class");
+        }
+        for p in ["", "abc", "*", "?", "**", "*.txt", "i*86", "5.4.*", "?*", "*a*b*", "x y"] {
+            assert_eq!(pattern_class(p), PatternClass::Simple, "{p:?} is in the simple class");
+        }
+        // `\c` is the literal `c`: the escape tier, which is `Bracket` plus
+        // that one element kind — so a pattern carrying BOTH is `Escape`.
+        for p in [
+            "*\\$\\(*\\)*", "*\\$\\{[^}]*\\}*", "a\\*", "\\*", "\\?", "\\[", "*\\]*",
+            "\\\\", "a\\", "[a]\\", "[a-z]\\.", "-\\-", "\\a\\b", "x\\ty", "*[0-9]\\**",
+        ] {
+            assert_eq!(pattern_class(p), PatternClass::Escape, "{p:?} is an escaped literal");
+            assert!(!simple_glob_pattern(p), "{p:?} is not the cheapest class");
+        }
+        for p in [
+            "[[:alpha:]]*", "@(a|b)", "?(a)", "+(a)", "!(*.min).js", "[a", "[]",
+            "a{b,c}", "a!b", "*'\\n'*", "a(\u{00e4})", "\\[[:alpha:]]",
+        ] {
+            assert_eq!(pattern_class(p), PatternClass::Complex, "{p:?} must keep the extglob engine");
+        }
+    }
+
+    /// The escape matcher must be EXACT for its class: both bodies are compiled
+    /// from their emitted text and compared on every pattern x subject pair —
+    /// escapes of metacharacters and of ordinary characters, `\\` as an escaped
+    /// backslash, a pattern ENDING in a lone `\` (which can match nothing), an
+    /// escape beside a bracket list and inside a range, a NUL-truncated pattern
+    /// and a multi-byte subject.
+    #[test]
+    fn the_escape_matcher_agrees_with_the_engine_on_its_class() {
+        let pats = [
+            "a\\*", "*\\*", "\\*", "\\?", "*\\?*", "\\[", "*\\]*", "\\\\", "a\\",
+            "[a-z]\\.", "*\\$\\(*\\)*", "*\\$\\{[^}]*\\}*", "-\\-", "[!a-z]\\!",
+            "\\a\\b", "x\\ty", "*[0-9]\\**", "$\\(", "a\\$\\{b\\}", "\\[a-z\\]",
+        ];
+        let subjects = [
+            "", "a", "b", "A", "0", "9", "z", "]", "-", "*", "\\", "a*", "$(", "${x}",
+            "abc", "x.txt", "dir/file", "\u{00e4}",
+        ];
+        for p in pats {
+            assert_eq!(pattern_class(p), PatternClass::Escape, "{p:?} left the escape class");
+        }
+        let mut prog = String::new();
+        prog.push_str(helper_source("match_esc"));
+        prog.push('\n');
+        prog.push_str(helper_source("fnmatch"));
+        prog.push_str(&format!(
+            "\nfn main() {{\n    let (pats, subs) = ({pats:?}, {subjects:?});\n    let mut n = 0;\n    for p in pats {{\n        for s in subs {{\n            if __sh_match_esc(p, s) != __sh_fnmatch(p, s) {{\n                println!(\"MISMATCH {{p:?}} {{s:?}}\");\n                n += 1;\n            }}\n        }}\n    }}\n    println!(\"{{}}/{{}}\", n, pats.len() * subs.len());\n}}\n"
+        ));
+        let (out, rc) = compile_and_run("match_esc_agrees", &prog);
+        assert_eq!(rc, Some(0), "the comparison program failed:\n{prog}");
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(
+            text.trim().lines().last().unwrap_or(""),
+            "0/360",
+            "the escape matcher disagrees with the engine:\n{text}"
+        );
+    }
+
+    /// End to end: bash's own spelling of "contains `$(`" etc. must ship the
+    /// escape matcher (not the 136-line engine) and answer exactly as bash —
+    /// including a pattern that mixes an escape with a bracket list.
+    #[test]
+    fn rendered_escape_patterns_match_bash() {
+        let src = "for line in 'has $(sub) here' '${param} line' 'plain line' 'arith $((1+2))' 'a*star'; do\n\
+                   case \"$line\" in\n\
+                     *\\$\\(*\\)*) echo \"cmdsub: $line\";;\n\
+                     *\\$\\{[^}]*\\}*) echo \"param: $line\";;\n\
+                     *\\$\\(\\(*\\)\\)*) echo \"arith: $line\";;\n\
+                     *\\**\\**\\*) echo \"literal star: $line\";;\n\
+                   esac\n\
+                   done\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_match_esc("),
+            "the escape matcher was not emitted:\n{out}"
+        );
+        assert!(
+            !out.contains("fn __sh_fnmatch("),
+            "the 136-line engine came along for escapes:\n{out}"
+        );
+        assert!(
+            !out.contains("__sh_match_class") && !out.contains("__sh_match_simple"),
+            "a second matcher shipped beside the escape one:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("escape_patterns", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "escape matching drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// The nesting rule, one tier further up: a render that needs an ESCAPE
+    /// pattern somewhere ships `__sh_match_esc` for every tier — its `[a-z]*`
+    /// and `*`-only sites are routed to it and both narrower bodies are pruned,
+    /// so the corpus never carries two matchers in one program.
+    #[test]
+    fn an_escape_render_ships_one_matcher_for_every_tier() {
+        // a raw string: the shell needs real backslashes, and stacking escape
+        // layers on them is how a test ends up asserting the wrong pattern
+        let src = r#"for f in a.txt 5.txt dir/file 'has $(x)'; do
+  case $f in
+    *a*b) echo "simple $f";;
+    [a-z]*) echo "bracket $f";;
+    *\$\(*\)*) echo "escaped $f";;
+  esac
+done
+"#;
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_match_esc("),
+            "the escape matcher is missing:\n{out}"
+        );
+        for narrower in ["fn __sh_match_class(", "fn __sh_match_simple(", "fn __sh_fnmatch("] {
+            assert!(
+                !out.contains(narrower),
+                "a second matcher ({narrower}) shipped:\n{out}"
+            );
+        }
+        assert_eq!(
+            out.matches("fn __sh_match_esc(").count(),
+            1,
+            "the routing duplicated the escape matcher:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("all_tiers_one_matcher", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "the routed matcher drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// The bracket matcher must be EXACT for its class, not merely usual: both
+    /// bodies are compiled from their emitted text and compared on every
+    /// pattern x subject pair — ranges, negation by `!` and by `^`, a `]` as
+    /// the first set char, a `-` at an edge, two-element walks, `*` crossing
+    /// `/`, a multi-byte subject and a NUL inside the pattern.
+    #[test]
+    fn the_bracket_matcher_agrees_with_the_engine_on_its_class() {
+        let pats = [
+            "[a-z]*", "*[0-9]*", "-[CDFISUWXx]", "[!a-z]*", "[^0-9]*", "[abc]", "[a-c]*[0-9]",
+            "[]-a]", "[-a]*", "[a-]*", "[0-9][0-9]", "*[!abc][abc]", "[_]*", "?[a-z]",
+            "[a-z]?[a-z]", "*[0-9]", "[A-Z0-9_]*", "x[!x]y", "[a-c][a-c]*", "[]a]*",
+        ];
+        let subjects = [
+            "", "a", "b", "A", "0", "9", "z", "]", "-", "abc", "a1", "9a", "x.txt",
+            "dir/file", "-C", "C-", "\u{00e4}", "aaaaaaaaaaaa",
+        ];
+        for p in pats {
+            assert_eq!(pattern_class(p), PatternClass::Bracket, "{p:?} left the bracket class");
+        }
+        let mut prog = String::new();
+        prog.push_str(helper_source("match_class"));
+        prog.push('\n');
+        prog.push_str(helper_source("fnmatch"));
+        prog.push_str(&format!(
+            "\nfn main() {{\n    let (pats, subs) = ({pats:?}, {subjects:?});\n    let mut n = 0;\n    for p in pats {{\n        for s in subs {{\n            if __sh_match_class(p, s) != __sh_fnmatch(p, s) {{\n                println!(\"MISMATCH {{p:?}} {{s:?}}\");\n                n += 1;\n            }}\n        }}\n    }}\n    println!(\"{{}}/{{}}\", n, pats.len() * subs.len());\n}}\n"
+        ));
+        let (out, rc) = compile_and_run("match_class_agrees", &prog);
+        assert_eq!(rc, Some(0), "the comparison program failed:\n{prog}");
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(
+            text.trim().lines().last().unwrap_or(""),
+            "0/360",
+            "the bracket matcher disagrees with the engine:\n{text}"
+        );
+    }
+
+    /// End to end: a bracket-list `case` must ship the bracket matcher (not the
+    /// 136-line engine) and answer exactly as bash, including a range, a
+    /// negated set and a `*` that crosses `/`.
+    #[test]
+    fn rendered_bracket_patterns_match_bash() {
+        let src = "for f in a.txt 5.txt abc 42 x1y xy dir/file 7; do\n  case $f in\n    [a-z]*) echo \"alpha $f\";;\n    *[0-9]*) echo \"digit $f\";;\n    *[!0-9]*) echo \"rest $f\";;\n  esac\ndone\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_match_class("),
+            "the bracket matcher was not emitted:\n{out}"
+        );
+        assert!(
+            !out.contains("fn __sh_fnmatch("),
+            "the 136-line engine came along for bracket lists:\n{out}"
+        );
+        assert!(
+            !out.contains("__sh_match_simple"),
+            "the narrow matcher shipped beside the bracket one:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("bracket_patterns", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "bracket matching drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// A render that needs BOTH small classes ships ONE matcher: the bracket
+    /// matcher is exact for the simple class (it is the same walk with sets
+    /// added), so the simple sites are routed to it and the 14-line body is
+    /// pruned. Nothing grows, and no render carries two matchers or an engine
+    /// it has no pattern for.
+    #[test]
+    fn a_render_with_both_small_classes_ships_one_matcher() {
+        let src = "for f in axby x1 zz; do\n  case $f in\n    *a*b) echo \"simple $f\";;\n    *[0-9]) echo \"bracket $f\";;\n  esac\ndone\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_match_class("),
+            "the bracket matcher is missing:\n{out}"
+        );
+        assert!(
+            !out.contains("fn __sh_match_simple("),
+            "both small matchers shipped:\n{out}"
+        );
+        assert!(
+            !out.contains("fn __sh_fnmatch("),
+            "an engine came along with no complex pattern:\n{out}"
+        );
+        assert_eq!(
+            out.matches("fn __sh_match_class(").count(),
+            1,
+            "the routing duplicated the bracket matcher:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("both_small_patterns", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "the routed matcher drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// End to end, both pattern classes through the CASE renderer (the site
+    /// with the most static patterns), against bash: the small matcher's class
+    /// must answer exactly as bash does, including a `*` that crosses `/` and
+    /// a `?` on a multi-byte character.
+    #[test]
+    fn rendered_simple_patterns_match_bash() {
+        let src = "for f in a.txt b.txt .txt dir/file ab abc xy; do\n  case $f in\n    *.txt) echo \"star-dot $f\";;\n    dir*file) echo \"star-slash $f\";;\n    ?) echo \"one $f\";;\n    ??) echo \"two $f\";;\n    a*) echo \"a-star $f\";;\n  esac\ndone\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_match_simple("),
+            "the small matcher was not emitted:\n{out}"
+        );
+        assert!(
+            !out.contains("fn __sh_fnmatch("),
+            "the 136-line engine came along for simple patterns:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("simple_patterns", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "case matching drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// A pattern OUTSIDE the class keeps the full engine (a bracket list is
+    /// not something the small matcher may claim), and a program that needs
+    /// BOTH classes ships exactly ONE engine: the simple site is routed to the
+    /// extglob matcher and the small body is pruned, so no render grows.
+    #[test]
+    fn a_complex_pattern_keeps_the_engine_and_routes_the_simple_sites() {
+        // a POSIX class is outside BOTH small classes (a bracket list with a
+        // nested `[`), so this is the tier that must keep the engine
+        let complex = "u=$(uname -r)\ncase $u in [[:digit:]]*) echo yes;; *) echo no;; esac\n";
+        let out = render_rs(complex);
+        assert!(out.contains("fn __sh_fnmatch("), "engine missing:\n{out}");
+        assert!(
+            !out.contains("__sh_match_simple"),
+            "the small matcher was emitted with no site that may use it:\n{out}"
+        );
+
+        let mixed = "u=$(uname -r)\nif [[ \"$u\" == 5.4.* ]]; then echo simple; fi\ncase $u in [[:digit:]]*) echo complex;; esac\n";
+        let out = render_rs(mixed);
+        assert!(out.contains("fn __sh_fnmatch("), "engine missing:\n{out}");
+        assert!(
+            !out.contains("__sh_match_simple"),
+            "both engines shipped in one render:\n{out}"
+        );
+        assert_eq!(
+            out.matches("fn __sh_fnmatch(").count(),
+            1,
+            "the engine was duplicated by the routing:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("mixed_patterns", &out);
+        let (sh_out, sh_rc) = run_bash(mixed);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "mixed patterns drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// The dead-`.to_string()` fold is narrow ON PURPOSE: it may only drop a
+    /// call whose removal cannot change a type. The keep-list is the
+    /// 146-of-260-renders breakage `fold_lit_to_string_in_fmt_args` documents
+    /// (bindings, `vec!` elements, `RefCell<String>` stores), plus the two
+    /// traps this pass can walk into: a chained call on the result, and one of
+    /// these shapes sitting inside a literal as TEXT.
+    #[test]
+    fn only_type_preserving_string_literal_allocs_are_folded() {
+        let cases = [
+            ("let a = x == \"\".to_string();", "let a = x == \"\";"),
+            ("if y != \"abc\".to_string() {", "if y != \"abc\" {"),
+            ("if (z == \"a b\".to_string()) && q {", "if (z == \"a b\") && q {"),
+            ("let b = (\"HI\".to_string()).to_lowercase();", "let b = (\"HI\").to_lowercase();"),
+            ("let c = \"HI\".to_string().to_uppercase();", "let c = \"HI\".to_uppercase();"),
+            ("let e = f(x == \"a\".to_string(), y);", "let e = f(x == \"a\", y);"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(
+                fold_dead_string_alloc(input.to_string()),
+                want,
+                "fold of {input:?}"
+            );
+        }
+        for keep in [
+            "let a = \"lit\".to_string();",
+            "let v = vec![\"a\".to_string(), \"b\".to_string()];",
+            "*v.borrow_mut() = \"x\".to_string();",
+            "let n = x == \"a\".to_string().len();",
+            "let g = f(\"lit\".to_string()).to_lowercase();",
+            "__sh_spawn(\"echo \\\"x == \\\"\\\".to_string()\\\"\", None);",
+        ] {
+            assert_eq!(
+                fold_dead_string_alloc(keep.to_string()),
+                keep,
+                "must be kept: {keep:?}"
+            );
+        }
+    }
+
+    /// End to end for the fold: the `[[ $v = "" ]]` shape must render without
+    /// an owned copy of the empty literal, and must still answer like bash —
+    /// an unset variable and an empty one are both "empty" there.
+    #[test]
+    fn an_empty_string_comparison_renders_without_an_alloc() {
+        let src = "unset never_set\n\
+if [ \"$never_set\" = \"\" ]; then echo empty; else echo set; fi\n\
+never_set2=\n\
+if [ \"$never_set2\" != \"\" ]; then echo nonempty; else echo blank; fi\n\
+v=abc\n\
+if [ \"$v\" != \"\" ]; then echo nonempty; fi\n";
+        let out = render_rs(src);
+        assert!(
+            !out.contains("\"\".to_string()"),
+            "the dead alloc came back:\n{out}"
+        );
+        assert!(
+            out.contains("== \"\"") && out.contains("!= \"\""),
+            "no folded comparison:\n{out}"
+        );
+        let (rs_out, rs_err, rs_rc) = compile_and_run_full("empty_cmp", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "empty comparison drifted from bash:\n{out}\nstderr:\n{}",
+            String::from_utf8_lossy(&rs_err)
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
     }
 
     // ── helper batteries: every polyfill this round touched is COMPILED and
@@ -29181,8 +31891,26 @@ echo \"${w//[.]/-}\"\n";
     #[test]
     fn q_helper_quotes_so_bash_round_trips_every_string() {
         let samples = [
-            "", "plain", "a b", "it's", "'quoted'", "a'b\"c", "x$y`z\\", "line\nbreak",
+            "", "plain", "a b", "it's", "'quoted'", "'''", "a'b\"c", "x$y`z\\", "line\nbreak",
             "*"];
+        // The emitted helper is ONE expression — a single-quoted shell word is
+        // `'` + s with each `'` written `'\''` + `'`, which is exactly
+        // `str::replace` — so the body is asserted here rather than the old
+        // push loop being trusted to have gone.
+        let out = render_rs("x=\"a b!\"\nls \"$x\" 2>/dev/null\n");
+        assert!(out.contains("fn __sh_q("), "helper not emitted:\n{out}");
+        let start = out.find("fn __sh_q(").expect("q helper");
+        let line_end = out[start..].find('\n').map(|e| start + e).unwrap_or(out.len());
+        let body = &out[start..line_end];
+        assert_eq!(
+            body,
+            r#"fn __sh_q(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }"#,
+            "the helper must be the one-expression replace form:\n{body}"
+        );
+        assert!(
+            !body.contains("push") && !body.contains("for ") && !body.contains("chars()"),
+            "a manual quote loop came back:\n{body}"
+        );
         let mut prog = String::from(helper_source("q"));
         prog.push_str("\nfn main() {\n");
         for s in samples {
@@ -29221,9 +31949,12 @@ echo \"${w//[.]/-}\"\n";
         );
     }
 
-    /// The non-negative arm of `__sh_pow` is `wrapping_pow` behind a clamp;
-    /// bash's `$(( a ** b ))` is the reference for every pair here (0**0 = 1,
-    /// 7**1 = 7, and the wrap at the top of the exponent range).
+    /// The non-negative arm of `__sh_pow` is `wrapping_pow` and bash's
+    /// `$(( a ** b ))` is the reference for every pair: bash evaluates intmax
+    /// with two's-complement wraparound, which is exactly `wrapping_pow` — the
+    /// identities (`0 ** 0 = 1`, `x ** 0 = 1`, `1 ** huge = 1`), negative
+    /// bases at odd and even exponents, and the wrap at the top of the range
+    /// (`2 ** 63`, `2 ** 64`, `3 ** 40`) where a plain `pow` would panic.
     #[test]
     fn pow_helper_matches_bash_on_the_non_negative_arm() {
         let mut prog = String::from(
@@ -29231,24 +31962,95 @@ echo \"${w//[.]/-}\"\n";
 static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n\
 static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n",
         );
-        prog.push_str(helper_source("pow"));
+        let body = helper_source("pow");
+        // the exponent core is the std routine and the negative-exponent arm
+        // is still explicit — no hand-rolled multiply loop, dead or alive
+        assert!(
+            body.contains("a.wrapping_pow(b.clamp(0, u32::MAX as i64) as u32)"),
+            "the exponent core stopped being wrapping_pow:\n{body}"
+        );
+        assert!(
+            body.contains("if b < 0 { eprintln!(") && body.contains("std::process::exit(1);"),
+            "the negative-exponent error arm dropped out of the helper:\n{body}"
+        );
+        assert!(
+            !body.contains("for ") && !body.contains("while ") && !body.contains("wrapping_mul"),
+            "an ad-hoc multiply loop came back:\n{body}"
+        );
+        prog.push_str(&body);
+        let cases: [(i64, i64); 16] = [
+            (2, 0),
+            (0, 0),
+            (5, 0),
+            (1, 999_999),
+            (2, 10),
+            (3, 5),
+            (7, 1),
+            (10, 18),
+            (2, 63),
+            (2, 64),
+            (3, 40),
+            (-2, 3),
+            (-2, 4),
+            (-3, 3),
+            (-3, 4),
+            (-1, 999_999_999_999),
+        ];
+        prog.push_str("\nfn main() {\n");
+        for (a, b) in cases {
+            prog.push_str(&format!(
+                "    print!(\"{{}}\\u{{1}}\", __sh_pow({a}i64, {b}i64));\n"
+            ));
+        }
+        // Beyond u32::MAX the exponent SATURATES at u32::MAX — the boundary of
+        // the `wrapping_pow` API. bash does not saturate: it keeps computing
+        // `3 ** 2^32` and `3 ** (2^32 + 1)` and answers two different values.
+        // That is a deliberate divergence, so bash's answers are carried here
+        // rather than the clamp being called bash-exact.
         prog.push_str(
-            "\nfn main() {\n    for (a, b) in [(2i64, 0i64), (2, 10), (3, 5), (0, 0), (7, 1), (10, 18)] {\n        print!(\"{}\\u{1}\", __sh_pow(a, b));\n    }\n}\n",
+            "    print!(\"|{}:{}:{}\", __sh_pow(3, u32::MAX as i64), __sh_pow(3, 4294967296i64), __sh_pow(3, 4294967297i64));\n}\n",
         );
         let (rs_out, rs_err, rs_rc) = compile_and_run_full("pow_helper", &prog);
         let mut expected = String::new();
-        for (a, b) in [(2, 0), (2, 10), (3, 5), (0, 0), (7, 1), (10, 18)] {
-            let (o, _r) = run_bash(&format!("echo $(({a} ** {b}))"));
+        for (a, b) in cases {
+            // parenthesised base: bash binds `**` tighter than unary minus, so
+            // `-2 ** 2` is `-(2 ** 2)` — the helper takes the base it is given
+            let (o, _r) = run_bash(&format!("echo $((({a}) ** {b}))"));
             expected.push_str(String::from_utf8_lossy(&o).trim_end());
             expected.push('\u{1}');
         }
+        let text = String::from_utf8_lossy(&rs_out).to_string();
+        let (compared, wide) = text.split_once('|').expect("no separator in pow output");
         assert_eq!(
-            String::from_utf8_lossy(&rs_out),
-            expected,
+            compared, expected,
             "pow drifted from bash (rust stderr: {}):\n{prog}",
             String::from_utf8_lossy(&rs_err)
         );
         assert_eq!(rs_rc, Some(0));
+        let nums: Vec<i64> = wide
+            .split(':')
+            .map(|n| n.parse().expect("wide pow value"))
+            .collect();
+        assert_eq!(nums.len(), 3, "wide-case shape:\n{text}");
+        let (sat, over, over1) = (nums[0], nums[1], nums[2]);
+        let (bsat, bover) = (
+            String::from_utf8_lossy(&run_bash("echo $((3 ** 4294967295))").0)
+                .trim()
+                .to_string(),
+            String::from_utf8_lossy(&run_bash("echo $((3 ** 4294967296))").0)
+                .trim()
+                .to_string(),
+        );
+        // the clamp itself is bash-exact right up to u32::MAX
+        assert_eq!(sat.to_string(), bsat, "3 ** u32::MAX drifted from bash");
+        // and above it every exponent answers as u32::MAX — bash keeps going
+        assert_eq!(over, sat, "the exponent clamp stopped saturating:\n{wide}");
+        assert_eq!(over1, sat, "the exponent clamp stopped saturating:\n{wide}");
+        assert_ne!(
+            bover,
+            bsat,
+            "if bash agreed past u32::MAX the clamp could be called exact:\n{text}"
+        );
     }
 
     /// The folded `mktemp` is the single implementation: no `__sh_mkloop`
@@ -29267,7 +32069,14 @@ rmdir \"$d\"\n\
 tm=$(mktemp /tmp/sh2tstpl.XXXXXX) || exit 10\n\
 [ -f \"$tm\" ] && echo tmpl-ok\n\
 case \"$tm\" in /tmp/sh2tstpl.*) echo tmplprefix-ok;; *) echo tmplprefix-bad;; esac\n\
-rm -f \"$tm\"\n";
+rm -f \"$tm\"\n\
+t2=$(mktemp -- /tmp/sh2tstpl2.XXXXXX) || exit 11\n\
+[ -f \"$t2\" ] && echo dashdash-ok\n\
+case \"$t2\" in /tmp/sh2tstpl2.*) echo dashdashprefix-ok;; *) echo dashdashprefix-bad;; esac\n\
+rm -f \"$t2\"\n\
+d2=$(mktemp -d /tmp/sh2tdir2.XXXXXX) || exit 12\n\
+[ -d \"$d2\" ] && echo dirtmpl-ok\n\
+rmdir \"$d2\"\n";
         let out = render_rs(src);
         // The call-site spelling and the single-creator rule are pinned by
         // `mktemp_emits_one_helper_and_no_inline_loop`; this test is the RUN:
@@ -29288,7 +32097,7 @@ rm -f \"$tm\"\n";
         assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
         assert_eq!(
             rs_s,
-            "file-ok\nprefix-ok\ndir-ok\ntmpl-ok\ntmplprefix-ok\n",
+            "file-ok\nprefix-ok\ndir-ok\ntmpl-ok\ntmplprefix-ok\ndashdash-ok\ndashdashprefix-ok\ndirtmpl-ok\n",
             "a shape did not hold:\n{out}"
         );
     }
@@ -29323,6 +32132,168 @@ rm -f \"$tm\"\n";
         );
     }
 
+    /// ONE child runner, not one copy of the plumbing per entry point.
+    /// `__sh_spawn` (a `bash -c` shell-out), `__sh_spawn_argv` (a direct
+    /// exec) and `__sh_cap_bytes` (a capture) each carried the same
+    /// stdin-slot/want-out/piped-read/sink sequence, so a program reaching
+    /// two of them emitted the whole block twice (26 corpus renders carried
+    /// both spawn variants at 36 lines each). They are thin wrappers over
+    /// `__sh_exec_child` now, so the slot drain and the `__SH_STDIN_PATH`
+    /// read appear exactly once per program.
+    #[test]
+    fn the_child_runner_is_shared_by_every_spawn_entry_point() {
+        // `ls` spawns an argv child; `eval` a `bash -c` child.
+        let src = "ls /nonexistent_sh2\neval \"echo hi\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_spawn(") && out.contains("fn __sh_spawn_argv("),
+            "both spawn entry points should be emitted here:\n{out}"
+        );
+        assert_eq!(
+            out.matches("fn __sh_exec_child(").count(),
+            1,
+            "the child runner was emitted more than once:\n{out}"
+        );
+        assert_eq!(
+            out.matches("__SH_STDIN_PATH.lock()").count(),
+            1,
+            "the stdin-slot plumbing was duplicated:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("shared_runner", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "output drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// A literal never needs a `String` of its own just to be borrowed. Two
+    /// emitters wrote one anyway: the `=~` arm builds `&{lhs}` / `&{rhs}` (so
+    /// `[[ "file.txt" =~ ^[0-9]+$ ]]` allocated twice per evaluation) and a
+    /// heredoc's `Some(… .as_bytes())` input did the same. `strip_str_lit_refs`
+    /// could not reach them where it ran, because its byte scan is desynced by
+    /// a `&"` sitting inside a comment or a literal that the later prunes
+    /// delete; it is re-run on the final text now. Ownership still wins where
+    /// it is real — a user function's parameter IS a `String` — and that is
+    /// pinned too, so the strip cannot eat a load-bearing call.
+    #[test]
+    fn literal_arguments_do_not_build_a_string_they_only_borrow() {
+        // `=~`: both operands are literals here. (Text only: this
+        // render needs the `regex` crate, which bare rustc does not have.)
+        let rx = render_rs("[[ \"file.txt\" =~ ^[0-9]+$ ]] && echo yes\n");
+        assert!(
+            rx.contains("__sh_regex(\"file.txt\", \"^[0-9]+$\", \"\")"),
+            "the regex site rebuilt a String for a literal:\n{rx}"
+        );
+        assert!(
+            !rx.contains("&\"file.txt\"") && !rx.contains("\"^[0-9]+$\".to_string()"),
+            "a literal operand kept its borrow/`to_string`:\n{rx}"
+        );
+        assert!(
+            !rx.contains("\"\".to_string()"),
+            "the empty flags argument kept its `to_string`:\n{rx}"
+        );
+        // a heredoc whose bytes feed a child's stdin (`__sh_spawn(…, Some(…))`)
+        let hp = render_rs("sort <<EOF | head -1\nb\na\nEOF\n");
+        assert!(
+            hp.contains("Some(\"b\\na\\n\".as_bytes())"),
+            "the heredoc input rebuilt a String just to borrow its bytes:\n{hp}"
+        );
+        assert!(
+            !hp.contains(".to_string().as_bytes()"),
+            "the `.to_string().as_bytes()` chain survived:\n{hp}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("lit_heredoc", &hp);
+        let (sh_out, sh_rc) = run_bash("sort <<EOF | head -1\nb\na\nEOF\n");
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "the heredoc bytes drifted from bash:\n{hp}"
+        );
+        assert_eq!(String::from_utf8_lossy(&rs_out), "a\n");
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{hp}");
+        // ownership that is REAL stays: a shell function's parameter is String
+        let fnr = render_rs("f() { echo \"$1\"; }\nf hello\n");
+        assert!(
+            fnr.contains("f(\"hello\".to_string())"),
+            "a String parameter lost its owned literal:\n{fnr}"
+        );
+    }
+
+    /// The four item-6 helpers without the imperative noise, asserted on the
+    /// EMITTED text: no `match … { Ok(x) => x, … }`, no `is_some()` followed by
+    /// `unwrap()`, the argv as one `args([…])` instead of `arg().arg()`, and
+    /// the child's status as a single `map_or` rather than
+    /// `map(…).unwrap_or(…)` — the shapes a later edit would most likely
+    /// reintroduce. The status half is pinned by RUNNING a failing capture:
+    /// `$(sh -c 'exit 7')` must leave 7 in `$?`, which is bash's own answer.
+    #[test]
+    fn spawn_helpers_keep_the_idiomatic_shapes_and_report_bash_status() {
+        let bodies = [
+            ("spawn", helper_source("spawn")),
+            ("capture_rc", helper_source("capture_rc")),
+            ("puts", helper_source("puts")),
+            ("out_bytes", helper_source("outbytes")),
+        ];
+        for (name, body) in &bodies {
+            assert!(
+                !body.contains("match ") && !body.contains("is_some()"),
+                "{name} went back to match/is_some()+unwrap:\n{body}"
+            );
+            assert!(
+                !body.contains(r#".arg("-c").arg("#),
+                "{name} spells the argv as arg().arg() again:\n{body}"
+            );
+        }
+        for name in ["spawn", "capture_rc"] {
+            let body = helper_source(name);
+            assert!(
+                body.contains(r#".args(["-c", cmd])"#),
+                "{name} lost the single args([…]) call:\n{body}"
+            );
+        }
+        let capture = helper_source("capture_rc");
+        assert!(
+            capture.contains("ch.wait().map_or(1, |s| s.code().unwrap_or(1))")
+                && !capture.contains(")).unwrap_or(1)"),
+            "capture_rc's status went back to map(…).unwrap_or(…):\n{capture}"
+        );
+        let child = helper_source("exec_child");
+        assert!(
+            child.contains("ch.wait().map_or(1, |s| s.code().unwrap_or(1))")
+                && !child.contains(")).unwrap_or(1)"),
+            "the child runner's status went back to map(…).unwrap_or(…):\n{child}"
+        );
+        // the two shapes that were already fine stay fine
+        assert!(helper_source("puts").contains("__sh_sink(s.as_bytes());"));
+        assert!(helper_source("outbytes").contains("write_all(&buf)"));
+        // behaviour: the capture's status is what bash leaves in `$?`
+        // a DYNAMIC shell string (a redirect keeps it out of the argv folds)
+        // so this is `__sh_capture_rc`, the helper whose status spelling moved
+        let src = "out=$(nosuchcmd_x 2>/dev/null)\n\
+echo \"s=$? out=[$out]\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_capture_rc("),
+            "the capture did not route through the registry helper:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("capture_status", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "the captured status drifted from bash:\n{out}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            "s=127 out=[]\n",
+            "a missing command must leave bash's 127 in $?:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
     /// `__sh_spawn` has two stdout modes: captured (a `$()`/redirect sink is
     /// active) and inherited (nothing is being collected). Both run here; the
     /// captured one also carries a failing status, because the exit code is
@@ -29350,6 +32321,117 @@ echo rc=$?\n";
             String::from_utf8_lossy(&rs_out),
             String::from_utf8_lossy(&sh_out),
             "spawn stdout modes drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// A glob-tagged word in ARGV position must expand before the child runs:
+    /// `ls *.log` used to hand the child `\x01SH2GLOB\x01*.log` as literal
+    /// text (the corpus rows that printed `ls: cannot access ...`), and —
+    /// because the store line WAS the command — the statement right before a
+    /// print used to be collapsed away entirely. Both halves are pinned here
+    /// on the shape bash sees: the marker is gone, the glob goes through
+    /// `__sh_glob`, the command AND the print survive, and the run matches
+    /// bash in a private dir.
+    #[test]
+    fn argv_glob_word_expands_and_survives_a_following_print() {
+        let src = "d=$(mktemp -d)\n\
+cd \"$d\"\n\
+touch a.log b.log\n\
+ls *.log\n\
+echo end\n\
+cd /\n\
+rm -rf \"$d\"\n";
+        let out = render_rs(src);
+        assert!(
+            !out.contains("SH2GLOB"),
+            "the glob marker reached the render as text:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_glob(\"*.log\")"),
+            "the argv glob word did not go through __sh_glob:\n{out}"
+        );
+        assert!(
+            out.contains("__SH_RC.store(__sh_run_argv(") && out.contains("print!(\"end\\n\")"),
+            "the `ls` command or the `echo` after it was dropped:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("argv_glob", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "argv glob output drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// THE DROPPED-STATEMENT CLASS, pinned without a glob in sight. The
+    /// argv-spawn lines are `__SH_RC.store(__sh_run_argv(…), …)`: the store's
+    /// VALUE is the command, so a dead-store collapse that looks only at the
+    /// line's shape DELETES the command. `ls a.txt` followed by any
+    /// status-storing statement (here a constant `echo`) lost its `ls` that
+    /// way — `--target sh` printed both statements, `--target rs` printed
+    /// only the `echo`. Both statements must be in the render and the run
+    /// must match bash (a bare `ls` before a print, in a private dir).
+    #[test]
+    fn bare_command_before_a_print_keeps_both_statements() {
+        let src = "d=$(mktemp -d)\n\
+cd \"$d\"\n\
+touch a.txt\n\
+ls a.txt\n\
+\necho done\n\
+cd /\n\
+rm -rf \"$d\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("__SH_RC.store(__sh_run_argv(&[\"ls\", \"a.txt\"])"),
+            "the bare command was collapsed away:\n{out}"
+        );
+        assert!(
+            out.contains("print!(\"done\\n\")"),
+            "the print after the command is missing:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("bare_before_print", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "a command before a print drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// `grep -r … --include="*.txt"` is the same dropped-statement class in
+    /// the corpus (`017_grep_context`): its argv line printed nothing at all,
+    /// which reads like a flag-parsing gap and was a deleted statement. The
+    /// invocation must reach the child (bytes intact, marker stripped from
+    /// the quoted `--include=*.txt` word) and print what bash prints.
+    #[test]
+    fn recursive_grep_with_a_quoted_include_emits_its_command() {
+        let src = "d=$(mktemp -d)\n\
+mkdir -p \"$d/sub\"\n\
+printf 'pattern here\\n' > \"$d/sub/a.txt\"\n\
+printf 'pattern here\\n' > \"$d/sub/b.log\"\n\
+cd \"$d\"\n\
+grep -r \"pattern\" . --include=\"*.txt\"\n\
+\necho done\n\
+cd /\n\
+rm -rf \"$d\"\n";
+        let out = render_rs(src);
+        assert!(
+            !out.contains("SH2GLOB") && out.contains("--include=*.txt"),
+            "the recursive grep word list is not in the render:\n{out}"
+        );
+        assert!(
+            out.contains("__SH_RC.store(__sh_run_argv("),
+            "the grep command was collapsed away:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("grep_include", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "recursive grep drifted from bash:\n{out}"
         );
         assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
     }
@@ -29521,6 +32603,71 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         let out = render_rs("x=$(echo hello world | wc -w)\necho \"$x\"\n");
         assert!(!out.contains("__sh_spawn("), "still shells out:\n{out}");
         assert!(out.contains(".split_whitespace().count() as i64"), "no count:\n{out}");
+    }
+
+    /// The engine is emitted from PIECES: `FnmatchNeed::ALL` is the body the
+    /// budget records, and each arm can be dropped on its own.
+    #[test]
+    fn the_engine_emits_only_the_arms_its_patterns_can_reach() {
+        // the pieces ARE the shipped body, byte for byte
+        assert_eq!(fnmatch_body(FnmatchNeed::ALL), helper_source("fnmatch"));
+        let bare = fnmatch_body(FnmatchNeed::default());
+        assert!(bare.starts_with("fn __sh_fnmatch(pat: &str, s: &str) -> bool {"), "{bare}");
+        for gone in ["fn class_pred(", "let mut alts: Vec<Vec<char>>", "if matched != neg", "'\\' => p.len() > 1"] {
+            assert!(!bare.contains(gone), "`{gone}` in a `*`/`?`-only engine:\n{bare}");
+        }
+        let bracket = fnmatch_body(FnmatchNeed { bracket: true, ..Default::default() });
+        assert!(bracket.contains("if matched != neg"), "{bracket}");
+        assert!(!bracket.contains("fn class_pred("), "POSIX table without a POSIX class:\n{bracket}");
+        let posix = fnmatch_body(FnmatchNeed { bracket: true, posix: true, ..Default::default() });
+        assert!(posix.contains("fn class_pred("), "no POSIX table:\n{posix}");
+        let ext = fnmatch_body(FnmatchNeed { extglob: true, ..Default::default() });
+        assert!(ext.contains("let mut alts: Vec<Vec<char>>"), "{ext}");
+        assert!(!ext.contains("if matched != neg") && !ext.contains("fn class_pred("), "{ext}");
+        // the verdict reads a pattern the way the ENGINE matches it
+        let need = FnmatchNeed::of_pattern;
+        assert_eq!(need("*.txt"), FnmatchNeed::default());
+        assert_eq!(need("!(*.min).js"), FnmatchNeed { extglob: true, ..Default::default() });
+        // a leading `*`/`?` never reaches the extglob arm (the star/qmark arms
+        // are matched first), so `*(a|b)` is the star arm and needs nothing
+        assert_eq!(need("*(a|b)"), FnmatchNeed::default());
+        assert_eq!(need("[a-z]*"), FnmatchNeed { bracket: true, ..Default::default() });
+        assert_eq!(need("[[:digit:]]"), FnmatchNeed { bracket: true, posix: true, ..Default::default() });
+        // an unterminated list still ENTERS the bracket arm
+        assert_eq!(need("a[b"), FnmatchNeed { bracket: true, ..Default::default() });
+        assert_eq!(need("*'\\'*"), FnmatchNeed { escape: true, ..Default::default() });
+        assert_eq!(need("@(a|b)[0-9]"), FnmatchNeed { bracket: true, extglob: true, ..Default::default() });
+    }
+
+    /// …and the verdict reaches the emitted program: a static pattern sizes the
+    /// engine, one the renderer cannot read keeps every arm.
+    #[test]
+    fn a_static_pattern_sizes_the_engine_and_a_dynamic_one_keeps_it_all() {
+        let ext = render_rs("case $f in\n  !(*.min).js) echo keep ;;\n  *) echo skip ;;\nesac\n");
+        assert!(ext.contains("fn __sh_fnmatch("), "engine missing:\n{ext}");
+        assert!(ext.contains("let mut alts: Vec<Vec<char>>"), "extglob arm missing:\n{ext}");
+        assert!(!ext.contains("fn class_pred("), "POSIX table in an extglob-only program:\n{ext}");
+        assert!(!ext.contains("if matched != neg"), "bracket arm in an extglob-only program:\n{ext}");
+        let posix = render_rs("case $v in\n  *[[:digit:]]*) echo num ;;\nesac\n");
+        assert!(posix.contains("fn class_pred("), "POSIX table missing:\n{posix}");
+        assert!(!posix.contains("let mut alts: Vec<Vec<char>>"), "extglob arm in a POSIX-only program:\n{posix}");
+        // a runtime pattern: every arm stays
+        let dynp = render_rs("p='a*'\ncase abc in\n  $p) echo hit ;;\nesac\n");
+        assert!(dynp.contains("fn class_pred("), "a `$pat` must keep every arm:\n{dynp}");
+        assert!(dynp.contains("let mut alts: Vec<Vec<char>>"), "a `$pat` must keep every arm:\n{dynp}");
+    }
+
+    /// The tier routing moves a NARROWER pattern's call into the engine, so
+    /// the arms are the UNION over every static pattern — not just the ones
+    /// whose class chose the engine.
+    #[test]
+    fn a_routed_narrow_pattern_keeps_its_arm_in_the_engine() {
+        let out = render_rs("case abc in\n  *[0-9]*) echo d ;;\nesac\n[[ foo == @(a|b) ]] && echo e\n");
+        assert_eq!(out.matches("fn __sh_fnmatch(").count(), 1, "one engine per render:\n{out}");
+        assert!(!out.contains("fn __sh_match_class("), "the bracket site should route into the engine:\n{out}");
+        assert!(out.contains("if matched != neg"), "the routed bracket pattern's arm is missing:\n{out}");
+        assert!(out.contains("let mut alts: Vec<Vec<char>>"), "the extglob arm is missing:\n{out}");
+        assert!(!out.contains("fn class_pred("), "neither pattern has a POSIX class:\n{out}");
     }
 
     /// `xargs` on one static word is a trim.
@@ -29731,15 +32878,99 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         assert!(!suf.contains("__sh_stripsuf("), "helper emitted:\n{suf}");
     }
 
-    /// A metachar-bearing literal still needs the matcher (a glob is not a
-    /// prefix compare).
+    /// A metachar-bearing literal still needs a matcher (a glob is not a
+    /// prefix compare) — but a STATIC one names its own class's matcher, so a
+    /// program whose only pattern use is this strip ships the small walker and
+    /// never the 136-line engine. (Inside `echo` the strip folds to a
+    /// `rfind`/`find` slice instead, so the site is pinned in `test`/`[[ ]]`
+    /// context, where it really does reach the helper.)
     #[test]
-    fn glob_strip_pattern_keeps_the_matcher() {
-        let out = render_rs("p=\"$1\"\necho \"${p##*/}\"\n");
+    fn glob_strip_pattern_keeps_the_matcher_but_takes_the_small_one() {
+        let out = render_rs("p=/a/b/c\nif [ \"${p##*/}\" = c ]; then echo one; fi\n");
         assert!(
-            !out.contains("__sh_strippre(") || out.contains("__sh_fnmatch("),
-            "a glob strip must not fold to strip_prefix:\n{out}"
+            out.contains("__sh_strippre(&p, \"*/\", true, __sh_match_simple_ch)"),
+            "a glob strip must not fold to strip_prefix, and must pass its matcher:\n{out}"
         );
+        assert!(
+            !out.contains("fn __sh_fnmatch("),
+            "the 136-line engine came along for a `*` pattern:\n{out}"
+        );
+    }
+
+    /// The strip/substitute helpers take their MATCHER as an argument, chosen
+    /// per site from the pattern's class: a static `*`-pattern site gets the
+    /// small walker, a bracket list the bracket walker, a POSIX class or a
+    /// pattern built from a variable the engine. This is what lets the five
+    /// corpus renders whose only matcher use was a helper body drop the engine.
+    #[test]
+    fn static_strip_and_replace_name_their_own_matcher() {
+        let bracket = render_rs(
+            "input='a b!c'\necho \"${input//[^a-zA-Z0-9]/_}\"\nif [ \"${input##*/}\" = x ]; then echo two; fi\n",
+        );
+        assert!(
+            bracket.contains("__sh_replace(&input, \"[^a-zA-Z0-9]\", \"_\", true, __sh_match_class_ch)"),
+            "the bracket substitute did not pass the bracket matcher:\n{bracket}"
+        );
+        // ... and the `*` site beside it is routed to that same matcher, so the
+        // render still carries exactly ONE matcher body.
+        assert!(
+            bracket.contains("__sh_strippre(&input, \"*/\", true, __sh_match_class_ch)"),
+            "the simple site was not routed to the shipped matcher:\n{bracket}"
+        );
+        assert!(
+            !bracket.contains("__sh_match_simple"),
+            "two matchers shipped in one render:\n{bracket}"
+        );
+        assert!(
+            !bracket.contains("fn __sh_fnmatch("),
+            "the engine came along for bracket/simple patterns:\n{bracket}"
+        );
+
+        // Outside both small classes — a POSIX class — and for a pattern built
+        // at runtime there is no class to name, so the engine stays.
+        let complex = render_rs(
+            "v=a1*b\nif [ \"${v#[[:digit:]]}\" = 1*b ]; then echo a; fi\n",
+        );
+        assert!(
+            complex.contains("__sh_strippre(&v, \"[[:digit:]]\", false, __sh_fnmatch_ch)"),
+            "a POSIX class must keep the engine:\n{complex}"
+        );
+        let dynamic = render_rs(
+            "v=a1*b\npat=$2\nif [ \"${v##$pat}\" = z ]; then echo b; fi\n",
+        );
+        assert!(
+            dynamic.contains(", __sh_fnmatch_ch)") && dynamic.contains("fn __sh_fnmatch("),
+            "a runtime pattern needs the engine:\n{dynamic}"
+        );
+    }
+
+    /// End to end: the matcher a static strip/substitute site names must answer
+    /// exactly as bash — longest/shortest prefix and suffix strips with `*`, a
+    /// `*` that crosses `/`, and a negated bracket class in a substitution.
+    #[test]
+    fn rendered_static_strips_and_substitutes_match_bash() {
+        let src = "p=/a/b/c\nMAXWAIT=\"  42  \"\ninput='a b!c'\n\
+                   if [ \"${p##*/}\" = c ]; then echo one; fi\n\
+                   if [ \"${p#*/}\" = a/b/c ]; then echo short; fi\n\
+                   if [ \"${MAXWAIT% *}\" -gt \"${MAXWAIT#* }\" ]; then echo two; fi\n\
+                   echo \"${input//[^a-zA-Z0-9]/_}\" \"${input/[a-z]/Q}\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_match_class_ch("),
+            "the class matcher was not emitted:\n{out}"
+        );
+        assert!(
+            !out.contains("fn __sh_fnmatch(") && !out.contains("__sh_match_simple"),
+            "a second matcher came along:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("static_strips", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "strip/substitute matching drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
     }
 
     /// `grep -o` with a literal substring pattern and no flags is a native
@@ -30542,15 +33773,52 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         assert_eq!(f("__sh_q(\"a'b\")"), "\"'a'\\\\''b'\".to_string()");
         // all-literal word list → the joined command line
         assert_eq!(
-            f("__sh_wq(&vec![\"mkdir\".to_string(), \"-p\".to_string()])"),
+            f("__sh_wq(&[\"mkdir\", \"-p\"])"),
             "\"'mkdir' '-p'\".to_string()"
         );
-        assert_eq!(f("__sh_wq(&vec![])"), "String::new()");
+        assert_eq!(f("__sh_wq(&[])"), "String::new()");
         // borrow-fed shape: the following strip sweep turns this into `"…"`
         assert_eq!(f("&__sh_q(\"x\")"), "&\"'x'\".to_string()");
         // dynamic words / non-literal args refuse the fold
-        assert_eq!(f("__sh_wq(&vec![x.clone()])"), "__sh_wq(&vec![x.clone()])");
+        assert_eq!(
+            f("__sh_wq(&[&*(x.clone())])"),
+            "__sh_wq(&[&*(x.clone())])"
+        );
+        assert_eq!(
+            f("__sh_wq(&[\"diff\", &*(x.clone())])"),
+            "__sh_wq(&[\"diff\", &*(x.clone())])"
+        );
         assert_eq!(f("__sh_q(v.as_str())"), "__sh_q(v.as_str())");
+    }
+
+    /// Every argv helper takes `&[&str]` — `__sh_wq` too, which used to take
+    /// `&[String]` and made a shell-out word list an owned `vec![…]` with a
+    /// `.to_string()` per literal word. A command line is now a LITERAL array
+    /// with its runtime words borrowed (`&*(…)` covers a `String` place, a
+    /// `String` temporary and an `&str` word alike) and no allocation.
+    #[test]
+    fn a_shell_out_word_list_is_a_borrowed_str_slice() {
+        let src = "diff <(echo a) <(echo b)\n";
+        let rs = render_rs(src);
+        assert!(
+            rs.contains("fn __sh_wq(ws: &[&str]) -> String {"),
+            "wq must take the borrowed slice:\n{rs}"
+        );
+        assert!(
+            rs.contains("__sh_wq(&[\"diff\", &*("),
+            "a literal word stays literal, a runtime word is borrowed:\n{rs}"
+        );
+        assert!(
+            !rs.contains("__sh_wq(&vec![") && !rs.contains("__sh_wq(&__sh_cat(&[vec!["),
+            "no owned word list may survive:\n{rs}"
+        );
+        let bash = run_bash_full(src);
+        let rust = compile_and_run_full("argv_str_slice", &rs);
+        assert_eq!(
+            (&bash.0, bash.2),
+            (&rust.0, rust.2),
+            "the borrowed word list must be the same command:\n{rs}"
+        );
     }
 
     #[test]
