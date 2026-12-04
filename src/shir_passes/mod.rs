@@ -77,6 +77,7 @@ pub mod status_register;
 /// on the rendered text instead: the shape, the read test and the scope
 /// predicate live here, unit-tested; the renderer passes its own namespace.
 pub mod dead_predecl;
+pub mod py_globals; // `globals()["x"] = v` in a generated helper -> `global x` + `x = v`
 /// Literal-glob lowering: may a shell pattern be `fnmatch.fnmatchcase`? Two
 /// facts decide it — the pattern needs none of the runtime matcher's
 /// normalisations (`$'`, NUL, `[^`, backslash), and the program never runs

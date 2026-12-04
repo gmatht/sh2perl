@@ -1290,6 +1290,11 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
         n.starts_with("__sh") || n.starts_with("__SH")
     })
     .lines;
+    // A helper's module-level store is `global name` + a plain assignment in
+    // python, not `globals()["name"] = value`; the enclosing function is only
+    // knowable over the rendered lines, so the rule is shared and applied here
+    // (`shir_passes::py_globals`, unit-tested there).
+    r.out = crate::shir_passes::py_globals::declare_globals(&r.out);
     let src = r.out.join("\n");
     // Non-UTF-8 source bytes ride as PUA markers (U+F800+byte — see
     // otranspilerl's read_source, which cannot put a raw 0xE9 in a String).
