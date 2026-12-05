@@ -4248,6 +4248,103 @@ fn strip_dead_child_stdin(text: String) -> String {
     }
 }
 
+/// The stdout half of `__sh_exec_child`, folded when nothing captures.
+///
+/// `c.stdout(Stdio::piped())` is the capture/redirect switch: it fires only
+/// when `__SH_OUT` holds a buffer (a `$(…)`) or `__SH_OUTFILE_TL` a file (a
+/// `> f`). A render that writes neither never pipes the child's stdout, so the
+/// read block behind it collects nothing, `out` is always empty, the sink call
+/// that consumes it can never fire, and the child can return the status alone.
+/// 66 of the 151 corpus renders that carry `__sh_exec_child` write neither
+/// cell.
+///
+/// The `flush` stays: a child inherits fd 1, so Rust's buffered stdout has to
+/// be pushed out first (62 of the 66 print through `print!`). Everything else
+/// is keyed to exact lines, and any unknown shape — a call site that is not
+/// `let (out, rc) = …; if !out.is_empty() { __sh_sink(&out); }`, a second
+/// `out`, a write to either cell — leaves the render untouched.
+fn strip_dead_child_stdout(text: String) -> String {
+    const STDOUT: &str = "    if __SH_OUT.lock().unwrap().is_some() { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }\n";
+    const FLUSH: &str = "    let _ = std::io::stdout().flush();\n";
+    const COLLECT: &str = "    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }\n";
+    const RET: &str = "    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))\n";
+    const WAIT: &str = "    ch.wait().map_or(1, |s| s.code().unwrap_or(1))\n";
+    const SPAWNED: &str = "    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n";
+    const CALL: &str = "    let (out, rc) = __sh_exec_child(c);\n    if !out.is_empty() { __sh_sink(&out); }\n    rc\n}\n";
+    const CALL_IN: &str = "    let (out, rc) = __sh_exec_child(c, input);\n    if !out.is_empty() { __sh_sink(&out); }\n    rc\n}\n";
+    let calls = text.matches("let (out, rc) = __sh_exec_child(").count();
+    if calls == 0
+        || text.matches("if !out.is_empty() { __sh_sink(&out); }").count() != calls
+        || text.matches(STDOUT).count() != 1
+        || text.matches(COLLECT).count() != 1
+        || text.matches(RET).count() != 1
+        || text.matches(SPAWNED).count() != 1
+        || !text.contains("    use std::io::{Read, Write};\n")
+    {
+        return text;
+    }
+    // any write at all to a sink cell keeps the whole pump
+    for w in [
+        "*__SH_OUT.lock().unwrap() = ",
+        "__SH_OUT.lock().unwrap().replace(",
+        "*__SH_OUTFILE_TL.lock().unwrap() =",
+        "__SH_OUTFILE_TL.set(",
+        "__SH_OUTFILE_TL.replace(",
+        "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some",
+    ] {
+        if text.contains(w) {
+            return text;
+        }
+    }
+    let folded = text
+        .replace(STDOUT, FLUSH)
+        .replace(COLLECT, "")
+        .replace(RET, WAIT)
+        .replace(SPAWNED, "    let Ok(mut ch) = c.spawn() else { return 1 };\n")
+        .replace(CALL, "    __sh_exec_child(c)\n}\n")
+        .replace(CALL_IN, "    __sh_exec_child(c, input)\n}\n")
+        // the only reader of `Read` was the removed `read_to_end`, and `Stdio`
+        // is only left for the stdin arm's `c.stdin(Stdio::piped())`
+        .replace(
+            "std::process::Command) -> (Vec<u8>, i32) {",
+            "std::process::Command) -> i32 {",
+        )
+        .replace(
+            "input: Option<&[u8]>) -> (Vec<u8>, i32) {",
+            "input: Option<&[u8]>) -> i32 {",
+        )
+        ;
+    // `Read` served the removed `read_to_end` — but the stdin arm's
+    // `r.bytes()` still needs it on the renders where that arm survived
+    let folded = if folded.contains(".bytes()") {
+        folded
+    } else {
+        folded.replace(
+            "    use std::io::{Read, Write};\n",
+            "    use std::io::Write;\n",
+        )
+    };
+    // the import is dead unless something left uses it UNQUALIFIED (the
+    // capture helpers spell `std::process::Stdio::piped()`, which needs none)
+    let qualified = folded.matches("std::process::Stdio::").count();
+    let folded = if folded.matches("Stdio::").count() == qualified {
+        folded.replace("    use std::process::Stdio;\n", "")
+    } else {
+        folded
+    };
+    // Nothing may still hand `out` around, and the removed collection line must
+    // be gone. `ch.stdout.take()` alone is NOT a veto: the capture helpers take
+    // their own child's stdout and keep it, so only the exact line this fold
+    // deletes is checked.
+    if folded.contains("let (out, rc) = __sh_exec_child(")
+        || folded.contains("__sh_sink(&out)")
+        || folded.contains("    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }\n")
+    {
+        return text;
+    }
+    folded
+}
+
 /// Does `hay` name `name` as a whole identifier? `symlink_metadata` is not a
 /// mention of `data` (the unanchored check vetoed every render).
 fn mentions_word(hay: &str, name: &str) -> bool {
@@ -6566,6 +6663,10 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // …and with the cell remnants gone, a child that no call site ever feeds
     // has no stdin arm left to keep: it folds to the plain spawn.
     let text = strip_dead_child_stdin(text);
+    // …and a child nothing captures needs no stdout pump at all: the fold above
+    // removes its last consumer, so the helpers get a second prune pass
+    let text = strip_dead_child_stdout(text);
+    let text = prune_unused_helpers(text);
     let text = prune_unused_imports(text);
     let text = drop_dead_rc_stores(text);
     // …which can orphan a static it was the only mention of: the first
@@ -30965,8 +31066,18 @@ fn main() {
         let src = "ls -d /\n";
         let out = render_rs(src);
         assert!(
-            out.contains("fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {"),
+            out.contains("fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {")
+                || out.contains("fn __sh_exec_child(mut c: std::process::Command) -> i32 {"),
             "the stdin arm survived a render that never feeds a child:\n{out}"
+        );
+        // …and with nothing capturing, the stdout pump is dead with it
+        assert!(
+            out.contains("fn __sh_exec_child(mut c: std::process::Command) -> i32 {"),
+            "the stdout pump outlived a render that never captures:\n{out}"
+        );
+        assert!(
+            !out.contains("__SH_OUT") && !out.contains("ch.stdout.take()"),
+            "the capture machinery survived:\n{out}"
         );
         assert!(
             out.contains("fn __sh_spawn_argv(argv: &[&str]) -> i32 {"),
@@ -31001,6 +31112,60 @@ fn main() {
             piped.contains("c.stdin(Stdio::piped())"),
             "the pipe test that feeds it went missing:\n{piped}"
         );
+    }
+
+    /// The stdout pump folds when no cell ever captures: the child returns the
+    /// status alone, both of its callers become tail calls, and the sink, the
+    /// static and the two now-unused imports go with it.
+    #[test]
+    fn dead_child_stdout_is_folded_and_a_captured_one_kept() {
+        let base = "\
+fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    if __SH_OUT.lock().unwrap().is_some() { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }
+    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
+    let mut out = Vec::new();
+    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }
+    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))
+}
+fn __sh_spawn(cmd: &str) -> i32 {
+    let mut c = std::process::Command::new(\"bash\");
+    c.args([\"-c\", cmd]);
+    let (out, rc) = __sh_exec_child(c);
+    if !out.is_empty() { __sh_sink(&out); }
+    rc
+}
+";
+        let out = strip_dead_child_stdout(base.to_string());
+        assert!(
+            out.contains("fn __sh_exec_child(mut c: std::process::Command) -> i32 {"),
+            "{out}"
+        );
+        assert!(!out.contains("__SH_OUT"), "the cell read survived:\n{out}");
+        assert!(
+            !out.contains("Stdio"),
+            "the Stdio import outlived its only use:\n{out}"
+        );
+        assert!(out.contains("    use std::io::Write;\n"), "{out}");
+        assert!(
+            out.contains("    ch.wait().map_or(1, |s| s.code().unwrap_or(1))\n}\n"),
+            "the status tail is not the return value:\n{out}"
+        );
+        assert!(
+            out.contains("    __sh_exec_child(c)\n}\n"),
+            "the caller did not become a tail call:\n{out}"
+        );
+        assert!(!out.contains("__sh_sink(&out)"), "{out}");
+        // a capture writes the cell, so the pump and its sink stay
+        let cap = base.replace(
+            "fn __sh_spawn",
+            "*__SH_OUT.lock().unwrap() = Some(Vec::new());\nfn __sh_spawn",
+        );
+        assert_eq!(strip_dead_child_stdout(cap.clone()), cap);
+        // …and a caller that keeps `out` for itself vetoes the rewrite
+        let kept = base.replace("    rc\n}\n", "    let _ = out; rc\n}\n");
+        assert_eq!(strip_dead_child_stdout(kept.clone()), kept);
     }
 
     #[test]
