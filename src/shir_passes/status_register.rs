@@ -137,6 +137,15 @@ pub struct Spelling<'a> {
     /// text (the next iteration), which no file-order scan can see. Such a
     /// store is kept.
     pub loop_body: &'a dyn Fn(usize) -> bool,
+    /// Can this stored value be REPEATED at every read the store dominates?
+    ///
+    /// A value with no identity and no work can: a literal, or a conditional
+    /// that re-encodes a `let`-bound name as two literals. Copying it to each
+    /// dominated read is observationally identical, so the store itself can go.
+    /// A backend whose register is a plain assignment quotes the same test; a
+    /// backend that does not want the rule supplies `false` and gets the
+    /// straight-line behaviour unchanged.
+    pub dup_safe: &'a dyn Fn(&str) -> bool,
 }
 
 /// Plan the status register's lines: which stores are unobservable, and which
@@ -217,6 +226,17 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
             Seg::Edge(i) => (sp.edge)(lines[i]),
         }
     };
+    // does any segment from `si` on contain a line that reads the register?
+    // (unambiguous, unlike `later_read`, which also encodes store/read order
+    // within one barrier line)
+    let mut read_later = vec![false; segs.len() + 1];
+    for si in (0..segs.len()).rev() {
+        read_later[si] = read_later[si + 1]
+            || match segs[si] {
+                Seg::Edge(i) => is_read(lines[i]),
+                Seg::Run(s, e) => (s..e).any(|i| is_read(lines[i])),
+            };
+    }
     let mut later_read = vec![false; segs.len() + 1];
     for si in (0..segs.len()).rev() {
         later_read[si] = match event(&segs[si]) {
@@ -234,27 +254,54 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
         }
     };
     let mut pending: Option<usize> = None; // the last store not yet decided
+    let mut carry: Option<usize> = None; // …handed to the next barrier line
     for (si, seg) in segs.iter().enumerate() {
         match *seg {
             Seg::Edge(i) => {
-                // a barrier ends the straight line: whatever is pending may be
-                // read by a path this scan cannot follow, or the barrier may
-                // read it itself
-                if let Some(p) = pending.take() {
-                    if later_read[si] {
-                        // the read is on this very line and the value can move
-                        let l = lines[i];
-                        let fused = is_read(l)
-                            && (sp.loads_on_line)(l) == 1
-                            && (sp.solo_store)(lines[p])
-                                .map(|v| is_literal_value(&v) || (i == p + 1 && is_inert(&v)))
-                                .unwrap_or(false);
-                        if fused {
-                            let v = (sp.solo_store)(lines[p]).unwrap_or_default();
-                            plan[p] = LineAction::Drop;
-                            plan[i] = LineAction::Fuse(v);
-                        }
-                    } else {
+                // A barrier ends the straight line. The store before it is NOT
+                // carried into the next segment: the barrier opens a block, or
+                // closes one, or jumps — so a reader after it may be reached on
+                // a path that never ran the store. Only the barrier line ITSELF
+                // runs after the store on this path, and only that line may
+                // take the value.
+                if let Some(p) = carry.take() {
+                    let l = lines[i];
+                    let t = l.trim_start();
+                    // A closer (`}`, `} else if …`) can be reached from a path
+                    // that never entered the block the store sits in, so its
+                    // read is not dominated by that store. A loop header is a
+                    // re-entry point: a later iteration's read there may follow
+                    // a write this one has not made. Nothing fuses across
+                    // either. Any other barrier line does run after the store,
+                    // and its value may move into it when the read is the
+                    // store's very next line (or the value is a literal, which
+                    // nothing between the two can have changed).
+                    let closed = t.starts_with('}')
+                        || t.starts_with("return")
+                        || t.starts_with("break")
+                        || t.starts_with("continue")
+                        || t.starts_with("while ")
+                        || t.starts_with("for ")
+                        || t.starts_with("loop")
+                        || l.contains("break;")
+                        || l.contains("continue;")
+                        || l.contains("return ");
+                    let fused = !closed
+                        && !(sp.loop_body)(p)
+                        && is_read(l)
+                        && (sp.loads_on_line)(l) >= 1
+                        && (sp.solo_store)(lines[p])
+                            .map(|v| is_literal_value(&v) || i == p + 1)
+                            .unwrap_or(false);
+                    if fused {
+                        let v = (sp.solo_store)(lines[p]).unwrap_or_default();
+                        plan[p] = LineAction::Drop;
+                        plan[i] = LineAction::Fuse(v);
+                    } else if !is_read(l) && !read_later[si + 1] && !(sp.loop_body)(p) {
+                        // nothing after this barrier reads the register, and the
+                        // barrier itself does not: nobody observes the value, so
+                        // the store is dead (its work, if any, survives as
+                        // `Unstore`)
                         plan[p] = kill(p);
                     }
                 }
@@ -272,11 +319,16 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
                     }
                     if is_read(l) {
                         if let Some(p) = pending.take() {
-                            // producer→reader: fuse when the value can move here
-                            if (sp.loads_on_line)(l) == 1 {
+                            // producer→reader: fuse when the value can move here.
+                            // A LITERAL moves anywhere in the run (nothing here
+                            // can change it); ANY other value moves only to the
+                            // very next line, where moving it reorders nothing —
+                            // `store(V); let x = load();` becomes `let x = (V);`,
+                            // the same statement in the same place, so a call's
+                            // side effects stay exactly where they were.
+                            if (sp.loads_on_line)(l) >= 1 {
                                 if let Some(v) = (sp.solo_store)(lines[p]) {
-                                    let movable =
-                                        is_literal_value(&v) || (i == p + 1 && is_inert(&v));
+                                    let movable = is_literal_value(&v) || i == p + 1;
                                     if movable {
                                         plan[p] = LineAction::Drop;
                                         plan[i] = LineAction::Fuse(v);
@@ -288,12 +340,190 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
                 }
                 // a store with no read after it in this run: dead unless
                 // something later can look at it — a later segment, or a
-                // re-entry of this one
+                // re-entry of this one. When a later segment DOES read, the
+                // store is still pending, so the barrier that opens that
+                // segment gets its chance to fuse the value into the read.
                 if let Some(p) = pending.take() {
                     if !later_read[si + 1] && !(sp.loop_body)(p) {
                         plan[p] = kill(p);
+                    } else if si + 1 < segs.len() {
+                        // the next segment is a barrier line: it may read this
+                        // value, and it is the only line that does so before
+                        // the block structure changes
+                        carry = Some(p);
                     }
                 }
+            }
+        }
+    }
+
+    // ---- DOMINATED FUSION -------------------------------------------------
+    // A store the straight-line scan cannot kill is still removable when its
+    // value can be REPEATED at every read it dominates: each reader takes the
+    // value itself and the store goes, which is the same `Fuse` verdict the
+    // adjacent case gets, extended across the block structure.
+    //
+    // Dominance is proved by a brace scan, not by a CFG, and only that far:
+    //   * the scan stays inside the store's OWN block (`lows[i] < d` is the
+    //     closer, which may be reached from a path that never ran the store),
+    //   * it stops at the next write (after it the value is not this one),
+    //   * it stops at a loop header (a later iteration re-enters the body and
+    //     would observe a write that has not happened yet at this point),
+    //   * it stops at a `fn` header and at any line whose literals make the
+    //     brace depth untrustworthy — an unbalanced quote means the depth this
+    //     scan computed for every later line is a guess, and a guess here is a
+    //     wrong answer, so the whole pass stands down for that file.
+    // The store must not itself be a loop body: an earlier read in that body
+    // (the previous iteration) would no longer see the value.
+    let mut depths = vec![0i32; n + 1];
+    let mut lows = vec![0i32; n];
+    // for a line inside a loop body, the depth the body opened at: a read there
+    // is reachable on EVERY iteration, so a write later in that same body
+    // changes what the next iteration sees
+    let mut loop_body_depth: Vec<Option<i32>> = vec![None; n];
+    let mut open_loops: Vec<i32> = Vec::new();
+    let mut trustworthy = true;
+    for (i, l) in lines.iter().enumerate() {
+        loop_body_depth[i] = open_loops.last().copied();
+        match brace_span(l) {
+            Some((low, delta)) => {
+                depths[i + 1] = depths[i] + delta;
+                lows[i] = depths[i] + low;
+                let t = l.trim_start();
+                if delta > 0
+                    && (t.starts_with("while ") || t.starts_with("for ") || t.starts_with("loop"))
+                {
+                    open_loops.push(depths[i + 1]);
+                }
+                while open_loops.last().is_some_and(|d| *d > depths[i + 1]) {
+                    open_loops.pop();
+                }
+            }
+            None => {
+                trustworthy = false;
+                break;
+            }
+        }
+    }
+    if trustworthy {
+        for p in 0..n {
+            if plan[p] != LineAction::Keep || (sp.loop_body)(p) {
+                continue;
+            }
+            let Some(v) = (sp.solo_store)(lines[p]) else {
+                continue;
+            };
+            if !(sp.dup_safe)(&v) {
+                continue;
+            }
+            // the name whose value the store re-encodes, if it has one: a
+            // conditional's key, or the plain name itself. A reader may repeat
+            // the value only while that name still means what it meant here.
+            let key: Option<String> = conditional_literal_key(&v).map(str::to_string).or_else(|| {
+                let mut t = v.trim();
+                for cast in ["as i32", "as i64", "as u8", "as usize"] {
+                    if let Some(rest) = t.strip_suffix(cast) {
+                        t = rest.trim();
+                    }
+                }
+                let t = t.trim_start_matches('(').trim_end_matches(')').trim();
+                if is_inert(t) {
+                    Some(t.to_string())
+                } else {
+                    None
+                }
+            });
+            let d = depths[p];
+            let mut reads: Vec<usize> = Vec::new();
+            let mut ok = true;
+            for i in p + 1..n {
+                // The store's own block ends here: a line that dips below the
+                // store's depth can be reached on a path that never ran it. A
+                // line that merely closes a block opened AFTER the store (`}`
+                // joining an inner `if`) is still dominated, so the scan steps
+                // over it and keeps reading the join.
+                if depths[i + 1] < d || (lows[i] < depths[i] && depths[i] <= d) {
+                    break;
+                }
+                let l = lines[i];
+                if is_store(l) {
+                    break;
+                }
+                let t = l.trim_start();
+                if t.starts_with("fn ") {
+                    break;
+                }
+                // A loop body DOES see this value — the body is entered only
+                // after the header, and nothing between writes it — unless the
+                // body writes it again AFTER the read, which the next iteration
+                // would then observe. So the header is not a wall; the body's
+                // later writes are.
+
+                if let Some(k) = key.as_deref() {
+                    if binds_name(l, k) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if is_read(l) {
+                    // every load on the line observes the SAME register value,
+                    // so one stored value replaces them all
+                    // a read inside a loop body must have no write after it
+                    // before that body closes
+                    if let Some(ld) = loop_body_depth[i] {
+                        let end = (i + 1..n)
+                            .find(|&j| depths[j + 1] < ld)
+                            .unwrap_or(n);
+                        if lines[i + 1..end].iter().any(|l| is_store(l)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    reads.push(i);
+                }
+            }
+            if !ok || reads.is_empty() {
+                continue;
+            }
+            plan[p] = LineAction::Drop;
+            for i in reads {
+                plan[i] = LineAction::Fuse(v.clone());
+            }
+        }
+
+        // ---- DEAD ACROSS THE BLOCK EDGE -----------------------------------
+        // The straight-line scan cannot see past a closer, so a store that is
+        // the last statement of a block survives even when the very next
+        // statement — after the block closes — overwrites it first. Every path
+        // through the store reaches that write before any read, so the store is
+        // dead, whether or not the block ran.
+        //
+        // The proof is deliberately narrow: between the store and the write
+        // there may be nothing but PURE closers (`}`), which is what makes the
+        // write the next statement on every path. A `} else {` is not a pure
+        // closer (it opens the sibling arm, which this path skips, so a write
+        // inside it is not reached at all), and a jump is not a closer
+        // (it leaves without executing what follows). The write must also sit
+        // SHALLOWER than the store, i.e. outside the block that is closing.
+        for p in 0..n {
+            if plan[p] != LineAction::Keep || (sp.loop_body)(p) {
+                continue;
+            }
+            if (sp.solo_store)(lines[p]).is_none() {
+                continue;
+            }
+            let mut dead = false;
+            for i in p + 1..n {
+                let t = lines[i].trim();
+                let pure_closer = t == "}" || t == "};";
+                if pure_closer {
+                    continue;
+                }
+                dead = is_store(lines[i]) && depths[i] < depths[p];
+                break;
+            }
+            if dead {
+                plan[p] = kill(p);
             }
         }
     }
@@ -344,6 +574,153 @@ pub fn is_inert(value: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The key of a value that re-encodes a NAME as two literals:
+/// `if __sh_buf { 0 } else { 1 }` → `Some("__sh_buf")`.
+///
+/// The renderer emits exactly this shape for a test's derived status, so a
+/// reader of the register can read the same expression the test wrote, as long
+/// as the name has not been re-bound in between (the caller checks that) and
+/// the name is a plain identifier (a call or a field would have to be
+/// re-evaluated — and then it would be work, not a re-encoding).
+pub fn conditional_literal_key(value: &str) -> Option<&str> {
+    let mut v = value.trim();
+    for cast in ["as i32", "as i64", "as u8", "as usize"] {
+        if let Some(rest) = v.strip_suffix(cast) {
+            v = rest.trim();
+        }
+    }
+    let v = v.trim_start_matches('(').trim_end_matches(')').trim();
+    let rest = v.strip_prefix("if ")?;
+    let (key, body) = rest.split_once('{')?;
+    let key = key.trim();
+    if key.is_empty()
+        || !key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let body = body.trim_end();
+    let (then_arm, else_rest) = body.split_once('}')?;
+    let else_rest = else_rest.trim_start();
+    let else_rest = else_rest.strip_prefix("else")?.trim_start();
+    let else_rest = else_rest.strip_prefix('{')?;
+    let (else_arm, tail) = else_rest.split_once('}')?;
+    if !tail.trim().is_empty() {
+        return None;
+    }
+    if !is_literal_value(then_arm) || !is_literal_value(else_arm) {
+        return None;
+    }
+    Some(key)
+}
+
+/// Is this value safe to REPEAT at every read its store dominates?
+pub fn dup_safe_value(value: &str) -> bool {
+    is_literal_value(value) || conditional_literal_key(value).is_some()
+}
+
+/// `(lowest depth reached inside the line, net change)` relative to the depth
+/// the line starts at, or `None` when the line has an unterminated literal and
+/// no depth can be trusted.
+///
+/// String and char literals are skipped because the emitter writes braces
+/// inside them all the time (`format!("{} | {}", …)`, `'{'`), and counting
+/// those as structure is how a brace scan silently answers the wrong question.
+pub fn brace_span(line: &str) -> Option<(i32, i32)> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut low = 0i32;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                let mut closed = false;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == b'"' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'\'' => {
+                // `'x'`, `'\n'`, `'\\'` — a char literal. A stray quote (a
+                // lifetime in a type) is not structure either.
+                if i + 2 < b.len() && b[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    while j < b.len() && b[j] != b'\'' {
+                        j += 1;
+                    }
+                    if j >= b.len() {
+                        return None;
+                    }
+                    i = j + 1;
+                } else if i + 2 < b.len() && b[i + 2] == b'\'' {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth < low {
+                    low = depth;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Some((low, depth))
+}
+
+/// Does this line introduce a NEW binding of `name`, so that a value written
+/// in terms of the old one no longer means the same thing after it?
+///
+/// The renderer's `__sh_buf` is a `let`, so it cannot be reassigned — but a
+/// nested block may shadow it, and a reader after the shadow would then read a
+/// different variable. `let`, `let mut` and a `for` pattern all bind.
+fn binds_name(line: &str, name: &str) -> bool {
+    let t = line.trim_start();
+    let mut rest = t;
+    while let Some(i) = rest.find("let ") {
+        let after = rest[i + 4..].trim_start();
+        let after = after.strip_prefix("mut ").map(str::trim_start).unwrap_or(after);
+        if after.starts_with(name) {
+            let tail = &after[name.len()..];
+            if !tail
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return true;
+            }
+        }
+        rest = &rest[i + 4..];
+    }
+    if let Some(rest) = t.strip_prefix("for ") {
+        if let Some((pat, _)) = rest.split_once(" in ") {
+            if pat.trim() == name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Could any statement after `idx` read the register?
@@ -685,6 +1062,7 @@ mod tests {
             },
             barrier: &|l| rust_like(l).2,
             loop_body: &|_| false,
+            dup_safe: &|v| dup_safe_value(v),
         };
         plan_stores(text, &sp)
     }
@@ -717,15 +1095,16 @@ mod tests {
     }
 
     #[test]
-    fn a_line_with_two_loads_is_never_fused() {
-        // the fuse rewrites ONE load; the other would read a register the
-        // plan had stopped writing
+    fn every_load_on_a_fused_line_takes_the_value() {
+        // both loads read the register at the same instant, so both take the
+        // one value and the store goes; the renderer rewrites every load on the
+        // line, not just the first
         let p = plan(&[
             "__SH_RC.store(1, Ordering::Relaxed);",
             "let a = __SH_RC.load(Ordering::Relaxed); let b = __SH_RC.load(Ordering::Relaxed);",
         ]);
-        assert_eq!(p[0], LineAction::Keep);
-        assert_eq!(p[1], LineAction::Keep);
+        assert_eq!(p[0], LineAction::Drop);
+        assert_eq!(p[1], LineAction::Fuse("1".to_string()));
     }
 
     #[test]
@@ -758,23 +1137,110 @@ mod tests {
 
     #[test]
     fn a_store_a_later_run_could_read_is_kept() {
-        // the loop's next iteration may read what the body's tail wrote
+        // a LOOP may re-enter its body, and the next iteration observes a write
+        // this iteration has not made yet — the one shape the dominant-store
+        // pass must stand down for
         let p = plan(&[
             "__SH_RC.store(0, Ordering::Relaxed);",
-            "if cond {",
+            "while cond {",
             "let s = __SH_RC.load(Ordering::Relaxed);",
+            "__SH_RC.store(1, Ordering::Relaxed);",
+            "}",
         ]);
         assert_eq!(p[0], LineAction::Keep);
     }
 
     #[test]
-    fn a_call_value_is_never_moved_to_the_read() {
+    fn a_dominated_store_feeds_every_read_inside_its_own_block() {
+        // an `if` does not re-enter: the store runs first, nothing writes in
+        // between, so each read takes the literal and the store goes
         let p = plan(&[
-            "__SH_RC.store(__sh_run_argv(&[\"ls\"]), Ordering::Relaxed);",
+            "__SH_RC.store(0, Ordering::Relaxed);",
+            "if cond {",
+            "let s = __SH_RC.load(Ordering::Relaxed);",
+            "}",
+            "let t = __SH_RC.load(Ordering::Relaxed);",
+        ]);
+        assert_eq!(p[0], LineAction::Drop);
+        assert_eq!(p[2], LineAction::Fuse("0".to_string()));
+        assert_eq!(p[4], LineAction::Fuse("0".to_string()));
+    }
+
+    #[test]
+    fn a_dominated_store_stops_at_the_next_write() {
+        // the read after the write observes THAT write, not this store
+        let p = plan(&[
+            "if outer {",
+            "__SH_RC.store(0, Ordering::Relaxed);",
+            "let a = __SH_RC.load(Ordering::Relaxed);",
+            "__SH_RC.store(1, Ordering::Relaxed);",
+            "let b = __SH_RC.load(Ordering::Relaxed);",
+            "}",
+        ]);
+        assert_eq!(p[1], LineAction::Drop);
+        assert_eq!(p[2], LineAction::Fuse("0".to_string()));
+        // the second store is read at once, so it fuses into that read
+        assert_eq!(p[3], LineAction::Drop);
+        assert_eq!(p[4], LineAction::Fuse("1".to_string()));
+    }
+
+    #[test]
+    fn a_sibling_branch_read_is_not_dominated() {
+        // the else arm never ran the store, so its read is not this value; the
+        // closer (which dips below the store's depth) ends the scan
+        let p = plan(&[
+            "if cond {",
+            "__SH_RC.store(0, Ordering::Relaxed);",
+            "} else if __SH_RC.load(Ordering::Relaxed) == 0 {",
+            "}",
+        ]);
+        assert_eq!(p[1], LineAction::Keep);
+    }
+
+    #[test]
+    fn a_conditional_value_reads_the_name_it_re_encodes() {
+        // `if __sh_buf { 0 } else { 1 }` is a re-encoding of `__sh_buf`: a
+        // reader may read the same expression while the name stands unchanged
+        let p = plan(&[
+            "__SH_RC.store(if __sh_buf { 0 } else { 1 }, Ordering::Relaxed);",
+            "if cond {",
+            "let s = __SH_RC.load(Ordering::Relaxed);",
+        ]);
+        assert_eq!(p[0], LineAction::Drop);
+        assert_eq!(p[2], LineAction::Fuse("if __sh_buf { 0 } else { 1 }".to_string()));
+    }
+
+    #[test]
+    fn a_shadowed_name_keeps_the_conditional_store() {
+        // a nested `let` re-binds the name the stored value was written in
+        // terms of, so a later reader would read a different variable
+        let p = plan(&[
+            "__SH_RC.store(if __sh_buf { 0 } else { 1 }, Ordering::Relaxed);",
+            "let __sh_buf = other();",
             "let s = __SH_RC.load(Ordering::Relaxed);",
         ]);
         assert_eq!(p[0], LineAction::Keep);
-        assert_eq!(p[1], LineAction::Keep);
+        assert_eq!(p[2], LineAction::Keep);
+    }
+
+    #[test]
+    fn a_call_value_is_never_moved_to_the_read() {
+        // a call carries work: it may only move when the read is its very next
+        // line (nothing is reordered), never further down the run
+        let p = plan(&[
+            "__SH_RC.store(__sh_run_argv(&[\"ls\"]), Ordering::Relaxed);",
+            "print!(\"in between\");",
+            "let s = __SH_RC.load(Ordering::Relaxed);",
+        ]);
+        assert_eq!(p[0], LineAction::Keep);
+        assert_eq!(p[2], LineAction::Keep);
+        // …and the adjacent pair fuses: the same statement, in the same place
+        let q = plan(&[
+            "__SH_RC.store(__sh_run_argv(&[\"ls\"]), Ordering::Relaxed);",
+            "let s = __SH_RC.load(Ordering::Relaxed);",
+        ]);
+        assert_eq!(q[0], LineAction::Drop);
+        assert_eq!(q[1], LineAction::Fuse("__sh_run_argv(&[\"ls\"])".to_string()));
     }
 
     #[test]
@@ -875,6 +1341,7 @@ mod tests {
             },
             barrier: &|l| rust_like(l).2,
             loop_body: &|i| i == 1,
+            dup_safe: &|v| dup_safe_value(v),
         };
         let p = plan_stores(&text, &sp);
         assert_eq!(p[1], LineAction::Keep);

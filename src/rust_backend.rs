@@ -4462,6 +4462,71 @@ fn strip_dead_outfile_cell(text: String) -> String {
     tidy
 }
 
+/// `if <cond> { __SH_RC.set(<a>); } else { __SH_RC.set(<b>); }` directly above
+/// `ExitCode::from(__SH_RC.get() as u8)`: the register is written by both arms
+/// and read by nothing but the tail, so the whole statement is the exit code.
+///
+/// Guards: the register is mentioned on exactly three lines (the declaration,
+/// this one, the tail), the arms and the condition carry no statement of their
+/// own, and nothing but blank lines sits between the two. Anything else — a
+/// `$?` print, a second store, an `else if` — leaves the text alone.
+fn fold_tail_register_pair(lines: &[&str], tail_at: usize) -> Option<String> {
+    const CELL_TAIL: &str = "std::process::ExitCode::from(__SH_RC.get() as u8)";
+    const ATOMIC_TAIL: &str =
+        "std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)";
+    if lines[tail_at].trim() != CELL_TAIL && lines[tail_at].trim() != ATOMIC_TAIL {
+        return None;
+    }
+    let mentioning: Vec<usize> = (0..lines.len())
+        .filter(|i| lines[*i].contains("__SH_RC"))
+        .collect();
+    if mentioning.len() != 3 || mentioning[2] != tail_at {
+        return None;
+    }
+    let (decl, pair) = (mentioning[0], mentioning[1]);
+    if !lines[decl].contains("static __SH_RC") {
+        return None;
+    }
+    if lines[pair + 1..tail_at]
+        .iter()
+        .any(|l| !l.trim().is_empty())
+    {
+        return None;
+    }
+    // both spellings name the same two stores; the fold emits neither, so
+    // normalise first and read the arms off the normalised line
+    let t = lines[pair]
+        .trim()
+        .replace(", Ordering::Relaxed", "")
+        .replace("__SH_RC.store(", "__SH_RC.set(");
+    let rest = t.strip_prefix("if ")?;
+    let (cond, rest) = rest.split_once(" { ")?;
+    let rest = rest.strip_prefix("__SH_RC.set(")?;
+    let (a, rest) = rest.split_once("); } else { __SH_RC.set(")?;
+    let b = rest.strip_suffix("); }")?;
+    for part in [cond, a, b] {
+        if part.is_empty() || part.contains(';') || part.contains("__SH_RC") {
+            return None;
+        }
+    }
+    let value = format!("if {cond} {{ ({a}) }} else {{ ({b}) }}");
+    let folded = format!("    std::process::ExitCode::from(({value}) as u8)");
+    let mut out = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+    for (i, l) in lines.iter().enumerate() {
+        if i == pair || (i > pair && i < tail_at) {
+            continue;
+        }
+        if i == tail_at {
+            out.push_str(&folded);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    Some(out)
+}
+
 fn fold_tail_register(text: String) -> String {
     const CELL_TAIL: &str = "std::process::ExitCode::from(__SH_RC.get() as u8)";
     const ATOMIC_TAIL: &str =
@@ -4473,6 +4538,13 @@ fn fold_tail_register(text: String) -> String {
     else {
         return text;
     };
+    // The loop-tail form first: `if !__sh_while_ran0 { __SH_RC.set(0); } else
+    // { __SH_RC.set(__sh_while_last1); }` immediately before the tail. BOTH
+    // arms are only a store, so the line as a whole is a value — the exit code
+    // IS that conditional — and the register keeps nothing afterwards.
+    if let Some(out) = fold_tail_register_pair(&lines, tail_at) {
+        return out;
+    }
     // the last mention of the register before the tail must be a store
     let Some(store_at) = (0..tail_at).rev().find(|i| lines[*i].contains("__SH_RC")) else {
         return text;
@@ -4650,6 +4722,15 @@ fn drop_dead_rc_stores(text: String) -> String {
         edge: &|l: &str| rc_edge_verdict(l),
         barrier: &|l: &str| rc_barrier(l),
         loop_body: &|i: usize| keep_trailing.get(i).copied().unwrap_or(true),
+        // a literal, or a test's derived status (`if __sh_buf { 0 } else { 1 }`),
+        // may be repeated at every read the store dominates
+        dup_safe: &|v: &str| {
+            use crate::shir_passes::status_register::{dup_safe_value, is_inert};
+            // a literal or a derived status always; a plain NAME only when the
+            // render never rebinds it `mut` (the emitter's `let mut` is a shell
+            // variable, which can change between the store and a reader)
+            dup_safe_value(v) || (is_inert(v) && !text.contains(&format!("let mut {v}")))
+        },
     };
     let plan = plan_stores(&lines, &sp);
     // Evidence hook: `SH2_RC_STATS=1` reports what the plan decided for THIS
@@ -4692,11 +4773,10 @@ fn drop_dead_rc_stores(text: String) -> String {
                 }
             }
             LineAction::Fuse(v) => {
-                out.push_str(&l.replacen(
-                    "__SH_RC.load(Ordering::Relaxed)",
-                    &format!("({v})"),
-                    1,
-                ));
+                // EVERY load on the line observes the same register value at
+                // the same instant, so they all take the fused value; the plan
+                // only fuses a line whose loads are all this store's.
+                out.push_str(&l.replace("__SH_RC.load(Ordering::Relaxed)", &format!("({v})")));
                 out.push('\n');
             }
         }
@@ -29957,17 +30037,24 @@ echo \"n=$# 1=[$1]\"\n";
         assert!(!out.contains("__SH_RC.store"), "{out}");
         assert!(out.contains("println!(\"a\");"), "the body survives: {out}");
         // the exit read is the one load a status still has to reach: the
-        // last store before it must stay
+        // store it observes moves INTO that read (same statement, same place)
+        // and the earlier store, which nothing reads, goes
         let exit = "fn main() {\n    __SH_RC.store(3, Ordering::Relaxed);\n    println!(\"a\");\n    __SH_RC.store(7, Ordering::Relaxed);\n    return std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8);\n}\n";
         let out = super::drop_dead_rc_stores(exit.to_string());
         assert!(!out.contains("__SH_RC.store(3"), "{out}");
-        assert!(out.contains("__SH_RC.store(7"), "{out}");
+        assert!(!out.contains("__SH_RC.store"), "{out}");
+        assert!(
+            out.contains("ExitCode::from((7) as u8)"),
+            "the value reaches the exit read: {out}"
+        );
         // any second load may read any earlier store: nothing is dead
         let read = "fn main() {\n    __SH_RC.store(1, Ordering::Relaxed);\n    if __SH_RC.load(Ordering::Relaxed) != 0 { __SH_RC.store(2, Ordering::Relaxed); }\n    if __SH_RC.load(Ordering::Relaxed) == 2 { __SH_RC.store(0, Ordering::Relaxed); }\n    __SH_RC.store(0, Ordering::Relaxed);\n}\n";
         let out = super::drop_dead_rc_stores(read.to_string());
-        // the three in the straight line and behind the reads stay; the one
-        // AFTER every read is dead (v201: nothing observes it)
-        assert_eq!(out.matches("__SH_RC.store").count(), 3, "{out}");
+        // the two stores behind the reads stay (a read may observe them); the
+        // first store moves into the read it feeds, and the last one is dead
+        // because nothing after it reads the register at all
+        assert_eq!(out.matches("__SH_RC.store").count(), 2, "{out}");
+        assert!(out.contains("if (1) != 0"), "the first value reaches its read: {out}");
         // a store that SHARES its line with a statement: the LINE must survive
         // (it carries the output) even though the WRITE in it is dead (v201 —
         // the plan removes the write, never the rest of the line)
