@@ -4184,38 +4184,29 @@ fn mentions_name(hay: &str, name: &str) -> bool {
 /// here-string to `Some(<expr>.as_bytes())`; a here-document or a `<file`
 /// redirect feeds the next child through `__SH_STDIN` / `__SH_STDIN_PATH`
 /// instead. A render with neither therefore calls every spawn with `None`, so
-/// `input` is `None` and `data` is `None` at every call: the three `data`
-/// statements are dead, the `Write` import with them, and the parameter can
-/// only ever be `None`. The cut is the whole arm, not a reformatting of it:
-/// 61 corpus renders carry it and never use it.
+/// `input` is `None` and `data` is `None` at every call, so the three `data`
+/// statements are dead and the parameter can only ever be `None`. (The `Write`
+/// import stays: the pipe test's `stdout().flush()` needs it.) The cut is the
+/// whole arm, not a reformatting of it: 61 corpus renders carry it and never
+/// feed it.
 ///
-/// Keyed to the template's own lines and call shapes. One call site the pass
-/// cannot read (an argument that is not `None`/`input`, a `write_all` it did
-/// not place) or one write to a stdin cell leaves the render exactly as it
-/// was; it also refuses to return text that still mentions `data` or `input`,
-/// so it can never dangle a reference or leave a dead argument behind.
+/// Keyed to the template's own lines and call shapes, and a veto first: a
+/// second `write_all(d)`, a write to a stdin cell, or a call whose last
+/// argument is not `None`/`input` leaves the render exactly as it was, and it
+/// refuses to return text that still names `data` or `input`, so it can never
+/// dangle a reference or leave a dead argument behind.
 fn strip_dead_child_stdin(text: String) -> String {
     const SIG: &str = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {";
-    const SIG_NONE: &str = "fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {";
-    const SIG_SPAWN: &str = "fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {";
-    const SIG_SPAWN_NONE: &str = "fn __sh_spawn(cmd: &str) -> i32 {";
-    const SIG_ARGV: &str = "fn __sh_spawn_argv(argv: &[&str], input: Option<&[u8]>) -> i32 {";
-    const SIG_ARGV_NONE: &str = "fn __sh_spawn_argv(argv: &[&str]) -> i32 {";
     const DATA: &str = "    let data = input.map(<[u8]>::to_vec);";
     const PIPED: &str = "    if data.is_some() { c.stdin(Stdio::piped()); }";
     const FEED: &str = "    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }";
     if !text.contains(SIG) || !text.contains(DATA) || !text.contains(PIPED) || !text.contains(FEED) {
         return text;
     }
-    // the one `write_all` this pass drops (`Write` stays: the `flush()` in the
-    // pipe test still needs it)
-    let body: String = text
-        .lines()
-        .skip_while(|l| *l != SIG)
-        .take_while(|l| *l != "}")
-        .collect::<Vec<_>>()
-        .join("\n");
-    if body.matches("write_all(").count() != 1 {
+    // `FEED` is dropped by exact line match, so exactly one `write_all(d)` is
+    // what keeps every other write to `d` from surviving as a dangling name
+    // (`Write` stays regardless: the pipe test's `flush()` needs it)
+    if text.matches("write_all(d)").count() != 1 {
         return text;
     }
     // a here-document or a `<file` still feeds the next child through a cell
@@ -4229,44 +4220,20 @@ fn strip_dead_child_stdin(text: String) -> String {
             return text;
         }
     }
-    // …and every call site must pass, as its LAST argument, exactly the value
-    // this pass is about to remove: `None` (nothing is fed) or `input` (the
-    // helper forwarding its own parameter). A call this pass cannot read — a
-    // buffer, any other name, an unbalanced argument list — vetoes the whole
-    // render, because rewriting the signature under a call that was not
-    // edited emits a program that does not compile. The old check accepted any
-    // line holding `Some(`, so `__sh_exec_child(c, buf)` passed it: signature
-    // rewritten, call left as-is.
-    let droppable = |l: &str| {
-        let mut from = 0usize;
-        while let Some((_, at, end)) = child_call_span(l, from) {
-            if input_arg_tail(&l[at..end]).is_none() {
-                return false;
-            }
-            from = end;
-        }
-        true
-    };
-    if text
-        .lines()
-        .filter(|l| !l.starts_with("fn "))
-        .any(|l| !droppable(l))
-    {
-        return text;
-    }
-    // the closure is what makes the rewrite fallible without moving `text`
-    // (the veto above should already have ruled out every bail-out here)
+    // The rewrite is also where the call sites are read: every call must pass,
+    // as its LAST argument, exactly the value this pass removes — `None`
+    // (nothing is fed) or `input` (the helper forwarding its own parameter) —
+    // and `drop_input_arg` bails on anything else (a buffer, another name, an
+    // unbalanced argument list), which bails the whole render: rewriting a
+    // signature under a call that was not edited would not compile. The closure
+    // is what makes it fallible without moving `text`.
     let folded = (|| -> Option<String> {
         let mut out = String::with_capacity(text.len());
         for l in text.lines() {
             if l == DATA || l == PIPED || l == FEED {
                 continue;
             }
-            let l = l
-                .replace(SIG, SIG_NONE)
-                .replace(SIG_SPAWN, SIG_SPAWN_NONE)
-                .replace(SIG_ARGV, SIG_ARGV_NONE);
-            out.push_str(&drop_input_arg(&l)?);
+            out.push_str(&drop_input_arg(l)?);
             out.push('\n');
         }
         if !text.ends_with('\n') {
@@ -4274,84 +4241,71 @@ fn strip_dead_child_stdin(text: String) -> String {
         }
         Some(out)
     })();
-    let Some(out) = folded else { return text };
-    // nothing may still name the binding or the parameter
-    // word-bounded on BOTH sides: `symlink_metadata` is not a mention of `data`
-    let word = |hay: &str, name: &str| {
-        let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        let mut from = 0usize;
-        while let Some(i) = hay[from..].find(name) {
-            let at = from + i;
-            if !ident(hay[..at].chars().next_back()) && !ident(hay[at + name.len()..].chars().next()) {
-                return true;
-            }
-            from = at + name.len();
-        }
-        false
-    };
-    if word(&out, "data") || word(&out, "input") {
-        return text;
+    match folded {
+        // nothing may still name the binding or the parameter
+        Some(out) if !mentions_word(&out, "data") && !mentions_word(&out, "input") => out,
+        _ => text,
     }
-    out
 }
 
-/// Where the argument list of the next `__sh_exec_child` / `__sh_spawn` /
-/// `__sh_spawn_argv` call in `line` starts and ends (the index of its closing
-/// `)`), as `(callee, args_start, args_end)` with `args_start` past the `(`.
-/// `None` when the '(' does not balance on this line — a call the pass cannot
-/// read, which both the veto and the rewriter treat as "leave it alone".
-fn child_call_span(line: &str, from: usize) -> Option<(usize, usize, usize)> {
+/// Does `hay` name `name` as a whole identifier? `symlink_metadata` is not a
+/// mention of `data` (the unanchored check vetoed every render).
+fn mentions_word(hay: &str, name: &str) -> bool {
+    hay.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w == name)
+}
+
+/// The argument list of the next `__sh_exec_child` / `__sh_spawn` /
+/// `__sh_spawn_argv` call in `line[from..]`, as `(start, end)`: past its `(`
+/// and up to its matching `)`. `None` when the parentheses do not balance on
+/// the line — a call this pass cannot read and must not touch.
+fn child_call_span(line: &str, from: usize) -> Option<(usize, usize)> {
     let (i, callee) = ["__sh_exec_child(", "__sh_spawn(", "__sh_spawn_argv("]
         .iter()
         .filter_map(|c| line.get(from..)?.find(c).map(|i| (from + i, *c)))
         .min_by_key(|(i, _)| *i)?;
     let at = i + callee.len();
-    let bytes = line.as_bytes();
-    let (mut depth, mut j) = (1usize, 0usize);
-    while at + j < bytes.len() {
-        match bytes[at + j] {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((i, at, at + j));
-                }
-            }
-            _ => {}
+    let mut depth = 1usize;
+    for (j, b) in line.as_bytes()[at..].iter().enumerate() {
+        depth += (*b == b'(') as usize;
+        depth -= (*b == b')') as usize;
+        if depth == 0 {
+            return Some((at, at + j));
         }
-        j += 1;
     }
     None
 }
 
-/// The last argument of a call whose argument span the caller has found, when
-/// that argument is the `input` slot: `None` (nothing is fed) or `input` (the
-/// helper forwarding its own parameter). Any other value — `Some(&buf)`, a bare
-/// identifier, a single-argument call with no slot at all — is `None`, and the
-/// caller must then leave the render untouched rather than edit a signature
-/// under a call it cannot also edit.
-fn input_arg_tail(args: &str) -> Option<&str> {
-    let (head, tail) = args.rfind(',').map(|k| (&args[..k], args[k + 1..].trim()))?;
-    if head.is_empty() || (tail != "None" && tail != "input") {
-        return None;
-    }
-    Some(head)
+/// An argument list minus its `input` slot: `Some(head)` when the last argument
+/// is `None` (nothing is fed) or `input` (the helper forwarding its own
+/// parameter), `None` for any other value — `Some(&buf)`, a bare identifier, a
+/// single-argument call with no slot at all.
+fn args_without_input(args: &str) -> Option<&str> {
+    let (head, tail) = args.rsplit_once(',')?;
+    (tail.trim() == "None" || tail.trim() == "input").then_some(head)
 }
 
-/// `__sh_spawn(&x, None)` → `__sh_spawn(&x)`: drop the `input` argument from
-/// the three helpers whose parameter the pass above removed. `None` when some
-/// call on the line is not a `(…, None)` / `(…, input)` shape this pass models;
-/// the caller then keeps the render as it was.
+/// `__sh_spawn(&x, None)` → `__sh_spawn(&x)`: drop the `input` argument the
+/// signatures just lost. `None` when a call on the line is not a shape this
+/// pass models; the caller then keeps the render as it was.
 fn drop_input_arg(line: &str) -> Option<String> {
-    // a definition carries no call; its signature was rewritten by the caller
+    // a definition carries no call, and only the three helpers whose call sites
+    // are rewritten here lose the parameter (`__sh_cap_bytes` takes the same one
+    // and keeps it)
     if line.starts_with("fn ") {
-        return Some(line.to_string());
+        const PARAM: &str = ", input: Option<&[u8]>";
+        const FNS: [&str; 3] = ["fn __sh_exec_child(", "fn __sh_spawn(", "fn __sh_spawn_argv("];
+        return Some(if FNS.iter().any(|f| line.starts_with(f)) {
+            line.replace(PARAM, "")
+        } else {
+            line.to_string()
+        });
     }
     let mut out = String::with_capacity(line.len());
     let mut rest = 0usize;
-    while let Some((at, end)) = child_call_span(line, rest).map(|(_, at, end)| (at, end)) {
+    while let Some((at, end)) = child_call_span(line, rest) {
         out.push_str(&line[rest..at]);
-        out.push_str(input_arg_tail(&line[at..end])?);
+        out.push_str(args_without_input(&line[at..end])?);
         rest = end;
     }
     out.push_str(&line[rest..]);
