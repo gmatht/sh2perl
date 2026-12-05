@@ -4462,6 +4462,11 @@ fn strip_dead_outfile_cell(text: String) -> String {
     tidy
 }
 
+/// The two spellings of the register read at `main`'s tail.
+const RC_TAIL_CELL: &str = "std::process::ExitCode::from(__SH_RC.get() as u8)";
+const RC_TAIL_ATOMIC: &str =
+    "std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)";
+
 /// `if <cond> { __SH_RC.set(<a>); } else { __SH_RC.set(<b>); }` directly above
 /// `ExitCode::from(__SH_RC.get() as u8)`: the register is written by both arms
 /// and read by nothing but the tail, so the whole statement is the exit code.
@@ -4471,10 +4476,7 @@ fn strip_dead_outfile_cell(text: String) -> String {
 /// own, and nothing but blank lines sits between the two. Anything else — a
 /// `$?` print, a second store, an `else if` — leaves the text alone.
 fn fold_tail_register_pair(lines: &[&str], tail_at: usize) -> Option<String> {
-    const CELL_TAIL: &str = "std::process::ExitCode::from(__SH_RC.get() as u8)";
-    const ATOMIC_TAIL: &str =
-        "std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)";
-    if lines[tail_at].trim() != CELL_TAIL && lines[tail_at].trim() != ATOMIC_TAIL {
+    if lines[tail_at].trim() != RC_TAIL_CELL && lines[tail_at].trim() != RC_TAIL_ATOMIC {
         return None;
     }
     let mentioning: Vec<usize> = (0..lines.len())
@@ -4528,13 +4530,10 @@ fn fold_tail_register_pair(lines: &[&str], tail_at: usize) -> Option<String> {
 }
 
 fn fold_tail_register(text: String) -> String {
-    const CELL_TAIL: &str = "std::process::ExitCode::from(__SH_RC.get() as u8)";
-    const ATOMIC_TAIL: &str =
-        "std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)";
     let lines: Vec<&str> = text.lines().collect();
     let Some(tail_at) = lines
         .iter()
-        .position(|l| l.trim() == CELL_TAIL || l.trim() == ATOMIC_TAIL)
+        .position(|l| l.trim() == RC_TAIL_CELL || l.trim() == RC_TAIL_ATOMIC)
     else {
         return text;
     };
@@ -4572,7 +4571,8 @@ fn fold_tail_register(text: String) -> String {
     if stores != 1 || reads != 0 || decls != 1 || mentions != stores + decls + 1 {
         return text;
     }
-    if !lines[store_at].starts_with("    __SH_RC.") || lines[store_at].starts_with("     ") {
+    // the tail is main's last statement, at exactly one indent
+    if !lines[store_at].starts_with("    __SH_RC.") {
         return text;
     }
     // only blank lines may sit between the store and the tail
