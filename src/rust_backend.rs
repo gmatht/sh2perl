@@ -4195,7 +4195,7 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
                 "*__SH_STDIN.lock().unwrap() = std::fs::File",
             ],
             reads: &[(
-                "__SH_STDIN.lock().unwrap().take().map(|r| std::io::Read::bytes(r).map_while(Result::ok).collect())",
+                "__SH_STDIN.lock().unwrap().take().map(|r| r.bytes().map_while(Result::ok).collect())",
                 "None",
             )],
         },
@@ -21150,22 +21150,20 @@ fn helper_source(h: &str) -> &'static str {
         // cap-bytes-only render 20 lines plus two unused statics. Sharing
         // only what is actually shared wins on every file.
         "exec_child" => r#"fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {
+    use std::io::{Read, Write};
     use std::process::Stdio;
-    let mut data = input.map(<[u8]>::to_vec);
     let path = __SH_STDIN_PATH.lock().unwrap().clone();
-    if let (None, None) = (&data, &path) {
-        data = __SH_STDIN.lock().unwrap().take().map(|r| std::io::Read::bytes(r).map_while(Result::ok).collect());
+    let mut data = input.map(<[u8]>::to_vec);
+    if data.is_none() && path.is_none() {
+        data = __SH_STDIN.lock().unwrap().take().map(|r| r.bytes().map_while(Result::ok).collect());
     }
-    let pipe = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
-    if pipe { c.stdout(Stdio::piped()); } else { let _ = std::io::Write::flush(&mut std::io::stdout()); }
-    if let (None, Some(p)) = (&data, &path) {
-        if let Ok(f) = std::fs::File::open(p) { c.stdin(Stdio::from(f)); }
-    }
+    if __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some()) { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }
+    if let (None, Some(p)) = (&data, &path) { if let Ok(f) = std::fs::File::open(p) { c.stdin(Stdio::from(f)); } }
     if data.is_some() { c.stdin(Stdio::piped()); }
     let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
-    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = std::io::Write::write_all(&mut si, d); }
+    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }
     let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
+    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }
     (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))
 }"#,
         "cap_bytes" => r#"fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {
