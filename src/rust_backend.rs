@@ -4677,9 +4677,13 @@ fn strip_dead_pipestatus(text: String) -> String {
 /// - `{ store(1); let v = load(); break }` writes BEFORE it reads, so a store
 ///   from before the line is dead;
 /// - `}; store(if __sh_buf { 0 } else { 1 }); if !__sh_buf {` writes on the
-///   straight line (after a block closed), so the same is true;
+///   straight line — at the line's top level, or inside bare blocks the line
+///   opens — so the same is true;
 /// - `if !__sh_while_ran0 { store(0) } else { store(__sh_while_last1) }` writes
-///   on a BRANCH: neither arm necessarily runs, so it can prove nothing.
+///   in BOTH arms, so the pending value is gone whichever arm runs. A write
+///   inside ONE arm (`match … None => { store(2) }`) is the shape a text scan
+///   cannot see through, and it is reported as `Some(true)` — the safe
+///   direction, because keeping a store can never lose a value.
 ///
 /// Getting this wrong once cost real exit statuses: with barrier lines skipped
 /// entirely, `return ExitCode::from(__SH_RC.load(…))` was invisible, the store
@@ -4692,17 +4696,64 @@ fn rc_edge_verdict(l: &str) -> Option<bool> {
         // both: whichever comes first decides
         (Some(s), Some(r)) => Some(s > r),
         (None, Some(_)) => Some(true),
-        (Some(_), None) => {
-            let conditional = t.starts_with("if ")
-                || t.starts_with("else")
-                || t.starts_with("while ")
-                || t.starts_with("for ")
-                || t.starts_with("match ")
-                || t.starts_with("loop");
-            Some(!conditional)
+        (Some(s), None) => {
+            if write_is_unconditional(t, s) {
+                // every path through the line runs the write, and nothing on
+                // the line reads first, so what it overwrites is never seen:
+                // the doc's "overwrites on every path"
+                Some(false)
+            } else {
+                // a write inside an arm of the line: the loop-tail pair writes
+                // in both arms (dead either way), and the one-arm shape is
+                // treated the same way it always has been
+                let conditional = t.starts_with("if ")
+                    || t.starts_with("else")
+                    || t.starts_with("while ")
+                    || t.starts_with("for ")
+                    || t.starts_with("match ")
+                    || t.starts_with("loop");
+                Some(!conditional)
+            }
         }
         (None, None) => None,
     }
+}
+
+/// Does every path through this line make the write at byte `at`?
+///
+/// True when every block brace opened before it is a BARE block (`{ let …`,
+/// `}; {`, `= {`): a bare block runs whenever the line does. An opener that is
+/// conditioned on something (`if c {`, `match x {`, `|v| {`, `=> {`) makes the
+/// write below it optional, and then this line proves nothing about a store
+/// that came before it. Literal-aware for the same reason `rc_barrier` is.
+fn write_is_unconditional(line: &str, at: usize) -> bool {
+    let mask = string_literal_mask(line.as_bytes());
+    let mut conditioned: Vec<bool> = Vec::new();
+    for (i, b) in line.bytes().enumerate().take(at) {
+        if mask.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        match b {
+            b'{' => {
+                // match ergonomics deref the `&u8` here; the list is what
+                // makes an opener BARE (a statement context) or conditioned
+                let prev = line.as_bytes()[..i]
+                    .iter()
+                    .rev()
+                    .find(|c| !c.is_ascii_whitespace());
+                let bare = matches!(
+                    prev,
+                    None | Some(b'{') | Some(b';') | Some(b'}') | Some(b'=') | Some(b',') | Some(b'(')
+                );
+                conditioned.push(!bare);
+            }
+            b'}' => {
+                conditioned.pop();
+            }
+            _ => {}
+        }
+    }
+    conditioned.iter().all(|c| !c)
 }
 
 fn drop_dead_rc_stores(text: String) -> String {
@@ -30078,6 +30129,52 @@ echo \"n=$# 1=[$1]\"\n";
         let runs = "fn main() {\n    __SH_RC.store(__sh_run(\"'basename\' \'/\'\"), Ordering::Relaxed);\n}\n";
         let out = super::drop_dead_rc_stores(runs.to_string());
         assert!(out.contains("__sh_run("), "{out}");
+    }
+
+    /// The barrier verdict's own contract. The doc says a line that writes on
+    /// every path kills the pending store; the arm that decides it used to
+    /// answer the opposite for the commonest shape in the corpus — the
+    /// derived-status header, where the write sits at the line's top level (or
+    /// inside a bare block the line opens) and nothing on the line reads.
+    #[test]
+    fn a_barrier_line_that_writes_on_every_path_kills_the_pending_store() {
+        for l in [
+            "}; __SH_RC.store(if __sh_buf { 0 } else { 1 }); if !__sh_buf {",
+            "{ let __sh_buf = __sh_fnmatch(\"*.txt\", \"f\"); __SH_RC.store(if __sh_buf { 0 } else { 1 }); if __sh_buf {",
+            "    __SH_RC.store(0, Ordering::Relaxed);",
+        ] {
+            assert_eq!(super::rc_edge_verdict(l), Some(false), "line: {l}");
+        }
+        // both arms of the loop-tail pair write, so the pending value still goes
+        assert_eq!(
+            super::rc_edge_verdict(
+                "if !__sh_while_ran0 { __SH_RC.store(0, Ordering::Relaxed); } else { __SH_RC.store(__sh_while_last1, Ordering::Relaxed); }"
+            ),
+            Some(false)
+        );
+        // a write inside ONE arm that the line opens may not run at all: the
+        // pending store is kept (the safe direction)
+        assert_eq!(
+            super::rc_edge_verdict(
+                "{ let __sh_buf = { let m = __sh_regex(\"a\", \"b\", \"\"); match m { Some(m) => m, None => { __SH_RC.store(2, Ordering::Relaxed); false } } }; __SH_RC.store(if __sh_buf { 0 } else { 1 }); if __sh_buf {"
+            ),
+            Some(true)
+        );
+        // a line with both: whichever comes first decides
+        assert_eq!(
+            super::rc_edge_verdict(
+                "    let v = __SH_RC.load(Ordering::Relaxed); __SH_RC.store(0, Ordering::Relaxed);"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            super::rc_edge_verdict(
+                "    __SH_RC.store(0, Ordering::Relaxed); let v = __SH_RC.load(Ordering::Relaxed);"
+            ),
+            Some(false)
+        );
+        // a line that says nothing about the register has no verdict
+        assert_eq!(super::rc_edge_verdict("    print!(\"x\");"), None);
     }
 
     /// The pass's two SOUNDNESS barriers, end to end (both were v170
