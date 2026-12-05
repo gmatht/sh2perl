@@ -125,6 +125,27 @@ fn a_static_capture_runs_without_a_shell() {
     );
 }
 
+/// `$(wc -c < "$file")` — a static argv whose only redirect is an input
+/// FILE. The path may be a variable: it is the redirection target, not an
+/// argv word, so the shared verdict accepts it and the helper opens it.
+/// Both dialects are covered: an assignment capture and a `printf` argument
+/// (the latter arrives as a `captureWords` body).
+#[test]
+fn a_file_stdin_capture_runs_without_a_shell() {
+    let py = render_and_compare(
+        "capfile",
+        "d=$(mktemp -d)\nprintf 'abc\\n' > \"$d/f\"\nsize=$(wc -c < \"$d/f\")\necho \"n=$size\"\nprintf 'wrote %d bytes\\n' $(wc -c < \"$d/f\")\nrm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap_file([\"wc\", \"-c\"], "),
+        "the file is fd 0 of a literal argv:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static file capture:\n{py}"
+    );
+}
+
 /// `$(tr … <<< value)` — the herestring payload is the captured argv's
 /// stdin (`input=`), so the pipe needs no shell to spell it.
 #[test]

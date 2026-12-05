@@ -1368,7 +1368,10 @@ impl Render {
         // use. Recorded here because every capture reaches the output through
         // `emit`, so no call-site spelling can be forgotten (`cur_stmt` is
         // `None` for the preamble, where the `def __sh_cap(` line itself lives).
-        if t.contains("__sh_cap(") || t.contains("__sh_cap_fd(") {
+        if t.contains("__sh_cap(")
+            || t.contains("__sh_cap_fd(")
+            || t.contains("__sh_cap_file(")
+        {
             let live = self.cur_stmt.is_some() && self.rc_live();
             self.rc_capture_sites.push(live);
         }
@@ -4036,7 +4039,10 @@ impl Render {
                 if args.len() == 1 {
                     if let IrExpr::Arrow(body) = &args[0] {
                         let code = self.expr(&IrExpr::Arrow(body.clone()));
-                        if code.starts_with("__sh_cap(") || code.starts_with('(') {
+                        if code.starts_with("__sh_cap")
+                            || code.starts_with("__sh_cap_fd(")
+                            || code.starts_with('(')
+                        {
                             return code;
                         }
                     }
@@ -4054,6 +4060,8 @@ impl Render {
                     // whitespace separate words and produce no empty
                     // fields.
                     if code.starts_with("__sh_cap(")
+                        || code.starts_with("__sh_cap_fd(")
+                        || code.starts_with("__sh_cap_file(")
                         || code.starts_with("__sh_cv")
                         || code.starts_with('(')
                     {
@@ -7006,7 +7014,11 @@ impl Render {
         if c.starts_with("__sh_exec([") || Self::is_native_rc(&c) {
             return (vec![], format!("({c} == 0)"));
         }
-        if c.starts_with("__sh_cap(") || c.starts_with("__sh_bash(") {
+        if c.starts_with("__sh_cap(")
+            || c.starts_with("__sh_cap_fd(")
+            || c.starts_with("__sh_cap_file(")
+            || c.starts_with("__sh_bash(")
+        {
             return (
                 vec![format!("__sh_c = {c}")],
                 "__sh_rc == 0".to_string(),
@@ -7196,16 +7208,34 @@ impl Render {
     /// the value comes from a real run instead of a `bash -c` transcription.
     /// `None` keeps the shell-text path (a compound body, fd 2, a glob).
     fn static_capture(&mut self, body: &[IrStmt]) -> Option<String> {
+        // The frontend reaches this shape in two dialects: the statement
+        // `Redirect` and a `redirect(Arrow[cmd], [Object…])` Call (how
+        // `captureWords`/`$(…)` inside an `echo`/`printf` argument arrives).
+        // Normalise the Call dialect to the statement one the verdict reads.
+        if let [IrStmt::Expr(IrExpr::Call { func, .. })] = body {
+            if func == "redirect" {
+                let conv = self.stage_dialect_list(body)?;
+                return self.static_capture(&conv);
+            }
+        }
         let spec = crate::shir_passes::run_spec::run_spec(body)?;
         if spec.stdout.is_some() || spec.argv.iter().any(|w| w.is_empty()) {
             return None;
         }
         self.need_subprocess = true;
-        let env = self.cap_env();
         let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
         let argv = argv.join(", ");
         Some(match spec.stdin {
+            // `$(wc -c < "$file")` — the file is the child's fd 0, spelled
+            // with the helper that already exists for that shape. Its path
+            // may be a variable: the target is a value, not an argv word.
+            Some(crate::shir_passes::run_spec::StdinPayload::File(ref p)) => {
+                self.need_cap_file = true;
+                let path = self.expr(p);
+                format!("__sh_cap_file([{argv}], {path})")
+            }
             Some(crate::shir_passes::run_spec::StdinPayload::HereString(ref d)) => {
+                let env = self.cap_env();
                 let data = self.expr(d);
                 if env.is_empty() {
                     // no env: the payload is the helper's KEYWORD argument
@@ -7214,7 +7244,10 @@ impl Render {
                     format!("__sh_cap([{argv}]{env}, {data} + chr(10))")
                 }
             }
-            None => format!("__sh_cap([{argv}]{env})"),
+            None => {
+                let env = self.cap_env();
+                format!("__sh_cap([{argv}]{env})")
+            }
         })
     }
 
@@ -7744,68 +7777,12 @@ impl Render {
                 }
             }
         }
-        // `$(wc -l < file)` — a STATIC command whose only redirect is its
-        // STDIN. The shell-text form is `( 'wc' '-l' ) <'/tmp/f'`, which
-        // re-enters bash once per call site for a single pipe; run the argv
-        // directly with the file as fd 0 instead (same command, same argv,
-        // same bytes — no shell).
-        if let [IrStmt::Expr(IrExpr::Call {
-            func,
-            args: eargs,
-        })] = flat.as_slice()
-        {
-            let static_cmd = matches!(func.as_str(), "exec" | "builtin")
-                && matches!(eargs.first(), Some(IrExpr::Str(c, _)) if !c.is_empty());
-            if static_cmd {
-                let mut stdin_path: Option<String> = None;
-                let mut ok = true;
-                for r in redirs {
-                    let IrExpr::Object(props) = r else {
-                        ok = false;
-                        break;
-                    };
-                    let (mut fd, mut mode, mut target) = (1i64, String::new(), None);
-                    for (k, v) in props {
-                        match (k.as_str(), v) {
-                            ("fd", IrExpr::Int(n)) => fd = *n,
-                            ("mode", IrExpr::Str(m, _)) => mode = m.clone(),
-                            ("target", t) => target = Some(t.clone()),
-                            _ => {}
-                        }
-                    }
-                    // ONLY a single input redirect; stdout/stderr routing (and
-                    // a dynamic path) keep the shell-text fallback.
-                    let lit = if fd == 0 && mode == "r" && stdin_path.is_none() {
-                        target.as_ref().and_then(Self::redirect_target_lit)
-                    } else {
-                        None
-                    };
-                    match lit {
-                        Some(p) => stdin_path = Some(p),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    if let Some(path) = stdin_path {
-                        let argv = self.build_argv(eargs);
-                        self.need_cap_file = true;
-                        self.need_subprocess = true;
-                        return Some(format!(
-                            "__sh_cap_file([{}], {})",
-                            argv.join(", "),
-                            Self::py_str(&path)
-                        ));
-                    }
-                }
-            }
-        }
         // A run the shared `run_spec` can spell with no shell at all: a
-        // literal argv plus a herestring payload (`$(tr a-z A-Z <<< "x")`).
-        // fd 2, a file stdin and a descriptor dup are exactly what it
-        // refuses, so they keep the shell-text path below.
+        // literal argv plus a herestring payload (`$(tr a-z A-Z <<< "x")`)
+        // or an input file (`$(wc -c < "$file")`, whose path may be a
+        // variable — `__sh_cap_file` takes it as a value). fd 2 and a
+        // descriptor dup are exactly what it refuses, so they keep the
+        // shell-text path below.
         {
             let mut conv: Vec<crate::ir::IrRedirect> = Vec::with_capacity(redirs.len());
             let mut convertible = true;

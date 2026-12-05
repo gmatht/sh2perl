@@ -16,7 +16,9 @@
 //! - the head must not be a bash builtin (`readarray`, `wait`, `unset` …):
 //!   a builtin is not a program and `subprocess` cannot exec it;
 //! - stdin: at most one fd-0 `herestring` (its payload may be any expression
-//!   — that is the data, not the argv);
+//!   — that is the data, not the argv) or at most one fd-0 `r` input FILE
+//!   (its path may be dynamic — `wc -c < "$file"` — because the value is the
+//!   redirection target, not an argv word);
 //! - stdout: at most one fd-1 `w`/`a` file target;
 //! - anything else (fd 2, a dup, a heredoc, `;`/`&&`/`|`, a pipeline stage
 //!   wrapper) is refused. The herd/dup/compound classes are W7's later
@@ -39,6 +41,8 @@ pub struct RunSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StdinPayload {
     HereString(IrExpr),
+    /// `< file` — the child reads the file at this path as fd 0.
+    File(IrExpr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +127,17 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
         match (fd, r.mode.as_str()) {
             (0, "herestring") if stdin.is_none() => {
                 stdin = Some(StdinPayload::HereString(r.target.clone()));
+            }
+            (0, "r") if stdin.is_none() => {
+                // A redirect target is a path, not a word the shell splits
+                // or globs. `&0` is a descriptor dup (`0<&0`), never a file;
+                // a glob/tilde `Str` keeps the shell path (same refusal as
+                // an argv word). A dynamic target (`$file`) is fine: its
+                // rendered value is the path.
+                if matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&') || is_rewritten_word(t)) {
+                    return None;
+                }
+                stdin = Some(StdinPayload::File(r.target.clone()));
             }
             (1, "w") | (1, "a") if stdout.is_none() => {
                 // `2>&1` / `>&3` is a DESCRIPTOR DUP spelled as a target
@@ -224,6 +239,44 @@ mod tests {
         }])
         .expect("append");
         assert_eq!(got.stdout.expect("target").append, true);
+    }
+
+    #[test]
+    fn a_file_stdin_is_a_run_with_a_dynamic_path() {
+        // `wc -c < "$file"`: one static argv, one input file whose path is
+        // a variable — the shell text `'wc' '-c' 0<"$f"` is not needed.
+        let dyn_path = IrExpr::Call {
+            func: "getVar".to_string(),
+            args: vec![s("file")],
+        };
+        let got = run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["wc", "-c"]))],
+            redirects: vec![IrRedirect {
+                fd: Some(0),
+                mode: "r".to_string(),
+                target: dyn_path.clone(),
+                interpolate: true,
+            }],
+        }])
+        .expect("one static command with a file stdin is a spec");
+        assert_eq!(got.argv, ["wc", "-c"]);
+        assert_eq!(got.stdin, Some(StdinPayload::File(dyn_path)));
+        // `0<&0` is a dup and a glob is still rewritten by the shell
+        for bad in [
+            IrExpr::Str("&0".to_string(), StrStyle::SingleQuoted),
+            IrExpr::Str(format!("{}*.txt", "\u{1}SH2GLOB\u{1}"), StrStyle::SingleQuoted),
+        ] {
+            assert!(run_spec(&[IrStmt::Redirect {
+                inner: vec![IrStmt::Expr(call(&["wc", "-c"]))],
+                redirects: vec![IrRedirect {
+                    fd: Some(0),
+                    mode: "r".to_string(),
+                    target: bad,
+                    interpolate: true,
+                }],
+            }])
+            .is_none());
+        }
     }
 
     #[test]
