@@ -226,6 +226,31 @@ fn a_pipeline_final_stdout_file_needs_no_shell() {
     );
 }
 
+/// A ONE-stage pipeline (a native head plus one redirected stage) puts BOTH
+/// files on the same stage: `__out` is its fd 1 and `__errs[0]` its fd 2. With
+/// fd 1 on a file the stage's `stdout` is None, so the helper must take its
+/// captured value from the empty read end, not from a `__prev` that does not
+/// exist.
+#[test]
+fn a_single_stage_pipeline_takes_both_redirects() {
+    let py = render_and_compare(
+        "pipe1",
+        "d=$(mktemp -d)\necho hi | grep hi > \"$d/o\" 2> \"$d/e\"\ncat \"$d/o\"\nrm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__errs=[open(") && py.contains("__out=open("),
+        "both files ride the one stage:\n{py}"
+    );
+    assert!(
+        py.contains("[[\"grep\", \"hi\"]]"),
+        "a single stage list, not a fabricated second stage:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\"") && !py.contains("__sh_bash("),
+        "no shell text for a one-stage pipeline:\n{py}"
+    );
+}
+
 /// `$(tr … <<< value)` — the herestring payload is the captured argv's
 /// stdin (`input=`), so the pipe needs no shell to spell it.
 #[test]
@@ -424,5 +449,48 @@ rm -rf "$d"
     assert!(
         !py.contains("[ -O") && !py.contains("[ -G") && !py.contains("[ -N"),
         "the bracket text is not emitted:\n{py}"
+    );
+}
+
+/// `$(( $(wc -l < f) + 1 ))` — the command substitution inside arithmetic
+/// text is a `Capture` argument of the `arith` call, so the shared `run_spec`
+/// verdict runs `wc` on fd 0 instead of `arith_bind` re-entering bash with
+/// `"wc -l < f"`.
+#[test]
+fn arithmetic_command_substitution_runs_without_a_shell() {
+    let py = render_and_compare(
+        "arithcap",
+        "f=$(mktemp)\nprintf 'a\\nb\\n' > \"$f\"\nn=$(( $(wc -l < \"$f\") + 1 ))\necho \"n=$n\"\nrm -f \"$f\"\n",
+    );
+    assert!(
+        py.contains("__sh_acap0_ = (__sh_cap_file([\"wc\", \"-l\"],"),
+        "the substitution is a capture, bound as text:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "the arithmetic seam no longer re-enters bash:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for the arithmetic seam:\n{py}"
+    );
+}
+
+/// The same seam with an ARRAY element for the file name (`"${files[$i]}"`),
+/// the shape 063_20/063_hard_to_parse use: the capture's stdin path is an
+/// index expression, not a literal.
+#[test]
+fn arithmetic_substitution_file_name_may_be_an_array_element() {
+    let py = render_and_compare(
+        "arithcaparr",
+        "f=$(mktemp)\nprintf 'x\\ny\\nz\\n' > \"$f\"\nfiles=(\"$f\")\ni=0\nr=$(( $(wc -l < \"${files[$i]}\") * 2 ))\necho \"r=$r\"\nrm -f \"$f\"\n",
+    );
+    assert!(
+        py.contains("__sh_acap0_"),
+        "the substitution is bound (not spliced as shell text):\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell round trip for the arithmetic seam:\n{py}"
     );
 }

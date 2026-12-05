@@ -60,6 +60,19 @@ pub struct StdoutTarget {
     pub append: bool,
 }
 
+impl RunSpec {
+    /// Is this the shape a capture helper renders natively? The capture IS
+    /// the value, so a stdout file has no place; an empty argv word is not a
+    /// run; and a stderr merge needs the `__sh_cap` arm, which takes `__err`
+    /// — the FILE-stdin spelling goes through `__sh_cap_file`, which has no
+    /// stderr channel. Everything else keeps the shell text.
+    pub fn is_capture(&self) -> bool {
+        self.stdout.is_none()
+            && !self.argv.iter().any(|w| w.is_empty())
+            && !(self.stderr.is_some() && matches!(self.stdin, Some(StdinPayload::File(_))))
+    }
+}
+
 /// Is this `Str` a word the shell itself would still rewrite? A glob is
 /// spelled `\x01SH2GLOB\x01*.txt` (the arm that re-globs it is the CHILD
 /// bash), and a leading `~` is tilde expansion; neither is an argv word, so
@@ -353,6 +366,40 @@ mod tests {
             redirects: vec![mk(2, "&3")],
         }])
         .is_none());
+    }
+
+    #[test]
+    fn a_capture_refuses_a_stdout_file_and_a_file_stdin_with_stderr() {
+        let mk = |fd: i32, mode: &str, target: &str| IrRedirect {
+            fd: Some(fd),
+            mode: mode.to_string(),
+            target: s(target),
+            interpolate: true,
+        };
+        let inner = || vec![IrStmt::Expr(call(&["tr", "a", "b"]))];
+        let cap = |redirs: Vec<IrRedirect>| {
+            run_spec(&[IrStmt::Redirect {
+                inner: inner(),
+                redirects: redirs,
+            }])
+            .expect("a run")
+        };
+        assert!(cap(vec![]).is_capture());
+        // a herestring payload is data, not an input file
+        assert!(cap(vec![here(s("x")), mk(2, "w", "&1")]).is_capture());
+        // the capture is the value: a stdout file is not a capture
+        assert!(!cap(vec![out("/dev/null", "w")]).is_capture());
+        // `__sh_cap_file` has no stderr channel
+        assert!(!cap(vec![
+            IrRedirect {
+                fd: Some(0),
+                mode: "r".to_string(),
+                target: s("/etc/hosts"),
+                interpolate: true,
+            },
+            mk(2, "w", "&1"),
+        ])
+        .is_capture());
     }
 
     #[test]

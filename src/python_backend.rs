@@ -324,11 +324,14 @@ pub struct Render {
 /// One stage of a static pipeline: the argv plus the files its own redirects
 /// open. `stderr` may appear on any stage (`grep x 2>/dev/null | wc -l`);
 /// `stdout` only on the last, where it replaces the pipe the caller would
-/// otherwise read (`… | head -5 > out`).
+/// otherwise read (`… | head -5 > out`). Both hold a ready `open(…)`
+/// expression. A descriptor dup, an input redirect, an append (`>>`/`2>>`,
+/// which no corpus program puts on a stage) or a non-final stdout keeps the
+/// shell-text path.
 struct PipeStage {
     argv: Vec<String>,
     stderr: Option<String>,
-    stdout: Option<(String, bool)>,
+    stdout: Option<String>,
 }
 
 impl Render {
@@ -1276,6 +1279,14 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
         .into_iter()
         .filter(|n| !prog.var_types.iter().any(|(k, _)| k == n))
         .collect();
+    // py-only IR rewrite, run after every shared transform/analysis has
+    // looked at the program: an arithmetic STRING's `$( … )` operand was
+    // invisible to the verdicts (ArithAst has no command-substitution node),
+    // so `arith_bind` had to re-enter bash for it. The shared pass parses the
+    // inner command with the crate parser and appends the Capture as an
+    // extra `arith` argument — the renderer then binds its value as text, as
+    // bash splices it. No other backend sees the extra argument.
+    crate::transforms::arith_cmdsub::transform_program(&mut prog);
     let mut r = Render::default();
     r.inherit_env = !crate::shir_passes::child_env::analyze(&prog).needed();
     r.var_types = prog.var_types.iter().cloned().collect();
@@ -2055,7 +2066,6 @@ impl Render {
             // on stdin — no shell to re-enter
             Some(stages) => {
                 self.need_pipe_in = true;
-                let _ = (env, pos);
                 let call =
                     self.pipe_in_call(Some(&format!("__sh_cb{n}.getvalue()")), &stages);
                 self.emit(&format!("__sh_pv{n} = {call}"));
@@ -2068,16 +2078,11 @@ impl Render {
         Some(format!("__sh_pv{n}"))
     }
 
-    /// A static pipeline stage: the argv plus the files its own redirects
-    /// open. `stderr` may appear on any stage (`grep x 2>/dev/null | wc -l`);
-    /// `stdout` only on the last, where it replaces the pipe the caller would
-    /// otherwise read (`… | head -5 > out`). A descriptor dup, an input
-    /// redirect or a non-final stdout keeps the shell-text path.
     /// The stages as plain commands when every one can be exec'd directly
-    /// (`grep -v pat | cut -d: -f1 | sort | head -5 > users.txt 2> errors.log`).
-    /// A static pipeline needs no shell: `__sh_pipe_in` chains real pipes.
-    /// None when a stage is not a single external command or carries a shape
-    /// the helper cannot express.
+    /// (`grep -v pat | cut -d: -f1 | sort | head -5 > users.txt 2> errors.log`):
+    /// `__sh_pipe_in` then chains real pipes and no shell is needed. None
+    /// when a stage is not a single external command or carries a shape the
+    /// helper cannot express.
     fn pipeline_static_stages(&mut self, stages: &[Vec<IrStmt>]) -> Option<Vec<PipeStage>> {
         // an empty stage list is not a pipeline (`__sh_pipe_in(text, [])`
         // would spawn nothing and report success)
@@ -2086,12 +2091,10 @@ impl Render {
         }
         let mut out = Vec::new();
         for (i, stage) in stages.iter().enumerate() {
-            let (inner, redirs): (&[IrStmt], Option<&Vec<crate::ir::IrRedirect>>) =
-                match stage.as_slice() {
-                    [IrStmt::Expr(_)] => (stage.as_slice(), None),
-                    [IrStmt::Redirect { inner, redirects }] => (inner.as_slice(), Some(redirects)),
-                    _ => return None,
-                };
+            let (inner, redirs): (&[IrStmt], &[crate::ir::IrRedirect]) = match stage.as_slice() {
+                [IrStmt::Redirect { inner, redirects }] => (inner.as_slice(), redirects.as_slice()),
+                other => (other, &[]),
+            };
             let [IrStmt::Expr(IrExpr::Call { func, args })] = inner else {
                 return None;
             };
@@ -2113,22 +2116,18 @@ impl Render {
                 stderr: None,
                 stdout: None,
             };
-            for r in redirs.into_iter().flatten() {
+            for r in redirs {
                 let fd = r.fd.unwrap_or(1);
                 if matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) {
                     return None;
                 }
-                match (fd, r.mode.as_str()) {
-                    (2, "w") | (2, "a") if st.stderr.is_none() => {
-                        let p = self.expr(&r.target);
-                        let mode = if r.mode == "a" { "\"a\"" } else { "\"w\"" };
-                        st.stderr = Some(format!("open({p}, {mode})"));
-                    }
-                    (1, "w") | (1, "a")
-                        if st.stdout.is_none() && i + 1 == stages.len() =>
-                    {
-                        st.stdout = Some((self.expr(&r.target), r.mode == "a"));
-                    }
+                if r.mode != "w" {
+                    return None;
+                }
+                let open = format!("open({}, \"w\")", self.expr(&r.target));
+                match fd {
+                    2 if st.stderr.is_none() => st.stderr = Some(open),
+                    1 if st.stdout.is_none() && i + 1 == stages.len() => st.stdout = Some(open),
                     _ => return None,
                 }
             }
@@ -2157,10 +2156,9 @@ impl Render {
                 .join(", ");
             extra.push_str(&format!(", __errs=[{errs}]"));
         }
-        if let Some((p, append)) = stages.last().and_then(|s| s.stdout.clone()) {
+        if let Some(out) = stages.last().and_then(|s| s.stdout.as_deref()) {
             self.need_pipe_out = true;
-            let mode = if append { "\"a\"" } else { "\"w\"" };
-            extra.push_str(&format!(", __out=open({p}, {mode})"));
+            extra.push_str(&format!(", __out={out}"));
         }
         format!("__sh_pipe_in({text}, [{argvs}]{extra})")
     }
@@ -5550,6 +5548,23 @@ impl Render {
             // common `$name` form is a native int() read of the binding.
             "arith" => {
                 if let Some(IrExpr::Str(raw, _)) = args.first() {
+                    // `$( … )` operands the arith_cmdsub lift turned into
+                    // Capture arguments (the rewritten text carries
+                    // `__sh_acap<i>` where each one was). Bash substitutes
+                    // the command's TEXT into the expression before parsing
+                    // it, so bind the value as text — the same shape
+                    // `arith_bind` uses for a substitution it still sees,
+                    // and the `__sh_a…` prefix gives it the operand reader
+                    // (empty is a syntax error there, not 0).
+                    if args.len() > 1 {
+                        for (i, cap) in args.iter().skip(1).enumerate() {
+                            let name = crate::transforms::arith_cmdsub::placeholder(i);
+                            let ident = self.py_ident(&name);
+                            let val = self.expr(cap);
+                            self.written.insert(name);
+                            self.emit(&format!("{ident} = ({val}).strip()"));
+                        }
+                    }
                     // `$1` (or `${1}`) inside an arithmetic expression: bash
                     // substitutes the parameter TEXT before parsing, so an
                     // unset positional can leave `+ 0` (valid, 0) or
@@ -5557,7 +5572,7 @@ impl Render {
                     // and the parsed tree cannot tell them apart, so the
                     // ORIGINAL text goes to bash (`n=$(($1 + 0))` is 0 with
                     // no $1; `$(($1 * 100 + $2))` fails).
-                    if Self::arith_mentions_positional(raw) {
+                    if args.len() == 1 && Self::arith_mentions_positional(raw) {
                         self.need_arith_dollar = true;
                         self.need_subprocess = true;
                         // the helper raises `__ShExpandError`, which the
@@ -7218,12 +7233,7 @@ impl Render {
             }
         }
         let spec = crate::shir_passes::run_spec::run_spec(body)?;
-        if spec.stdout.is_some() || spec.argv.iter().any(|w| w.is_empty()) {
-            return None;
-        }
-        // `__sh_cap_file` has no stderr channel; the file-stdin plus `2>&1`
-        // shape is rare enough to keep the shell text path.
-        if spec.stderr.is_some() && spec.stdin.is_some() {
+        if !spec.is_capture() {
             return None;
         }
         let err = if spec.stderr.is_some() { ", __err=True" } else { "" };

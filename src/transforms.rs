@@ -177,6 +177,7 @@ pub fn transform_applies(name: &str) -> bool {
 }
 
 pub mod arith_forms;
+pub mod arith_cmdsub; // py-only: `$( … )` inside `$(( … ))` text -> Capture argument
 pub mod typeset_attrs; // `typeset -i VAR` integer attribute → later assignments become arith()
 pub mod arith_identity; // OFFER (core-requests/transforms/offered/arith-identity)
 pub mod not_identity; // not-identity: fold double negation `!(!x)` → `x` (duplicated-consistent Nots only)
