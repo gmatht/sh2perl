@@ -4178,6 +4178,152 @@ fn mentions_name(hay: &str, name: &str) -> bool {
     false
 }
 
+/// The stdin arm of `__sh_exec_child`, folded when no call site feeds it.
+///
+/// A pipe hands the producer's bytes to `__sh_spawn(…, Some(&buf))` and a
+/// here-string to `Some(<expr>.as_bytes())`; a here-document or a `<file`
+/// redirect feeds the next child through `__SH_STDIN` / `__SH_STDIN_PATH`
+/// instead. A render with neither therefore calls every spawn with `None`, so
+/// `input` is `None` and `data` is `None` at every call: the three `data`
+/// statements are dead, the `Write` import with them, and the parameter can
+/// only ever be `None`. The cut is the whole arm, not a reformatting of it:
+/// 61 corpus renders carry it and never use it.
+///
+/// Keyed to the template's own lines and call shapes. One call site the pass
+/// cannot read (an argument that is not `None`/`input`, a `write_all` it did
+/// not place) or one write to a stdin cell leaves the render exactly as it
+/// was; it also refuses to return text that still mentions `data` or `input`,
+/// so it can never dangle a reference or leave a dead argument behind.
+fn strip_dead_child_stdin(text: String) -> String {
+    const SIG: &str = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {";
+    const SIG_NONE: &str = "fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {";
+    const SIG_SPAWN: &str = "fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {";
+    const SIG_SPAWN_NONE: &str = "fn __sh_spawn(cmd: &str) -> i32 {";
+    const SIG_ARGV: &str = "fn __sh_spawn_argv(argv: &[&str], input: Option<&[u8]>) -> i32 {";
+    const SIG_ARGV_NONE: &str = "fn __sh_spawn_argv(argv: &[&str]) -> i32 {";
+    const DATA: &str = "    let data = input.map(<[u8]>::to_vec);";
+    const PIPED: &str = "    if data.is_some() { c.stdin(Stdio::piped()); }";
+    const FEED: &str = "    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }";
+    if !text.contains(SIG) || !text.contains(DATA) || !text.contains(PIPED) || !text.contains(FEED) {
+        return text;
+    }
+    // the one `write_all` this pass drops (`Write` stays: the `flush()` in the
+    // pipe test still needs it)
+    let body: String = text
+        .lines()
+        .skip_while(|l| *l != SIG)
+        .take_while(|l| *l != "}")
+        .collect::<Vec<_>>()
+        .join("\n");
+    if body.matches("write_all(").count() != 1 {
+        return text;
+    }
+    // a here-document or a `<file` still feeds the next child through a cell
+    for w in [
+        "*__SH_STDIN.lock().unwrap() = ",
+        "__SH_STDIN.lock().unwrap().replace(",
+        "*__SH_STDIN_PATH.lock().unwrap() = ",
+        "__SH_STDIN_PATH.lock().unwrap().replace(",
+    ] {
+        if text.contains(w) {
+            return text;
+        }
+    }
+    // …and every call site must pass a value this pass can prove is `None`
+    let passes_input = |l: &str| {
+        !l.starts_with("fn ")
+            && ["__sh_exec_child(", "__sh_spawn(", "__sh_spawn_argv("]
+                .iter()
+                .any(|c| l.contains(c))
+            && l.contains("Some(")
+    };
+    if text.lines().any(passes_input) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines() {
+        if l == DATA || l == PIPED || l == FEED {
+            continue;
+        }
+        let l = l
+            .replace(SIG, SIG_NONE)
+            .replace(SIG_SPAWN, SIG_SPAWN_NONE)
+            .replace(SIG_ARGV, SIG_ARGV_NONE);
+        out.push_str(&drop_input_arg(&l));
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    // nothing may still name the binding or the parameter
+    // word-bounded on BOTH sides: `symlink_metadata` is not a mention of `data`
+    let word = |hay: &str, name: &str| {
+        let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let mut from = 0usize;
+        while let Some(i) = hay[from..].find(name) {
+            let at = from + i;
+            if !ident(hay[..at].chars().next_back()) && !ident(hay[at + name.len()..].chars().next()) {
+                return true;
+            }
+            from = at + name.len();
+        }
+        false
+    };
+    if word(&out, "data") || word(&out, "input") {
+        return text;
+    }
+    out
+}
+
+/// `__sh_spawn(&x, None)` → `__sh_spawn(&x)`: drop the `input` argument from
+/// the three helpers whose parameter the pass above removed. A call whose
+/// argument list is not `(…, None)` / `(…, input)` is left alone, and a line
+/// that cannot be read comes back unchanged so the caller's own veto fires.
+fn drop_input_arg(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((i, callee)) = ["__sh_exec_child(", "__sh_spawn(", "__sh_spawn_argv("]
+        .iter()
+        .filter_map(|c| rest.find(c).map(|i| (i, *c)))
+        .min_by_key(|(i, _)| *i)
+    {
+        let at = i + callee.len();
+        let bytes = rest[at..].as_bytes();
+        let (mut depth, mut j) = (1usize, 0usize);
+        while j < bytes.len() {
+            match bytes[j] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            return line.to_string();
+        }
+        let args = &rest[at..at + j];
+        let Some((head, tail)) = args.rfind(',').map(|k| (&args[..k], args[k + 1..].trim())) else {
+            // no argument to drop: a signature, or a call this pass does not model
+            return line.to_string();
+        };
+        if !head.is_empty() && (tail == "None" || tail == "input") {
+            out.push_str(&rest[..at]);
+            out.push_str(head);
+            rest = &rest[at + j..];
+        } else {
+            out.push_str(&rest[..at + j]);
+            rest = &rest[at + j..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn strip_unwritten_prelude_cells(text: String) -> String {
     struct Cell {
         name: &'static str,
@@ -6429,6 +6575,9 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // redirect test as `a || false`; the stdin fold's own remnants are already
     // gone by the call at the end of `strip_unwritten_prelude_cells`.
     let text = prune_folded_cell_remnants(text);
+    // …and with the cell remnants gone, a child that no call site ever feeds
+    // has no stdin arm left to keep: it folds to the plain spawn.
+    let text = strip_dead_child_stdin(text);
     let text = prune_unused_imports(text);
     let text = drop_dead_rc_stores(text);
     // …which can orphan a static it was the only mention of: the first
@@ -30757,6 +30906,55 @@ echo \"n=$# 1=[$1]\"\n";
             f(r#"format!("{} {}", format!("{}", "a".to_string()), "b".to_string())"#)
                 .contains(r#"format!("{} {}", format!("{}", "a"), "b")"#)
         );
+    }
+
+    /// A child no call site feeds loses its stdin arm, and with it the `input`
+    /// parameter (which could only ever be `None`); a child that IS fed — a
+    /// pipe's `Some(&buf)`, or a here-document through the cell — keeps it.
+    #[test]
+    fn dead_child_stdin_is_folded_and_a_fed_one_kept() {
+        let base = "\
+fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let data = input.map(<[u8]>::to_vec);
+    if __SH_OUT.lock().unwrap().is_some() { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }
+    if data.is_some() { c.stdin(Stdio::piped()); }
+    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
+    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }
+    let mut out = Vec::new();
+    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }
+    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))
+}
+fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
+    let mut c = std::process::Command::new(\"bash\");
+    c.args([\"-c\", cmd]);
+    let (out, rc) = __sh_exec_child(c, input);
+    if !out.is_empty() { __sh_sink(&out); }
+    rc
+}
+fn main() {
+    __SH_RC.store(__sh_spawn(&\"ls\", None), Ordering::Relaxed);
+}
+";
+        let out = strip_dead_child_stdin(base.to_string());
+        assert!(out.contains("fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {"), "{out}");
+        assert!(out.contains("fn __sh_spawn(cmd: &str) -> i32 {"), "{out}");
+        assert!(out.contains("let (out, rc) = __sh_exec_child(c);"), "{out}");
+        assert!(out.contains("__sh_spawn(&\"ls\")"), "{out}");
+        // `Write` stays: the pipe test's `stdout().flush()` still uses it
+        assert!(out.contains("    use std::io::{Read, Write};"), "{out}");
+        assert!(!out.contains("input"), "the parameter survived:\n{out}");
+        assert!(!out.contains("data"), "the binding survived:\n{out}");
+        // a pipe feeds the child, so the arm has to stay
+        let fed = base.replace("__sh_spawn(&\"ls\", None)", "__sh_spawn(&\"ls\", Some(&__sh_buf))");
+        assert_eq!(strip_dead_child_stdin(fed.clone()), fed);
+        // …and a here-document feeds it through the cell
+        let heredoc = base.replace(
+            "__SH_RC.store(__sh_spawn(&\"ls\", None), Ordering::Relaxed);",
+            "*__SH_STDIN.lock().unwrap() = Some(Box::new(std::fs::File::open(\"x\").unwrap()));",
+        );
+        assert_eq!(strip_dead_child_stdin(heredoc.clone()), heredoc);
     }
 
     #[test]
