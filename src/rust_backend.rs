@@ -6484,9 +6484,29 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
             );
         }
     }
-    text
+    terminate_render(text)
 }
 
+/// Every render ends with exactly one newline.
+///
+/// The module is assembled from `r.out.join("\n")`, which puts no newline
+/// after the LAST line, and every pass after it keeps whatever trailing-newline
+/// state it found (`if !text.ends_with('\n') { out.pop(); }`) — so a pass can
+/// preserve the terminator but none of them ever adds one. (That is why the
+/// restore added to `strip_unwritten_prelude_cells` could not cover a render
+/// like `079_heredoc_interpolation`: it re-adds a newline that was there
+/// before, and there was none.) A file without it is not a text file: `diff`
+/// says `\ No newline at end of file`, and a tool that concatenates two renders
+/// glues the second one's `use` onto the first one's `}`. 509 of 556 corpus
+/// renders were like this; 47 happened to end on an empty line of `r.out` and
+/// so carried a terminator by accident, which is why this trims rather than
+/// only appends. `golf_rust` runs last and strips whitespace, so the
+/// terminator is set here, once, on the text that ships.
+fn terminate_render(text: String) -> String {
+    let mut out = text.trim_end_matches('\n').to_string();
+    out.push('\n');
+    out
+}
 impl Render {
     /// A line no RC observation can hide behind: no loads, no braces
     /// (joins/scopes), no diverts, no user-function calls (a callee may
@@ -28446,6 +28466,24 @@ mod tests {
                 "}\n",
             )
         );
+    }
+
+    /// Every render is a text file: exactly one newline at EOF. The module is
+    /// `r.out.join("\n")`, which puts no newline after the last line, and no
+    /// pass ever adds one — so a program that ends on a `}` (a heredoc body,
+    /// `079_heredoc_interpolation`, `heredoc-tabs`) shipped without it.
+    #[test]
+    fn render_ends_with_exactly_one_newline() {
+        for src in [
+            "echo hello\n",
+            "cat <<EOF\nhi\nEOF\n",
+            "printf 'a\\n'\n",
+            "if true; then echo x; fi\n",
+        ] {
+            let out = render(src);
+            assert!(out.ends_with('\n'), "no terminator for {src:?}:\n{out}");
+            assert!(!out.ends_with("\n\n"), "double terminator for {src:?}:\n{out}");
+        }
     }
 
     /// The word `path` in a comment in some other function is prose, not a
