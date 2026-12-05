@@ -146,6 +146,28 @@ fn a_file_stdin_capture_runs_without_a_shell() {
     );
 }
 
+/// A file-stdin capture's own status is the command's, not a stale `$?`:
+/// the helper records it and the enclosing assignment does not reset it.
+#[test]
+fn a_file_capture_keeps_its_command_status() {
+    let py = render_and_compare(
+        "capfilerc",
+        "d=$(mktemp -d)\nprintf 'abc\\n' > \"$d/f\"\nx=$(grep -q zzz < \"$d/f\")\necho \"rc=$?\"\nrm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap_file([\"grep\", \"-q\", \"zzz\"], "),
+        "the file is fd 0 of a literal argv:\n{py}"
+    );
+    assert!(
+        py.contains("__sh_rc = __r.returncode"),
+        "the helper records the command's status:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static file capture:\n{py}"
+    );
+}
+
 /// `$(tr … <<< value)` — the herestring payload is the captured argv's
 /// stdin (`input=`), so the pipe needs no shell to spell it.
 #[test]

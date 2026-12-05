@@ -1009,8 +1009,7 @@ impl Render {
         ("__sh_ps_run", &["__sh_bash"]),
         ("__sh_arith_dollar", &["__sh_bash"]),
         ("__sh_cap", &[]),
-        // `$(cmd < file)`: one argv + one stdin path, no shell — but it
-        // builds the child env, so it needs `__sh_env`.
+        // `$(cmd < file)`: one argv + one stdin path, no shell and no env.
         ("__sh_cap_file", &[]),
         // static pipeline: real pipes, no shell, but the child env is here
         ("__sh_pipe_in", &[]),
@@ -1368,10 +1367,7 @@ impl Render {
         // use. Recorded here because every capture reaches the output through
         // `emit`, so no call-site spelling can be forgotten (`cur_stmt` is
         // `None` for the preamble, where the `def __sh_cap(` line itself lives).
-        if t.contains("__sh_cap(")
-            || t.contains("__sh_cap_fd(")
-            || t.contains("__sh_cap_file(")
-        {
+        if Self::mentions_rc_capture(t) {
             let live = self.cur_stmt.is_some() && self.rc_live();
             self.rc_capture_sites.push(live);
         }
@@ -2671,28 +2667,6 @@ impl Render {
                                                     [IrExpr::Str(c, _)] if c == "cat"));
                                     if is_cat {
                                         return Self::py_str(content.trim_end_matches('\n'));
-                                    }
-                                }
-                            }
-                            if r.fd.unwrap_or(0) == 0 && r.mode == "r" {
-                                if let Some(path) = Self::redirect_target_lit(&r.target) {
-                                    if let [IrStmt::Expr(IrExpr::Call {
-                                        func,
-                                        args: eargs,
-                                    })] = inner.as_slice()
-                                    {
-                                        if matches!(func.as_str(), "exec" | "builtin")
-                                            && matches!(eargs.first(), Some(IrExpr::Str(..)))
-                                        {
-                                            let argv = self.build_argv(eargs);
-                                            self.need_cap_file = true;
-                                            self.need_subprocess = true;
-                                            return format!(
-                                                "__sh_cap_file([{}], {})",
-                                                argv.join(", "),
-                                                Self::py_str(&path)
-                                            );
-                                        }
                                     }
                                 }
                             }
@@ -4039,8 +4013,8 @@ impl Render {
                 if args.len() == 1 {
                     if let IrExpr::Arrow(body) = &args[0] {
                         let code = self.expr(&IrExpr::Arrow(body.clone()));
-                        if code.starts_with("__sh_cap")
-                            || code.starts_with("__sh_cap_fd(")
+                        if Self::is_rc_capture(&code)
+                            || code.starts_with("__sh_capture_out(")
                             || code.starts_with('(')
                         {
                             return code;
@@ -4059,9 +4033,7 @@ impl Render {
                     // `.split()` is bash field splitting: runs of IFS
                     // whitespace separate words and produce no empty
                     // fields.
-                    if code.starts_with("__sh_cap(")
-                        || code.starts_with("__sh_cap_fd(")
-                        || code.starts_with("__sh_cap_file(")
+                    if Self::is_rc_capture(&code)
                         || code.starts_with("__sh_cv")
                         || code.starts_with('(')
                     {
@@ -7014,11 +6986,7 @@ impl Render {
         if c.starts_with("__sh_exec([") || Self::is_native_rc(&c) {
             return (vec![], format!("({c} == 0)"));
         }
-        if c.starts_with("__sh_cap(")
-            || c.starts_with("__sh_cap_fd(")
-            || c.starts_with("__sh_cap_file(")
-            || c.starts_with("__sh_bash(")
-        {
+        if Self::is_rc_capture(&c) || c.starts_with("__sh_bash(") {
             return (
                 vec![format!("__sh_c = {c}")],
                 "__sh_rc == 0".to_string(),
@@ -7214,7 +7182,7 @@ impl Render {
         // Normalise the Call dialect to the statement one the verdict reads.
         if let [IrStmt::Expr(IrExpr::Call { func, .. })] = body {
             if func == "redirect" {
-                let conv = self.stage_dialect_list(body)?;
+                let conv = self.stage_dialect(body)?;
                 return self.static_capture(&conv);
             }
         }
@@ -7720,6 +7688,18 @@ impl Render {
         else {
             return None;
         };
+        // The shared verdict first: one literal argv with a herestring or an
+        // input file is a plain run (`__sh_cap` / `__sh_cap_file`), whichever
+        // dialect the Call arrived in. `static_capture` normalises
+        // `redirect(Arrow[cmd], specs)` to the statement shape the verdict
+        // reads, so this function owns only the shell-text fallback.
+        let stmt = IrStmt::Expr(IrExpr::Call {
+            func: "redirect".to_string(),
+            args: args.to_vec(),
+        });
+        if let Some(cap) = self.static_capture(std::slice::from_ref(&stmt)) {
+            return Some(cap);
+        }
         // `$( (cmd; cmd) 3>&- )` — the body is a subshell whose own
         // statements must be flattened before shell-texting.
         let flat = Self::flatten_subs(body);
@@ -7774,52 +7754,6 @@ impl Render {
                         "__sh_cap_fd([{}], {env}, {err})",
                         argv.join(", ")
                     ));
-                }
-            }
-        }
-        // A run the shared `run_spec` can spell with no shell at all: a
-        // literal argv plus a herestring payload (`$(tr a-z A-Z <<< "x")`)
-        // or an input file (`$(wc -c < "$file")`, whose path may be a
-        // variable — `__sh_cap_file` takes it as a value). fd 2 and a
-        // descriptor dup are exactly what it refuses, so they keep the
-        // shell-text path below.
-        {
-            let mut conv: Vec<crate::ir::IrRedirect> = Vec::with_capacity(redirs.len());
-            let mut convertible = true;
-            for r in redirs {
-                let IrExpr::Object(props) = r else {
-                    convertible = false;
-                    break;
-                };
-                let (mut fd, mut mode, mut target) = (None, String::new(), None);
-                for (k, v) in props {
-                    match (k.as_str(), v) {
-                        ("fd", IrExpr::Int(n)) => fd = Some(*n as i32),
-                        ("mode", IrExpr::Str(m, _)) => mode = m.clone(),
-                        ("target", t) => target = Some(t.clone()),
-                        _ => {}
-                    }
-                }
-                match target {
-                    Some(t) => conv.push(crate::ir::IrRedirect {
-                        fd,
-                        mode,
-                        target: t,
-                        interpolate: true,
-                    }),
-                    None => {
-                        convertible = false;
-                        break;
-                    }
-                }
-            }
-            if convertible {
-                let stmt = IrStmt::Redirect {
-                    inner: flat.clone(),
-                    redirects: conv,
-                };
-                if let Some(cap) = self.static_capture(std::slice::from_ref(&stmt)) {
-                    return Some(cap);
                 }
             }
         }
@@ -10269,6 +10203,37 @@ impl Render {
         }
     }
 
+    /// The value-returning capture helpers whose child status lands in
+    /// `__sh_rc` (`__sh_capture_out` is the C out-param channel and leaves
+    /// the register alone). Enumerated once: a guard that re-spells them can
+    /// miss a new one, which is how `__sh_cap_file` was absent from
+    /// `rc_reset_if_native` (the assignment then cleared the status it had
+    /// just recorded).
+    const RC_CAPTURE_CALLS: &'static [&'static str] =
+        &["__sh_cap(", "__sh_cap_fd(", "__sh_cap_file("];
+
+    /// Does this rendered VALUE come from a helper that records `$?`?
+    fn is_rc_capture(x: &str) -> bool {
+        Self::RC_CAPTURE_CALLS.iter().any(|h| x.starts_with(h))
+    }
+
+    /// Does this rendered TEXT (a line, an RHS) mention such a helper?
+    fn mentions_rc_capture(x: &str) -> bool {
+        Self::RC_CAPTURE_CALLS.iter().any(|h| x.contains(h))
+    }
+
+    /// Whether the capture helpers must record the child's status: a later
+    /// `$?` read reaches one of the capture sites, or a runtime body reads
+    /// the register. One place for the three helpers that share the rule.
+    fn cap_keeps_rc(&self) -> bool {
+        crate::shir_passes::status_register::capture_keeps_register(&self.rc_capture_sites)
+            || crate::shir_passes::status_register::preamble_reads_register(
+                self.sh2_calls
+                    .iter()
+                    .filter_map(|n| Render::runtime_body(n.as_str())),
+            )
+    }
+
     /// A statement whose EXPRESSION is the side effect (an external command,
     /// a fallible builtin, a test used for its status). The status store and
     /// the effect share one line in the classic form; in lazy mode the
@@ -10301,8 +10266,7 @@ impl Render {
     /// Reset `$?` after an assignment whose RHS is a native value (see
     /// the Assign arm: a capture/external RHS owns the status itself).
     fn rc_reset_if_native(&mut self, rhs: &str) {
-        if !rhs.contains("__sh_cap(")
-            && !rhs.contains("__sh_cap_fd(")
+        if !Self::mentions_rc_capture(rhs)
             && !rhs.contains("__sh_exec(")
             && !rhs.contains("__sh_bash(")
             && !rhs.contains("subprocess.")
@@ -13955,13 +13919,7 @@ impl Render {
             self.emit("    finally:");
             self.emit("        if __e:");
             self.emit("            __e.close()");
-            let cap_rc = crate::shir_passes::status_register::capture_keeps_register(
-                &self.rc_capture_sites,
-            ) || crate::shir_passes::status_register::preamble_reads_register(
-                self.sh2_calls
-                    .iter()
-                    .filter_map(|n| Render::runtime_body(n.as_str())),
-            );
+            let cap_rc = self.cap_keeps_rc();
             if cap_rc {
                 self.emit("    globals()[\"__sh_rc\"] = __r.returncode");
             }
@@ -14044,16 +14002,28 @@ impl Render {
         }
         if self.need_cap_file {
             // `$(wc -l < file)`: the argv IS the command, so no shell is
-            // needed to wire one stdin pipe. Returns the captured text; the
-            // status is the caller's business, exactly like `__sh_bash`.
+            // needed to wire one stdin pipe. Returns the captured text and,
+            // like `__sh_cap`, records the child's status when a later `$?`
+            // read can reach it (bash sets `$?` to the command, or to 1 when
+            // the redirect itself fails).
+            let cap_rc = self.cap_keeps_rc();
             self.emit("def __sh_cap_file(argv, path):");
             self.emit("    import subprocess");
+            if cap_rc {
+                self.emit("    global __sh_rc");
+            }
             self.emit("    argv = [str(_x) for _a in argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
             self.emit("    try:");
             self.emit("        with open(path, \"rb\") as _f:");
             self.emit("            __r = subprocess.run(argv, stdin=_f, stdout=subprocess.PIPE)");
             self.emit("    except OSError:");
+            if cap_rc {
+                self.emit("        __sh_rc = 1");
+            }
             self.emit("        return \"\"");
+            if cap_rc {
+                self.emit("    __sh_rc = __r.returncode");
+            }
             self.emit("    return __r.stdout.decode(errors=\"replace\").rstrip(chr(10))");
             self.emit("");
         }
@@ -14280,13 +14250,7 @@ impl Render {
             // `sh2_redirect`/`sh2_block` seams take a capture as their
             // argument and branch on its status, so the status must land in
             // the register even though no body line reads it.
-            let cap_rc = crate::shir_passes::status_register::capture_keeps_register(
-                &self.rc_capture_sites,
-            ) || crate::shir_passes::status_register::preamble_reads_register(
-                self.sh2_calls
-                    .iter()
-                    .filter_map(|n| Render::runtime_body(n.as_str())),
-            );
+            let cap_rc = self.cap_keeps_rc();
             // `__in` is the capture's stdin (`$(tr … <<< value)`): the
             // herestring payload is a VALUE, not shell text, so the argv
             // runs with `input=` and no shell is needed to wire the pipe.

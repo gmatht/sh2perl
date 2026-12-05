@@ -123,7 +123,12 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
     let mut stdin = None;
     let mut stdout = None;
     for r in redirects {
-        let fd = r.fd.unwrap_or(1);
+        // bash's default descriptor depends on the operator: an input
+        // redirect (`<`, `<<<`) targets fd 0, an output one fd 1. A caller
+        // dialect that omits `fd` must not be read as stdout.
+        let fd = r
+            .fd
+            .unwrap_or(if matches!(r.mode.as_str(), "r" | "herestring") { 0 } else { 1 });
         match (fd, r.mode.as_str()) {
             (0, "herestring") if stdin.is_none() => {
                 stdin = Some(StdinPayload::HereString(r.target.clone()));
@@ -260,6 +265,18 @@ mod tests {
         }])
         .expect("one static command with a file stdin is a spec");
         assert_eq!(got.argv, ["wc", "-c"]);
+        assert_eq!(got.stdin, Some(StdinPayload::File(dyn_path.clone())));
+        // A dialect that omits `fd` on an input redirect is still fd 0.
+        let got = run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["wc", "-c"]))],
+            redirects: vec![IrRedirect {
+                fd: None,
+                mode: "r".to_string(),
+                target: dyn_path.clone(),
+                interpolate: true,
+            }],
+        }])
+        .expect("an fd-less input redirect is fd 0");
         assert_eq!(got.stdin, Some(StdinPayload::File(dyn_path)));
         // `0<&0` is a dup and a glob is still rewritten by the shell
         for bad in [
