@@ -4291,7 +4291,125 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
     if !out.ends_with('\n') {
         tidy.pop();
     }
-    tidy
+    prune_folded_cell_remnants(tidy)
+}
+
+/// Drop the statements a folded prelude cell leaves behind.
+///
+/// `strip_unwritten_prelude_cells` makes a dead cell's read literal and takes
+/// its declaration and save/restore pair with it, but the statements around it
+/// survive, and every one of them only existed to feed the cell:
+///
+/// * `let path = None::<std::path::PathBuf>;` — a binding initialised with the
+///   folded read itself, now a local that holds a constant;
+/// * `if data.is_none() && path.is_none() { data = None; }` — when the guard
+///   holds, `data` is already `None`, so assigning `None` is a no-op and the
+///   statement is one;
+/// * the redirect test's trailing ` || false`, which
+///   `strip_dead_outfile_cell` manufactures when it folds
+///   `__SH_OUTFILE_TL…is_some()`: `a || false` is `a`;
+/// * `if let (None, Some(p)) = (&data, &path) { … }` — `path` is the literal
+///   `None` above, so the pattern never matches and the block never runs.
+///
+/// Every fold is keyed to a literal this file's own templates emit, so an
+/// unfolded render is untouched: a real `let path = <expr>;` is never dropped,
+/// and ONE mention of the binding in a shape this pass does not model makes it
+/// leave the render exactly as it was — it never dangles a reference. `let mut
+/// data` also loses its `mut` when the no-op assignment was its only write, so
+/// the fold does not trade bytes for an `unused_mut` warning in 151 programs.
+fn prune_folded_cell_remnants(text: String) -> String {
+    const NONE_PATH: &str = " = None::<std::path::PathBuf>;";
+    let lines: Vec<&str> = text.lines().collect();
+    // word-bounded: `path` must not match `__SH_STDIN_PATH` or `pathbuf`
+    let word = |hay: &str, name: &str| -> bool {
+        let mut start = 0usize;
+        while let Some(i) = hay[start..].find(name) {
+            let at = start + i;
+            let before = hay[..at].chars().next_back();
+            let after = hay[at + name.len()..].chars().next();
+            let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !ident(before) && !ident(after) {
+                return true;
+            }
+            start = at + name.len();
+        }
+        false
+    };
+    let mut folded: Vec<&str> = Vec::new();
+    for l in &lines {
+        if let Some(name) = l.trim().strip_prefix("let ").and_then(|r| r.strip_suffix(NONE_PATH))
+        {
+            if !name.is_empty() && !name.contains(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                folded.push(name);
+            }
+        }
+    }
+    let mut dead = vec![false; lines.len()];
+    // the no-op assignment was the only other write `data` had
+    let mut wrote_noop = false;
+    for name in &folded {
+        let decl = format!("let {name}{NONE_PATH}");
+        let guard = format!("if data.is_none() && {name}.is_none() {{");
+        let pattern = format!(") = (&data, &{name})");
+        let Some(at) = lines.iter().position(|l| l.trim() == decl) else {
+            continue;
+        };
+        // Only the function that declares the binding can mention it: a comment
+        // further down the module (`rm: a missing path is not an error`) is prose
+        // about a different `path`, and treating it as a mention would bail on
+        // every render whose body happens to say the word.
+        let lo = lines[..at].iter().rposition(|l| l.starts_with("fn ")).unwrap_or(0);
+        let hi = lines[at..]
+            .iter()
+            .position(|l| *l == "}")
+            .map_or(lines.len(), |i| at + i);
+        let mut dead_here = vec![at];
+        let mut saw_noop = false;
+        let mut known = true;
+        for (i, l) in lines.iter().enumerate().take(hi).skip(lo) {
+            let t = l.trim();
+            if i == at || !word(l, name) {
+                continue;
+            }
+            if t == guard
+                && i + 2 < lines.len()
+                && lines[i + 1].trim() == "data = None;"
+                && lines[i + 2].trim() == "}"
+            {
+                dead_here.extend([i, i + 1, i + 2]);
+                saw_noop = true;
+            } else if t.starts_with("if let (None, Some(") && t.contains(&pattern) && t.ends_with('}')
+            {
+                dead_here.push(i);
+            } else {
+                known = false;
+                break;
+            }
+        }
+        if known {
+            // a bail leaves the no-op in place, and then `data` IS written
+            wrote_noop |= saw_noop;
+            for i in dead_here {
+                dead[i] = true;
+            }
+        }
+    }
+    // no early return: `a || false` is `a` on any render, folded or not
+    let mut out = String::with_capacity(text.len());
+    for (i, l) in lines.iter().enumerate() {
+        if dead[i] {
+            continue;
+        }
+        out.push_str(&l.replace(" || false {", " {"));
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    if wrote_noop {
+        out = out.replace("let mut data = input.map", "let data = input.map");
+    }
+    out
 }
 
 /// Drop `use` lines (and members of a grouped `use`) nothing in the render
@@ -6307,6 +6425,10 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     let text = seed_positional_argv(text);
     let text = strip_unwritten_prelude_cells(text);
     let text = strip_dead_outfile_cell(text);
+    // `strip_dead_outfile_cell` folds its cell into `false`, leaving the
+    // redirect test as `a || false`; the stdin fold's own remnants are already
+    // gone by the call at the end of `strip_unwritten_prelude_cells`.
+    let text = prune_folded_cell_remnants(text);
     let text = prune_unused_imports(text);
     let text = drop_dead_rc_stores(text);
     // …which can orphan a static it was the only mention of: the first
@@ -28297,6 +28419,79 @@ mod tests {
         shir_to_rust(&prog)
     }
 
+    /// The stdin/path fold leaves statements that only fed the folded cell; the
+    /// remnant pruner must take all of them and nothing else.
+    #[test]
+    fn folded_cell_remnants_drop_only_the_dead_statements() {
+        let src = concat!(
+            "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n",
+            "    let path = None::<std::path::PathBuf>;\n",
+            "    let mut data = input.map(<[u8]>::to_vec);\n",
+            "    if data.is_none() && path.is_none() {\n",
+            "        data = None;\n",
+            "    }\n",
+            "    if __SH_OUT.lock().unwrap().is_some() || false { a(); } else { b(); }\n",
+            "    if let (None, Some(p)) = (&data, &path) { if let Ok(f) = std::fs::File::open(p) { c(); } }\n",
+            "    if data.is_some() { d(); }\n",
+            "}\n",
+        );
+        let out = prune_folded_cell_remnants(src.to_string());
+        assert_eq!(
+            out,
+            concat!(
+                "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n",
+                "    let data = input.map(<[u8]>::to_vec);\n",
+                "    if __SH_OUT.lock().unwrap().is_some() { a(); } else { b(); }\n",
+                "    if data.is_some() { d(); }\n",
+                "}\n",
+            )
+        );
+    }
+
+    /// The word `path` in a comment in some other function is prose, not a
+    /// mention of this binding: the scan is scoped to the declaring function,
+    /// or the `rm` bodies' `-f: a missing path is not an error` would bail on
+    /// every render that carries the helper.
+    #[test]
+    fn folded_cell_remnants_ignore_the_word_path_in_other_functions() {
+        let src = concat!(
+            "fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {\n",
+            "    let path = None::<std::path::PathBuf>;\n",
+            "    let mut data = input.map(<[u8]>::to_vec);\n",
+            "    if data.is_none() && path.is_none() {\n",
+            "        data = None;\n",
+            "    }\n",
+            "    if let (None, Some(p)) = (&data, &path) { g(p); }\n",
+            "    if data.is_some() { d(); }\n",
+            "}\n",
+            "fn rm() {\n",
+            "    if e.kind() == NotFound { /* -f: a missing path is not an error */ } else {}\n",
+            "}\n",
+        );
+        let out = prune_folded_cell_remnants(src.to_string());
+        assert!(!out.contains("None::<std::path::PathBuf>"), "{out}");
+        assert!(!out.contains("let mut data"), "{out}");
+        assert!(out.contains("if data.is_some() { d(); }"), "{out}");
+        assert!(out.contains("/* -f: a missing path is not an error */"), "{out}");
+    }
+
+    /// A real `let path = <expr>;` belongs to a different program: every line of
+    /// it must survive, including a `path` mention the pruner does not model.
+    #[test]
+    fn folded_cell_remnants_keep_a_live_path_binding() {
+        let src = concat!(
+            "fn f() {\n",
+            "    let path = pick();\n",
+            "    let mut data = input.map(<[u8]>::to_vec);\n",
+            "    if data.is_none() && path.is_none() {\n",
+            "        data = Some(read(path.clone()));\n",
+            "    }\n",
+            "    if let (None, Some(p)) = (&data, &path) { g(p); }\n",
+            "}\n",
+        );
+        assert_eq!(prune_folded_cell_remnants(src.to_string()), src);
+    }
+
     /// `${#s}` is an INTEGER in `$((…))` but a STRING as a shell value, so
     /// `len=${#s}` must bind text. The `StrLen` node in `expr_any` used to
     /// render bare `s.len() as i64`: the local was an i64 while every numeric
@@ -34610,22 +34805,29 @@ rm -rf \"$d\"\n";
         assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
     }
 
-    /// The three stdin shapes of `__sh_spawn_argv`: inherited (no redirect —
-    /// the child must read the parent's stdin, which is what the dropped
+    /// The stdin shapes of `__sh_spawn_argv`: inherited (no redirect — the
+    /// child must read the parent's stdin, which is what the dropped
     /// `c.stdin(inherit())` was about), piped (`printf | sort`, the helper
-    /// writes the bytes in), and redirected from a file (`wc -l < file`,
-    /// the `Stdio::from(f)` arm).
+    /// writes the bytes in), and redirected from a file (`sort < file`, which
+    /// the redirect pass lowers into the spawn string, so the child's own
+    /// `<` does the work).
+    ///
+    /// This used `wc -l < file`, whose count is now folded to a direct
+    /// `read_to_string` — no child, so it no longer reaches `__sh_spawn_argv`
+    /// at all, and with no writer left for `__SH_STDIN_PATH` the prelude fold
+    /// (rightly) takes the `Stdio::from(f)` arm out of `__sh_exec_child`. The
+    /// redirect still has to reach a child, which `sort < file` does.
     #[test]
     fn spawn_argv_helper_inherits_pipes_and_redirects_stdin_like_bash() {
         let src = "sort\n\
 printf 'b\\na\\n' | sort\n\
 printf 'f1\\nf2\\n' > /tmp/sh2_stdin_battery.txt\n\
-wc -l < /tmp/sh2_stdin_battery.txt\n\
+sort < /tmp/sh2_stdin_battery.txt\n\
 rm -f /tmp/sh2_stdin_battery.txt\n";
         let out = render_rs(src);
         assert!(
-            out.contains("fn __sh_spawn_argv(") && out.contains("Stdio::from(f)"),
-            "the redirected-stdin arm is gone:\n{out}"
+            out.contains("fn __sh_spawn_argv(") && out.contains(" < {}"),
+            "the redirected-stdin spawn is gone:\n{out}"
         );
         let stdin = b"z\ny\n";
         let (rs_out, rs_rc) = {
