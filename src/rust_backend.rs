@@ -21114,15 +21114,13 @@ fn helper_source(h: &str) -> &'static str {
 }"#,
         "mktemp" => r#"fn __sh_mktemp(dir: bool, tmpl: &str) -> String {
     let tmpdir = std::env::var("TMPDIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/tmp".into());
-    let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXXXXXX", tmpdir.trim_end_matches('/')) } else { tmpl.to_owned() };
-    let base = t.trim_end_matches('X');
-    let nx = match t.len() - base.len() { 0 => 10, n => n };
-    let cs = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXXXXXX", tmpdir.trim_end_matches('/')) } else { tmpl.into() };
+    let base = t.trim_end_matches('X'); let nx = match t.len() - base.len() { 0 => 10, n => n };
     for n in 0..100000u64 {
-        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u64);
+        let ns = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.subsec_nanos() as u64);
         let mut x = ((std::process::id() as u64).wrapping_mul(1_000_003) ^ n.wrapping_mul(7_919) ^ ns) | 1;
         let mut s = base.to_owned();
-        for _ in 0..nx { s.push(cs[(x % 62) as usize] as char); x /= 62; }
+        for _ in 0..nx { s.push(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[(x % 62) as usize] as char); x /= 62; }
         // `File::create_new` / `create_dir` are atomic: an existing name fails
         // and the loop draws another (the uniqueness mktemp(1) guarantees).
         let ok = if dir { std::fs::create_dir(&s).is_ok() } else { std::fs::File::create_new(&s).is_ok() };
