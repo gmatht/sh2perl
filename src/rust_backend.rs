@@ -4229,32 +4229,52 @@ fn strip_dead_child_stdin(text: String) -> String {
             return text;
         }
     }
-    // …and every call site must pass a value this pass can prove is `None`
-    let passes_input = |l: &str| {
-        !l.starts_with("fn ")
-            && ["__sh_exec_child(", "__sh_spawn(", "__sh_spawn_argv("]
-                .iter()
-                .any(|c| l.contains(c))
-            && l.contains("Some(")
+    // …and every call site must pass, as its LAST argument, exactly the value
+    // this pass is about to remove: `None` (nothing is fed) or `input` (the
+    // helper forwarding its own parameter). A call this pass cannot read — a
+    // buffer, any other name, an unbalanced argument list — vetoes the whole
+    // render, because rewriting the signature under a call that was not
+    // edited emits a program that does not compile. The old check accepted any
+    // line holding `Some(`, so `__sh_exec_child(c, buf)` passed it: signature
+    // rewritten, call left as-is.
+    let droppable = |l: &str| {
+        let mut from = 0usize;
+        while let Some((_, at, end)) = child_call_span(l, from) {
+            if input_arg_tail(&l[at..end]).is_none() {
+                return false;
+            }
+            from = end;
+        }
+        true
     };
-    if text.lines().any(passes_input) {
+    if text
+        .lines()
+        .filter(|l| !l.starts_with("fn "))
+        .any(|l| !droppable(l))
+    {
         return text;
     }
-    let mut out = String::with_capacity(text.len());
-    for l in text.lines() {
-        if l == DATA || l == PIPED || l == FEED {
-            continue;
+    // the closure is what makes the rewrite fallible without moving `text`
+    // (the veto above should already have ruled out every bail-out here)
+    let folded = (|| -> Option<String> {
+        let mut out = String::with_capacity(text.len());
+        for l in text.lines() {
+            if l == DATA || l == PIPED || l == FEED {
+                continue;
+            }
+            let l = l
+                .replace(SIG, SIG_NONE)
+                .replace(SIG_SPAWN, SIG_SPAWN_NONE)
+                .replace(SIG_ARGV, SIG_ARGV_NONE);
+            out.push_str(&drop_input_arg(&l)?);
+            out.push('\n');
         }
-        let l = l
-            .replace(SIG, SIG_NONE)
-            .replace(SIG_SPAWN, SIG_SPAWN_NONE)
-            .replace(SIG_ARGV, SIG_ARGV_NONE);
-        out.push_str(&drop_input_arg(&l));
-        out.push('\n');
-    }
-    if !text.ends_with('\n') {
-        out.pop();
-    }
+        if !text.ends_with('\n') {
+            out.pop();
+        }
+        Some(out)
+    })();
+    let Some(out) = folded else { return text };
     // nothing may still name the binding or the parameter
     // word-bounded on BOTH sides: `symlink_metadata` is not a mention of `data`
     let word = |hay: &str, name: &str| {
@@ -4275,53 +4295,67 @@ fn strip_dead_child_stdin(text: String) -> String {
     out
 }
 
-/// `__sh_spawn(&x, None)` → `__sh_spawn(&x)`: drop the `input` argument from
-/// the three helpers whose parameter the pass above removed. A call whose
-/// argument list is not `(…, None)` / `(…, input)` is left alone, and a line
-/// that cannot be read comes back unchanged so the caller's own veto fires.
-fn drop_input_arg(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some((i, callee)) = ["__sh_exec_child(", "__sh_spawn(", "__sh_spawn_argv("]
+/// Where the argument list of the next `__sh_exec_child` / `__sh_spawn` /
+/// `__sh_spawn_argv` call in `line` starts and ends (the index of its closing
+/// `)`), as `(callee, args_start, args_end)` with `args_start` past the `(`.
+/// `None` when the '(' does not balance on this line — a call the pass cannot
+/// read, which both the veto and the rewriter treat as "leave it alone".
+fn child_call_span(line: &str, from: usize) -> Option<(usize, usize, usize)> {
+    let (i, callee) = ["__sh_exec_child(", "__sh_spawn(", "__sh_spawn_argv("]
         .iter()
-        .filter_map(|c| rest.find(c).map(|i| (i, *c)))
-        .min_by_key(|(i, _)| *i)
-    {
-        let at = i + callee.len();
-        let bytes = rest[at..].as_bytes();
-        let (mut depth, mut j) = (1usize, 0usize);
-        while j < bytes.len() {
-            match bytes[j] {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
+        .filter_map(|c| line.get(from..)?.find(c).map(|i| (from + i, *c)))
+        .min_by_key(|(i, _)| *i)?;
+    let at = i + callee.len();
+    let bytes = line.as_bytes();
+    let (mut depth, mut j) = (1usize, 0usize);
+    while at + j < bytes.len() {
+        match bytes[at + j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, at, at + j));
                 }
-                _ => {}
             }
-            j += 1;
+            _ => {}
         }
-        if depth != 0 {
-            return line.to_string();
-        }
-        let args = &rest[at..at + j];
-        let Some((head, tail)) = args.rfind(',').map(|k| (&args[..k], args[k + 1..].trim())) else {
-            // no argument to drop: a signature, or a call this pass does not model
-            return line.to_string();
-        };
-        if !head.is_empty() && (tail == "None" || tail == "input") {
-            out.push_str(&rest[..at]);
-            out.push_str(head);
-            rest = &rest[at + j..];
-        } else {
-            out.push_str(&rest[..at + j]);
-            rest = &rest[at + j..];
-        }
+        j += 1;
     }
-    out.push_str(rest);
-    out
+    None
+}
+
+/// The last argument of a call whose argument span the caller has found, when
+/// that argument is the `input` slot: `None` (nothing is fed) or `input` (the
+/// helper forwarding its own parameter). Any other value — `Some(&buf)`, a bare
+/// identifier, a single-argument call with no slot at all — is `None`, and the
+/// caller must then leave the render untouched rather than edit a signature
+/// under a call it cannot also edit.
+fn input_arg_tail(args: &str) -> Option<&str> {
+    let (head, tail) = args.rfind(',').map(|k| (&args[..k], args[k + 1..].trim()))?;
+    if head.is_empty() || (tail != "None" && tail != "input") {
+        return None;
+    }
+    Some(head)
+}
+
+/// `__sh_spawn(&x, None)` → `__sh_spawn(&x)`: drop the `input` argument from
+/// the three helpers whose parameter the pass above removed. `None` when some
+/// call on the line is not a `(…, None)` / `(…, input)` shape this pass models;
+/// the caller then keeps the render as it was.
+fn drop_input_arg(line: &str) -> Option<String> {
+    // a definition carries no call; its signature was rewritten by the caller
+    if line.starts_with("fn ") {
+        return Some(line.to_string());
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = 0usize;
+    while let Some((at, end)) = child_call_span(line, rest).map(|(_, at, end)| (at, end)) {
+        out.push_str(&line[rest..at]);
+        out.push_str(input_arg_tail(&line[at..end])?);
+        rest = end;
+    }
+    out.push_str(&line[rest..]);
+    Some(out)
 }
 
 fn strip_unwritten_prelude_cells(text: String) -> String {
@@ -30955,6 +30989,64 @@ fn main() {
             "*__SH_STDIN.lock().unwrap() = Some(Box::new(std::fs::File::open(\"x\").unwrap()));",
         );
         assert_eq!(strip_dead_child_stdin(heredoc.clone()), heredoc);
+        // …and a call whose last argument is neither `None` nor `input` is one
+        // this pass cannot edit: it must leave the WHOLE render alone, the
+        // signature included. It used to accept any line carrying `Some(`, so a
+        // plain buffer name slipped past the veto, the signature lost its
+        // parameter and the untouched call no longer compiled.
+        let unreadable = base.replace("__sh_exec_child(c, input)", "__sh_exec_child(c, buf)");
+        assert_eq!(strip_dead_child_stdin(unreadable.clone()), unreadable);
+        // the same for a single-argument call: no argument slot to drop
+        let short = base.replace("__sh_spawn(&\"ls\", None)", "__sh_spawn(&\"ls\")");
+        assert_eq!(strip_dead_child_stdin(short.clone()), short);
+    }
+
+    /// The fold on a REAL render, not a hand-written fragment: `ls -d /` spawns
+    /// a child and feeds it nothing, so the whole stdin arm and the `input`
+    /// parameter go and the program must still compile and print what bash
+    /// prints. A pipe hands its producer's bytes to the child, so that render
+    /// keeps the arm and the `Some(&buf)` call that needs it.
+    #[test]
+    fn a_real_spawn_render_drops_its_stdin_arm_and_a_pipe_render_keeps_it() {
+        let src = "ls -d /\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {"),
+            "the stdin arm survived a render that never feeds a child:\n{out}"
+        );
+        assert!(
+            out.contains("fn __sh_spawn_argv(argv: &[&str]) -> i32 {"),
+            "the forwarding helper kept its `input` parameter:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_spawn_argv(argv)\n") || out.contains("__sh_spawn_argv(argv);"),
+            "the forwarding call kept its `None` argument:\n{out}"
+        );
+        assert!(!out.contains("input"), "`input` still named:\n{out}");
+        assert!(!out.contains("let data"), "the `data` binding survived:\n{out}");
+        assert!(
+            !out.contains("c.stdin(Stdio::piped())"),
+            "the pipe test survived:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("dead_stdin_arm", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(rs_out, sh_out, "stdout differs from bash:\n{out}");
+        assert_eq!(rs_rc, sh_rc, "status differs from bash:\n{out}");
+
+        let piped = render_rs("echo hi | cat\n");
+        assert!(
+            piped.contains("fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {"),
+            "a fed child lost the arm its call site needs:\n{piped}"
+        );
+        assert!(
+            piped.contains("__sh_spawn(\"'cat'\", Some(&__sh_pbuf0))")
+                || piped.contains("Some(&__sh_pbuf0)"),
+            "the pipe's `Some(&buf)` call site went missing:\n{piped}"
+        );
+        assert!(
+            piped.contains("c.stdin(Stdio::piped())"),
+            "the pipe test that feeds it went missing:\n{piped}"
+        );
     }
 
     #[test]
