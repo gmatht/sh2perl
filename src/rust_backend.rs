@@ -4767,6 +4767,7 @@ fn drop_dead_rc_stores(text: String) -> String {
     let keep_trailing = keep_trailing_flags(&lines);
     let sp = Spelling {
         solo_store: &|l: &str| solo_rc_store_value(l),
+        shared_store: &|l: &str| shared_rc_store_value(l),
         store_line: &|l: &str| l.contains("__SH_RC.store("),
         reads: &|l: &str| l.contains("__SH_RC.load("),
         loads_on_line: &|l: &str| l.matches("__SH_RC.load(").count(),
@@ -4803,11 +4804,14 @@ fn drop_dead_rc_stores(text: String) -> String {
         // nothing is line-dead, but a file that never loads the register has
         // no line that can observe one either (measured: 9 renders kept a
         // function body's store while the whole program never read it)
-        return if text.contains("__SH_RC.load(") {
-            text
-        } else {
-            strip_register_refs(&text)
-        };
+        if text.contains("__SH_RC.load(") {
+            return text;
+        }
+        let mut stripped = strip_register_refs(&text);
+        if trailing_newline && !stripped.ends_with('\n') {
+            stripped.push('\n');
+        }
+        return stripped;
     }
     let mut out = String::with_capacity(text.len());
     for (i, l) in lines.iter().enumerate() {
@@ -4841,6 +4845,11 @@ fn drop_dead_rc_stores(text: String) -> String {
     // observed, so every remaining mention is removable by text alone.
     if !out.contains("__SH_RC.load(") {
         out = strip_register_refs(&out);
+        // the strip removes the last store's line, and swallows the newline
+        // that ended it: the file must still end the way the render began
+        if trailing_newline && !out.ends_with('\n') {
+            out.push('\n');
+        }
     }
     out
 }
@@ -4861,6 +4870,44 @@ fn solo_rc_store_value(l: &str) -> Option<String> {
     let args = rest.strip_suffix(");")?;
     args.strip_suffix(", Ordering::Relaxed")
         .map(|v| v.trim().to_string())
+}
+
+/// The value of a register write that SHARES its line with other statements,
+/// plus the offset the write starts at.
+///
+/// Only when the write runs on every path through the line (`write_is_
+/// unconditional`): a write under an `if`/`match`/closure arm on the same line
+/// proves nothing about the readers below it. A line with two writes is
+/// refused — the second one decides what the register holds — and so is a line
+/// that loads after the write, since un-writing it would change that load.
+fn shared_rc_store_value(l: &str) -> Option<(String, usize)> {
+    if l.matches("__SH_RC.store(").count() != 1 {
+        return None;
+    }
+    let at = l.find("__SH_RC.store(")?;
+    if !write_is_unconditional(l, at) || l[at..].contains("__SH_RC.load(") {
+        return None;
+    }
+    let tail = &l[at..];
+    let mask = string_literal_mask(tail.as_bytes());
+    let code: String = tail
+        .bytes()
+        .enumerate()
+        .map(|(k, b)| {
+            if mask.get(k).copied().unwrap_or(false) {
+                ' '
+            } else {
+                b as char
+            }
+        })
+        .collect();
+    let end = match_paren(&code, "__SH_RC.store(".len() - 1)?;
+    let args = &tail["__SH_RC.store(".len()..end - 1];
+    let value = args
+        .strip_suffix(", Ordering::Relaxed")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?;
+    Some((value.to_string(), at))
 }
 
 /// Remove the register WRITE from one line, keeping whatever work the line

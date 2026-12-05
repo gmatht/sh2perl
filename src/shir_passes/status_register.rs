@@ -107,9 +107,16 @@ pub enum LineAction {
 pub struct Spelling<'a> {
     /// `Some(value)` when the whole line is a store that MAY be deleted, i.e.
     /// nothing but the write happens on it. `None` for a line that carries a
-    /// store among other code: such a line is never rewritten (the merge point
-    /// for the value can be the line's own purpose).
+    /// store among other code: such a line is never deleted (the line's own
+    /// purpose is the merge point for the value), though `shared_store` may
+    /// still hand its value to a dominated fusion.
     pub solo_store: &'a dyn Fn(&str) -> Option<String>,
+    /// `Some((value, offset))` for a store that SHARES its line with other
+    /// statements, `offset` being where the write begins. The write must run on
+    /// every path through the line — a write under an arm of it proves nothing
+    /// about the readers below, so the consumer answers `None` there. Only the
+    /// value is taken: such a line is `Unstore`d, never deleted.
+    pub shared_store: &'a dyn Fn(&str) -> Option<(String, usize)>,
     /// Does this line write the register at all? A line that writes among other
     /// code still OVERWRITES, so it kills the pending store the same way.
     pub store_line: &'a dyn Fn(&str) -> bool,
@@ -361,7 +368,11 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
     // A store the straight-line scan cannot kill is still removable when its
     // value can be REPEATED at every read it dominates: each reader takes the
     // value itself and the store goes, which is the same `Fuse` verdict the
-    // adjacent case gets, extended across the block structure.
+    // adjacent case gets, extended across the block structure. The store may
+    // share its line with other statements (a derived-status header writes the
+    // register between the `let` it tests and the `if` it feeds): such a line
+    // is UN-WRITTEN, not deleted, and only when the consumer's `shared_store`
+    // answers — i.e. when the write runs on every path through the line.
     //
     // Dominance is proved by a brace scan, not by a CFG, and only that far:
     //   * the scan stays inside the store's OWN block (`lows[i] < d` is the
@@ -373,7 +384,14 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
     //   * it stops at a `fn` header and at any line whose literals make the
     //     brace depth untrustworthy — an unbalanced quote means the depth this
     //     scan computed for every later line is a guess, and a guess here is a
-    //     wrong answer, so the whole pass stands down for that file.
+    //     wrong answer, so the whole pass stands down for that file;
+    //   * a value that re-encodes a NAME is repeated only at readers that name
+    //     is still bound for: the store line's own binding has a scope, and a
+    //     later `let` of the same name shadows only the readers inside ITS
+    //     block. Tracking scopes (instead of vetoing on any later `let`) is
+    //     what lets a sibling block's `let __sh_buf` leave the readers before
+    //     it alone — and a reader that no longer names the value's binding is
+    //     a reader the store cannot be removed without.
     // The store must not itself be a loop body: an earlier read in that body
     // (the previous iteration) would no longer see the value.
     let mut depths = vec![0i32; n + 1];
@@ -415,8 +433,16 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
             if plan[p] != LineAction::Keep || (sp.loop_body)(p) {
                 continue;
             }
-            let Some(v) = (sp.solo_store)(lines[p]) else {
-                continue;
+            // A store that is the WHOLE line is deleted; one that shares its
+            // line with other statements is un-written in place. `at` is where
+            // the write begins, and the whole line for a solo store (nothing
+            // follows it, so nothing on the line can bind its own value).
+            let (v, at, solo) = match (sp.solo_store)(lines[p]) {
+                Some(v) => (v, lines[p].len(), true),
+                None => match (sp.shared_store)(lines[p]) {
+                    Some((v, at)) => (v, at, false),
+                    None => continue,
+                },
             };
             if !(sp.dup_safe)(&v) {
                 continue;
@@ -429,8 +455,30 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
                 let t = stripped(&v);
                 (is_inert(t) && !is_number(t)).then(|| t.to_string())
             });
+            // Where the store's own line binds that name, and how far its scope
+            // reaches. A reader outside it cannot name the value at all, so the
+            // value cannot be repeated there.
+            let mut own_end = n;
+            if let Some(k) = key.as_deref() {
+                if let Some(off) = bind_offset(&lines[p], k) {
+                    if off >= at {
+                        // the name is re-bound after the write: the value's
+                        // referent ends on the store's own line
+                        continue;
+                    }
+                    let Some(end) = binding_scope_end(&lines, &lows, &depths, p, off) else {
+                        continue;
+                    };
+                    own_end = end;
+                }
+            }
             let d = depths[p];
             let mut reads: Vec<usize> = Vec::new();
+            // later bindings of the key that are still in scope: `(depth, first
+            // line after their block)`. A sibling block's `let` opens a scope
+            // none of the store's readers sits in, and its block closing empties
+            // it, so it vetoes neither the readers before it nor those after it.
+            let mut shadow: Vec<(i32, usize)> = Vec::new();
             let mut ok = true;
             for i in p + 1..n {
                 // The store's own block ends here: a line that dips below the
@@ -449,7 +497,21 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
                     break;
                 }
                 if let Some(k) = key.as_deref() {
-                    if binds_name(l, k) {
+                    shadow.retain(|&(_, end)| i < end);
+                    let mut bound_here = false;
+                    if let Some(off) = bind_offset(l, k) {
+                        let Some(end) = binding_scope_end(&lines, &lows, &depths, i, off) else {
+                            ok = false;
+                            break;
+                        };
+                        let opened = brace_span(&l[..off]).map_or(0, |(_, d)| d);
+                        shadow.push((depths[i] + opened, end));
+                        bound_here = true;
+                    }
+                    if is_read(l) && (bound_here || !shadow.is_empty() || i >= own_end) {
+                        // this reader names a different binding (or none), so
+                        // the value cannot be repeated on it — and the store
+                        // cannot go while it reads the register
                         ok = false;
                         break;
                     }
@@ -472,7 +534,11 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
             if !ok || reads.is_empty() {
                 continue;
             }
-            plan[p] = LineAction::Drop;
+            plan[p] = if solo {
+                LineAction::Drop
+            } else {
+                LineAction::Unstore
+            };
             for i in reads {
                 plan[i] = LineAction::Fuse(v.clone());
             }
@@ -669,36 +735,69 @@ pub fn brace_span(line: &str) -> Option<(i32, i32)> {
     Some((low, depth))
 }
 
-/// Does this line introduce a NEW binding of `name`, so that a value written
-/// in terms of the old one no longer means the same thing after it?
+/// Where does this line introduce a NEW binding of `name`, so that a value
+/// written in terms of the old one no longer means the same thing after it?
 ///
 /// The renderer's `__sh_buf` is a `let`, so it cannot be reassigned — but a
 /// nested block may shadow it, and a reader after the shadow would then read a
-/// different variable. `let`, `let mut` and a `for` pattern all bind.
-fn binds_name(line: &str, name: &str) -> bool {
+/// different variable. `let`, `let mut` and a `for` pattern all bind. The offset
+/// returned is where the binding starts, so the caller can work out the SCOPE
+/// it opens: a `let` binds from its line to the end of its block, and that is
+/// what decides which readers it shadows (`binding_scope_end`).
+fn bind_offset(line: &str, name: &str) -> Option<usize> {
+    let indent = line.len() - line.trim_start().len();
     let t = line.trim_start();
-    let mut rest = t;
-    while let Some(i) = rest.find("let ") {
-        let after = rest[i + 4..].trim_start();
-        let after = after.strip_prefix("mut ").map(str::trim_start).unwrap_or(after);
-        if after.starts_with(name) {
-            // the next char decides whether this is the same name or a longer
-            // one that merely starts with it (`__sh_buf` vs `__sh_buffered`)
-            let boundary = after[name.len()..].chars().next();
-            if !boundary.is_some_and(is_ident_char) {
-                return true;
-            }
+    let mut from = 0usize;
+    while let Some(i) = t[from..].find("let ") {
+        let at = from + i;
+        // the PATTERN runs to the `=` that assigns it, and a pattern binds
+        // through every shape it names: `let x`, `let mut x`, `let (a, b)`
+        // (the renderer's `let (__sh_ch, __sh_res) = __sh_capture_rc(…)` is
+        // exactly the case a `starts_with` test misses)
+        let after = &t[at + 4..];
+        let pat = &after[..after.find('=').unwrap_or(after.len())];
+        if pat.split(|c: char| !is_ident_char(c)).any(|w| w == name) {
+            return Some(indent + at);
         }
-        rest = &rest[i + 4..];
+        from = at + 4;
     }
     if let Some(rest) = t.strip_prefix("for ") {
         if let Some((pat, _)) = rest.split_once(" in ") {
-            if pat.trim() == name {
-                return true;
+            if pat.split(|c: char| !is_ident_char(c)).any(|w| w == name) {
+                return Some(indent);
             }
         }
     }
-    false
+    None
+}
+
+/// Does this line bind `name` at all?
+fn binds_name(line: &str, name: &str) -> bool {
+    bind_offset(line, name).is_some()
+}
+
+/// The first line after a binding made at `off` on line `idx` whose scope has
+/// ended — i.e. the first line a reader can no longer name the value on.
+///
+/// A binding lives in the block it is written in, so its scope ends either where
+/// that block closes in the text, or on its own line when the block closes there
+/// (`= { let x = …; … }`). `None` when the line's literals are unbalanced and no
+/// depth can be trusted.
+fn binding_scope_end(
+    lines: &[&str],
+    lows: &[i32],
+    depths: &[i32],
+    idx: usize,
+    off: usize,
+) -> Option<usize> {
+    let (_, opened) = brace_span(&lines[idx][..off])?;
+    let (rest_low, _) = brace_span(&lines[idx][off..])?;
+    if rest_low < 0 {
+        // the block the binding sits in closes on the binding's own line
+        return Some(idx + 1);
+    }
+    let block = depths[idx] + opened;
+    Some((idx + 1..lines.len()).find(|&i| lows[i] < block).unwrap_or(lines.len()))
 }
 
 /// Could any statement after `idx` read the register?
@@ -1013,9 +1112,23 @@ mod tests {
         (solo, reads, barrier)
     }
 
+    /// The shared-line spelling for tests: the value of a write that is NOT the
+    /// line's only statement, and where the write starts.
+    fn rust_shared(l: &str) -> Option<(String, usize)> {
+        if rust_like(l).0.is_some() || l.matches("__SH_RC.store(").count() != 1 {
+            return None;
+        }
+        let at = l.find("__SH_RC.store(")?;
+        let rest = &l[at + "__SH_RC.store(".len()..];
+        let end = rest.find(");")?;
+        let v = rest[..end].split_once(", Ordering::Relaxed")?.0.trim().to_string();
+        Some((v, at))
+    }
+
     fn plan(text: &[&str]) -> Vec<LineAction> {
         let sp = Spelling {
             solo_store: &|l| rust_like(l).0,
+            shared_store: &|l| rust_shared(l),
             store_line: &|l| l.trim().contains("__SH_RC.store("),
             reads: &|l| rust_like(l).1,
             loads_on_line: &|l| l.matches("__SH_RC.load(").count(),
@@ -1344,6 +1457,96 @@ mod tests {
         assert_eq!(p[1], LineAction::Keep);
     }
 
+    // ---- dominated fusion from a shared line ----------------------------
+
+    /// The derived-status header, as the renderer emits it: the write shares its
+    /// line with the `let` whose result it encodes and the `if` that reads it.
+    const HEADER: &str = "{ let __sh_buf = __sh_t(); __SH_RC.store(if __sh_buf { 0 } else { 1 }, Ordering::Relaxed); if __sh_buf {";
+
+    #[test]
+    fn a_shared_line_store_is_unwritten_and_its_value_repeated_at_its_reader() {
+        let p = plan(&[
+            HEADER,
+            "    let x = __SH_RC.load(Ordering::Relaxed) == 0;",
+            "}",
+            "}",
+        ]);
+        // the line keeps its work (the write is removed, not the line)
+        assert_eq!(p[0], LineAction::Unstore);
+        assert_eq!(p[1], LineAction::Fuse("if __sh_buf { 0 } else { 1 }".to_string()));
+    }
+
+    #[test]
+    fn a_sibling_let_in_a_later_block_does_not_veto_the_readers_before_it() {
+        let p = plan(&[
+            HEADER,
+            "    let x = __SH_RC.load(Ordering::Relaxed);",
+            "}",
+            "{ let __sh_buf = __sh_u(); if __sh_buf {",
+            "    print!(\"b\");",
+            "}",
+            "}",
+        ]);
+        assert_eq!(p[0], LineAction::Unstore);
+        assert_eq!(p[1], LineAction::Fuse("if __sh_buf { 0 } else { 1 }".to_string()));
+    }
+
+    #[test]
+    fn a_reader_inside_the_shadowing_block_keeps_the_store() {
+        // that reader names the sibling's `__sh_buf`, so the value cannot be
+        // repeated there, and the store cannot go while it reads the register
+        let p = plan(&[
+            HEADER,
+            "    let x = __SH_RC.load(Ordering::Relaxed);",
+            "}",
+            "{ let __sh_buf = __sh_u(); if __sh_buf {",
+            "    let w = __SH_RC.load(Ordering::Relaxed);",
+            "}",
+            "}",
+        ]);
+        assert_eq!(p[0], LineAction::Keep);
+        assert_eq!(p[1], LineAction::Keep);
+    }
+
+    #[test]
+    fn a_reader_outside_the_stores_own_binding_keeps_the_store() {
+        // `__sh_buf` is bound inside the header's block: a reader after the
+        // block closes cannot name it, so the value cannot move there
+        let p = plan(&[
+            HEADER,
+            "    print!(\"a\");",
+            "}",
+            "}",
+            "let v = __SH_RC.load(Ordering::Relaxed);",
+        ]);
+        assert_eq!(p[0], LineAction::Keep);
+        assert_eq!(p[4], LineAction::Keep);
+    }
+
+    #[test]
+    fn a_tuple_pattern_binds_every_name_it_names() {
+        // `let (__sh_ch, __sh_buf) = …` binds `__sh_buf` inside a block that
+        // closes on the same line, so the reader after it names nothing — the
+        // value cannot move there, and the store cannot go
+        let p = plan(&[
+            "__SHV_r.with(|v| *v.borrow_mut() = { let (__sh_ch, __sh_buf) = __sh_cap(); __SH_RC.store(if __sh_buf { 0 } else { 1 }, Ordering::Relaxed); __sh_ch });",
+            "let y = __SH_RC.load(Ordering::Relaxed);",
+        ]);
+        assert_eq!(p[0], LineAction::Keep);
+        assert_eq!(p[1], LineAction::Keep);
+    }
+
+    #[test]
+    fn a_binding_is_only_recognised_at_a_name_boundary() {
+        // a longer name that merely STARTS with the key is not a binding of it
+        assert!(binds_name("let __sh_buf = __sh_u();", "__sh_buf"));
+        assert!(binds_name("let mut __sh_buf = false;", "__sh_buf"));
+        assert!(binds_name("for __sh_buf in xs {", "__sh_buf"));
+        assert!(!binds_name("let __sh_buffered = 1;", "__sh_buf"));
+        assert!(!binds_name("let __sh_bu = 1;", "__sh_buf"));
+        assert!(!binds_name("print!(\"__sh_buf\");", "__sh_buf"));
+    }
+
     #[test]
     fn literals_are_a_narrower_class_than_inert_values() {
         assert!(is_literal_value("0"));
@@ -1376,6 +1579,7 @@ mod tests {
         ];
         let sp = Spelling {
             solo_store: &|l| rust_like(l).0,
+            shared_store: &|l| rust_shared(l),
             store_line: &|l| l.trim().contains("__SH_RC.store("),
             reads: &|l| rust_like(l).1,
             loads_on_line: &|l| l.matches("__SH_RC.load(").count(),
