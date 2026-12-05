@@ -158,6 +158,10 @@ pub struct Render {
     need_cap_file: bool,
     /// a static pipeline's stages chained as real pipes (`__sh_pipe_in`).
     need_pipe_in: bool,
+    /// a `__sh_pipe_in` stage redirects fd 2 (`grep x 2>/dev/null | wc -l`).
+    need_pipe_err: bool,
+    /// a `__sh_pipe_in` pipeline's LAST stage writes a file (`… > out`).
+    need_pipe_out: bool,
     /// `cmd <<'EOF'` with a literal body fed on stdin (`__sh_here`).
     need_here: bool,
 
@@ -315,6 +319,16 @@ pub struct Render {
     rc_in_stmt: bool,
     /// which top-level statement is rendering (None = a sub body)
     cur_stmt: Option<usize>,
+}
+
+/// One stage of a static pipeline: the argv plus the files its own redirects
+/// open. `stderr` may appear on any stage (`grep x 2>/dev/null | wc -l`);
+/// `stdout` only on the last, where it replaces the pipe the caller would
+/// otherwise read (`… | head -5 > out`).
+struct PipeStage {
+    argv: Vec<String>,
+    stderr: Option<String>,
+    stdout: Option<(String, bool)>,
 }
 
 impl Render {
@@ -2035,16 +2049,16 @@ impl Render {
         self.emit(&format!("__sh_cb{n} = _io.StringIO()"));
         self.emit(&format!("with _ctl.redirect_stdout(__sh_cb{n}):"));
         self.out.extend(scratch);
-        let stage_lit = self.pipeline_rest_argvs(rest).map(|a| Self::argv_lists_lit(&a));
+        let stage_lit = self.pipeline_static_stages(rest);
         match stage_lit {
-            // every rest stage is a plain command: chain real pipes, the
-            // head's bytes on stdin — no shell to re-enter
-            Some(lit) => {
+            // every rest stage is static: chain real pipes, the head's bytes
+            // on stdin — no shell to re-enter
+            Some(stages) => {
                 self.need_pipe_in = true;
                 let _ = (env, pos);
-                self.emit(&format!(
-                    "__sh_pv{n} = __sh_pipe_in(__sh_cb{n}.getvalue(), {lit})"
-                ));
+                let call =
+                    self.pipe_in_call(Some(&format!("__sh_cb{n}.getvalue()")), &stages);
+                self.emit(&format!("__sh_pv{n} = {call}"));
             }
             None => self.emit(&format!(
                 "__sh_pv{n} = __sh_bash_in({}, {pos}, {env}, __sh_cb{n}.getvalue())",
@@ -2054,73 +2068,101 @@ impl Render {
         Some(format!("__sh_pv{n}"))
     }
 
-    /// The rest stages as ARGV lists when each one is a plain command
-    /// (`grep -v pat | cut -d: -f1 | sort | head -5`). A static pipeline
-    /// needs no shell: `__sh_pipe_in` chains real pipes instead of handing
-    /// the whole line to `bash -c`. None when a stage carries redirects or
-    /// is not a single command — those keep the shell-text path.
-    fn pipeline_rest_argvs(&mut self, rest: &[Vec<IrStmt>]) -> Option<Vec<Vec<String>>> {
+    /// A static pipeline stage: the argv plus the files its own redirects
+    /// open. `stderr` may appear on any stage (`grep x 2>/dev/null | wc -l`);
+    /// `stdout` only on the last, where it replaces the pipe the caller would
+    /// otherwise read (`… | head -5 > out`). A descriptor dup, an input
+    /// redirect or a non-final stdout keeps the shell-text path.
+    /// The stages as plain commands when every one can be exec'd directly
+    /// (`grep -v pat | cut -d: -f1 | sort | head -5 > users.txt 2> errors.log`).
+    /// A static pipeline needs no shell: `__sh_pipe_in` chains real pipes.
+    /// None when a stage is not a single external command or carries a shape
+    /// the helper cannot express.
+    fn pipeline_static_stages(&mut self, stages: &[Vec<IrStmt>]) -> Option<Vec<PipeStage>> {
         // an empty stage list is not a pipeline (`__sh_pipe_in(text, [])`
         // would spawn nothing and report success)
-        if rest.is_empty() {
+        if stages.is_empty() {
             return None;
         }
         let mut out = Vec::new();
-        for stage in rest {
-            let [IrStmt::Expr(IrExpr::Call { func, args })] = stage.as_slice() else {
+        for (i, stage) in stages.iter().enumerate() {
+            let (inner, redirs): (&[IrStmt], Option<&Vec<crate::ir::IrRedirect>>) =
+                match stage.as_slice() {
+                    [IrStmt::Expr(_)] => (stage.as_slice(), None),
+                    [IrStmt::Redirect { inner, redirects }] => (inner.as_slice(), Some(redirects)),
+                    _ => return None,
+                };
+            let [IrStmt::Expr(IrExpr::Call { func, args })] = inner else {
                 return None;
             };
             if func != "exec" && func != "builtin" {
+                return None;
+            }
+            // a builtin is not a program (`echo -e` interprets escapes)
+            if matches!(args.first(), Some(IrExpr::Str(c, _))
+                if crate::transforms::type_query::is_bash_builtin(c))
+            {
                 return None;
             }
             let argv = self.build_argv(args);
             if argv.is_empty() {
                 return None;
             }
-            out.push(argv);
+            let mut st = PipeStage {
+                argv,
+                stderr: None,
+                stdout: None,
+            };
+            for r in redirs.into_iter().flatten() {
+                let fd = r.fd.unwrap_or(1);
+                if matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) {
+                    return None;
+                }
+                match (fd, r.mode.as_str()) {
+                    (2, "w") | (2, "a") if st.stderr.is_none() => {
+                        let p = self.expr(&r.target);
+                        let mode = if r.mode == "a" { "\"a\"" } else { "\"w\"" };
+                        st.stderr = Some(format!("open({p}, {mode})"));
+                    }
+                    (1, "w") | (1, "a")
+                        if st.stdout.is_none() && i + 1 == stages.len() =>
+                    {
+                        st.stdout = Some((self.expr(&r.target), r.mode == "a"));
+                    }
+                    _ => return None,
+                }
+            }
+            out.push(st);
         }
         Some(out)
     }
 
-    /// Is the pipeline's HEAD a shell builtin (whose pipeline behaviour the
-    /// shell itself supplies: `echo -e` escape handling, `printf` formats,
-    /// `read`'s line splitting)? Those are never exec'd as programs — the
-    /// native-head path renders them, or bash keeps the line.
-    ///
-    /// The table is the ONE measured `compgen -A builtin` list
-    /// (`type_query::is_bash_builtin`, drift-tested against the running
-    /// bash) plus `[[`, a reserved word rather than a builtin. The local
-    /// copy this replaced had drifted: `pwd`, `readonly`, `shopt`,
-    /// `builtin` and `exec` were missing, so those heads were exec'd as
-    /// programs (there is no `builtin` binary at all).
-    fn pipeline_head_is_builtin(stages: &[Vec<IrStmt>]) -> bool {
-        let Some([IrStmt::Expr(IrExpr::Call { func, args })]) =
-            stages.first().map(|s| s.as_slice())
-        else {
-            return false;
-        };
-        if func != "exec" && func != "builtin" {
-            return true;
-        }
-        match args.first() {
-            Some(IrExpr::Str(c, _)) => {
-                c == "[[" || crate::transforms::type_query::is_bash_builtin(c)
-            }
-            // a dynamic command word cannot be exec'd natively either
-            _ => true,
-        }
-    }
-
-    /// `[["grep", "-v", "x"], ["wc", "-l"]]` — a python list-of-lists of
-    /// already-rendered argv words.
-    fn argv_lists_lit(v: &[Vec<String>]) -> String {
-        format!(
-            "[{}]",
-            v.iter()
-                .map(|a| format!("[{}]", a.join(", ")))
+    /// `__sh_pipe_in(text, [[argv…], …])`, carrying per-stage stderr files
+    /// and a final-stage stdout file only when the pipeline has them (so a
+    /// plain pipeline keeps its short spelling).
+    fn pipe_in_call(&mut self, feed: Option<&str>, stages: &[PipeStage]) -> String {
+        let text = feed.unwrap_or("None");
+        let argvs = stages
+            .iter()
+            .map(|s| format!("[{}]", s.argv.join(", ")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut extra = String::new();
+        if stages.iter().any(|s| s.stderr.is_some()) {
+            self.need_pipe_err = true;
+            let errs = stages
+                .iter()
+                .map(|s| s.stderr.clone().unwrap_or_else(|| "None".to_string()))
                 .collect::<Vec<_>>()
-                .join(", ")
-        )
+                .join(", ");
+            extra.push_str(&format!(", __errs=[{errs}]"));
+        }
+        if let Some((p, append)) = stages.last().and_then(|s| s.stdout.clone()) {
+            self.need_pipe_out = true;
+            let mode = if append { "\"a\"" } else { "\"w\"" };
+            extra.push_str(&format!(", __out=open({p}, {mode})"));
+        }
+        format!("__sh_pipe_in({text}, [{argvs}]{extra})")
     }
 
     /// `${a[@]}` / `${a[*]}` / `arrayItems(a)` spliced into a python list
@@ -6650,26 +6692,18 @@ impl Render {
         // BUILTIN is not exec'd (bash's `echo -e` interprets escapes, its
         // `printf` formats) — those take the native-head path just below.
         if let Some(sv) = &stage_vecs {
-            if let Some(argvs) = self.pipeline_rest_argvs(sv) {
-                if !Self::pipeline_head_is_builtin(sv) {
-                    self.need_pipe_in = true;
-                    self.need_subprocess = true;
-                    return Some(format!(
-                        "__sh_pipe_in(None, {})",
-                        Self::argv_lists_lit(&argvs)
-                    ));
-                }
+            if let Some(stages) = self.pipeline_static_stages(sv) {
+                self.need_pipe_in = true;
+                self.need_subprocess = true;
+                return Some(self.pipe_in_call(None, &stages));
             }
-            // native echo/printf head + plain-command stages: the head's
-            // bytes (a python value) feed real pipes.
+            // native echo/printf head + static stages: the head's bytes (a
+            // python value) feed real pipes.
             if let Some((feed, _)) = self.pipeline_head_value(sv) {
-                if let Some(argvs) = self.pipeline_rest_argvs(&sv[1..]) {
+                if let Some(stages) = self.pipeline_static_stages(&sv[1..]) {
                     self.need_pipe_in = true;
                     self.need_subprocess = true;
-                    return Some(format!(
-                        "__sh_pipe_in({feed}, {})",
-                        Self::argv_lists_lit(&argvs)
-                    ));
+                    return Some(self.pipe_in_call(Some(&feed), &stages));
                 }
             }
         }
@@ -6828,14 +6862,11 @@ impl Render {
             if let Some((feed, rest)) = self.pipeline_head_value(&stage_vecs) {
                 self.need_subprocess = true;
                 let (env, pos) = (self.bash_env(), self.bash_pos());
-                // every rest stage a plain command? then the head's bytes
-                // feed real pipes and the shell is not needed at all
-                if let Some(argvs) = self.pipeline_rest_argvs(&stage_vecs[1..]) {
+                // every rest stage static? then the head's bytes feed real
+                // pipes and the shell is not needed at all
+                if let Some(stages) = self.pipeline_static_stages(&stage_vecs[1..]) {
                     self.need_pipe_in = true;
-                    return Some(format!(
-                        "__sh_pipe_in({feed}, {})",
-                        Self::argv_lists_lit(&argvs)
-                    ));
+                    return Some(self.pipe_in_call(Some(&feed), &stages));
                 }
                 return Some(format!(
                     "__sh_bash_in({}, {pos}, {env}, {feed})",
@@ -7190,6 +7221,12 @@ impl Render {
         if spec.stdout.is_some() || spec.argv.iter().any(|w| w.is_empty()) {
             return None;
         }
+        // `__sh_cap_file` has no stderr channel; the file-stdin plus `2>&1`
+        // shape is rare enough to keep the shell text path.
+        if spec.stderr.is_some() && spec.stdin.is_some() {
+            return None;
+        }
+        let err = if spec.stderr.is_some() { ", __err=True" } else { "" };
         self.need_subprocess = true;
         let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
         let argv = argv.join(", ");
@@ -7207,14 +7244,14 @@ impl Render {
                 let data = self.expr(d);
                 if env.is_empty() {
                     // no env: the payload is the helper's KEYWORD argument
-                    format!("__sh_cap([{argv}], __in={data} + chr(10))")
+                    format!("__sh_cap([{argv}], __in={data} + chr(10){err})")
                 } else {
-                    format!("__sh_cap([{argv}]{env}, {data} + chr(10))")
+                    format!("__sh_cap([{argv}]{env}, {data} + chr(10){err})")
                 }
             }
             None => {
                 let env = self.cap_env();
-                format!("__sh_cap([{argv}]{env})")
+                format!("__sh_cap([{argv}]{env}{err})")
             }
         })
     }
@@ -12548,6 +12585,11 @@ impl Render {
                     if let Some(spec) =
                         crate::shir_passes::run_spec::run_spec_parts(inner, redirects)
                     {
+                        // `__sh_here` has no stderr channel: a `2>&1` on a
+                        // statement would need it merged into the statement's
+                        // real stdout, not the captured value, so that shape
+                        // keeps the shell-text path.
+                        if spec.stderr.is_none() {
                         if let Some(crate::shir_passes::run_spec::StdinPayload::HereString(
                             payload,
                         )) = &spec.stdin
@@ -12574,6 +12616,7 @@ impl Render {
                             };
                             self.rc_effect(&call);
                             return;
+                        }
                         }
                     }
                     if let Some(inner_text) = self.body_shell_text(inner) {
@@ -13927,6 +13970,10 @@ impl Render {
             self.emit("");
         }
         if self.need_pipe_in {
+            // The stderr/stdout clauses are demand-gated: a plain pipeline
+            // keeps the short helper, so only the programs that actually
+            // redirect a stage pay for the extra lines.
+            let (pipe_err, pipe_out) = (self.need_pipe_err, self.need_pipe_out);
             // `echo … | grep … | wc -l` with plain-command stages: the head's
             // bytes (a python value) feed the stages through real pipes, so
             // no `bash -c` is needed to spell the line. Returns a
@@ -13936,7 +13983,11 @@ impl Render {
             // (`yes | head -3`) has to die of SIGPIPE when the consumer
             // exits. Buffering each stage's whole stdout first deadlocked
             // that shape (the gate timed out).
-            self.emit("def __sh_pipe_in(text, stages):");
+            if pipe_err || pipe_out {
+                self.emit("def __sh_pipe_in(text, stages, __errs=None, __out=None):");
+            } else {
+                self.emit("def __sh_pipe_in(text, stages):");
+            }
             self.emit("    import subprocess, threading");
             // The head's bytes are fed from a THREAD: writing them inline
             // deadlocks whenever the consumer's own output is bigger than
@@ -13952,8 +14003,19 @@ impl Render {
             self.emit("    __prev = None");
             self.emit("    __feeder = None");
             self.emit("    __rc = 0");
+            if pipe_err {
+                self.emit("    __files = []");
+            }
             self.emit("    for __i, __argv in enumerate(stages):");
             self.emit("        __argv = [str(_x) for _a in __argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
+            if pipe_out {
+                self.emit("        __o = __out if __i == len(stages) - 1 and __out is not None else subprocess.PIPE");
+            }
+            if pipe_err {
+                self.emit("        __e = __errs[__i] if __errs else None");
+                self.emit("        if __e is not None:");
+                self.emit("            __files.append(__e)");
+            }
             self.emit("        try:");
             self.emit("            if __i == 0 and text is not None:");
             // No env= override: these argv words are already-expanded python
@@ -13962,11 +14024,13 @@ impl Render {
             // __sh_env() here also leaked every unexported shell scalar into
             // the child (a divergence from bash) and dragged the ~25-line
             // helper into programs that otherwise need no subprocess text.
-            self.emit("                __p = subprocess.Popen(__argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)");
+            let out_expr = if pipe_out { "__o" } else { "subprocess.PIPE" };
+            let err_arg = if pipe_err { ", stderr=__e" } else { "" };
+            self.emit(&format!("                __p = subprocess.Popen(__argv, stdin=subprocess.PIPE, stdout={out_expr}{err_arg})"));
             self.emit("                __feeder = threading.Thread(target=__feed, args=(__p, str(text)), daemon=True)");
             self.emit("                __feeder.start()");
             self.emit("            else:");
-            self.emit("                __p = subprocess.Popen(__argv, stdin=__prev, stdout=subprocess.PIPE)");
+            self.emit(&format!("                __p = subprocess.Popen(__argv, stdin=__prev, stdout={out_expr}{err_arg})"));
             self.emit("        except OSError:");
             self.emit("            if __prev is not None:");
             self.emit("                __prev.close()");
@@ -13977,14 +14041,24 @@ impl Render {
             self.emit("            __prev.close()");
             self.emit("        __procs.append(__p)");
             self.emit("        __prev = __p.stdout");
-            self.emit("    __out = __prev.read() if __prev is not None else b\"\"");
+            // `__out` is the caller's file object (kept for the close); the
+            // captured bytes live in `__cap` so the two cannot collide.
+            self.emit("    __cap = __prev.read() if __prev is not None else b\"\"");
             self.emit("    if __prev is not None:");
             self.emit("        __prev.close()");
             self.emit("    if __feeder is not None:");
             self.emit("        __feeder.join()");
             self.emit("    for __q in __procs:");
             self.emit("        __rc = __q.wait()");
-            self.emit("    return subprocess.CompletedProcess([], __rc, __out)");
+            if pipe_err {
+                self.emit("    for __f in __files:");
+                self.emit("        __f.close()");
+            }
+            if pipe_out {
+                self.emit("    if __out is not None:");
+                self.emit("        __out.close()");
+            }
+            self.emit("    return subprocess.CompletedProcess([], __rc, __cap)");
             self.emit("");
         }
         if self.need_here {
@@ -14256,7 +14330,7 @@ impl Render {
             // runs with `input=` and no shell is needed to wire the pipe.
             // `env=None` = the child inherits (see `Render::cap_env`):
             // `subprocess` treats a None env as "keep mine".
-            self.emit("def __sh_cap(argv, env=None, __in=None):");
+            self.emit("def __sh_cap(argv, env=None, __in=None, __err=None):");
             self.emit("    import subprocess");
             if cap_rc {
                 self.emit("    global __sh_rc");
@@ -14272,7 +14346,7 @@ impl Render {
             // capture helper was pure noise)
             // `input=` is BYTES when text mode is off (the default), and a
             // herestring payload is a shell STRING.
-            self.emit("        out = subprocess.check_output(argv, env=env, input=None if __in is None else str(__in).encode()) if argv else b\"\"");
+            self.emit("        out = subprocess.check_output(argv, env=env, input=None if __in is None else str(__in).encode(), stderr=subprocess.STDOUT if __err else None) if argv else b\"\"");
             if cap_rc {
                 self.emit("        __sh_rc = 0");
             }

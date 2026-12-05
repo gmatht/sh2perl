@@ -168,6 +168,64 @@ fn a_file_capture_keeps_its_command_status() {
     );
 }
 
+/// `$(cmd 2>&1)` — a captured run's diagnostics join the captured value
+/// (`stderr=STDOUT`), not a deparsed line handed to bash.
+#[test]
+fn a_captured_stderr_merge_joins_the_value() {
+    let py = render_and_compare(
+        "capmerge",
+        "x=$(sh -c 'echo out; echo err >&2' 2>&1)\nprintf 'got=%s\\n' \"$x\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"sh\", \"-c\", \"echo out; echo err >&2\"], __err=True)"),
+        "the merge is a helper argument:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static capture:\n{py}"
+    );
+}
+
+/// A static pipeline stage with its own stderr file (`grep x 2>/dev/null`)
+/// is still an argv: the file rides `__sh_pipe_in` instead of `bash -c`.
+#[test]
+fn a_pipeline_stage_stderr_file_needs_no_shell() {
+    let py = render_and_compare(
+        "piperr",
+        "n=$(ls /nonexistent-sh2-w7 2>/dev/null | wc -l)\necho \"n=$n\"\n",
+    );
+    assert!(
+        py.contains("__sh_pipe_in(None,"),
+        "the stages are argv lists:\n{py}"
+    );
+    assert!(
+        py.contains("__errs=[open(\"/dev/null\", \"w\"), None]"),
+        "the stderr target rides its stage:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static pipeline:\n{py}"
+    );
+}
+
+/// A static pipeline whose last stage writes a file (`… | head -5 > out`)
+/// needs no shell either: the helper opens the file for that stage.
+#[test]
+fn a_pipeline_final_stdout_file_needs_no_shell() {
+    let py = render_and_compare(
+        "pipeout",
+        "d=$(mktemp -d)\necho b | grep b > \"$d/out\"\ncat \"$d/out\"\nrm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__out=open("),
+        "the last stage writes the file:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\"") && !py.contains("__sh_bash("),
+        "no shell text for a static pipeline:\n{py}"
+    );
+}
+
 /// `$(tr … <<< value)` — the herestring payload is the captured argv's
 /// stdin (`input=`), so the pipe needs no shell to spell it.
 #[test]

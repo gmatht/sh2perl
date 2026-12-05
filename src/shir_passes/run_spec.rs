@@ -36,6 +36,15 @@ pub struct RunSpec {
     pub stdin: Option<StdinPayload>,
     /// `> file` / `>> file`.
     pub stdout: Option<StdoutTarget>,
+    /// `2>&1` when fd 1 is still the caller's pipe: the child's diagnostics
+    /// join the captured value. Only representable because the run is a
+    /// CAPTURE — a statement's `2>&1` would send stderr to the real stdout.
+    pub stderr: Option<StderrTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StderrTarget {
+    MergeStdout,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +131,7 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
     let argv = literal_argv(args)?;
     let mut stdin = None;
     let mut stdout = None;
+    let mut stderr = None;
     for r in redirects {
         // bash's default descriptor depends on the operator: an input
         // redirect (`<`, `<<<`) targets fd 0, an output one fd 1. A caller
@@ -144,6 +154,14 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
                 }
                 stdin = Some(StdinPayload::File(r.target.clone()));
             }
+            (2, "w") if stderr.is_none() && matches!(&r.target, IrExpr::Str(t, _) if t == "&1") => {
+                // `2>&1`: merge fd 2 into the CURRENT fd 1. Exact only while
+                // fd 1 is the pipe the capture reads; a stdout redirect makes
+                // the order matter (`cmd 2>&1 1>f` keeps stderr on the pipe,
+                // `cmd 1>f 2>&1` sends it to the file), so any stdout target
+                // refuses below.
+                stderr = Some(StderrTarget::MergeStdout);
+            }
             (1, "w") | (1, "a") if stdout.is_none() => {
                 // `2>&1` / `>&3` is a DESCRIPTOR DUP spelled as a target
                 // (`&2`); `open("&2", "w")` would create a file, so it is
@@ -159,10 +177,16 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
             _ => return None,
         }
     }
+    if stderr.is_some() && stdout.is_some() {
+        // `cmd 1>file 2>&1` and `cmd 2>&1 1>file` differ; neither is
+        // `stdout=file, stderr=STDOUT`. Keep the shell for both.
+        return None;
+    }
     Some(RunSpec {
         argv,
         stdin,
         stdout,
+        stderr,
     })
 }
 
@@ -294,6 +318,41 @@ mod tests {
             }])
             .is_none());
         }
+    }
+
+    #[test]
+    fn a_captured_2_to_1_merges_stderr() {
+        // `$(dpkg-query ... 2>&1)`: stderr joins the captured stdout.
+        let mk = |fd: i32, target: &str| IrRedirect {
+            fd: Some(fd),
+            mode: "w".to_string(),
+            target: s(target),
+            interpolate: true,
+        };
+        let got = run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["dpkg-query", "-W"]))],
+            redirects: vec![mk(2, "&1")],
+        }])
+        .expect("2>&1 into a capture");
+        assert_eq!(got.stderr, Some(StderrTarget::MergeStdout));
+        assert!(got.stdout.is_none());
+        // A stdout file changes the meaning (order-dependent): refuse.
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["dpkg-query", "-W"]))],
+            redirects: vec![mk(1, "out"), mk(2, "&1")],
+        }])
+        .is_none());
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["dpkg-query", "-W"]))],
+            redirects: vec![mk(2, "&1"), mk(1, "out")],
+        }])
+        .is_none());
+        // Only `&1`; `2>&3` is another descriptor.
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["dpkg-query", "-W"]))],
+            redirects: vec![mk(2, "&3")],
+        }])
+        .is_none());
     }
 
     #[test]
