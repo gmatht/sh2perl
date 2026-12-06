@@ -4987,6 +4987,15 @@ fn prune_unused_imports(text: String) -> String {
 /// redirect forms store `= Some(<file>)`, an expression, so no live write can
 /// match it (see `restores_taken`) — a render whose cell IS written therefore
 /// reaches the bail at the bottom and is returned byte for byte.
+///
+/// The declaration line goes WHOLE rather than being emptied in place. This pass
+/// runs after `compact_prelude`, so the cell stands as one line among the
+/// surviving statics of the render's single `thread_local!` block; emptying the
+/// line left its newline behind and put a blank line inside the macro in 67
+/// renders before v221. Deleting the line instead costs the pass its closing
+/// double-blank tidy, which now has nothing left to collapse: the region reaches
+/// it with no two blanks in a row (`compact_prelude` guarantees that), and a
+/// deleted line cannot make one.
 fn strip_dead_outfile_cell(text: String) -> String {
     const NAME: &str = "__SH_OUTFILE_TL";
     const RESTORE: &str = "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = ";
@@ -5018,8 +5027,18 @@ fn strip_dead_outfile_cell(text: String) -> String {
             continue;
         }
         let mut l = l.replace("__SH_OUTFILE_TL.with(|v| v.borrow().is_some())", "false");
-        l = l.replace(decl_qualified, "");
-        l = l.replace(decl_short, "");
+        // the line goes WHOLE (see the pass doc): emptying it in place would
+        // leave its newline behind as a blank line inside the macro
+        let mut held_decl = false;
+        for decl in [decl_qualified, decl_short] {
+            if l.contains(decl) {
+                held_decl = true;
+                l = l.replace(decl, "");
+            }
+        }
+        if held_decl && l.trim().is_empty() {
+            continue;
+        }
         if l.contains(NAME) {
             // a shape this pass does not know: leave the render untouched
             return text;
@@ -5049,22 +5068,7 @@ fn strip_dead_outfile_cell(text: String) -> String {
     if !out.ends_with('\n') {
         cleaned.pop();
     }
-    // collapse the blank line the removed declaration left behind
-    let mut tidy = String::with_capacity(cleaned.len());
-    let mut prev_blank = false;
-    for l in cleaned.lines() {
-        let blank = l.trim().is_empty();
-        if blank && prev_blank {
-            continue;
-        }
-        prev_blank = blank;
-        tidy.push_str(l);
-        tidy.push('\n');
-    }
-    if !cleaned.ends_with('\n') {
-        tidy.pop();
-    }
-    tidy
+    cleaned
 }
 
 /// The two spellings of the register read at `main`'s tail.
@@ -29083,6 +29087,37 @@ mod tests {
             "}\n",
         );
         assert!(!strip_unwritten_prelude_cells(pair.to_string()).contains("__SH_STDIN"));
+    }
+
+    /// The declaration the fold deletes stands as one line of the render's
+    /// single `thread_local!` block (this pass runs after `compact_prelude`
+    /// merged the one-line declarations), so the line goes whole: emptying it
+    /// in place would leave its newline behind as a blank line inside the macro.
+    #[test]
+    fn the_outfile_cell_takes_its_line_and_newline_with_it() {
+        let src = concat!(
+            "thread_local! {\n",
+            "static __SH_RC: Cell<i32> = Cell::new(0);\n",
+            "static __SH_OUTFILE_TL: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };\n",
+            "static __SHV_d: RefCell<String> = const { RefCell::new(String::new()) };\n",
+            "}\n",
+            "fn f() {\n",
+            "    if __SH_OUTFILE_TL.with(|v| v.borrow().is_some()) { a(); }\n",
+            "}\n",
+        );
+        let out = strip_dead_outfile_cell(src.to_string());
+        assert_eq!(
+            out,
+            concat!(
+                "thread_local! {\n",
+                "static __SH_RC: Cell<i32> = Cell::new(0);\n",
+                "static __SHV_d: RefCell<String> = const { RefCell::new(String::new()) };\n",
+                "}\n",
+                "fn f() {\n",
+                "    if false { a(); }\n",
+                "}\n",
+            )
+        );
     }
 
     /// `${#s}` is an INTEGER in `$((…))` but a STRING as a shell value, so
