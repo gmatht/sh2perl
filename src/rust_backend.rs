@@ -4427,8 +4427,20 @@ fn capture_call_span(line: &str, name: &str, from: usize) -> Option<(usize, usiz
 /// is left alone, a render without the `input` arm carries the two rc helpers
 /// but not `__sh_cap_bytes` (which has stdin to feed), and each helper is judged
 /// on its own spelling.
+///
+/// Each fold is a TAIL replacement: the helper's lines from the `spawn` on are
+/// exactly the work the delegate does, so they go; what the helper keeps is its
+/// `Command` construction and, where it knows something the delegate does not
+/// (`__sh_capture_rc_argv`'s empty-argv guard), the lines before the spawn. Four
+/// things are checked before a tail is cut — the spawn line, the helper's own
+/// spawn-failure arm, and the read and reap the delegate takes over — so a body
+/// this pass does not model is left alone.
 fn delegate_capture_plumbing(text: String) -> String {
     const BYTES: &str = "-> (Vec<u8>, i32) {";
+    const SPAWN: &str = "    let Ok(mut ch) = c.spawn() else";
+    // `__sh_cap_bytes` pipes stdin BEFORE the spawn; the delegate sets that
+    // itself, so its tail starts one line earlier
+    const STDIN: &str = "    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n";
     let takes_input = text.contains(&format!(
         "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) {BYTES}"
     ));
@@ -4437,62 +4449,69 @@ fn delegate_capture_plumbing(text: String) -> String {
     {
         return text;
     }
-    let none = if takes_input {
+    let call = if takes_input {
         "__sh_exec_child(c, None)"
     } else {
         "__sh_exec_child(c)"
     };
-    fn one(out: String, sig: &str, find: &str, replace: &str) -> String {
-        let Some(at) = out.find(sig) else { return out };
-        // the helper's own body, never a call site that happens to spell the sig
-        let Some(rel) = out[at..].find("\n}\n") else { return out };
-        let end = at + rel + 3;
-        if !out[at..end].contains(find) {
-            return out;
-        }
-        let body = out[at..end].replacen(find, replace, 1);
-        format!("{}{}{}", &out[..at], body, &out[end..])
-    }
-    let mut out = text;
-    // the rc helpers pass no stdin, so either delegate shape can carry them
-    for (sig, wait_rc, empty) in [
+    let tuple = format!(
+        "    let (out, rc) = {call};\n    (String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string(), rc)"
+    );
+    let text_only = format!(
+        "    let (out, _) = {call};\n    String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string()"
+    );
+    // (signature, where the cut tail starts, the spawn-failure arm it must
+    // hold, what the tail becomes)
+    let mut jobs: Vec<(&str, &str, &str, String)> = vec![
         (
             "fn __sh_capture_rc(cmd: &str) -> (String, i32) {",
-            "    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));\n",
+            SPAWN,
             "(String::new(), 1)",
+            tuple.clone(),
         ),
         (
             "fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {",
-            "    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);\n",
+            SPAWN,
             "(String::new(), 1)",
+            tuple,
         ),
-    ] {
-        let find = format!(
-            "    let Ok(mut ch) = c.spawn() else {{ return {empty} }};\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut out); }}\n{wait_rc}    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    (s, rc)\n"
-        );
-        let replace = format!(
-            "    let (out, rc) = {none};\n    (String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string(), rc)\n"
-        );
-        out = one(out, sig, &find, &replace);
-    }
-    for sig in [
-        "fn __sh_capture_rc(cmd: &str) -> String {",
-        "fn __sh_capture_rc_argv(argv: &[&str]) -> String {",
-    ] {
-        let find = "    let Ok(mut ch) = c.spawn() else { return String::new() };\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let _ = ch.wait();\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    s\n";
-        let replace = format!(
-            "    let (out, _) = {none};\n    String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string()\n"
-        );
-        out = one(out, sig, find, &replace);
-    }
-    // `__sh_cap_bytes` feeds stdin, so it needs the delegate's `input` arm
+        (
+            "fn __sh_capture_rc(cmd: &str) -> String {",
+            SPAWN,
+            "return String::new()",
+            text_only.clone(),
+        ),
+        (
+            "fn __sh_capture_rc_argv(argv: &[&str]) -> String {",
+            SPAWN,
+            "return String::new()",
+            text_only,
+        ),
+    ];
     if takes_input {
-        out = one(
-            out,
+        jobs.push((
             "fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {",
-            "    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n    let Ok(mut ch) = c.spawn() else { return Vec::new() };\n    if let (Some(data), Some(mut si)) = (input, ch.stdin.take()) { let _ = std::io::Write::write_all(&mut si, data); }\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let _ = ch.wait();\n    out\n",
-            "    __sh_exec_child(c, input).0\n",
-        );
+            STDIN,
+            "return Vec::new()",
+            "    __sh_exec_child(c, input).0".to_string(),
+        ));
+    }
+    let mut out = text;
+    for (sig, start, must, tail) in jobs {
+        let Some(at) = out.find(sig) else { continue };
+        // the helper's own body, never a call site that happens to spell the sig
+        let Some(rel) = out[at..].find("\n}\n") else { continue };
+        let end = at + rel;
+        let Some(off) = out[at..end].find(start) else { continue };
+        let cut = at + off;
+        let body = &out[cut..end];
+        if !body.contains(must)
+            || !body.contains("ch.stdout.take()")
+            || !body.contains("ch.wait()")
+        {
+            continue;
+        }
+        out = format!("{}{}{}", &out[..cut], tail, &out[end..]);
     }
     out
 }
@@ -5041,59 +5060,38 @@ fn fold_stdout_only_sink(text: String) -> String {
         // the cell it read is dead too — unless another line still reads it
         let reads = out.matches("__SH_OUT").count() - out.matches("__SH_OUTFILE").count();
         if reads == 1 {
-            let cell = format!("{CELL}\n\n");
-            if let Some(at) = out.find(&cell) {
-                out.replace_range(at..at + cell.len(), "");
-            } else {
-                out = out.replacen(&format!("{CELL}\n"), "", 1);
+            let decl = format!("{CELL}\n");
+            if let Some(at) = out.find(&decl) {
+                // the declaration owns the blank line under it
+                let blank = usize::from(out[at + decl.len()..].starts_with('\n'));
+                out.replace_range(at..at + decl.len() + blank, "");
             }
         }
         // the wrapper can go only when the write is its whole body and it is
-        // called exactly once
+        // called exactly once — the count leaves one call, and it is the last
         if out.matches("__sh_sink(").count() != 2 || !out.contains(&format!("{SIG}\n{OUT}\n}}\n")) {
             return Some(out);
         }
-        let def = out.find(SIG)?;
-        let mut call = None;
-        let mut from = 0;
-        while let Some(rel) = out[from..].find("__sh_sink(") {
-            let at = from + rel;
-            if at != def + "fn ".len() {
-                call = Some(at);
-                break;
-            }
-            from = at + 1;
-        }
-        let call = call?;
+        let call = out.rfind("__sh_sink(")?;
         // the call must be in the BODY: inlining into another helper only moves
         // the bytes from one helper to the next
         if call < out.find("fn main() -> std::process::ExitCode {")? {
             return Some(out);
         }
-        let open = call + "__sh_sink".len();
-        let mut depth = 0i32;
-        let mut close = None;
-        for (i, c) in out[open..].char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(open + i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let close = close?;
-        let arg = &out[open + 1..close];
-        if arg.contains('\n') {
+        // the statement it belongs to ends on this line: `(<arg>);`, and at
+        // most the ` }` of the block it closed
+        let line_end = out[call..].find('\n').map_or(out.len(), |i| call + i);
+        let stmt = &out[call + "__sh_sink".len()..line_end];
+        let close = stmt.rfind(");")?;
+        let tail = stmt[close + 2..].trim();
+        if !tail.is_empty() && tail != "}" {
             return Some(out);
         }
-        // the statement's own `;` belongs to the write, not to the call we drop
-        let end = if out[close + 1..].starts_with(';') { close + 2 } else { close + 1 };
-        let inline = format!("let _ = std::io::Write::write_all(&mut std::io::stdout(), {arg});");
+        let end = call + "__sh_sink".len() + close + 2;
+        let inline = format!(
+            "let _ = std::io::Write::write_all(&mut std::io::stdout(), {});",
+            &stmt[1..close]
+        );
         let mut done = String::with_capacity(out.len());
         done.push_str(&out[..call]);
         done.push_str(&inline);
@@ -22354,7 +22352,7 @@ fn helper_source(h: &str) -> &'static str {
 }"#,
         "mktemp" => r#"fn __sh_mktemp(dir: bool, tmpl: &str) -> String {
     let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXXXXXX", std::env::temp_dir().display()) } else { tmpl.into() };
-    let base = t.trim_end_matches('X'); let nx = match t.len() - base.len() { 0 => 10, n => n };
+    let base = t.trim_end_matches('X'); let nx = t.len() - base.len();
     let mask = if nx >= 16 { u64::MAX } else { (1u64 << (4 * nx)) - 1 };
     // mktemp(1) guarantees a unique name, not an unpredictable one, and the
     // atomic create below is what makes it unique; the draw only spreads names
@@ -32153,6 +32151,19 @@ fn main() {
         ));
         assert!(no_input.contains("    let (out, _) = __sh_exec_child(c);"), "{no_input}");
 
+        // `__sh_cap_bytes` pipes stdin BEFORE its spawn; the delegate sets that
+        // itself, so the fold has to swallow the helper's own `Stdio::piped()`
+        let cap_bytes = "fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());\n    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n    let Ok(mut ch) = c.spawn() else { return Vec::new() };\n    if let (Some(data), Some(mut si)) = (input, ch.stdin.take()) { let _ = std::io::Write::write_all(&mut si, data); }\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let _ = ch.wait();\n    out\n}\n";
+        let out = delegate_capture_plumbing(format!("{cap_bytes}{exec}"));
+        assert!(out.contains("    __sh_exec_child(c, input).0\n}"), "{out}");
+        assert!(!out.contains("input.is_some()"), "the stdin line the delegate sets survived:\n{out}");
+
+        // a tail that never reads the child is not the work the delegate does
+        let odd = delegate_capture_plumbing(format!(
+            "fn __sh_capture_rc(cmd: &str) -> String {{\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]);\n    let Ok(mut ch) = c.spawn() else {{ return String::new() }};\n    let s = ch.id().to_string();\n    s\n}}\n{exec}"
+        ));
+        assert!(odd.contains("ch.id()"), "folded a body with no read/reap:\n{odd}");
+
         // and without the delegate, the helper is left exactly as it was
         let alone = delegate_capture_plumbing(cap.to_string());
         assert_eq!(alone, cap);
@@ -32181,6 +32192,17 @@ fn main() {
         for l in out.lines() {
             assert!(l.len() <= 200, "inlined line is {} B: {l}", l.len());
         }
+        // the same call as a statement of its own, with no block to close
+        let plain = src.replace(
+            "    { let __sh_c = \"hi\\n\".to_string(); __sh_sink(__sh_c.as_bytes()); }\n",
+            "    let __sh_c = \"hi\\n\".to_string(); __sh_sink(__sh_c.as_bytes());\n",
+        );
+        let out = fold_stdout_only_sink(plain);
+        assert!(!out.contains("__sh_sink"), "helper survived the plain statement:\n{out}");
+        assert!(
+            out.contains("    let __sh_c = \"hi\\n\".to_string(); let _ = std::io::Write::write_all(&mut std::io::stdout(), __sh_c.as_bytes());\n    std::process::ExitCode::SUCCESS"),
+            "{out}"
+        );
     }
 
     #[test]
