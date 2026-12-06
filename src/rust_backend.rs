@@ -4115,70 +4115,6 @@ fn prune_atomic_imports(text: String) -> String {
     out
 }
 
-/// Fold the exit-status tail onto the store that feeds it.
-///
-/// `bash` exits with the status of its last command, so a render ends main with
-/// `ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)`. When the only other
-/// mention of the register is the store directly above, the read has no other
-/// consumer and the pair collapses into one `ExitCode::from(<value> as u8)`:
-/// this is the `Fuse` decision the plan makes inside a straight-line segment,
-/// applied to the last line of the program, where the "segment that reads
-/// before writing" is the tail itself. The declaration, its import and the
-/// whole status machinery then disappear from renders that keep no other store.
-///
-/// Two shapes fold:
-///   * a literal `0` reset at main's top level (four spaces — every emitter
-///     block adds one level), which is executed unconditionally on the path to
-///     the tail, so the program's status is 0 there whatever the branches
-///     stored: the tail becomes `ExitCode::SUCCESS`;
-///   * a store whose value is a command call or other `;`-free expression: the
-///     value moves into the tail as `ExitCode::from((<value>) as u8)`, keeping
-///     the very same truncation and the very same command.
-///
-/// Left alone: a reset inside a branch, a non-zero literal under a branch, a
-/// value with a statement separator, and any other mention of the register
-/// (a `$?` print, a helper), because then the tail is not the only reader.
-/// `__SH_OUTFILE_TL` is the "stdout is a FILE" cell: it starts `None` and only
-/// a shell file-redirect (`> f`) ever puts a file in it. In this corpus 182
-/// renders declare it and NONE writes it — every read of it is a `None` check,
-/// a `take()` that always yields `None` and a restore that always writes `None`
-/// back. Removing the declaration means making those reads literal, which is
-/// what this pass does; it is the same "scaffolding emitted but never used"
-/// cut as the dead `__SH_PIPESTATUS` vector, on the redirect machinery.
-///
-/// Keyed to the one store the emitter has: both redirect forms put their file
-/// in the cell with `…with(|v| *v.borrow_mut() = Some(…)`, so that line leaves
-/// the whole render untouched. No other shape can be lost either — the pass
-/// refuses to return anything that still mentions the name after the
-/// mechanical folding, so it can never dangle a reference.
-/// Fold the stdin-feed and trap cells when nothing ever writes them.
-///
-/// `__SH_STDIN` / `__SH_STDIN_PATH` hold a byte stream and a file that a
-/// here-document, a `<file` redirect or a process substitution would feed to
-/// the next command; `__SH_TRAPS` holds the commands an EXIT trap registered.
-/// A render can carry all three and never write one — the corpus has 178 files
-/// declaring `__SH_STDIN` and only a handful ever putting `Some` in it — in
-/// which case every read is a constant (`take()` always yields `None`, the
-/// `std::mem::take` always yields an empty vector) and the whole redirect/trap
-/// prelude is dead weight in the module root.
-///
-/// The pass bails out on ANY write (`.set(`, `.replace(`, `= Some(`, `.push(`)
-/// and refuses to return text that still mentions the name, so it cannot dangle
-/// a reference; the save/restore pairs around child commands are no-ops when
-/// the cell is always `None` and go with it.
-fn mentions_name(hay: &str, name: &str) -> bool {
-    let mut start = 0usize;
-    while let Some(i) = hay[start..].find(name) {
-        let at = start + i;
-        let after = hay[at + name.len()..].chars().next();
-        if !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return true;
-        }
-        start = at + name.len();
-    }
-    false
-}
-
 /// The stdin arm of `__sh_exec_child`, folded when no call site feeds it.
 ///
 /// A pipe hands the producer's bytes to `__sh_spawn(…, Some(&buf))` and a
@@ -4323,6 +4259,25 @@ fn strip_dead_child_stdout(text: String) -> String {
 fn mentions_word(hay: &str, name: &str) -> bool {
     hay.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|w| w == name)
+}
+
+/// Is `line` the RESTORE of a cell: `prefix`, then the bare name its save line
+/// took, then `tail`? A fold that deletes a save/restore pair needs this to tell
+/// a restore from a store, and the two cannot be told apart by the cell name —
+/// a store takes the same prefix. They are told apart by the VALUE: every store
+/// in the emitter writes an expression (`= Some(<file>)`, `= Some(Box::new(…))`),
+/// so a bare identifier is a write-back and nothing else. That is why neither
+/// fold has to keep a list of write spellings in step with the emitter: an
+/// unrecognised store falls to its own mention guard instead.
+fn restores_taken(line: &str, prefix: &str, tail: &str) -> bool {
+    let Some(v) = line
+        .trim()
+        .strip_prefix(prefix)
+        .and_then(|v| v.strip_suffix(tail))
+    else {
+        return false;
+    };
+    !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The argument list of the next `__sh_exec_child` / `__sh_spawn` /
@@ -4744,22 +4699,35 @@ fn mktemp_args(args: &str) -> Option<(bool, &str)> {
     Some((dir, tmpl))
 }
 
+/// Fold the stdin-feed and trap cells when nothing ever writes them.
+///
+/// `__SH_STDIN` / `__SH_STDIN_PATH` hold a byte stream and a file that a
+/// here-document, a `<file` redirect or a process substitution would feed to
+/// the next command; `__SH_TRAPS` holds the commands an EXIT trap registered.
+/// A render can carry all three and never write one — of the 178 corpus renders
+/// that declare `__SH_STDIN`, 18 ever put `Some` in it (155 / 12 for
+/// `__SH_STDIN_PATH`, 28 / 2 for `__SH_TRAPS`) — and then every read is a
+/// constant (`take()` always yields `None`, the `std::mem::take` always yields
+/// an empty vector) and the whole redirect/trap prelude is dead weight in the
+/// module root.
+///
+/// The declaration and the save/restore pair around a child command go with
+/// it. Any other line that names the cell leaves the render exactly as it was,
+/// and the pass also refuses to return text that still mentions the name, so it
+/// can never dangle a reference. That veto is a LINE shape, not a list of write
+/// spellings: only the restore writes back the bare name its save line took
+/// (`= __oldin;`), every store writes an expression (`= Some(…)`), so
+/// `restores_taken` admits the restores and a store falls to the bail.
 fn strip_unwritten_prelude_cells(text: String) -> String {
     struct Cell {
         name: &'static str,
-        decls: &'static [&'static str],
-        writes: &'static [&'static str],
+        decl: &'static str,
         reads: &'static [(&'static str, &'static str)],
     }
     const CELLS: &[Cell] = &[
         Cell {
             name: "__SH_STDIN",
-            decls: &["static __SH_STDIN: Mutex<Option<Box<dyn std::io::Read + Send>>> = Mutex::new(None);"],
-            writes: &[
-                "__SH_STDIN.lock().unwrap().replace(",
-                "*__SH_STDIN.lock().unwrap() = Some",
-                "*__SH_STDIN.lock().unwrap() = std::fs::File",
-            ],
+            decl: "static __SH_STDIN: Mutex<Option<Box<dyn std::io::Read + Send>>> = Mutex::new(None);",
             reads: &[(
                 "__SH_STDIN.lock().unwrap().take().map(|r| r.bytes().map_while(Result::ok).collect())",
                 "None",
@@ -4767,12 +4735,7 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
         },
         Cell {
             name: "__SH_STDIN_PATH",
-            decls: &["static __SH_STDIN_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);"],
-            writes: &[
-                "__SH_STDIN_PATH.lock().unwrap().replace(",
-                "*__SH_STDIN_PATH.lock().unwrap() = Some",
-                "*__SH_STDIN_PATH.lock().unwrap() = std::path::PathBuf",
-            ],
+            decl: "static __SH_STDIN_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);",
             reads: &[(
                 "__SH_STDIN_PATH.lock().unwrap().clone()",
                 "None::<std::path::PathBuf>",
@@ -4780,12 +4743,7 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
         },
         Cell {
             name: "__SH_TRAPS",
-            decls: &["static __SH_TRAPS: Mutex<Vec<String>> = Mutex::new(Vec::new());"],
-            writes: &[
-                "__SH_TRAPS.lock().unwrap().push(",
-                "__SH_TRAPS.lock().unwrap().extend(",
-                "*__SH_TRAPS.lock().unwrap() = vec!",
-            ],
+            decl: "static __SH_TRAPS: Mutex<Vec<String>> = Mutex::new(Vec::new());",
             reads: &[(
                 "std::mem::take(&mut *__SH_TRAPS.lock().unwrap())",
                 "Vec::<String>::new()",
@@ -4795,34 +4753,28 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
     let had_newline = text.ends_with('\n');
     let mut out = text;
     for cell in CELLS {
-        if !mentions_name(&out, cell.name) {
+        if !mentions_word(&out, cell.name) {
             continue;
         }
-        if cell.writes.iter().any(|w| out.contains(w)) {
-            continue;
-        }
-        let decl_line = |l: &str| cell.decls.iter().any(|d| l.trim() == *d);
+        let save = format!(" = {}.lock().unwrap().take();", cell.name);
+        let restore = format!("*{}.lock().unwrap() = ", cell.name);
         // the save/restore pair around a child command
         let pair_save = |l: &str| {
             let t = l.trim();
-            t.starts_with("let ")
-                && t.ends_with(&format!(" = {}.lock().unwrap().take();", cell.name))
-        };
-        let pair_restore = |l: &str| {
-            let t = l.trim();
-            t.starts_with(&format!("*{}.lock().unwrap() = ", cell.name)) && t.ends_with(';')
+            t.starts_with("let ") && t.ends_with(&save)
         };
         let mut next = String::with_capacity(out.len());
         for l in out.lines() {
-            if decl_line(l) || pair_save(l) || pair_restore(l) {
+            if l.trim() == cell.decl || pair_save(l) || restores_taken(l, &restore, ";") {
                 continue;
             }
             let mut l = l.to_string();
             for (from, to) in cell.reads {
                 l = l.replace(from, to);
             }
-            if mentions_name(&l, cell.name) {
-                // a shape this pass does not know: keep the render as it was
+            if mentions_word(&l, cell.name) {
+                // a shape this pass does not know (a store is one): keep the
+                // render as it was
                 next = out.clone();
                 break;
             }
@@ -4832,7 +4784,7 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
         if !out.ends_with('\n') {
             next.pop();
         }
-        if mentions_name(&next, cell.name) {
+        if mentions_word(&next, cell.name) {
             continue;
         }
         out = next;
@@ -4840,24 +4792,7 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
     if !out.ends_with('\n') && had_newline {
         out.push('\n');
     }
-    // a removed declaration leaves its blank line inside the block behind
-    let mut tidy = String::with_capacity(out.len());
-    let mut in_block = false;
-    for l in out.lines() {
-        if l.trim() == "thread_local! {" {
-            in_block = true;
-        } else if in_block && l.trim() == "}" {
-            in_block = false;
-        } else if in_block && l.trim().is_empty() {
-            continue;
-        }
-        tidy.push_str(l);
-        tidy.push('\n');
-    }
-    if !out.ends_with('\n') {
-        tidy.pop();
-    }
-    prune_folded_cell_remnants(tidy)
+    out
 }
 
 /// Drop the statements a folded prelude cell leaves behind.
@@ -4886,21 +4821,8 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
 fn prune_folded_cell_remnants(text: String) -> String {
     const NONE_PATH: &str = " = None::<std::path::PathBuf>;";
     let lines: Vec<&str> = text.lines().collect();
-    // word-bounded: `path` must not match `__SH_STDIN_PATH` or `pathbuf`
-    let word = |hay: &str, name: &str| -> bool {
-        let mut start = 0usize;
-        while let Some(i) = hay[start..].find(name) {
-            let at = start + i;
-            let before = hay[..at].chars().next_back();
-            let after = hay[at + name.len()..].chars().next();
-            let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !ident(before) && !ident(after) {
-                return true;
-            }
-            start = at + name.len();
-        }
-        false
-    };
+    // `mentions_word` is word-bounded: `path` must not match `__SH_STDIN_PATH`
+    // or `pathbuf`
     let mut folded: Vec<&str> = Vec::new();
     for l in &lines {
         if let Some(name) = l.trim().strip_prefix("let ").and_then(|r| r.strip_suffix(NONE_PATH))
@@ -4934,7 +4856,7 @@ fn prune_folded_cell_remnants(text: String) -> String {
         let mut known = true;
         for (i, l) in lines.iter().enumerate().take(hi).skip(lo) {
             let t = l.trim();
-            if i == at || !word(l, name) {
+            if i == at || !mentions_word(l, name) {
                 continue;
             }
             if t == guard
@@ -5050,14 +4972,23 @@ fn prune_unused_imports(text: String) -> String {
     out
 }
 
+/// `__SH_OUTFILE_TL` is the "stdout is a FILE" cell: it starts `None` and only
+/// a shell file-redirect (`> f`) ever puts a file in it. In this corpus 182
+/// renders declare it and only 21 ever write one — in the other 161 every read
+/// of it is a `None` check, a `take()` that always yields `None` and a restore
+/// that always writes `None` back, so removing the declaration means making
+/// those reads literal. It is the same "scaffolding emitted but never used" cut
+/// as the dead `__SH_PIPESTATUS` vector, on the redirect machinery.
+///
+/// The save/restore pair around a redirect goes with it, and what is deleted is
+/// the RESTORE shape: `… = <bare name>);`, the name its save line took. Both
+/// redirect forms store `= Some(<file>)`, an expression, so no live write can
+/// match it (see `restores_taken`) — a render whose cell IS written therefore
+/// reaches the bail at the bottom and is returned byte for byte.
 fn strip_dead_outfile_cell(text: String) -> String {
     const NAME: &str = "__SH_OUTFILE_TL";
-    // The one store the emitter has: both redirect forms (`>` and `>>`) write
-    // `= Some(<file>)`, so that line leaves the whole render alone. A
-    // save/restore pair writes back the value it took, which is `None`, and
-    // goes with the cell below.
-    const WRITE: &str = "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some";
-    if !text.contains(NAME) || text.contains(WRITE) {
+    const RESTORE: &str = "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = ";
+    if !text.contains(NAME) {
         return text;
     }
     let decl_qualified = "static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };";
@@ -5074,12 +5005,7 @@ fn strip_dead_outfile_cell(text: String) -> String {
         // `<cell> = v;` — always `None` in, `None` out
         let pair_save = t.starts_with("let ")
             && t.ends_with(" = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());");
-        if pair_save {
-            continue;
-        }
-        let pair_restore = t.starts_with("__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = ")
-            && t.ends_with(");");
-        if pair_restore {
+        if pair_save || restores_taken(t, RESTORE, ");") {
             continue;
         }
         // the one-line block that holds only this declaration
@@ -5206,6 +5132,29 @@ fn fold_tail_register_pair(lines: &[&str], tail_at: usize) -> Option<String> {
     Some(out)
 }
 
+/// Fold the exit-status tail onto the store that feeds it.
+///
+/// `bash` exits with the status of its last command, so a render ends main with
+/// `ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)`. When the only other
+/// mention of the register is the store directly above, the read has no other
+/// consumer and the pair collapses into one `ExitCode::from(<value> as u8)`:
+/// this is the `Fuse` decision the plan makes inside a straight-line segment,
+/// applied to the last line of the program, where the "segment that reads
+/// before writing" is the tail itself. The declaration, its import and the
+/// whole status machinery then disappear from renders that keep no other store.
+///
+/// Two shapes fold:
+///   * a literal `0` reset at main's top level (four spaces — every emitter
+///     block adds one level), which is executed unconditionally on the path to
+///     the tail, so the program's status is 0 there whatever the branches
+///     stored: the tail becomes `ExitCode::SUCCESS`;
+///   * a store whose value is a command call or other `;`-free expression: the
+///     value moves into the tail as `ExitCode::from((<value>) as u8)`, keeping
+///     the very same truncation and the very same command.
+///
+/// Left alone: a reset inside a branch, a non-zero literal under a branch, a
+/// value with a statement separator, and any other mention of the register
+/// (a `$?` print, a helper), because then the tail is not the only reader.
 fn fold_tail_register(text: String) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let Some(tail_at) = lines
@@ -6985,8 +6934,8 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     let text = strip_unwritten_prelude_cells(text);
     let text = strip_dead_outfile_cell(text);
     // `strip_dead_outfile_cell` folds its cell into `false`, leaving the
-    // redirect test as `a || false`; the stdin fold's own remnants are already
-    // gone by the call at the end of `strip_unwritten_prelude_cells`.
+    // redirect test as `a || false`, and both folds leave statements that only
+    // fed the cell: one pruner call here takes them, after the last fold.
     let text = prune_folded_cell_remnants(text);
     // …and with the cell remnants gone, a child that no call site ever feeds
     // has no stdin arm left to keep: it folds to the plain spawn.
@@ -29099,6 +29048,39 @@ mod tests {
             "}\n",
         );
         assert_eq!(prune_folded_cell_remnants(src.to_string()), src);
+    }
+
+    /// A cell STORE is not the save/restore pair: `restores_taken` admits only
+    /// a write-back of the bare name the save line took, so a store falls to
+    /// the mention bail and the whole render is returned untouched. This is the
+    /// distinction that replaced both passes' lists of store spellings — and a
+    /// restore with no store beside it still folds.
+    #[test]
+    fn a_cell_store_is_not_a_save_restore_pair() {
+        let stored = concat!(
+            "static __SH_STDIN: Mutex<Option<Box<dyn std::io::Read + Send>>> = Mutex::new(None);\n",
+            "fn f() {\n",
+            "    let __oldin = __SH_STDIN.lock().unwrap().take();\n",
+            "    *__SH_STDIN.lock().unwrap() = Some(Box::new(std::io::Cursor::new(b)));\n",
+            "    *__SH_STDIN.lock().unwrap() = __oldin;\n",
+            "    let d = __SH_STDIN.lock().unwrap().take().map(|r| r.bytes().map_while(Result::ok).collect());\n",
+            "}\n",
+        );
+        assert_eq!(strip_unwritten_prelude_cells(stored.to_string()), stored);
+        let redirect = concat!(
+            "fn f() {\n",
+            "    __SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some(std::fs::File::create(&t).unwrap()));\n",
+            "    let __oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());\n",
+            "}\n",
+        );
+        assert_eq!(strip_dead_outfile_cell(redirect.to_string()), redirect);
+        let pair = concat!(
+            "fn f() {\n",
+            "    let __oldin = __SH_STDIN.lock().unwrap().take();\n",
+            "    *__SH_STDIN.lock().unwrap() = __oldin;\n",
+            "}\n",
+        );
+        assert!(!strip_unwritten_prelude_cells(pair.to_string()).contains("__SH_STDIN"));
     }
 
     /// `${#s}` is an INTEGER in `$((…))` but a STRING as a shell value, so
