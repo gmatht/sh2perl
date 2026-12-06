@@ -4409,6 +4409,183 @@ fn drop_input_arg(line: &str) -> Option<String> {
     Some(out)
 }
 
+/// The `(at, close)` of the call `name(` + args + `)` at or after `from` on ONE
+/// line: `at` is the name's first byte, `close` the matching `)`. A quoted
+/// argument is skipped (the emitters build them with `format!`, so a literal
+/// may hold a paren), and an unbalanced line returns `None`, which bails the
+/// fold that asked.
+fn capture_call_span(line: &str, name: &str, from: usize) -> Option<(usize, usize)> {
+    let needle = format!("{name}(");
+    let at = from + line.get(from..)?.find(&needle)?;
+    let open = at + name.len();
+    let bytes = line.as_bytes();
+    let mut depth = 1usize;
+    let mut quote = false;
+    for (j, b) in bytes[open + 1..].iter().enumerate() {
+        let escaped = bytes[open + j] == b'\\';
+        match *b {
+            b'"' if !escaped => quote = !quote,
+            b'(' if !quote => depth += 1,
+            b')' if !quote => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((at, open + 1 + j));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `__sh_capture_rc` / `__sh_capture_rc_argv` return `(String, i32)`: the text
+/// and the status. The status half exists for the call site that records `$?`
+/// after the capture (`__SH_RC.store(__sh_res, …)`); a site that takes the
+/// text alone leaves the tuple's second element, the `s.code()` call behind it
+/// and the per-site `let`/`__sh_ch` wrapper dead. 91 of the corpus's 94 call
+/// sites are already that shape — 68 destructure and use `__sh_ch` alone, 23
+/// take `.0` at the call — so what they never read is scaffolding.
+///
+/// Folded per helper, from the call sites themselves: one site that stores
+/// `__sh_res` keeps that helper's status half for the whole render, and a site
+/// in any other shape bails it. `ch.wait()` stays (the child must be reaped,
+/// and `__sh_capture` already discards its status the same way, `let _ =`), so
+/// the fold drops the arithmetic and the tuple, never the wait.
+fn fold_capture_status(text: String) -> String {
+    let out = fold_one_capture(text, "__sh_capture_rc_argv");
+    fold_one_capture(out, "__sh_capture_rc")
+}
+
+/// A render's scaffold share in basis points, cut where
+/// `harness/rs-scaffold.sh` cuts it: root is every line before the first
+/// `fn `, helpers that line up to `fn main`, body `fn main` to EOF, and a line
+/// weighs its length plus its newline. Used only to decide whether a fold is
+/// kept, so it must agree with the gate's arithmetic (`10000*s/t`, floored).
+fn scaffold_share_bp(text: &str) -> u64 {
+    let lines: Vec<&str> = text.lines().collect();
+    let first = lines.iter().position(|l| l.starts_with("fn ")).unwrap_or(lines.len());
+    let main = lines.iter().position(|l| l.starts_with("fn main")).unwrap_or(lines.len());
+    let weigh = |a: usize, b: usize| lines[a..b].iter().map(|l| l.len() + 1).sum::<usize>();
+    let scaffold = weigh(0, first) + weigh(first, main);
+    let body = weigh(main, lines.len());
+    let total = scaffold + body;
+    if total == 0 {
+        return 0;
+    }
+    (10000 * scaffold as u64) / total as u64
+}
+
+fn fold_one_capture(text: String, name: &str) -> String {
+    const BLOCK: &str = "{ let (__sh_ch, __sh_res) = ";
+    const IGNORE: &str = "; __sh_ch }";
+    let sig = match name {
+        "__sh_capture_rc_argv" => "fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {",
+        _ => "fn __sh_capture_rc(cmd: &str) -> (String, i32) {",
+    };
+    if !text.contains(sig) {
+        return text; // absent, or already folded
+    }
+    // read every call first: one site that keeps the status keeps the half
+    let mut sites = 0usize;
+    for l in text.lines() {
+        if l.starts_with("fn ") {
+            continue;
+        }
+        let mut from = 0usize;
+        while let Some((at, close)) = capture_call_span(l, name, from) {
+            let end = close + 1;
+            let post = &l[end..];
+            if post.starts_with(".0") || (l[..at].ends_with(BLOCK) && post.starts_with(IGNORE)) {
+                sites += 1;
+            } else {
+                // a site that stores `__sh_res` reads the status, and an
+                // unmodelled wrapper cannot be rewritten: either way this
+                // helper keeps its tuple for the whole render
+                return text;
+            }
+            from = end;
+        }
+    }
+    if sites == 0 {
+        return text;
+    }
+    // …then rewrite the same spans the scan just read
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines() {
+        if l.starts_with("fn ") {
+            out.push_str(l);
+        } else {
+            let mut rest = 0usize;
+            while let Some((at, close)) = capture_call_span(l, name, rest) {
+                let end = close + 1;
+                if l[end..].starts_with(".0") {
+                    // the status is already dropped at this site: only the
+                    // tuple projection has to go with the tuple
+                    out.push_str(&l[rest..end]);
+                    rest = end + 2;
+                } else {
+                    // `{ let (__sh_ch, __sh_res) = CALL; __sh_ch }` is the
+                    // call: the block's only job was to hand back half of it
+                    out.push_str(&l[rest..at - BLOCK.len()]);
+                    out.push_str(&l[at..end]);
+                    rest = end + IGNORE.len();
+                }
+            }
+            out.push_str(&l[rest..]);
+        }
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    // the helper body itself: the four lines that spell the status half
+    let Some(sig_at) = out.find(sig) else { return out };
+    let Some(rel) = out[sig_at..].find("\n}\n") else { return out };
+    let body_end = sig_at + rel + 3;
+    let (sig_folded, rc_line) = match name {
+        "__sh_capture_rc_argv" => (
+            "fn __sh_capture_rc_argv(argv: &[&str]) -> String {",
+            "    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);\n",
+        ),
+        _ => (
+            "fn __sh_capture_rc(cmd: &str) -> String {",
+            "    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));\n",
+        ),
+    };
+    let body = &out[sig_at..body_end];
+    if !body.contains(rc_line) || !body.contains("    (s, rc)\n}") {
+        return out; // the helper is not spelled the way this pass models
+    }
+    let body = body
+        .replace(sig, sig_folded)
+        .replace(
+            "let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };",
+            "let Ok(mut ch) = c.spawn() else { return String::new() };",
+        )
+        .replace(
+            "if argv.is_empty() { return (String::new(), 0); }",
+            "if argv.is_empty() { return String::new(); }",
+        )
+        .replace(rc_line, "    let _ = ch.wait();\n")
+        .replace("    (s, rc)\n}", "    s\n}");
+    let mut res = String::with_capacity(out.len());
+    res.push_str(&out[..sig_at]);
+    res.push_str(&body);
+    res.push_str(&out[body_end..]);
+    // Each helper folds on its own merit, and by the measure the gate uses: the
+    // share is scaffold/(scaffold+body), so a call-site wrapper that is a
+    // larger fraction of a small body than the helper's status lines are of the
+    // scaffold would RAISE the render's share while every byte got shorter
+    // (measured: 28 of the 60 candidate renders, all of them small). Those keep
+    // the tuple; the fold is a share cut or it is nothing, and the two helpers
+    // are judged one at a time so a mixed render can still fold the one whose
+    // sites never read the status.
+    if scaffold_share_bp(&res) > scaffold_share_bp(&text) {
+        return text;
+    }
+    res
+}
+
 /// `__sh_mktemp`'s two `if`s, folded when a render's calls all use one form.
 ///
 /// The helper serves every `mktemp` shape from one body: the template default
@@ -6873,6 +7050,11 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // `__sh_rc.set(…)` / `__sh_rc.get()` over a thread-local `Cell`, and the
     // atomic import the old spelling needed goes with it (PLAN v201).
     let text = elide_constant_register(cell_register(text));
+    // …and a render whose capture sites never read the status they collected
+    // needs no status half in the helper: the helper returns the text alone and
+    // each site drops its `let`/`__sh_ch` wrapper. Runs here, after every prune
+    // and the register's spelling, so the guard below sees the text that ships.
+    let text = fold_capture_status(text);
     // `strip_str_lit_refs` ran early (before the comments were stripped and
     // before the prunes), and its ad-hoc byte scan can be desynced by a `&"`
     // that sits INSIDE a literal or a comment — text the prunes then delete.
@@ -33842,6 +34024,62 @@ echo \"[${u//#a/Q}]\"\n";
             );
             assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
         }
+    }
+
+    /// `__sh_capture_rc`'s tuple has two halves, and a render whose captures
+    /// never read the second one (68 sites destructure and use `__sh_ch` alone,
+    /// 23 take `.0` at the call) folds it out: the helper returns the text,
+    /// `ch.wait()` still reaps the child, and each site loses its
+    /// `let`/`__sh_ch` wrapper (v216).
+    #[test]
+    fn capture_status_folds_when_no_site_reads_it() {
+        let src = "echo \"$(uname)\"\n";
+        let out = render_rs(src);
+        assert!(
+            out.contains("fn __sh_capture_rc_argv(argv: &[&str]) -> String {"),
+            "the status half survived:\n{out}"
+        );
+        assert!(
+            !out.contains("(String, i32)") && !out.contains("(s, rc)"),
+            "the tuple survived the fold:\n{out}"
+        );
+        assert!(
+            out.contains("let _ = ch.wait();"),
+            "the child is no longer reaped:\n{out}"
+        );
+        assert!(
+            !out.contains("__sh_ch, __sh_res"),
+            "a call site kept its dead half:\n{out}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("capture_status_fold", &out);
+        let (sh_out, sh_rc) = run_bash(src);
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out),
+            String::from_utf8_lossy(&sh_out),
+            "output drifted from bash:\n{out}"
+        );
+        assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+    }
+
+    /// …but a site that records `$?` keeps the half for the whole helper, and a
+    /// render too small for the fold to lower its own scaffold share keeps the
+    /// tuple too — the share is scaffold/(scaffold+body), and in a two-line
+    /// body the call-site wrapper can be the larger fraction of it.
+    #[test]
+    fn capture_status_keeps_its_half_when_a_site_or_the_share_needs_it() {
+        let stored = render_rs("out=$(nosuchcmd_x 2>/dev/null)\necho \"s=$? out=[$out]\"\n");
+        assert!(
+            stored.contains("fn __sh_capture_rc(cmd: &str) -> (String, i32) {")
+                && stored.contains("(s, rc)")
+                && stored.contains("__SH_RC.set(__sh_res)"),
+            "a `$?` read lost the status half:\n{stored}"
+        );
+        let tiny = render_rs("x=$(uname)\necho \"$x\"\n");
+        assert!(
+            tiny.contains("fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {")
+                && tiny.contains("let (__sh_ch, __sh_res) = __sh_capture_rc_argv"),
+            "a render whose share the fold would raise got the folded form:\n{tiny}"
+        );
     }
 
     /// A `$(…)` anywhere used to veto the WHOLE file's `print_words` fold, so
