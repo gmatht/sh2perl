@@ -4128,7 +4128,7 @@ fn prune_atomic_imports(text: String) -> String {
 /// feed it.
 ///
 /// Keyed to the template's own lines and call shapes, and a veto first: a
-/// second `write_all(d)`, a write to a stdin cell, or a call whose last
+/// second `write_all(d)`, a store to a stdin cell, or a call whose last
 /// argument is not `None`/`input` leaves the render exactly as it was, and it
 /// refuses to return text that still names `data` or `input`, so it can never
 /// dangle a reference or leave a dead argument behind.
@@ -4146,12 +4146,14 @@ fn strip_dead_child_stdin(text: String) -> String {
     if text.matches("write_all(d)").count() != 1 {
         return text;
     }
-    // a here-document or a `<file` still feeds the next child through a cell
+    // a here-document or a `<file` still feeds the next child through a cell.
+    // Both cells are `Mutex<Option<…>>` the emitter only ever assigns through
+    // `DerefMut` (`*CELL.lock().unwrap() = Some(…)`), so these prefixes are its
+    // whole store vocabulary: there is no `.replace(`/`.set(` form to veto, and
+    // matching a restore too only costs a fold, never correctness.
     for w in [
         "*__SH_STDIN.lock().unwrap() = ",
-        "__SH_STDIN.lock().unwrap().replace(",
         "*__SH_STDIN_PATH.lock().unwrap() = ",
-        "__SH_STDIN_PATH.lock().unwrap().replace(",
     ] {
         if text.contains(w) {
             return text;
