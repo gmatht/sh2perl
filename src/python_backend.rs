@@ -7375,7 +7375,10 @@ impl Render {
         if let Some(v) = self.capture_or(body) {
             return Some(v);
         }
-        let spec = run_spec(body)?;
+        // A builtin that is also a real program (`$(pwd)`) is a run: the
+        // capture reads its stdout, so `__sh_cap(["pwd"])` and no shell.
+        let spec = run_spec(body)
+            .or_else(|| crate::shir_passes::run_spec::run_spec_capture(body))?;
         if !spec.is_capture() {
             return None;
         }

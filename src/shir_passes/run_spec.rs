@@ -284,6 +284,16 @@ pub fn run_spec_branch(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<Run
     run_spec_parts_impl(inner, redirects, true)
 }
 
+/// The spec for a CAPTURE body (`$(pwd)`), where a builtin that is also a real
+/// program may stand in for the shell builtin. A capture reads the child's
+/// stdout, so only a builtin whose program prints the same bytes qualifies —
+/// the same [`execable_builtin`] list the `&&`/`||` branches use. Everything
+/// else (a redirect other than the representable ones, a non-literal word, a
+/// builtin with no program) stays refused.
+pub fn run_spec_capture(inner: &[IrStmt]) -> Option<RunSpec> {
+    run_spec_parts_impl(inner, &[], true)
+}
+
 /// A builtin head that is also a real program with identical literal-argv
 /// output. `true`/`false` take no operands; `echo` is accepted only for words
 /// that are not options and contain no backslash — `-e`/`-n` handling differs
@@ -292,6 +302,13 @@ pub fn run_spec_branch(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<Run
 pub fn execable_builtin(argv: &[String]) -> bool {
     match argv.first().map(String::as_str) {
         Some("true") | Some("false") => argv.len() == 1,
+        // bash's `pwd` prints the LOGICAL `$PWD`; `/bin/pwd` prints the
+        // physical directory. They differ only when the cwd was reached
+        // through a symlink, and our model tracks a `cd` with `os.chdir`
+        // alone (no logical path), so the program's answer is the one that
+        // agrees with everything else the program does. `-P`/`-L` are
+        // options and stay refused.
+        Some("pwd") => argv.len() == 1,
         Some("echo") => argv[1..]
             .iter()
             .all(|w| !w.starts_with('-') && !w.contains('\\')),
@@ -632,6 +649,22 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_may_exec_the_builtin_pwd() {
+        // `$(pwd)` is one command with no words: a program, not shell text.
+        let cmd = |words: &[&str]| vec![IrStmt::Expr(call(words))];
+        let spec = run_spec_capture(&cmd(&["pwd"])).expect("pwd");
+        assert_eq!(spec.argv, vec!["pwd".to_string()]);
+        assert!(spec.is_capture());
+        // the option forms change the answer and stay refused, and a builtin
+        // with no program is still not exec'd
+        assert!(run_spec_capture(&cmd(&["pwd", "-P"])).is_none());
+        assert!(run_spec_capture(&cmd(&["readarray", "x"])).is_none());
+        assert!(run_spec_capture(&cmd(&["command"])).is_none());
+        // a plain capture still refuses every builtin head
+        assert!(run_spec(&cmd(&["pwd"])).is_none());
+    }
+
+    #[test]
     fn a_branch_may_exec_the_builtins_that_are_programs() {
         // `/bin/echo`, `/bin/true`, `/bin/false` exist and print the same
         // thing for a literal argv, so a `||` fallback may exec them …
@@ -650,6 +683,8 @@ mod tests {
         assert!(run_spec_branch(&argv(&["echo", "a\\b"]), &[]).is_none());
         assert!(run_spec_branch(&argv(&["readarray", "x"]), &[]).is_none());
         assert!(run_spec_branch(&argv(&["true", "x"]), &[]).is_none());
+        assert!(run_spec_branch(&argv(&["pwd"]), &[]).is_some());
+        assert!(run_spec_branch(&argv(&["pwd", "-P"]), &[]).is_none());
     }
 
     #[test]

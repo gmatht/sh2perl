@@ -761,10 +761,10 @@ fn a_parameter_default_builtin_keeps_the_shell() {
 fn a_redirected_echo_operand_runs_without_shell_text() {
     let py = render_and_compare(
         "redir_echo",
-        "rm -rf d; mkdir -p d && echo hi > d/f\nwc -c < d/f\n",
+        "rm -rf d_w7_echo; mkdir -p d_w7_echo && echo hi > d_w7_echo/f\nwc -c < d_w7_echo/f\n",
     );
     assert!(
-        py.contains("__sh_redirect_run([\"echo\", \"hi\"], [(1, \"w\""),
+        py.contains("__sh_redirect_run([\"echo\", \"hi\"], [(1, \"w\", \"d_w7_echo/f\")"),
         "the operand is a program run with a fd table:\n{py}"
     );
     assert!(
@@ -779,11 +779,11 @@ fn a_redirected_echo_operand_runs_without_shell_text() {
 fn a_redirected_echo_operand_appends_natively() {
     let py = render_and_compare(
         "redir_append",
-        "rm -rf d; mkdir -p d && echo a > d/f && echo b >> d/f\ncat d/f\n",
+        "rm -rf d_w7_append; mkdir -p d_w7_append && echo a > d_w7_append/f && echo b >> d_w7_append/f\ncat d_w7_append/f\n",
     );
     assert!(
-        py.contains("__sh_redirect_run([\"echo\", \"a\"], [(1, \"w\"")
-            && py.contains("__sh_redirect_run([\"echo\", \"b\"], [(1, \"a\""),
+        py.contains("__sh_redirect_run([\"echo\", \"a\"], [(1, \"w\", \"d_w7_append/f\")")
+            && py.contains("__sh_redirect_run([\"echo\", \"b\"], [(1, \"a\", \"d_w7_append/f\")"),
         "both operands are program runs:\n{py}"
     );
     assert!(
@@ -798,7 +798,7 @@ fn a_redirected_echo_operand_appends_natively() {
 fn a_redirected_echo_option_keeps_the_runtime_path() {
     let py = render_and_compare(
         "redir_echo_n",
-        "rm -rf d; mkdir -p d && echo -n hi > d/f\n",
+        "rm -rf d_w7_echon; mkdir -p d_w7_echon && echo -n hi > d_w7_echon/f\n",
     );
     assert!(
         !py.contains("__sh_redirect_run([\"echo\""),
@@ -807,5 +807,21 @@ fn a_redirected_echo_option_keeps_the_runtime_path() {
     assert!(
         py.contains("__sh_cap([\"bash\", \"-c\""),
         "the option form keeps the runtime path:\n{py}"
+    );
+}
+
+/// `$(pwd)` is a capture of ONE literal command: `/bin/pwd` is the program, so
+/// the value comes back from `__sh_cap(["pwd"])` with no shell text (the
+/// capture still strips the trailing newline, as bash's does).
+#[test]
+fn a_literal_pwd_capture_runs_without_a_shell() {
+    let py = render_and_compare("cap_pwd", "echo \"[$(pwd)]\"\n");
+    assert!(
+        py.contains("__sh_cap([\"pwd\"])"),
+        "the capture is a program run:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_cap([\"bash\"") && !py.contains("__sh_bash("),
+        "no shell text for a literal pwd:\n{py}"
     );
 }
