@@ -1039,6 +1039,8 @@ impl Render {
         ("__sh_ps_run", &["__sh_bash"]),
         ("__sh_arith_dollar", &["__sh_bash"]),
         ("__sh_cap", &[]),
+        // `echo … > file` as a program run: the child env is the shell's.
+        ("__sh_redirect_run", &["__sh_env"]),
         // `$(cmd < file)`: one argv + one stdin path, no shell and no env.
         ("__sh_cap_file", &[]),
         // static pipeline: real pipes, no shell, but the child env is here
@@ -4035,6 +4037,17 @@ impl Render {
 
     fn call(&mut self, func: &str, args: &[IrExpr]) -> String {
         match func {
+            // `echo "text" > file` is a program run with a fd table, not a
+            // capture: see echo_redirect_run. This is the only `redirect`
+            // shape lowered here — every other one keeps the runtime call.
+            "redirect" => {
+                if let Some(v) = self.echo_redirect_run(args) {
+                    return v;
+                }
+                // every other shape keeps the pre-existing stub (and its
+                // TODO marker) exactly
+                self.sh2_stub(func, args, func)
+            }
             // arrayStore(name, idx, val) — the C frontend's array element
             // write: pad the python list to the (dynamic) index, assign
             "arrayStore" => {
@@ -10900,7 +10913,68 @@ impl Render {
 
     /// `cmd <a >b` as an expression: a native run whose redirections are
     /// opened first, so a missing input file is status 1 like bash.
+    /// `echo "text" > file` as an `&&`/`||` operand (018_grep_params):
+    /// `/bin/echo` is a real program that prints what the builtin would for a
+    /// literal argv, and `__sh_redirect_run` takes the argv PLUS the fd table
+    /// — so the operand runs without a `bash -c` capture and writes echo's
+    /// own trailing newline (the capture path lost it, because a capture
+    /// strips newlines). ONLY one fd-1 `w`/`a` FILE target qualifies;
+    /// anything else keeps the runtime path.
+    fn echo_redirect_run(&mut self, args: &[IrExpr]) -> Option<String> {
+        let inner = match args.first()? {
+            IrExpr::Arrow(a) => a,
+            _ => return None,
+        };
+        let [IrStmt::Expr(IrExpr::Call { func, args: cargs })] = inner.as_slice() else {
+            return None;
+        };
+        if func != "exec" && func != "builtin" {
+            return None;
+        }
+        let words = crate::shir_passes::run_spec::execable_echo_argv(cargs)?;
+        let mut reds: Vec<(String, String)> = Vec::new();
+        for spec in args.iter().skip(1) {
+            let items: Vec<&IrExpr> = match spec {
+                IrExpr::Array(el) => el.iter().collect(),
+                o => vec![o],
+            };
+            for sp in items {
+                let IrExpr::Object(kv) = sp else { return None };
+                let (mut fd, mut mode, mut target) = (0i32, "w".to_string(), None);
+                for (k, v) in kv {
+                    match (k.as_str(), v) {
+                        ("fd", IrExpr::Int(n)) => fd = *n as i32,
+                        ("mode", IrExpr::Str(m, _)) => mode = m.clone(),
+                        ("target", t) => target = Some(t.clone()),
+                        _ => {}
+                    }
+                }
+                if fd != 1 || (mode != "w" && mode != "a") {
+                    return None;
+                }
+                if matches!(&target, Some(IrExpr::Str(t, _)) if t.starts_with('&')) {
+                    return None;
+                }
+                let t = self.expr(target.as_ref()?);
+                reds.push((mode, t));
+            }
+        }
+        if reds.len() != 1 {
+            return None;
+        }
+        let argv: Vec<String> = words.iter().map(|w| Self::py_str(w)).collect();
+        let (mode, t) = &reds[0];
+        self.need_redirect_run = true;
+        self.need_subprocess = true;
+        Some(format!(
+            "(__sh_redirect_run([{}], [(1, {}, {t})]) == 0)",
+            argv.join(", "),
+            Self::py_str(mode)
+        ))
+    }
+
     fn redirect_expr(&mut self, args: &[IrExpr]) -> Option<String> {
+
         let inner = match args.first()? {
             IrExpr::Arrow(a) => a.clone(),
             _ => return None,

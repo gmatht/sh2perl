@@ -752,3 +752,60 @@ fn a_parameter_default_builtin_keeps_the_shell() {
         "the builtin default keeps the shell path:\n{py}"
     );
 }
+
+/// `echo "text" > file` as an `&&` operand (018_grep_params): `/bin/echo` plus
+/// the fd table IS the command, so no `bash -c` capture runs. The capture path
+/// also lost echo's trailing newline (a capture strips newlines); `wc -c` on
+/// the file sees the difference.
+#[test]
+fn a_redirected_echo_operand_runs_without_shell_text() {
+    let py = render_and_compare(
+        "redir_echo",
+        "rm -rf d; mkdir -p d && echo hi > d/f\nwc -c < d/f\n",
+    );
+    assert!(
+        py.contains("__sh_redirect_run([\"echo\", \"hi\"], [(1, \"w\""),
+        "the operand is a program run with a fd table:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_cap([\"bash\""),
+        "no shell-capture for a literal echo (the `wc -c < f` line is its\n        own seam):\n{py}"
+    );
+}
+
+/// `>>` is the same program with mode `a`, and two operands in one chain each
+/// lower that way.
+#[test]
+fn a_redirected_echo_operand_appends_natively() {
+    let py = render_and_compare(
+        "redir_append",
+        "rm -rf d; mkdir -p d && echo a > d/f && echo b >> d/f\ncat d/f\n",
+    );
+    assert!(
+        py.contains("__sh_redirect_run([\"echo\", \"a\"], [(1, \"w\"")
+            && py.contains("__sh_redirect_run([\"echo\", \"b\"], [(1, \"a\""),
+        "both operands are program runs:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_cap([\"bash\""),
+        "no shell text for a literal echo:\n{py}"
+    );
+}
+
+/// `echo -n` is where the builtin and a system `echo` differ — it keeps the
+/// runtime path (a capture strips the newline the same way `-n` would).
+#[test]
+fn a_redirected_echo_option_keeps_the_runtime_path() {
+    let py = render_and_compare(
+        "redir_echo_n",
+        "rm -rf d; mkdir -p d && echo -n hi > d/f\n",
+    );
+    assert!(
+        !py.contains("__sh_redirect_run([\"echo\""),
+        "an option is not a program echo:\n{py}"
+    );
+    assert!(
+        py.contains("__sh_cap([\"bash\", \"-c\""),
+        "the option form keeps the runtime path:\n{py}"
+    );
+}

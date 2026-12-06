@@ -299,6 +299,32 @@ pub fn execable_builtin(argv: &[String]) -> bool {
     }
 }
 
+/// `echo word…` where a system `echo` prints exactly what the builtin would,
+/// as the raw argv (`["echo", "text"]`). Words must be literal and none may
+/// be an option or hold a backslash (see [`execable_builtin`]); a non-literal
+/// word is refused because bash would split/expand it.
+pub fn execable_echo_argv(args: &[IrExpr]) -> Option<Vec<String>> {
+    let head = match args.first() {
+        Some(IrExpr::Str(c, _)) => c,
+        _ => return None,
+    };
+    if head != "echo" {
+        return None;
+    }
+    let words = match args.get(1) {
+        Some(IrExpr::Array(items)) => items,
+        _ => return None,
+    };
+    let mut argv = vec!["echo".to_string()];
+    for w in words {
+        match w {
+            IrExpr::Str(s, _) if !is_rewritten_word(s) => argv.push(s.clone()),
+            _ => return None,
+        }
+    }
+    execable_builtin(&argv).then_some(argv)
+}
+
 fn run_spec_parts_impl(
     inner: &[IrStmt],
     redirects: &[IrRedirect],
@@ -570,6 +596,38 @@ mod tests {
             inner: vec![IrStmt::Expr(call(&["stat", "/nope"]))],
             redirects: vec![mk(2, "a", "log")],
         }])
+        .is_none());
+    }
+
+    #[test]
+    fn echo_with_literal_words_has_a_program_spelling() {
+        let echoes = |words: &[&str]| vec![IrExpr::Array(words.iter().map(|w| s(w)).collect())];
+        assert_eq!(
+            execable_echo_argv(&[
+                IrExpr::Str("echo".to_string(), StrStyle::SingleQuoted),
+                IrExpr::Array(vec![s("text with pattern")]),
+            ]),
+            Some(vec!["echo".to_string(), "text with pattern".to_string()])
+        );
+        // an option or a backslash is where the builtin and a system echo
+        // can differ; a non-literal word is a split/expansion the shell owns.
+        let echo = |args: Vec<IrExpr>| {
+            let mut v = vec![IrExpr::Str("echo".to_string(), StrStyle::SingleQuoted)];
+            v.extend(args);
+            v
+        };
+        assert!(execable_echo_argv(&echo(echoes(&["-n", "hi"]))).is_none());
+        assert!(execable_echo_argv(&echo(echoes(&["a\\b"]))).is_none());
+        assert!(execable_echo_argv(&echo(vec![IrExpr::Array(vec![IrExpr::Call {
+            func: "getVar".to_string(),
+            args: vec![s("f")],
+        }])]))
+        .is_none());
+        // a different builtin is not an echo
+        assert!(execable_echo_argv(&[
+            IrExpr::Str("true".to_string(), StrStyle::SingleQuoted),
+            IrExpr::Array(vec![]),
+        ])
         .is_none());
     }
 
