@@ -4745,6 +4745,274 @@ fn mktemp_args(args: &str) -> Option<(bool, &str)> {
 /// the next command; `__SH_TRAPS` holds the commands an EXIT trap registered.
 /// A render can carry all three and never write one — of the 178 corpus renders
 /// that declare `__SH_STDIN`, 18 ever put `Some` in it (155 / 12 for
+/// `NAME.with(|p| EXPR)` → `EXPR` with `p` renamed to `NAME`, innermost first.
+///
+/// A `thread_local!` cell is read and written through `.with(|v| …)` on its own
+/// closure parameter; once the cell is a `let`, the call has no meaning but the
+/// body it wrapped does. `None` when a call is not on one line, when its closure
+/// takes something that is not a bare identifier, or when its body cannot be
+/// delimited — the caller then leaves the whole render alone.
+fn expand_cell_with(line: &str, name: &str) -> Option<String> {
+    let pat = format!("{name}.with(|");
+    let mut s = line.to_string();
+    while s.contains(&pat) {
+        // the innermost call: the first whose body holds no other call on `name`
+        let mut at = 0;
+        let mut pick = None;
+        while let Some(rel) = s[at..].find(&pat) {
+            let start = at + rel;
+            let body_at = start + pat.len();
+            let bar = body_at + s[body_at..].find('|')?;
+            let param = &s[body_at..bar];
+            if param.is_empty() || !param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return None;
+            }
+            let mut depth = 1i32;
+            let mut i = bar + 1;
+            let mut end = None;
+            while i < s.len() {
+                match s.as_bytes()[i] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let end = end?;
+            if !s[bar + 1..end].contains(&pat) {
+                pick = Some((start, bar, end, param.to_string()));
+                break;
+            }
+            at = start + pat.len();
+        }
+        let (start, bar, end, param) = pick?;
+        // the closure's own leading space is formatting, not part of its body
+        let body = s[bar + 1..end].trim_start();
+        let body = rename_bare(body, &param, name)?;
+        // `.with(|v| … as i64).to_string()` is a call RESULT being called on:
+        // a body that binds looser than a method call keeps its precedence
+        let body = if matches!(s[end + 1..].chars().next(), Some('.') | Some('['))
+            && body_binds_looser(&body)
+        {
+            format!("({body})")
+        } else {
+            body
+        };
+        s = format!("{}{}{}", &s[..start], body, &s[end + 1..]);
+    }
+    Some(s)
+}
+
+/// Does `body` hold a TOP-LEVEL operator that binds looser than a method call
+/// (`x as i64` being the one the emitter's cell arithmetic produces)? A leading
+/// `*` is a deref, not such an operator.
+fn body_binds_looser(body: &str) -> bool {
+    const LOOSE: [&str; 13] = [
+        " as ", "==", "!=", "<=", ">=", "&&", "||", " = ", " + ", " - ", " * ", " / ", " % ",
+    ];
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if in_str {
+            // 0x5c is a backslash: an escaped quote does not close the literal
+            if c == '"' && (i == 0 || bytes[i - 1] != 0x5c) {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && i > 0 && LOOSE.iter().any(|op| body[i..].starts_with(op)) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `hay` with every bare `from` identifier replaced by `to`, leaving string
+/// literals alone. `None` when `from` is not a bare identifier.
+fn rename_bare(hay: &str, from: &str, to: &str) -> Option<String> {
+    if from.is_empty() || !from.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(hay.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < hay.len() {
+        let c = hay[i..].chars().next().unwrap();
+        if in_str {
+            out.push(c);
+            escaped = !escaped && c == '\\';
+            if c == '"' && !escaped {
+                in_str = false;
+            }
+            if c != '\\' {
+                escaped = false;
+            }
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if hay[i..].starts_with(from) {
+            let before_ok = out.chars().last().map_or(true, |b| !ident(b));
+            let after = hay[i + from.len()..].chars().next();
+            if before_ok && after.map_or(true, |a| !ident(a)) {
+                out.push_str(to);
+                i += from.len();
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    Some(out)
+}
+
+/// `static NAME: TY = VAL;` → `(NAME, TY, VAL)`, with a `const { … }` initialiser
+/// unwrapped and the `;` gone. `None` for any other shape.
+fn parse_cell_static(item: &str) -> Option<(String, String, String)> {
+    let rest = item.strip_prefix("static ")?;
+    let (name, rest) = rest.split_once(':')?;
+    let (ty, val) = rest.split_once('=')?;
+    let name = name.trim();
+    if !name.starts_with("__SH") || name.len() < 6 {
+        return None;
+    }
+    let ty = ty.trim();
+    let mut val = val.trim().strip_suffix(';')?.trim();
+    if let Some(inner) = val.strip_prefix("const {") {
+        val = inner.trim_end().strip_suffix('}')?.trim();
+    }
+    if ty.is_empty() || val.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), ty.to_string(), val.to_string()))
+}
+
+/// Cells that only `fn main` can name become `let`s at the top of it.
+///
+/// A cell's declaration is module-root bytes and a `let` is not, and a render
+/// that defines no helper function at all has no way to reach a cell except
+/// through its own body — so every cell it declares is main-local in fact, and
+/// the `static` / `thread_local!` spelling is what puts those bytes in the
+/// scaffold count. The pass is a whole-render no-op unless the first `fn` is
+/// `main`, nothing spawns a thread or hands out a `move` closure or declares a
+/// nested `fn` (each is a way for a cell to outlive the `let`), and every
+/// non-`use` root line is a cell declaration it models. Each cell must also be
+/// named by the body: a `static` nothing names is another pass's business.
+fn fold_body_only_cells_into_main(text: String) -> String {
+    const MAIN: &str = "fn main() -> std::process::ExitCode {";
+    const ALLOW: &str = "#[allow(non_upper_case_globals)]";
+    const INNER: &str = "#![allow(non_upper_case_globals)]";
+    if text.contains("thread::spawn") || text.contains("std::thread::scope") || text.contains("move ||")
+    {
+        return text;
+    }
+    let folded = (|| -> Option<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let main_at = lines.iter().position(|l| *l == MAIN)?;
+        if lines[..main_at].iter().any(|l| l.starts_with("fn "))
+            || lines[main_at + 1..].iter().any(|l| l.starts_with("fn "))
+        {
+            return None;
+        }
+        // root: `use` lines stay, the allow attributes and every cell go, and a
+        // line this pass does not model bails the render
+        let mut cells: Vec<(String, String, String, bool)> = Vec::new();
+        let mut uses: Vec<&str> = Vec::new();
+        let mut in_block = false;
+        for l in &lines[..main_at] {
+            let t = l.trim();
+            if t.is_empty() || t == INNER || t == ALLOW {
+                continue;
+            }
+            if t.starts_with("use ") {
+                uses.push(l);
+                continue;
+            }
+            if t == "thread_local! {" {
+                in_block = true;
+                continue;
+            }
+            if in_block && t == "}" {
+                in_block = false;
+                continue;
+            }
+            let inline = t.starts_with("thread_local! {");
+            let item = match t.strip_prefix("thread_local! {") {
+                Some(r) => r.trim_end().strip_suffix('}').unwrap_or(r).trim(),
+                None => t,
+            };
+            let item = item.strip_prefix(ALLOW).map(str::trim).unwrap_or(item);
+            let (name, ty, val) = parse_cell_static(item)?;
+            cells.push((name, ty, val, inline || in_block));
+        }
+        if in_block || cells.is_empty() {
+            return None;
+        }
+        // every `.with(|v| …)` on a cell expands; a call this pass cannot read
+        // bails the render rather than leave it half rewritten
+        let mut body: Vec<String> = Vec::with_capacity(lines.len() - main_at - 1);
+        for l in &lines[main_at + 1..] {
+            let mut s = l.to_string();
+            for (name, _, _, threaded) in &cells {
+                if *threaded && s.contains(&format!("{name}.with(|")) {
+                    s = expand_cell_with(&s, name)?;
+                }
+            }
+            body.push(s);
+        }
+        for (name, _, _, _) in &cells {
+            if !body.iter().any(|l| mentions_word(l, name))
+                || body.iter().any(|l| l.contains(&format!("{name}.with(")))
+            {
+                return None;
+            }
+        }
+        let mut out = String::with_capacity(text.len());
+        for l in &uses {
+            out.push_str(l);
+            out.push('\n');
+        }
+        if !uses.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(MAIN);
+        out.push('\n');
+        for (name, ty, val, _) in &cells {
+            out.push_str(&format!("    let {name}: {ty} = {val};\n"));
+        }
+        for l in &body {
+            out.push_str(l);
+            out.push('\n');
+        }
+        Some(out)
+    })();
+    folded.unwrap_or(text)
+}
+
 /// `__SH_STDIN_PATH`, 28 / 2 for `__SH_TRAPS`) — and then every read is a
 /// constant (`take()` always yields `None`, the `std::mem::take` always yields
 /// an empty vector) and the whole redirect/trap prelude is dead weight in the
@@ -7013,6 +7281,9 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // each site drops its `let`/`__sh_ch` wrapper. Runs here, after every prune
     // and the register's spelling, so the guard below sees the text that ships.
     let text = fold_capture_status(text);
+    // A render with no helper function can only reach its cells through `main`,
+    // so each one is a `let` there rather than a root `static`.
+    let text = fold_body_only_cells_into_main(text);
     // `strip_str_lit_refs` ran early (before the comments were stripped and
     // before the prunes), and its ad-hoc byte scan can be desynced by a `&"`
     // that sits INSIDE a literal or a comment — text the prunes then delete.
@@ -30184,8 +30455,10 @@ echo \"n=$# 1=[$1]\"\n";
         // keep the per-iteration write-back — the shared escape verdict
         // vetoes the elision.
         let out = render("for n in a b c; do echo \"$n\"; done\necho \"last=$n\"\n");
+        // the write-back is the property; the accessor it is spelled through is
+        // not (a render with no helper makes the cell a `let` in `main`)
         assert!(
-            out.contains("__SHV_n.with(|v| *v.borrow_mut() = n.to_string())"),
+            out.contains("*__SHV_n.borrow_mut() = n.to_string()"),
             "escaping var lost its write-back:\n{out}"
         );
     }
@@ -30424,8 +30697,11 @@ echo \"n=$# 1=[$1]\"\n";
         // flatten legitimately removes that token from this program's
         // text (the push loop's `cat(&[vec![c]])` IS `vec![c]`). Pin the
         // property directly — a static/borrowed list would fail both.
+        // the owned home is the property, not the storage class: an xs that only
+        // `main` names is a `let` there (its `RefCell<Vec<String>>` home and its
+        // owned appends are what the test is pinning)
         assert!(
-            out.contains("static __SHV_xs: RefCell<Vec<String>>"),
+            out.contains("__SHV_xs: RefCell<Vec<String>>"),
             "owned home dropped:\n{out}"
         );
         assert!(out.contains(".push("), "owned append dropped:\n{out}");
@@ -31446,6 +31722,43 @@ fn main() {
         // the same for a single-argument call: no argument slot to drop
         let short = base.replace("__sh_spawn(&\"ls\", None)", "__sh_spawn(&\"ls\")");
         assert_eq!(strip_dead_child_stdin(short.clone()), short);
+    }
+
+    #[test]
+    fn body_only_cells_become_locals_in_a_helper_free_render() {
+        let src = "use std::cell::{Cell, RefCell};\n\nstatic __SH_RC: Cell<i32> = Cell::new(0);\n\nthread_local! { #[allow(non_upper_case_globals)] static __SHV_x: RefCell<String> = const { RefCell::new(String::new()) }; }\n\nfn main() -> std::process::ExitCode {\n    __SHV_x.with(|v| *v.borrow_mut() = \"a\".to_string());\n    __SH_RC.set(__SH_RC.get() + 1);\n    println!(\"{}{}\", __SHV_x.with(|v| v.borrow().clone()), __SH_RC.get());\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = fold_body_only_cells_into_main(src.to_string());
+        assert!(out.starts_with("use std::cell::{Cell, RefCell};\n\nfn main()"), "{out}");
+        assert!(out.contains("    let __SH_RC: Cell<i32> = Cell::new(0);\n"), "{out}");
+        assert!(
+            out.contains("    let __SHV_x: RefCell<String> = RefCell::new(String::new());\n"),
+            "{out}"
+        );
+        assert!(!out.contains("static __SH") && !out.contains("thread_local!"), "{out}");
+        assert!(!out.contains(".with(|"), "{out}");
+        assert!(out.contains("*__SHV_x.borrow_mut() = \"a\".to_string();"), "{out}");
+        assert!(out.contains("__SHV_x.borrow().clone()"), "{out}");
+    }
+
+    #[test]
+    fn nested_with_calls_expand_innermost_first() {
+        let line = "    __SHV_j.with(|v| v.set(__SHV_j.with(|v| v.get()) + 1));";
+        assert_eq!(
+            expand_cell_with(line, "__SHV_j").as_deref(),
+            Some("    __SHV_j.set(__SHV_j.get() + 1);")
+        );
+    }
+
+    #[test]
+    fn a_render_with_helpers_keeps_its_cells() {
+        let src = "static __SH_RC: Cell<i32> = Cell::new(0);\n\nfn __sh_rc() -> i32 { __SH_RC.get() }\n\nfn main() -> std::process::ExitCode {\n    __SH_RC.set(1);\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(fold_body_only_cells_into_main(src.to_string()), src);
+    }
+
+    #[test]
+    fn a_cell_a_thread_could_see_keeps_its_static() {
+        let src = "static __SH_RC: Cell<i32> = Cell::new(0);\n\nfn main() -> std::process::ExitCode {\n    let h = std::thread::spawn(move || __SH_RC.get());\n    let _ = h.join();\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(fold_body_only_cells_into_main(src.to_string()), src);
     }
 
     /// A sibling helper that keeps an `input` of its own is not a mention of the
