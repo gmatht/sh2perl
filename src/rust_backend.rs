@@ -4115,6 +4115,10 @@ fn prune_atomic_imports(text: String) -> String {
     out
 }
 
+/// The three helpers whose `input` parameter the stdin fold removes: the child
+/// itself and the two forwarders that hand it their own.
+const STDIN_FOLD_FNS: [&str; 3] = ["__sh_exec_child", "__sh_spawn", "__sh_spawn_argv"];
+
 /// The stdin arm of `__sh_exec_child`, folded when no call site feeds it.
 ///
 /// A pipe hands the producer's bytes to `__sh_spawn(…, Some(&buf))` and a
@@ -4132,13 +4136,14 @@ fn prune_atomic_imports(text: String) -> String {
 /// Keyed to the template's own lines and call shapes, and a veto first: a
 /// second `write_all(d)`, a store to a stdin cell, or a call whose last
 /// argument is not `None`/`input` leaves the render exactly as it was. The
-/// post-condition is scoped to the three helpers this edits — their own bodies
-/// may not name `data` or `input` — because a sibling helper that keeps an
-/// `input` of its own is not a mention of this one: `__sh_cap_bytes` spawns its
-/// own child and never calls this, and the whole-file scan this replaced vetoed
-/// the four corpus renders that carry both. A literal `input` argument is only
-/// removable inside those three (they forward their own parameter); a foreign
-/// function forwarding its `input` would silently stop feeding its child.
+/// post-condition is scoped to the three helpers this edits — checked line by
+/// line as the rewrite runs, a rewritten line in their bodies may not name
+/// `data` or `input` — because a sibling helper that keeps an `input` of its own
+/// is not a mention of this one: `__sh_cap_bytes` spawns its own child and never
+/// calls this, and the whole-file scan this replaced vetoed the four corpus
+/// renders that carry both. A literal `input` argument is only removable inside
+/// those three (they forward their own parameter); a foreign function forwarding
+/// its `input` would silently stop feeding its child.
 fn strip_dead_child_stdin(text: String) -> String {
     const SIG: &str = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {";
     const DATA: &str = "    let data = input.map(<[u8]>::to_vec);";
@@ -4173,64 +4178,46 @@ fn strip_dead_child_stdin(text: String) -> String {
     // unbalanced argument list), which bails the whole render: rewriting a
     // signature under a call that was not edited would not compile. The closure
     // is what makes it fallible without moving `text`.
-    const FNS: [&str; 3] = ["__sh_exec_child", "__sh_spawn", "__sh_spawn_argv"];
     let folded = (|| -> Option<String> {
         let mut out = String::with_capacity(text.len());
-        // which top-level function the line sits in: the only place a literal
-        // `input` argument may be dropped is inside one of the three helpers,
-        // where the parameter it names is the one this pass removes
-        let mut enclosing: Option<&str> = None;
+        // which top-level function the line sits in, and whether it is one of
+        // the three: only there may a call drop a literal `input` argument, and
+        // only there must the line stop naming `data` or `input` once rewritten
+        // — a sibling helper's `input` is its own business (`__sh_cap_bytes`
+        // keeps one and never calls this), which is why the whole-file scan
+        // this replaced vetoed four renders it had no quarrel with
+        let mut inside = false;
         for l in text.lines() {
             if l == DATA || l == PIPED || l == FEED {
                 continue;
             }
             if let Some(name) = l.strip_prefix("fn ").and_then(|r| r.split('(').next()) {
-                enclosing = Some(name);
+                inside = STDIN_FOLD_FNS.contains(&name);
             }
-            out.push_str(&drop_input_arg(l, enclosing)?);
+            let l = drop_input_arg(l, inside)?;
+            if inside && (mentions_word(&l, "data") || mentions_word(&l, "input")) {
+                return None;
+            }
+            out.push_str(&l);
             out.push('\n');
         }
         if !text.ends_with('\n') {
             out.pop();
         }
-        // `Stdio` served the arm that just went; it stays only if something
-        // left spells it UNQUALIFIED (the removed arm is the only such site in
-        // these helpers — the capture helpers use the full path)
-        Some(
-            if out.matches("Stdio::").count() == out.matches("std::process::Stdio::").count() {
-                out.replace("    use std::process::Stdio;\n", "")
-            } else {
-                out
-            },
-        )
+        Some(prune_stdio_import(out))
     })();
-    match folded {
-        // the three helpers may not still name the binding or the parameter;
-        // a sibling's `input` is its own business
-        Some(out)
-            if FNS
-                .iter()
-                .all(|f| fn_body(&out, f).map_or(true, |b| !mentions_word(b, "data") && !mentions_word(b, "input"))) =>
-        {
-            out
-        }
-        _ => text,
-    }
+    folded.unwrap_or(text)
 }
 
-/// The text of the top-level `fn <name>(…) { … }` in `text`, its closing brace
-/// included: from the line that defines it to the first `}` in column 0. `None`
-/// when the render has no such function, or one whose body this cannot delimit.
-fn fn_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let start = text.find(&format!("fn {name}("))?;
-    if start > 0 && text.as_bytes()[start - 1] != b'\n' {
-        return None;
+/// Drop `use std::process::Stdio;` when nothing left spells `Stdio::`
+/// unqualified — the capture helpers use the full path, so a render that keeps
+/// its stdout arm (`c.stdout(Stdio::piped())`) keeps the import with it.
+fn prune_stdio_import(text: String) -> String {
+    if text.matches("Stdio::").count() == text.matches("std::process::Stdio::").count() {
+        text.replace("    use std::process::Stdio;\n", "")
+    } else {
+        text
     }
-    let rest = &text[start..];
-    let end = rest
-        .find("\n}\n")
-        .map_or_else(|| rest.strip_suffix("\n}").map(|_| rest.len()), |e| Some(e + 3))?;
-    Some(&rest[..end])
 }
 
 /// The stdout half of `__sh_exec_child`, folded when nothing captures.
@@ -4288,13 +4275,7 @@ fn strip_dead_child_stdout(text: String) -> String {
     } else {
         folded.replace("    use std::io::{Read, Write};\n", "    use std::io::Write;\n")
     };
-    // the import is dead unless something left uses it UNQUALIFIED (the capture
-    // helpers spell `std::process::Stdio::piped()`, which needs none)
-    let folded = if folded.matches("Stdio::").count() == folded.matches("std::process::Stdio::").count() {
-        folded.replace("    use std::process::Stdio;\n", "")
-    } else {
-        folded
-    };
+    let folded = prune_stdio_import(folded);
     // every call site must have become the tail call this rewrite emits
     if folded.contains("let (out, rc) = __sh_exec_child(") {
         return text;
@@ -4349,31 +4330,32 @@ fn child_call_span(line: &str, from: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// An argument list minus its `input` slot: `Some((head, last))` when the last
-/// argument is `None` (nothing is fed) or `input` (the helper forwarding its own
-/// parameter), `None` for any other value — `Some(&buf)`, a bare identifier, a
-/// single-argument call with no slot at all. `last` is returned because the two
-/// accepted spellings are not equally safe: see `drop_input_arg`.
-fn args_without_input(args: &str) -> Option<(&str, &str)> {
+/// An argument list minus its `input` slot: `Some((head, forwards))` when the
+/// last argument is `None` (nothing is fed) or `input` (the helper forwarding
+/// its own parameter), `None` for any other value — `Some(&buf)`, a bare
+/// identifier, a single-argument call with no slot at all. The two accepted
+/// spellings are not equally safe, hence the flag: see `drop_input_arg`.
+fn args_without_input(args: &str) -> Option<(&str, bool)> {
     let (head, tail) = args.rsplit_once(',')?;
-    let tail = tail.trim();
-    (tail == "None" || tail == "input").then_some((head, tail))
+    match tail.trim() {
+        "None" => Some((head, false)),
+        "input" => Some((head, true)),
+        _ => None,
+    }
 }
 
 /// `__sh_spawn(&x, None)` → `__sh_spawn(&x)`: drop the `input` argument the
 /// signatures just lost. `None` when a call on the line is not a shape this
 /// pass models, or when it forwards its `input` out of a function that keeps
-/// one — `enclosing` is the top-level `fn` the line sits in, and a literal
-/// `input` argument is only the three helpers passing their own parameter on.
-fn drop_input_arg(line: &str, enclosing: Option<&str>) -> Option<String> {
-    const FNS: [&str; 3] = ["__sh_exec_child", "__sh_spawn", "__sh_spawn_argv"];
+/// one — `inside` says the line sits in one of `STDIN_FOLD_FNS`, the only
+/// functions whose literal `input` argument is the parameter this pass removes.
+fn drop_input_arg(line: &str, inside: bool) -> Option<String> {
     // a definition carries no call, and only the three helpers whose call sites
     // are rewritten here lose the parameter (`__sh_cap_bytes` takes the same one
     // and keeps it)
-    if line.starts_with("fn ") {
+    if let Some(name) = line.strip_prefix("fn ").and_then(|r| r.split('(').next()) {
         const PARAM: &str = ", input: Option<&[u8]>";
-        let name = line.strip_prefix("fn ").and_then(|r| r.split('(').next());
-        return Some(if name.is_some_and(|n| FNS.contains(&n)) {
+        return Some(if STDIN_FOLD_FNS.contains(&name) {
             line.replace(PARAM, "")
         } else {
             line.to_string()
@@ -4383,8 +4365,8 @@ fn drop_input_arg(line: &str, enclosing: Option<&str>) -> Option<String> {
     let mut rest = 0usize;
     while let Some((at, end)) = child_call_span(line, rest) {
         out.push_str(&line[rest..at]);
-        let (head, last) = args_without_input(&line[at..end])?;
-        if last == "input" && !enclosing.is_some_and(|e| FNS.contains(&e)) {
+        let (head, forwards) = args_without_input(&line[at..end])?;
+        if forwards && !inside {
             return None;
         }
         out.push_str(head);
