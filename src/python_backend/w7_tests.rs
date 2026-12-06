@@ -44,6 +44,49 @@ fn render_and_compare(tag: &str, src: &str) -> String {
     py
 }
 
+/// The same comparison for a script that needs files on disk: the scripts run
+/// in a temp dir seeded with `files`, so a pipeline stage's `< input` resolves
+/// for BOTH runs (a cwd-relative fixture written by bash would not survive
+/// into the python run).
+fn render_and_compare_files(tag: &str, src: &str, files: &[(&str, &str)]) -> String {
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    let prog = crate::shir::ast_to_ir(&cmds);
+    let py = shir_to_python(&prog);
+    let dir = std::env::temp_dir().join(format!("pyb_w7f_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmpdir");
+    for (name, body) in files {
+        std::fs::write(dir.join(name), body).expect("seed file");
+    }
+    let sh_path = dir.join("t.sh");
+    let py_path = dir.join("t.py");
+    std::fs::write(&sh_path, src).expect("write sh");
+    std::fs::write(&py_path, &py).expect("write py");
+    let sh = std::process::Command::new("bash")
+        .arg(&sh_path)
+        .current_dir(&dir)
+        .output()
+        .expect("run bash");
+    let got = std::process::Command::new("python3")
+        .arg(&py_path)
+        .current_dir(&dir)
+        .output()
+        .expect("run python3");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&sh.stdout),
+        "stdout differs; python stderr:\n{}\n--- py ---\n{py}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    assert_eq!(
+        got.status.code(),
+        sh.status.code(),
+        "exit status differs; python stderr:\n{}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    py
+}
+
 /// `tr … <<< "$(echo …)"` — a herestring into a literal argv is a
 /// `subprocess.run` with `input=`, not `bash -c` on the deparsed line. The
 /// nested capture stays a capture (that is the payload, not the argv).
@@ -559,5 +602,100 @@ fn command_v_resolves_without_a_shell() {
     assert!(
         !py.contains("sh2_captureWords("),
         "the lookup lowers whole:\\n{py}"
+    );
+}
+
+/// A pipeline stage's own `< file` replaces the pipe it would otherwise read
+/// (bash's rule), so the static-pipeline path carries the PATH per stage
+/// (`__ins=[…]`) and the helper opens it as that stage's fd 0 — no `bash -c`
+/// for `sort < f | head -1`.
+#[test]
+fn a_pipeline_stage_reads_its_own_input_file() {
+    let py = render_and_compare_files(
+        "pipeline_in",
+        "sort < w7_in.txt | head -1\n",
+        &[("w7_in.txt", "beta\nalpha\n")],
+    );
+    assert!(
+        py.contains("__sh_pipe_in(None, [[\"sort\"], [\"head\", \"-1\"]], __ins=[\"w7_in.txt\", None])"),
+        "the stage's input is a per-stage path:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "a file-fed static pipeline needs no shell:\n{py}"
+    );
+}
+
+/// A per-stage DESCRIPTOR DUP is still refused: `2>&1` on a stage sends its
+/// stderr into the pipe, which `__ins`/`__errs` do not spell, so the pipeline
+/// keeps the shell-text path instead of guessing.
+#[test]
+fn a_pipeline_stage_dup_still_keeps_the_shell() {
+    let py = render_and_compare(
+        "pipeline_dup",
+        "ls -l 2>&1 | wc -l\n",
+    );
+    assert!(
+        py.contains("__sh_bash("),
+        "the dup keeps the shell path:\n{py}"
+    );
+}
+
+/// A capture whose body is a `||` chain of two literal runs is a STATUS
+/// BRANCH, not shell text: the first run's status decides whether the
+/// fallback runs, and the capture is whichever ran.
+#[test]
+fn a_capture_or_chain_is_a_status_branch() {
+    let py = render_and_compare_files(
+        "cap_or",
+        "v=$(cat missing.txt 2>/dev/null || echo '(empty)')\necho \"[$v]\"\n",
+        &[],
+    );
+    assert!(
+        py.contains("__sh_cap_fd([\"cat\", \"missing.txt\"], ")
+            && py.contains("__sh_cap([\"echo\", \"(empty)\"]"),
+        "both sides are runs:\n{py}"
+    );
+    assert!(
+        py.contains("if (__sh_or0 := __sh_cap_fd(") && py.contains("__sh_rc)[1] else __sh_or0"),
+        "the first status decides:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for the chain:\n{py}"
+    );
+}
+
+/// The other corpus shape: the fallback reads an INPUT FILE (`wc -c < f`),
+/// so it rides `__sh_cap_file` while the first side keeps its stderr file.
+#[test]
+fn a_capture_or_fallback_may_read_an_input_file() {
+    let py = render_and_compare_files(
+        "cap_or_file",
+        "v=$(stat -c%s absent 2>/dev/null || wc -c < here.txt)\necho \"size=$v\"\n",
+        &[("here.txt", "abcd\n")],
+    );
+    assert!(
+        py.contains("__sh_cap_file([\"wc\", \"-c\"], \"here.txt\")"),
+        "the fallback's input file is a capture-run file:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for the chain:\n{py}"
+    );
+}
+
+/// A dynamic argv word (`"$f"`) is still refused: an expansion can field-split
+/// in bash and the verdict only accepts literals, so the chain keeps the
+/// shell-text path instead of guessing.
+#[test]
+fn a_capture_or_chain_with_a_dynamic_word_keeps_the_shell() {
+    let py = render_and_compare(
+        "cap_or_dyn",
+        "f=missing.txt\nv=$(cat \"$f\" 2>/dev/null || echo x)\necho \"[$v]\"\n",
+    );
+    assert!(
+        py.contains("__sh_bash("),
+        "a dynamic word keeps the shell path:\n{py}"
     );
 }

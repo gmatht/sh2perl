@@ -20,9 +20,11 @@
 //!   contain), or at most one fd-0 `r` input FILE (its path may be dynamic —
 //!   `wc -c < "$file"` — because the value is the redirection target);
 //! - stdout: at most one fd-1 `w`/`a` file target;
-//! - anything else (fd 2, a dup, `;`/`&&`/`|`, a pipeline stage wrapper) is
-//!   refused. The dup/compound classes are W7's later RunSpec-as-value work,
-//!   not this cut.
+//! - stderr: at most one fd-2 `w` file target (`2>err`), or `2>&1` — the
+//!   merge is only representable for a CAPTURE, where fd 1 is the pipe;
+//! - anything else (an append `2>>`, a dup other than `2>&1`, `;`/`&&`/`|`,
+//!   a pipeline stage wrapper) is refused. The append/dup/compound classes
+//!   are W7's later RunSpec-as-value work, not this cut.
 
 use crate::ir::{InterpPart, IrExpr, IrRedirect, IrStmt, StrStyle};
 use crate::transforms::type_query::is_bash_builtin;
@@ -45,6 +47,10 @@ pub struct RunSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StderrTarget {
     MergeStdout,
+    /// `2> file` — the child's diagnostics go to this path. A capture can
+    /// carry it (`__sh_cap_fd`); `2>>` is refused because the helper opens
+    /// with `"w"` only, and a wrong truncate is worse than a shell re-entry.
+    File(IrExpr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +80,10 @@ impl RunSpec {
         self.stdout.is_none()
             && !self.argv.iter().any(|w| w.is_empty())
             && !(self.stderr.is_some() && matches!(self.stdin, Some(StdinPayload::File(_))))
+            // a stderr FILE rides `__sh_cap_fd`, whose argv runs with no
+            // stdin channel: a herestring/file payload would be dropped.
+            && !(matches!(self.stderr, Some(StderrTarget::File(_)))
+                && self.stdin.is_some())
     }
 }
 
@@ -228,11 +238,16 @@ pub fn heredoc_payload(r: &IrRedirect) -> Option<IrExpr> {
 /// needs shell expansion (a splice, an interpolation, a dynamic command word)
 /// or the head is a bash builtin.
 pub fn literal_argv(args: &[IrExpr]) -> Option<Vec<String>> {
+    literal_argv_impl(args, false)
+}
+
+/// `literal_argv` with the branch-mode head rule (see [`run_spec_branch`]).
+fn literal_argv_impl(args: &[IrExpr], branch: bool) -> Option<Vec<String>> {
     let cmd = match args.first() {
         Some(IrExpr::Str(c, _)) => c,
         _ => return None,
     };
-    if is_bash_builtin(cmd) || is_rewritten_word(cmd) {
+    if is_rewritten_word(cmd) {
         return None;
     }
     let words = match args.get(1) {
@@ -247,12 +262,48 @@ pub fn literal_argv(args: &[IrExpr]) -> Option<Vec<String>> {
             _ => return None,
         }
     }
+    if is_bash_builtin(cmd) && !(branch && execable_builtin(&argv)) {
+        return None;
+    }
     Some(argv)
 }
 
 /// The spec for a destructured `IrStmt::Redirect` (this is the form the
 /// renderer's herestring arm already has in hand).
 pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunSpec> {
+    run_spec_parts_impl(inner, redirects, false)
+}
+
+/// The same verdict for one side of a `||` fallback. The only difference is
+/// the head rule: `/bin/true`, `/bin/false` and `/bin/echo` exist as real
+/// programs, and for a literal argv their output is the builtin's, so a
+/// fallback may exec them where a plain statement must not (`__sh_exec` of
+/// `echo` would skip the renderer's native echo folding, and `true` as a
+/// statement is already free).
+pub fn run_spec_branch(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunSpec> {
+    run_spec_parts_impl(inner, redirects, true)
+}
+
+/// A builtin head that is also a real program with identical literal-argv
+/// output. `true`/`false` take no operands; `echo` is accepted only for words
+/// that are not options and contain no backslash — `-e`/`-n` handling differs
+/// between bash's builtin and a system `echo`, and that difference is exactly
+/// why a builtin head is refused elsewhere.
+pub fn execable_builtin(argv: &[String]) -> bool {
+    match argv.first().map(String::as_str) {
+        Some("true") | Some("false") => argv.len() == 1,
+        Some("echo") => argv[1..]
+            .iter()
+            .all(|w| !w.starts_with('-') && !w.contains('\\')),
+        _ => false,
+    }
+}
+
+fn run_spec_parts_impl(
+    inner: &[IrStmt],
+    redirects: &[IrRedirect],
+    branch: bool,
+) -> Option<RunSpec> {
     // A redirect NESTED inside the shape (`( cmd <<< v )` arrives as
     // subshell(Arrow[Redirect{cmd}]), whose redirect belongs to the same
     // run): fold it into the list this call sees.
@@ -263,7 +314,7 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
     {
         let mut all: Vec<IrRedirect> = redirects.to_vec();
         all.extend(more.iter().cloned());
-        return run_spec_parts(nested, &all);
+        return run_spec_parts_impl(nested, &all, branch);
     }
     // `( cmd ) <<< x`: a group/subshell around ONE simple command adds no
     // semantics to a run with no side effects of its own (bash forks, but a
@@ -272,7 +323,7 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
     if let [IrStmt::Expr(IrExpr::Call { func, args })] = inner {
         if func == "subshell" || func == "group" {
             if let Some(IrExpr::Arrow(body)) = args.first() {
-                return run_spec_parts(body, redirects);
+                return run_spec_parts_impl(body, redirects, branch);
             }
             return None;
         }
@@ -283,7 +334,7 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
     if func != "exec" && func != "builtin" {
         return None;
     }
-    let argv = literal_argv(args)?;
+    let argv = literal_argv_impl(args, branch)?;
     let mut stdin = None;
     let mut stdout = None;
     let mut stderr = None;
@@ -317,6 +368,11 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
                     return None;
                 }
                 stdin = Some(StdinPayload::File(r.target.clone()));
+            }
+            // `2> file` — a real file target, order-independent beside a
+            // separate `>out`. A dup OTHER than `&1` (`2>&3`) is not a file.
+            (2, "w") if stderr.is_none() && !matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) => {
+                stderr = Some(StderrTarget::File(r.target.clone()));
             }
             (2, "w") if stderr.is_none() && matches!(&r.target, IrExpr::Str(t, _) if t == "&1") => {
                 // `2>&1`: merge fd 2 into the CURRENT fd 1. Exact only while
@@ -485,6 +541,60 @@ mod tests {
     }
 
     #[test]
+    fn a_stderr_file_target_is_a_spec() {
+        // `$(stat -c%s f 2>/dev/null)`: the diagnostics go to a real file,
+        // which is order-independent beside a separate stdout target.
+        let mk = |fd: i32, mode: &str, target: &str| IrRedirect {
+            fd: Some(fd),
+            mode: mode.to_string(),
+            target: s(target),
+            interpolate: true,
+        };
+        let got = run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["stat", "-c%s", "/nope"]))],
+            redirects: vec![mk(2, "w", "/dev/null")],
+        }])
+        .expect("2> file");
+        assert_eq!(
+            got.stderr,
+            Some(StderrTarget::File(s("/dev/null")))
+        );
+        // `2>&3` is a dup, not a file; `2>>` needs an append the capture
+        // helper does not open.
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["stat", "/nope"]))],
+            redirects: vec![mk(2, "w", "&3")],
+        }])
+        .is_none());
+        assert!(run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["stat", "/nope"]))],
+            redirects: vec![mk(2, "a", "log")],
+        }])
+        .is_none());
+    }
+
+    #[test]
+    fn a_branch_may_exec_the_builtins_that_are_programs() {
+        // `/bin/echo`, `/bin/true`, `/bin/false` exist and print the same
+        // thing for a literal argv, so a `||` fallback may exec them …
+        let argv = |words: &[&str]| vec![IrStmt::Expr(call(words))];
+        assert_eq!(
+            run_spec_branch(&argv(&["echo", "(empty)"]), &[]).expect("echo").argv,
+            ["echo", "(empty)"]
+        );
+        assert!(run_spec_branch(&argv(&["true"]), &[]).is_some());
+        assert!(run_spec_branch(&argv(&["false"]), &[]).is_some());
+        // … but a plain statement must not (the renderer folds echo itself).
+        assert!(run_spec(&argv(&["echo", "hi"])).is_none());
+        // an option or a backslash is where bash's builtin and a system
+        // `echo` can differ, and every other builtin is not a program.
+        assert!(run_spec_branch(&argv(&["echo", "-n", "hi"]), &[]).is_none());
+        assert!(run_spec_branch(&argv(&["echo", "a\\b"]), &[]).is_none());
+        assert!(run_spec_branch(&argv(&["readarray", "x"]), &[]).is_none());
+        assert!(run_spec_branch(&argv(&["true", "x"]), &[]).is_none());
+    }
+
+    #[test]
     fn a_captured_2_to_1_merges_stderr() {
         // `$(dpkg-query ... 2>&1)`: stderr joins the captured stdout.
         let mk = |fd: i32, target: &str| IrRedirect {
@@ -608,11 +718,17 @@ mod tests {
             interpolate: true,
         };
         let inner = vec![IrStmt::Expr(call(&["grep", "x"]))];
-        assert!(run_spec(&[IrStmt::Redirect {
+        // `2> file` is a real FILE target in the verdict. A capture renders
+        // it through `__sh_cap_fd`; the herestring STATEMENT arms refuse it
+        // (`__sh_here` has no stderr channel) and keep the shell text, so
+        // the verdict alone does not change their output.
+        let got = run_spec(&[IrStmt::Redirect {
             inner: inner.clone(),
             redirects: vec![here(s("a")), mk(2, "w", "/dev/null")],
         }])
-        .is_none());
+        .expect("2> file");
+        assert_eq!(got.stderr, Some(StderrTarget::File(s("/dev/null"))));
+        assert!(!got.is_capture(), "a payload plus a stderr file is not a capture");
         // `2>&1` — a descriptor dup, not a file
         assert!(run_spec(&[IrStmt::Redirect {
             inner,

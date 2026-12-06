@@ -13,7 +13,9 @@
 //! backend's runtime-store convention).
 
 use crate::ir::{ArithAst, InterpPart, IrExpr, IrProgram, IrStmt, IrType};
-use crate::shir_passes::run_spec::{run_spec, run_spec_parts, StdinPayload};
+use crate::shir_passes::run_spec::{
+    run_spec, run_spec_branch, run_spec_parts, StderrTarget, StdinPayload,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One rendered piece of an interpolated word or a printf format: shell
@@ -163,6 +165,8 @@ pub struct Render {
     need_pipe_err: bool,
     /// a `__sh_pipe_in` pipeline's LAST stage writes a file (`… > out`).
     need_pipe_out: bool,
+    /// a `__sh_pipe_in` stage reads fd 0 from a file (`gzip -lv < f | grep x`).
+    need_pipe_stdin: bool,
     /// `cmd <<'EOF'` with a literal body fed on stdin (`__sh_here`).
     need_here: bool,
 
@@ -296,6 +300,9 @@ pub struct Render {
     /// per-statement liveness, read by `status_register::capture_keeps_register`
     /// when the `__sh_cap`/`__sh_cap_fd` templates are emitted.
     rc_capture_sites: Vec<bool>,
+    /// A `$(A || B)` branch reads the FIRST run's status to decide, so the
+    /// helper templates must store it even when no later `$?` read exists.
+    force_capture_rc: bool,
     /// Per top-level statement: the statement whose status expression this
     /// statement's single `$?` read must use instead of the register (shared
     /// `status_site` binding with `direct`). `None` = the register carries it.
@@ -322,15 +329,19 @@ pub struct Render {
     cur_stmt: Option<usize>,
 }
 
-/// One stage of a static pipeline: the argv plus the files its own redirects
-/// open. `stderr` may appear on any stage (`grep x 2>/dev/null | wc -l`);
-/// `stdout` only on the last, where it replaces the pipe the caller would
-/// otherwise read (`… | head -5 > out`). Both hold a ready `open(…)`
-/// expression. A descriptor dup, an input redirect, an append (`>>`/`2>>`,
-/// which no corpus program puts on a stage) or a non-final stdout keeps the
-/// shell-text path.
+/// One stage of a static pipeline: the argv plus the redirects its own
+/// stage carries. `stderr` may appear on any stage (`grep x 2>/dev/null |
+/// wc -l`); `stdout` only on the last, where it replaces the pipe the caller
+/// would otherwise read (`… | head -5 > out`); `stdin` on any stage, where
+/// it replaces the pipe its predecessor would feed (`gzip -lv < f | grep x`)
+/// and is a PATH, not a file object — the helper opens it per stage, because
+/// a caller-side `open(…)` would leak a descriptor on every branch that
+/// skips the stage. stderr/stdout hold a ready `open(…)` expression. A
+/// descriptor dup, an append (`>>`/`2>>`, which no corpus program puts on a
+/// stage) or a non-final stdout keeps the shell-text path.
 struct PipeStage {
     argv: Vec<String>,
+    stdin: Option<String>,
     stderr: Option<String>,
     stdout: Option<String>,
 }
@@ -2114,13 +2125,32 @@ impl Render {
             }
             let mut st = PipeStage {
                 argv,
+                stdin: None,
                 stderr: None,
                 stdout: None,
             };
             for r in redirs {
-                let fd = r.fd.unwrap_or(1);
+                // bash's default descriptor depends on the operator: an
+                // input redirect targets fd 0, an output one fd 1 (the same
+                // rule `run_spec_parts` applies).
+                let fd = if matches!(r.mode.as_str(), "r" | "herestring" | "heredoc") {
+                    r.fd.unwrap_or(0)
+                } else {
+                    r.fd.unwrap_or(1)
+                };
                 if matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) {
                     return None;
+                }
+                // a stage's own input file: the helper opens the path as fd 0
+                // for that stage, overriding the pipe (bash's rule). A
+                // herestring/heredoc payload has no path to open, so those
+                // still keep the shell text.
+                if fd == 0 && r.mode == "r" {
+                    if st.stdin.is_some() {
+                        return None;
+                    }
+                    st.stdin = Some(self.expr(&r.target));
+                    continue;
                 }
                 if r.mode != "w" {
                     return None;
@@ -2156,6 +2186,15 @@ impl Render {
                 .collect::<Vec<_>>()
                 .join(", ");
             extra.push_str(&format!(", __errs=[{errs}]"));
+        }
+        if stages.iter().any(|s| s.stdin.is_some()) {
+            self.need_pipe_stdin = true;
+            let ins = stages
+                .iter()
+                .map(|s| s.stdin.clone().unwrap_or_else(|| "None".to_string()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            extra.push_str(&format!(", __ins=[{ins}]"));
         }
         if let Some(out) = stages.last().and_then(|s| s.stdout.as_deref()) {
             self.need_pipe_out = true;
@@ -7282,9 +7321,34 @@ impl Render {
                 }
             }
         }
+        // `$(A 2>file || B)` — two plain runs and a STATUS BRANCH. The shell
+        // fallback spelled the whole chain as one `bash -c`; each side is a
+        // RunSpec, so the walrus temp runs A, and B only when A's status is
+        // nonzero (bash's `||`). `__sh_cap_fd`/`__sh_cap`/`__sh_cap_file`
+        // already give each side its value and its `__sh_rc`.
+        if let Some(v) = self.capture_or(body) {
+            return Some(v);
+        }
         let spec = run_spec(body)?;
         if !spec.is_capture() {
             return None;
+        }
+        // `$(cmd 2>err)`: the diagnostics go to a file, so the value rides
+        // `__sh_cap_fd` (the one capture helper with a stderr channel) rather
+        // than `__sh_cap`'s `2>&1`-style `__err`.
+        if let Some(StderrTarget::File(path)) = &spec.stderr {
+            if spec.stdin.is_some() {
+                return None;
+            }
+            let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
+            let err = self.expr(path);
+            let env = self.bash_env();
+            self.need_cap_fd = true;
+            self.need_subprocess = true;
+            return Some(format!(
+                "__sh_cap_fd([{}], {env}, {err})",
+                argv.join(", ")
+            ));
         }
         let err = if spec.stderr.is_some() { ", __err=True" } else { "" };
         let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
@@ -7320,6 +7384,81 @@ impl Render {
         };
         self.need_subprocess = true;
         Some(expr)
+    }
+
+    /// One side of a `||` branch: normalise the Call `redirect` dialect (how
+    /// a capture's statement arrives) and run the shared branch verdict.
+    fn run_spec_side(&self, e: &IrExpr) -> Option<crate::shir_passes::run_spec::RunSpec> {
+        let one = [IrStmt::Expr(e.clone())];
+        if let [IrStmt::Expr(IrExpr::Call { func, .. })] = &one {
+            if func == "redirect" {
+                let conv = self.stage_dialect(&one)?;
+                return run_spec_branch(&conv, &[]);
+            }
+        }
+        run_spec_branch(&one, &[])
+    }
+
+    /// The expression that captures one branch side: a plain run, a run with
+    /// a stderr file, or a run reading its input file. Anything else (a
+    /// stdout target, a merge beside an input file) has no capture helper and
+    /// keeps the shell text.
+    fn capture_run_expr(&mut self, spec: &crate::shir_passes::run_spec::RunSpec) -> Option<String> {
+        let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
+        let argv = argv.join(", ");
+        let env = self.cap_env();
+        self.need_subprocess = true;
+        match (&spec.stdin, &spec.stderr) {
+            (None, Some(StderrTarget::File(path))) => {
+                self.need_cap_fd = true;
+                let err = self.expr(path);
+                let benv = self.bash_env();
+                Some(format!("__sh_cap_fd([{argv}], {benv}, {err})"))
+            }
+            (None, Some(StderrTarget::MergeStdout)) => {
+                Some(format!("__sh_cap([{argv}]{env}, __err=True)"))
+            }
+            (Some(StdinPayload::File(p)), None) => {
+                self.need_cap_file = true;
+                let path = self.expr(p);
+                Some(format!("__sh_cap_file([{argv}], {path})"))
+            }
+            (None, None) => Some(format!("__sh_cap([{argv}]{env})")),
+            _ => None,
+        }
+    }
+
+    /// `$(A 2>file || B)`: run A, and run B only when A's status is nonzero
+    /// (bash's `||`). The tuple reads `__sh_rc` AFTER A ran — the renderer's
+    /// `force_capture_rc` makes the helper store it — and the walrus temp
+    /// carries A's value, so B is never evaluated on success.
+    fn capture_or(&mut self, body: &[IrStmt]) -> Option<String> {
+        let [IrStmt::Expr(IrExpr::BinOp { op, lhs, rhs })] = body else {
+            return None;
+        };
+        if *op != crate::ir::BinOpKind::Or {
+            return None;
+        }
+        let first = self.run_spec_side(lhs)?;
+        let fallback = self.run_spec_side(rhs)?;
+        // the capture IS the value on both sides: no stdout file, and the
+        // first side's stdin is not a shape `__sh_cap_fd` carries.
+        if first.stdout.is_some() || first.stdin.is_some() || fallback.stdout.is_some() {
+            return None;
+        }
+        for spec in [&first, &fallback] {
+            if spec.argv.iter().any(|w| w.is_empty()) {
+                return None;
+            }
+        }
+        let a_expr = self.capture_run_expr(&first)?;
+        let b_expr = self.capture_run_expr(&fallback)?;
+        self.force_capture_rc = true;
+        let n = self.cap_counter;
+        self.cap_counter += 1;
+        Some(format!(
+            "({b_expr} if (__sh_or{n} := {a_expr}, __sh_rc)[1] else __sh_or{n})"
+        ))
     }
 
     fn body_shell_text(&self, body: &[IrStmt]) -> Option<String> {
@@ -10345,7 +10484,8 @@ impl Render {
     /// `$?` read reaches one of the capture sites, or a runtime body reads
     /// the register. One place for the three helpers that share the rule.
     fn cap_keeps_rc(&self) -> bool {
-        crate::shir_passes::status_register::capture_keeps_register(&self.rc_capture_sites)
+        self.force_capture_rc
+            || crate::shir_passes::status_register::capture_keeps_register(&self.rc_capture_sites)
             || crate::shir_passes::status_register::preamble_reads_register(
                 self.sh2_calls
                     .iter()
@@ -14055,6 +14195,7 @@ impl Render {
             // keeps the short helper, so only the programs that actually
             // redirect a stage pay for the extra lines.
             let (pipe_err, pipe_out) = (self.need_pipe_err, self.need_pipe_out);
+            let pipe_in = self.need_pipe_stdin;
             // `echo … | grep … | wc -l` with plain-command stages: the head's
             // bytes (a python value) feed the stages through real pipes, so
             // no `bash -c` is needed to spell the line. Returns a
@@ -14064,8 +14205,8 @@ impl Render {
             // (`yes | head -3`) has to die of SIGPIPE when the consumer
             // exits. Buffering each stage's whole stdout first deadlocked
             // that shape (the gate timed out).
-            if pipe_err || pipe_out {
-                self.emit("def __sh_pipe_in(text, stages, __errs=None, __out=None):");
+            if pipe_err || pipe_out || pipe_in {
+                self.emit("def __sh_pipe_in(text, stages, __errs=None, __out=None, __ins=None):");
             } else {
                 self.emit("def __sh_pipe_in(text, stages):");
             }
@@ -14084,7 +14225,7 @@ impl Render {
             self.emit("    __prev = None");
             self.emit("    __feeder = None");
             self.emit("    __rc = 0");
-            if pipe_err {
+            if pipe_err || pipe_in {
                 self.emit("    __files = []");
             }
             self.emit("    for __i, __argv in enumerate(stages):");
@@ -14097,6 +14238,15 @@ impl Render {
                 self.emit("        if __e is not None:");
                 self.emit("            __files.append(__e)");
             }
+            if pipe_in {
+                // a stage's own `< file` REPLACES the pipe it would otherwise
+                // read (bash's rule), so the file wins over __prev and over
+                // the feeder's PIPE.
+                self.emit("        __si = None");
+                self.emit("        if __ins and __ins[__i] is not None:");
+                self.emit("            __si = open(__ins[__i], \"rb\")");
+                self.emit("            __files.append(__si)");
+            }
             self.emit("        try:");
             self.emit("            if __i == 0 and text is not None:");
             // No env= override: these argv words are already-expanded python
@@ -14107,11 +14257,21 @@ impl Render {
             // helper into programs that otherwise need no subprocess text.
             let out_expr = if pipe_out { "__o" } else { "subprocess.PIPE" };
             let err_arg = if pipe_err { ", stderr=__e" } else { "" };
-            self.emit(&format!("                __p = subprocess.Popen(__argv, stdin=subprocess.PIPE, stdout={out_expr}{err_arg})"));
+            let in_expr = if pipe_in {
+                "__si if __si is not None else subprocess.PIPE"
+            } else {
+                "subprocess.PIPE"
+            };
+            self.emit(&format!("                __p = subprocess.Popen(__argv, stdin={in_expr}, stdout={out_expr}{err_arg})"));
             self.emit("                __feeder = threading.Thread(target=__feed, args=(__p, str(text)), daemon=True)");
             self.emit("                __feeder.start()");
             self.emit("            else:");
-            self.emit(&format!("                __p = subprocess.Popen(__argv, stdin=__prev, stdout={out_expr}{err_arg})"));
+            let in_expr = if pipe_in {
+                "__si if __si is not None else __prev"
+            } else {
+                "__prev"
+            };
+            self.emit(&format!("                __p = subprocess.Popen(__argv, stdin={in_expr}, stdout={out_expr}{err_arg})"));
             self.emit("        except OSError:");
             self.emit("            if __prev is not None:");
             self.emit("                __prev.close()");
@@ -14131,7 +14291,7 @@ impl Render {
             self.emit("        __feeder.join()");
             self.emit("    for __q in __procs:");
             self.emit("        __rc = __q.wait()");
-            if pipe_err {
+            if pipe_err || pipe_in {
                 self.emit("    for __f in __files:");
                 self.emit("        __f.close()");
             }
