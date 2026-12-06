@@ -13,6 +13,7 @@
 //! backend's runtime-store convention).
 
 use crate::ir::{ArithAst, InterpPart, IrExpr, IrProgram, IrStmt, IrType};
+use crate::shir_passes::run_spec::{run_spec, run_spec_parts, StdinPayload};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One rendered piece of an interpolated word or a printf format: shell
@@ -4073,10 +4074,7 @@ impl Render {
                     // `.split()` is bash field splitting: runs of IFS
                     // whitespace separate words and produce no empty
                     // fields.
-                    if Self::is_rc_capture(&code)
-                        || code.starts_with("__sh_cv")
-                        || code.starts_with('(')
-                    {
+                    if Self::is_capture_text(&code) {
                         return format!("({code}).split()");
                     }
                 }
@@ -4658,13 +4656,22 @@ impl Render {
                     }
                     // `command cmd args…` — strip the wrapper and
                     // re-dispatch (it only suppresses function lookup).
-                    // `command -v/-V name` queries the path — run via
-                    // bash for stdout-correctness.
+                    // `command -v name` is a resolution the `__sh_which`
+                    // helper answers exactly; any other flag (`-V` prints a
+                    // description, `-p` changes the search) keeps the bash
+                    // line, which is exact for all of them.
                     if cmd == "command" {
+                        if let Some(v) = self.command_v(args) {
+                            return v;
+                        }
                         if let Some(IrExpr::Array(items)) = args.get(1) {
                             if items.len() >= 2 {
                                 if let Some(IrExpr::Str(sub, _)) = items.first() {
-                                    if sub == "-v" || sub == "-V" {
+                                    // Any other flag (`-V` prints a
+                                    // description, not a path) keeps the
+                                    // shell line, which is exact for all of
+                                    // them.
+                                    if sub.starts_with('-') {
                                         let rest: Vec<String> = items[1..]
                                             .iter()
                                             .map(|a| self.expr(a))
@@ -5989,6 +5996,11 @@ impl Render {
                 if v.starts_with("__sh_bash(") && !v.contains(".stdout.decode(") {
                     return format!("{v}.stdout.decode().split()");
                 }
+                // a capture's TEXT (native or from a helper) field-splits;
+                // only a CompletedProcess needed decoding above.
+                if Self::is_capture_text(&v) {
+                    return format!("({v}).split()");
+                }
                 format!("sh2_captureWords({v})")
             }
             _ => self.sh2_stub(func, args, func),
@@ -7217,6 +7229,33 @@ impl Render {
         }
         Some(argv)
     }
+    /// `__sh_here(argv, payload[, __out=open(path, mode)])` — run a literal
+    /// argv with its stdin carried as DATA (a herestring's value plus one
+    /// newline, or a heredoc body that already ends in one). The command's
+    /// own status survives `rc_effect`, which the shell-text paths lose.
+    fn here_call(
+        &mut self,
+        argv: &[String],
+        text: &str,
+        newline: bool,
+        out: Option<(&IrExpr, bool)>,
+    ) -> String {
+        self.need_here = true;
+        let payload = if newline {
+            format!("(({text}) + chr(10))")
+        } else {
+            text.to_string()
+        };
+        let argv = argv.join(", ");
+        match out {
+            Some((path, append)) => {
+                let p = self.expr(path);
+                let mode = if append { "\"a\"" } else { "\"w\"" };
+                format!("__sh_here([{argv}], {payload}, __out=open({p}, {mode}))")
+            }
+            None => format!("__sh_here([{argv}], {payload})"),
+        }
+    }
     /// A capture whose body is ONE static command (`$(basename $x)` with a
     /// literal argv, `$(tr … <<< value)`): the shared `run_spec` verdict, so
     /// the value comes from a real run instead of a `bash -c` transcription.
@@ -7232,24 +7271,34 @@ impl Render {
                 return self.static_capture(&conv);
             }
         }
-        let spec = crate::shir_passes::run_spec::run_spec(body)?;
+        // `$(command -v NAME)` is a RESOLUTION, not a program: without this,
+        // `run_spec` refuses the builtin head and the shell-text fallback
+        // forks a bash for a PATH lookup. The same lift the `Capture` arm
+        // does, so the word position (`echo $(command -v ls)`) gets it too.
+        if let [IrStmt::Expr(IrExpr::Call { func, args })] = body {
+            if func == "exec" || func == "builtin" {
+                if let Some(v) = self.command_v(args) {
+                    return Some(v);
+                }
+            }
+        }
+        let spec = run_spec(body)?;
         if !spec.is_capture() {
             return None;
         }
         let err = if spec.stderr.is_some() { ", __err=True" } else { "" };
-        self.need_subprocess = true;
         let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
         let argv = argv.join(", ");
-        Some(match spec.stdin {
+        let expr = match spec.stdin {
             // `$(wc -c < "$file")` — the file is the child's fd 0, spelled
             // with the helper that already exists for that shape. Its path
             // may be a variable: the target is a value, not an argv word.
-            Some(crate::shir_passes::run_spec::StdinPayload::File(ref p)) => {
+            Some(StdinPayload::File(ref p)) => {
                 self.need_cap_file = true;
                 let path = self.expr(p);
                 format!("__sh_cap_file([{argv}], {path})")
             }
-            Some(crate::shir_passes::run_spec::StdinPayload::HereString(ref d)) => {
+            Some(StdinPayload::HereString(ref d)) => {
                 let env = self.cap_env();
                 let data = self.expr(d);
                 if env.is_empty() {
@@ -7259,11 +7308,18 @@ impl Render {
                     format!("__sh_cap([{argv}]{env}, {data} + chr(10){err})")
                 }
             }
+            // A heredoc capture (`$(cat <<EOF … EOF)`) keeps its existing
+            // path: a bare `cat` folds to the body as a literal with no
+            // process at all, so spawning `__sh_cap` here would replace that
+            // cheaper fold (5 programs, +22 lines).
+            Some(StdinPayload::Heredoc(_)) => return None,
             None => {
                 let env = self.cap_env();
                 format!("__sh_cap([{argv}]{env}{err})")
             }
-        })
+        };
+        self.need_subprocess = true;
+        Some(expr)
     }
 
     fn body_shell_text(&self, body: &[IrStmt]) -> Option<String> {
@@ -8826,13 +8882,13 @@ impl Render {
     /// `os.listdir` for ls) — no child process. Bash strips the trailing
     /// newlines, which each arm reproduces. Literal operands only: a dynamic
     /// path would have to be evaluated twice.
-    /// `$(command -v NAME…)` / `$(command -V NAME…)` — a NAME LOOKUP, not
-    /// a program to run. `command` is a builtin in bash; execing it found
-    /// nothing (heredoc-binary-data probed for its interpreter with
-    /// `command -v "${1:-python3}"` and got an empty string, so it printed
-    /// its usage error and exited 4). `__sh_which` mirrors bash's answer:
-    /// the resolved path for an external, the name for a builtin, nothing
-    /// for a miss.
+    /// `command -v NAME…` — a NAME LOOKUP, not a program to run. `command`
+    /// is a builtin in bash; execing it found nothing (heredoc-binary-data
+    /// probed for its interpreter with `command -v "${1:-python3}"` and got
+    /// an empty string, so it printed its usage error and exited 4).
+    /// `__sh_which` mirrors bash's answer: the resolved path for an
+    /// external, the name for a builtin/function, nothing for a miss, and
+    /// status 0 when any name resolved.
     fn command_v(&mut self, args: &[IrExpr]) -> Option<String> {
         let Some(IrExpr::Str(w, _)) = args.first() else {
             return None;
@@ -8846,7 +8902,10 @@ impl Render {
         let Some(IrExpr::Str(flag, _)) = items.first() else {
             return None;
         };
-        if flag != "-v" && flag != "-V" || items.len() < 2 {
+        // `-v` prints the path (or the builtin/function NAME) and rc 1 on a
+        // miss, which is `__sh_which` exactly. `-V` prints a DESCRIPTION, so
+        // it keeps the shell line.
+        if flag != "-v" || items.len() < 2 {
             return None;
         }
         let names: Vec<String> = items[1..].iter().map(|a| self.expr(a)).collect();
@@ -10262,6 +10321,19 @@ impl Render {
     /// Does this rendered VALUE come from a helper that records `$?`?
     fn is_rc_capture(x: &str) -> bool {
         Self::RC_CAPTURE_CALLS.iter().any(|h| x.starts_with(h))
+    }
+
+    /// Is this rendered value TEXT that a `$( … )` in word position must
+    /// field-split? The capture helpers return the captured text, a
+    /// parenthesized captured expression (a pipeline body) is text too, and
+    /// `__sh_which` (`$(command -v …)`) returns the same kind of string, so
+    /// they all split the same way. A `__sh_bash(...)` CompletedProcess does
+    /// not (its stdout needs decoding first).
+    fn is_capture_text(x: &str) -> bool {
+        Self::is_rc_capture(x)
+            || x.starts_with("__sh_cv")
+            || x.starts_with("__sh_which(")
+            || x.starts_with('(')
     }
 
     /// Does this rendered TEXT (a line, an RHS) mention such a helper?
@@ -12443,21 +12515,39 @@ impl Render {
                                 return;
                             }
                             if let Some(a) = &argv {
-                                self.need_here = true;
-                                let call = match out {
-                                    Some(fr) => {
-                                        let p = self.expr(&fr.target);
-                                        let mode =
-                                            if fr.mode == "a" { "\"a\"" } else { "\"w\"" };
-                                        format!(
-                                            "__sh_here([{}], {text}, __out=open({p}, {mode}))",
-                                            a.join(", ")
-                                        )
-                                    }
-                                    None => {
-                                        format!("__sh_here([{}], {text})", a.join(", "))
-                                    }
-                                };
+                                let call = self.here_call(
+                                    a,
+                                    &text,
+                                    false,
+                                    out.map(|fr| (&fr.target, fr.mode == "a")),
+                                );
+                                self.rc_effect(&call);
+                                return;
+                            }
+                        }
+                        // A DYNAMIC body this pass can spell as an expression
+                        // (`$name`, `${name}`, `$1`, `$?` — see
+                        // `run_spec::heredoc_payload`) is still a plain run:
+                        // `__sh_here(argv, payload)` feeds the text on fd 0
+                        // and the command's own status survives. The shell
+                        // text below is the fallback for what would need a
+                        // parser (`$( … )`, backticks, `${v:-d}`).
+                        if let Some(spec) = run_spec_parts(inner, redirects) {
+                            // `__sh_here` has no stderr channel (`2>&1` has to
+                            // reach the statement's own stdout), so a merged
+                            // stderr keeps the shell-text path below.
+                            if let (None, Some(StdinPayload::Heredoc(payload))) =
+                                (&spec.stderr, &spec.stdin)
+                            {
+                                let text = self.expr(payload);
+                                let argv: Vec<String> =
+                                    spec.argv.iter().map(|w| Self::py_str(w)).collect();
+                                let call = self.here_call(
+                                    &argv,
+                                    &text,
+                                    false,
+                                    spec.stdout.as_ref().map(|t| (&t.path, t.append)),
+                                );
                                 self.rc_effect(&call);
                                 return;
                             }
@@ -12592,41 +12682,25 @@ impl Render {
                     // `input=`), and the command's own status survives — the
                     // text path below printed the capture and lost `$?`.
                     // `run_spec` refuses a builtin head and a dynamic word.
-                    if let Some(spec) =
-                        crate::shir_passes::run_spec::run_spec_parts(inner, redirects)
-                    {
+                    if let Some(spec) = run_spec_parts(inner, redirects) {
                         // `__sh_here` has no stderr channel: a `2>&1` on a
                         // statement would need it merged into the statement's
                         // real stdout, not the captured value, so that shape
                         // keeps the shell-text path.
-                        if spec.stderr.is_none() {
-                        if let Some(crate::shir_passes::run_spec::StdinPayload::HereString(
-                            payload,
-                        )) = &spec.stdin
+                        if let (None, Some(StdinPayload::HereString(payload))) =
+                            (&spec.stderr, &spec.stdin)
                         {
                             let data = self.expr(payload);
-                            self.need_here = true;
                             let argv: Vec<String> =
                                 spec.argv.iter().map(|w| Self::py_str(w)).collect();
-                            let call = match &spec.stdout {
-                                Some(t) => {
-                                    let p = self.expr(&t.path);
-                                    let mode = if t.append { "\"a\"" } else { "\"w\"" };
-                                    format!(
-                                        "__sh_here([{}], (({}) + chr(10)), __out=open({p}, {mode}))",
-                                        argv.join(", "),
-                                        data
-                                    )
-                                }
-                                None => format!(
-                                    "__sh_here([{}], (({}) + chr(10)))",
-                                    argv.join(", "),
-                                    data
-                                ),
-                            };
+                            let call = self.here_call(
+                                &argv,
+                                &data,
+                                true,
+                                spec.stdout.as_ref().map(|t| (&t.path, t.append)),
+                            );
                             self.rc_effect(&call);
                             return;
-                        }
                         }
                     }
                     if let Some(inner_text) = self.body_shell_text(inner) {
@@ -13940,23 +14014,20 @@ impl Render {
         if self.need_which {
             self.emit("def __sh_which(names):");
             self.emit("    import shutil");
-            self.emit("    __o, __miss = [], False");
             // bash answers with the path for an external, the NAME for a
-            // builtin or function, and nothing at all for a miss (rc 1).
+            // builtin or function, and nothing at all for a name it cannot
+            // find; its status is 0 when ANY name resolved (and 0 for no
+            // names at all), so a hit alongside a miss still succeeds.
+            self.emit("    __o = []");
             self.emit("    __builtins = {'echo','cd','printf','test','[','set','export','unset','read','exit','eval','command','type','local','declare','typeset','readonly','true','false',':','let','shift','wait','trap','source','.','exec','return','break','continue','alias','umask','ulimit','getopts','pushd','popd','dirs','jobs','kill','hash','help','history','logout','mapfile','readarray','shopt','suspend','times','bg','fg','disown','enable','builtin','caller','compgen','complete','compopt','dirs','fc','bind'}");
             self.emit("    for _n in names:");
             self.emit("        _n = str(_n)");
-            self.emit("        if _n == \"\":");
-            self.emit("            __miss = True");
-            self.emit("            continue");
-            self.emit("        _p = shutil.which(_n)");
+            self.emit("        _p = shutil.which(_n) if _n else None");
             self.emit("        if _p:");
             self.emit("            __o.append(_p)");
-            self.emit("        elif _n in __builtins or _n in globals():");
+            self.emit("        elif _n and (_n in __builtins or _n in globals()):");
             self.emit("            __o.append(_n)");
-            self.emit("        else:");
-            self.emit("            __miss = True");
-            self.emit("    globals()[\"__sh_rc\"] = 1 if __miss or not __o else 0");
+            self.emit("    globals()[\"__sh_rc\"] = 0 if __o else 1");
             self.emit("    return chr(10).join(__o)");
             self.emit("");
         }

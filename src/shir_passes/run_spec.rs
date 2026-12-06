@@ -15,16 +15,16 @@
 //!   path, since bash would split/expand it);
 //! - the head must not be a bash builtin (`readarray`, `wait`, `unset` …):
 //!   a builtin is not a program and `subprocess` cannot exec it;
-//! - stdin: at most one fd-0 `herestring` (its payload may be any expression
-//!   — that is the data, not the argv) or at most one fd-0 `r` input FILE
-//!   (its path may be dynamic — `wc -c < "$file"` — because the value is the
-//!   redirection target, not an argv word);
+//! - stdin: at most one fd-0 `herestring` or `heredoc` (its payload is data,
+//!   not an argv word — see [`heredoc_payload`] for what a heredoc body may
+//!   contain), or at most one fd-0 `r` input FILE (its path may be dynamic —
+//!   `wc -c < "$file"` — because the value is the redirection target);
 //! - stdout: at most one fd-1 `w`/`a` file target;
-//! - anything else (fd 2, a dup, a heredoc, `;`/`&&`/`|`, a pipeline stage
-//!   wrapper) is refused. The herd/dup/compound classes are W7's later
-//!   RunSpec-as-value work, not this cut.
+//! - anything else (fd 2, a dup, `;`/`&&`/`|`, a pipeline stage wrapper) is
+//!   refused. The dup/compound classes are W7's later RunSpec-as-value work,
+//!   not this cut.
 
-use crate::ir::{IrExpr, IrRedirect, IrStmt};
+use crate::ir::{InterpPart, IrExpr, IrRedirect, IrStmt, StrStyle};
 use crate::transforms::type_query::is_bash_builtin;
 
 /// A statement that is a plain process run plus representable redirections.
@@ -50,6 +50,10 @@ pub enum StderrTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StdinPayload {
     HereString(IrExpr),
+    /// `<<EOF` / `<<'EOF'` — the body (which already ends in `\n`) is the
+    /// child's stdin. The expression is the body with its expansions spelled
+    /// as reads, so an interpolating heredoc is data too, not shell text.
+    Heredoc(IrExpr),
     /// `< file` — the child reads the file at this path as fd 0.
     File(IrExpr),
 }
@@ -80,6 +84,144 @@ impl RunSpec {
 /// path that no file has.
 fn is_rewritten_word(s: &str) -> bool {
     s.contains("\u{1}SH2GLOB\u{1}") || s.starts_with('~')
+}
+
+/// A `$` reference in a heredoc body: its name and the index just past it.
+/// `i` is the first char after the `$`.
+///
+/// Only reads this pass can spell exactly: a plain name, a positional
+/// (`$1` — ONE digit, like bash: `$12` is `${1}2`), and the specials the
+/// renderer reads natively. `${name}` accepts the braced plain/positional
+/// forms only; any operator (`${v:-d}`, `${#v}`, `${v/a/b}`), a command
+/// substitution (`$( … )`), arithmetic (`$(( … ))`) or a backtick is refused
+/// — that body would need a parser, so it keeps the shell.
+fn heredoc_param(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let c = *chars.get(i)?;
+    // `$( … )` is a command substitution and `$(( … ))` arithmetic: both
+    // would need a parser, so the body keeps the shell.
+    if c == '(' {
+        return None;
+    }
+    if c == '{' {
+        let start = i + 1;
+        let mut end = start;
+        while end < chars.len() && chars[end] != '}' {
+            end += 1;
+        }
+        if end >= chars.len() {
+            return None;
+        }
+        let name: String = chars[start..end].iter().collect();
+        let plain = !name.is_empty()
+            && ((name.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_') == Some(true)
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                || name.chars().all(|c| c.is_ascii_digit()));
+        return if plain { Some((name, end + 1)) } else { None };
+    }
+    if c.is_ascii_digit() {
+        return Some((c.to_string(), i + 1));
+    }
+    if c.is_ascii_alphabetic() || c == '_' {
+        let mut end = i;
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1;
+        }
+        return Some((chars[i..end].iter().collect(), end));
+    }
+    match c {
+        '?' | '$' | '#' | '@' | '*' | '-' => Some((c.to_string(), i + 1)),
+        // `$!` has no native read, so the body keeps the shell.
+        '!' => None,
+        // any other char after `$` is a literal `$` (bash's rule): the empty
+        // name means "`$` is text" and nothing after it is consumed.
+        _ => Some((String::new(), i)),
+    }
+}
+
+/// A heredoc body as an expression, or `None` when it uses shell features
+/// this pass cannot spell as a value.
+///
+/// bash expands a here-document like a double-quoted word without word
+/// splitting, globbing or tilde expansion: `$name`/`${name}`, the positional
+/// and special parameters, `\` before `$`/`` ` ``/`\`/newline, and command
+/// substitution. This cut accepts the literal text and the parameter reads;
+/// a substitution keeps the shell path (and so does any operator form), which
+/// is the honest split: the payload is then not a value this pass can build.
+///
+/// The expansion target is spelled `getVar(name)` — the same read the rest of
+/// the IR uses — so `$?`, `$1`, `$#` and a plain variable keep their native
+/// readings instead of a second, divergent expansion table.
+pub fn heredoc_payload(r: &IrRedirect) -> Option<IrExpr> {
+    let body = match &r.target {
+        IrExpr::Str(s, _) => s.as_str(),
+        _ => return None,
+    };
+    if !r.interpolate {
+        // `<<'EOF'`: verbatim, no expansion at all.
+        return Some(IrExpr::Str(body.to_string(), StrStyle::SingleQuoted));
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let mut parts: Vec<InterpPart> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                match chars.get(i + 1) {
+                    // the escapes a heredoc actually processes
+                    Some('$') | Some('`') | Some('\\') => {
+                        lit.push(chars[i + 1]);
+                        i += 2;
+                    }
+                    // `\` + newline is a line continuation
+                    Some('\n') => i += 2,
+                    // any other backslash is literal
+                    _ => {
+                        lit.push('\\');
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // a backtick is a command substitution: that body needs a parser
+            '`' => return None,
+            '$' => {
+                if i + 1 >= chars.len() {
+                    lit.push('$');
+                    i += 1;
+                    continue;
+                }
+                let (name, end) = heredoc_param(&chars, i + 1)?;
+                if name.is_empty() {
+                    // `$` before a non-parameter char is just a `$`
+                    lit.push('$');
+                    i = end;
+                    continue;
+                }
+                if !lit.is_empty() {
+                    parts.push(InterpPart::Lit(std::mem::take(&mut lit)));
+                }
+                parts.push(InterpPart::Expr(Box::new(IrExpr::Call {
+                    func: "getVar".to_string(),
+                    args: vec![IrExpr::Str(name, StrStyle::DoubleQuoted)],
+                })));
+                i = end;
+                continue;
+            }
+            c => {
+                lit.push(c);
+                i += 1;
+            }
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(InterpPart::Lit(lit));
+    }
+    Some(match parts.as_slice() {
+        [] => IrExpr::Str(String::new(), StrStyle::SingleQuoted),
+        [InterpPart::Lit(s)] => IrExpr::Str(s.clone(), StrStyle::SingleQuoted),
+        _ => IrExpr::Interpolate(parts),
+    })
 }
 
 /// The literal argv of an `exec`/`builtin` call, or `None` when any word
@@ -149,12 +291,21 @@ pub fn run_spec_parts(inner: &[IrStmt], redirects: &[IrRedirect]) -> Option<RunS
         // bash's default descriptor depends on the operator: an input
         // redirect (`<`, `<<<`) targets fd 0, an output one fd 1. A caller
         // dialect that omits `fd` must not be read as stdout.
-        let fd = r
-            .fd
-            .unwrap_or(if matches!(r.mode.as_str(), "r" | "herestring") { 0 } else { 1 });
+        let fd = if matches!(r.mode.as_str(), "r" | "herestring" | "heredoc") {
+            r.fd.unwrap_or(0)
+        } else {
+            r.fd.unwrap_or(1)
+        };
         match (fd, r.mode.as_str()) {
             (0, "herestring") if stdin.is_none() => {
                 stdin = Some(StdinPayload::HereString(r.target.clone()));
+            }
+            // `<<-` (`heredoc-tabs`) is deliberately NOT here: the parser
+            // already strips its leading tabs, but no program needs the seam
+            // yet (its `<<-` bodies are `cat`, which folds), so the mode keeps
+            // the shell path instead of carrying an unmeasured branch.
+            (0, "heredoc") if stdin.is_none() => {
+                stdin = Some(StdinPayload::Heredoc(heredoc_payload(r)?));
             }
             (0, "r") if stdin.is_none() => {
                 // A redirect target is a path, not a word the shell splits
@@ -520,6 +671,112 @@ mod tests {
         let got = run_spec(&inner).expect("one command in a group with its stdin");
         assert_eq!(got.argv, ["tr", "a-z", "A-Z"]);
         assert_eq!(got.stdin, Some(StdinPayload::HereString(s("abc"))));
+    }
+
+    fn heredoc(body: &str, interpolate: bool) -> IrRedirect {
+        IrRedirect {
+            fd: Some(0),
+            mode: "heredoc".to_string(),
+            target: s(body),
+            interpolate,
+        }
+    }
+    fn gv(name: &str) -> IrExpr {
+        IrExpr::Call {
+            func: "getVar".to_string(),
+            args: vec![IrExpr::Str(name.to_string(), StrStyle::DoubleQuoted)],
+        }
+    }
+
+    #[test]
+    fn a_quoted_heredoc_is_verbatim_text() {
+        // `<<'EOF'`: nothing expands, `$` is a character.
+        let got = heredoc_payload(&heredoc("$not_a_var \\$x\n", false)).expect("verbatim");
+        assert_eq!(got, IrExpr::Str("$not_a_var \\$x\n".to_string(), StrStyle::SingleQuoted));
+    }
+
+    #[test]
+    fn an_interpolating_heredoc_becomes_reads() {
+        // `${VAR} more ${VAR2} text` — three literals, two reads.
+        let got = heredoc_payload(&heredoc("${VAR} more ${VAR2} text\n", true)).expect("a value");
+        assert_eq!(
+            got,
+            IrExpr::Interpolate(vec![
+                InterpPart::Expr(Box::new(gv("VAR"))),
+                InterpPart::Lit(" more ".to_string()),
+                InterpPart::Expr(Box::new(gv("VAR2"))),
+                InterpPart::Lit(" text\n".to_string()),
+            ])
+        );
+        // positionals are ONE digit (`$12` is `${1}2`), and `$?` is a read
+        assert_eq!(
+            heredoc_payload(&heredoc("$1\n", true)).expect("positional"),
+            IrExpr::Interpolate(vec![
+                InterpPart::Expr(Box::new(gv("1"))),
+                InterpPart::Lit("\n".to_string()),
+            ])
+        );
+        assert_eq!(
+            heredoc_payload(&heredoc("done: $?\n", true)).expect("status"),
+            IrExpr::Interpolate(vec![
+                InterpPart::Lit("done: ".to_string()),
+                InterpPart::Expr(Box::new(gv("?"))),
+                InterpPart::Lit("\n".to_string()),
+            ])
+        );
+        assert_eq!(
+            heredoc_payload(&heredoc("$12\n", true)).expect("one digit"),
+            IrExpr::Interpolate(vec![
+                InterpPart::Expr(Box::new(gv("1"))),
+                InterpPart::Lit("2\n".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn heredoc_escapes_and_literals_keep_their_meaning() {
+        // `\$`, `` \` ``, `\\` lose the backslash; any other keeps it.
+        assert_eq!(
+            heredoc_payload(&heredoc("a\\$b \\`c\\` \\\\ d\n", true)).expect("escapes"),
+            IrExpr::Str("a$b `c` \\ d\n".to_string(), StrStyle::SingleQuoted)
+        );
+        // `\` + newline is a line continuation
+        assert_eq!(
+            heredoc_payload(&heredoc("x\\\ny\n", true)).expect("continuation"),
+            IrExpr::Str("xy\n".to_string(), StrStyle::SingleQuoted)
+        );
+        // a lone `$` is a character
+        assert_eq!(
+            heredoc_payload(&heredoc("cost: $\n", true)).expect("lone dollar"),
+            IrExpr::Str("cost: $\n".to_string(), StrStyle::SingleQuoted)
+        );
+    }
+
+    #[test]
+    fn a_heredoc_needing_a_parser_keeps_the_shell() {
+        for body in ["$(uname -s)\n", "`date`\n", "${v:-fallback}\n", "${#v}\n", "$((1+2))\n", "$!\n"] {
+            assert!(
+                heredoc_payload(&heredoc(body, true)).is_none(),
+                "{body:?} is not a readable payload yet"
+            );
+            assert!(run_spec(&[IrStmt::Redirect {
+                inner: vec![IrStmt::Expr(call(&["cat"]))],
+                redirects: vec![heredoc(body, true)],
+            }])
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn a_heredoc_run_carries_its_payload_and_target() {
+        let got = run_spec(&[IrStmt::Redirect {
+            inner: vec![IrStmt::Expr(call(&["cat"]))],
+            redirects: vec![heredoc("${HOST}\n", true), out("/dev/null", "w")],
+        }])
+        .expect("heredoc into a literal argv");
+        assert_eq!(got.argv, ["cat"]);
+        assert!(matches!(&got.stdin, Some(StdinPayload::Heredoc(IrExpr::Interpolate(_)))));
+        assert_eq!(got.stdout.as_ref().map(|t| &t.path), Some(&s("/dev/null")));
     }
 
     #[test]

@@ -494,3 +494,70 @@ fn arithmetic_substitution_file_name_may_be_an_array_element() {
         "no shell round trip for the arithmetic seam:\n{py}"
     );
 }
+
+/// `cat <<EOF\n${VAR} more ${VAR2} text\nEOF` — an interpolating heredoc is a
+/// stdin PAYLOAD value (`getVar` reads), not shell text handed to `bash -c`
+/// with `__HEREDOC__`. Plain variables, so no parser is needed.
+#[test]
+fn an_interpolating_heredoc_is_a_value_not_shell_text() {
+    let py = render_and_compare(
+        "hdyn",
+        "VAR=hello\nVAR2=world\ncat <<EOF\n${VAR} more ${VAR2} text\nEOF\n",
+    );
+    assert!(
+        py.contains("__sh_here([\"cat\"], "),
+        "the body rides the argv's stdin:\n{py}"
+    );
+    assert!(
+        !py.contains("__HEREDOC__") && !py.contains("__sh_bash("),
+        "no heredoc shell text:\n{py}"
+    );
+}
+
+/// The same with the script's own `$1` and the previous command's `$?` — the
+/// positional and status reads are the IR's native ones, so the body is still
+/// a value and the heredoc keeps the command's status.
+#[test]
+fn a_heredoc_reads_positionals_and_status_natively() {
+    let py = render_and_compare(
+        "hdynpos",
+        "false\ncat <<EOF\narg=$1 status=$?\nEOF\n",
+    );
+    assert!(
+        py.contains("__sh_here([\"cat\"], "),
+        "payload as stdin:\n{py}"
+    );
+    assert!(
+        !py.contains("__HEREDOC__"),
+        "no heredoc text:\n{py}"
+    );
+}
+
+/// `command -v NAME` is a RESOLUTION, not a fork: `__sh_which` answers with
+/// the path for an external (the NAME for a builtin/function) and rc 1 on a
+/// miss, so an `if !` around it decides in python instead of re-entering bash
+/// to run `command` as if it were a binary. With several names the status is
+/// bash's: 0 when ANY name resolved, so a miss beside a hit still succeeds.
+#[test]
+fn command_v_resolves_without_a_shell() {
+    let py = render_and_compare(
+        "w7cmdv",
+        "if ! command -v nonexistent >/dev/null; then\n  echo not found\nfi\n\
+         echo \"lookup: $(command -v ls)\"\n\
+         command -v nope ls >/dev/null\n\
+         echo \"mixed: $?\"\n",
+    );
+    assert!(
+        py.contains("__sh_which([\"nonexistent\"])") && py.contains("__sh_which([\"ls\"])"),
+        "the lookup is a value:\\n{py}"
+    );
+    assert!(
+        !py.contains("'command' '-v'") && !py.contains("'command' '-V'"),
+        "no shell text for command -v:\\n{py}"
+    );
+    // the word position uses the resolved value, not the sh2 stub
+    assert!(
+        !py.contains("sh2_captureWords("),
+        "the lookup lowers whole:\\n{py}"
+    );
+}
