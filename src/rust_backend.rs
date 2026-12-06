@@ -4250,19 +4250,20 @@ fn strip_dead_child_stdin(text: String) -> String {
 
 /// The stdout half of `__sh_exec_child`, folded when nothing captures.
 ///
-/// `c.stdout(Stdio::piped())` is the capture/redirect switch: it fires only
-/// when `__SH_OUT` holds a buffer (a `$(…)`) or `__SH_OUTFILE_TL` a file (a
-/// `> f`). A render that writes neither never pipes the child's stdout, so the
-/// read block behind it collects nothing, `out` is always empty, the sink call
-/// that consumes it can never fire, and the child can return the status alone.
-/// 66 of the 151 corpus renders that carry `__sh_exec_child` write neither
-/// cell.
+/// `c.stdout(Stdio::piped())` is the capture switch: it fires only when
+/// `__SH_OUT` holds a buffer (a `$(…)`). A render that never writes that cell
+/// never pipes the child's stdout, so the read block behind it collects
+/// nothing, `out` is always empty, the sink call that consumes it can never
+/// fire, and the child can return its status alone — 66 of the 151 corpus
+/// renders that carry the helper write no buffer. A render that redirects to a
+/// FILE keeps the `|| __SH_OUTFILE_TL…` condition, so it never matches `STDOUT`
+/// below and needs no veto of its own.
 ///
 /// The `flush` stays: a child inherits fd 1, so Rust's buffered stdout has to
-/// be pushed out first (62 of the 66 print through `print!`). Everything else
-/// is keyed to exact lines, and any unknown shape — a call site that is not
-/// `let (out, rc) = …; if !out.is_empty() { __sh_sink(&out); }`, a second
-/// `out`, a write to either cell — leaves the render untouched.
+/// be pushed out first (62 of the 66 print through `print!`). Every rewrite is
+/// keyed to an exact line, and a render with any other shape — a second copy of
+/// one of those lines, an absent import, a call site that is not the three-line
+/// tail — is left untouched.
 fn strip_dead_child_stdout(text: String) -> String {
     const STDOUT: &str = "    if __SH_OUT.lock().unwrap().is_some() { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }\n";
     const FLUSH: &str = "    let _ = std::io::stdout().flush();\n";
@@ -4272,29 +4273,18 @@ fn strip_dead_child_stdout(text: String) -> String {
     const SPAWNED: &str = "    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n";
     const CALL: &str = "    let (out, rc) = __sh_exec_child(c);\n    if !out.is_empty() { __sh_sink(&out); }\n    rc\n}\n";
     const CALL_IN: &str = "    let (out, rc) = __sh_exec_child(c, input);\n    if !out.is_empty() { __sh_sink(&out); }\n    rc\n}\n";
-    let calls = text.matches("let (out, rc) = __sh_exec_child(").count();
-    if calls == 0
-        || text.matches("if !out.is_empty() { __sh_sink(&out); }").count() != calls
-        || text.matches(STDOUT).count() != 1
+    // the helper must be exactly the shape these lines spell, and no capture may
+    // write its buffer: `*__SH_OUT…= ` is the only write spelling the emitter
+    // has (`__sh_sink` only reads the cell, and a FILE redirect is excluded by
+    // `STDOUT` above), so this is the whole capture veto
+    if text.matches(STDOUT).count() != 1
         || text.matches(COLLECT).count() != 1
         || text.matches(RET).count() != 1
         || text.matches(SPAWNED).count() != 1
         || !text.contains("    use std::io::{Read, Write};\n")
+        || text.contains("*__SH_OUT.lock().unwrap() = ")
     {
         return text;
-    }
-    // any write at all to a sink cell keeps the whole pump
-    for w in [
-        "*__SH_OUT.lock().unwrap() = ",
-        "__SH_OUT.lock().unwrap().replace(",
-        "*__SH_OUTFILE_TL.lock().unwrap() =",
-        "__SH_OUTFILE_TL.set(",
-        "__SH_OUTFILE_TL.replace(",
-        "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some",
-    ] {
-        if text.contains(w) {
-            return text;
-        }
     }
     let folded = text
         .replace(STDOUT, FLUSH)
@@ -4303,43 +4293,25 @@ fn strip_dead_child_stdout(text: String) -> String {
         .replace(SPAWNED, "    let Ok(mut ch) = c.spawn() else { return 1 };\n")
         .replace(CALL, "    __sh_exec_child(c)\n}\n")
         .replace(CALL_IN, "    __sh_exec_child(c, input)\n}\n")
-        // the only reader of `Read` was the removed `read_to_end`, and `Stdio`
-        // is only left for the stdin arm's `c.stdin(Stdio::piped())`
-        .replace(
-            "std::process::Command) -> (Vec<u8>, i32) {",
-            "std::process::Command) -> i32 {",
-        )
-        .replace(
-            "input: Option<&[u8]>) -> (Vec<u8>, i32) {",
-            "input: Option<&[u8]>) -> i32 {",
-        )
-        ;
-    // `Read` served the removed `read_to_end` — but the stdin arm's
-    // `r.bytes()` still needs it on the renders where that arm survived
+        // the child is the render's only `(Vec<u8>, i32)`; the stdin fold may
+        // already have shortened the parameter list, which this keeps
+        .replace(") -> (Vec<u8>, i32) {", ") -> i32 {");
+    // `Read` served the removed `read_to_end` — but the stdin arm's `r.bytes()`
+    // still needs it on the renders where that arm survived
     let folded = if folded.contains(".bytes()") {
         folded
     } else {
-        folded.replace(
-            "    use std::io::{Read, Write};\n",
-            "    use std::io::Write;\n",
-        )
+        folded.replace("    use std::io::{Read, Write};\n", "    use std::io::Write;\n")
     };
-    // the import is dead unless something left uses it UNQUALIFIED (the
-    // capture helpers spell `std::process::Stdio::piped()`, which needs none)
-    let qualified = folded.matches("std::process::Stdio::").count();
-    let folded = if folded.matches("Stdio::").count() == qualified {
+    // the import is dead unless something left uses it UNQUALIFIED (the capture
+    // helpers spell `std::process::Stdio::piped()`, which needs none)
+    let folded = if folded.matches("Stdio::").count() == folded.matches("std::process::Stdio::").count() {
         folded.replace("    use std::process::Stdio;\n", "")
     } else {
         folded
     };
-    // Nothing may still hand `out` around, and the removed collection line must
-    // be gone. `ch.stdout.take()` alone is NOT a veto: the capture helpers take
-    // their own child's stdout and keep it, so only the exact line this fold
-    // deletes is checked.
-    if folded.contains("let (out, rc) = __sh_exec_child(")
-        || folded.contains("__sh_sink(&out)")
-        || folded.contains("    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }\n")
-    {
+    // every call site must have become the tail call this rewrite emits
+    if folded.contains("let (out, rc) = __sh_exec_child(") {
         return text;
     }
     folded
@@ -31536,6 +31508,14 @@ fn __sh_spawn(cmd: &str) -> i32 {
         // …and a caller that keeps `out` for itself vetoes the rewrite
         let kept = base.replace("    rc\n}\n", "    let _ = out; rc\n}\n");
         assert_eq!(strip_dead_child_stdout(kept.clone()), kept);
+        // …and a FILE redirect keeps the `|| __SH_OUTFILE_TL…` switch, so the
+        // OUT-only line never matched in the first place (v217: this is why the
+        // fold needs no separate veto for the file cell)
+        let to_file = base.replace(
+            "__SH_OUT.lock().unwrap().is_some() {",
+            "__SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some()) {",
+        );
+        assert_eq!(strip_dead_child_stdout(to_file.clone()), to_file);
     }
 
     #[test]
