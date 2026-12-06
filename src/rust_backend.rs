@@ -5110,6 +5110,202 @@ fn fold_stdout_only_sink(text: String) -> String {
     folded.unwrap_or(text)
 }
 
+/// A render that can only ever print INSIDE a capture needs no stdout arm at
+/// all: the buffer is `Some` on every sink call, so the trailing write is
+/// dead code.
+///
+/// The 98 renders whose capture arm is live all carry the same dispatcher —
+/// store arm, write, cell — and what keeps the write alive there is not the
+/// helper's own body but its CALL GRAPH: the sink is called from
+/// `__sh_print_words` / `__sh_puts` / `__sh_spawn`, and whether one of those
+/// runs under a capture is a property of its callers. Where every path to a
+/// sink call starts inside a capture window (`*__SH_OUT… = Some(Vec::new())`
+/// through `let __sh_captured = …take()`) the capture arm returns first on
+/// every call and the write can never run. 37 of the 98 qualify; each drops
+/// the 71 B write and the `return;` its arm no longer needs.
+///
+/// Only the LAST arm may go. The `__SH_OUTFILE_TL` arm is checked before the
+/// capture arm, so a redirect nested inside a capture still lands in its file;
+/// the stdout write is the fallthrough, and nothing falls through when the
+/// cell is always set.
+///
+/// The walk is conservative by construction, and every guard is a veto on the
+/// whole render (the cost of missing a fold is bytes; a wrong one loses
+/// output):
+///  * exactly one `__sh_sink`, with the known arm order and a clean `}`;
+///  * no closure (`||`) and no thread — either can carry a body out of the
+///    textual position whose window we checked;
+///  * every word-bounded occurrence of a function that reaches a sink call
+///    must be a CALL (`name(`), must sit inside a capture window, and must not
+///    be that function's own definition line — a bare name (fn pointer, `let f
+///    = name;`) is not a call and vetoes;
+///  * a function reached from outside a window vetoes, transitively.
+fn fold_capture_only_sink(text: String) -> String {
+    const SIG: &str = "fn __sh_sink(b: &[u8]) {";
+    const CAP: &str = "    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }";
+    const OUT: &str = "    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);";
+    const FILE: &str = "    if __SH_OUTFILE_TL.with(";
+    const OPEN: &str = "*__SH_OUT.lock().unwrap() = Some(Vec::new());";
+    const CLOSE: &str = "let __sh_captured = __SH_OUT.lock().unwrap().take()";
+    if !text.contains(SIG) || !text.contains("*__SH_OUT.lock().unwrap() = ") {
+        return text;
+    }
+    for guard in ["move |", "thread::spawn", "std::thread::scope", "scope(|"] {
+        if text.contains(guard) {
+            return text;
+        }
+    }
+    // a closure bound to a name can be called anywhere later: `let f = |…|`
+    if text
+        .lines()
+        .any(|l| l.trim_start().starts_with("let ") && (l.contains("= |") || l.contains("= move |")))
+    {
+        return text;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.iter().filter(|l| **l == SIG).count() != 1 {
+        return text;
+    }
+    let sig = lines.iter().position(|l| *l == SIG).unwrap();
+    // the store arm is the last of the file/capture pair, the write last of all
+    let cap = sig + 1 + usize::from(lines.get(sig + 1).is_some_and(|l| l.starts_with(FILE)));
+    if lines.get(cap) != Some(&CAP) || lines.get(cap + 1) != Some(&OUT) || lines.get(cap + 2) != Some(&"}") {
+        return text;
+    }
+    // top-level `fn` spans: a name and the last line of the body
+    let mut spans: Vec<(&str, usize, usize)> = Vec::new();
+    let mut open: Option<(&str, usize)> = None;
+    for (i, l) in lines.iter().enumerate() {
+        if open.is_none() {
+            if let Some(rest) = l.strip_prefix("fn ") {
+                if let Some(name) = rest.split('(').next() {
+                    open = Some((name, i));
+                }
+            }
+        } else if *l == "}" {
+            let (name, at) = open.take().unwrap();
+            spans.push((name, at, i));
+        }
+    }
+    if open.is_some() || spans.is_empty() {
+        return text;
+    }
+    // capture windows, innermost allowed: every open pairs with its own close
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if l.contains(OPEN) {
+            if let Some(rel) = lines[i + 1..].iter().position(|l| l.contains(CLOSE)) {
+                windows.push((i, i + 1 + rel));
+            }
+        }
+    }
+    if windows.is_empty() {
+        return text;
+    }
+    let in_window = |i: usize| windows.iter().any(|(a, b)| *a < i && i < *b);
+    // every function whose body can reach the sink
+    let sink_callers: Vec<&str> = spans
+        .iter()
+        .filter(|(_, a, b)| lines[a + 1..*b].iter().any(|l| l.trim_start().starts_with("__sh_sink(")))
+        .map(|(n, _, _)| *n)
+        .collect();
+    if sink_callers.is_empty() {
+        return text;
+    }
+    fn hits<'a>(line: &'a str, name: &str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(rel) = line[from..].find(name) {
+            let at = from + rel;
+            let prev_ok = at == 0 || {
+                let c = line.as_bytes()[at - 1];
+                !c.is_ascii_alphanumeric() && c != b'_'
+            };
+            let rest = &line[at + name.len()..];
+            let next_ok = rest
+                .chars()
+                .next()
+                .map_or(true, |c| !c.is_alphanumeric() && c != '_');
+            if prev_ok && next_ok {
+                out.push(rest);
+            }
+            from = at + name.len();
+        }
+        out
+    }
+    // dfs over the call graph: a reachable name whose call is NOT provably
+    // inside a window (or that is used as a value) kills the fold
+    let mut seen: Vec<&str> = Vec::new();
+    // names that had at least one CALL site, all of them inside a window
+    // (main is in `sink_callers` but nobody calls it, so it is not exempt)
+    let mut had_call: Vec<&str> = Vec::new();
+    let mut work: Vec<&str> = sink_callers.clone();
+    while let Some(name) = work.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let def = spans.iter().find(|(n, _, _)| *n == name).map(|(_, a, _)| *a);
+        let mut ok = true;
+        for (i, l) in lines.iter().enumerate() {
+            if Some(i) == def {
+                continue;
+            }
+            for rest in hits(l, name) {
+                if !rest.starts_with('(') || !in_window(i) {
+                    ok = false;
+                    break;
+                }
+                if !had_call.contains(&name) {
+                    had_call.push(name);
+                }
+                if let Some((owner, _, _)) = spans.iter().find(|(_, a, b)| *a < i && i < *b) {
+                    if *owner != name {
+                        work.push(owner);
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            return text;
+        }
+    }
+    // a call made straight from `main` (or any function nobody calls) is a call
+    // site in its own right and must sit inside a window: `seen` holds only the
+    // names whose every call site was verified above
+    for (i, l) in lines.iter().enumerate() {
+        if !l.trim_start().starts_with("__sh_sink(") {
+            continue;
+        }
+        let own = spans
+            .iter()
+            .find(|(_, a, b)| *a < i && i < *b)
+            .map(|(n, _, _)| *n);
+        if !own.is_some_and(|n| had_call.contains(&n)) && !in_window(i) {
+            return text;
+        }
+    }
+    let mut kept: Vec<String> = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if i == cap + 1 {
+            continue;
+        }
+        kept.push(if i == cap {
+            l.replace("; return; }", "; }")
+        } else {
+            (*l).to_string()
+        });
+    }
+    let mut out = kept.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 /// Cells that only `fn main` can name become `let`s at the top of it.
 ///
 /// A cell's declaration is module-root bytes and a `let` is not, and a render
@@ -7482,6 +7678,9 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     let text = fold_capture_status(text);
     // …and what is left of those helpers rides on `__sh_exec_child`.
     let text = delegate_capture_plumbing(text);
+    // …and where every path to the sink starts inside a capture the buffer is
+    // always set, so the stdout arm behind the store arm is dead code.
+    let text = fold_capture_only_sink(text);
     // A sink whose capture arm is dead is just its write, and one called once
     // need not be a helper at all — which can free the render's cells below.
     let text = fold_stdout_only_sink(text);
@@ -31988,6 +32187,84 @@ fn main() {
     fn a_sink_inside_a_capture_keeps_both_arms() {
         let src = "static __SH_OUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);\n\nfn __sh_sink(b: &[u8]) {\n    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }\n    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);\n}\n\nfn main() -> std::process::ExitCode {\n    *__SH_OUT.lock().unwrap() = Some(Vec::new());\n    __sh_sink(b\"x\");\n    std::process::ExitCode::SUCCESS\n}\n";
         assert_eq!(fold_stdout_only_sink(src.to_string()), src);
+    }
+
+    // the two-arm dispatcher as the renderer spells it, plus one helper that
+    // is the only route to it
+    const CAPTURE_ONLY_BASE: &str = "static __SH_OUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);\n\nfn __sh_print_words(ws: &[String]) {\n    __sh_sink(ws[0].as_bytes());\n}\n\nfn __sh_sink(b: &[u8]) {\n    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }\n    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);\n}\n\nfn main() -> std::process::ExitCode {\n    *__SH_OUT.lock().unwrap() = Some(Vec::new());\n    __sh_print_words(&[\"a\".to_string()]);\n    let __sh_captured = __SH_OUT.lock().unwrap().take().unwrap();\n    println!(\"{}\", __sh_captured.len());\n    std::process::ExitCode::SUCCESS\n}\n";
+
+    #[test]
+    fn a_sink_reached_only_from_a_capture_loses_its_write() {
+        let text = CAPTURE_ONLY_BASE.to_string();
+        let out = fold_capture_only_sink(text);
+        assert_eq!(
+            out,
+            CAPTURE_ONLY_BASE.replace(
+                "if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }\n    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);",
+                "if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); }"
+            )
+        );
+        // the call sites are untouched: this removes an arm, never a call
+        assert_eq!(out.matches("__sh_sink(").count(), 2);
+        assert!(out.len() < CAPTURE_ONLY_BASE.len());
+    }
+
+    #[test]
+    fn a_sink_reached_from_outside_a_capture_keeps_its_write() {
+        // same call inside the window, then one after it closed
+        let src = CAPTURE_ONLY_BASE.replace(
+            "    let __sh_captured = __SH_OUT.lock().unwrap().take().unwrap();\n",
+            "    let __sh_captured = __SH_OUT.lock().unwrap().take().unwrap();\n    __sh_print_words(&[\"b\".to_string()]);\n",
+        );
+        assert_eq!(fold_capture_only_sink(src.clone()), src);
+        // a sink called straight from `main` outside the window is the same veto
+        let direct = CAPTURE_ONLY_BASE.replace(
+            "    let __sh_captured = __SH_OUT.lock().unwrap().take().unwrap();\n",
+            "    let __sh_captured = __SH_OUT.lock().unwrap().take().unwrap();\n    __sh_sink(b\"c\");\n",
+        );
+        assert_eq!(fold_capture_only_sink(direct.clone()), direct);
+    }
+
+    #[test]
+    fn a_closure_or_a_fn_pointer_vetoes_the_capture_only_fold() {
+        // a closure can carry the body out of the window whose text we checked
+        let closure = CAPTURE_ONLY_BASE.replace(
+            "    __sh_print_words(&[\"a\".to_string()]);\n",
+            "    let __sh_p = || __sh_print_words(&[\"z\".to_string()]);\n    __sh_p();\n",
+        );
+        assert_eq!(fold_capture_only_sink(closure.clone()), closure);
+        let bare = CAPTURE_ONLY_BASE.replace(
+            "    __sh_print_words(&[\"a\".to_string()]);\n",
+            "    let __sh_p = __sh_print_words;\n    let _ = __sh_p;\n",
+        );
+        assert_eq!(fold_capture_only_sink(bare.clone()), bare);
+    }
+
+    #[test]
+    fn a_capture_only_sink_keeps_its_file_arm() {
+        // with a live `__SH_OUTFILE_TL` arm the write is still the fallthrough —
+        // and only the fallthrough may go
+        let src = CAPTURE_ONLY_BASE.replace(
+            "    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }",
+            "    if __SH_OUTFILE_TL.with(|v| v.borrow_mut().as_mut().is_some_and(|f| { let _ = std::io::Write::write_all(f, b); true })) { return; }\n    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }",
+        );
+        let out = fold_capture_only_sink(src.clone());
+        assert!(out.contains("__SH_OUTFILE_TL.with("), "file arm went:\n{out}");
+        assert!(!out.contains("io::stdout"), "write survived:\n{out}");
+        assert_eq!(out.matches("__sh_sink(").count(), 2);
+    }
+
+    #[test]
+    fn a_sink_that_is_not_capture_only_is_left_alone() {
+        // nothing stores the cell: the dead-store fold owns that render
+        let no_store = CAPTURE_ONLY_BASE.replace(
+            "    *__SH_OUT.lock().unwrap() = Some(Vec::new());\n",
+            "",
+        );
+        assert_eq!(fold_capture_only_sink(no_store.clone()), no_store);
+        // and an already folded helper is not folded twice
+        let once = fold_capture_only_sink(CAPTURE_ONLY_BASE.to_string());
+        assert_eq!(fold_capture_only_sink(once.clone()), once);
     }
 
     #[test]
