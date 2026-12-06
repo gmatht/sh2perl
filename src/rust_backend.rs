@@ -4556,7 +4556,7 @@ fn fold_one_capture(text: String, name: &str) -> String {
 /// `__sh_mktemp`'s two `if`s, folded when a render's calls all use one form.
 ///
 /// The helper serves every `mktemp` shape from one body: the template default
-/// (`tmpl.is_empty()` → `$TMPDIR/tmp.XXXXXXXXXX`) and the creation switch
+/// (`tmpl.is_empty()` → `temp_dir()/tmp.XXXXXXXXXX`) and the creation switch
 /// (`-d` → `create_dir`, plain → `create_new`). Both are widths only a MIXED
 /// render needs — 42 of the 50 corpus renders that call the helper pass `""`
 /// at every site, and all but one of those also agree on `dir` — so the half
@@ -4571,8 +4571,8 @@ fn fold_one_capture(text: String, name: &str) -> String {
 /// was.
 fn fold_mktemp_arms(text: String) -> String {
     const SIG: &str = "fn __sh_mktemp(dir: bool, tmpl: &str) -> String {";
-    const TMPL: &str = "    let t = if tmpl.is_empty() { format!(\"{}/tmp.XXXXXXXXXX\", tmpdir.trim_end_matches('/')) } else { tmpl.into() };";
-    const TMPL_ONE: &str = "    let t = format!(\"{}/tmp.XXXXXXXXXX\", tmpdir.trim_end_matches('/'));";
+    const TMPL: &str = "    let t = if tmpl.is_empty() { format!(\"{}/tmp.XXXXXXXXXX\", std::env::temp_dir().display()) } else { tmpl.into() };";
+    const TMPL_ONE: &str = "    let t = format!(\"{}/tmp.XXXXXXXXXX\", std::env::temp_dir().display());";
     const CREATE: &str = "    let ok = if dir { std::fs::create_dir(&s).is_ok() } else { std::fs::File::create_new(&s).is_ok() };";
     const MKDIR: &str = "    let ok = std::fs::create_dir(&s).is_ok();";
     const MKFILE: &str = "    let ok = std::fs::File::create_new(&s).is_ok();";
@@ -22060,16 +22060,16 @@ fn helper_source(h: &str) -> &'static str {
     Some(out.join("\n"))
 }"#,
         "mktemp" => r#"fn __sh_mktemp(dir: bool, tmpl: &str) -> String {
-    let tmpdir = std::env::var("TMPDIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/tmp".into());
-    let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXXXXXX", tmpdir.trim_end_matches('/')) } else { tmpl.into() };
+    let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXXXXXX", std::env::temp_dir().display()) } else { tmpl.into() };
     let base = t.trim_end_matches('X'); let nx = match t.len() - base.len() { 0 => 10, n => n };
+    let mask = if nx >= 16 { u64::MAX } else { (1u64 << (4 * nx)) - 1 };
+    // mktemp(1) guarantees a unique name, not an unpredictable one, and the
+    // atomic create below is what makes it unique; the draw only spreads names
+    // within the width the template asked for.
     for n in 0..100000u64 {
-        let ns = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.subsec_nanos() as u64);
-        let mut x = ((std::process::id() as u64).wrapping_mul(1_000_003) ^ n.wrapping_mul(7_919) ^ ns) | 1;
-        let mut s = base.to_owned();
-        for _ in 0..nx { s.push(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[(x % 62) as usize] as char); x /= 62; }
-        // `File::create_new` / `create_dir` are atomic: an existing name fails
-        // and the loop draws another (the uniqueness mktemp(1) guarantees).
+        let s = format!("{}{:0w$x}", base, (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64) & mask, w = nx);
+        // `create_dir` / `File::create_new` are atomic: an existing name fails
+        // and the loop draws another (the name a leftover could occupy).
         let ok = if dir { std::fs::create_dir(&s).is_ok() } else { std::fs::File::create_new(&s).is_ok() };
         if ok { return s; }
     }
@@ -32081,7 +32081,9 @@ fn __sh_spawn(cmd: &str) -> i32 {
                 // used to be spelled inline at every call site as well);
                 // what this case pins is that the primitives stay NATIVE —
                 // O_EXCL create / create_dir, never a `bash -c mktemp`.
-                &["File::create_new", "TMPDIR", "create_dir(&s)"],
+                // the temp root is `std::env::temp_dir()` — the function that
+                // reads `$TMPDIR` — rather than a hand-spelled lookup of it
+                &["File::create_new", "std::env::temp_dir()", "create_dir(&s)"],
             ),
             (
                 "-f",
