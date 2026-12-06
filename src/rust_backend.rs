@@ -4146,9 +4146,10 @@ fn prune_atomic_imports(text: String) -> String {
 /// what this pass does; it is the same "scaffolding emitted but never used"
 /// cut as the dead `__SH_PIPESTATUS` vector, on the redirect machinery.
 ///
-/// Sound by construction: any write at all (a `.set(`, a `*v.borrow_mut() =`,
-/// a `replace(`, a `with(|v| *…) = …`) leaves the render untouched, and the
-/// pass refuses to return anything that still mentions the name after the
+/// Keyed to the one store the emitter has: both redirect forms put their file
+/// in the cell with `…with(|v| *v.borrow_mut() = Some(…)`, so that line leaves
+/// the whole render untouched. No other shape can be lost either — the pass
+/// refuses to return anything that still mentions the name after the
 /// mechanical folding, so it can never dangle a reference.
 /// Fold the stdin-feed and trap cells when nothing ever writes them.
 ///
@@ -5051,20 +5052,13 @@ fn prune_unused_imports(text: String) -> String {
 
 fn strip_dead_outfile_cell(text: String) -> String {
     const NAME: &str = "__SH_OUTFILE_TL";
-    if !text.contains(NAME) {
+    // The one store the emitter has: both redirect forms (`>` and `>>`) write
+    // `= Some(<file>)`, so that line leaves the whole render alone. A
+    // save/restore pair writes back the value it took, which is `None`, and
+    // goes with the cell below.
+    const WRITE: &str = "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some";
+    if !text.contains(NAME) || text.contains(WRITE) {
         return text;
-    }
-    // a writer anywhere keeps everything
-    for w in [
-        "__SH_OUTFILE_TL.set(",
-        "__SH_OUTFILE_TL.replace(",
-        "*__SH_OUTFILE_TL.lock().unwrap() =",
-        "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some",
-        "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = std::fs::File",
-    ] {
-        if text.contains(w) {
-            return text;
-        }
     }
     let decl_qualified = "static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };";
     let decl_short =
