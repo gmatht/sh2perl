@@ -699,3 +699,56 @@ fn a_capture_or_chain_with_a_dynamic_word_keeps_the_shell() {
         "a dynamic word keeps the shell path:\n{py}"
     );
 }
+
+/// `${FOO:-$(pwd)}` is a VALUE, not `bash -c "echo $(pwd)"`: bash's `pwd`
+/// prints the LOGICAL `$PWD` when it is set, so the lift reads `$PWD` (with
+/// `os.getcwd()` as the unset fallback) instead of forking.
+#[test]
+fn a_parameter_default_pwd_needs_no_shell() {
+    let py = render_and_compare(
+        "pd_pwd",
+        "echo \"dir: ${FOO:-$(pwd)}\"\n",
+    );
+    assert!(
+        py.contains("os.environ.get(\"PWD\", os.getcwd())"),
+        "the default is the logical directory:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for a literal default:\n{py}"
+    );
+}
+
+/// `${FOO:-$(whoami)}` — a literal external argv in the default is a
+/// `__sh_cap` run. The default's status is never observable (`$?` after the
+/// enclosing word is that word's own command), which is what makes the lift
+/// sound where a bare `$(whoami)` capture is a different question.
+#[test]
+fn a_parameter_default_command_is_a_capture() {
+    let py = render_and_compare(
+        "pd_cmd",
+        "echo \"user: ${FOO:-$(whoami)}\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"whoami\"]"),
+        "the default is a capture run:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for a literal default:\n{py}"
+    );
+}
+
+/// A default that is NOT one literal run keeps the shell: `$(echo ~)` is
+/// bash's tilde rule behind a builtin, and a builtin is not a program.
+#[test]
+fn a_parameter_default_builtin_keeps_the_shell() {
+    let py = render_and_compare(
+        "pd_builtin",
+        "echo \"home: ${FOO:-$(echo ~)}\"\n",
+    );
+    assert!(
+        py.contains("__sh_bash(\"echo $(echo ~)\""),
+        "the builtin default keeps the shell path:\n{py}"
+    );
+}

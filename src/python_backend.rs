@@ -13,6 +13,7 @@
 //! backend's runtime-store convention).
 
 use crate::ir::{ArithAst, InterpPart, IrExpr, IrProgram, IrStmt, IrType};
+use crate::shir_passes::param_default::ParamDefault;
 use crate::shir_passes::run_spec::{
     run_spec, run_spec_branch, run_spec_parts, StderrTarget, StdinPayload,
 };
@@ -5175,16 +5176,30 @@ impl Render {
                             // it through bash (`echo <default>`) so nested
                             // substitutions evaluate (062_05).
                             let d = match def {
+                                // `${VAR:-$(cmd)}` whose default is ONE
+                                // literal command substitution is a VALUE,
+                                // not shell text: `$(pwd)` is the logical
+                                // `$PWD` (no child) and `$(whoami)` is a
+                                // `__sh_cap` run. A default's status is never
+                                // observable (bash sets `$?` from the
+                                // enclosing word), which is exactly why this
+                                // lift is safe here and a bare `$(pwd)` is
+                                // not.
                                 IrExpr::Str(s, _)
                                     if s.contains("$(") || s.contains('`') =>
                                 {
-                                    let (env, pos) =
-                                        (self.bash_env(), self.bash_pos());
-                                    self.need_subprocess = true;
-                                    format!(
-                                        "__sh_bash({}, {pos}, {env}).stdout.decode().rstrip(\"\\n\")",
-                                        Self::py_str(&format!("echo {s}"))
-                                    )
+                                    match self.param_default_value(s) {
+                                        Some(v) => v,
+                                        None => {
+                                            let (env, pos) =
+                                                (self.bash_env(), self.bash_pos());
+                                            self.need_subprocess = true;
+                                            format!(
+                                                "__sh_bash({}, {pos}, {env}).stdout.decode().rstrip(\"\\n\")",
+                                                Self::py_str(&format!("echo {s}"))
+                                            )
+                                        }
+                                    }
                                 }
                                 IrExpr::Str(s, _)
                                     if s.contains('$') =>
@@ -7217,6 +7232,24 @@ impl Render {
     /// shared `child_env` verdict licenses inheritance: the child then gets
     /// the process environment, which is exactly what bash's fork+exec
     /// would give it, instead of every shell scalar `__sh_env` sweeps up.
+    /// `${VAR:-$(cmd)}`: the shared `param_default` verdict, spelled with
+    /// the helpers that already exist. `None` keeps the `bash -c "echo …"`
+    /// path (a builtin head, a quoted word, several substitutions …).
+    fn param_default_value(&mut self, text: &str) -> Option<String> {
+        match crate::shir_passes::param_default::parse(text)? {
+            ParamDefault::WorkingDir => {
+                self.emit_import("import os");
+                Some("os.environ.get(\"PWD\", os.getcwd())".to_string())
+            }
+            ParamDefault::Argv(words) => {
+                self.need_subprocess = true;
+                let argv: Vec<String> = words.iter().map(|w| Self::py_str(w)).collect();
+                let env = self.cap_env();
+                Some(format!("__sh_cap([{}]{env})", argv.join(", ")))
+            }
+        }
+    }
+
     fn cap_env(&self) -> String {
         if self.inherit_env {
             String::new()

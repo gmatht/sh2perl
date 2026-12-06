@@ -93,6 +93,7 @@ pub mod run_spec;
 /// (`-nt/-ot/-ef/-O/-G/-N`). The verdict lives here; the spelling is the
 /// renderer's, because bash's missing-file rules are not `stat`'s.
 pub mod fs_predicate;
+pub mod param_default; // `${VAR:-$(cmd)}`: one literal substitution is a value (M6d)
 /// W7: may an ARGV child inherit the renderer's own environment, i.e. is
 /// `__sh_env()` (and the `__sh_names` map it consults) worth emitting at all?
 /// A program that marks no names for its children (`export`), reads no name
