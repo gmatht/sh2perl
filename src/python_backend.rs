@@ -2542,6 +2542,20 @@ impl Render {
                     }
                     let need_rs = std::cell::Cell::new(false);
                     let wrap = |x: &IrExpr, s: String| -> String {
+                        // A NATIVE `test`/`[` rendering is already a python
+                        // bool (the file predicates, string/numeric
+                        // comparisons). The truthy wrapper below exists for
+                        // rcs, where 0 is success, and `(False or 1)` is
+                        // truthy — so it would invert the branch
+                        // (`test -S /dev/null && echo yes` printed yes).
+                        // The refusals render `__sh_…`, never a bare bool.
+                        if matches!(x, IrExpr::Call { func, args }
+                            if (func == "exec" || func == "builtin")
+                                && matches!(args.first(), Some(IrExpr::Str(h, _)) if h == "test" || h == "["))
+                            && (s.starts_with('(') || s.starts_with("os."))
+                        {
+                            return s;
+                        }
                         // `builtin` counts too: `mkdir -p d && …` arrives as
                         // Call{builtin,["mkdir",…]} and its render
                         // (`__sh_mkdir(…)`) returns 0, which a bare `and`
@@ -8455,6 +8469,61 @@ impl Render {
     /// string). Lower the common unary/binary shapes to native python;
     /// `None` = a shape we do not model (the caller keeps the subprocess
     /// fallback, so an unknown form stays rc-correct rather than wrong).
+    /// The unary file predicates python can spell, shared by the exec-argv
+    /// `test` form and the `[ … ]` string form. `p` is an already-rendered
+    /// path expression. A missing file is false in bash, so every stat is
+    /// guarded (`os.stat` would raise, and bash's `test` does not).
+    fn unary_fs_test(op: &str, p: &str) -> Option<String> {
+        Some(match op {
+            "-e" => format!("os.path.exists({p})"),
+            "-f" => format!("os.path.isfile({p})"),
+            "-d" => format!("os.path.isdir({p})"),
+            "-s" => format!("os.path.getsize({p}) > 0"),
+            "-r" => format!("os.access({p}, os.R_OK)"),
+            "-w" => format!("os.access({p}, os.W_OK)"),
+            "-x" => format!("os.access({p}, os.X_OK)"),
+            "-L" | "-h" => format!("os.path.islink({p})"),
+            "-t" => format!("os.isatty(int({p} or 0))"),
+            "-b" => Self::stat_type_test(p, "0o060000"),
+            "-c" => Self::stat_type_test(p, "0o020000"),
+            "-p" => Self::stat_type_test(p, "0o010000"),
+            "-S" => Self::stat_type_test(p, "0o140000"),
+            "-u" => Self::stat_bit_test(p, "0o4000"),
+            "-g" => Self::stat_bit_test(p, "0o2000"),
+            "-k" => Self::stat_bit_test(p, "0o1000"),
+            "-O" => format!(
+                "(os.path.exists({p}) and os.stat({p}).st_uid == os.geteuid())"
+            ),
+            "-G" => format!(
+                "(os.path.exists({p}) and os.stat({p}).st_gid == os.getegid())"
+            ),
+            "-N" => format!(
+                "(os.path.exists({p}) and os.stat({p}).st_mtime > os.stat({p}).st_atime)"
+            ),
+            _ => return None,
+        })
+    }
+
+    /// `a -nt b` / `-ot` / `-ef` as one guarded expression (the rules live in
+    /// `shir_passes::fs_predicate`): a missing operand makes the test false,
+    /// never an exception.
+    fn binary_fs_test(op: &str, pa: &str, pb: &str) -> Option<String> {
+        use crate::shir_passes::fs_predicate::FsPredicate as P;
+        Some(match crate::shir_passes::fs_predicate::parse(op)? {
+            P::Newer => format!(
+                "(os.path.exists({pa}) and (not os.path.exists({pb}) or os.path.getmtime({pa}) > os.path.getmtime({pb})))"
+            ),
+            P::Older => format!(
+                "(os.path.exists({pb}) and (not os.path.exists({pa}) or os.path.getmtime({pa}) < os.path.getmtime({pb})))"
+            ),
+            P::SameFile => format!(
+                "(os.path.exists({pa}) and os.path.exists({pb}) and os.path.samefile({pa}, {pb}))"
+            ),
+            // two-operand flags are the only ones a binary test sees
+            P::OwnedByUid | P::OwnedByGid | P::ModifiedSinceRead => return None,
+        })
+    }
+
     fn test_argv(&mut self, items: &[IrExpr]) -> Option<String> {
         // a `[ … ]` argv carries the closing bracket as its last word
         let items = match items.last() {
@@ -8483,16 +8552,12 @@ impl Render {
                 match op.as_str() {
                     "-z" => Some(format!("(not str({a}))")),
                     "-n" => Some(format!("(bool(str({a})))")),
-                    "-e" => Some(format!("os.path.exists(str({a}))")),
-                    "-f" => Some(format!("os.path.isfile(str({a}))")),
-                    "-d" => Some(format!("os.path.isdir(str({a}))")),
-                    "-r" => Some(format!("os.access(str({a}), os.R_OK)")),
-                    "-w" => Some(format!("os.access(str({a}), os.W_OK)")),
-                    "-x" => Some(format!("os.access(str({a}), os.X_OK)")),
-                    "-s" => Some(format!(
-                        "(os.path.getsize(str({a})) > 0 if os.path.exists(str({a})) else False)"
-                    )),
-                    _ => None,
+                    // the file predicates come from the one shared table, so
+                    // `test -S f` / `test -O f` / `test -t 0` mean here what
+                    // they mean inside `[ … ]`
+                    _ => Self::unary_fs_test(&op, &format!("str({a})")).or_else(|| {
+                        None
+                    }),
                 }
             }
             3 => {
@@ -8522,7 +8587,11 @@ impl Render {
                         let nb = self.num_test_operand(&items[2], b);
                         Some(format!("({na} {pyop} {nb})"))
                     }
-                    _ => None,
+                    // `test a -nt b` / `-ot` / `-ef` in the EXEC-ARGV form
+                    // (`test "$d/a" -ef "$d/a2"`): the same native verdict
+                    // the `[ … ]` string form uses, so `/usr/bin/test` is
+                    // not forked for it.
+                    _ => Self::binary_fs_test(&op, &format!("str({a})"), &format!("str({b})")),
                 }
             }
             _ => None,

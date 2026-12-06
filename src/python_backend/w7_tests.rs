@@ -633,7 +633,7 @@ fn a_pipeline_stage_reads_its_own_input_file() {
 fn a_pipeline_stage_dup_still_keeps_the_shell() {
     let py = render_and_compare(
         "pipeline_dup",
-        "ls -l 2>&1 | wc -l\n",
+        "ls -l / 2>&1 | wc -l\n",
     );
     assert!(
         py.contains("__sh_bash("),
@@ -823,5 +823,60 @@ fn a_literal_pwd_capture_runs_without_a_shell() {
     assert!(
         !py.contains("__sh_cap([\"bash\"") && !py.contains("__sh_bash("),
         "no shell text for a literal pwd:\n{py}"
+    );
+}
+
+/// `-nt`/`-ot`/`-ef` in the EXEC-ARGV `test` form (`test a -ef b`), plus the
+/// type/owner flags, are the same native verdicts as `[ … ]` — no
+/// `/usr/bin/test` fork and no shell. Bash's missing-operand rules are the
+/// point: a missing LEFT makes `-ot` true, a missing RIGHT makes `-nt` true,
+/// both missing false (and `os.stat` would raise instead).
+#[test]
+fn exec_argv_file_predicates_are_native_and_follow_bash() {
+    let src = "rm -rf d_fs; mkdir -p d_fs\necho a > d_fs/old\ntouch -t 202001010000 d_fs/old\necho b > d_fs/new\n\
+test d_fs/new -nt d_fs/old && echo nt-ok\n\
+test d_fs/old -ot d_fs/new && echo ot-ok\n\
+test d_fs/new -ef d_fs/new && echo ef-same\n\
+test d_fs/new -ef d_fs/old || echo ef-diff\n\
+test d_fs/new -nt d_fs/missing && echo nt-missing-right\n\
+test d_fs/missing -ot d_fs/new && echo ot-missing-left\n\
+test d_fs/missing -nt d_fs/new || echo nt-missing-left\n\
+test d_fs/missing -ef d_fs/missing || echo ef-missing\n\
+test -f d_fs/old && echo is-file\n\
+test -S d_fs/old || echo not-socket\n\
+test -O d_fs/old && echo owned\n\
+test -G d_fs/old && echo group-ok\n\
+test -N d_fs/old || echo not-modified-since-read\n\
+[ d_fs/new -nt d_fs/old ] && echo bracket-nt\n";
+    let py = render_and_compare("fs_exec", src);
+    assert!(
+        py.contains("st_gid == os.getegid()") && py.contains("st_mtime > os.stat("),
+        "the owner/group/atime predicates are native:\n{py}"
+    );
+    assert!(
+        py.contains("os.path.samefile("),
+        "the same-file test is a python stat comparison:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_run_status([\"test\"") && !py.contains("__sh_exec([\"test\""),
+        "no /usr/bin/test fork for a literal predicate:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for a literal predicate:\n{py}"
+    );
+}
+
+/// A redirect ON the test (`test "$A" -ef "$B" 2>/dev/null`) is outside the
+/// native shape: it keeps the previous rendering exactly.
+#[test]
+fn a_redirected_test_keeps_the_shell() {
+    let py = render_and_compare(
+        "fs_test_redirect",
+        "A=/x\nB=/y\ntest \"$A\" -ef \"$B\" 2>/dev/null || echo diff\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"bash\", \"-c\""),
+        "the redirected test keeps the shell text:\n{py}"
     );
 }
