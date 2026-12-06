@@ -4405,6 +4405,98 @@ fn capture_call_span(line: &str, name: &str, from: usize) -> Option<(usize, usiz
     None
 }
 
+/// The capture helpers do to a child what `__sh_exec_child` already does.
+///
+/// `__sh_capture_rc`, `__sh_capture_rc_argv` and `__sh_cap_bytes` each spawn,
+/// take the piped stdout, read it to the end and reap the child in their own
+/// full-path spelling — 300-500 B apiece of machinery that `__sh_exec_child`
+/// spells once (it is what `__sh_spawn` already delegates to). A render that
+/// carries both can let the capture helpers ride on it: the `Command` still says
+/// `Stdio::piped()` where the helper builds it, which is all `__sh_exec_child`
+/// needs to hand the bytes back, and the status it returns is the same
+/// `ch.wait()` code the helpers compute for themselves. The spawn-failure arms
+/// agree too — `(Vec::new(), 1)` and `String::new()` are what the helpers return
+/// when the child does not start.
+///
+/// Both shapes fold: the `(String, i32)` tuple the helpers are born with and the
+/// `String` the status fold (v222) leaves, since the tuple is exactly what
+/// `__sh_exec_child` returns. What the delegate must also have is a shape that
+/// can carry the bytes: by v222's own folds `__sh_exec_child` comes in four
+/// spellings — with or without its `input` parameter, and returning `i32` alone
+/// where nothing reads the child's output — so a render whose copy returns `i32`
+/// is left alone, a render without the `input` arm carries the two rc helpers
+/// but not `__sh_cap_bytes` (which has stdin to feed), and each helper is judged
+/// on its own spelling.
+fn delegate_capture_plumbing(text: String) -> String {
+    const BYTES: &str = "-> (Vec<u8>, i32) {";
+    let takes_input = text.contains(&format!(
+        "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) {BYTES}"
+    ));
+    if !takes_input
+        && !text.contains(&format!("fn __sh_exec_child(mut c: std::process::Command) {BYTES}"))
+    {
+        return text;
+    }
+    let none = if takes_input {
+        "__sh_exec_child(c, None)"
+    } else {
+        "__sh_exec_child(c)"
+    };
+    fn one(out: String, sig: &str, find: &str, replace: &str) -> String {
+        let Some(at) = out.find(sig) else { return out };
+        // the helper's own body, never a call site that happens to spell the sig
+        let Some(rel) = out[at..].find("\n}\n") else { return out };
+        let end = at + rel + 3;
+        if !out[at..end].contains(find) {
+            return out;
+        }
+        let body = out[at..end].replacen(find, replace, 1);
+        format!("{}{}{}", &out[..at], body, &out[end..])
+    }
+    let mut out = text;
+    // the rc helpers pass no stdin, so either delegate shape can carry them
+    for (sig, wait_rc, empty) in [
+        (
+            "fn __sh_capture_rc(cmd: &str) -> (String, i32) {",
+            "    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));\n",
+            "(String::new(), 1)",
+        ),
+        (
+            "fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {",
+            "    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);\n",
+            "(String::new(), 1)",
+        ),
+    ] {
+        let find = format!(
+            "    let Ok(mut ch) = c.spawn() else {{ return {empty} }};\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut out); }}\n{wait_rc}    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    (s, rc)\n"
+        );
+        let replace = format!(
+            "    let (out, rc) = {none};\n    (String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string(), rc)\n"
+        );
+        out = one(out, sig, &find, &replace);
+    }
+    for sig in [
+        "fn __sh_capture_rc(cmd: &str) -> String {",
+        "fn __sh_capture_rc_argv(argv: &[&str]) -> String {",
+    ] {
+        let find = "    let Ok(mut ch) = c.spawn() else { return String::new() };\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let _ = ch.wait();\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    s\n";
+        let replace = format!(
+            "    let (out, _) = {none};\n    String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string()\n"
+        );
+        out = one(out, sig, find, &replace);
+    }
+    // `__sh_cap_bytes` feeds stdin, so it needs the delegate's `input` arm
+    if takes_input {
+        out = one(
+            out,
+            "fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {",
+            "    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n    let Ok(mut ch) = c.spawn() else { return Vec::new() };\n    if let (Some(data), Some(mut si)) = (input, ch.stdin.take()) { let _ = std::io::Write::write_all(&mut si, data); }\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let _ = ch.wait();\n    out\n",
+            "    __sh_exec_child(c, input).0\n",
+        );
+    }
+    out
+}
+
 /// `__sh_capture_rc` / `__sh_capture_rc_argv` return `(String, i32)`: the text
 /// and the status. The status half exists for the call site that records `$?`
 /// after the capture (`__SH_RC.store(__sh_res, …)`); a site that takes the
@@ -7388,6 +7480,8 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // each site drops its `let`/`__sh_ch` wrapper. Runs here, after every prune
     // and the register's spelling, so the guard below sees the text that ships.
     let text = fold_capture_status(text);
+    // …and what is left of those helpers rides on `__sh_exec_child`.
+    let text = delegate_capture_plumbing(text);
     // A sink whose capture arm is dead is just its write, and one called once
     // need not be a helper at all — which can free the render's cells below.
     let text = fold_stdout_only_sink(text);
@@ -31832,6 +31926,37 @@ fn main() {
         // the same for a single-argument call: no argument slot to drop
         let short = base.replace("__sh_spawn(&\"ls\", None)", "__sh_spawn(&\"ls\")");
         assert_eq!(strip_dead_child_stdin(short.clone()), short);
+    }
+
+    #[test]
+    fn capture_plumbing_delegates_when_the_render_has_exec_child() {
+        let cap = "fn __sh_capture_rc(cmd: &str) -> String {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());\n    let Ok(mut ch) = c.spawn() else { return String::new() };\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let _ = ch.wait();\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    s\n}\n";
+        let exec = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n    (Vec::new(), 1)\n}\n";
+        let out = delegate_capture_plumbing(format!("{cap}{exec}"));
+        assert!(out.contains("    let (out, _) = __sh_exec_child(c, None);\n    String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string()\n}"), "{out}");
+        assert!(!out.contains("read_to_end"), "plumbing survived:\n{out}");
+        assert!(out.contains("c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());"), "the pipe the delegate needs was dropped:\n{out}");
+
+        // the tuple form folds too, keeping the status `__sh_exec_child` returns
+        let tuple = "fn __sh_capture_rc(cmd: &str) -> (String, i32) {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());\n    let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    (s, rc)\n}\n";
+        let out = delegate_capture_plumbing(format!("{tuple}{exec}"));
+        assert!(out.contains("    let (out, rc) = __sh_exec_child(c, None);"), "{out}");
+
+        // a delegate that returns the status alone cannot carry the bytes back
+        let status_only = delegate_capture_plumbing(format!(
+            "{cap}fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> i32 {{\n    0\n}}\n"
+        ));
+        assert!(status_only.contains("read_to_end"), "folded onto a status-only delegate:\n{status_only}");
+
+        // without the input arm the rc helpers still fold, calling the one-arg form
+        let no_input = delegate_capture_plumbing(format!(
+            "{cap}fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {{\n    (Vec::new(), 1)\n}}\n"
+        ));
+        assert!(no_input.contains("    let (out, _) = __sh_exec_child(c);"), "{no_input}");
+
+        // and without the delegate, the helper is left exactly as it was
+        let alone = delegate_capture_plumbing(cap.to_string());
+        assert_eq!(alone, cap);
     }
 
     #[test]
