@@ -4409,6 +4409,191 @@ fn drop_input_arg(line: &str) -> Option<String> {
     Some(out)
 }
 
+/// `__sh_mktemp`'s two `if`s, folded when a render's calls all use one form.
+///
+/// The helper serves every `mktemp` shape from one body: the template default
+/// (`tmpl.is_empty()` → `$TMPDIR/tmp.XXXXXXXXXX`) and the creation switch
+/// (`-d` → `create_dir`, plain → `create_new`). Both are widths only a MIXED
+/// render needs — 42 of the 50 corpus renders that call the helper pass `""`
+/// at every site, and all but one of those also agree on `dir` — so the half
+/// the calls never reach is scaffolding every reader of those renders pays
+/// for. Each arm folds per RENDER, from the call sites themselves: one call
+/// with a real template (or the other `dir`) keeps the whole helper.
+///
+/// The veto and the rewrite share `mktemp_call_span`/`mktemp_args`, so a
+/// signature only loses a parameter the calls have already dropped; a call it
+/// cannot read (an argument that is not `true`/`false`, a template that is not
+/// one literal, a third argument, an unbalanced span) leaves the render as it
+/// was.
+fn fold_mktemp_arms(text: String) -> String {
+    const SIG: &str = "fn __sh_mktemp(dir: bool, tmpl: &str) -> String {";
+    const TMPL: &str = "    let t = if tmpl.is_empty() { format!(\"{}/tmp.XXXXXXXXXX\", tmpdir.trim_end_matches('/')) } else { tmpl.into() };";
+    const TMPL_ONE: &str = "    let t = format!(\"{}/tmp.XXXXXXXXXX\", tmpdir.trim_end_matches('/'));";
+    const CREATE: &str = "    let ok = if dir { std::fs::create_dir(&s).is_ok() } else { std::fs::File::create_new(&s).is_ok() };";
+    const MKDIR: &str = "    let ok = std::fs::create_dir(&s).is_ok();";
+    const MKFILE: &str = "    let ok = std::fs::File::create_new(&s).is_ok();";
+    if !text.contains(SIG) || !text.contains(TMPL) || !text.contains(CREATE) {
+        return text;
+    }
+    // read every call first: one site that disagrees keeps the arm
+    let mut dir = None;
+    let mut same_dir = true;
+    let mut all_empty = true;
+    for l in text.lines() {
+        // a definition carries no call
+        if l.starts_with("fn ") {
+            continue;
+        }
+        let mut rest = 0usize;
+        while let Some((at, end)) = mktemp_call_span(l, rest) {
+            let Some((d, tmpl)) = mktemp_args(&l[at..end]) else {
+                return text;
+            };
+            match dir {
+                None => dir = Some(d),
+                Some(prev) if prev != d => same_dir = false,
+                _ => {}
+            }
+            all_empty &= tmpl == "\"\"";
+            rest = end;
+        }
+    }
+    let Some(dir) = dir else { return text };
+    if !all_empty && !same_dir {
+        return text;
+    }
+    // …then rewrite the same spans the scan just read
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines() {
+        if l.starts_with("fn ") {
+            out.push_str(l);
+        } else {
+            let mut rest = 0usize;
+            while let Some((at, end)) = mktemp_call_span(l, rest) {
+                let Some((d, tmpl)) = mktemp_args(&l[at..end]) else {
+                    return text;
+                };
+                out.push_str(&l[rest..at]);
+                out.push_str(if same_dir && all_empty {
+                    ""
+                } else if same_dir {
+                    tmpl
+                } else if all_empty {
+                    // only the template folded: each call keeps ITS OWN `dir`
+                    if d { "true" } else { "false" }
+                } else {
+                    &l[at..end]
+                });
+                rest = end;
+            }
+            out.push_str(&l[rest..]);
+        }
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    let out = out
+        .replace(
+            SIG,
+            if same_dir && all_empty {
+                "fn __sh_mktemp() -> String {"
+            } else if same_dir {
+                "fn __sh_mktemp(tmpl: &str) -> String {"
+            } else {
+                "fn __sh_mktemp(dir: bool) -> String {"
+            },
+        )
+        .replace(TMPL, if all_empty { TMPL_ONE } else { TMPL })
+        .replace(
+            CREATE,
+            if !same_dir {
+                CREATE
+            } else if dir {
+                MKDIR
+            } else {
+                MKFILE
+            },
+        );
+    // The parameters are scoped to the helper, so only a mention inside its own
+    // body can dangle — a `dir` local in `main`, or the word inside a printed
+    // string, is another binding/text entirely (`create_dir` and `tmpdir` are
+    // other identifiers too). Scanning the whole render vetoed `mktemp -d`
+    // under `print!("dir")`, which is not a reference to the parameter.
+    let body = match out.find("fn __sh_mktemp(") {
+        Some(i) => &out[i..],
+        None => return text,
+    };
+    let body = body.find("\n}\n").map_or(body, |e| &body[..e]);
+    if (same_dir && mentions_word(body, "dir")) || (all_empty && mentions_word(body, "tmpl")) {
+        return text;
+    }
+    out
+}
+
+/// The argument list of the next `__sh_mktemp(` call in `line[from..]`, as
+/// `(start, end)`: past its `(` and up to its matching `)`, counting quotes so
+/// a template literal that holds parens cannot end the span early. `None` when
+/// the parentheses do not balance on the line — a call this pass cannot read
+/// and must not touch.
+fn mktemp_call_span(line: &str, from: usize) -> Option<(usize, usize)> {
+    let at = from + line.get(from..)?.find("__sh_mktemp(")? + "__sh_mktemp(".len();
+    let mut depth = 1usize;
+    let mut quote = false;
+    for (j, b) in line.as_bytes()[at..].iter().enumerate() {
+        let escaped = j > 0 && line.as_bytes()[at + j - 1] == b'\\';
+        match *b {
+            b'"' if !escaped => quote = !quote,
+            b'(' if !quote => depth += 1,
+            b')' if !quote => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((at, at + j));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `(dir, template)` of a `__sh_mktemp` argument list: `dir` the literal
+/// `true`/`false`, `template` the second argument's text, which must be one
+/// plain string literal. `None` for any other shape — a call this pass must
+/// not rewrite.
+fn mktemp_args(args: &str) -> Option<(bool, &str)> {
+    let mut depth = 0usize;
+    let mut quote = false;
+    let mut cut = None;
+    for (i, b) in args.as_bytes().iter().enumerate() {
+        let escaped = i > 0 && args.as_bytes()[i - 1] == b'\\';
+        match *b {
+            b'"' if !escaped => quote = !quote,
+            b'(' | b'[' | b'{' if !quote => depth += 1,
+            b')' | b']' | b'}' if !quote => depth = depth.saturating_sub(1),
+            b',' if !quote && depth == 0 => {
+                if cut.is_some() {
+                    return None; // a third argument: not a shape this pass models
+                }
+                cut = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let (dir, tmpl) = args.split_at(cut?);
+    let dir = match dir.trim() {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    // the template is `rust_str`'s own output: exactly one literal
+    let tmpl = tmpl[1..].trim();
+    if tmpl.len() < 2 || !tmpl.starts_with('"') || !tmpl.ends_with('"') {
+        return None;
+    }
+    Some((dir, tmpl))
+}
+
 fn strip_unwritten_prelude_cells(text: String) -> String {
     struct Cell {
         name: &'static str,
@@ -6666,6 +6851,9 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // …and a child nothing captures needs no stdout pump at all: the fold above
     // removes its last consumer, so the helpers get a second prune pass
     let text = strip_dead_child_stdout(text);
+    // …and `__sh_mktemp`'s template default and `-d`/plain creation switch
+    // fold for a render whose calls all use one form of each.
+    let text = fold_mktemp_arms(text);
     let text = prune_unused_helpers(text);
     let text = prune_unused_imports(text);
     let text = drop_dead_rc_stores(text);
@@ -31185,7 +31373,8 @@ fn __sh_spawn(cmd: &str) -> i32 {
             ("sleep", "sleep 0.01\n", &["std::thread::sleep"]),
             (
                 "mktemp",
-                "d=$(mktemp -d)\nif [ -d \"$d\" ]; then echo y; fi\n",
+                // both forms, so the mixed render keeps both creation branches
+                "d=$(mktemp -d)\nf=$(mktemp)\nif [ -d \"$d\" ]; then echo y; fi\n",
                 // The uniqueness loop moved into the `mktemp` helper (it
                 // used to be spelled inline at every call site as well);
                 // what this case pins is that the primitives stay NATIVE —
@@ -33479,14 +33668,19 @@ echo \"[${u//#a/Q}]\"\n";
         // and its long form, an explicit template, `-d` + template, and the
         // end-of-options marker (`mktemp -- T`, where the word after `--` is
         // the template even when it looks like a flag).
+        // The expected CALL shown is the folded one: a render whose calls all
+        // agree on a switch loses that switch from both the signature and the
+        // call (v215), so only the arguments the helper still takes remain.
         for (src, call) in [
-            ("x=$(mktemp)\n", "__sh_mktemp(false, \"\")"),
-            ("x=$(mktemp -d)\n", "__sh_mktemp(true, \"\")"),
-            ("x=$(mktemp --directory)\n", "__sh_mktemp(true, \"\")"),
-            ("x=$(mktemp /tmp/a.XXXXXX)\n", "__sh_mktemp(false, \"/tmp/a.XXXXXX\")"),
-            ("x=$(mktemp -d /tmp/a.XXXXXX)\n", "__sh_mktemp(true, \"/tmp/a.XXXXXX\")"),
-            ("x=$(mktemp -- /tmp/a.XXXX)\n", "__sh_mktemp(false, \"/tmp/a.XXXX\")"),
-            ("x=$(mktemp -- -d)\n", "__sh_mktemp(false, \"-d\")"),
+            ("x=$(mktemp)\n", "__sh_mktemp()"),
+            ("x=$(mktemp -d)\n", "__sh_mktemp()"),
+            ("x=$(mktemp --directory)\n", "__sh_mktemp()"),
+            ("x=$(mktemp /tmp/a.XXXXXX)\n", "__sh_mktemp(\"/tmp/a.XXXXXX\")"),
+            // `dir` is uniform here, so it folds and the TEMPLATE is what the
+            // call keeps: `-d` survives as the helper's one creation branch
+            ("x=$(mktemp -d /tmp/a.XXXXXX)\n", "__sh_mktemp(\"/tmp/a.XXXXXX\")"),
+            ("x=$(mktemp -- /tmp/a.XXXX)\n", "__sh_mktemp(\"/tmp/a.XXXX\")"),
+            ("x=$(mktemp -- -d)\n", "__sh_mktemp(\"-d\")"),
         ] {
             let out = render_rs(src);
             assert_eq!(
@@ -33494,10 +33688,12 @@ echo \"[${u//#a/Q}]\"\n";
                 1,
                 "helper not emitted exactly once for {src:?}:\n{out}"
             );
+            // the loop lives in the helper ONCE, spelled with the one creation
+            // primitive this render's `dir` arm keeps (v215 folds the other)
             assert_eq!(
-                out.matches("File::create_new").count(),
+                out.matches("File::create_new").count() + out.matches("std::fs::create_dir(").count(),
                 1,
-                "the uniqueness loop is spelled inline for {src:?}:\n{out}"
+                "the uniqueness loop is not in exactly one helper arm for {src:?}:\n{out}"
             );
             assert!(
                 !out.contains("__sh_mkloop"),
@@ -33547,6 +33743,105 @@ echo \"[${u//#a/Q}]\"\n";
             dry.contains("'mktemp' '-u'"),
             "mktemp -u must still run mktemp(1) rather than vanish:\n{dry}"
         );
+    }
+
+    /// `mktemp` carries two switches; a render whose calls all use one shape
+    /// folds the arm they never reach (v215). Both arms are read from the call
+    /// sites themselves, so a MIXED render keeps the switch it still needs.
+    #[test]
+    fn mktemp_helper_folds_the_arm_its_calls_never_use() {
+        // plain `mktemp`: no template, no `-d` — both arms fold and the
+        // signature loses both parameters
+        let plain = render_rs("x=$(mktemp)\n");
+        assert!(
+            plain.contains("fn __sh_mktemp() -> String {"),
+            "the plain helper kept an arm:\n{plain}"
+        );
+        assert_eq!(
+            plain.matches("__sh_mktemp()").count(),
+            2,
+            "one definition plus one call:\n{plain}"
+        );
+        assert!(
+            !plain.contains("tmpl") && !plain.contains("create_dir"),
+            "a dead arm survived the fold:\n{plain}"
+        );
+        // `-d` folds the same way, keeping the OTHER creation branch
+        let d = render_rs("x=$(mktemp -d)\n");
+        assert!(
+            d.contains("fn __sh_mktemp() -> String {")
+                && d.contains("let ok = std::fs::create_dir(&s).is_ok();"),
+            "the directory branch did not survive:\n{d}"
+        );
+        assert!(
+            !d.contains("create_new"),
+            "the file branch survived a `-d` render:\n{d}"
+        );
+        // an explicit template keeps the template arm; the agreed `dir` folds
+        let t = render_rs("x=$(mktemp /tmp/a.XXXXXX)\n");
+        assert!(
+            t.contains("fn __sh_mktemp(tmpl: &str) -> String {") && t.contains("tmpl.is_empty()"),
+            "the template arm was folded under a real template:\n{t}"
+        );
+        assert!(
+            t.contains("__sh_mktemp(\"/tmp/a.XXXXXX\")"),
+            "the template argument was not kept:\n{t}"
+        );
+        assert!(
+            !t.contains("dir: bool"),
+            "the agreed `dir` parameter survived:\n{t}"
+        );
+        // a MIXED `-d`/plain render keeps `dir`; empty templates still fold
+        let mixed = render_rs("a=$(mktemp)\nb=$(mktemp -d)\n");
+        assert!(
+            mixed.contains("fn __sh_mktemp(dir: bool) -> String {"),
+            "the mixed render lost its `dir` switch:\n{mixed}"
+        );
+        assert!(
+            !mixed.contains("tmpl"),
+            "the unused template arm survived:\n{mixed}"
+        );
+        assert!(
+            mixed.contains("__sh_mktemp(true)") && mixed.contains("__sh_mktemp(false)"),
+            "the mixed calls did not keep their `dir`:\n{mixed}"
+        );
+        // …and an explicit template mixed with "" keeps `tmpl`, dropping `dir`
+        let mixed_t = render_rs("a=$(mktemp)\nb=$(mktemp /tmp/z.XXXXXX)\n");
+        assert!(
+            mixed_t.contains("fn __sh_mktemp(tmpl: &str) -> String {")
+                && mixed_t.contains("tmpl.is_empty()"),
+            "the mixed-template render lost its template arm:\n{mixed_t}"
+        );
+        assert!(
+            mixed_t.contains("__sh_mktemp(\"\")")
+                && mixed_t.contains("__sh_mktemp(\"/tmp/z.XXXXXX\")"),
+            "the mixed-template calls were not kept:\n{mixed_t}"
+        );
+    }
+
+    /// The folded arms still CREATE what bash's `mktemp` creates: `mktemp` a
+    /// file, `mktemp -d` a directory — each render folded to the one branch its
+    /// call site uses, compiled and run against bash.
+    #[test]
+    fn mktemp_folded_arms_still_create_file_and_directory() {
+        for src in [
+            "f=$(mktemp)\n[ -f \"$f\" ] && echo file\nrm -f \"$f\"\n",
+            "d=$(mktemp -d)\n[ -d \"$d\" ] && echo dir\nrm -rf \"$d\"\n",
+        ] {
+            let out = render_rs(src);
+            assert!(
+                out.contains("fn __sh_mktemp() -> String {"),
+                "the plain helper was not folded:\n{out}"
+            );
+            let (rs_out, rs_rc) = compile_and_run("mktemp_folded_arm", &out);
+            let (sh_out, sh_rc) = run_bash(src);
+            assert_eq!(
+                String::from_utf8_lossy(&rs_out),
+                String::from_utf8_lossy(&sh_out),
+                "output drifted from bash:\n{out}"
+            );
+            assert_eq!(rs_rc, sh_rc, "status drifted from bash:\n{out}");
+        }
     }
 
     /// A `$(…)` anywhere used to veto the WHOLE file's `print_words` fold, so
