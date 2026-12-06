@@ -4911,6 +4911,113 @@ fn parse_cell_static(item: &str) -> Option<(String, String, String)> {
     Some((name.to_string(), ty.to_string(), val.to_string()))
 }
 
+/// A `__sh_sink` whose capture arm is dead is just the write, and a render that
+/// calls it once does not need the wrapper at all.
+///
+/// The helper is 224 B of module root — a capture store, a direct write, and the
+/// `__SH_OUT` cell it reads — and the median render is under a kilobyte, where a
+/// helper is the largest thing in the output. Nothing in a render stores
+/// `__SH_OUT` unless it captures, so where no `*__SH_OUT.lock().unwrap() = …`
+/// appears the store arm can never fire: the helper loses that line and the cell
+/// it read goes with it (224 B -> 94 B where the write is its only other arm).
+/// Called exactly once, from the body, the write inlines at that call —
+/// `__sh_sink(x)` and a 94 B helper become one
+/// `let _ = std::io::Write::write_all(…)` — which also leaves a previously
+/// helper-bound render free to localise its cells.
+///
+/// A render that captures keeps the two-arm helper: inlining both arms at a call
+/// site emits a ~170 B statement, past the census's 200-byte body line, and
+/// called twice or more the helper is the smaller spelling anyway.
+fn fold_stdout_only_sink(text: String) -> String {
+    const SIG: &str = "fn __sh_sink(b: &[u8]) {";
+    const CAP: &str = "    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }";
+    const OUT: &str = "    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);";
+    const CELL: &str = "static __SH_OUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);";
+    if !text.contains(SIG) {
+        return text;
+    }
+    // the store arm is live only where something stores into the cell
+    if text.contains("*__SH_OUT.lock().unwrap() = ") {
+        return text;
+    }
+    let folded = (|| -> Option<String> {
+        let mut out = text.clone();
+        // the store arm, wherever it sits among the sink's arms
+        let arm = format!("{CAP}\n");
+        let at = out.find(&arm)?;
+        out.replace_range(at..at + arm.len(), "");
+        // the cell it read is dead too — unless another line still reads it
+        let reads = out.matches("__SH_OUT").count() - out.matches("__SH_OUTFILE").count();
+        if reads == 1 {
+            let cell = format!("{CELL}\n\n");
+            if let Some(at) = out.find(&cell) {
+                out.replace_range(at..at + cell.len(), "");
+            } else {
+                out = out.replacen(&format!("{CELL}\n"), "", 1);
+            }
+        }
+        // the wrapper can go only when the write is its whole body and it is
+        // called exactly once
+        if out.matches("__sh_sink(").count() != 2 || !out.contains(&format!("{SIG}\n{OUT}\n}}\n")) {
+            return Some(out);
+        }
+        let def = out.find(SIG)?;
+        let mut call = None;
+        let mut from = 0;
+        while let Some(rel) = out[from..].find("__sh_sink(") {
+            let at = from + rel;
+            if at != def + "fn ".len() {
+                call = Some(at);
+                break;
+            }
+            from = at + 1;
+        }
+        let call = call?;
+        // the call must be in the BODY: inlining into another helper only moves
+        // the bytes from one helper to the next
+        if call < out.find("fn main() -> std::process::ExitCode {")? {
+            return Some(out);
+        }
+        let open = call + "__sh_sink".len();
+        let mut depth = 0i32;
+        let mut close = None;
+        for (i, c) in out[open..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        let arg = &out[open + 1..close];
+        if arg.contains('\n') {
+            return Some(out);
+        }
+        // the statement's own `;` belongs to the write, not to the call we drop
+        let end = if out[close + 1..].starts_with(';') { close + 2 } else { close + 1 };
+        let inline = format!("let _ = std::io::Write::write_all(&mut std::io::stdout(), {arg});");
+        let mut done = String::with_capacity(out.len());
+        done.push_str(&out[..call]);
+        done.push_str(&inline);
+        done.push_str(&out[end..]);
+        let helper = format!("{SIG}\n{OUT}\n}}\n");
+        let at = done.find(&helper)?;
+        let mut end = at + helper.len();
+        if done[end..].starts_with('\n') {
+            end += 1;
+        }
+        done.replace_range(at..end, "");
+        Some(done)
+    })();
+    folded.unwrap_or(text)
+}
+
 /// Cells that only `fn main` can name become `let`s at the top of it.
 ///
 /// A cell's declaration is module-root bytes and a `let` is not, and a render
@@ -7281,6 +7388,9 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // each site drops its `let`/`__sh_ch` wrapper. Runs here, after every prune
     // and the register's spelling, so the guard below sees the text that ships.
     let text = fold_capture_status(text);
+    // A sink whose capture arm is dead is just its write, and one called once
+    // need not be a helper at all — which can free the render's cells below.
+    let text = fold_stdout_only_sink(text);
     // A render with no helper function can only reach its cells through `main`,
     // so each one is a `let` there rather than a root `static`.
     let text = fold_body_only_cells_into_main(text);
@@ -31722,6 +31832,37 @@ fn main() {
         // the same for a single-argument call: no argument slot to drop
         let short = base.replace("__sh_spawn(&\"ls\", None)", "__sh_spawn(&\"ls\")");
         assert_eq!(strip_dead_child_stdin(short.clone()), short);
+    }
+
+    #[test]
+    fn a_sink_with_no_capture_loses_its_store_arm_and_cell() {
+        let src = "static __SH_OUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);\n\nfn __sh_sink(b: &[u8]) {\n    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }\n    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);\n}\n\nfn main() -> std::process::ExitCode {\n    __sh_sink(b\"a\");\n    __sh_sink(b\"b\");\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = fold_stdout_only_sink(src.to_string());
+        assert!(!out.contains("Some(o)"), "store arm survived:\n{out}");
+        assert!(!out.contains("static __SH_OUT"), "dead cell survived:\n{out}");
+        assert!(out.contains("fn __sh_sink(b: &[u8]) {\n    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);\n}"), "{out}");
+        // two calls: still a helper, because that is the smaller spelling
+        assert_eq!(out.matches("__sh_sink(").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn a_stdout_only_sink_called_once_inlines_and_the_helper_goes() {
+        let src = "static __SH_OUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);\n\nfn __sh_sink(b: &[u8]) {\n    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }\n    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);\n}\n\n#[allow(non_upper_case_globals)]\nfn main() -> std::process::ExitCode {\n    { let __sh_c = \"hi\\n\".to_string(); __sh_sink(__sh_c.as_bytes()); }\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = fold_stdout_only_sink(src.to_string());
+        assert!(!out.contains("__sh_sink"), "helper survived:\n{out}");
+        assert!(
+            out.contains("{ let __sh_c = \"hi\\n\".to_string(); let _ = std::io::Write::write_all(&mut std::io::stdout(), __sh_c.as_bytes()); }"),
+            "{out}"
+        );
+        for l in out.lines() {
+            assert!(l.len() <= 200, "inlined line is {} B: {l}", l.len());
+        }
+    }
+
+    #[test]
+    fn a_sink_inside_a_capture_keeps_both_arms() {
+        let src = "static __SH_OUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);\n\nfn __sh_sink(b: &[u8]) {\n    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }\n    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);\n}\n\nfn main() -> std::process::ExitCode {\n    *__SH_OUT.lock().unwrap() = Some(Vec::new());\n    __sh_sink(b\"x\");\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(fold_stdout_only_sink(src.to_string()), src);
     }
 
     #[test]
