@@ -10,11 +10,16 @@
 //!
 //! Deliberately conservative, because a wrong acceptance changes behaviour:
 //!
-//! - exactly one `exec`/`builtin` call with a *literal* command word and a
-//!   literal argv (`Str` words only; a splice/expansion/glob keeps the shell
-//!   path, since bash would split/expand it);
+//! - exactly one `exec`/`builtin` call with a *literal* command word; the
+//!   words after it may be values (`"$f"`, a glob splice): that is the same
+//!   spelling the capture path already renders (`__sh_cap(["cat", f])`), so
+//!   a `2>` or a `||` no longer has to be spelled as shell text to keep up
+//!   with it. A word the SHELL would rewrite before exec (`~file`) still
+//!   keeps the shell path, and so does a word the renderer cannot splice;
 //! - the head must not be a bash builtin (`readarray`, `wait`, `unset` …):
-//!   a builtin is not a program and `subprocess` cannot exec it;
+//!   a builtin is not a program and `subprocess` cannot exec it. A builtin
+//!   head that is a program (`echo`) is accepted only for LITERAL words, so
+//!   `echo -n` can never be confused with a system echo; 
 //! - stdin: at most one fd-0 `herestring` or `heredoc` (its payload is data,
 //!   not an argv word — see [`heredoc_payload`] for what a heredoc body may
 //!   contain), or at most one fd-0 `r` input FILE (its path may be dynamic —
@@ -32,8 +37,10 @@ use crate::transforms::type_query::is_bash_builtin;
 /// A statement that is a plain process run plus representable redirections.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunSpec {
-    /// The command and its words, already literal (`["tr", "a-z", "A-Z"]`).
-    pub argv: Vec<String>,
+    /// The command and its words. The HEAD is always a literal `Str` (the
+    /// builtin check reads it); a word after it may be a value, which the
+    /// renderer spells with the same expression path `__sh_cap` uses.
+    pub argv: Vec<IrExpr>,
     /// `<<< value` — the value plus one trailing newline is the child's stdin.
     pub stdin: Option<StdinPayload>,
     /// `> file` / `>> file`.
@@ -71,6 +78,22 @@ pub struct StdoutTarget {
 }
 
 impl RunSpec {
+    /// The command word: literal, because every rule about the head (`is a
+    /// bash builtin`, `is a rewritten word`) is decided on its text.
+    pub fn head(&self) -> Option<&str> {
+        match self.argv.first() {
+            Some(IrExpr::Str(c, _)) => Some(c.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The whole argv as literal strings, or `None` when any word is a value
+    /// (or a word the shell still rewrites): only the builtin-head rule needs
+    /// this, because bash's `echo` and a system `echo` differ for options.
+    pub fn literal(&self) -> Option<Vec<String>> {
+        literal_words(&self.argv)
+    }
+
     /// Is this the shape a capture helper renders natively? The capture IS
     /// the value, so a stdout file has no place; an empty argv word is not a
     /// run; and a stderr merge needs the `__sh_cap` arm, which takes `__err`
@@ -78,7 +101,10 @@ impl RunSpec {
     /// stderr channel. Everything else keeps the shell text.
     pub fn is_capture(&self) -> bool {
         self.stdout.is_none()
-            && !self.argv.iter().any(|w| w.is_empty())
+            && !self
+                .argv
+                .iter()
+                .any(|w| matches!(w, IrExpr::Str(s, _) if s.is_empty()))
             && !(self.stderr.is_some() && matches!(self.stdin, Some(StdinPayload::File(_))))
             // a stderr FILE rides `__sh_cap_fd`, whose argv runs with no
             // stdin channel: a herestring/file payload would be dropped.
@@ -234,38 +260,15 @@ pub fn heredoc_payload(r: &IrRedirect) -> Option<IrExpr> {
     })
 }
 
-/// The literal argv of an `exec`/`builtin` call, or `None` when any word
-/// needs shell expansion (a splice, an interpolation, a dynamic command word)
-/// or the head is a bash builtin.
-pub fn literal_argv(args: &[IrExpr]) -> Option<Vec<String>> {
-    literal_argv_impl(args, false)
-}
-
-/// `literal_argv` with the branch-mode head rule (see [`run_spec_branch`]).
-fn literal_argv_impl(args: &[IrExpr], branch: bool) -> Option<Vec<String>> {
-    let cmd = match args.first() {
-        Some(IrExpr::Str(c, _)) => c,
-        _ => return None,
-    };
-    if is_rewritten_word(cmd) {
-        return None;
-    }
-    let words = match args.get(1) {
-        Some(IrExpr::Array(items)) => items,
-        _ => return None,
-    };
-    let mut argv = Vec::with_capacity(words.len() + 1);
-    argv.push(cmd.clone());
-    for w in words {
-        match w {
-            IrExpr::Str(s, _) if !is_rewritten_word(s) => argv.push(s.clone()),
-            _ => return None,
-        }
-    }
-    if is_bash_builtin(cmd) && !(branch && execable_builtin(&argv)) {
-        return None;
-    }
-    Some(argv)
+/// An argv whose every word is literal text: `None` as soon as one is a
+/// value or a word the shell would still rewrite (a glob splice, `~file`).
+fn literal_words(argv: &[IrExpr]) -> Option<Vec<String>> {
+    argv.iter()
+        .map(|w| match w {
+            IrExpr::Str(s, _) if !is_rewritten_word(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The spec for a destructured `IrStmt::Redirect` (this is the form the
@@ -377,7 +380,31 @@ fn run_spec_parts_impl(
     if func != "exec" && func != "builtin" {
         return None;
     }
-    let argv = literal_argv_impl(args, branch)?;
+    // The command word stays literal: `~cmd` and a glob word are still
+    // rewritten by the shell before exec, and the builtin rule reads the text.
+    let cmd = match args.first() {
+        Some(IrExpr::Str(c, _)) if !is_rewritten_word(c) => c.clone(),
+        _ => return None,
+    };
+    let words = match args.get(1) {
+        Some(IrExpr::Array(items)) => items,
+        _ => return None,
+    };
+    let mut argv: Vec<IrExpr> = Vec::with_capacity(words.len() + 1);
+    argv.push(IrExpr::Str(cmd.clone(), StrStyle::SingleQuoted));
+    for w in words {
+        // A leading `~` is tilde expansion: `subprocess` would hand the child
+        // the literal `~…` path, which no file has. Glob words are fine (the
+        // renderer splices `*__sh_glob(…)`), and a value word is ONE word,
+        // which is exactly what the capture path already assumes for `"$f"`.
+        if matches!(w, IrExpr::Str(s, _) if s.starts_with('~')) {
+            return None;
+        }
+        argv.push(w.clone());
+    }
+    if is_bash_builtin(&cmd) && !(branch && execable_builtin(&literal_words(&argv)?)) {
+        return None;
+    }
     let mut stdin = None;
     let mut stdout = None;
     let mut stderr = None;
@@ -505,7 +532,7 @@ mod tests {
             redirects: vec![here(IrExpr::Int(7))],
         }])
         .expect("a herestring into a literal argv is a spec");
-        assert_eq!(got.argv, ["tr", "a-z", "A-Z"]);
+        assert_eq!(got.literal().expect("literal"), ["tr", "a-z", "A-Z"]);
         assert_eq!(got.stdin, Some(StdinPayload::HereString(IrExpr::Int(7))));
         assert!(got.stdout.is_none());
     }
@@ -551,7 +578,7 @@ mod tests {
             }],
         }])
         .expect("one static command with a file stdin is a spec");
-        assert_eq!(got.argv, ["wc", "-c"]);
+        assert_eq!(got.literal().expect("literal"), ["wc", "-c"]);
         assert_eq!(got.stdin, Some(StdinPayload::File(dyn_path.clone())));
         // A dialect that omits `fd` on an input redirect is still fd 0.
         let got = run_spec(&[IrStmt::Redirect {
@@ -653,7 +680,7 @@ mod tests {
         // `$(pwd)` is one command with no words: a program, not shell text.
         let cmd = |words: &[&str]| vec![IrStmt::Expr(call(words))];
         let spec = run_spec_capture(&cmd(&["pwd"])).expect("pwd");
-        assert_eq!(spec.argv, vec!["pwd".to_string()]);
+        assert_eq!(spec.literal().expect("literal"), vec!["pwd".to_string()]);
         assert!(spec.is_capture());
         // the option forms change the answer and stay refused, and a builtin
         // with no program is still not exec'd
@@ -670,7 +697,10 @@ mod tests {
         // thing for a literal argv, so a `||` fallback may exec them …
         let argv = |words: &[&str]| vec![IrStmt::Expr(call(words))];
         assert_eq!(
-            run_spec_branch(&argv(&["echo", "(empty)"]), &[]).expect("echo").argv,
+            run_spec_branch(&argv(&["echo", "(empty)"]), &[])
+                .expect("echo")
+                .literal()
+                .expect("literal"),
             ["echo", "(empty)"]
         );
         assert!(run_spec_branch(&argv(&["true"]), &[]).is_some());
@@ -769,36 +799,58 @@ mod tests {
     }
 
     #[test]
-    fn a_glob_or_tilde_word_is_refused() {
-        // The shell still rewrites these words; a literal argv would hand
-        // `subprocess` the marker / the tilde itself.
+    fn a_glob_word_is_a_splice_and_a_tilde_word_keeps_the_shell() {
+        // A glob word is spliced by the renderer (`*__sh_glob(…)`), which is
+        // the spelling a plain capture already uses; a `~` word is tilde
+        // expansion, which nothing here performs, so that run keeps the shell.
         let glob = format!("{}*.txt", "\u{1}SH2GLOB\u{1}");
-        assert!(literal_argv(&[
-            s("ls"),
-            IrExpr::Array(vec![IrExpr::Str(glob, StrStyle::SingleQuoted)]),
-        ])
-        .is_none());
-        assert!(literal_argv(&[
-            s("ls"),
-            IrExpr::Array(vec![s("~/.profile")]),
-        ])
+        let got = run_spec(&[IrStmt::Expr(IrExpr::Call {
+            func: "exec".to_string(),
+            args: vec![
+                s("ls"),
+                IrExpr::Array(vec![IrExpr::Str(glob, StrStyle::SingleQuoted)]),
+            ],
+        })])
+        .expect("a glob word is a run");
+        assert!(got.literal().is_none(), "a splice is not literal text");
+        assert!(run_spec(&[IrStmt::Expr(IrExpr::Call {
+            func: "exec".to_string(),
+            args: vec![s("ls"), IrExpr::Array(vec![s("~/.profile")])],
+        })])
         .is_none());
     }
 
     #[test]
-    fn a_dynamic_argv_word_is_refused() {
+    fn a_dynamic_argv_word_is_one_word() {
+        // `$(grep -q "$pat" f 2>/dev/null)`: the pattern is a VALUE, and the
+        // renderer spells it the same way `__sh_cap` does (`["grep", "-q", pat]`)
+        // — one word, not a splice.
         let dyn_word = IrExpr::Call {
             func: "param".to_string(),
             args: vec![s(""), s("x")],
         };
         let inner = vec![IrStmt::Expr(IrExpr::Call {
             func: "builtin".to_string(),
-            args: vec![s("grep"), IrExpr::Array(vec![s("-q"), dyn_word])],
+            args: vec![s("grep"), IrExpr::Array(vec![s("-q"), dyn_word.clone()])],
         })];
-        assert!(run_spec(&[IrStmt::Redirect {
+        let got = run_spec(&[IrStmt::Redirect {
             inner,
             redirects: vec![here(s("a"))],
         }])
+        .expect("a dynamic word is still one run");
+        assert_eq!(got.head(), Some("grep"));
+        assert_eq!(got.argv.len(), 3);
+        assert_eq!(got.argv[2], dyn_word);
+        assert!(got.literal().is_none(), "a value is not literal text");
+        // … while a BUILTIN head needs literal words: bash's `echo` and a
+        // system echo differ for options, so a value could be `-n`.
+        assert!(run_spec_branch(
+            &[IrStmt::Expr(IrExpr::Call {
+                func: "builtin".to_string(),
+                args: vec![s("echo"), IrExpr::Array(vec![dyn_word])],
+            })],
+            &[]
+        )
         .is_none());
     }
 
@@ -863,7 +915,7 @@ mod tests {
             redirects: vec![here(s("test"))],
         }])
         .expect("a one-command group is unwrapped");
-        assert_eq!(got.argv, ["grep", "-c", ".*"]);
+        assert_eq!(got.literal().expect("literal"), ["grep", "-c", ".*"]);
     }
 
     #[test]
@@ -878,7 +930,7 @@ mod tests {
             }])],
         })];
         let got = run_spec(&inner).expect("one command in a group with its stdin");
-        assert_eq!(got.argv, ["tr", "a-z", "A-Z"]);
+        assert_eq!(got.literal().expect("literal"), ["tr", "a-z", "A-Z"]);
         assert_eq!(got.stdin, Some(StdinPayload::HereString(s("abc"))));
     }
 
@@ -983,7 +1035,7 @@ mod tests {
             redirects: vec![heredoc("${HOST}\n", true), out("/dev/null", "w")],
         }])
         .expect("heredoc into a literal argv");
-        assert_eq!(got.argv, ["cat"]);
+        assert_eq!(got.literal().expect("literal"), ["cat"]);
         assert!(matches!(&got.stdin, Some(StdinPayload::Heredoc(IrExpr::Interpolate(_)))));
         assert_eq!(got.stdout.as_ref().map(|t| &t.path), Some(&s("/dev/null")));
     }
@@ -991,7 +1043,7 @@ mod tests {
     #[test]
     fn a_bare_literal_command_is_a_run_without_stdin() {
         let got = run_spec(&[IrStmt::Expr(call(&["cat"]))]).expect("plain run");
-        assert_eq!(got.argv, ["cat"]);
+        assert_eq!(got.literal().expect("literal"), ["cat"]);
         assert!(got.stdin.is_none() && got.stdout.is_none());
     }
 }

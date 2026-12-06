@@ -689,14 +689,18 @@ fn a_capture_or_fallback_may_read_an_input_file() {
 /// in bash and the verdict only accepts literals, so the chain keeps the
 /// shell-text path instead of guessing.
 #[test]
-fn a_capture_or_chain_with_a_dynamic_word_keeps_the_shell() {
+fn a_capture_or_chain_with_a_value_word_runs_natively() {
+    // This shape used to keep the shell text: `run_spec` demanded literal
+    // words, so a value word (`"$f"`) with a `2>/dev/null` fell back to a
+    // `bash -c`. It is the same ONE word a plain capture already spells
+    // (`__sh_cap(["cat", f])`), so it runs natively too.
     let py = render_and_compare(
         "cap_or_dyn",
         "f=missing.txt\nv=$(cat \"$f\" 2>/dev/null || echo x)\necho \"[$v]\"\n",
     );
     assert!(
-        py.contains("__sh_bash("),
-        "a dynamic word keeps the shell path:\n{py}"
+        py.contains("__sh_cap_fd([\"cat\", f]") && !py.contains("__sh_bash("),
+        "a value word runs natively inside the `||` chain:\n{py}"
     );
 }
 
@@ -878,5 +882,45 @@ fn a_redirected_test_keeps_the_shell() {
     assert!(
         py.contains("__sh_cap([\"bash\", \"-c\""),
         "the redirected test keeps the shell text:\n{py}"
+    );
+}
+
+/// A VALUE word (`"$f"`) in a run with a redirect is the same one-word
+/// spelling a plain capture already uses — `__sh_cap_fd(["cat", f], …)` — so
+/// `2>` and `||` no longer have to be spelled as shell text to carry it.
+/// bash's stderr redirect happens before exec, so the miss is silent; the
+/// fallback branch runs only on the failure status.
+#[test]
+fn a_value_word_runs_with_its_stderr_redirect() {
+    let py = render_and_compare(
+        "value_word_redirect",
+        "f=/nonexistent-file\n\
+         x=$(cat \"$f\" 2>/dev/null)\n\
+         echo \"x=[$x]\"\n\
+         y=$(cat \"$f\" 2>/dev/null || echo fallback)\n\
+         echo \"y=[$y]\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap_fd([\"cat\", f]") && py.contains("__sh_cap([\"echo\", \"fallback\"])"),
+        "a value word rides the capture helpers:\\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for a value word with a redirect:\\n{py}"
+    );
+}
+
+/// A tilde word is expanded by the FRONTEND (`~` -> the `HOME` read), so a
+/// tilde path with a stderr redirect is a native run too — and it must stay
+/// that way: a literal `~` handed to `subprocess` would be a missing file.
+#[test]
+fn a_tilde_word_is_expanded_before_the_run() {
+    let py = render_and_compare(
+        "value_word_tilde",
+        "x=$(cat ~/.nonexistent-sh2-profile 2>/dev/null || echo none)\necho \"[$x]\"\n",
+    );
+    assert!(
+        py.contains("os.environ.get(\"HOME\"") && !py.contains("__sh_bash("),
+        "the tilde is a HOME read, not shell text:\n{py}"
     );
 }

@@ -7403,7 +7403,7 @@ impl Render {
             if spec.stdin.is_some() {
                 return None;
             }
-            let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
+            let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
             let err = self.expr(path);
             let env = self.bash_env();
             self.need_cap_fd = true;
@@ -7414,7 +7414,7 @@ impl Render {
             ));
         }
         let err = if spec.stderr.is_some() { ", __err=True" } else { "" };
-        let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
+        let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
         let argv = argv.join(", ");
         let expr = match spec.stdin {
             // `$(wc -c < "$file")` — the file is the child's fd 0, spelled
@@ -7467,7 +7467,7 @@ impl Render {
     /// stdout target, a merge beside an input file) has no capture helper and
     /// keeps the shell text.
     fn capture_run_expr(&mut self, spec: &crate::shir_passes::run_spec::RunSpec) -> Option<String> {
-        let argv: Vec<String> = spec.argv.iter().map(|w| Self::py_str(w)).collect();
+        let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
         let argv = argv.join(", ");
         let env = self.cap_env();
         self.need_subprocess = true;
@@ -7510,7 +7510,11 @@ impl Render {
             return None;
         }
         for spec in [&first, &fallback] {
-            if spec.argv.iter().any(|w| w.is_empty()) {
+            if spec
+                .argv
+                .iter()
+                .any(|w| matches!(w, crate::ir::IrExpr::Str(s, _) if s.is_empty()))
+            {
                 return None;
             }
         }
@@ -12860,7 +12864,7 @@ impl Render {
                             {
                                 let text = self.expr(payload);
                                 let argv: Vec<String> =
-                                    spec.argv.iter().map(|w| Self::py_str(w)).collect();
+                                    spec.argv.iter().map(|w| self.expr(w)).collect();
                                 let call = self.here_call(
                                     &argv,
                                     &text,
@@ -13011,7 +13015,7 @@ impl Render {
                         {
                             let data = self.expr(payload);
                             let argv: Vec<String> =
-                                spec.argv.iter().map(|w| Self::py_str(w)).collect();
+                                spec.argv.iter().map(|w| self.expr(w)).collect();
                             let call = self.here_call(
                                 &argv,
                                 &data,
