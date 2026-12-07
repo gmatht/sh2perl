@@ -4462,14 +4462,42 @@ impl Render {
                         // left the old value visible to `${v:-d}` / `$v`
                         // (064_20's inner subshell printed DEBUG=1 after
                         // `unset DEBUG`).
+                        //
+                        // `unset -n NAME` drops the NAME REFERENCE instead:
+                        // bash unsets the variable the nameref points AT
+                        // (`typeset -n ref=original; unset -n ref` unsets
+                        // `original`), and the alias dies with it. The option
+                        // words are skipped rather than taken as the operand
+                        // (the first item used to be `-n`, which unsets a
+                        // variable literally named `-n`).
                         if let Some(IrExpr::Array(items)) = args.get(1) {
-                            if let Some(IrExpr::Str(v, _)) = items.first() {
+                            let mut nameref = false;
+                            let mut operand: Option<&IrExpr> = None;
+                            for it in items {
+                                match it {
+                                    IrExpr::Str(f, _) if f.starts_with('-') => {
+                                        if f == "-n" {
+                                            nameref = true;
+                                        }
+                                    }
+                                    other => {
+                                        operand = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(IrExpr::Str(v, _)) = operand {
+                                let target = if nameref {
+                                    self.namerefs.remove(v).unwrap_or_else(|| v.clone())
+                                } else {
+                                    v.clone()
+                                };
                                 self.sh2_calls.insert("setVar".into());
                                 self.need_unset = true;
                                 return format!(
                                     "__sh_unset({}, {})",
-                                    Self::py_str(v),
-                                    Self::py_str(&Self::py_mangle(v))
+                                    Self::py_str(&target),
+                                    Self::py_str(&Self::py_mangle(&target))
                                 );
                             }
                         }
@@ -12800,10 +12828,24 @@ impl Render {
                                 || (x.fd.unwrap_or(1) == 1
                                     && (x.mode == "w" || x.mode == "a"))
                         });
+                        // A literal head must not be a bash builtin
+                        // (`readarray <<EOF` is a builtin reading stdin, not
+                        // a program). A head that is a VALUE
+                        // (`"$prog" -E - <<'EOF'`) is a program name like any
+                        // other: `build_argv` already passes one through, the
+                        // same way `__sh_exec([_sh_args])` runs `"$@"`. It
+                        // used to fall to `bash -c` only because the word was
+                        // not a `Str`.
                         let argv = match inner.as_slice() {
                             [IrStmt::Expr(IrExpr::Call { func, args })]
                                 if matches!(func.as_str(), "exec" | "builtin")
-                                    && matches!(args.first(), Some(IrExpr::Str(..))) =>
+                                    && match args.first() {
+                                        Some(IrExpr::Str(h, _)) => {
+                                            !crate::transforms::type_query::is_bash_builtin(h)
+                                        }
+                                        Some(_) => true,
+                                        None => false,
+                                    } =>
                             {
                                 Some(self.build_argv(args))
                             }
@@ -13158,6 +13200,59 @@ impl Render {
                                 ));
                                 for h in &opened {
                                     self.emit(&format!("{h}.close()"));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                // `echo … 2>err`: the echoed line is an `Output` statement
+                // (the echo fold already ran), beside a stderr FILE the line
+                // itself never writes. bash opens — and so truncates — the
+                // file before the builtin runs, so creating it and keeping
+                // the statement is the whole redirect: no shell, no process.
+                if let [IrStmt::Output { .. }] = inner.as_slice() {
+                    if redirects.len() == 1 {
+                        let r = &redirects[0];
+                        if r.fd == Some(2)
+                            && r.mode == "w"
+                            && !matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&'))
+                        {
+                            let p = self.expr(&r.target);
+                            self.emit(&format!("open({p}, \"w\").close()"));
+                            for s in inner {
+                                self.stmt(&s);
+                            }
+                            return;
+                        }
+                    }
+                }
+                // `wait "$pid" 2>/dev/null` / `unset -n ref 2>/dev/null`: a
+                // bash BUILTIN whose only redirect DISCARDS stderr. Both
+                // native arms are silent on fd 2 (wait replays its children's
+                // stdout; unset writes nothing), so the discard is exactly
+                // nothing to do — and the builtin stays out of a shell.
+                if redirects.len() == 1 {
+                    let r = &redirects[0];
+                    let discards = r.fd == Some(2)
+                        && r.mode == "w"
+                        && matches!(&r.target, IrExpr::Str(t, _) if t == "/dev/null");
+                    if discards {
+                        if let [IrStmt::Expr(IrExpr::Call { func, args })] = inner.as_slice() {
+                            // the head may reach this shape as `builtin` or as
+                            // `exec` (a pass normalises one into the other);
+                            // both dispatch on the same name below.
+                            let head = match args.first() {
+                                Some(IrExpr::Str(h, _))
+                                    if func == "builtin" || func == "exec" =>
+                                {
+                                    Some(h.as_str())
+                                }
+                                _ => None,
+                            };
+                            if matches!(head, Some("wait") | Some("unset")) {
+                                for s in inner {
+                                    self.stmt(s);
                                 }
                                 return;
                             }
@@ -16454,3 +16549,5 @@ mod tests {
 mod w6_tests;
 #[cfg(test)]
 mod w7_tests;
+#[cfg(test)]
+mod word_split_tests;

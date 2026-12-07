@@ -345,10 +345,14 @@ pub fn execable_echo_argv(args: &[IrExpr]) -> Option<Vec<String>> {
     execable_builtin(&argv).then_some(argv)
 }
 
+/// `execable`: accept a builtin head whose PROGRAM prints the same bytes for
+/// this literal argv ([`execable_builtin`]) — a capture, a side of a `||`
+/// (`/bin/true` and friends), or a statement whose redirect the native fold
+/// cannot carry.
 fn run_spec_parts_impl(
     inner: &[IrStmt],
     redirects: &[IrRedirect],
-    branch: bool,
+    execable: bool,
 ) -> Option<RunSpec> {
     // A redirect NESTED inside the shape (`( cmd <<< v )` arrives as
     // subshell(Arrow[Redirect{cmd}]), whose redirect belongs to the same
@@ -360,7 +364,7 @@ fn run_spec_parts_impl(
     {
         let mut all: Vec<IrRedirect> = redirects.to_vec();
         all.extend(more.iter().cloned());
-        return run_spec_parts_impl(nested, &all, branch);
+        return run_spec_parts_impl(nested, &all, execable);
     }
     // `( cmd ) <<< x`: a group/subshell around ONE simple command adds no
     // semantics to a run with no side effects of its own (bash forks, but a
@@ -369,7 +373,7 @@ fn run_spec_parts_impl(
     if let [IrStmt::Expr(IrExpr::Call { func, args })] = inner {
         if func == "subshell" || func == "group" {
             if let Some(IrExpr::Arrow(body)) = args.first() {
-                return run_spec_parts_impl(body, redirects, branch);
+                return run_spec_parts_impl(body, redirects, execable);
             }
             return None;
         }
@@ -402,7 +406,7 @@ fn run_spec_parts_impl(
         }
         argv.push(w.clone());
     }
-    if is_bash_builtin(&cmd) && !(branch && execable_builtin(&literal_words(&argv)?)) {
+    if is_bash_builtin(&cmd) && !(execable && execable_builtin(&literal_words(&argv)?)) {
         return None;
     }
     let mut stdin = None;
