@@ -6750,6 +6750,241 @@ fn fold_argv_readers_into_main(text: String) -> String {
     folded.unwrap_or(text)
 }
 
+/// A one-line helper called exactly once is not an abstraction. v224 established
+/// that for `__sh_sink` ("the write is the whole body, so it inlines at its
+/// call"), but the property that matters is the call COUNT, not the write: 132
+/// one-line `fn __sh_*` helpers in this corpus have exactly one call site
+/// (`__sh_wq` 26, `__sh_puts` 24, `__sh_run` 24, `__sh_ret_rc` 18, …), and each
+/// is a `fn` header, a body line and a brace around text its call site could
+/// carry.
+///
+/// Three guards, each one measured against the corpus:
+///
+/// * **A parameter the body names twice keeps its helper.** Substituting an
+///   argument used twice duplicates it — a behaviour change for anything with a
+///   side effect, a move error for a `String`. `__sh_div` / `__sh_mod`
+///   (`b == 0`, `a / b`) are exactly that shape; their 9 carriers stay.
+/// * **The census's long-line budget decides.** `longLine` is 437 of the 438 rows
+///   allowed and `longLineBytes` 159,594 of 160,404 B, so a call this fold would
+///   push past 200 bytes keeps its helper: the dense renders call
+///   `__sh_wq(&__sh_cat(&[vec![…]]).iter()…)`, one long line already, and
+///   inlining there would buy a row with another.
+/// * **A statement body only inlines where the call IS the statement.** A body
+///   ending in `;` (or opening with `if`/`for`/`while`/`loop`/`let`) is a
+///   statement; everything else is an expression and is parenthesised on the way
+///   in, so `let _ = __sh_ret_rc(&v);` becomes `let _ = (match …);`.
+///
+/// A parameter is parenthesised only where it sits in a postfix position
+/// (`p.` / `p[`), because anywhere else the call's own brackets already delimit
+/// the argument: `__sh_spawn(cmd)` takes a compound expression as it stands.
+fn inline_single_call_helpers(text: String) -> String {
+    let mut current = text;
+    // to a fixpoint: inlining `__sh_puts` can leave `__sh_sink` with one caller
+    while let Some(next) = inline_one_single_call_helper(&current) {
+        current = next;
+    }
+    current
+}
+
+/// Occurrences of a call `name(` — the definition's signature counts too, which
+/// is what the fold wants: one definition plus one call site is two.
+fn call_hits(hay: &str, name: &str) -> usize {
+    let needle = format!("{name}(");
+    let b = hay.as_bytes();
+    let (mut n, mut from) = (0usize, 0usize);
+    while let Some(at) = hay[from..].find(&needle) {
+        let start = from + at;
+        let before = start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+        if before {
+            n += 1;
+        }
+        from = start + needle.len();
+    }
+    n
+}
+
+/// Occurrences of `needle` that are not part of a longer identifier.
+fn ident_hits(hay: &str, needle: &str) -> usize {
+    let b = hay.as_bytes();
+    let (mut n, mut from) = (0usize, 0usize);
+    while let Some(at) = hay[from..].find(needle) {
+        let start = from + at;
+        let end = start + needle.len();
+        let before = start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+        let after = end >= b.len() || !(b[end].is_ascii_alphanumeric() || b[end] == b'_');
+        if before && after {
+            n += 1;
+        }
+        from = end;
+    }
+    n
+}
+
+/// `param` replaced by `arg`, parenthesised only where it is dereferenced.
+fn substitute_param(hay: &str, param: &str, arg: &str) -> String {
+    let b = hay.as_bytes();
+    let mut out = String::with_capacity(hay.len());
+    let (mut last, mut from) = (0usize, 0usize);
+    while let Some(at) = hay[from..].find(param) {
+        let start = from + at;
+        let end = start + param.len();
+        let before = start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+        let after = end >= b.len() || !(b[end].is_ascii_alphanumeric() || b[end] == b'_');
+        if before && after {
+            out.push_str(&hay[last..start]);
+            if matches!(b.get(end).copied(), Some(b'.' | b'[')) {
+                out.push('(');
+                out.push_str(arg);
+                out.push(')');
+            } else {
+                out.push_str(arg);
+            }
+            last = end;
+        }
+        from = end;
+    }
+    out.push_str(&hay[last..]);
+    out
+}
+
+/// One fold, or `None` when no helper qualifies; the caller loops so a chain can
+/// walk all the way into `main`.
+fn inline_one_single_call_helper(text: &str) -> Option<String> {
+    const MAIN: &str = "fn main() -> std::process::ExitCode {";
+    let lines: Vec<&str> = text.lines().collect();
+    let main_at = lines.iter().position(|l| *l == MAIN)?;
+    for i in 0..main_at {
+        let sig = lines[i];
+        if !sig.starts_with("fn __sh_") || !sig.ends_with('{') {
+            continue;
+        }
+        // the body is exactly one line, closed by a brace at column 0
+        if i + 2 >= lines.len() || lines[i + 2] != "}" || lines[i + 1].trim().is_empty() {
+            continue;
+        }
+        let name = match sig[3..].split('(').next() {
+            Some(n) if !n.is_empty() && n.starts_with("__sh_") => n,
+            _ => continue,
+        };
+        // only the file's FIRST helper moves the root row (the bytes before
+        // the first `fn `). The definition and the blank line under it go
+        // together, so root holds — unless this is also the render's last
+        // helper and something else (the `#[allow(non_upper_case_globals)]`
+        // above `fn main`) would become the new root tail: root_bytes would
+        // grow 33 B while the helper row fell 101. Leave that one alone.
+        if lines.iter().position(|l| l.starts_with("fn ")) == Some(i) {
+            match lines.iter().skip(i + 3).position(|l| l.starts_with("fn ")) {
+                Some(k) if k <= 1 => {}
+                _ => continue,
+            }
+        }
+        let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) else {
+            continue;
+        };
+        if open >= close {
+            continue;
+        }
+        let inner = &sig[open + 1..close];
+        let params: Vec<&str> = if inner.trim().is_empty() {
+            Vec::new()
+        } else {
+            split_top_level_args(inner)
+                .into_iter()
+                .map(|p| p.split(':').next().unwrap_or(p).trim())
+                .collect()
+        };
+        let body = lines[i + 1].trim();
+        // a parameter used twice (or not at all) is not a substitution
+        if params.iter().any(|p| p.is_empty() || ident_hits(body, p) != 1) {
+            continue;
+        }
+        // the signature is one `name(`, so exactly one call site leaves two
+        if call_hits(text, name) != 2 {
+            continue;
+        }
+        let mut seen = 0;
+        let mut found = None;
+        'scan: for (j, l) in lines.iter().enumerate() {
+            let mut from = 0;
+            while let Some((at, end)) = capture_call_span(l, name, from) {
+                seen += 1;
+                if seen == 2 {
+                    found = Some((j, at, end));
+                    break 'scan;
+                }
+                from = end + 1;
+            }
+        }
+        let Some((call_line, at, close_at)) = found else {
+            continue;
+        };
+        // a call inside the definition it belongs to is not one site
+        if (i..=i + 2).contains(&call_line) {
+            continue;
+        }
+        let arg_inner = &lines[call_line][at + name.len() + 1..close_at];
+        let args: Vec<&str> = if arg_inner.trim().is_empty() {
+            Vec::new()
+        } else {
+            split_top_level_args(arg_inner)
+        };
+        if args.len() != params.len() {
+            continue;
+        }
+        let mut inline = body.to_string();
+        for (p, a) in params.iter().zip(&args) {
+            let a = a.trim();
+            if a.is_empty() {
+                inline.clear();
+                break;
+            }
+            inline = substitute_param(&inline, p, a);
+        }
+        if inline.is_empty() {
+            continue;
+        }
+        let statement = body.ends_with(';')
+            || ["if ", "for ", "while ", "loop ", "let "]
+                .iter()
+                .any(|k| body.starts_with(k));
+        let before = &lines[call_line][..at];
+        let after = &lines[call_line][close_at + 1..];
+        let (replacement, tail) = if statement {
+            if !before.trim().is_empty() || !(after.trim() == ";" || after.trim().is_empty()) {
+                continue;
+            }
+            // a body that carries its own `;` takes the call's with it
+            let tail = if inline.ends_with(';') { "" } else { after };
+            (inline.clone(), tail)
+        } else {
+            (format!("({inline})"), after)
+        };
+        let new_line = format!("{before}{replacement}{tail}");
+        // the census: no line may cross 200 bytes, and one already over it may
+        // not grow (`longLineBytes` has 810 B in hand for the whole corpus)
+        if new_line.len() > 200 && new_line.len() > lines[call_line].len() {
+            continue;
+        }
+        let mut out = String::with_capacity(text.len());
+        for (j, l) in lines.iter().enumerate() {
+            if (i..=i + 2).contains(&j) || (j == i + 3 && l.is_empty()) {
+                continue;
+            }
+            if j == call_line {
+                out.push_str(&new_line);
+            } else {
+                out.push_str(l);
+            }
+            out.push('\n');
+        }
+        if !text.ends_with('\n') {
+            out.pop();
+        }
+        return Some(out);
+    }
+    None
+}
+
 /// Drop the module-level runtime statics a program never uses. The 14
 /// `__SH_*` statics are emitted unconditionally (some helper, function
 /// body or statement may need any of them), but for a program that
@@ -7851,6 +8086,9 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // the pass). Runs before the cell fold below, which can then reach a render
     // the argv reader was keeping from it.
     let text = fold_argv_readers_into_main(text);
+    // …and a one-line helper with a single call site is that call's own text —
+    // v224's rule for the sink, without the "is a write" part (see the pass).
+    let text = inline_single_call_helpers(text);
     // A render with no helper function can only reach its cells through `main`,
     // so each one is a `let` there rather than a root `static`.
     let text = fold_body_only_cells_into_main(text);
@@ -31713,8 +31951,10 @@ echo \"n=$# 1=[$1]\"\n";
         // single string, `__sh_print_words` for the word list) it must
         // stay sink-aware — and never degrade to a bare `print!`, which
         // would leak the captured echo to the terminal.
+        // v230 inlines a one-line helper at its single call, so a lone
+        // constant echo may reach the sink directly.
         assert!(
-            out.contains("__sh_puts") || out.contains("__sh_print_words"),
+            out.contains("__sh_puts") || out.contains("__sh_print_words") || out.contains("__sh_sink("),
             "captured echo lost its sink check:\n{out}"
         );
         assert!(
@@ -32532,6 +32772,60 @@ fn main() {
     }
 
     #[test]
+    fn a_one_line_helper_called_once_inlines_at_its_call() {
+        // a second helper keeps `__sh_puts` from being the render's last one
+        let src = "fn __sh_puts(s: &str) {\n    __sh_sink(s.as_bytes());\n}\n\nfn __sh_big(x: i64) -> i64 {\n    x * 4096\n}\n\nfn main() -> std::process::ExitCode {\n    __sh_puts(\"hi\");\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = inline_single_call_helpers(src.to_string());
+        assert!(!out.contains("fn __sh_puts"), "definition kept:\n{out}");
+        assert!(out.contains("    __sh_sink((\"hi\").as_bytes());\n"), "{out}");
+        // the call's own `;` goes with the body's
+        assert!(!out.contains(";;"), "{out}");
+    }
+
+    #[test]
+    fn a_helper_called_twice_keeps_its_definition() {
+        let src = "fn __sh_run(cmd: &str) -> i32 {\n    __sh_spawn(cmd, None)\n}\n\nfn __sh_big(x: i64) -> i64 {\n    x * 4096\n}\n\nfn main() -> std::process::ExitCode {\n    __sh_run(\"a\");\n    __sh_run(\"b\");\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(inline_single_call_helpers(src.to_string()), src);
+    }
+
+    #[test]
+    fn the_renders_last_helper_stays() {
+        // removing it would only hand the `#[allow]` above `fn main` to the
+        // root row, so the scaffold split is left where it is
+        let src = "fn __sh_puts(s: &str) {\n    __sh_sink(s.as_bytes());\n}\n\n#[allow(non_upper_case_globals)]\nfn main() -> std::process::ExitCode {\n    __sh_puts(\"hi\");\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(inline_single_call_helpers(src.to_string()), src);
+    }
+
+    #[test]
+    fn a_parameter_the_body_names_twice_keeps_its_helper() {
+        // substituting `b` twice would duplicate the argument
+        let src = "fn __sh_div(a: i64, b: i64) -> i64 {\n    if b == 0 { __SH_ARITH_ERR.store(true, Ordering::Relaxed); 0 } else { a / b }\n}\n\nfn __sh_big(x: i64) -> i64 {\n    x * 4096\n}\n\nfn main() -> std::process::ExitCode {\n    let x = __sh_div(6, 3);\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(inline_single_call_helpers(src.to_string()), src);
+    }
+
+    #[test]
+    fn an_inline_the_census_would_push_past_200_bytes_is_left_alone() {
+        let pad = "a".repeat(171);
+        let src = format!(
+            "fn __sh_run(cmd: &str) -> i32 {{\n    __sh_spawn(cmd, None)\n}}\n\nfn __sh_big(x: i64) -> i64 {{\n    x * 4096\n}}\n\nfn main() -> std::process::ExitCode {{\n    let x = __sh_run(\"{pad}\");\n    std::process::ExitCode::SUCCESS\n}}\n"
+        );
+        assert!(src.lines().any(|l| l.len() > 190 && l.len() <= 200), "fixture is not near the row");
+        assert_eq!(inline_single_call_helpers(src.to_string()), src);
+    }
+
+    #[test]
+    fn an_expression_body_inlines_parenthesised() {
+        let src = "fn __sh_ret_rc(v: &str) -> i32 {\n    match v.trim().parse::<i64>() { Ok(n) => (n & 0xff) as i32, Err(_) => 255 }\n}\n\nfn __sh_big(x: i64) -> i64 {\n    x * 4096\n}\n\nfn main() -> std::process::ExitCode {\n    let x = __sh_ret_rc(&__sh_value);\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = inline_single_call_helpers(src.to_string());
+        assert!(!out.contains("fn __sh_ret_rc"), "definition kept:\n{out}");
+        // the dereferenced parameter takes parens; the expression is wrapped
+        assert!(
+            out.contains("let x = (match (&__sh_value).trim().parse::<i64>() { Ok(n) => (n & 0xff) as i32, Err(_) => 255 });"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn a_cell_a_thread_could_see_keeps_its_static() {
         let src = "static __SH_RC: Cell<i32> = Cell::new(0);\n\nfn main() -> std::process::ExitCode {\n    let h = std::thread::spawn(move || __SH_RC.get());\n    let _ = h.join();\n    std::process::ExitCode::SUCCESS\n}\n";
         assert_eq!(fold_body_only_cells_into_main(src.to_string()), src);
@@ -32601,7 +32895,7 @@ fn main() {
             "the forwarding helper kept its `input` parameter:\n{out}"
         );
         assert!(
-            out.contains("__sh_spawn_argv(argv)\n") || out.contains("__sh_spawn_argv(argv);"),
+            out.contains("    __sh_exec_child(c)\n"),
             "the forwarding call kept its `None` argument:\n{out}"
         );
         assert!(!out.contains("input"), "`input` still named:\n{out}");
@@ -36855,7 +37149,7 @@ rm -rf \"$d\"\n";
             "the argv glob word did not go through __sh_glob:\n{out}"
         );
         assert!(
-            out.contains("__sh_run_argv(") && out.contains("print!(\"end\\n\")"),
+            out.contains("__sh_spawn_argv(") && out.contains("print!(\"end\\n\")"),
             "the `ls` command or the `echo` after it was dropped:\n{out}"
         );
         let (rs_out, rs_rc) = compile_and_run("argv_glob", &out);
@@ -36887,7 +37181,7 @@ cd /\n\
 rm -rf \"$d\"\n";
         let out = render_rs(src);
         assert!(
-            out.contains("__sh_run_argv(&[\"ls\", \"a.txt\"])"),
+            out.contains("__sh_spawn_argv(&[\"ls\", \"a.txt\"])"),
             "the bare command was collapsed away:\n{out}"
         );
         assert!(
@@ -36985,9 +37279,11 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
     fn puts_helper_routes_a_constant_echo_into_the_active_capture() {
         let src = "g=hi\nx=$(echo \"$g\"; echo second)\necho \"$x\"\n";
         let out = render_rs(src);
+        // one call site, one-line body, so the helper is inlined — the echo's
+        // bytes still take the sink (and with it the capture arm).
         assert!(
-            out.contains("fn __sh_puts(") && out.contains("__sh_puts(\"second\\n\")"),
-            "the constant echo did not route through __sh_puts:\n{out}"
+            out.contains("__sh_sink((\"second\\n\").as_bytes())"),
+            "the constant echo did not route through the sink:\n{out}"
         );
         let (rs_out, rs_rc) = compile_and_run("puts_capture", &out);
         let (sh_out, sh_rc) = run_bash(src);
