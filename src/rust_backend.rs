@@ -24739,6 +24739,53 @@ impl<'a, 'r> TestParser<'a, 'r> {
             return None;
         };
         let t = text.trim();
+        // A wholly `$'...'` operand is ANSI-C quoting: fully literal (no
+        // expansion), so it is a constant — unescape it and return the
+        // text. `[[ $x == *$'\x00'* ]]` is then the pattern `*...NUL*...`,
+        // which the engine's NUL truncation folds to `*` (v231). The
+        // unescaped text may hold a NUL/control char; callers treat it as
+        // the pattern text only, never re-quote it.
+        if let Some(rest) = t.strip_prefix("$'") {
+            if let Some(end) = rest.rfind('\'') {
+                return Some(unescape_ansi_c(&rest[..end]));
+            }
+            return None;
+        }
+        // A word that mixes `$'...'` ANSI-C spans with literal characters
+        // (`*$'\x00'*`) is still a constant: the spans are fully literal and
+        // the other characters are literal text (no bare `$var`, no `$(`). Unescape
+        // each span and return the joined text; the NUL it may hold is the
+        // pattern text, which `FnmatchNeed::of_pattern` truncates at.
+        if let Some(dq) = t.find("$'") {
+            if t[dq..].contains("$'") {
+                // unescape every `$'...'` span; refuse a bare `$var` / `$(`
+                // outside them
+                let mut scan = t.as_bytes();
+                let mut i = 0;
+                let mut out = String::new();
+                while i < scan.len() {
+                    if scan[i] == b'$' && i + 1 < scan.len() && scan[i + 1] == b'\'' {
+                        let body_start = i + 2;
+                        let mut j = body_start;
+                        while j < scan.len() {
+                            if scan[j] == b'\\' { j += 2; continue; }
+                            if scan[j] == b'\'' { break; }
+                            j += 1;
+                        }
+                        if j >= scan.len() { return None; }
+                        let body = std::str::from_utf8(&scan[body_start..j]).unwrap_or("");
+                        out.push_str(&unescape_ansi_c(body));
+                        i = j + 1;
+                    } else if scan[i] == b'$' {
+                        return None; // a real variable: not a constant
+                    } else {
+                        out.push(scan[i] as char);
+                        i += 1;
+                    }
+                }
+                return Some(out);
+            }
+        }
         let quoted = (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
             || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2);
         let inner = if quoted { &t[1..t.len() - 1] } else { t };
@@ -24899,10 +24946,14 @@ impl<'a, 'r> TestParser<'a, 'r> {
                     } else {
                         rhs_lit.map(pattern_class).unwrap_or(PatternClass::Complex)
                     };
-                    // `nocasematch` folds case inside the engine at RUN time,
-                    // so only a static rhs under a plain match narrows the
-                    // emitted arms.
-                    let arms_pat = if self.render.nocasematch { None } else { rhs_lit };
+                    // A static rhs narrows the emitted arms in BOTH modes.
+                    // `nocasematch` folds case at run time by lowercasing
+                    // the pattern AND the subject, which changes neither the
+                    // glob metacharacter structure nor the arms the pattern
+                    // can reach — so the static text is recorded exactly as
+                    // a plain match would record it (v231). Only a pattern
+                    // the renderer cannot read stays opaque.
+                    let arms_pat = rhs_lit;
                     if let Some(p) = arms_pat {
                         self.render.record_fn_arms(p);
                     }
@@ -39396,5 +39447,22 @@ mod tok2_tests {
             FnmatchNeed::default()
         );
         assert!(fnmatch_body(FnmatchNeed::default()).len() < fnmatch_body(FnmatchNeed::ALL).len());
+    }
+
+    /// A `$'...'` operand is ANSI-C quoting and fully literal, so the NUL in
+    /// `*$'\x00'*` is the pattern's NUL and folds to `*`. This is the
+    /// `realpath-cmdsub` shape: `[[ $stdout == *$'\x00'* ]]`.
+    #[test]
+    fn ansi_c_nul_pattern_folds_to_a_bare_star() {
+        // The engine's own rule: NUL truncates the pattern.
+        let ansi = unescape_ansi_c("\\x00");
+        assert_eq!(ansi, "\u{0}");
+        let folded = format!("*{}*", ansi);
+        assert_eq!(FnmatchNeed::of_pattern(&folded), FnmatchNeed::default());
+        // And a nocasematch literal `foo` is still a literal (no arms):
+        // the case fold does not change the glob structure.
+        assert_eq!(FnmatchNeed::of_pattern("foo"), FnmatchNeed::default());
+        // But an extglob pattern under nocasematch still needs its arm.
+        assert!(FnmatchNeed::of_pattern("!(a)").extglob);
     }
 }
