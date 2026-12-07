@@ -6586,6 +6586,170 @@ fn seed_positional_argv(text: String) -> String {
     text.replacen(MAIN, &format!("{MAIN}{SEED}"), 1)
 }
 
+/// `__SH_ARGV` is a module-root `Mutex<Vec<String>>` because a helper may read
+/// it: `__sh_arg(i)` for `$1`, `__sh_argv()` for `$@`. The reader exists only
+/// because the renderer emits it before it knows who will call it. When nothing
+/// ever SWAPS argv after the seed (`set --` is the only writer) and the reader is
+/// called from `main` alone, none of that machinery outlives the first command:
+/// the cell, the seed's lock dance and the `fn` become one `let` binding beside
+/// the reads, and every call site stays exactly as it was written.
+///
+/// The binding reads `std::env::args()` itself rather than a snapshot, so the
+/// seed line goes with the cell and the render carries no positional copy at
+/// all. `$1` is `nth(1)` (argv[0] is the program), which is the same offset the
+/// reader's `.get(i)` used over the seeded vector.
+///
+/// The veto is a MENTION COUNT, not a list of write spellings. The cell is named
+/// exactly by its declaration, by the seed line and by one line in the reader;
+/// anything else — a `set --` swap, a `shift`'s `drain`, the save/restore wrapper
+/// the renderer puts around a function that reassigns argv — is a further
+/// mention and returns the render byte for byte. That is deliberately stricter
+/// than "the source has no `set --`": the same reassignment reaches the text in
+/// four spellings, and a count cannot miss one. The import the cell's type needed
+/// goes with it: the plain `use` line, or the member of a compacted group.
+fn fold_argv_readers_into_main(text: String) -> String {
+    const MAIN: &str = "fn main() -> std::process::ExitCode {";
+    const SEED: &str = "*__SH_ARGV.lock().unwrap() = std::env::args().skip(1).collect();";
+    const USE: &str = "use std::sync::Mutex;";
+    // (the reader's signature, the `main` binding that replaces it)
+    const READERS: &[(&str, &str)] = &[
+        (
+            "fn __sh_arg(i: usize) -> String {",
+            "    let __sh_arg = |i: usize| std::env::args().nth(i + 1).unwrap_or_default();",
+        ),
+        (
+            "fn __sh_argv() -> Vec<String> {",
+            "    let __sh_argv = || -> Vec<String> { std::env::args().skip(1).collect() };",
+        ),
+    ];
+    if !text.contains(SEED) {
+        return text;
+    }
+    let folded = (|| -> Option<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let main_at = lines.iter().position(|l| *l == MAIN)?;
+        let main_end = (main_at + 1..lines.len()).find(|i| lines[*i] == "}")?;
+        let decl_at = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("static __SH_ARGV:"))?;
+        // the seed is a statement of `main`; anywhere else is a shape this pass
+        // does not model
+        if decl_at >= main_at || !lines[main_at..=main_end].iter().any(|l| l.contains(SEED)) {
+            return None;
+        }
+        // the reader is a one-line body — a longer one is not a reader to fold
+        let mut readers: Vec<((usize, usize), &'static str)> = Vec::new();
+        for (sig, local) in READERS {
+            if let Some(at) = lines.iter().position(|l| *l == *sig) {
+                if lines.get(at + 2) != Some(&"}") {
+                    return None;
+                }
+                readers.push(((at, at + 2), *local));
+            }
+        }
+        if readers.is_empty() {
+            return None;
+        }
+        // every mention of the cell is in CODE, not inside a string literal
+        let mut code = text.as_bytes().to_vec();
+        for (i, lit) in string_literal_mask(text.as_bytes()).iter().enumerate() {
+            if *lit {
+                code[i] = b' ';
+            }
+        }
+        let mentions = |needle: &[u8]| code.windows(needle.len()).filter(|w| *w == needle).count();
+        // …and they are exactly the declaration, the seed and each reader body
+        if mentions(b"__SH_ARGV") != 2 + readers.len() {
+            return None;
+        }
+        // …and no reader is called from a helper, which a `main` binding could
+        // not reach (helpers are rendered before `main`)
+        for (i, l) in lines.iter().enumerate() {
+            let in_reader = readers.iter().any(|((a, b), _)| (*a..=*b).contains(&i));
+            let reads = l.contains("__sh_arg(") || l.contains("__sh_argv(");
+            if reads && !in_reader && !(main_at..=main_end).contains(&i) {
+                return None;
+            }
+        }
+        // the declarations go, with the blank line each one owns
+        let mut remove = vec![false; lines.len()];
+        remove[decl_at] = true;
+        if lines.get(decl_at + 1) == Some(&"") {
+            remove[decl_at + 1] = true;
+        }
+        for ((a, b), _) in &readers {
+            for i in *a..=*b {
+                remove[i] = true;
+            }
+            if lines.get(b + 1) == Some(&"") {
+                remove[b + 1] = true;
+            }
+        }
+        // the import the cell's type was the last user of: the plain line goes,
+        // and from a compacted group its member goes. A lone survivor is written
+        // compacted (`sync::{atomic::{…}}` is an `unused_braces` warning).
+        let mut rewrite: Option<(usize, String)> = None;
+        if mentions(b"Mutex") - 2 == 1 {
+            if let Some(use_at) = lines.iter().position(|l| l.trim() == USE) {
+                remove[use_at] = true;
+                if lines.get(use_at + 1) == Some(&"") {
+                    remove[use_at + 1] = true;
+                }
+            } else if let Some(i) = lines.iter().position(|l| {
+                let t = l.trim();
+                t.starts_with("use std::sync::{") && t.ends_with("};") && t.contains(", Mutex")
+            }) {
+                let t = lines[i].trim();
+                let inner = t["use std::sync::{".len()..t.len() - 2].replacen(", Mutex", "", 1);
+                let (mut depth, mut commas) = (0i32, 0usize);
+                for c in inner.chars() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        ',' if depth == 0 => commas += 1,
+                        _ => {}
+                    }
+                }
+                let s = if commas == 0 {
+                    format!("use std::sync::{};", inner.trim())
+                } else {
+                    format!("use std::sync::{{{}}};", inner)
+                };
+                rewrite = Some((i, s));
+            }
+        }
+        let mut out = String::with_capacity(text.len());
+        for (i, l) in lines.iter().enumerate() {
+            if remove[i] {
+                continue;
+            }
+            if let Some((at, s)) = &rewrite {
+                if i == *at {
+                    out.push_str(s);
+                    out.push('\n');
+                    continue;
+                }
+            }
+            if l.contains(SEED) {
+                // the seed was the first statement of `main`: the bindings take
+                // its place, ahead of every read
+                for (_, local) in &readers {
+                    out.push_str(local);
+                    out.push('\n');
+                }
+                continue;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+        if !text.ends_with('\n') {
+            out.pop();
+        }
+        Some(out)
+    })();
+    folded.unwrap_or(text)
+}
+
 /// Drop the module-level runtime statics a program never uses. The 14
 /// `__SH_*` statics are emitted unconditionally (some helper, function
 /// body or statement may need any of them), but for a program that
@@ -7682,6 +7846,11 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // A sink whose capture arm is dead is just its write, and one called once
     // need not be a helper at all — which can free the render's cells below.
     let text = fold_stdout_only_sink(text);
+    // …and a positional vector no `set --` ever swaps needs neither a cell nor
+    // a helper: `main` binds the reader and every call site is unchanged (see
+    // the pass). Runs before the cell fold below, which can then reach a render
+    // the argv reader was keeping from it.
+    let text = fold_argv_readers_into_main(text);
     // A render with no helper function can only reach its cells through `main`,
     // so each one is a `let` there rather than a root `static`.
     let text = fold_body_only_cells_into_main(text);
@@ -32318,6 +32487,48 @@ fn main() {
     fn a_render_with_helpers_keeps_its_cells() {
         let src = "static __SH_RC: Cell<i32> = Cell::new(0);\n\nfn __sh_rc() -> i32 { __SH_RC.get() }\n\nfn main() -> std::process::ExitCode {\n    __SH_RC.set(1);\n    std::process::ExitCode::SUCCESS\n}\n";
         assert_eq!(fold_body_only_cells_into_main(src.to_string()), src);
+    }
+
+    #[test]
+    fn a_positional_vector_no_swap_reaches_binds_its_reader_in_main() {
+        let src = "use std::sync::Mutex;\n\nstatic __SH_ARGV: Mutex<Vec<String>> = Mutex::new(Vec::new());\n\nfn __sh_argv() -> Vec<String> {\n    __SH_ARGV.lock().unwrap().clone()\n}\n\nfn main() -> std::process::ExitCode {\n    *__SH_ARGV.lock().unwrap() = std::env::args().skip(1).collect();\n    let __sh_items0 = __sh_argv();\n    println!(\"{}\", __sh_argv().join(\" \"));\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = fold_argv_readers_into_main(src.to_string());
+        assert!(out.starts_with("fn main() -> std::process::ExitCode {\n"), "{out}");
+        // the cell, its import and the reader all go
+        assert!(!out.contains("__SH_ARGV") && !out.contains("Mutex"), "{out}");
+        assert!(!out.contains("env::args().skip(1).collect();\n    let"), "seed kept:\n{out}");
+        assert!(
+            out.contains("    let __sh_argv = || -> Vec<String> { std::env::args().skip(1).collect() };\n"),
+            "{out}"
+        );
+        // the call sites are untouched, which is the whole point
+        assert!(out.contains("let __sh_items0 = __sh_argv();"), "{out}");
+        assert!(out.contains("__sh_argv().join(\" \")"), "{out}");
+    }
+
+    #[test]
+    fn a_set_dash_dash_swap_keeps_the_argv_cell() {
+        // the swap is a second mention of the cell: argv is not a constant
+        let src = "static __SH_ARGV: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());\n\nfn __sh_arg(i: usize) -> String {\n    __SH_ARGV.lock().unwrap().get(i).cloned().unwrap_or_default()\n}\n\nfn main() -> std::process::ExitCode {\n    *__SH_ARGV.lock().unwrap() = std::env::args().skip(1).collect();\n    let __sh_newargv = vec![__sh_arg(0)]; *__SH_ARGV.lock().unwrap() = __sh_newargv;\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(fold_argv_readers_into_main(src.to_string()), src);
+    }
+
+    #[test]
+    fn an_argv_reader_a_helper_calls_keeps_the_cell() {
+        let src = "static __SH_ARGV: Mutex<Vec<String>> = Mutex::new(Vec::new());\n\nfn __sh_argv() -> Vec<String> {\n    __SH_ARGV.lock().unwrap().clone()\n}\n\nfn show() {\n    println!(\"{}\", __sh_argv().len());\n}\n\nfn main() -> std::process::ExitCode {\n    *__SH_ARGV.lock().unwrap() = std::env::args().skip(1).collect();\n    show();\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(fold_argv_readers_into_main(src.to_string()), src);
+    }
+
+    /// The binding takes an index of any shape, so a render that reads `$i` over
+    /// a counter folds too — `nth(i + 1)` is the same offset the seeded vector's
+    /// `.get(i)` used, and nothing textually rewrites a call site.
+    #[test]
+    fn an_argv_index_that_is_not_a_literal_still_binds_in_main() {
+        let src = "static __SH_ARGV: Mutex<Vec<String>> = Mutex::new(Vec::new());\n\nfn __sh_arg(i: usize) -> String {\n    __SH_ARGV.lock().unwrap().get(i).cloned().unwrap_or_default()\n}\n\nfn main() -> std::process::ExitCode {\n    *__SH_ARGV.lock().unwrap() = std::env::args().skip(1).collect();\n    let n = 2;\n    println!(\"{}\", __sh_arg(n));\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = fold_argv_readers_into_main(src.to_string());
+        assert!(!out.contains("__SH_ARGV"), "{out}");
+        assert!(out.contains("    let __sh_arg = |i: usize| std::env::args().nth(i + 1).unwrap_or_default();\n"), "{out}");
+        assert!(out.contains("__sh_arg(n)"), "{out}");
     }
 
     #[test]
