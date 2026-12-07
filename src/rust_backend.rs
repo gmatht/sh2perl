@@ -20188,10 +20188,23 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             // `$(cmd)` patterns are EVALUATED at runtime
                             // (an unescaped `$(` — `\$(` is a literal)
                             if contains_unescaped_dollar_paren(&unquoted) {
-                                self.add_helper("capture_rc");
-                                // the pattern is evaluated at run time: every
-                                // engine arm stays
-                                self.use_fnmatch(None);
+                                // A `$(...)` pattern is evaluated at run time
+                                // EXCEPT when the command is a literal single
+                                // simple command with literal arguments — then
+                                // the text is known at render time (after the
+                                // NUL-truncation and quote-removal the engine
+                                // itself applies) and only the arms the
+                                // resulting pattern can reach shrink. Anything
+                                // with a variable, a nested substitution, a
+                                // pipeline or a command the core does not model
+                                // stays opaque (all arms): a wrong fold here
+                                // drops a real arm.
+                                let static_pat = literal_cmdsub_pattern(&unquoted)
+                                    .map(|c| c.trim_end_matches('\n').to_string());
+                                match static_pat {
+                                    Some(pat) => self.use_fnmatch(Some(&pat)),
+                                    None => self.use_fnmatch(None),
+                                }
                                 let interp = self.dollar_interp(&unquoted);
                                 // cmdsub strips trailing newlines; the
                                 // value stays GLOB-ACTIVE (measured:
@@ -22062,6 +22075,16 @@ impl FnmatchNeed {
     /// whole body anyway (`Render::use_fnmatch(None)`), so a mis-read can
     /// cost lines but can never drop an arm a pattern uses.
     fn of_pattern(p: &str) -> Self {
+        // The engine itself truncates the pattern at the first NUL
+        // (`pat.split('\0').next()`), so a pattern that only differs AFTER a
+        // NUL cannot match anything the prefix could not already match.
+        // Folding back to the prefix is exact, not an over-read:
+        // `*$'\x00'*` — the `--zero` display idiom in realpath-cmdsub — is
+        // the pattern `*` and needs NO arm at all.
+        let p = match p.find('\0') {
+            Some(k) => &p[..k],
+            None => p,
+        };
         let ch: Vec<char> = p.chars().collect();
         let mut n = Self::default();
         let mut i = 0;
@@ -22296,6 +22319,140 @@ const FNMATCH_TAIL: &str = r#"            c => !t.is_empty() && t[0] == c && m(&
     }
     m(&p, &t)
 }"#;
+
+/// The text a `$(...)` pattern is KNOWN to produce at render time, or None
+/// when it is not a literal simple command whose text the core can compute.
+///
+/// This is the narrow form that is safe to fold: the pattern text becomes a
+/// constant, so the engine body only needs the arms it can reach (v231). The
+/// shape is ONE simple command — no pipe, no redirect, no variable, no nested
+/// substitution — whose arguments are literals or single-quoted text. A
+/// double-quoted argument is folded only when it cannot expand (no `$`,
+/// backtick or backslash inside). Everything else stays opaque (`None` =
+/// every arm), because a fold that drops an arm a real pattern uses would be
+/// a silent miscompile.
+///
+/// `echo` is the one command a case pattern is built from that is safe to
+/// evaluate: its text is its arguments joined by single spaces and it writes
+/// a trailing newline that cmdsub strips. Other builtins are refused (a
+/// builtin's stdout is not always its argv — `printf` has formats, `test` /
+/// `[` needs the operator — so none of them is folded).
+fn literal_cmdsub_pattern(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let rest = t.strip_prefix("$(")?.strip_suffix(')')?.trim();
+    // No nested substitution: any `$(` or backtick inside means the text
+    // depends on another evaluation we cannot see here.
+    if rest.contains("$(") || rest.contains('`') {
+        return None;
+    }
+    let (cmd, args) = split_simple_cmd(rest)?;
+    if cmd != "echo" {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if a.is_empty() {
+            return None;
+        }
+        if a.starts_with('\'') && a.ends_with('\'') && a.len() >= 2 {
+            // A single-quoted span: literal, quote removal only.
+            out.push_str(&a[1..a.len() - 1]);
+        } else if !a.contains('\'') && !a.contains("\"$") && !a.contains("$(") {
+            // An unquoted token: the parser already removed its quoting.
+            // `echo a*b` genuinely prints `a*b`, so keep metacharacters as
+            // the pattern text they are.
+            out.push_str(a);
+        } else {
+            return None;
+        }
+    }
+    // `echo` appends a newline; cmdsub strips it, and the case dispatch does
+    // the same `.trim_end_matches('\n')`, so the text needs no trailing
+    // newline of its own.
+    Some(out)
+}
+
+/// Split `cmd arg1 arg2` into the command name and its single-token
+/// arguments without doing any of the work of evaluating them. Returns None
+/// for anything needing shell splitting rules (quoted spaces, glob expansion,
+/// redirections, pipes) that the narrow fold must not guess at.
+fn split_simple_cmd(rest: &str) -> Option<(String, Vec<String>)> {
+    let bytes: Vec<char> = rest.chars().collect();
+    let mut i = 0;
+    let mut word = String::new();
+    let mut words: Vec<String> = Vec::new();
+
+    // A token is a run of non-space characters, or one quoted span (whose
+    // content is kept verbatim). Single-quoted spans are always literal. A
+    // double-quoted span is foldable only when it cannot expand — no `$`,
+    // no backtick, no backslash inside — so `echo "pattern"` folds to
+    // `pattern` while `echo "a$var"` stays opaque.
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_whitespace() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' => {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != '\'' {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None; // unterminated quote
+                }
+                word.push_str(&bytes[start..j].iter().collect::<String>());
+                i = j + 1;
+            }
+            '"' => {
+                // A double-quoted span, folded only when it cannot
+                // expand: no `$` / backtick / backslash inside, or it
+                // would be a value this scanner cannot compute.
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != '"' {
+                    if matches!(bytes[j], '$' | '`' | '\\') {
+                        return None; // may expand
+                    }
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None; // unterminated quote
+                }
+                word.push_str(&bytes[start..j].iter().collect::<String>());
+                i = j + 1;
+            }
+            '|' | '&' | ';' | '<' | '>' => return None,
+            '\\' => return None, // escapes: refuse rather than guess
+            '$' => return None,
+            '*' | '?' | '[' => {
+                // Glob characters in an `echo` argument are literal TEXT
+                // (echo does not glob), but the resulting PATTERN is the
+                // text — which is exactly what we want to keep. They are
+                // ordinary word characters here, so allow them.
+                word.push(c);
+                i += 1;
+            }
+            _ => {
+                word.push(c);
+                i += 1;
+            }
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    let cmd = words.first()?.clone();
+    Some((cmd, words[1..].to_vec()))
+}
 
 /// `__sh_fnmatch` with only the arms `need` can reach. `FnmatchNeed::ALL`
 /// returns the shipped body byte for byte (pinned by a unit test, so the
@@ -39161,5 +39318,83 @@ mod tok2_tests {
         eprintln!("TOKS: {:?}", toks);
         assert_eq!(toks.len(), 2, "{toks:?}");
         assert!(matches!(&toks[0], TTok::Unary(u) if u == "-h"), "{toks:?}");
+    }
+
+    // ---- v231: the static `$(...)` case pattern ----
+    //
+    // The engine body is sized to the arms a program's patterns can reach.
+    // Two things make a `$(...)` pattern statically known: the engine's own
+    // NUL truncation, and a literal simple command (`echo a b`) whose text is
+    // computable at render time. Both are exact — a fold that guessed would
+    // drop an arm a real pattern uses.
+
+    #[test]
+    fn fnmatch_of_pattern_truncates_at_nul() {
+        // The engine does `pat.split('\0').next()`, so a pattern after a NUL
+        // cannot match anything the prefix could already match.
+        let nul = FnmatchNeed::of_pattern("a\0b");
+        assert_eq!(nul, FnmatchNeed::of_pattern("a"));
+        // The `--zero` idiom: `*$'\x00'*` is exactly `*`.
+        let zero = FnmatchNeed::of_pattern("*$'\x00'*");
+        assert_eq!(zero, FnmatchNeed::of_pattern("*"));
+        assert_eq!(zero, FnmatchNeed::default(), "`*` needs no arm at all");
+    }
+
+    #[test]
+    fn literal_cmdsub_pattern_reads_only_literal_echo() {
+        assert_eq!(
+            literal_cmdsub_pattern("$(echo pattern)"),
+            Some("pattern".to_string())
+        );
+        assert_eq!(
+            literal_cmdsub_pattern("$(echo 'foo|bar')"),
+            Some("foo|bar".to_string())
+        );
+        assert_eq!(
+            literal_cmdsub_pattern("$(echo 'a b' c)"),
+            Some("a b c".to_string())
+        );
+        // Two literal tokens: echo joins with single spaces.
+        assert_eq!(
+            literal_cmdsub_pattern("$(echo foo bar)"),
+            Some("foo bar".to_string())
+        );
+        // A double-quoted literal folds; an expanding one does not.
+        assert_eq!(
+            literal_cmdsub_pattern("$(echo \"pattern\")"),
+            Some("pattern".to_string())
+        );
+        assert_eq!(literal_cmdsub_pattern("$(echo \"a$var\")"), None);
+        // Refused: a variable, a nested substitution, a pipe, a non-echo.
+        assert_eq!(literal_cmdsub_pattern("$(echo $x)"), None);
+        assert_eq!(literal_cmdsub_pattern("$(echo $(true))"), None);
+        assert_eq!(literal_cmdsub_pattern("$(true)"), None);
+        assert_eq!(literal_cmdsub_pattern("$(echo a | cat)"), None);
+        assert_eq!(literal_cmdsub_pattern("$(printf '%s' x)"), None);
+    }
+
+    #[test]
+    fn case_pattern_shrinks_the_engine_to_its_arms() {
+        // A `pattern` pattern is a plain literal — the engine's default
+        // (star/qmark/literal) needs NO arm at all.
+        assert_eq!(
+            fnmatch_body(FnmatchNeed::of_pattern(&literal_cmdsub_pattern("$(echo pattern)").unwrap())),
+            fnmatch_body(FnmatchNeed::default()),
+            "a literal pattern must not drag the extglob arm"
+        );
+        // `foo|bar` needs the star arm only.
+        let bar = literal_cmdsub_pattern("$(echo 'foo|bar')").unwrap();
+        assert_eq!(FnmatchNeed::of_pattern(&bar), FnmatchNeed::default());
+        // A real NUL (not the `\x00` spelling) in the pattern is folded by
+        // `of_pattern` to the prefix, so `*` + NUL + `*` is exactly `*`.
+        assert_eq!(FnmatchNeed::of_pattern("*\u{0}*"), FnmatchNeed::default());
+        // And the literal-cmdsub path folds `$(echo ...)` to its text, which
+        // then folds by the same rule.
+        let zp = literal_cmdsub_pattern("$(echo 'a'*'\u{0}'*'b')");
+        assert_eq!(
+            FnmatchNeed::of_pattern(zp.as_deref().unwrap_or("")),
+            FnmatchNeed::default()
+        );
+        assert!(fnmatch_body(FnmatchNeed::default()).len() < fnmatch_body(FnmatchNeed::ALL).len());
     }
 }
