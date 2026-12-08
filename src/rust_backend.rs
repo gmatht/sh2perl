@@ -2066,6 +2066,13 @@ fn inline_print_words(text: &mut String, all_sites: bool) {
             search_from = at + pat.len();
             continue;
         }
+        // The folded single-word helper carries the same redundant clone the
+        // `println!` emission site peels elsewhere (`println!("{}", x.clone())`
+        // == `println!("{}", x)`), so strip it here too. `expr` is the element
+        // of the one-element `vec![]` the helper was called with; a clone that
+        // feeds further work or is not a bare path/field index is left alone by
+        // `drop_trailing_clone`.
+        let expr = Render::drop_trailing_clone(expr);
         let replacement = if zero_lines {
             format!(
                 "{{ let __sh_pv = {expr}; if !__sh_pv.is_empty() {{ println!(\"{{}}\", __sh_pv); }} }}"
@@ -11806,7 +11813,14 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         // `format!("value={}", x.to_string())`).
                         args.push(self.expr_num(x));
                     } else {
-                        args.push(self.expr_any(x));
+                        // `{}` borrows its argument, so a redundant
+                        // `.clone()` `expr_any` emitted for an owned
+                        // string value is dead here (`println!("{}", x.clone())`
+                        // == `println!("{}", x)`). Peeled only in this
+                        // display context; every other `expr_any` caller
+                        // keeps its clone because it may need an owned
+                        // value.
+                        args.push(Self::drop_trailing_clone(&self.expr_any(x)));
                     }
                 }
             }
@@ -16700,32 +16714,59 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
     /// single word, so a runtime-free program can print `EXPR` directly.
     /// `None` for anything else (multi-element vecs, `split(...)`,
     /// arbitrary expressions).
-    /// Drop a single trailing `.clone()` from a print argument when the
-    /// expression it clones is a plain borrowable place (`p0`, `__SHV_x
-    /// .with(|v| v.borrow().clone())` is NOT such a place — it ends in a
-    /// call — so only `ident` and `ident.field` shapes qualify). The print
-    /// macros take their arguments by reference, so the clone only
-    /// allocates a temporary that is dropped immediately.
+    /// Drop a redundant `.clone()` from a print argument.
+    ///
+    /// `{}` borrows its argument (`Display::fmt(&self)`), so a clone only
+    /// ever allocates a temporary that is dropped immediately. Peeled here:
+    ///
+    /// * a bare path (`p0`) or dotted path (`p0.field`) carrying a trailing
+    ///   `.clone()`;
+    /// * a clone that is the receiver of an immutable method call
+    ///   (`x.clone().to_uppercase()`, `x.clone().chars()`, `x.clone().len()`)
+    ///   — none of these consume their receiver.
+    ///
+    /// Deliberately NOT peeled: a clone inside `with(|v| v.borrow()…)` (a
+    /// real thread_local read), an index (`arr[i].clone()` — that one MOVES
+    /// the `String` out of the array and removing it is E0507), and anything
+    /// whose clone feeds further work.
     fn drop_trailing_clone(expr: &str) -> String {
         let t = expr.trim_end();
-        let Some(base) = t.strip_suffix(".clone()") else {
-            return expr.to_string();
-        };
-        let base = base.trim_end();
-        // a bare identifier or dotted path (no parentheses/brackets: a call,
-        // index or with-block must keep its clone)
-        if base.is_empty()
-            || !base
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-            || base.starts_with('.')
-            || base.ends_with('.')
-        {
-            return expr.to_string();
+        // A trailing `.clone()` on a bare path (`p0`, `p0.field`) is dead in
+        // a print (`{}` borrows its argument), and so is a clone that is
+        // only the receiver of an immutable method call
+        // (`x.clone().to_uppercase()` — none of those consume the receiver,
+        // so printing `x.to_uppercase()` is the same value). Anything else —
+        // a call, index, block, `with(|v| …)` or a clone that feeds further
+        // work — keeps its clone.
+        let base = t.strip_suffix(".clone()").map(|b| b.trim_end());
+        if let Some(base) = base {
+            if Self::is_bare_path(base) {
+                return base.to_string();
+            }
         }
-        // the receiver was parenthesized (`(x).clone()`): keep the parens
-        // only if the base itself needed them — a bare path does not
-        base.to_string()
+        if let Some(recv) = t
+            .strip_suffix(')')
+            .and_then(|s| s.rfind(".clone()."))
+            .map(|i| &t[..i])
+        {
+            if Self::is_bare_path(recv) {
+                let rest = &t[recv.len() + ".clone()".len()..];
+                return format!("{recv}{rest}");
+            }
+        }
+        expr.to_string()
+    }
+
+    /// True when `t` is a bare identifier or dotted path — the shapes whose
+    /// `.clone()` a print does not need. A call, index, block or
+    /// `with(|v| …)` is not: those may be consuming the value or may be the
+    /// only reason it is owned.
+    fn is_bare_path(t: &str) -> bool {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            && !t.starts_with('.')
+            && !t.ends_with('.')
     }
 
     /// Strip ONE outer paren pair from a value that lands in a `let`
@@ -35767,7 +35808,7 @@ echo \"[${u//#a/Q}]\"\n";
             "the captured echo lost its sink routing:\n{out}"
         );
         assert!(
-            out.contains("println!(\"x={}\", x.clone());"),
+            out.contains("println!(\"x={}\", x);"),
             "the top-level echo did not fold:\n{out}"
         );
         let (rs_out, rs_rc) = compile_and_run("print_words_capture_scope", &out);
