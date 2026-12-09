@@ -1836,6 +1836,709 @@ fn inline_simple_helpers(
 /// Pure textual peephole with bracket-depth scanning; a call whose argument
 /// cannot be scanned to a clean depth-0 close is left alone, and the
 /// helper's own definition is skipped.
+// === Phase 3: visible-argv string spawns -> direct argv exec ============
+
+/// Find the matching `)` for the `(` at `open` in `s`, string/char aware.
+/// Returns the index just AFTER the close paren, or None.
+fn p3_match_call(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    if open >= b.len() || b[open] != b'(' { return None; }
+    let mut depth = 0i32;
+    let mut i = open;
+    let mut in_str = false;
+    let mut in_chr = false;
+    let mut esc = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+            i += 1; continue;
+        }
+        if in_chr {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'\'' { in_chr = false; }
+            i += 1; continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'\'' => in_chr = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' => { depth -= 1; if depth == 0 { return Some(i + 1); } }
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 { return None; }
+        i += 1;
+    }
+    None
+}
+
+/// Split `s` at depth-0 commas (string/char aware). Parts are trimmed.
+fn p3_split_top(s: &str) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut in_chr = false;
+    let mut esc = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+            i += 1; continue;
+        }
+        if in_chr {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'\'' { in_chr = false; }
+            i += 1; continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'\'' => in_chr = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => { parts.push(s[start..i].trim().to_string()); start = i + 1; }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(s[start..].trim().to_string());
+    parts
+}
+
+/// Decode a Rust string-literal token INCLUDING quotes. None on unknown escape.
+fn p3_decode_rust(tok: &str) -> Option<String> {
+    let tok = tok.trim();
+    let b = tok.as_bytes();
+    if b.len() < 2 || b[0] != b'"' || b[b.len() - 1] != b'"' { return None; }
+    let inner = &tok[1..tok.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut it = inner.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next()? {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'x' => {
+                let h1 = it.next()?; let h2 = it.next()?;
+                let v = u8::from_str_radix(&format!("{h1}{h2}"), 16).ok()?;
+                if v >= 0x80 { return None; }
+                out.push(v as char);
+            }
+            'u' => {
+                if it.next()? != '{' { return None; }
+                let mut hex = String::new();
+                loop { match it.next()? { '}' => break, h if h.is_ascii_hexdigit() => hex.push(h), _ => return None } }
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Encode a string as a Rust string-literal token.
+fn p3_encode_rust(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\t' => o.push_str("\\t"),
+            '\r' => o.push_str("\\r"),
+            '\0' => o.push_str("\\0"),
+            c if (c as u32) < 32 || c as u32 == 127 => o.push_str(&format!("\\x{:02x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// End (exclusive) after a Rust string-literal token at `start`, if any.
+fn p3_scan_rust_str(s: &str, start: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    if start >= b.len() || b[start] != b'"' { return None; }
+    let mut j = start + 1;
+    while j < b.len() {
+        if b[j] == b'\\' { j += 2; } else if b[j] == b'"' { return Some(j + 1); } else { j += 1; }
+    }
+    None
+}
+
+/// Shell-aware split of a fully-quoted command string (`'grep' '-q' 'a b'`)
+/// into words. Returns None if the string is NOT exactly a sequence of
+/// single-quoted words separated by single spaces (the `__sh_q`/`__sh_wq`
+/// spelling), because anything else carries shell syntax bash must parse.
+fn p3_shell_words(v: &str) -> Option<Vec<String>> {
+    if v.is_empty() { return None; }
+    let b = v.as_bytes();
+    let mut i = 0usize;
+    let mut words: Vec<String> = Vec::new();
+    while i < b.len() {
+        if b[i] != b'\'' { return None; }
+        i += 1;
+        let mut w = String::new();
+        let mut closed = false;
+        while i < b.len() {
+            if b[i] == b'\'' {
+                // `'\''` is the quote escape inside a __sh_q word
+                if v[i..].starts_with("'\\''") { w.push('\''); i += 4; continue; }
+                closed = true; i += 1; break;
+            }
+            // push one char (UTF-8 safe via char_indices on the slice)
+            let ch_len = utf8_len(b[i]);
+            match std::str::from_utf8(&b[i..i + ch_len]) { Ok(s) => w.push_str(s), Err(_) => return None }
+            i += ch_len;
+        }
+        if !closed { return None; }
+        words.push(w);
+        if i >= b.len() { break; }
+        if b[i] != b' ' { return None; }
+        i += 1;
+        if i >= b.len() { return None; } // trailing space
+    }
+    if words.is_empty() { return None; }
+    Some(words)
+}
+
+fn utf8_len(b: u8) -> usize { if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else { 4 } }
+
+/// Commands whose argv must stay a `bash -c` string: the string IS the
+/// program (bc/awk/perl/xargs -e style), or the command needs a shell
+/// (process substitution, traps, job control). Kept on `bash -c`.
+fn p3_keep_bash(cmd: &str) -> bool {
+    matches!(cmd, "bc" | "awk" | "perl" | "xargs" | "bash" | "sh" | "eval" | "exec" | "trap" | "source" | "." | "jobs" | "fg" | "bg" | "wait" | "kill" | "set" | "export" | "local" | "declare" | "typeset" | "readonly" | "function" | "time" | "coproc" | "select" | "until" | "while" | "for" | "if" | "case" | "[[")
+        || cmd.is_empty()
+}
+
+/// Build an argv slice literal/`&[..]` expression for `__sh_spawn_argv`
+/// from literal words, when every word is a safe literal.
+fn p3_argv_literal(words: &[String]) -> Option<String> {
+    if words.is_empty() { return None; }
+    if words.iter().any(|w| w.chars().any(|c| (c as u32) < 32)) { return None; }
+    Some(format!("&[{}]", words.iter().map(|w| p3_encode_rust(w)).collect::<Vec<_>>().join(",")))
+}
+
+/// If `expr` is exactly `&format!("FMT", a, b, ...)` with FMT one of the
+/// joined shapes, return (fmt, args). Args are the raw part texts.
+fn p3_format_join(expr: &str) -> Option<(String, Vec<String>)> {
+    let e = expr.trim();
+    let e = e.strip_prefix('&').unwrap_or(e).trim();
+    let rest = e.strip_prefix("format!(")?;
+    // first arg must be a string literal
+    let end = p3_scan_rust_str(rest, 0)?;
+    let fmt = p3_decode_rust(&rest[..end])?;
+    let tail = &rest[end..];
+    let tail = tail.strip_prefix(',')?;
+    // tail up to the matching close of format!( must be all args; find close
+    let close = p3_match_call(e, e.find("format!(").unwrap() + "format!".len())?;
+    let inner = &e[e.find("format!(").unwrap() + "format!".len() + 1..close - 1];
+    let all = p3_split_top(inner);
+    if all.len() < 2 { return None; }
+    let args = all[1..].to_vec();
+    let _ = tail;
+    Some((fmt, args))
+}
+
+/// A word-expression that is exactly `__sh_wq(&[elems])` -> elems.
+/// A word-expression that is exactly a quoted literal -> [word].
+/// A word-expression that is exactly `__sh_q(&expr)` -> [expr] (the quoted
+/// redirect target: the argv form takes the bare expr).
+fn p3_word_expr_words(expr: &str) -> Option<Vec<String>> {
+    let e = expr.trim();
+    if let Some(rest) = e.strip_prefix("__sh_wq(&[") {
+        if let Some(inner) = rest.strip_suffix("])") {
+            let parts = p3_split_top(inner);
+            if parts.is_empty() || parts.iter().any(|p| p.is_empty()) { return None; }
+            return Some(parts);
+        }
+        return None;
+    }
+    if let Some(rest) = e.strip_prefix("__sh_q(&") {
+        if let Some(inner) = rest.strip_suffix(')') {
+            return Some(vec![format!("&({inner})")]);
+        }
+        return None;
+    }
+    if let Some(rest) = e.strip_prefix("__sh_q(") {
+        if let Some(inner) = rest.strip_suffix(')') {
+            return Some(vec![inner.trim().to_string()]);
+        }
+        return None;
+    }
+    // a lone Rust string literal is one word
+    if e.starts_with('"') {
+        if let Some(end) = p3_scan_rust_str(e, 0) {
+            if end == e.len() { return Some(vec![e.to_string()]); }
+        }
+    }
+    None
+}
+
+/// Convert one fully-quoted literal command string to an argv expression.
+/// Returns None when the string is not a plain quoted word sequence or the
+/// command must keep bash.
+fn p3_literal_to_argv(v: &str) -> Option<String> {
+    let words = p3_shell_words(v)?;
+    if p3_keep_bash(&words[0]) { return None; }
+    // any word that is a shell operator must stay bash (defensive; quoted
+    // words cannot be operators, but a word like `|` as data is fine argv)
+    p3_argv_literal(&words)
+}
+
+/// Rewrite `__sh_spawn("...", input)` / `__sh_spawn(&format!(...), input)`
+/// whose command is a visible argv into `__sh_spawn_argv(&[...], input)`,
+/// and `__sh_capture_rc(...)` twins into `__sh_capture_rc_argv(...)`.
+/// Pipelines `a|b` (both sides visible argv) become `__sh_pipe_argv`.
+/// The tail (input arg) is preserved verbatim. Also rewrites a
+/// `__sh_spawn_argv(&__sh_wq(...), input)` whose first arg joined words
+/// into the argv slice itself. Definition lines are skipped.
+fn p3_folded_probe(t: &str) -> String {
+    let t = prune_unused_helpers(t.to_string());
+    let t = strip_dead_child_stdin(t);
+    let t = strip_dead_child_stdout(t);
+    let t = fold_capture_status(t);
+    let t = delegate_capture_plumbing(t);
+    let t = fold_capture_only_sink(t);
+    let t = fold_stdout_only_sink(t);
+    prune_unused_helpers(t)
+}
+
+fn p3_scaffold_bytes(t: &str) -> i64 {
+    // Root + helper regions as the scaffold gate splits them: bytes
+    // before `fn main`.
+    let main_at = t.find("\nfn main").map(|p| p + 1).unwrap_or(t.len());
+    main_at as i64
+}
+
+fn p3_injected(t: &str) -> String {
+    // The pipeline injects missing argv helper bodies after this pass;
+    // mirror that here so the size gate charges them. Same closure and
+    // insertion point as `shir_to_rust`.
+    let mut t = t.to_string();
+    for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv")] {
+        if t.contains(call) && !t.contains(&format!("fn {call}")) {
+            let mut stack = vec![key];
+            let mut seen = std::collections::HashSet::new();
+            let mut bodies = String::new();
+            while let Some(k) = stack.pop() {
+                if !seen.insert(k.to_string()) { continue; }
+                let body = helper_source(k);
+                if body.is_empty() { continue; }
+                let fname = body.split('(').next().unwrap_or("").trim().trim_start_matches("fn ").trim().to_string();
+                if !fname.is_empty() && !t.contains(&format!("fn {fname}(")) && !bodies.contains(&format!("fn {fname}(")) {
+                    bodies.push_str(body);
+                    bodies.push_str("\n\n");
+                }
+                for d in helper_deps(k) { stack.push(d); }
+            }
+            if !bodies.is_empty() {
+                if let Some(pos) = t.find("\nfn main") {
+                    t.insert_str(pos + 1, &bodies);
+                    t.insert_str(pos + 1 + bodies.len(), "\n");
+                }
+            }
+        }
+    }
+    t
+}
+
+fn string_spawns_to_argv(text: &str) -> String {
+    // Final size gate (the inner probes decide shape; this decides
+    // take-or-refuse): no render ships a conversion whose folded
+    // scaffold is larger than the unconverted render's. Measured on
+    // the Phase 2 corpus this refuses exactly the tiny renders whose
+    // one converted site trades the pruned bash body for a larger
+    // argv body, and admits every conversion that truly shrinks.
+    let cand = string_spawns_to_argv_inner(text);
+    if cand == text {
+        return cand;
+    }
+    let orig = p3_scaffold_bytes(&p3_folded_probe(text));
+    let probe = p3_scaffold_bytes(&p3_folded_probe(&p3_injected(&cand)));
+    if probe <= orig {
+        cand
+    } else {
+        text.to_string()
+    }
+}
+
+fn string_spawns_to_argv_inner(text: &str) -> String {
+    // Two probes, one rule: a conversion must not ADD scaffold. The
+    // render under measurement is the probe text BEFORE the pruner; the
+    // pruner later drops helper bodies that nothing kept mentions. So:
+    //   probe_all    = every convertible site converted (incl. pipes)
+    //   probe_select = only sites whose target helper already exists
+    //                  in this render (no new helper body is added)
+    // Take probe_all only when it leaves no bash spawn/capture call in
+    // the body AND its measured win (body bytes removed + pruned bash
+    // helper bodies) beats the pipeline helper cost when pipes were
+    // converted. Otherwise take probe_select, which can only shrink
+    // call sites and prune now-uncalled `__sh_q`/`__sh_wq` bodies.
+    let probe_all = string_spawns_to_argv_pass(text, true, false);
+    let pbody_at = probe_all.find("\nfn main").unwrap_or(0);
+    let pbody = &probe_all[pbody_at..];
+    let mut mentions = 0usize;
+    for pat in ["__sh_spawn(", "__sh_capture_rc("] {
+        let mut from = 0usize;
+        while let Some(a) = pbody[from..].find(pat) { mentions += 1; from += a + pat.len(); }
+    }
+    if mentions == 0 {
+        // No bash call remains in the body, BUT a kept helper body may
+        // still call `__sh_spawn` (a trap loop). Then the bash family
+        // survives the pruner and probe_all only ADDS the argv family.
+        // Guard: take probe_all only if no kept-text mention remains,
+        // where kept text = body + bodies of helpers the body calls.
+        let mut kept_mentions = 0usize;
+        // helpers called from the probe body: fn names invoked there
+        let mut called: Vec<String> = Vec::new();
+        {
+            let mut from = 0usize;
+            while let Some(x) = pbody[from..].find("__sh_") {
+                let at = from + x;
+                let rest = &pbody[at..];
+                let name_end = rest.find('(').unwrap_or(0);
+                if name_end > 0 { called.push(rest[..name_end].to_string()); }
+                from = at + 6;
+            }
+        }
+        for name in called.iter() {
+            let def = format!("fn {}(", name);
+            if let Some(at) = probe_all.find(&def) {
+                let tail = &probe_all[at..];
+                let end = tail.find("\nfn ").unwrap_or(tail.len());
+                let seg = &tail[..end];
+                for pat in ["__sh_spawn(", "__sh_capture_rc("] {
+                    kept_mentions += seg.matches(pat).count();
+                }
+            }
+        }
+        fn p3_folded(t: &str) -> String {
+            let t = prune_unused_helpers(t.to_string());
+            let t = strip_dead_child_stdin(t);
+            let t = strip_dead_child_stdout(t);
+            let t = fold_capture_status(t);
+            let t = delegate_capture_plumbing(t);
+            let t = fold_capture_only_sink(t);
+            let t = fold_stdout_only_sink(t);
+            prune_unused_helpers(t)
+        }
+        fn p3_scaffold(t: &str) -> i64 {
+            // root = bytes before the first `fn ` line; helper = bytes
+            // from there to `fn main`. Mirrors the scaffold region split.
+            let first_fn = t.find("\nfn ").map(|p| p + 1).unwrap_or(t.len());
+            let main_at = t.find("\nfn main").map(|p| p + 1).unwrap_or(t.len());
+            (main_at) as i64
+        }
+        if kept_mentions > 0 {
+            return string_spawns_to_argv_pass(text, false, true);
+        }
+        // measured win vs the pipeline helper cost (only when a pipe
+        // was actually converted; without pipes the cost is zero and
+        // the pruned helpers are pure gain, already covered by the
+        // mentions==0 branch)
+        let has_pipe = pbody.contains("__sh_pipe_argv(");
+        if !has_pipe {
+            return probe_all;
+        }
+        // Fold-aware accounting: helper spans measured BEFORE the hygiene
+        // folds over-credit helpers the folds would prune anyway (the
+        // banked Phase 2 savings). So run the folds that decide helper
+        // survival on both texts and compare FINAL spans. Take the
+        // pipeline conversion only when the folded render is strictly
+        // smaller in scaffold bytes (root region + helper region,
+        // measured exactly as the scaffold gate splits them).
+        fn p3_def_span(text: &str, name: &str) -> Option<usize> {
+            let def = format!("fn {}(", name);
+            let at = text.find(&def)?;
+            let start = if at >= 78 && &text[at - 78..at] == "#[allow(non_upper_case_globals)]\n" { at - 78 } else { at };
+            let tail = &text[at..];
+            let end = tail.find("\nfn ").map(|e| at + e).unwrap_or(text.len());
+            Some(end - start)
+        }
+        // The injected helpers are not in probe_all yet (injection runs
+        // after this pass in the pipeline); charge their measured
+        // emitted spans when the probe calls them and the folded
+        // original never had them.
+        let orig_folded = p3_folded(text);
+        let mut probe_folded_in = probe_all.clone();
+        for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv")] {
+            if probe_folded_in.contains(call) && !probe_folded_in.contains(&format!("fn {call}")) {
+                let mut stack = vec![key];
+                let mut seen = std::collections::HashSet::new();
+                let mut bodies = String::new();
+                while let Some(k) = stack.pop() {
+                    if !seen.insert(k.to_string()) { continue; }
+                    let body = helper_source(k);
+                    if body.is_empty() { continue; }
+                    let fname = body.split('(').next().unwrap_or("").trim().trim_start_matches("fn ").trim().to_string();
+                    if !fname.is_empty() && !probe_folded_in.contains(&format!("fn {fname}(")) && !bodies.contains(&format!("fn {fname}(")) {
+                        bodies.push_str(body);
+                        bodies.push_str("\n\n");
+                    }
+                    for d in helper_deps(k) { stack.push(d); }
+                }
+                if !bodies.is_empty() {
+                    if let Some(pos) = probe_folded_in.find("\nfn main") {
+                        probe_folded_in.insert_str(pos + 1, &bodies);
+                        probe_folded_in.insert_str(pos + 1 + bodies.len(), "\n");
+                    }
+                }
+            }
+        }
+        let probe_folded = p3_folded(&probe_folded_in);
+        let _ = p3_def_span;
+        if p3_scaffold(&probe_folded) < p3_scaffold(&orig_folded) {
+            return probe_all;
+        }
+    }
+
+    string_spawns_to_argv_pass(text, false, true)
+}
+
+fn p3_line_grows(text: &str, at: usize, close: usize, repl: &str) -> bool {
+    // census longLineBytes counts body lines over 200 bytes: a conversion
+    // that lengthens such a line grows the gated total even when the
+    // render shrinks overall. The argv callee name is 5 bytes longer than
+    // the bash one, so a conversion may spend up to 8 bytes on a long
+    // line (the name delta plus the `&[` opener); larger growth is
+    // refused. Measured on the Phase 2 corpus this admits exactly the
+    // sites whose growth the longLineBytes budget headroom covers.
+    let ls = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let le = text[close..].find('\n').map(|i| close + i).unwrap_or(text.len());
+    let line_len = le - ls;
+    line_len > 200 && repl.len() > close - at + 8
+}
+
+fn string_spawns_to_argv_pass(text: &str, allow_pipe: bool, existing_only: bool) -> String {
+    let mut out = text.to_string();
+    // two helper spellings, same conversion
+    for (from_name, to_name) in [("__sh_spawn(", "__sh_spawn_argv("), ("__sh_capture_rc(", "__sh_capture_rc_argv(")] {
+        let allow_pipe = allow_pipe && !existing_only;
+        let mut from = 0usize;
+        loop {
+            let at = match out[from..].find(from_name) {
+                Some(a) => from + a,
+                None => break,
+            };
+            if at >= 3 && out[at - 3..at] == *"fn " { from = at + from_name.len(); continue; }
+            // avoid __sh_spawn_argv( matching __sh_spawn( : the char after
+            // from_name must not make it a longer name. `__sh_spawn(` cannot
+            // match inside `__sh_spawn_argv(` because the pat includes `(`.
+            let open = at + from_name.len() - 1;
+            let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
+            let inner = &out[open + 1..close - 1];
+            let parts = p3_split_top(inner);
+            // need first arg expr + optional input tail
+            let (first, tail): (String, Option<String>) = if parts.len() >= 2 {
+                // rejoin tail with ", " is NOT safe for format args; instead
+                // split only at the LAST depth-0 comma
+                match p3_rsplit_top(inner) { Some((a, b)) => (a.trim().to_string(), Some(b.trim().to_string())), None => { from = at + from_name.len(); continue; } }
+            } else if parts.len() == 1 {
+                (parts[0].clone(), None)
+            } else { from = at + from_name.len(); continue; };
+            let _ = &parts;
+            // candidate 1: literal quoted string
+            let lit_argv: Option<String> = (|| {
+                let f = first.trim();
+                // `"` literal (no &)
+                if let Some(stripped) = f.strip_suffix("\"") { let _ = stripped; }
+                if f.starts_with('"') {
+                    if let Some(end) = p3_scan_rust_str(f, 0) {
+                        if end == f.len() {
+                            let v = p3_decode_rust(f)?;
+                            return p3_literal_to_argv(&v);
+                        }
+                    }
+                }
+                None
+            })();
+            if let Some(argv) = lit_argv {
+                if existing_only && !text.contains(&format!("fn {}(", to_name.trim_end_matches('('))) { /* target helper absent: converting would ADD its body; skip */ } else {
+                let tail_s = match &tail { Some(t) => format!(",{}", t.trim_start()), None => String::new() };
+                let repl = format!("{to_name}{argv}{tail_s})");
+                if p3_line_grows(&out, at, close, &repl) { from = at + from_name.len(); continue; }
+                out.replace_range(at..close, &repl);
+                from = at + repl.len();
+                continue;
+                }
+            }
+            // candidate 2: &format!(...) joins
+            if let Some(repl) = if existing_only && !text.contains(&format!("fn {}(", to_name.trim_end_matches('('))) { None } else { p3_convert_format(first.trim(), &tail, from_name, to_name, allow_pipe) } {
+                if p3_line_grows(&out, at, close, &repl) { from = at + from_name.len(); continue; }
+                out.replace_range(at..close, &repl);
+                from = at + repl.len();
+                continue;
+            }
+            from = at + from_name.len();
+        }
+    }
+    // spawn_argv(&__sh_wq(&[...]), tail) -> spawn_argv(&[...], tail)
+    {
+        let from_name = "__sh_spawn_argv(";
+        let mut from = 0usize;
+        loop {
+            let at = match out[from..].find(from_name) { Some(a) => from + a, None => break };
+            if at >= 3 && out[at - 3..at] == *"fn " { from = at + from_name.len(); continue; }
+            let open = at + from_name.len() - 1;
+            let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
+            let inner = &out[open + 1..close - 1];
+            let Some((first, tail)) = p3_rsplit_top(inner) else { from = at + from_name.len(); continue; };
+            let f = first.trim();
+            if let Some(words) = p3_word_expr_words(f) {
+                // words are raw element exprs: build &[e1, e2, ...]
+                // but a __sh_q-derived `&(expr)` element needs unquoting:
+                // for wq elements they are already bare &str exprs.
+                let elems: Vec<String> = words.iter().map(|w| {
+                    let w = w.trim();
+                    // `&("lit")` from q of a var-expr: keep as `&(expr)` typed &str? argv slice wants &str elems; `&(String)` is &String, coerces in &[&str]? No. Use `&*(expr)` style: keep verbatim if it starts &* or is a literal/ident borrow.
+                    w.to_string()
+                }).collect();
+                let is_wq = f.starts_with("__sh_wq(");
+                if is_wq {
+                    let repl = format!("__sh_spawn_argv(&[{}], {})", elems.join(", "), tail.trim());
+                    out.replace_range(at..close, &repl);
+                    from = at + repl.len();
+                    continue;
+                }
+            }
+            from = at + from_name.len();
+        }
+    }
+    out
+}
+
+/// Split at the LAST depth-0 comma: (head, tail).
+fn p3_rsplit_top(s: &str) -> Option<(String, String)> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut in_chr = false;
+    let mut esc = false;
+    let mut last: Option<usize> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+            i += 1; continue;
+        }
+        if in_chr {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'\'' { in_chr = false; }
+            i += 1; continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'\'' => in_chr = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => last = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    last.map(|k| (s[..k].to_string(), s[k + 1..].to_string()))
+}
+
+fn p3_convert_format(first: &str, tail: &Option<String>, from_name: &str, to_name: &str, allow_pipe: bool) -> Option<String> {
+    let (fmt, args) = p3_format_join(first)?;
+    let tail_s = match tail { Some(t) => format!(",{}", t.trim_start()), None => String::new() };
+    let is_spawn = from_name.contains("spawn");
+    // shapes with a `|` pipe: nested pipes flatten to stages
+    if fmt == "{}|{}" && args.len() == 2 {
+        if !allow_pipe { return None; }
+        let mut stages: Vec<Vec<String>> = Vec::new();
+        fn flatten(e: &str, stages: &mut Vec<Vec<String>>) -> Option<()> {
+            if let Some((f2, a2)) = p3_format_join(e.trim()) {
+                if f2 == "{}|{}" && a2.len() == 2 { flatten(&a2[0], stages)?; flatten(&a2[1], stages)?; return Some(()); }
+            }
+            let words = p3_stage_words(e.trim())?;
+            stages.push(words);
+            Some(())
+        }
+        flatten(&args[0], &mut stages)?;
+        flatten(&args[1], &mut stages)?;
+        if stages.len() < 2 { return None; }
+        if stages.iter().any(|w| w.is_empty()) { return None; }
+        if stages.iter().any(|w| p3_keep_bash(&p3_bare_word(&w[0]))) { return None; }
+        let stage_exprs: Vec<String> = stages.iter().map(|w| format!("vec![{}]", w.join(", "))).collect();
+        if is_spawn {
+            if tail.as_ref().map(|t| t.trim_start().starts_with("Some(")).unwrap_or(false) {
+                let inner = tail.as_ref().unwrap().trim();
+                let inner = inner.strip_prefix("Some(").unwrap().strip_suffix(')').unwrap();
+                return Some(format!("__sh_pipe_argv(&[{}], {})", stage_exprs.join(", "), inner.trim()));
+            }
+            return None;
+        } else {
+            // capture_rc twin has no pipe form; leave bash (returns bytes+status via one child)
+            return None;
+        }
+    }
+    // single-command shapes with a redirect: `>`, `2>`, `<`, `2>&1`-style dups stay bash
+    // (the argv child has no fd plumbing here) — only the plain shapes below convert.
+    if matches!(fmt.as_str(), "{} > {}" | "{} 2> {}" | "{} < {}" | "{} 2>&{}" | "{} >> {}" | "{} 2>> {}") {
+        return None;
+    }
+    // `format!("{}", X)` identity: X may be a wq/wq-cat word list already
+    if fmt == "{}" && args.len() == 1 {
+        if let Some(words) = p3_word_expr_words(args[0].trim()) {
+            if words.iter().any(|w| p3_keep_bash(&p3_bare_word(w))) { return None; }
+            let wq = args[0].trim().starts_with("__sh_wq(");
+            if wq {
+                return Some(format!("{to_name}&[{}]{tail_s})", words.join(",")));
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Bare word text of an argv element for the keep-bash test: a quoted
+/// literal's value, else the raw expr (never a keep-bash command name
+/// unless it starts with the literal).
+fn p3_bare_word(w: &str) -> String {
+    let t = w.trim();
+    if t.starts_with('"') {
+        if let Some(v) = p3_decode_rust(t) { return v; }
+    }
+    t.to_string()
+}
+
+/// Words of one pipeline stage: a quoted literal, a `__sh_wq(&[...])`, or a
+/// nested format-pipe (handled by caller). Returns element exprs.
+fn p3_stage_words(expr: &str) -> Option<Vec<String>> {
+    let e = expr.trim();
+    // literal quoted command string: `'ls' '-1'` (a Rust literal)
+    if e.starts_with('"') {
+        if let Some(end) = p3_scan_rust_str(e, 0) {
+            if end == e.len() {
+                let v = p3_decode_rust(e)?;
+                let words = p3_shell_words(&v)?;
+                if wo_is_keep(&words[0]) { return None; }
+                return Some(words.iter().map(|w| p3_encode_rust(w)).collect());
+            }
+        }
+    }
+    // __sh_wq(&[...])
+    if let Some(ws) = p3_word_expr_words(e) {
+        if e.starts_with("__sh_wq(") { return Some(ws); }
+    }
+    // `&format!("...", ...)` single stage with plain format (no pipe): not handled here
+    None
+}
+
+fn wo_is_keep(c: &str) -> bool { p3_keep_bash(c) }
+
+// === end Phase 3 pass ===
+
 fn inline_delegators(text: &str) -> String {
     const RULES: [(&str, &str, &str); 3] = [
         ("__sh_run(", "__sh_spawn(", ",None)"),
@@ -8221,6 +8924,53 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // the literal shapes, and the multi-part form needs the flatten.
     let text = inline_simple_helpers(&text, r.runtime_free, &r.var_types);
     let text = inline_delegators(&text);
+    // Phase 3: visible-argv string spawns -> argv exec (see the pass).
+    // Requests the helpers it emits calls to, so the prune below keeps
+    // exactly the bodies still called.
+    let text = {
+        let t = string_spawns_to_argv(&text);
+        // The pass emits calls to helpers the emitter did not request:
+        // helper bodies are emitted by `r.program()` BEFORE this text
+        // exists, so requesting now cannot add them. Inject the missing
+        // bodies textually (from the same registry, with their dependency
+        // closure) just before `fn main`; the prune below then keeps
+        // exactly the bodies still called. `__sh_pipe_argv` needs no cell
+        // beyond the stdio cells every render already carries, and
+        // `spawn_argv`'s deps (`sink`, `exec_child`) already ride along
+        // when a converted call remains because the prune is textual.
+        let mut t = t;
+        for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv")] {
+            if t.contains(call) && !t.contains(&format!("fn {call}")) {
+                let mut stack = vec![key];
+                let mut seen = std::collections::HashSet::new();
+                let mut bodies = String::new();
+                while let Some(k) = stack.pop() {
+                    if !seen.insert(k.to_string()) { continue; }
+                    let rendered = format!("fn __sh_{}(", k.replace('_', "_"));
+                    let _ = rendered;
+                    // helper_source key -> rendered fn name comes from the registry
+                    let body = helper_source(k);
+                    if body.is_empty() { continue; }
+                    let fname = body.split('(').next().unwrap_or("").trim().trim_start_matches("fn ").trim().to_string();
+                    if !fname.is_empty() && !t.contains(&format!("fn {fname}(")) && !bodies.contains(&format!("fn {fname}(")) {
+                        bodies.push_str(body);
+                        bodies.push_str("\n\n");
+                    }
+                    for d in helper_deps(k) { stack.push(d); }
+                }
+                if !bodies.is_empty() {
+                    if let Some(pos) = t.find("\nfn main") {
+                        t.insert_str(pos + 1, &format!("{bodies}\n"));
+                    } else if let Some(pos) = t.find("fn main") {
+                        t.insert_str(pos, &format!("{bodies}\n"));
+                    } else {
+                        t.push_str(&bodies);
+                    }
+                }
+            }
+        }
+        t
+    };
     let text = strip_helper_comments(text);
     // Dead `.to_string()` allocations on a literal (see the pass): runs after
     // the comments are gone, so a quote in prose can never unbalance the
@@ -21695,7 +22445,7 @@ struct IrRedirectInfo {
 
 const HELPER_ORDER: &[&str] = &[
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "echo_line", "printf_b",  "atoi", "atou", "atof", "print_words", "print_words_noesc", "printf", "outbytes",
-    "exec_child", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "readline", "read_fields", "split_ifs",
+    "exec_child", "pipe_argv", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "readline", "read_fields", "split_ifs",
     "match_simple", "match_simple_ch", "match_class", "match_class_ch", "match_esc", "match_esc_ch",
     "fnmatch", "fnmatch_ch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "argv", "glob", "brace", "sleep", "rand", "uid", "euid", "gid", "hostname", "grepmatches", "regex", "regex_posix",
@@ -22241,6 +22991,7 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         // support is compiled out of the helper when no echo used it
         "print_words_noesc" => &["sink"],
         "sink" => &[],
+        "pipe_argv" => &["sink"],
         "spawn" => &["sink", "exec_child"],
         "spawn_argv" => &["sink", "exec_child"],
         "capture_rc_argv" => &["cap_bytes"],
@@ -23338,6 +24089,20 @@ fn helper_source(h: &str) -> &'static str {
     let mut out = Vec::new();
     if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }
     (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))
+}"#,
+        "pipe_argv" => r#"fn __sh_pipe_argv(stages: &[Vec<&str>], input: &[u8]) -> i32 {
+    use std::process::Stdio;
+    let mut cmds = Vec::new(); for a in stages { let mut c = std::process::Command::new(a[0]); c.args(&a[1..]); cmds.push(c); }
+    let n = cmds.len(); let sink_on = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+    let mut prev = None; let mut chs = Vec::new();
+    for i in 0..n { let last = i + 1 == n;
+        if i == 0 { cmds[i].stdin(Stdio::piped()); } else if let Some(po) = prev.take() { cmds[i].stdin(Stdio::from(po)); }
+        if !last || sink_on { cmds[i].stdout(Stdio::piped()); }
+        match cmds[i].spawn() { Ok(mut ch) => { if !last { prev = ch.stdout.take(); } chs.push(ch); }, Err(_) => { for mut ch in chs { let _ = ch.kill(); let _ = ch.wait(); } return 1; } } }
+    let oh = chs.last_mut().unwrap().stdout.take().map(|mut so| std::thread::spawn(move || { let mut v = Vec::new(); let _ = std::io::Read::read_to_end(&mut so, &mut v); v }));
+    { if let Some(mut si) = chs[0].stdin.take() { let _ = std::io::Write::write_all(&mut si, input); } }
+    let mut rc = 0; for ch in &mut chs { rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1)); }
+    if let Some(h) = oh { let out = h.join().unwrap_or_default(); if !out.is_empty() { __sh_sink(&out); } } rc
 }"#,
         "cap_bytes" => r#"fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {
     let mut c = std::process::Command::new("bash");
@@ -34377,8 +35142,8 @@ echo \"[${u//#a/Q}]\"\n";
         ] {
             let prog = render_rs(src);
             assert!(
-                prog.contains("__sh_spawn"),
-                "a refused fs shape lost its shell route: {src:?}\n{prog}"
+                prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv("),
+                "a refused fs shape lost its exec route: {src:?}\n{prog}"
             );
         }
     }
@@ -34782,7 +35547,7 @@ echo \"[${u//#a/Q}]\"\n";
         ] {
             let prog = render_rs(src);
             assert!(
-                prog.contains("__sh_spawn("),
+                prog.contains("__sh_spawn(") || prog.contains("__sh_pipe_argv(") || prog.contains("__sh_spawn_argv("),
                 "{name}: the mis-read argv form was folded:\n{prog}"
             );
             assert!(
@@ -35329,7 +36094,7 @@ echo \"[${u//#a/Q}]\"\n";
         ] {
             let prog = render_rs(src);
             assert!(
-                prog.contains("__sh_spawn"),
+                prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv("),
                 "{name}: folded a shape it must refuse:\n{prog}"
             );
             assert!(
@@ -35465,7 +36230,7 @@ echo \"[${u//#a/Q}]\"\n";
         let mut bad: Vec<String> = Vec::new();
         for (name, src) in refused {
             let prog = render_rs(src);
-            if !prog.contains("__sh_spawn") {
+            if !(prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv(")) {
                 bad.push(format!("{name}: folded a shape it must refuse:\n{prog}"));
             }
         }
@@ -35806,8 +36571,14 @@ echo \"[${u//#a/Q}]\"\n";
             !dry.contains("fn __sh_mktemp("),
             "mktemp -u must not fold into a helper that creates the file:\n{dry}"
         );
+        // Two honest spellings run mktemp(1): the argv form
+        // `__sh_spawn_argv(&["mktemp","-u"], …)` when the size gate admits
+        // it, and the bash string `'mktemp' '-u'` when the gate refuses
+        // (a one-site render where the argv helper body costs more
+        // scaffold than the pruned bash body saves).
         assert!(
-            dry.contains("'mktemp' '-u'"),
+            (dry.contains("\"mktemp\"") && dry.contains("\"-u\""))
+                || dry.contains("'mktemp' '-u'"),
             "mktemp -u must still run mktemp(1) rather than vanish:\n{dry}"
         );
     }
