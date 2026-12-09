@@ -2114,9 +2114,13 @@ const P3_INJECT_CALLS: &[(&str, &str)] = &[
     ("__sh_native_ht(", "native_ht"),
     ("__sh_native_tr(", "native_tr"),
     ("__sh_native_sed(", "native_sed"),
-    ("__sh_native_grep(", "native_grep"),
+    ("__sh_gpf(", "gpf"),
     ("__sh_native_grep0(", "native_grep0"),
-    ("__sh_native_cmp(", "native_cmp"),
+    ("__sh_cpp0(", "cpp0"),
+    ("__sh_cpp1(", "cpp1"),
+    ("__sh_cppb(", "cppb"),
+    ("__sh_cppl(", "cppl"),
+    ("__sh_cpp(", "cpp"),
 ];
 
 /// The fold steps the pipeline runs after `string_spawns_to_argv`,
@@ -2362,9 +2366,16 @@ fn p4_peephole(text: &str, fam: &str) -> String {
             _ => None,
         }
     }
+    fn cmp_form_key(fl: u8) -> &'static str {
+        if fl & 7 == 0 { "cpp0" }
+        else if fl & 1 != 0 && fl & 6 == 0 { "cpp1" }
+        else if fl & 4 != 0 && fl & 3 == 0 { "cppb" }
+        else if fl & 2 != 0 && fl & 5 == 0 { "cppl" }
+        else { "cpp" }
+    }
     fn grep_plan(w: &[String]) -> Option<(u32, usize, String, String)> {
         let mut fl = 0u32;
-        let mut max = usize::MAX;
+        let max = usize::MAX;
         let mut i = 1usize;
         let mut pat: Option<String> = None;
         let mut seen_dd = false;
@@ -2392,19 +2403,6 @@ fn p4_peephole(text: &str, fam: &str) -> String {
                         'L' => fl |= 2048,
                         's' => fl |= 4096,
                         'o' => fl |= 8192,
-                        'm' => {
-                            let rest: String = chs[j + 1..].iter().collect();
-                            if !rest.is_empty() {
-                                max = rest.parse::<usize>().ok()?;
-                                j = chs.len();
-                                break;
-                            }
-                            i += 1;
-                            if i >= w.len() { return None; }
-                            max = w[i].parse::<usize>().ok()?;
-                            j = chs.len();
-                            break;
-                        }
                         'e' => {
                             let rest: String = chs[j + 1..].iter().collect();
                             if !rest.is_empty() {
@@ -2431,12 +2429,22 @@ fn p4_peephole(text: &str, fam: &str) -> String {
                 i += 1;
                 continue;
             }
-            return None;
+            break;
         }
         let pat = pat?;
         let fixed = fl & 32 != 0;
         if !fixed && !med_clear(&pat) { return None; }
         if pat.contains('\n') { return None; }
+        if fl & 8192 != 0 { return None; }
+        if fl & 1024 != 0 && fl & 2048 != 0 { return None; }
+        if fl & 2048 != 0 && (fl & 2) != 0 { return None; }
+        if fl & 2048 != 0 && (fl & 8) != 0 { return None; }
+        if fl & 8 != 0 && (fl & 2) != 0 { return None; }
+        if fl & 1024 != 0 && (fl & 8) != 0 { return None; }
+        if fl & 256 != 0 && fl & 512 != 0 { return None; }
+        if fl & 1 != 0 && fl & 1024 != 0 { return None; }
+        if fl & 1 != 0 && fl & 2048 != 0 { return None; }
+        if !fixed && !(pat.is_empty() || pat.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ' || c == '-' || c == '#')) { return None; }
         let file = if i < w.len() {
             if i + 1 != w.len() { return None; }
             w[i].clone()
@@ -2552,9 +2560,9 @@ fn p4_peephole(text: &str, fam: &str) -> String {
                         if words.first().map(|x| x.as_str()) == Some("grep") {
                             if let Some((fl, pat)) = grep_plan_lite(&words) {
                                 cand = Some(format!("__sh_native_grep0({}, {}, \"\", Some({}))", fl, p3_encode_rust(&pat), st));
-                            } else if let Some((fl, mx, pat, file)) = grep_plan(&words) {
+                            } else if let Some((fl, _mx, pat, file)) = grep_plan(&words) {
                                 if file.is_empty() {
-                                    cand = Some(format!("__sh_native_grep({}, {}, {}, \"\", Some({}))", fl, mx, p3_encode_rust(&pat), st));
+                                    cand = Some(format!("__sh_gpf({}, {}, \"\", Some({}))", fl, p3_encode_rust(&pat), st));
                                 }
                             }
                         } else if let Some((plan, _hk)) = argv_plan(&words) {
@@ -2578,14 +2586,15 @@ fn p4_peephole(text: &str, fam: &str) -> String {
                     let tail_none = parts.len() == 1 || parts[1].trim() == "None";
                     if tail_none {
                         if words.first().map(|x| x.as_str()) == Some("grep") {
-                            if let Some((fl, mx, pat, file)) = grep_plan(&words) {
+                            if let Some((fl, _mx, pat, file)) = grep_plan(&words) {
                                 if !file.is_empty() {
-                                    cand = Some(format!("__sh_native_grep({}, {}, {}, {}, None)", fl, mx, p3_encode_rust(&pat), p3_encode_rust(&file)));
+                                    cand = Some(format!("__sh_gpf({}, {}, {}, None)", fl, p3_encode_rust(&pat), p3_encode_rust(&file)));
                                 }
                             }
                         } else if words.first().map(|x| x.as_str()) == Some("cmp") {
                             if let Some((fl, nm, s1, s2, f1, f2)) = cmp_plan(&words) {
-                                cand = Some(format!("__sh_native_cmp({}, {}, {}, {}, {}, {})", fl, nm, s1, s2, p3_encode_rust(&f1), p3_encode_rust(&f2)));
+                                let key = cmp_form_key(fl);
+                                cand = Some(format!("__sh_{}({}, {}, {}, {}, {}, {})", key, fl, nm, s1, s2, p3_encode_rust(&f1), p3_encode_rust(&f2)));
                             }
                         } else if let Some((plan, hk)) = argv_plan(&words) {
                             if hk != "native_tr" && words.len() >= 2 && !words.last().map(|x| x.starts_with('-')).unwrap_or(true) {
@@ -2598,50 +2607,16 @@ fn p4_peephole(text: &str, fam: &str) -> String {
                 }
                 {
                     let key = format!("__sh_{}(", fam);
-                    if !cand.as_ref().map_or(false, |c| c.contains(&key)) { scan = at + name.len(); continue; }
+                    let plain = fam == "native_cmp" && cand.as_ref().map_or(false, |c| {
+                        c.contains("__sh_cpp0(") || c.contains("__sh_cpp1(") || c.contains("__sh_cppb(") || c.contains("__sh_cppl(") || c.contains("__sh_cpp(")
+                    });
+                    let plain_g = fam == "gpf" && cand.as_ref().map_or(false, |c| c.contains("__sh_gpf("));
+                    if !plain && !plain_g && !cand.as_ref().map_or(false, |c| c.contains(&key)) { scan = at + name.len(); continue; }
                 }
                 let Some(repl0) = cand else { scan = at + name.len(); continue; };
                 let repl = if kind == 0 {
                     format!("{{ let __sh_nb = {}; __sh_sink(&__sh_nb.0); __sh_nb.1 }}", repl0)
                 } else { repl0 };
-                // Phase 5: a sink site that sits inside a bare register
-                // store `__SH_RC.set(__sh_spawn_argv(…));` keeps the cell
-                // alive when a later line reads it (`println!("exit: {}",
-                // __SH_RC.get())`). In the argv form the fold took the
-                // store whole and the read with it (the read then had no
-                // producer the plan kept — see drop_dead_rc_stores); the
-                // native block store does NOT fold the same way, so the
-                // cell and both mentions survive. Refuse the native
-                // conversion at such a site and keep the argv spawn: the
-                // shrink-only pins charge rcStore/rcSolo/rcLoad/root for
-                // every kept mention. A tail store (the ExitCode reads
-                // the value) is exempt: fold_tail_register takes the
-                // native block whole there.
-                {
-                    let line_start = out[..at].rfind('\n').map(|v| v + 1).unwrap_or(0);
-                    let prefix = &out[line_start..at];
-                    let is_store_site = prefix.contains("__SH_RC.set(") || prefix.contains("__SH_RC.store(");
-                    if kind == 0 && is_store_site {
-                        // A `$?` read is a body line, not the ExitCode
-                        // tail line: skip tail lines when scanning the
-                        // rest of the body for a reader.
-                        let rest = &out[close..];
-                        // The pipestatus push line also reads the
-                        // register, but it reads the value this very
-                        // store wrote: after the native conversion the
-                        // push still reads the same status, so it is
-                        // NOT a `$?` print that keeps a cell the argv
-                        // form dropped. Only a reader that is neither
-                        // the tail nor that push counts.
-                        let later_reads = rest.lines().any(|l| {
-                            let l = l.trim();
-                            (l.contains("__SH_RC.get()") || l.contains("__SH_RC.load("))
-                                && !l.starts_with("std::process::ExitCode")
-                                && !l.contains("__SH_PIPESTATUS")
-                        });
-                        if later_reads { scan = at + name.len(); continue; }
-                    }
-                }
                 if p3_line_grows(&out, at, close, &repl) { scan = at + name.len(); continue; }
                 best = Some((at, close, repl));
                 break 'names;
@@ -2673,7 +2648,7 @@ fn string_spawns_to_argv(text: &str) -> String {
     // so the composition shrinks at every step by construction.
     let rc_marginal0 = !text.contains("__SH_RC");
     let mut cur = cand0.clone();
-    for fam in ["native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_grep0", "native_cmp"] {
+    for fam in ["native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_grep0", "native_cmp", "gpf"] {
         let cand = p4_peephole(&cur, fam);
         if cand == cur {
             continue;
@@ -2694,7 +2669,7 @@ fn string_spawns_to_argv(text: &str) -> String {
         // a tail site the fold takes whole passes and a `$?` print
         // the fold keeps fails. Files whose raw text had no register
         // at all keep the first-reach veto (`rc_marginal`) below.
-        let rc_marginal = rc_marginal0 && cand.contains("__sh_native_");
+        let rc_marginal = rc_marginal0 && (cand.contains("__sh_native_") || cand.contains("__sh_gpf(") || cand.contains("__sh_cpp"));
         // Probe symmetry: `p3_scaffold_bytes` charges +82 when the
         // register is named above `fn main` but no static declares it
         // there. Folding can name the register in `orig_t` through a
@@ -2729,8 +2704,10 @@ fn string_spawns_to_argv(text: &str) -> String {
         // count alone lets a small native win outvote a new cell —
         // which raises `rcStore`/`rcSolo`/`rcLoad` and the root
         // region, all pinned shrink-only. Refuse on any final gain.
+        let rc_static = |t: &str| t.lines().any(|l| l.contains("static __SH_RC"));
         let final_rc_gain = fin_cand_t.matches("__SH_RC").count()
-            > fin_cur_t.matches("__SH_RC").count();
+            > fin_cur_t.matches("__SH_RC").count()
+            || (rc_static(&fin_cand_t) && !rc_static(&fin_cur_t));
         if !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_cur)) {
             cur = cand;
         }
@@ -23096,7 +23073,7 @@ const HELPER_ORDER: &[&str] = &[
     "aindex",
     "div", "mod", "ret_rc", "capture", "run_traps", "lines",
     "rm", "mkdir", "touch", "catf", "cat_stmt", "mktemp", "basename_args", "dirname_args",
-    "sink", "native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_grep0", "native_cmp",
+    "sink", "native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep0", "gpf", "cpp0", "cpp1", "cppb", "cppl", "cpp",
 ];
 
 /// `__sh_*` names that are NOT in `HELPER_ORDER` but still own an
@@ -23661,11 +23638,15 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "native_sort" => &["sink"],
         "native_wc" => &["sink"],
         "native_ht" => &["sink"],
-        "native_grep" => &["sink"],
         "native_grep0" => &["sink"],
+        "gpf" => &["sink"],
+        "cpp0" => &["sink"],
+        "cpp1" => &["sink"],
+        "cppb" => &["sink"],
+        "cppl" => &["sink"],
+        "cpp" => &["sink"],
         "native_tr" => &["sink"],
         "native_sed" => &["sink"],
-        "native_cmp" => &["sink"],
         "rand" => &["cap_bytes"],
         "capture" => &[],
         "grepmatches" => &["regex"],
@@ -25289,43 +25270,87 @@ let(mut r,mut hit)=(Vec::new(),false);for l in &ls{if p.is_empty(){hit=true;if o
 if d.contains(&0)&&hit{eprint!("grep: {}: binary file matches\n",if input.is_none()&&!file.is_empty(){file}else{"(standard input)"});return(Vec::new(),0);}
 (r,i32::from(!hit))
 }"#,
-        "native_grep" => r#"fn __sh_native_grep(fl: u32, max: usize, pat: &str, file: &str, input: Option<&[u8]>) -> (Vec<u8>, i32) {
-    let ff = input.is_none() && !file.is_empty();
-    let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match std::fs::read(file) { Ok(b) => b, Err(e) => { if fl & 4096 == 0 { let es = e.to_string(); eprint!("grep: {}: {}\n", file, es.split(" (os error").next().unwrap_or(&es)); } return (Vec::new(), 2); } } };
-    let name = if ff { file } else { "(standard input)" };
-    let ci = fl & 16 != 0; let inv = fl & 1 != 0; let only = fl & 8192 != 0 && !inv; let pl: Vec<u8> = if ci { pat.to_ascii_lowercase().into_bytes() } else { pat.as_bytes().to_vec() };
-    let wd = |s: &[u8], j: usize| -> bool { let w = |c: u8| c.is_ascii_alphanumeric() || c == b'_'; (j == 0 || !w(s[j - 1])) && (j + pl.len() >= s.len() || !w(s[j + pl.len()])) };
-    let occ = |l: &[u8]| -> Vec<usize> { let s: Vec<u8> = if ci { l.to_ascii_lowercase() } else { l.to_vec() }; let mut v = Vec::new(); if pl.is_empty() { if fl & 194 == 0 { v.push(0); } return v; } let mut j = 0; while j + pl.len() <= s.len() { if s[j..j + pl.len()] == pl[..] && (fl & 64 == 0 || j == 0 && pl.len() == s.len()) && (fl & 128 == 0 || wd(&s, j)) { v.push(j); j += pl.len(); } else { j += 1; } } v };
-    let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect(); if lines.last().is_some_and(|l| l.is_empty()) { lines.pop(); }
-    let mut sel: Vec<(usize, Vec<usize>)> = Vec::new();
-    if max > 0 { for (i, l) in lines.iter().enumerate() { let o = occ(l); if !o.is_empty() != inv { sel.push((i, o)); if sel.len() >= max { break; } } } }
-    let any = !sel.is_empty(); let rc = i32::from(!any);
-    if fl & 8 != 0 { return (Vec::new(), rc); }
-    if fl & 3072 != 0 { let q = if any { fl & 1024 != 0 } else { fl & 2048 != 0 }; return (if q { format!("{}\n", name).into_bytes() } else { Vec::new() }, i32::from(!q)); }
-    if data.contains(&0) && any && fl & 2 == 0 && fl & 8192 == 0 { eprint!("grep: {}: binary file matches\n", name); return (Vec::new(), 0); }
-    let show = (ff || fl & 512 != 0) && fl & 256 == 0;
-    if fl & 2 != 0 { let c = if only { sel.iter().map(|x| x.1.len()).sum::<usize>() } else { sel.len() }; return ((if show { format!("{}:{}\n", name, c) } else { format!("{}\n", c) }).into_bytes(), rc); }
-    let mut out: Vec<u8> = Vec::new();
-    for (i, o) in &sel { let mut pre = Vec::new(); if show { pre.extend(format!("{}:", name).bytes()); } if fl & 4 != 0 { pre.extend(format!("{}:", i + 1).bytes()); }
-        if only { for &j in o { out.extend_from_slice(&pre); out.extend_from_slice(&lines[*i][j..j + pl.len()]); out.push(b'\n'); } } else { out.extend_from_slice(&pre); out.extend_from_slice(lines[*i]); out.push(b'\n'); } }
-    (out, rc)
+        "gpf" => r#"fn __sh_gpf(fl:u32,pat:&str,file:&str,input:Option<&[u8]>)->(Vec<u8>,i32){
+let d=match input{Some(b)=>b.to_vec(),None=>match std::fs::read(file){Ok(b)=>b,Err(e)=>{if fl&4096==0{let s=e.to_string();eprint!("grep: {}: {}\n",file,s.split(" (os error").next().unwrap_or(&s));}return(Vec::new(),2);}}};
+let name=if input.is_none()&&!file.is_empty(){file}else{"(standard input)"};
+let ci=fl&16!=0;let inv=fl&1!=0;
+let pl:Vec<u8>=if ci{pat.to_ascii_lowercase().into_bytes()}else{pat.as_bytes().to_vec()};
+let wd=|s:&[u8],j:usize|{let w=|c:u8|c.is_ascii_alphanumeric()||c==b'_';(j==0||!w(s[j-1]))&&(j+pl.len()>=s.len()||!w(s[j+pl.len()]))};
+let hit=|l:&[u8]|{let s:Vec<u8>=if ci{l.to_ascii_lowercase()}else{l.to_vec()};if pl.is_empty(){return !(fl&64!=0&&!s.is_empty()||fl&128!=0&&!s.is_empty());}let mut j=0;while j+pl.len()<=s.len(){if &s[j..j+pl.len()]==&pl[..]&&(fl&64==0||j==0&&pl.len()==s.len())&&(fl&128==0||wd(&s,j)){return true;}j+=1;}false};
+let mut ls:Vec<&[u8]>=d.split(|&b|b==10).collect();if ls.last().is_some_and(|x|x.is_empty()){ls.pop();}
+let mut sel:Vec<usize>=Vec::new();for(i,l)in ls.iter().enumerate(){if hit(l)!=inv{sel.push(i);}}
+let any=!sel.is_empty();let rc=i32::from(!any);
+if fl&8!=0{return(Vec::new(),rc);}
+if fl&3072!=0{let q=if any{fl&1024!=0}else{fl&2048!=0};return(if q{format!("{}\n",name).into_bytes()}else{Vec::new()},rc);}
+if d.contains(&0)&&any&&fl&2==0{eprint!("grep: {}: binary file matches\n",name);return(Vec::new(),0);}
+let show=fl&512!=0&&fl&256==0;
+if fl&2!=0{let c=sel.len();return(if show{format!("{}:{}\n",name,c).into_bytes()}else{format!("{}\n",c).into_bytes()},rc);}
+let mut out:Vec<u8>=Vec::new();for&i in &sel{if show{out.extend(format!("{}:",name).bytes());}if fl&4!=0{out.extend(format!("{}:",i+1).bytes());}out.extend_from_slice(ls[i]);out.push(10);}
+(out,rc)
 }"#,
-        "native_cmp" => r#"fn __sh_native_cmp(fl: u8, nmax: usize, sk1: usize, sk2: usize, f1: &str, f2: &str) -> (Vec<u8>, i32) {
-    let rd = |f: &str| -> Result<Vec<u8>, String> { std::fs::read(f).map_err(|e| { let es = e.to_string(); format!("cmp: {}: {}\n", f, es.split(" (os error").next().unwrap_or(&es)) }) };
-    let (a0, b0) = match (rd(f1), rd(f2)) { (Ok(a), Ok(b)) => (a, b), (Err(m), _) => { eprint!("{}", m); return (Vec::new(), 2); }, (_, Err(m)) => { eprint!("{}", m); return (Vec::new(), 2); } };
-    let (a, b) = (&a0[sk1.min(a0.len())..], &b0[sk2.min(b0.len())..]);
-    let (la, lb) = (nmax.min(a.len()), nmax.min(b.len())); let m = la.min(lb);
-    let diff = (0..m).find(|&i| a[i] != b[i]);
-    let mut out: Vec<u8> = Vec::new();
-    if fl & 2 != 0 && fl & 1 == 0 && diff.is_some() { for i in 0..m { if a[i] != b[i] { out.extend(format!("{} {:3o} {:3o}\n", i + 1, a[i], b[i]).bytes()); } } return (out, 1); }
-    if let Some(i) = diff { if fl & 1 == 0 { let ln = 1 + a[..i].iter().filter(|&&c| c == b'\n').count(); let mut s = format!("{} {} differ: byte {}, line {}", f1, f2, i + 1, ln); if fl & 4 != 0 { let ch = |x: u8| -> String { if (32..127).contains(&x) { (x as char).to_string() } else { let y = if x < 128 { x } else { x - 128 }; let c = if y < 32 { format!("^{}", (y + 64) as char) } else { "^?".to_string() }; if x < 128 { c } else { format!("M-{}", c) } } }; s.push_str(&format!(" is {:3o} {} {:3o} {}", a[i], ch(a[i]), b[i], ch(b[i]))); } s.push('\n'); out.extend(s.bytes()); } return (out, 1); }
-    if la == lb { return (out, 0); }
-    if fl & 1 != 0 { return (out, 1); }
-    let (sf, sl, sd): (&str, usize, &[u8]) = if a.len() < b.len() { (f1, m, &a[..m]) } else { (f2, m, &b[..m]) };
-    if sl == 0 { eprint!("cmp: EOF on ‘{}’ which is empty\n", sf); }
-    else if fl & 2 != 0 { eprint!("cmp: EOF on ‘{}’ after byte {}\n", sf, sl); }
-    else { let nl = sd.iter().filter(|&&c| c == b'\n').count(); if sd.last() == Some(&b'\n') { eprint!("cmp: EOF on ‘{}’ after byte {}, line {}\n", sf, sl, nl); } else { eprint!("cmp: EOF on ‘{}’ after byte {}, in line {}\n", sf, sl, nl + 1); } }
-    (out, 1)
+        "cpp" => r#"fn __sh_cpp(fl:u8,nmax:usize,sk1:usize,sk2:usize,f1:&str,f2:&str)->(Vec<u8>,i32){
+let rd=|f:&str|match std::fs::read(f){Ok(b)=>b,Err(e)=>{let s=e.to_string();eprint!("cmp: {}: {}\n",f,s.split(" (os error").next().unwrap_or(&s));std::process::exit(2);}};
+let(a0,b0)=(rd(f1),rd(f2));
+let a=&a0[sk1.min(a0.len())..];let b=&b0[sk2.min(b0.len())..];
+let(la,lb)=(nmax.min(a.len()),nmax.min(b.len()));let m=la.min(lb);
+let df=(0..m).find(|&i|a[i]!=b[i]);
+if fl&1!=0{return(Vec::new(),i32::from(df.is_some()));}
+if fl&2!=0{if let Some(_i)=df{let mut o=Vec::new();for j in 0..m{if a[j]!=b[j]{o.extend(format!("{:2} {:3o} {:3o}\n",j+1,a[j],b[j]).bytes());}}if la!=lb{let(sf,sl)=if a.len()<b.len()||la<lb{(f1,m)}else{(f2,m)};eprint!("cmp: EOF on ‘{}’ after byte {}\n",sf,sl);}return(o,1);}if la!=lb{let(sf,sl)=if a.len()<b.len()||la<lb{(f1,m)}else{(f2,m)};eprint!("cmp: EOF on ‘{}’ after byte {}\n",sf,sl);return(Vec::new(),1);}return(Vec::new(),0);}
+if let Some(i)=df{let nl=1+a[..i].iter().filter(|&&c|c==10).count();let mut s=format!("{} {} differ: byte {}, line {}",f1,f2,i+1,nl);if fl&4!=0{let ch=|x:u8|{let(y,pfx)=if x<128{(x,"")}else{(x-128,"M-")};let c=if y<32{format!("^{}",(y+64)as char)}else if y==127{"^?".to_string()}else{(y as char).to_string()};format!("{}{}",pfx,c)};s.push_str(&format!(" is {:3o} {} {:3o} {}",a[i],ch(a[i]),b[i],ch(b[i])));}s.push('\n');return(s.into_bytes(),1);}
+if la==lb{return(Vec::new(),0);}
+let(sf,sl,sd)=if a.len()<b.len()||la<lb{(f1,m,&a[..m])}else{(f2,m,&b[..m])};
+if sl==0{eprint!("cmp: EOF on ‘{}’ which is empty\n",sf);}
+else if fl&2!=0{eprint!("cmp: EOF on ‘{}’ after byte {}\n",sf,sl);}
+else{let nl=sd.iter().filter(|&&c|c==10).count();let pre=if sd.last()==Some(&10){format!("cmp: EOF on ‘{}’ after byte {}, line {}\n",sf,sl,nl)}else{format!("cmp: EOF on ‘{}’ after byte {}, in line {}\n",sf,sl,nl+1)};eprint!("{}",pre);}
+(Vec::new(),1)
+}"#,
+        "cpp0" => r#"fn __sh_cpp0(_fl:u8,nmax:usize,sk1:usize,sk2:usize,f1:&str,f2:&str)->(Vec<u8>,i32){
+let rd=|f:&str|match std::fs::read(f){Ok(b)=>b,Err(e)=>{let s=e.to_string();eprint!("cmp: {}: {}\n",f,s.split(" (os error").next().unwrap_or(&s));std::process::exit(2);}};
+let(a0,b0)=(rd(f1),rd(f2));
+let a=&a0[sk1.min(a0.len())..];let b=&b0[sk2.min(b0.len())..];
+let(la,lb)=(nmax.min(a.len()),nmax.min(b.len()));let m=la.min(lb);
+if let Some(i)=(0..m).find(|&i|a[i]!=b[i]){let nl=1+a[..i].iter().filter(|&&c|c==10).count();return(format!("{} {} differ: byte {}, line {}\n",f1,f2,i+1,nl).into_bytes(),1);}
+if la==lb{return(Vec::new(),0);}
+let(sf,sl,sd)=if a.len()<b.len()||la<lb{(f1,m,&a[..m])}else{(f2,m,&b[..m])};
+if sl==0{eprint!("cmp: EOF on ‘{}’ which is empty\n",sf);}else{let nl=sd.iter().filter(|&&c|c==10).count();eprint!("cmp: EOF on ‘{}’ after byte {}, {}\n",sf,sl,if sd.last()==Some(&10){format!("line {}",nl)}else{format!("in line {}",nl+1)});}
+(Vec::new(),1)
+}"#,
+        "cpp1" => r#"fn __sh_cpp1(fl:u8,nmax:usize,sk1:usize,sk2:usize,f1:&str,f2:&str)->(Vec<u8>,i32){
+let rd=|f:&str|match std::fs::read(f){Ok(b)=>b,Err(e)=>{let s=e.to_string();eprint!("cmp: {}: {}\n",f,s.split(" (os error").next().unwrap_or(&s));std::process::exit(2);}};
+let(a0,b0)=(rd(f1),rd(f2));
+let a=&a0[sk1.min(a0.len())..];let b=&b0[sk2.min(b0.len())..];
+let(la,lb)=(nmax.min(a.len()),nmax.min(b.len()));let m=la.min(lb);
+let df=(0..m).find(|&i|a[i]!=b[i]);
+if fl&1!=0{return(Vec::new(),i32::from(df.is_some()));}
+if let Some(i)=df{let nl=1+a[..i].iter().filter(|&&c|c==10).count();return(format!("{} {} differ: byte {}, line {}\n",f1,f2,i+1,nl).into_bytes(),1);}
+if la==lb{return(Vec::new(),0);}
+let(sf,sl,sd)=if a.len()<b.len()||la<lb{(f1,m,&a[..m])}else{(f2,m,&b[..m])};
+if sl==0{eprint!("cmp: EOF on ‘{}’ which is empty\n",sf);}else{let nl=sd.iter().filter(|&&c|c==10).count();if sd.last()==Some(&10){eprint!("cmp: EOF on ‘{}’ after byte {}, line {}\n",sf,sl,nl);}else{eprint!("cmp: EOF on ‘{}’ after byte {}, in line {}\n",sf,sl,nl+1);}}
+(Vec::new(),1)
+}"#,
+        "cppb" => r#"fn __sh_cppb(fl:u8,nmax:usize,sk1:usize,sk2:usize,f1:&str,f2:&str)->(Vec<u8>,i32){
+let rd=|f:&str|match std::fs::read(f){Ok(b)=>b,Err(e)=>{let s=e.to_string();eprint!("cmp: {}: {}\n",f,s.split(" (os error").next().unwrap_or(&s));std::process::exit(2);}};
+let(a0,b0)=(rd(f1),rd(f2));
+let a=&a0[sk1.min(a0.len())..];let b=&b0[sk2.min(b0.len())..];
+let(la,lb)=(nmax.min(a.len()),nmax.min(b.len()));let m=la.min(lb);
+if let Some(i)=(0..m).find(|&i|a[i]!=b[i]){let nl=1+a[..i].iter().filter(|&&c|c==10).count();let mut s=format!("{} {} differ: byte {}, line {}",f1,f2,i+1,nl);if fl&4!=0{let ch=|x:u8|{let(y,pfx)=if x<128{(x,"")}else{(x-128,"M-")};let c=if y<32{format!("^{}",(y+64)as char)}else if y==127{"^?".to_string()}else{(y as char).to_string()};format!("{}{}",pfx,c)};s.push_str(&format!(" is {:3o} {} {:3o} {}",a[i],ch(a[i]),b[i],ch(b[i])));}s.push('\n');return(s.into_bytes(),1);}
+if la==lb{return(Vec::new(),0);}
+let(sf,sl,sd)=if a.len()<b.len()||la<lb{(f1,m,&a[..m])}else{(f2,m,&b[..m])};
+if sl==0{eprint!("cmp: EOF on ‘{}’ which is empty\n",sf);}else{let nl=sd.iter().filter(|&&c|c==10).count();if sd.last()==Some(&10){eprint!("cmp: EOF on ‘{}’ after byte {}, line {}\n",sf,sl,nl);}else{eprint!("cmp: EOF on ‘{}’ after byte {}, in line {}\n",sf,sl,nl+1);}}
+(Vec::new(),1)
+}"#,
+        "cppl" => r#"fn __sh_cppl(fl:u8,nmax:usize,sk1:usize,sk2:usize,f1:&str,f2:&str)->(Vec<u8>,i32){
+let rd=|f:&str|match std::fs::read(f){Ok(b)=>b,Err(e)=>{let s=e.to_string();eprint!("cmp: {}: {}\n",f,s.split(" (os error").next().unwrap_or(&s));std::process::exit(2);}};
+let(a0,b0)=(rd(f1),rd(f2));
+let a=&a0[sk1.min(a0.len())..];let b=&b0[sk2.min(b0.len())..];
+let(la,lb)=(nmax.min(a.len()),nmax.min(b.len()));let m=la.min(lb);
+let df=(0..m).find(|&i|a[i]!=b[i]);
+if fl&2!=0{if df.is_some(){let mut o=Vec::new();for j in 0..m{if a[j]!=b[j]{o.extend(format!("{:2} {:3o} {:3o}\n",j+1,a[j],b[j]).bytes());}}if la!=lb{let(sf,sl)=if a.len()<b.len()||la<lb{(f1,m)}else{(f2,m)};eprint!("cmp: EOF on ‘{}’ after byte {}\n",sf,sl);}return(o,1);}if la!=lb{let(sf,sl)=if a.len()<b.len()||la<lb{(f1,m)}else{(f2,m)};eprint!("cmp: EOF on ‘{}’ after byte {}\n",sf,sl);return(Vec::new(),1);}return(Vec::new(),0);}
+if let Some(i)=df{let nl=1+a[..i].iter().filter(|&&c|c==10).count();return(format!("{} {} differ: byte {}, line {}\n",f1,f2,i+1,nl).into_bytes(),1);}
+if la==lb{return(Vec::new(),0);}
+let(sf,sl,sd)=if a.len()<b.len()||la<lb{(f1,m,&a[..m])}else{(f2,m,&b[..m])};
+if sl==0{eprint!("cmp: EOF on ‘{}’ which is empty\n",sf);}else{let nl=sd.iter().filter(|&&c|c==10).count();if sd.last()==Some(&10){eprint!("cmp: EOF on ‘{}’ after byte {}, line {}\n",sf,sl,nl);}else{eprint!("cmp: EOF on ‘{}’ after byte {}, in line {}\n",sf,sl,nl+1);}}
+(Vec::new(),1)
 }"#,
         _ => {
             // A name that is not registered here is dropped by the
