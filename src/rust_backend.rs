@@ -2123,7 +2123,7 @@ const P3_INJECT_CALLS: &[(&str, &str)] = &[
 /// gate probe (`p3_folded_probe`) and the real pipeline in
 /// `shir_to_rust` both run these steps, so the probe can never drift
 /// from the shipped folds. Steps are named so a missing name fails
-/// loudly (see `fold_step`) instead of silently skipping a fold.
+/// loudly instead of silently skipping a fold.
 const FOLD_STEPS: &[&str] = &[
     "prune_unused_helpers",
     "strip_dead_child_stdin",
@@ -2158,14 +2158,17 @@ fn fold_steps(text: String, steps: &[&str]) -> String {
     text
 }
 
-/// The folds the gate's final check runs on top of the probe steps:
-/// the dead-register-store drop and the tail fold the pipeline runs
-/// after the probe steps, then a last prune. One shared list with
-/// `shir_to_rust` (see `FOLD_STEPS`), so the final check can never
-/// drift from the shipped folds. The pipeline runs these steps between
-/// its two `prune_unused_helpers` calls; this list repeats the input
-/// prune first so it stays correct on raw text where the probe's
-/// prune has not run yet.
+/// The folds the gate's final check runs: the probe's first prune,
+/// the dead-child folds and trap drop, then the dead-register-store
+/// drop and tail fold the pipeline runs after its prunes, then a
+/// last prune. The capture/sink folds are NOT here: the final check
+/// measures the pre-spelling text, like the probe. Every step name
+/// is an arm of `fold_steps`, so a renamed step fails loudly in
+/// both places.
+/// `FOLD_STEPS` without the capture/sink middle, plus the two
+/// register folds. Built by hand below (const concat is not stable
+/// for slices of `&str` in this form); the test
+/// `fold_lists_only_name_real_steps` guards both lists.
 const FOLD_FINAL_STEPS: &[&str] = &[
     "prune_unused_helpers",
     "strip_dead_child_stdin",
@@ -2260,16 +2263,14 @@ fn p3_injected(t: &str) -> String {
 /// argv spawn. The final scaffold gate in `string_spawns_to_argv`
 /// takes the whole candidate only when its folded scaffold does not
 /// grow.
-fn p4_peephole(text: &str) -> String { p4_peephole_fam(text, None) }
-
-/// Per-family variant of [`p4_peephole`]: `fam` names ONE native helper
+/// `fam` names ONE native helper
 /// key (`native_sort`, `native_wc`, `native_ht`, `native_tr`,
-/// `native_sed`, `native_grep`, `native_cmp`); `None` converts every
-/// family. The Phase-5 wrapper gates each family on its own, so a
+/// `native_sed`, `native_grep`, `native_cmp`). The wrapper in
+/// `string_spawns_to_argv` gates each family on its own, so a
 /// refused grep (whose 2.3 KB body almost never pays for itself in a
 /// file that keeps a bash spawn for other sites) cannot veto a sort or
 /// a cmp conversion in the same render.
-fn p4_peephole_fam(text: &str, fam: Option<&str>) -> String {
+fn p4_peephole(text: &str, fam: &str) -> String {
     fn args_of(out: &str, at: usize, name: &str) -> Option<(usize, Vec<String>)> {
         if at > 0 {
             let c = out.as_bytes()[at - 1];
@@ -2561,8 +2562,8 @@ fn p4_peephole_fam(text: &str, fam: Option<&str>) -> String {
                         }
                     }
                 }
-                if let Some(f) = fam {
-                    let key = format!("__sh_{}(", f);
+                {
+                    let key = format!("__sh_{}(", fam);
                     if !cand.as_ref().map_or(false, |c| c.contains(&key)) { scan = at + name.len(); continue; }
                 }
                 let Some(repl0) = cand else { scan = at + name.len(); continue; };
@@ -2636,9 +2637,10 @@ fn string_spawns_to_argv(text: &str) -> String {
     // and never pins a fresh `__SH_RC`. Accepted families compose
     // sequentially: each one converts from the previous accepted text,
     // so the composition shrinks at every step by construction.
+    let rc_marginal0 = !text.contains("__SH_RC");
     let mut cur = cand0.clone();
     for fam in ["native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_cmp"] {
-        let cand = p4_peephole_fam(&cur, Some(fam));
+        let cand = p4_peephole(&cur, fam);
         if cand == cur {
             continue;
         }
@@ -2658,7 +2660,7 @@ fn string_spawns_to_argv(text: &str) -> String {
         // a tail site the fold takes whole passes and a `$?` print
         // the fold keeps fails. Files whose raw text had no register
         // at all keep the first-reach veto (`rc_marginal`) below.
-        let rc_marginal = !text.contains("__SH_RC") && cand.contains("__sh_native_");
+        let rc_marginal = rc_marginal0 && cand.contains("__sh_native_");
         // Probe symmetry: `p3_scaffold_bytes` charges +82 when the
         // register is named above `fn main` but no static declares it
         // there. Folding can name the register in `orig_t` through a
@@ -2695,9 +2697,7 @@ fn string_spawns_to_argv(text: &str) -> String {
         // region, all pinned shrink-only. Refuse on any final gain.
         let final_rc_gain = fin_cand_t.matches("__SH_RC").count()
             > fin_cur_t.matches("__SH_RC").count();
-        if probe <= orig && !gained_rc && !final_rc_gain {
-            cur = cand;
-        } else if probe == orig && !gained_rc && !final_rc_gain && fin_cand < fin_cur {
+        if !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_cur)) {
             cur = cand;
         }
     }
@@ -4791,15 +4791,15 @@ fn strip_helper_comments(text: String) -> String {
 /// untouched. Removing the call lines only: the caller still stores
 /// `__sh_final` and returns the same exit code.
 fn drop_empty_trap_call(text: String) -> String {
-    const EMPTY: &str = "    let hs = Vec::<String>::new();\n";
-    if !text.contains("fn __sh_run_traps()") || !text.contains(EMPTY) {
-        return text;
-    }
-    // the empty arm must be in the run_traps body, not some other helper
-    let def = text.find("fn __sh_run_traps()").unwrap();
+    // The folded empty-trap shape is exact and rare, so this guard is
+    // cheap: the call stays unless the run_traps BODY itself holds
+    // the empty-handler line. A real trap keeps the `mem::take`
+    // spelling in that body and is untouched.
+    const EMPTY: &str = "let hs = Vec::<String>::new();";
+    let Some(def) = text.find("fn __sh_run_traps()") else { return text };
     let tail = &text[def..];
     let body_end = tail.find("\n}").map(|i| def + i).unwrap_or(text.len());
-    if !text[def..body_end].contains(EMPTY.trim()) {
+    if !text[def..body_end].contains(EMPTY) {
         return text;
     }
     text.replace("__sh_run_traps();", "{}")
@@ -7423,21 +7423,19 @@ fn fold_tail_register(text: String) -> String {
     // output) and returns the status — byte-for-byte the same program,
     // minus the register cell. Only this exact block prefix folds.
     let is_native_block = value.trim_start().starts_with("{ let __sh_nb = __sh_native_");
+    // One literal scan serves both guards: a `;` inside a literal is
+    // text, and a brace inside a literal does not nest. Brace depth
+    // is counted on code bytes only (the same pass that masks the
+    // literals), so the two `;` tests below share one walk.
     let mask = string_literal_mask(value.as_bytes());
     let brace_at: Vec<bool> = {
         let mut v = vec![false; value.len()];
         let mut depth = 0i32;
-        let mut in_str = false;
-        let mut esc = false;
-        for (k, ch) in value.char_indices() {
-            if in_str {
-                if esc { esc = false; } else if ch == '\\' { esc = true; } else if ch == '"' { in_str = false; }
-                continue;
-            }
-            match ch {
-                '"' => in_str = true,
-                '{' => { depth += 1; if depth > 0 { v[k] = true; } }
-                '}' => { if depth > 0 { v[k] = true; } depth -= 1; }
+        for (k, b) in value.bytes().enumerate() {
+            if mask[k] { continue; }
+            match b {
+                b'{' => { depth += 1; v[k] = true; }
+                b'}' => { if depth > 0 { v[k] = true; } depth -= 1; }
                 _ => { if depth > 0 { v[k] = true; } }
             }
         }
@@ -31973,6 +31971,29 @@ fn collect_reads_arith(a: &ArithAst, out: &mut BTreeSet<String>) {
 mod tests {
     use super::*;
     use crate::Parser;
+
+    /// Every name in every shared fold list must be a real `fold_steps`
+    /// arm; a typo there panics at render time instead of failing here.
+    #[test]
+    fn fold_lists_only_name_real_steps() {
+        const REAL: &[&str] = &[
+            "prune_unused_helpers", "strip_dead_child_stdin", "strip_dead_child_stdout",
+            "drop_empty_trap_call", "fold_capture_status", "delegate_capture_plumbing",
+            "fold_capture_only_sink", "fold_stdout_only_sink", "fold_tail_register",
+            "drop_dead_rc_stores",
+        ];
+        for list in [FOLD_STEPS, FOLD_FINAL_STEPS, FOLD_PIPELINE_EARLY_STEPS, FOLD_POST_SPELLING_STEPS] {
+            for step in list {
+                assert!(REAL.contains(step), "unknown fold step: {step}");
+            }
+        }
+        // The gate probe and the final check agree on the shared prefix:
+        // both start prune, dead-child folds, trap drop. The final list
+        // then drops the capture middle and adds the register folds.
+        assert_eq!(&FOLD_FINAL_STEPS[..4], &FOLD_STEPS[..4]);
+        assert_eq!(FOLD_FINAL_STEPS[4], "drop_dead_rc_stores");
+        assert_eq!(FOLD_FINAL_STEPS[5], "fold_tail_register");
+    }
 
     fn render(src: &str) -> String {
         let commands = Parser::new(src).parse().expect("parse");
