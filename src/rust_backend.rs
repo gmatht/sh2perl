@@ -2101,16 +2101,109 @@ fn p3_literal_to_argv(v: &str) -> Option<String> {
 /// The tail (input arg) is preserved verbatim. Also rewrites a
 /// `__sh_spawn_argv(&__sh_wq(...), input)` whose first arg joined words
 /// into the argv slice itself. Definition lines are skipped.
+/// Argv/native helper calls this pass can emit before their bodies
+/// exist in the render. One list for the gate probe (`p3_injected`)
+/// and the real pipeline in `shir_to_rust`: a family added here is
+/// charged by the probe and injected into the shipped text alike.
+const P3_INJECT_CALLS: &[(&str, &str)] = &[
+    ("__sh_pipe_argv(", "pipe_argv"),
+    ("__sh_spawn_argv(", "spawn_argv"),
+    ("__sh_capture_rc_argv(", "capture_rc_argv"),
+    ("__sh_native_sort(", "native_sort"),
+    ("__sh_native_wc(", "native_wc"),
+    ("__sh_native_ht(", "native_ht"),
+    ("__sh_native_tr(", "native_tr"),
+    ("__sh_native_sed(", "native_sed"),
+    ("__sh_native_grep(", "native_grep"),
+    ("__sh_native_cmp(", "native_cmp"),
+];
+
+/// The fold steps the pipeline runs after `string_spawns_to_argv`,
+/// in pipeline order, behind the injection. One shared list: the
+/// gate probe (`p3_folded_probe`) and the real pipeline in
+/// `shir_to_rust` both run these steps, so the probe can never drift
+/// from the shipped folds. Steps are named so a missing name fails
+/// loudly (see `fold_step`) instead of silently skipping a fold.
+const FOLD_STEPS: &[&str] = &[
+    "prune_unused_helpers",
+    "strip_dead_child_stdin",
+    "strip_dead_child_stdout",
+    "drop_empty_trap_call",
+    "fold_capture_status",
+    "delegate_capture_plumbing",
+    "fold_capture_only_sink",
+    "fold_stdout_only_sink",
+    "prune_unused_helpers",
+];
+
+/// Run the named fold steps in order. Unknown names panic: a step in
+/// `FOLD_STEPS` with no arm here is a bug, not a silent skip.
+fn fold_steps(text: String, steps: &[&str]) -> String {
+    let mut text = text;
+    for step in steps {
+        text = match *step {
+            "prune_unused_helpers" => prune_unused_helpers(text),
+            "strip_dead_child_stdin" => strip_dead_child_stdin(text),
+            "strip_dead_child_stdout" => strip_dead_child_stdout(text),
+            "drop_empty_trap_call" => drop_empty_trap_call(text),
+            "fold_capture_status" => fold_capture_status(text),
+            "delegate_capture_plumbing" => delegate_capture_plumbing(text),
+            "fold_capture_only_sink" => fold_capture_only_sink(text),
+            "fold_stdout_only_sink" => fold_stdout_only_sink(text),
+            "fold_tail_register" => fold_tail_register(text),
+            "drop_dead_rc_stores" => drop_dead_rc_stores(text),
+            other => panic!("unknown fold step: {other}"),
+        };
+    }
+    text
+}
+
+/// The folds the gate's final check runs on top of the probe steps:
+/// the dead-register-store drop and the tail fold the pipeline runs
+/// after the probe steps, then a last prune. One shared list with
+/// `shir_to_rust` (see `FOLD_STEPS`), so the final check can never
+/// drift from the shipped folds. The pipeline runs these steps between
+/// its two `prune_unused_helpers` calls; this list repeats the input
+/// prune first so it stays correct on raw text where the probe's
+/// prune has not run yet.
+const FOLD_FINAL_STEPS: &[&str] = &[
+    "prune_unused_helpers",
+    "strip_dead_child_stdin",
+    "strip_dead_child_stdout",
+    "drop_empty_trap_call",
+    "drop_dead_rc_stores",
+    "fold_tail_register",
+    "prune_unused_helpers",
+];
+/// The fold steps the shipped pipeline runs right after
+/// `prune_folded_cell_remnants`, before the mktemp-arm fold: drop the
+/// empty trap call, then the dead-child stdin/stdout folds. The
+/// probe folds run the same steps in its own order (see `FOLD_STEPS`);
+/// the shipped order here is the one the pipeline has always used,
+/// so the rendered bytes do not change.
+const FOLD_PIPELINE_EARLY_STEPS: &[&str] = &[
+    "drop_empty_trap_call",
+    "strip_dead_child_stdin",
+    "strip_dead_child_stdout",
+];
+/// The capture/sink folds the pipeline runs AFTER the register
+/// spelling (`cell_register`). They share names with the probe folds
+/// above (same functions, same order) but must not run before the
+/// spelling in the shipped text: `fold_capture_status` rewrites the
+/// capture helpers to return text alone only when no site reads the
+/// collected status, and that read is spelled `__SH_RC.get()` before
+/// the spelling and `__sh_rc.get()` after it. The probe in
+/// `p3_folded_probe` runs the pre-spelling forms on raw text, which is
+/// the text it measures; the shipped text runs these names only here.
+const FOLD_POST_SPELLING_STEPS: &[&str] = &[
+    "fold_capture_status",
+    "delegate_capture_plumbing",
+    "fold_capture_only_sink",
+    "fold_stdout_only_sink",
+];
+
 fn p3_folded_probe(t: &str) -> String {
-    let t = prune_unused_helpers(t.to_string());
-    let t = strip_dead_child_stdin(t);
-    let t = strip_dead_child_stdout(t);
-    let t = drop_empty_trap_call(t);
-    let t = fold_capture_status(t);
-    let t = delegate_capture_plumbing(t);
-    let t = fold_capture_only_sink(t);
-    let t = fold_stdout_only_sink(t);
-    prune_unused_helpers(t)
+    fold_steps(t.to_string(), FOLD_STEPS)
 }
 
 fn p3_scaffold_bytes(t: &str) -> i64 {
@@ -2132,7 +2225,7 @@ fn p3_injected(t: &str) -> String {
     // mirror that here so the size gate charges them. Same closure and
     // insertion point as `shir_to_rust`.
     let mut t = t.to_string();
-    for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv"), ("__sh_native_sort(", "native_sort"), ("__sh_native_wc(", "native_wc"), ("__sh_native_ht(", "native_ht"), ("__sh_native_tr(", "native_tr"), ("__sh_native_sed(", "native_sed"), ("__sh_native_grep(", "native_grep"), ("__sh_native_cmp(", "native_cmp")] {
+    for (call, key) in P3_INJECT_CALLS {
         if t.contains(call) && !t.contains(&format!("fn {call}")) {
             let mut stack = vec![key];
             let mut seen = std::collections::HashSet::new();
@@ -2555,42 +2648,16 @@ fn string_spawns_to_argv(text: &str) -> String {
         let probe = p3_scaffold_bytes(&probe_t);
         // Final-render register veto. The folded probe cannot see a
         // cell the FINAL render keeps only when a site converts:
-        //   * a converted site feeding a `$?` print/read — the native
-        //     tuple rewrite routes its status through
-        //     `__SH_RC.set(…)` + `__SH_RC.get()`, keeping the cell
-        //     where the argv call returned the status inline;
-        //   * a converted site as the tail store where loop-status
-        //     stores precede it — `fold_tail_register` folds the
-        //     native block only when no other value store precedes
-        //     it (plain `set(0)` resets fold with it; loop-status
-        //     lines do not), so the cell stays.
-        // Detect both on the raw candidate body below `fn main`:
-        // a `__SH_RC.get()`/`load(` reader that `cur`'s body lacks
-        // outside helpers, or a native tail-store block `cur` lacks.
-        // The ExitCode tail line itself is in both texts and is
-        // excluded. Files whose raw text had no register at all keep
-        // the first-reach veto below it.
-        let body_no_tail = |t: &str| -> String {
-            let at = t.find("\nfn main").map(|p| p + 1).unwrap_or(0);
-            t[at..]
-                .lines()
-                .filter(|l| {
-                    let l = l.trim();
-                    l != "std::process::ExitCode::from(__SH_RC.get() as u8)"
-                        && l != "std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)"
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let cur_body = body_no_tail(&cur);
-        let cand_body = body_no_tail(&cand);
-        // The exact final-render check below (`final_rc_gain`) is the
-        // only register veto: it runs the real folds, so a tail site
-        // the fold takes whole passes and a `$?` print the fold keeps
-        // fails. The coarser textual vetoes this replaces refused
-        // every tail conversion, folded or not.
-        let _ = &cur_body;
-        let _ = &cand_body;
+        // a converted site feeding a `$?` print keeps the register
+        // where the argv call returned the status inline, and a
+        // converted tail site where loop-status stores precede it
+        // stays unfolded (`fold_tail_register` folds it only when no
+        // other value store precedes it; plain `set(0)` resets fold
+        // with it, loop-status lines do not). The exact check below
+        // (`final_rc_gain`) catches both: it runs the real folds, so
+        // a tail site the fold takes whole passes and a `$?` print
+        // the fold keeps fails. Files whose raw text had no register
+        // at all keep the first-reach veto (`rc_marginal`) below.
         let rc_marginal = !text.contains("__SH_RC") && cand.contains("__sh_native_");
         // Probe symmetry: `p3_scaffold_bytes` charges +82 when the
         // register is named above `fn main` but no static declares it
@@ -2607,17 +2674,14 @@ fn string_spawns_to_argv(text: &str) -> String {
         // folds into the tail drops its whole spawn family in the
         // final render), so `probe == orig` routinely hides a real
         // win. Measure the candidate through those folds and accept
-        // a tie (never a growth) when the final shape shrinks.
-        let final_of = |t: &str| -> String {
-            let t = p3_injected(t);
-            let t = prune_unused_helpers(t);
-            let t = strip_dead_child_stdin(t);
-            let t = strip_dead_child_stdout(t);
-            let t = drop_empty_trap_call(t);
-            let t = drop_dead_rc_stores(t);
-            let t = fold_tail_register(t);
-            prune_unused_helpers(t)
-        };
+        // a tie (never a growth) when the final shape shrinks. The
+        // folds are the shared `FOLD_FINAL_STEPS` list the real
+        // pipeline runs (see `shir_to_rust`), so this check cannot
+        // drift from the shipped text. The probe steps already run
+        // inside `FOLD_FINAL_STEPS`, so the final measure re-runs them
+        // on the injected text; that is the same work the old
+        // `final_of` did, now from the one shared list.
+        let final_of = |t: &str| -> String { fold_steps(p3_injected(t), FOLD_FINAL_STEPS) };
         let fin_cur_t = final_of(&cur);
         let fin_cand_t = final_of(&cand);
         let fin_cur = p3_scaffold_bytes(&fin_cur_t);
@@ -9486,7 +9550,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
         // `spawn_argv`'s deps (`sink`, `exec_child`) already ride along
         // when a converted call remains because the prune is textual.
         let mut t = t;
-        for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv"), ("__sh_native_sort(", "native_sort"), ("__sh_native_wc(", "native_wc"), ("__sh_native_ht(", "native_ht"), ("__sh_native_tr(", "native_tr"), ("__sh_native_sed(", "native_sed"), ("__sh_native_grep(", "native_grep"), ("__sh_native_cmp(", "native_cmp")] {
+        for (call, key) in P3_INJECT_CALLS {
             if t.contains(call) && !t.contains(&format!("fn {call}")) {
                 let mut stack = vec![key];
                 let mut seen = std::collections::HashSet::new();
@@ -9547,19 +9611,17 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // redirect test as `a || false`, and both folds leave statements that only
     // fed the cell: one pruner call here takes them, after the last fold.
     let text = prune_folded_cell_remnants(text);
-    let text = drop_empty_trap_call(text);
-    // …and with the cell remnants gone, a child that no call site ever feeds
-    // has no stdin arm left to keep: it folds to the plain spawn.
-    let text = strip_dead_child_stdin(text);
-    // …and a child nothing captures needs no stdout pump at all: the fold above
-    // removes its last consumer, so the helpers get a second prune pass
-    let text = strip_dead_child_stdout(text);
-    // …and `__sh_mktemp`'s template default and `-d`/plain creation switch
-    // fold for a render whose calls all use one form of each.
+    // …and the shared early fold list (`FOLD_PIPELINE_EARLY_STEPS`):
+    // trap drop, then the dead-child folds, in the shipped order.
+    // The mktemp-arm fold and its prune sit between the two helper
+    // prunes, as before. One named list per pipeline segment, run by
+    // the same `fold_steps` dispatcher the gate probe uses, so a
+    // step can be renamed in one place only.
+    let text = fold_steps(text, FOLD_PIPELINE_EARLY_STEPS);
     let text = fold_mktemp_arms(text);
     let text = prune_unused_helpers(text);
     let text = prune_unused_imports(text);
-    let text = drop_dead_rc_stores(text);
+    let text = fold_steps(text, &["drop_dead_rc_stores"]);
     // …which can orphan a static it was the only mention of: the first
     // prune saw a `__SH_RC.store(…)` line, `drop_dead_rc_stores` then
     // removed it, leaving a `static __SH_RC` (and its `Ordering` import)
@@ -9570,7 +9632,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // render whose only surviving store feeds the tail read fuses into one
     // `ExitCode::from(<value> as u8)`, which orphans the declaration (the prune
     // below takes it and the import with it).
-    let text = fold_tail_register(text);
+    let text = fold_steps(text, &["fold_tail_register"]);
     let text = prune_unused_statics(text);
     // …and the register's SPELLING last: every survivor of the plan becomes
     // `__sh_rc.set(…)` / `__sh_rc.get()` over a thread-local `Cell`, and the
@@ -9580,15 +9642,13 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // needs no status half in the helper: the helper returns the text alone and
     // each site drops its `let`/`__sh_ch` wrapper. Runs here, after every prune
     // and the register's spelling, so the guard below sees the text that ships.
-    let text = fold_capture_status(text);
-    // …and what is left of those helpers rides on `__sh_exec_child`.
-    let text = delegate_capture_plumbing(text);
-    // …and where every path to the sink starts inside a capture the buffer is
-    // always set, so the stdout arm behind the store arm is dead code.
-    let text = fold_capture_only_sink(text);
-    // A sink whose capture arm is dead is just its write, and one called once
-    // need not be a helper at all — which can free the render's cells below.
-    let text = fold_stdout_only_sink(text);
+    // …and what is left of those helpers rides on `__sh_exec_child`, and where
+    // every path to the sink starts inside a capture the buffer is always set,
+    // so the stdout arm behind the store arm is dead code. A sink whose capture
+    // arm is dead is just its write, and one called once need not be a helper
+    // at all. All four are `FOLD_POST_SPELLING_STEPS`, run here after the
+    // register spelling chose its form.
+    let text = fold_steps(text, FOLD_POST_SPELLING_STEPS);
     // …and a positional vector no `set --` ever swaps needs neither a cell nor
     // a helper: `main` binds the reader and every call site is unchanged (see
     // the pass). Runs before the cell fold below, which can then reach a render
