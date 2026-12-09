@@ -2115,6 +2115,7 @@ const P3_INJECT_CALLS: &[(&str, &str)] = &[
     ("__sh_native_tr(", "native_tr"),
     ("__sh_native_sed(", "native_sed"),
     ("__sh_native_grep(", "native_grep"),
+    ("__sh_native_grep0(", "native_grep0"),
     ("__sh_native_cmp(", "native_cmp"),
 ];
 
@@ -2390,6 +2391,7 @@ fn p4_peephole(text: &str, fam: &str) -> String {
                         'l' => fl |= 1024,
                         'L' => fl |= 2048,
                         's' => fl |= 4096,
+                        'o' => fl |= 8192,
                         'm' => {
                             let rest: String = chs[j + 1..].iter().collect();
                             if !rest.is_empty() {
@@ -2439,6 +2441,7 @@ fn p4_peephole(text: &str, fam: &str) -> String {
             if i + 1 != w.len() { return None; }
             w[i].clone()
         } else { String::new() };
+        if fl & 8192 != 0 { return None; }
         Some((fl, max, pat, file))
     }
     fn cmp_plan(w: &[String]) -> Option<(u8, usize, usize, usize, String, String)> {
@@ -2491,6 +2494,35 @@ fn p4_peephole(text: &str, fam: &str) -> String {
         if files.iter().any(|f| f == "-") { return None; }
         Some((fl, nmax, sk1, sk2, files[0].clone(), files[1].clone()))
     }
+    fn grep_plan_lite(w: &[String]) -> Option<(u32, String)> {
+        let mut fl = 0u32; let mut i = 1usize; let mut pat: Option<String> = None;
+        while i < w.len() {
+            let a = &w[i];
+            if pat.is_none() && a.len() > 1 && a.starts_with('-') {
+                if a.starts_with("--") { return None; }
+                let chs: Vec<char> = a[1..].chars().collect(); let mut j = 0usize;
+                while j < chs.len() {
+                    match chs[j] {
+                        'o' => fl |= 8192,
+                        'e' => {
+                            let rest: String = chs[j + 1..].iter().collect();
+                            if !rest.is_empty() { pat = Some(rest); j = chs.len(); break; }
+                            i += 1; if i >= w.len() { return None; } pat = Some(w[i].clone()); j = chs.len(); break;
+                        }
+                        _ => return None,
+                    }
+                    j += 1;
+                }
+                i += 1; continue;
+            }
+            if pat.is_none() { pat = Some(a.clone()); i += 1; continue; }
+            return None;
+        }
+        let pat = pat?;
+        if !pat.is_empty() && !med_clear(&pat) { return None; }
+        if pat.contains('\n') { return None; }
+        Some((fl, pat))
+    }
     fn stdin_ok(tail: &str) -> Option<String> {
         let t = tail.trim();
         let inner = t.strip_prefix("Some(")?.strip_suffix(')')?;
@@ -2518,7 +2550,9 @@ fn p4_peephole(text: &str, fam: &str) -> String {
                 if kind == 0 && parts.len() == 2 {
                     if let Some(st) = stdin_ok(&parts[1]) {
                         if words.first().map(|x| x.as_str()) == Some("grep") {
-                            if let Some((fl, mx, pat, file)) = grep_plan(&words) {
+                            if let Some((fl, pat)) = grep_plan_lite(&words) {
+                                cand = Some(format!("__sh_native_grep0({}, {}, \"\", Some({}))", fl, p3_encode_rust(&pat), st));
+                            } else if let Some((fl, mx, pat, file)) = grep_plan(&words) {
                                 if file.is_empty() {
                                     cand = Some(format!("__sh_native_grep({}, {}, {}, \"\", Some({}))", fl, mx, p3_encode_rust(&pat), st));
                                 }
@@ -2639,7 +2673,7 @@ fn string_spawns_to_argv(text: &str) -> String {
     // so the composition shrinks at every step by construction.
     let rc_marginal0 = !text.contains("__SH_RC");
     let mut cur = cand0.clone();
-    for fam in ["native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_cmp"] {
+    for fam in ["native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_grep0", "native_cmp"] {
         let cand = p4_peephole(&cur, fam);
         if cand == cur {
             continue;
@@ -23062,7 +23096,7 @@ const HELPER_ORDER: &[&str] = &[
     "aindex",
     "div", "mod", "ret_rc", "capture", "run_traps", "lines",
     "rm", "mkdir", "touch", "catf", "cat_stmt", "mktemp", "basename_args", "dirname_args",
-    "sink", "native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_cmp",
+    "sink", "native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_grep0", "native_cmp",
 ];
 
 /// `__sh_*` names that are NOT in `HELPER_ORDER` but still own an
@@ -23628,6 +23662,7 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "native_wc" => &["sink"],
         "native_ht" => &["sink"],
         "native_grep" => &["sink"],
+        "native_grep0" => &["sink"],
         "native_tr" => &["sink"],
         "native_sed" => &["sink"],
         "native_cmp" => &["sink"],
@@ -25247,47 +25282,46 @@ fn helper_source(h: &str) -> &'static str {
     }
     (out, 0)
 }"#,
+        "native_grep0" => r#"fn __sh_native_grep0(fl:u32,pat:&str,file:&str,input:Option<&[u8]>)->(Vec<u8>,i32){
+let d=match input{Some(b)=>b.to_vec(),None=>match std::fs::read(file){Ok(b)=>b,Err(e)=>{let s=e.to_string();eprint!("grep: {}: {}\n",file,s.split(" (os error").next().unwrap_or(&s));return(Vec::new(),2);}}};
+let(o,p)=(fl&8192!=0,pat.as_bytes());let mut ls:Vec<&[u8]>=d.split(|&b|b==10).collect();if ls.last().is_some_and(|x|x.is_empty()){ls.pop();}
+let(mut r,mut hit)=(Vec::new(),false);for l in &ls{if p.is_empty(){hit=true;if o{r.push(10);}else{r.extend_from_slice(l);r.push(10);}continue;}let mut j=0;while j+p.len()<=l.len(){if &l[j..j+p.len()]==p{hit=true;if o{r.extend_from_slice(p);r.push(10);j+=p.len();}else{r.extend_from_slice(l);r.push(10);break;}}else{j+=1;}}}
+if d.contains(&0)&&hit{eprint!("grep: {}: binary file matches\n",if input.is_none()&&!file.is_empty(){file}else{"(standard input)"});return(Vec::new(),0);}
+(r,i32::from(!hit))
+}"#,
         "native_grep" => r#"fn __sh_native_grep(fl: u32, max: usize, pat: &str, file: &str, input: Option<&[u8]>) -> (Vec<u8>, i32) {
-    let from_file = input.is_none() && !file.is_empty();
+    let ff = input.is_none() && !file.is_empty();
     let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match std::fs::read(file) { Ok(b) => b, Err(e) => { if fl & 4096 == 0 { let es = e.to_string(); eprint!("grep: {}: {}\n", file, es.split(" (os error").next().unwrap_or(&es)); } return (Vec::new(), 2); } } };
-    if max == 0 { return (Vec::new(), 1); }
-    let name = if from_file { file } else { "(standard input)" };
-    let pl = if fl & 16 != 0 { pat.to_ascii_lowercase() } else { pat.to_string() };
-    let hit = |line: &[u8]| -> bool {
-        let s0 = String::from_utf8_lossy(line).into_owned(); let s = if fl & 16 != 0 { s0.to_ascii_lowercase() } else { s0 };
-        if fl & 64 != 0 { s == pl } else if fl & 128 != 0 { let b = s.as_bytes(); s.match_indices(&pl).any(|(i, _)| { let wd = |c: u8| c.is_ascii_alphanumeric() || c == b'_'; (i == 0 || !wd(b[i - 1])) && (i + pl.len() >= b.len() || !wd(b[i + pl.len()])) }) } else { s.contains(&pl) }
-    };
-    let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect(); if let Some(l) = lines.last() { if l.is_empty() { lines.pop(); } }
-    let mut sel: Vec<usize> = Vec::new();
-    for (i, l) in lines.iter().enumerate() { if hit(l) != (fl & 1 != 0) { sel.push(i); if sel.len() >= max { break; } } }
-    let any = !sel.is_empty(); let rc = if any { 0 } else { 1 };
+    let name = if ff { file } else { "(standard input)" };
+    let ci = fl & 16 != 0; let inv = fl & 1 != 0; let only = fl & 8192 != 0 && !inv; let pl: Vec<u8> = if ci { pat.to_ascii_lowercase().into_bytes() } else { pat.as_bytes().to_vec() };
+    let wd = |s: &[u8], j: usize| -> bool { let w = |c: u8| c.is_ascii_alphanumeric() || c == b'_'; (j == 0 || !w(s[j - 1])) && (j + pl.len() >= s.len() || !w(s[j + pl.len()])) };
+    let occ = |l: &[u8]| -> Vec<usize> { let s: Vec<u8> = if ci { l.to_ascii_lowercase() } else { l.to_vec() }; let mut v = Vec::new(); if pl.is_empty() { if fl & 194 == 0 { v.push(0); } return v; } let mut j = 0; while j + pl.len() <= s.len() { if s[j..j + pl.len()] == pl[..] && (fl & 64 == 0 || j == 0 && pl.len() == s.len()) && (fl & 128 == 0 || wd(&s, j)) { v.push(j); j += pl.len(); } else { j += 1; } } v };
+    let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect(); if lines.last().is_some_and(|l| l.is_empty()) { lines.pop(); }
+    let mut sel: Vec<(usize, Vec<usize>)> = Vec::new();
+    if max > 0 { for (i, l) in lines.iter().enumerate() { let o = occ(l); if !o.is_empty() != inv { sel.push((i, o)); if sel.len() >= max { break; } } } }
+    let any = !sel.is_empty(); let rc = i32::from(!any);
     if fl & 8 != 0 { return (Vec::new(), rc); }
-    if fl & 1024 != 0 { return (if any { (format!("{}\n", name).into_bytes(), 0) } else { (Vec::new(), 1) }); }
-    if fl & 2048 != 0 { return (if any { (Vec::new(), 1) } else { (format!("{}\n", name).into_bytes(), 0) }); }
-    if data.contains(&0) && any && fl & 2 == 0 { eprint!("grep: {}: binary file matches\n", name); return (Vec::new(), 0); }
-    let show_name = (from_file || fl & 512 != 0) && fl & 256 == 0;
-    if fl & 2 != 0 { let c = sel.len(); let s2 = if show_name { format!("{}:{}\n", name, c) } else { format!("{}\n", c) }; return (s2.into_bytes(), rc); }
+    if fl & 3072 != 0 { let q = if any { fl & 1024 != 0 } else { fl & 2048 != 0 }; return (if q { format!("{}\n", name).into_bytes() } else { Vec::new() }, i32::from(!q)); }
+    if data.contains(&0) && any && fl & 2 == 0 && fl & 8192 == 0 { eprint!("grep: {}: binary file matches\n", name); return (Vec::new(), 0); }
+    let show = (ff || fl & 512 != 0) && fl & 256 == 0;
+    if fl & 2 != 0 { let c = if only { sel.iter().map(|x| x.1.len()).sum::<usize>() } else { sel.len() }; return ((if show { format!("{}:{}\n", name, c) } else { format!("{}\n", c) }).into_bytes(), rc); }
     let mut out: Vec<u8> = Vec::new();
-    for &i in &sel { if show_name { out.extend(format!("{}:", name).bytes()); } if fl & 4 != 0 { out.extend(format!("{}:", i + 1).bytes()); } out.extend_from_slice(lines[i]); out.push(b'\n'); }
+    for (i, o) in &sel { let mut pre = Vec::new(); if show { pre.extend(format!("{}:", name).bytes()); } if fl & 4 != 0 { pre.extend(format!("{}:", i + 1).bytes()); }
+        if only { for &j in o { out.extend_from_slice(&pre); out.extend_from_slice(&lines[*i][j..j + pl.len()]); out.push(b'\n'); } } else { out.extend_from_slice(&pre); out.extend_from_slice(lines[*i]); out.push(b'\n'); } }
     (out, rc)
 }"#,
         "native_cmp" => r#"fn __sh_native_cmp(fl: u8, nmax: usize, sk1: usize, sk2: usize, f1: &str, f2: &str) -> (Vec<u8>, i32) {
     let rd = |f: &str| -> Result<Vec<u8>, String> { std::fs::read(f).map_err(|e| { let es = e.to_string(); format!("cmp: {}: {}\n", f, es.split(" (os error").next().unwrap_or(&es)) }) };
     let (a0, b0) = match (rd(f1), rd(f2)) { (Ok(a), Ok(b)) => (a, b), (Err(m), _) => { eprint!("{}", m); return (Vec::new(), 2); }, (_, Err(m)) => { eprint!("{}", m); return (Vec::new(), 2); } };
-    let a = &a0[sk1.min(a0.len())..]; let b = &b0[sk2.min(b0.len())..];
+    let (a, b) = (&a0[sk1.min(a0.len())..], &b0[sk2.min(b0.len())..]);
     let (la, lb) = (nmax.min(a.len()), nmax.min(b.len())); let m = la.min(lb);
-    let car = |y: u8| -> String { if y < 32 { format!("^{}", (y + 64) as char) } else { "^?".to_string() } };
-    let ch = |x: u8| -> String { if (32..127).contains(&x) { (x as char).to_string() } else if x < 128 { car(x) } else { format!("M-{}", car(x - 128)) } };
     let diff = (0..m).find(|&i| a[i] != b[i]);
     let mut out: Vec<u8> = Vec::new();
     if fl & 2 != 0 && fl & 1 == 0 && diff.is_some() { for i in 0..m { if a[i] != b[i] { out.extend(format!("{} {:3o} {:3o}\n", i + 1, a[i], b[i]).bytes()); } } return (out, 1); }
-    if let Some(i) = diff {
-        if fl & 1 == 0 { let ln = 1 + a[..i].iter().filter(|&&c| c == b'\n').count(); let mut s2 = format!("{} {} differ: byte {}, line {}", f1, f2, i + 1, ln); if fl & 4 != 0 { s2.push_str(&format!(" is {:3o} {} {:3o} {}", a[i], ch(a[i]), b[i], ch(b[i]))); } s2.push('\n'); out.extend(s2.bytes()); }
-        return (out, 1);
-    }
+    if let Some(i) = diff { if fl & 1 == 0 { let ln = 1 + a[..i].iter().filter(|&&c| c == b'\n').count(); let mut s = format!("{} {} differ: byte {}, line {}", f1, f2, i + 1, ln); if fl & 4 != 0 { let ch = |x: u8| -> String { if (32..127).contains(&x) { (x as char).to_string() } else { let y = if x < 128 { x } else { x - 128 }; let c = if y < 32 { format!("^{}", (y + 64) as char) } else { "^?".to_string() }; if x < 128 { c } else { format!("M-{}", c) } } }; s.push_str(&format!(" is {:3o} {} {:3o} {}", a[i], ch(a[i]), b[i], ch(b[i]))); } s.push('\n'); out.extend(s.bytes()); } return (out, 1); }
     if la == lb { return (out, 0); }
     if fl & 1 != 0 { return (out, 1); }
-    let (sf, sl, sd): (&str, usize, &[u8]) = if la < lb { (f1, la, &a[..la]) } else { (f2, lb, &b[..lb]) };
+    let (sf, sl, sd): (&str, usize, &[u8]) = if a.len() < b.len() { (f1, m, &a[..m]) } else { (f2, m, &b[..m]) };
     if sl == 0 { eprint!("cmp: EOF on ‘{}’ which is empty\n", sf); }
     else if fl & 2 != 0 { eprint!("cmp: EOF on ‘{}’ after byte {}\n", sf, sl); }
     else { let nl = sd.iter().filter(|&&c| c == b'\n').count(); if sd.last() == Some(&b'\n') { eprint!("cmp: EOF on ‘{}’ after byte {}, line {}\n", sf, sl, nl); } else { eprint!("cmp: EOF on ‘{}’ after byte {}, in line {}\n", sf, sl, nl + 1); } }
@@ -35302,7 +35336,7 @@ echo \"[${u//#a/Q}]\"\n";
         ] {
             let prog = render_rs(src);
             assert!(
-                prog.contains("__sh_spawn") || prog.contains("__sh_native_sed("),
+                prog.contains("__sh_spawn") || prog.contains("__sh_native_sed(") || prog.contains("__sh_native_grep0("),
                 "{name}: a refused regex shape was folded:\n{prog}"
             );
             assert!(
@@ -36815,7 +36849,7 @@ echo \"[${u//#a/Q}]\"\n";
         ] {
             let prog = render_rs(src);
             assert!(
-                prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv("),
+                prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv(") || prog.contains("__sh_native_grep0("),
                 "{name}: folded a shape it must refuse:\n{prog}"
             );
             assert!(
