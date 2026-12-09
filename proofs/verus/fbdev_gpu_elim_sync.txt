@@ -1,0 +1,38 @@
+# verus-sync-coverage manifest: fbdev_gpu_elim
+# source sha: fbdev_gpu_elim=a3bd23f4c6a0  proof sha: 9dce3d583f84
+
+[pins]
+pin pin_empty_list -> test handles_empty_list: MAPPED
+pin pin_is_idempotent -> test is_idempotent: MAPPED
+pin pin_keeps_different_ids -> test keeps_different_payloads: MAPPED
+pin pin_keeps_non_consecutive_duplicates -> test keeps_non_consecutive_duplicates: MAPPED
+pin pin_non_gpu_ops_untouched -> test non_gpu_ops_are_untouched: MAPPED
+pin pin_removes_a_run_of_three -> test removes_a_run_of_three: MAPPED
+pin pin_removes_exact_duplicates -> test removes_exact_duplicates: MAPPED
+
+[guards]
+guard as_gpu_op: PRESENT
+guard is_duplicate: PRESENT
+guard elim_vec: PRESENT
+guard law elim_preserves_vis: PRESENT
+
+[counts]
+proof-fns: 14
+pins: 7
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_empty_list (handles_empty_list): PASS
+exec pin_is_idempotent (is_idempotent): PASS
+exec pin_keeps_different_ids (keeps_different_payloads): PASS
+exec pin_keeps_non_consecutive_duplicates (keeps_non_consecutive_duplicates): PASS
+exec pin_non_gpu_ops_untouched (non_gpu_ops_are_untouched): PASS
+exec pin_removes_a_run_of_three (removes_a_run_of_three): PASS
+exec pin_removes_exact_duplicates (removes_exact_duplicates): PASS

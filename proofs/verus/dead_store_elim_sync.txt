@@ -1,0 +1,36 @@
+# verus-sync-coverage manifest: dead_store_elim
+# source sha: dead_store_elim=9f4bccb8a85e  proof sha: f4aef395c41f
+
+[pins]
+pin pin_dyn_freezes -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_implicit_kept -> test implicit_shell_var_store_is_never_dead: MAPPED
+pin pin_impure_rhs_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_lone_store_drops -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_multi_write_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_read_store_kept -> test case_pattern_read_keeps_store: MAPPED
+
+[guards]
+guard is_dynamic_write_call: PRESENT
+guard has_dynamic_write: PRESENT
+guard is_shell_implicit: PRESENT
+guard law purge_step_kept: PRESENT
+
+[counts]
+proof-fns: 31
+pins: 6
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_dyn_freezes: UNMIRRORED (not executed)
+exec pin_implicit_kept (implicit_shell_var_store_is_never_dead): PASS
+exec pin_impure_rhs_kept: UNMIRRORED (not executed)
+exec pin_lone_store_drops: UNMIRRORED (not executed)
+exec pin_multi_write_kept: UNMIRRORED (not executed)
+exec pin_read_store_kept (case_pattern_read_keeps_store): PASS

@@ -1,0 +1,40 @@
+# verus-sync-coverage manifest: array_len_fold
+# source sha: array_len_fold=77d7a7dd220a  proof sha: 66bffe42e446
+
+[pins]
+pin pin_bad_arity_kept -> test annotation_arity_is_kept: MAPPED
+pin pin_folded_counts_elements -> test hash_name_list_count_folds_to_array_len: MAPPED
+pin pin_four_arg_folds -> test hash_name_list_count_folds_to_array_len: MAPPED
+pin pin_non_empty_length_kept -> test non_empty_length_is_kept: MAPPED
+pin pin_non_ident_base_kept -> test bare_hash_and_non_plain_bases_are_kept: MAPPED
+pin pin_numeric_offset_kept -> test numeric_offset_is_a_substring_of_the_count: MAPPED
+pin pin_plain_name_kept -> test plain_name_is_a_list_read_not_a_length: MAPPED
+pin pin_three_arg_folds -> test hash_name_three_arg_form_folds: MAPPED
+
+[guards]
+guard fold: PRESENT
+guard is_plain_ident: PRESENT
+guard transform: PRESENT
+guard law fold_sound: PRESENT
+
+[counts]
+proof-fns: 9
+pins: 8
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_bad_arity_kept (annotation_arity_is_kept): PASS
+exec pin_folded_counts_elements (hash_name_list_count_folds_to_array_len): PASS
+exec pin_four_arg_folds (hash_name_list_count_folds_to_array_len): PASS
+exec pin_non_empty_length_kept (non_empty_length_is_kept): PASS
+exec pin_non_ident_base_kept (bare_hash_and_non_plain_bases_are_kept): PASS
+exec pin_numeric_offset_kept (numeric_offset_is_a_substring_of_the_count): PASS
+exec pin_plain_name_kept (plain_name_is_a_list_read_not_a_length): PASS
+exec pin_three_arg_folds (hash_name_three_arg_form_folds): PASS

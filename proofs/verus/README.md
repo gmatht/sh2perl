@@ -10473,3 +10473,173 @@ newline (**72v/2e**), `tail_unterminated_diverges` dropping the fold's
 newline (**73v/1e**), `head_past_end_diverges` dropping the fold's extra
 newline (**73v/1e**). A sixth mutant (`nl_count` always zero) is refuted at
 simplification: `reveal_with_fuel` rejects a non-recursive function.
+
+## The 2026-12-09 registrations — theorem, negative control, scope
+
+Eight models moved from "proved but outside the totals" (or, for the three
+below, "not a proof at all") to gated, sync-registered models with an executed
+pin set. Each entry states the law of record, the control that goes red if the
+guarantee is weakened, and what the model does NOT cover.
+
+### `counted_while_forinit.rs` (17 verified, gate `counted_while_forinit.rs:17:40`)
+
+- **Theorem.** `forinit_sound`: a recovered counted `while` runs the same
+  counter trace as the `while` it replaced, under `step_advances` (the step is
+  exactly one counter increment) and `accepted_loop_is_counter_driven` (the
+  condition reads the counter and nothing else that the body writes).
+- **Negative control.** The refusal side is pinned and executed: a plain
+  `while` is untouched, a zero/dynamic/increment-by-two step refuses, a body
+  write, a `declare`, or a `$?` read vetoes the rewrite. The source's own tests
+  are the executed [exec] rows, so a widened step gate fails a test, not just
+  the proof.
+- **Scope.** The counter must be a top-level scalar with a canonical integer
+  step; `for ((…))` bodies with `continue`/`break`, nested scopes, and the
+  arithmetic recovery (`counted_arith_forinit`) are separate models.
+
+### `counted_arith_forinit.rs` (12 verified, gate `counted_arith_forinit.rs:12:40`)
+
+- **Theorem.** `forinit_sound` with `step_advances_one`: the arithmetic form of
+  the counted loop (`i=$((i+1))`, `((i++))`, `i+=1`) recovers to the same
+  trace, one increment per iteration.
+- **Negative control.** The three step spellings are each pinned to an
+  executed source test (`prefix_incdec_step_recovers`,
+  `expr_incdec_step_recovers`, `plus_one_assign_recovers`); a non-counter
+  condition, a `continue` body and a shell-text condition each refuse
+  (`cond_not_reading_counter_vetoes`, `continue_in_body_vetoes`,
+  `shell_text_cond_left_alone`).
+- **Scope.** Only the `+1` spelling; a two-step or dynamic delta refuses and
+  is left to the while model's refusal side.
+
+### `echo_return.rs` (25 verified, gate `echo_return.rs:25:40`)
+
+- **Theorem.** `stmt_sound` / `capture_sound` / `last_stage_sound`: an
+  `echo "$v"; return` body lifts to a value-returning function (and the
+  pipeline's last stage echoes the same value) only when
+  `walk_accepts_no_status` holds — nothing in the body writes or reads `$?`.
+- **Negative control.** `walk_status_ret_refused` and
+  `arm_with_status_refused` are the red half: a status write anywhere in the
+  body, a `return $?`, or a partial return (one arm returns, another does not)
+  refuses, and `refused_body_is_unchanged` shows the refusal really leaves the
+  program alone.
+- **Scope.** Bare `return` and status-carrying returns are excluded by design
+  (pins `pin_bare_*`, `pin_status_*`); the multi-echo and impure-body refusals
+  are pinned with their own source tests.
+
+### `ternary_desugar.rs` (9 verified, gate `ternary_desugar.rs:9:40`)
+
+- **Theorem.** `ternary_sound` / `testarith_sound`: the desugared
+  `TestStr`/`ArithStr` conditional evaluates to exactly the branch the source
+  ternary selects, for every operand value (calls pass through untouched).
+- **Negative control.** The refusal pins: an unknown operator, a non-test
+  `TestArith` shape, and a call-valued ternary each refuse; a branch-swapped
+  mutant would break `ternary_sound` at the selected-branch witness.
+- **Scope.** Condition normalisation only — evaluation of the branch
+  expressions is the surrounding semantics, not this pass.
+
+### `strip.rs` (38 verified, gate `strip.rs:38:40`)
+
+- **Theorem.** `strip_preserves_run`: lowering a `ForInit` to
+  `Block([init, While])` with the step spliced onto every `continue` preserves
+  the whole run, for every step/body/iteration budget; `splice_run_agrees` is
+  the loop invariant that carries the induction.
+- **Negative control.** The `straight(step)` premise is load-bearing and
+  guarded: a step that is not straight-line assignment would make the splice
+  reorder effects. `pin_break_kept`, `pin_legacy_continue_spliced`,
+  `pin_both_spellings_continue` and `pin_nested_opaque` pin the two
+  `continue` spellings and the opaque-statement refusal.
+- **Scope.** Only `ForInit` lowering; a `continue` inside a nested loop or an
+  opaque node is left alone (refusal, pinned).
+
+### `i32_bounds_sync.rs` (17 verified, gate `i32_bounds_sync.rs:17:40`)
+
+- **Theorem.** `bound_sound`: `bound(a) == Some(b)` and `ev(a) == Some(v)`
+  imply `-b <= v <= b`; `bound_range` adds `0 <= b < 2^31`. An accepted
+  subtree therefore cannot overflow i32 at ANY intermediate node — the licence
+  `exact_i32_bound` gives the C tier.
+- **Negative control.** `mutant_cap_removed_breaks_range` shows the `cap` is
+  load-bearing (`(2^30-1)*3` is refused); the op-table and composition
+  mutants (`mutant_swapped_ops_refuses`, `composition_is_load_bearing`) show a
+  leaf-only estimator would accept `(2^29*2^29)*2^29`.
+- **Scope.** The algebra has `Num`, `Bin` (+ - *), `Un` (-) and `Cond`; every
+  other source variant answers `None` by construction. `ev`'s i128 overflow
+  check is proved unreached on an accepted bound. This REPLACES the
+  2026-11-08 transcript, which never compiled.
+
+### `c_process_subst.rs` (16 verified, gate `c_process_subst.rs:16:40`)
+
+- **Theorem.** `render_in_preserves_output` / `render_out_preserves_input`:
+  for every byte sequence the consumer sees exactly the producer's bytes (and
+  the producer the consumer's), the temp is unlinked, and the status is the
+  trailing `rm -f`'s 0. `render_agrees_with_lower` is the bridge: the C
+  rendering and the shIR `process-subst` lowering have the same observable.
+- **Negative control.** Four mutant theorems: the fd swap reads EMPTY
+  (`mutant_swapped_bind_is_empty`), a missing unlink leaves residue, a write
+  before `dup2` is dropped, and a producer reading before the consumer writes
+  gets empty bytes.
+- **Scope.** The routing decision tree (temp create, bind, write/read,
+  unlink), not the emitter's text; quoting of the temp path, TMP_MAX
+  exhaustion, blocking producers and nested process substitution are stated
+  out of scope.
+
+### `echo_fold_output.rs` (31 verified, gate `echo_fold_output.rs:31:40`)
+
+- **Theorem.** `fold_preserves_output`: for every all-literal word list and
+  every environment, the folded `Output` node prints exactly what bash's
+  `echo` prints.
+- **Negative control.** The six pins are each mirrored by an executed source
+  test (`literal_echo_folds_to_output`, `flags_and_join`, `dash_e_unescapes`,
+  `dynamic_output_keeps_the_expression`,
+  `output_without_newline_stays_without_one`,
+  `echo_esc_matches_bash_common_cases`); the newline-baked mutant, the
+  join-without-space mutant and the dropped-`\c` mutant are recorded red in the
+  model header.
+- **Scope.** The `Output` half of the pass; the redirect half
+  (`redirected_output_to_writefile`) and the `printf` table are separate laws.
+
+### `arith_cmdsub.rs` (30 verified, gate `arith_cmdsub.rs:30:40`)
+
+- **Theorem.** `bind_sound`, with **no freshness premise**: for every
+  expression `e`, every variable environment and every capture list that
+  covers `e`'s substitution sites, the transform either refuses the text
+  (`lift_guarded(e, subs) == None`) or returns a rewrite with the same value
+  (`ev(l, vars, subs) == ev(e, vars, subs)`). `bind` renames the i-th
+  `$( … )` to the i-th placeholder; `ev` reads a placeholder as capture `i`'s
+  value and a substitution as the value of the text bash splices in. The
+  input that used to be excluded — a text that reads `__sh_acap{i}` — is now
+  inside the law, in the refusal arm. `guarded_implies_fresh` states that
+  acceptance implies freshness, so the freshness fact is a conclusion, not an
+  assumption. `arg_count_is_splices` proves the capture-argument count equals
+  the substitution count (the `new.len() - 1` in `lift_args`), and
+  `no_splice_is_left_alone` proves text with nothing to lift is unchanged.
+- **The fix the law rests on.** `lift_text` refuses any arithmetic text that
+  contains `__sh_acap` before it scans. The renderer binds `__sh_acap{i}` for
+  capture `i`, so a user variable of that name would be overwritten. The
+  prefix test covers the names a call can generate and also names beyond the
+  capture count (`__sh_acap99` is `placeholder(99)` for a call with many
+  captures); a refusal keeps the shell-text path, which is correct.
+- **Negative control.** `mutant_prefix_check_removed_diverges` models the
+  pre-fix transform (`lift_unguarded`, which lifted everything) and proves
+  the divergence it had: the text reads the user's `__sh_acap0` (`100`) and
+  splices one capture (`3`), so bash computes `103` and the pre-fix lift
+  computes `10`; the fixed transform returns `None` on that input. It fails
+  for the expected reason when the guard is removed — the source test
+  `a_text_that_names_a_placeholder_is_not_lifted` goes red and the harness
+  guard check (the `text.contains("__sh_acap")` line) fails.
+- **Other negative controls.** Swapped capture order turns `2 - 3` into
+  `3 - 2` (`mutant_swapped_binding_differs`); a pass that forgets to thread
+  `i` and reuses placeholder 0 turns `2 + 5` into `2 + 2 = 4`
+  (`mutant_shared_index_collides`); dropping the captured operand changes the
+  value (`mutant_dropped_placeholder_differs`).
+- **Scope.** The model's `Expr` algebra (`Num`, `Var`, `Splice`, `Ph`, `Add`,
+  `Sub`, `Mul`) and the three `capture_of` refusals (compound body, stdout
+  redirect, unparsable text) are in scope. The model's guard is the exact
+  collision condition (`Var(i)` with `i < splices`); the source's literal
+  prefix test refuses a superset, so it can only refuse more, never lift a
+  colliding text. `capturable` takes the shared `run_spec` verdict as given:
+  the static-capturability law is not proved yet, and `run_spec.rs` has no
+  sync manifest (the audit classifies it as a decision helper, not as
+  covered). `$(( … ))` nested arithmetic is not a substitution (it is
+  `arith_bind`'s job), and the renderer's binding text at
+  `python_backend.rs:5677` is modelled as the `subs` list, not as text. Pins:
+  all nine are the pass's own unit tests, each executed by
+  `verus-sync-coverage.sh`.

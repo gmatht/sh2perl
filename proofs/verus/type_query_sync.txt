@@ -1,0 +1,45 @@
+# verus-sync-coverage manifest: type_query
+# source sha: type_query=c604b7b34746  proof sha: ce794a623926
+
+[pins]
+pin pin_builtin_answers -> test type_of_true_builtin_answers: MAPPED
+pin pin_dynamic_refused -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_empty_refused -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_external_keeps_call -> test type_of_external_stays_unchanged: MAPPED
+pin pin_external_no_claim -> test type_of_external_stays_unchanged: MAPPED
+pin pin_flag_refused -> test type_flag_forms_stay_unchanged: MAPPED
+pin pin_function_answers -> test type_of_defined_function_answers: MAPPED
+pin pin_function_precedes_builtin -> test user_defined_type_shadows_everything: MAPPED
+pin pin_mixed_refuses -> test mixed_known_and_unknown_keeps_the_call: MAPPED
+pin pin_two_names_keep_order -> test type_inside_pipeline_and_redirect_rewrites_in_place: MAPPED
+
+[guards]
+guard type_call_answer: PRESENT
+guard collect_functions: PRESENT
+guard transform: PRESENT
+guard law classify: PRESENT
+guard law unclassified_refuses: PRESENT
+
+[counts]
+proof-fns: 16
+pins: 10
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_builtin_answers (type_of_true_builtin_answers): PASS
+exec pin_dynamic_refused: UNMIRRORED (not executed)
+exec pin_empty_refused: UNMIRRORED (not executed)
+exec pin_external_keeps_call (type_of_external_stays_unchanged): PASS
+exec pin_external_no_claim (type_of_external_stays_unchanged): PASS
+exec pin_flag_refused (type_flag_forms_stay_unchanged): PASS
+exec pin_function_answers (type_of_defined_function_answers): PASS
+exec pin_function_precedes_builtin (user_defined_type_shadows_everything): PASS
+exec pin_mixed_refuses (mixed_known_and_unknown_keeps_the_call): PASS
+exec pin_two_names_keep_order (type_inside_pipeline_and_redirect_rewrites_in_place): PASS

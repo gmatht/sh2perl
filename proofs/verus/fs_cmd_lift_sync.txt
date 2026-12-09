@@ -1,0 +1,43 @@
+# verus-sync-coverage manifest: fs_cmd_lift
+# source sha: fs_cmd_lift=eff4ce06e2d4  proof sha: 46df8d88e240
+
+[pins]
+pin pin_a_refusal_is_the_identity -> test refuses_dynamic_and_unmodelled_shapes: MAPPED
+pin pin_an_accepted_shape_becomes_the_node -> test lifts_static_rm_mkdir_touch: MAPPED
+pin pin_idempotent -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_plain_words_exclude_every_hazard -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_the_accepted_shapes_lift -> test lifts_static_rm_mkdir_touch: MAPPED
+pin pin_the_offered_gate -> test lifts_the_own_cleanup_but_not_a_user_variable: MAPPED
+pin pin_the_refused_shapes_stay_exec -> test refuses_dynamic_and_unmodelled_shapes: MAPPED
+pin pin_the_separator_survives -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_the_walk_reaches_every_position -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+
+[guards]
+guard plain_word: PRESENT
+guard offered: PRESENT
+guard lift_stmt: PRESENT
+guard walk_stmts: PRESENT
+guard law the_walk_preserves_command_and_argv: PRESENT
+
+[counts]
+proof-fns: 21
+pins: 9
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_a_refusal_is_the_identity (refuses_dynamic_and_unmodelled_shapes): PASS
+exec pin_an_accepted_shape_becomes_the_node (lifts_static_rm_mkdir_touch): PASS
+exec pin_idempotent: UNMIRRORED (not executed)
+exec pin_plain_words_exclude_every_hazard: UNMIRRORED (not executed)
+exec pin_the_accepted_shapes_lift (lifts_static_rm_mkdir_touch): PASS
+exec pin_the_offered_gate (lifts_the_own_cleanup_but_not_a_user_variable): PASS
+exec pin_the_refused_shapes_stay_exec (refuses_dynamic_and_unmodelled_shapes): PASS
+exec pin_the_separator_survives: UNMIRRORED (not executed)
+exec pin_the_walk_reaches_every_position: UNMIRRORED (not executed)

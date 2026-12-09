@@ -1,0 +1,30 @@
+# verus-sync-coverage manifest: text_filter_lift
+# source sha: text_filter_lift=a32f1839db1f  proof sha: 785ea6d2488e
+
+[pins]
+pin pin_echo_n_flag -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_refusals_keep_the_spawn -> test refusals_keep_the_spawn: MAPPED
+pin pin_static_literal_pipelines_lift -> test static_literal_pipelines_lift: MAPPED
+
+[guards]
+guard offered: PRESENT
+guard lift_stmt: PRESENT
+guard walk_stmt: PRESENT
+guard law accepted_stages_are_static: PRESENT
+
+[counts]
+proof-fns: 19
+pins: 3
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_echo_n_flag: UNMIRRORED (not executed)
+exec pin_refusals_keep_the_spawn (refusals_keep_the_spawn): PASS
+exec pin_static_literal_pipelines_lift (static_literal_pipelines_lift): PASS
