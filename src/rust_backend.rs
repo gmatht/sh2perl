@@ -2105,6 +2105,7 @@ fn p3_folded_probe(t: &str) -> String {
     let t = prune_unused_helpers(t.to_string());
     let t = strip_dead_child_stdin(t);
     let t = strip_dead_child_stdout(t);
+    let t = drop_empty_trap_call(t);
     let t = fold_capture_status(t);
     let t = delegate_capture_plumbing(t);
     let t = fold_capture_only_sink(t);
@@ -2166,7 +2167,16 @@ fn p3_injected(t: &str) -> String {
 /// argv spawn. The final scaffold gate in `string_spawns_to_argv`
 /// takes the whole candidate only when its folded scaffold does not
 /// grow.
-fn p4_peephole(text: &str) -> String {
+fn p4_peephole(text: &str) -> String { p4_peephole_fam(text, None) }
+
+/// Per-family variant of [`p4_peephole`]: `fam` names ONE native helper
+/// key (`native_sort`, `native_wc`, `native_ht`, `native_tr`,
+/// `native_sed`, `native_grep`, `native_cmp`); `None` converts every
+/// family. The Phase-5 wrapper gates each family on its own, so a
+/// refused grep (whose 2.3 KB body almost never pays for itself in a
+/// file that keeps a bash spawn for other sites) cannot veto a sort or
+/// a cmp conversion in the same render.
+fn p4_peephole_fam(text: &str, fam: Option<&str>) -> String {
     fn args_of(out: &str, at: usize, name: &str) -> Option<(usize, Vec<String>)> {
         if at > 0 {
             let c = out.as_bytes()[at - 1];
@@ -2458,10 +2468,52 @@ fn p4_peephole(text: &str) -> String {
                         }
                     }
                 }
+                if let Some(f) = fam {
+                    let key = format!("__sh_{}(", f);
+                    if !cand.as_ref().map_or(false, |c| c.contains(&key)) { scan = at + name.len(); continue; }
+                }
                 let Some(repl0) = cand else { scan = at + name.len(); continue; };
                 let repl = if kind == 0 {
                     format!("{{ let __sh_nb = {}; __sh_sink(&__sh_nb.0); __sh_nb.1 }}", repl0)
                 } else { repl0 };
+                // Phase 5: a sink site that sits inside a bare register
+                // store `__SH_RC.set(__sh_spawn_argv(…));` keeps the cell
+                // alive when a later line reads it (`println!("exit: {}",
+                // __SH_RC.get())`). In the argv form the fold took the
+                // store whole and the read with it (the read then had no
+                // producer the plan kept — see drop_dead_rc_stores); the
+                // native block store does NOT fold the same way, so the
+                // cell and both mentions survive. Refuse the native
+                // conversion at such a site and keep the argv spawn: the
+                // shrink-only pins charge rcStore/rcSolo/rcLoad/root for
+                // every kept mention. A tail store (the ExitCode reads
+                // the value) is exempt: fold_tail_register takes the
+                // native block whole there.
+                {
+                    let line_start = out[..at].rfind('\n').map(|v| v + 1).unwrap_or(0);
+                    let prefix = &out[line_start..at];
+                    let is_store_site = prefix.contains("__SH_RC.set(") || prefix.contains("__SH_RC.store(");
+                    if kind == 0 && is_store_site {
+                        // A `$?` read is a body line, not the ExitCode
+                        // tail line: skip tail lines when scanning the
+                        // rest of the body for a reader.
+                        let rest = &out[close..];
+                        // The pipestatus push line also reads the
+                        // register, but it reads the value this very
+                        // store wrote: after the native conversion the
+                        // push still reads the same status, so it is
+                        // NOT a `$?` print that keeps a cell the argv
+                        // form dropped. Only a reader that is neither
+                        // the tail nor that push counts.
+                        let later_reads = rest.lines().any(|l| {
+                            let l = l.trim();
+                            (l.contains("__SH_RC.get()") || l.contains("__SH_RC.load("))
+                                && !l.starts_with("std::process::ExitCode")
+                                && !l.contains("__SH_PIPESTATUS")
+                        });
+                        if later_reads { scan = at + name.len(); continue; }
+                    }
+                }
                 if p3_line_grows(&out, at, close, &repl) { scan = at + name.len(); continue; }
                 best = Some((at, close, repl));
                 break 'names;
@@ -2482,26 +2534,115 @@ fn string_spawns_to_argv(text: &str) -> String {
     // one converted site trades the pruned bash body for a larger
     // argv body, and admits every conversion that truly shrinks.
     let cand0 = string_spawns_to_argv_inner(text);
-    let cand = p4_peephole(&cand0);
-    if cand == text {
-        return cand;
+    // Phase 5: gate EACH native family on its own folded scaffold.
+    // Phase 4 gated the whole candidate at once, so one refused family
+    // (native_grep's 2.3 KB body in a file that keeps a bash spawn for
+    // its `-o`/`-b`/`--color` sites) vetoed every other family in the
+    // same render. Each family now ships only when ITS conversion does
+    // not grow the folded scaffold against the text it converts from,
+    // and never pins a fresh `__SH_RC`. Accepted families compose
+    // sequentially: each one converts from the previous accepted text,
+    // so the composition shrinks at every step by construction.
+    let mut cur = cand0.clone();
+    for fam in ["native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_cmp"] {
+        let cand = p4_peephole_fam(&cur, Some(fam));
+        if cand == cur {
+            continue;
+        }
+        let orig_t = p3_folded_probe(&cur);
+        let orig = p3_scaffold_bytes(&orig_t);
+        let probe_t = p3_folded_probe(&p3_injected(&cand));
+        let probe = p3_scaffold_bytes(&probe_t);
+        // Final-render register veto. The folded probe cannot see a
+        // cell the FINAL render keeps only when a site converts:
+        //   * a converted site feeding a `$?` print/read — the native
+        //     tuple rewrite routes its status through
+        //     `__SH_RC.set(…)` + `__SH_RC.get()`, keeping the cell
+        //     where the argv call returned the status inline;
+        //   * a converted site as the tail store where loop-status
+        //     stores precede it — `fold_tail_register` folds the
+        //     native block only when no other value store precedes
+        //     it (plain `set(0)` resets fold with it; loop-status
+        //     lines do not), so the cell stays.
+        // Detect both on the raw candidate body below `fn main`:
+        // a `__SH_RC.get()`/`load(` reader that `cur`'s body lacks
+        // outside helpers, or a native tail-store block `cur` lacks.
+        // The ExitCode tail line itself is in both texts and is
+        // excluded. Files whose raw text had no register at all keep
+        // the first-reach veto below it.
+        let body_no_tail = |t: &str| -> String {
+            let at = t.find("\nfn main").map(|p| p + 1).unwrap_or(0);
+            t[at..]
+                .lines()
+                .filter(|l| {
+                    let l = l.trim();
+                    l != "std::process::ExitCode::from(__SH_RC.get() as u8)"
+                        && l != "std::process::ExitCode::from(__SH_RC.load(Ordering::Relaxed) as u8)"
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let cur_body = body_no_tail(&cur);
+        let cand_body = body_no_tail(&cand);
+        // The exact final-render check below (`final_rc_gain`) is the
+        // only register veto: it runs the real folds, so a tail site
+        // the fold takes whole passes and a `$?` print the fold keeps
+        // fails. The coarser textual vetoes this replaces refused
+        // every tail conversion, folded or not.
+        let _ = &cur_body;
+        let _ = &cand_body;
+        let rc_marginal = !text.contains("__SH_RC") && cand.contains("__sh_native_");
+        // Probe symmetry: `p3_scaffold_bytes` charges +82 when the
+        // register is named above `fn main` but no static declares it
+        // there. Folding can name the register in `orig_t` through a
+        // helper the raw text reaches only below `fn main`, inflating
+        // `orig` by 82 the probe then "wins" by keeping it — while the
+        // final render installs the cell the raw text never had. When
+        // the original text has no register at all, refuse on the
+        // probe's own +82 charge instead of comparing asymmetric sizes.
+        let gained_rc = (probe_t.contains("__SH_RC") && !orig_t.contains("__SH_RC")) || rc_marginal;
+        // Probe tie-break on the FINAL scaffold: the folded probe
+        // charges helper bodies that the register/sink folds later
+        // prune (a native site whose output is sunk and whose status
+        // folds into the tail drops its whole spawn family in the
+        // final render), so `probe == orig` routinely hides a real
+        // win. Measure the candidate through those folds and accept
+        // a tie (never a growth) when the final shape shrinks.
+        let final_of = |t: &str| -> String {
+            let t = p3_injected(t);
+            let t = prune_unused_helpers(t);
+            let t = strip_dead_child_stdin(t);
+            let t = strip_dead_child_stdout(t);
+            let t = drop_empty_trap_call(t);
+            let t = drop_dead_rc_stores(t);
+            let t = fold_tail_register(t);
+            prune_unused_helpers(t)
+        };
+        let fin_cur_t = final_of(&cur);
+        let fin_cand_t = final_of(&cand);
+        let fin_cur = p3_scaffold_bytes(&fin_cur_t);
+        let fin_cand = p3_scaffold_bytes(&fin_cand_t);
+        // Exact final-render register check: after every fold the
+        // pipeline applies, a conversion must not ADD a register
+        // mention. The probe above cannot see this (it charges a
+        // flat +82 and folds differ), and the final scaffold byte
+        // count alone lets a small native win outvote a new cell —
+        // which raises `rcStore`/`rcSolo`/`rcLoad` and the root
+        // region, all pinned shrink-only. Refuse on any final gain.
+        let final_rc_gain = fin_cand_t.matches("__SH_RC").count()
+            > fin_cur_t.matches("__SH_RC").count();
+        if probe <= orig && !gained_rc && !final_rc_gain {
+            cur = cand;
+        } else if probe == orig && !gained_rc && !final_rc_gain && fin_cand < fin_cur {
+            cur = cand;
+        }
     }
-    let orig_t = p3_folded_probe(text);
-    let orig = p3_scaffold_bytes(&orig_t);
-    let probe_t = p3_folded_probe(&p3_injected(&cand));
-    let probe = p3_scaffold_bytes(&probe_t);
-    // A candidate whose body first reaches the status register only
-    // through a converted site pays the register's cell block below
-    // `fn main`, which this probe cannot see; refuse it outright.
-    let rc_marginal = text.contains("static __SH_RC")
-        && cand.contains("__SH_RC.store({ let __sh_nb = __sh_native_");
-    let gained_rc = (probe_t.contains("__SH_RC") && !orig_t.contains("__SH_RC")) || rc_marginal;
+    if cur != cand0 {
+        return cur;
+    }
     let cand0_probe = p3_scaffold_bytes(&p3_folded_probe(&p3_injected(&cand0)));
-    if probe <= orig && !gained_rc {
-        cand
-    } else if cand0_probe <= orig {
-        // The native sites lost their gate (or the register they would
-        // pin); the Phase 3 candidate keeps its measured win.
+    let orig = p3_scaffold_bytes(&p3_folded_probe(text));
+    if cand0_probe <= orig {
         cand0
     } else {
         text.to_string()
@@ -4572,6 +4713,32 @@ fn strip_helper_comments(text: String) -> String {
         out.push(line);
     }
     out.join("\n")
+}
+
+
+/// Drop a `__sh_run_traps();` call whose handler list is provably empty.
+///
+/// `strip_unwritten_prelude_cells` folds the dead `__SH_TRAPS` read to
+/// `Vec::<String>::new()` inside the helper, but the CALL stays, and
+/// with it the helper (and, through its dep, `__sh_spawn`) in 26 renders
+/// that never register a trap. The folded shape is exact: a three-line
+/// body whose middle line is `let hs = Vec::<String>::new();`. A render
+/// that registers a trap keeps the `std::mem::take` spelling and is
+/// untouched. Removing the call lines only: the caller still stores
+/// `__sh_final` and returns the same exit code.
+fn drop_empty_trap_call(text: String) -> String {
+    const EMPTY: &str = "    let hs = Vec::<String>::new();\n";
+    if !text.contains("fn __sh_run_traps()") || !text.contains(EMPTY) {
+        return text;
+    }
+    // the empty arm must be in the run_traps body, not some other helper
+    let def = text.find("fn __sh_run_traps()").unwrap();
+    let tail = &text[def..];
+    let body_end = tail.find("\n}").map(|i| def + i).unwrap_or(text.len());
+    if !text[def..body_end].contains(EMPTY.trim()) {
+        return text;
+    }
+    text.replace("__sh_run_traps();", "{}")
 }
 
 fn prune_unused_helpers(text: String) -> String {
@@ -7142,7 +7309,24 @@ fn fold_tail_register(text: String) -> String {
         .filter(|(i, l)| *i != tail_at && (l.contains("__SH_RC.get()") || l.contains("__SH_RC.load(")))
         .count();
     let mentions = text.matches("__SH_RC").count();
-    if stores != 1 || reads != 0 || decls != 1 || mentions != stores + decls + 1 {
+    // Earlier plain `set(0)` resets (the emitter drops one before a
+    // loop body) before the ONE value store are dead once the tail
+    // takes the value: nothing reads between them and the tail store,
+    // and the store line the fold drops is the last one. A loop-status
+    // line (`if !__sh_while_ran…`) is NOT this shape and keeps the
+    // register. Both spellings appear here (this pass runs before the
+    // cell respelling).
+    let is_plain_reset = |t: &str| -> bool {
+        let t = t.trim();
+        t == "__SH_RC.set(0);" || t == "__SH_RC.store(0, Ordering::Relaxed);"
+    };
+    let reset_stores = (0..tail_at)
+        .filter(|&i| is_plain_reset(lines[i]))
+        .count();
+    let value_stores = stores - reset_stores;
+    // mentions == value store + resets + decl + tail, with resets
+    // counted once each (a plain reset names the register once)
+    if value_stores != 1 || reads != 0 || decls != 1 || mentions != stores + decls + 1 {
         return text;
     }
     // the tail is main's last statement, at exactly one indent
@@ -7167,13 +7351,39 @@ fn fold_tail_register(text: String) -> String {
     };
     let Some(value) = value else { return text };
     // a `;` OUTSIDE a literal would split the value into two statements; a `;`
-    // inside one (`perl -e 'use strict; …'`) is just text and folds fine
+    // inside one (`perl -e 'use strict; …'`) is just text and folds fine.
+    // The native-store block `{ let __sh_nb = …; __sh_sink(&__sh_nb.0);
+    // __sh_nb.1 }` is ONE block expression: its `;`s sit inside braces, so
+    // the value is a single expression whose last part is the status.
+    // Moving the whole block into the tail keeps the sink call (the
+    // output) and returns the status — byte-for-byte the same program,
+    // minus the register cell. Only this exact block prefix folds.
+    let is_native_block = value.trim_start().starts_with("{ let __sh_nb = __sh_native_");
     let mask = string_literal_mask(value.as_bytes());
+    let brace_at: Vec<bool> = {
+        let mut v = vec![false; value.len()];
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        for (k, ch) in value.char_indices() {
+            if in_str {
+                if esc { esc = false; } else if ch == '\\' { esc = true; } else if ch == '"' { in_str = false; }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => { depth += 1; if depth > 0 { v[k] = true; } }
+                '}' => { if depth > 0 { v[k] = true; } depth -= 1; }
+                _ => { if depth > 0 { v[k] = true; } }
+            }
+        }
+        v
+    };
     let split = value
         .bytes()
         .enumerate()
-        .any(|(k, b)| b == b';' && !mask.get(k).copied().unwrap_or(false));
-    if split || value.contains("__SH_RC") {
+        .any(|(k, b)| b == b';' && !mask.get(k).copied().unwrap_or(false) && !brace_at.get(k).copied().unwrap_or(false));
+    if (split && !is_native_block) || value.contains("__SH_RC") {
         return text;
     }
     let folded = {
@@ -7188,7 +7398,7 @@ fn fold_tail_register(text: String) -> String {
     };
     let mut out = String::with_capacity(text.len());
     for (i, l) in lines.iter().enumerate() {
-        if i == store_at || (i > store_at && i < tail_at) {
+        if i == store_at || (i > store_at && i < tail_at) || (reset_stores > 0 && is_plain_reset(l) && i < tail_at) {
             continue;
         }
         if i == tail_at {
@@ -9276,7 +9486,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
         // `spawn_argv`'s deps (`sink`, `exec_child`) already ride along
         // when a converted call remains because the prune is textual.
         let mut t = t;
-        for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv")] {
+        for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv"), ("__sh_native_sort(", "native_sort"), ("__sh_native_wc(", "native_wc"), ("__sh_native_ht(", "native_ht"), ("__sh_native_tr(", "native_tr"), ("__sh_native_sed(", "native_sed"), ("__sh_native_grep(", "native_grep"), ("__sh_native_cmp(", "native_cmp")] {
             if t.contains(call) && !t.contains(&format!("fn {call}")) {
                 let mut stack = vec![key];
                 let mut seen = std::collections::HashSet::new();
@@ -9337,6 +9547,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // redirect test as `a || false`, and both folds leave statements that only
     // fed the cell: one pruner call here takes them, after the last fold.
     let text = prune_folded_cell_remnants(text);
+    let text = drop_empty_trap_call(text);
     // …and with the cell remnants gone, a child that no call site ever feeds
     // has no stdin arm left to keep: it folds to the plain spawn.
     let text = strip_dead_child_stdin(text);
@@ -17936,6 +18147,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             // record that this program needs it (so the helper keeps its
             // esc arm and its __sh_echo_esc dependency)
             self.print_words_esc = true;
+            self.add_helper("echo_esc");
         }
         (parts, nl, esc)
     }
@@ -23324,7 +23536,12 @@ fn matcher_wrapper(h: &str) -> Option<(&'static str, &'static str)> {
 fn helper_deps(h: &str) -> &'static [&'static str] {
     match h {
         "wq" => &["q"],
-        "print_words" => &["echo_esc", "sink"],
+        // `echo_esc` is NOT a dep here: when no echo used `-e` the emitter
+        // swaps in the `print_words_noesc` body (which never calls it), so
+        // listing it unconditionally dragged the 19-line unescaper into
+        // every print_words render. The `-e` path sets `print_words_esc`
+        // and adds `echo_esc` itself where it needs it.
+        "print_words" => &["sink"],
         "echo_line" => &["echo_esc"],
         // the no-`esc` variant never calls __sh_echo_esc — the `-e`
         // support is compiled out of the helper when no echo used it
