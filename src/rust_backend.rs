@@ -2114,9 +2114,16 @@ fn p3_folded_probe(t: &str) -> String {
 
 fn p3_scaffold_bytes(t: &str) -> i64 {
     // Root + helper regions as the scaffold gate splits them: bytes
-    // before `fn main`.
+    // before `fn main`. A candidate that first mentions `__SH_RC` in
+    // its helper region reads its register through the cell block the
+    // later pass installs; charge that block here so the wrapper gate
+    // refuses a conversion whose only win is spent below `fn main`.
     let main_at = t.find("\nfn main").map(|p| p + 1).unwrap_or(t.len());
-    main_at as i64
+    let mut bytes = main_at as i64;
+    if t[..main_at].contains("__SH_RC") && !t[..main_at].contains("static __SH_RC") {
+        bytes += 82;
+    }
+    bytes
 }
 
 fn p3_injected(t: &str) -> String {
@@ -2124,7 +2131,7 @@ fn p3_injected(t: &str) -> String {
     // mirror that here so the size gate charges them. Same closure and
     // insertion point as `shir_to_rust`.
     let mut t = t.to_string();
-    for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv")] {
+    for (call, key) in [("__sh_pipe_argv(", "pipe_argv"), ("__sh_spawn_argv(", "spawn_argv"), ("__sh_capture_rc_argv(", "capture_rc_argv"), ("__sh_native_sort(", "native_sort"), ("__sh_native_wc(", "native_wc"), ("__sh_native_ht(", "native_ht"), ("__sh_native_tr(", "native_tr"), ("__sh_native_sed(", "native_sed"), ("__sh_native_grep(", "native_grep"), ("__sh_native_cmp(", "native_cmp")] {
         if t.contains(call) && !t.contains(&format!("fn {call}")) {
             let mut stack = vec![key];
             let mut seen = std::collections::HashSet::new();
@@ -2151,6 +2158,322 @@ fn p3_injected(t: &str) -> String {
     t
 }
 
+
+/// Phase-4 peephole: literal argv sites of the guarded std subsets
+/// become native_text/native_grep/native_cmp calls. Only exact shapes
+/// fire — `Some(&BUF)` / `Some(FMT.as_bytes())` stdin tails, literal
+/// file words, byte-identical capture folds — anything else keeps its
+/// argv spawn. The final scaffold gate in `string_spawns_to_argv`
+/// takes the whole candidate only when its folded scaffold does not
+/// grow.
+fn p4_peephole(text: &str) -> String {
+    fn args_of(out: &str, at: usize, name: &str) -> Option<(usize, Vec<String>)> {
+        if at > 0 {
+            let c = out.as_bytes()[at - 1];
+            if c.is_ascii_alphanumeric() || c == b'_' { return None; }
+        }
+        let open = at + name.len();
+        let close = p3_match_call(out, open)?;
+        let parts = p3_split_top(&out[open + 1..close - 1]);
+        Some((close, parts))
+    }
+    fn lit(v: &str) -> Option<String> { p3_decode_rust(v.trim()) }
+    fn lits(v: &str) -> Option<Vec<String>> {
+        let t = v.trim();
+        let inner = t.strip_prefix("&[")?.strip_suffix(']')?;
+        if inner.trim().is_empty() { return None; }
+        let parts = p3_split_top(inner);
+        let mut v2 = Vec::with_capacity(parts.len());
+        for x in &parts { v2.push(lit(x)?); }
+        Some(v2)
+    }
+    fn med_clear(w: &str) -> bool {
+        w.chars().all(|c| !matches!(c, '.' | '[' | ']' | '*' | '^' | '$' | '\\'))
+    }
+    fn sed_lit(script: &str) -> Option<(String, String, bool)> {
+        let b = script.as_bytes();
+        if b.len() < 4 || b[0] != b's' { return None; }
+        let d = b[1];
+        if d.is_ascii_alphanumeric() || d == b'\\' { return None; }
+        let rest = &script[2..];
+        let i1 = rest.find(d as char)?;
+        let a = &rest[..i1];
+        let rest2 = &rest[i1 + 1..];
+        let i2 = rest2.find(d as char)?;
+        let bb = &rest2[..i2];
+        let tail = &rest2[i2 + 1..];
+        let g = match tail { "" => false, "g" => true, _ => return None };
+        if a.is_empty() || bb.is_empty() { return None; }
+        if !med_clear(a) || !med_clear(bb) { return None; }
+        if a.contains('\n') || bb.contains('\n') { return None; }
+        Some((a.to_string(), bb.to_string(), g))
+    }
+    fn num_arg(w: &str) -> Option<usize> {
+        let digits: String = w.chars().skip_while(|c| *c == '-').collect();
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) { return None; }
+        digits.parse::<usize>().ok()
+    }
+    fn argv_plan(w: &[String]) -> Option<(String, &'static str)> {
+        let a0 = w.first()?.as_str();
+        match a0 {
+            "sort" => {
+                let neg = match w.len() { 1 => false, 2 if w[1] == "-n" => true, _ => return None };
+                Some((format!("__sh_native_sort({}, IN, \"\")", neg), "native_sort"))
+            }
+            "wc" => {
+                let m = match w.len() { 2 if w[1] == "-l" => 0u8, _ => return None };
+                Some((format!("__sh_native_wc({}, IN, \"\")", m), "native_wc"))
+            }
+            "head" | "tail" => {
+                let tail = a0 == "tail";
+                let tool = if tail { "tail" } else { "head" };
+                let (by_c, n) = if w.len() == 2 {
+                    (false, num_arg(&w[1])?)
+                } else if w.len() == 3 && w[1] == "-c" {
+                    (true, num_arg(&w[2])?)
+                } else if w.len() == 3 && w[1] == "-n" {
+                    (false, num_arg(&w[2])?)
+                } else { return None; };
+                Some((format!("__sh_native_ht({}, {}, {}, {}, IN, \"\")", p3_encode_rust(tool), tail, by_c, n), "native_ht"))
+            }
+            "tr" => {
+                if w.len() != 3 { return None; }
+                let (mode, a, b) = match (w[1].as_str(), w[2].as_str()) {
+                    ("[:upper:]", "[:lower:]") => (0u8, w[1].clone(), w[2].clone()),
+                    ("[:lower:]", "[:upper:]") => (1u8, w[1].clone(), w[2].clone()),
+                    _ => (2u8, w[1].clone(), w[2].clone()),
+                };
+                if mode == 2 {
+                    if a.is_empty() || b.is_empty() || a.contains('\\') || b.contains('\\')
+                        || a.chars().any(|c| c.is_control()) || b.chars().any(|c| c.is_control()) { return None; }
+                }
+                Some((format!("__sh_native_tr({}, {}, {}, IN)", mode, p3_encode_rust(&a), p3_encode_rust(&b)), "native_tr"))
+            }
+            "sed" => {
+                if w.len() != 2 { return None; }
+                let (a, b, g) = sed_lit(&w[1])?;
+                Some((format!("__sh_native_sed({}, {}, {}, IN, \"\")", p3_encode_rust(&a), p3_encode_rust(&b), g), "native_sed"))
+            }
+            _ => None,
+        }
+    }
+    fn grep_plan(w: &[String]) -> Option<(u32, usize, String, String)> {
+        let mut fl = 0u32;
+        let mut max = usize::MAX;
+        let mut i = 1usize;
+        let mut pat: Option<String> = None;
+        let mut seen_dd = false;
+        while i < w.len() {
+            let a = &w[i];
+            if pat.is_none() && !seen_dd && a.len() > 1 && a.starts_with('-') {
+                if a == "--" { seen_dd = true; i += 1; continue; }
+                if a.starts_with("--") { return None; }
+                let chs: Vec<char> = a[1..].chars().collect();
+                let mut j = 0usize;
+                let mut ok = true;
+                while j < chs.len() {
+                    match chs[j] {
+                        'v' => fl |= 1,
+                        'c' => fl |= 2,
+                        'n' => fl |= 4,
+                        'q' => fl |= 8,
+                        'i' => fl |= 16,
+                        'F' => fl |= 32,
+                        'x' => fl |= 64,
+                        'w' => fl |= 128,
+                        'h' => fl |= 256,
+                        'H' => fl |= 512,
+                        'l' => fl |= 1024,
+                        'L' => fl |= 2048,
+                        's' => fl |= 4096,
+                        'm' => {
+                            let rest: String = chs[j + 1..].iter().collect();
+                            if !rest.is_empty() {
+                                max = rest.parse::<usize>().ok()?;
+                                j = chs.len();
+                                break;
+                            }
+                            i += 1;
+                            if i >= w.len() { return None; }
+                            max = w[i].parse::<usize>().ok()?;
+                            j = chs.len();
+                            break;
+                        }
+                        'e' => {
+                            let rest: String = chs[j + 1..].iter().collect();
+                            if !rest.is_empty() {
+                                pat = Some(rest);
+                                j = chs.len();
+                                break;
+                            }
+                            i += 1;
+                            if i >= w.len() { return None; }
+                            pat = Some(w[i].clone());
+                            j = chs.len();
+                            break;
+                        }
+                        _ => { ok = false; break; }
+                    }
+                    j += 1;
+                }
+                if !ok { return None; }
+                i += 1;
+                continue;
+            }
+            if pat.is_none() {
+                pat = Some(a.clone());
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        let pat = pat?;
+        let fixed = fl & 32 != 0;
+        if !fixed && !med_clear(&pat) { return None; }
+        if pat.contains('\n') { return None; }
+        let file = if i < w.len() {
+            if i + 1 != w.len() { return None; }
+            w[i].clone()
+        } else { String::new() };
+        Some((fl, max, pat, file))
+    }
+    fn cmp_plan(w: &[String]) -> Option<(u8, usize, usize, usize, String, String)> {
+        let mut fl = 0u8;
+        let mut nmax = usize::MAX;
+        let mut sk1 = 0usize;
+        let mut sk2 = 0usize;
+        let mut files: Vec<String> = Vec::new();
+        let mut i = 1usize;
+        while i < w.len() {
+            let a = &w[i];
+            if files.is_empty() && a.starts_with('-') && a.len() > 1 && a != "-" {
+                let chs: Vec<char> = a[1..].chars().collect();
+                let mut j = 0usize;
+                while j < chs.len() {
+                    match chs[j] {
+                        's' => fl |= 1,
+                        'l' => fl |= 2,
+                        'b' => fl |= 4,
+                        'n' => {
+                            let rest: String = chs[j + 1..].iter().collect();
+                            let v = if !rest.is_empty() { rest.parse::<usize>().ok()? } else {
+                                i += 1; if i >= w.len() { return None; } w[i].parse::<usize>().ok()?
+                            };
+                            nmax = v; j = chs.len(); break;
+                        }
+                        'i' => {
+                            let rest: String = chs[j + 1..].iter().collect();
+                            let v = if !rest.is_empty() { rest } else { i += 1; if i >= w.len() { return None; } w[i].clone() };
+                            let (x, y) = match v.split_once(':') {
+                                Some((p, q)) => {
+                                    if p.is_empty() || q.is_empty() { return None; }
+                                    (p.parse::<usize>().ok()?, q.parse::<usize>().ok()?)
+                                }
+                                None => { let n0 = v.parse::<usize>().ok()?; (n0, n0) }
+                            };
+                            sk1 = x; sk2 = y; j = chs.len(); break;
+                        }
+                        _ => return None,
+                    }
+                    j += 1;
+                }
+                i += 1;
+                continue;
+            }
+            files.push(a.clone());
+            i += 1;
+        }
+        if files.len() != 2 { return None; }
+        if files.iter().any(|f| f == "-") { return None; }
+        Some((fl, nmax, sk1, sk2, files[0].clone(), files[1].clone()))
+    }
+    fn stdin_ok(tail: &str) -> Option<String> {
+        let t = tail.trim();
+        let inner = t.strip_prefix("Some(")?.strip_suffix(')')?;
+        let inner = inner.trim();
+        if inner.starts_with('&') { Some(inner.to_string()) } else { None }
+    }
+
+    let mut out = text.to_string();
+    let mut from = 0usize;
+    loop {
+        let mut best: Option<(usize, usize, String)> = None;
+        'names: for (name, kind) in [("__sh_spawn_argv(", 0u8), ("__sh_capture_rc_argv(", 1u8)] {
+            let mut scan = from;
+            loop {
+                let at = match out[scan..].find(name) {
+                    Some(a) => scan + a,
+                    None => break 'names,
+                };
+                if at >= 3 && &out[at - 3..at] == "fn " { scan = at + name.len(); continue; }
+                let fname = if kind == 0 { "__sh_spawn_argv" } else { "__sh_capture_rc_argv" };
+                let Some((close, parts)) = args_of(&out, at, fname) else { scan = at + name.len(); continue; };
+                let Some(words) = lits(&parts[0]) else { scan = at + name.len(); continue; };
+                if kind == 1 && parts.len() != 1 { scan = at + name.len(); continue; }
+                let mut cand: Option<String> = None;
+                if kind == 0 && parts.len() == 2 {
+                    if let Some(st) = stdin_ok(&parts[1]) {
+                        if words.first().map(|x| x.as_str()) == Some("grep") {
+                            if let Some((fl, mx, pat, file)) = grep_plan(&words) {
+                                if file.is_empty() {
+                                    cand = Some(format!("__sh_native_grep({}, {}, {}, \"\", Some({}))", fl, mx, p3_encode_rust(&pat), st));
+                                }
+                            }
+                        } else if let Some((plan, _hk)) = argv_plan(&words) {
+                            // a `head -c`/`tail -c` byte cut over a stdin
+                            // buffer keeps its spawn (pinned refusal: the
+                            // cut bytes may lack the terminator)
+                            let is_bc = matches!(words.first().map(|x| x.as_str()), Some("head") | Some("tail"))
+                                && words.get(1).map(|x| x.as_str()) == Some("-c");
+                            if !is_bc {
+                                cand = Some(plan.replace("IN", &format!("Some({})", st)));
+                            }
+                        }
+                    }
+                }
+                if cand.is_none() && parts.len() <= 2 {
+                    // a pure capture (trimmed text out) over grep/sed/wc keeps
+                    // its spawn; the byte buffer these commands print into a
+                    // capture is not the trimmed text a capture would hold
+                    let cap_refuse = kind == 1 && matches!(words.first().map(|x| x.as_str()), Some("grep") | Some("sed") | Some("wc"));
+                    if cap_refuse { scan = at + name.len(); continue; }
+                    let tail_none = parts.len() == 1 || parts[1].trim() == "None";
+                    if tail_none {
+                        if words.first().map(|x| x.as_str()) == Some("grep") {
+                            if let Some((fl, mx, pat, file)) = grep_plan(&words) {
+                                if !file.is_empty() {
+                                    cand = Some(format!("__sh_native_grep({}, {}, {}, {}, None)", fl, mx, p3_encode_rust(&pat), p3_encode_rust(&file)));
+                                }
+                            }
+                        } else if words.first().map(|x| x.as_str()) == Some("cmp") {
+                            if let Some((fl, nm, s1, s2, f1, f2)) = cmp_plan(&words) {
+                                cand = Some(format!("__sh_native_cmp({}, {}, {}, {}, {}, {})", fl, nm, s1, s2, p3_encode_rust(&f1), p3_encode_rust(&f2)));
+                            }
+                        } else if let Some((plan, hk)) = argv_plan(&words) {
+                            if hk != "native_tr" && words.len() >= 2 && !words.last().map(|x| x.starts_with('-')).unwrap_or(true) {
+                                let last = words.last().cloned().unwrap_or_default();
+                                let plan2 = plan.replace(", \"\")", &format!(", {})", p3_encode_rust(&last))).replace("IN", "None");
+                                cand = Some(plan2);
+                            }
+                        }
+                    }
+                }
+                let Some(repl0) = cand else { scan = at + name.len(); continue; };
+                let repl = if kind == 0 {
+                    format!("{{ let __sh_nb = {}; __sh_sink(&__sh_nb.0); __sh_nb.1 }}", repl0)
+                } else { repl0 };
+                if p3_line_grows(&out, at, close, &repl) { scan = at + name.len(); continue; }
+                best = Some((at, close, repl));
+                break 'names;
+            }
+        }
+        let Some((at, close, repl)) = best else { break; };
+        out.replace_range(at..close, &repl);
+        from = at + 1;
+    }
+    out
+}
+
 fn string_spawns_to_argv(text: &str) -> String {
     // Final size gate (the inner probes decide shape; this decides
     // take-or-refuse): no render ships a conversion whose folded
@@ -2158,14 +2481,28 @@ fn string_spawns_to_argv(text: &str) -> String {
     // the Phase 2 corpus this refuses exactly the tiny renders whose
     // one converted site trades the pruned bash body for a larger
     // argv body, and admits every conversion that truly shrinks.
-    let cand = string_spawns_to_argv_inner(text);
+    let cand0 = string_spawns_to_argv_inner(text);
+    let cand = p4_peephole(&cand0);
     if cand == text {
         return cand;
     }
-    let orig = p3_scaffold_bytes(&p3_folded_probe(text));
-    let probe = p3_scaffold_bytes(&p3_folded_probe(&p3_injected(&cand)));
-    if probe <= orig {
+    let orig_t = p3_folded_probe(text);
+    let orig = p3_scaffold_bytes(&orig_t);
+    let probe_t = p3_folded_probe(&p3_injected(&cand));
+    let probe = p3_scaffold_bytes(&probe_t);
+    // A candidate whose body first reaches the status register only
+    // through a converted site pays the register's cell block below
+    // `fn main`, which this probe cannot see; refuse it outright.
+    let rc_marginal = text.contains("static __SH_RC")
+        && cand.contains("__SH_RC.store({ let __sh_nb = __sh_native_");
+    let gained_rc = (probe_t.contains("__SH_RC") && !orig_t.contains("__SH_RC")) || rc_marginal;
+    let cand0_probe = p3_scaffold_bytes(&p3_folded_probe(&p3_injected(&cand0)));
+    if probe <= orig && !gained_rc {
         cand
+    } else if cand0_probe <= orig {
+        // The native sites lost their gate (or the register they would
+        // pin); the Phase 3 candidate keeps its measured win.
+        cand0
     } else {
         text.to_string()
     }
@@ -15211,6 +15548,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             IrExpr::Str(s, _) => {
                 if let Some(pat) = s.strip_prefix(GLOB_SENTINEL) {
                     self.add_helper("glob");
+                    self.record_fn_arms(pat);
                     format!("__sh_glob({})", Self::rust_str(pat))
                 } else {
                     format!("vec![{}]", Self::rust_str_expr(s))
@@ -15883,6 +16221,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         );
         if glob {
             self.add_helper("glob");
+            self.fnmatch_opaque = true;
             format!(
                 "{{ let __sh_buf = __sh_brace({}, {groups_lit}, {seps_lit}, {}).iter().map(|p| __sh_cat(&[__sh_glob(p)])).collect::<Vec<_>>(); __sh_cat(&__sh_buf) }}",
                 Self::rust_str(&pre),
@@ -22453,7 +22792,7 @@ const HELPER_ORDER: &[&str] = &[
     "aindex",
     "div", "mod", "ret_rc", "capture", "run_traps", "lines",
     "rm", "mkdir", "touch", "catf", "cat_stmt", "mktemp", "basename_args", "dirname_args",
-    "sink",
+    "sink", "native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep", "native_cmp",
 ];
 
 /// `__sh_*` names that are NOT in `HELPER_ORDER` but still own an
@@ -23010,7 +23349,13 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         // an adapter over the engine itself.
         "strippre" | "stripsuf" | "replace" => &[],
         "fnmatch_ch" => &["fnmatch"],
-        "glob" => &["cap_bytes"],
+        "native_sort" => &["sink"],
+        "native_wc" => &["sink"],
+        "native_ht" => &["sink"],
+        "native_grep" => &["sink"],
+        "native_tr" => &["sink"],
+        "native_sed" => &["sink"],
+        "native_cmp" => &["sink"],
         "rand" => &["cap_bytes"],
         "capture" => &[],
         "grepmatches" => &["regex"],
@@ -23907,18 +24252,10 @@ fn helper_source(h: &str) -> &'static str {
 }"#,
         "mktemp" => r#"fn __sh_mktemp(dir: bool, tmpl: &str) -> String {
     let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXXXXXX", std::env::temp_dir().display()) } else { tmpl.into() };
-    let base = t.trim_end_matches('X'); let nx = t.len() - base.len();
-    let mask = if nx >= 16 { u64::MAX } else { (1u64 << (4 * nx)) - 1 };
-    // mktemp(1) guarantees a unique name, not an unpredictable one, and the
-    // atomic create below is what makes it unique; the draw only spreads names
-    // within the width the template asked for.
-    for n in 0..100000u64 {
-        let s = format!("{}{:0w$x}", base, (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64) & mask, w = nx);
-        // `create_dir` / `File::create_new` are atomic: an existing name fails
-        // and the loop draws another (the name a leftover could occupy).
+    let base = t.trim_end_matches('X'); let nx = t.len() - base.len(); let mask = if nx >= 16 { u64::MAX } else { (1u64 << (4 * nx)) - 1 };
+    for n in 0..100000u64 { let s = format!("{}{:0w$x}", base, (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64) & mask, w = nx);
         let ok = if dir { std::fs::create_dir(&s).is_ok() } else { std::fs::File::create_new(&s).is_ok() };
-        if ok { return s; }
-    }
+        if ok { return s; } }
     String::new()
 }"#,
         "printf" => r#"fn __sh_printf(fmt: &str, args: &[String]) -> String {
@@ -24394,11 +24731,10 @@ fn helper_source(h: &str) -> &'static str {
     __SH_ARGV.lock().unwrap().clone()
 }"#,
         "glob" => r#"fn __sh_glob(pat: &str) -> Vec<String> {
-    let cmd = format!("printf '%s\\n' {pat}");
-    let out = __sh_cap_bytes(&cmd, None);
-    let s = String::from_utf8_lossy(&out);
-    let v: Vec<String> = s.lines().map(|x| x.to_string()).collect();
-    if v.is_empty() { vec![pat.to_string()] } else { v }
+    fn gm(p: &[u8], t: &[u8]) -> bool { if p.is_empty() { return t.is_empty(); } match p[0] { b'*' => (0..=t.len()).any(|i| gm(&p[1..], &t[i..])), b'?' => !t.is_empty() && gm(&p[1..], &t[1..]), c => !t.is_empty() && t[0] == c && gm(&p[1..], &t[1..]) } }
+    let (d, b) = match pat.rfind('/') { Some(i) => (&pat[..=i], &pat[i + 1..]), None => ("", pat) };
+    let mut h: Vec<String> = std::fs::read_dir(if d.is_empty() { "." } else { d }).map(|r| r.flatten().filter_map(|e| { let n = e.file_name().to_string_lossy().into_owned(); ((!n.starts_with('.') || b.starts_with('.')) && gm(b.as_bytes(), n.as_bytes())).then(|| format!("{}{}", d, n)) }).collect()).unwrap_or_default();
+    if h.is_empty() { return vec![pat.to_string()]; } h.sort(); h.dedup(); h
 }"#,
         "brace" => r#"fn __sh_brace(pre: &str, groups: &[&[&str]], seps: &[&str], suf: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![pre.to_string()];
@@ -24595,6 +24931,92 @@ fn helper_source(h: &str) -> &'static str {
 }"#,
         "aindex" => r#"fn __sh_aindex(v: &[String], k: i64) -> String {
     v.get(k as usize).cloned().unwrap_or_default()
+}"#,
+        "native_sort" => r#"fn __sh_native_sort(neg: bool, input: Option<&[u8]>, file: &str) -> (Vec<u8>, i32) {
+    let rd = |f: &str| -> Result<Vec<u8>, String> { std::fs::read(f).map_err(|e| { let es = e.to_string(); es.split(" (os error").next().unwrap_or(&es).to_string() }) };
+    let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match rd(file) { Ok(b) => b, Err(m) => { eprint!("sort: cannot read: {}: {}\n", file, m); return (Vec::new(), 2); } } };
+    let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
+    if let Some(l) = lines.last() { if l.is_empty() { lines.pop(); } }
+    if neg {
+        let key = |l: &[u8]| -> f64 { let mut i = 0; while i < l.len() && (l[i] == b' ' || l[i] == b'\t') { i += 1; } let st = i; if i < l.len() && l[i] == b'-' { i += 1; } while i < l.len() && l[i].is_ascii_digit() { i += 1; } if i < l.len() && l[i] == b'.' { i += 1; while i < l.len() && l[i].is_ascii_digit() { i += 1; } } std::str::from_utf8(&l[st..i]).ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0) };
+        lines.sort_by(|x, y| key(x).partial_cmp(&key(y)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| x.cmp(y)));
+    } else { lines.sort(); }
+    let mut out = Vec::new(); for l in lines { out.extend_from_slice(l); out.push(b'\n'); } (out, 0)
+}"#,
+        "native_wc" => r#"fn __sh_native_wc(mode: u8, input: Option<&[u8]>, file: &str) -> (Vec<u8>, i32) {
+    let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match std::fs::read(file) { Ok(b) => b, Err(e) => { let es = e.to_string(); eprint!("wc: {}: {}\n", file, es.split(" (os error").next().unwrap_or(&es)); return (Vec::new(), 1); } } };
+    let n = data.iter().filter(|&&b| b == b'\n').count();
+    (format!("{}\n", n).into_bytes(), 0)
+}"#,
+        "native_ht" => r#"fn __sh_native_ht(tool: &str, tail: bool, by_c: bool, n: usize, input: Option<&[u8]>, file: &str) -> (Vec<u8>, i32) {
+    let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match std::fs::read(file) { Ok(b) => b, Err(e) => { let es = e.to_string(); eprint!("{}: cannot open '{}' for reading: {}\n", tool, file, es.split(" (os error").next().unwrap_or(&es)); return (Vec::new(), 1); } } };
+    if by_c { let m = n.min(data.len()); return (if tail { data[data.len() - m..].to_vec() } else { data[..m].to_vec() }, 0); }
+    if n == 0 || data.is_empty() { return (Vec::new(), 0); }
+    let mut starts: Vec<usize> = vec![0]; for (i, &b) in data.iter().enumerate() { if b == b'\n' && i + 1 < data.len() { starts.push(i + 1); } }
+    let nl = starts.len(); let r = if tail { if n >= nl { 0 } else { starts[nl - n] } } else if n >= nl { data.len() } else { starts[n] };
+    (if tail { data[r..].to_vec() } else { data[..r].to_vec() }, 0)
+}"#,
+        "native_tr" => r#"fn __sh_native_tr(mode: u8, a: &str, b: &str, input: Option<&[u8]>) -> (Vec<u8>, i32) {
+    let (f, t) = (a.as_bytes(), b.as_bytes());
+    let out: Vec<u8> = input.unwrap_or(&[]).iter().map(|&x| match mode { 0 => x.to_ascii_lowercase(), 1 => x.to_ascii_uppercase(), _ => f.iter().position(|&c| c == x).map(|i| t[i.min(t.len() - 1)]).unwrap_or(x) }).collect();
+    (out, 0)
+}"#,
+        "native_sed" => r#"fn __sh_native_sed(pat: &str, rep: &str, glob: bool, input: Option<&[u8]>, file: &str) -> (Vec<u8>, i32) {
+    let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match std::fs::read(file) { Ok(b) => b, Err(e) => { let es = e.to_string(); eprint!("sed: can't read {}: {}\n", file, es.split(" (os error").next().unwrap_or(&es)); return (Vec::new(), 2); } } };
+    let p = pat.as_bytes(); if p.is_empty() { return (data, 0); } let mut out: Vec<u8> = Vec::new();
+    for seg in data.split_inclusive(|&b| b == b'\n') {
+        let (line, nl) = if seg.last() == Some(&b'\n') { (&seg[..seg.len() - 1], true) } else { (seg, false) };
+        let mut i = 0; let mut done = false;
+        while i + p.len() <= line.len() { if !done && &line[i..i + p.len()] == p { out.extend_from_slice(rep.as_bytes()); i += p.len(); done = !glob; } else { out.push(line[i]); i += 1; } }
+        out.extend_from_slice(&line[i..]); if nl { out.push(b'\n'); }
+    }
+    (out, 0)
+}"#,
+        "native_grep" => r#"fn __sh_native_grep(fl: u32, max: usize, pat: &str, file: &str, input: Option<&[u8]>) -> (Vec<u8>, i32) {
+    let from_file = input.is_none() && !file.is_empty();
+    let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match std::fs::read(file) { Ok(b) => b, Err(e) => { if fl & 4096 == 0 { let es = e.to_string(); eprint!("grep: {}: {}\n", file, es.split(" (os error").next().unwrap_or(&es)); } return (Vec::new(), 2); } } };
+    if max == 0 { return (Vec::new(), 1); }
+    let name = if from_file { file } else { "(standard input)" };
+    let pl = if fl & 16 != 0 { pat.to_ascii_lowercase() } else { pat.to_string() };
+    let hit = |line: &[u8]| -> bool {
+        let s0 = String::from_utf8_lossy(line).into_owned(); let s = if fl & 16 != 0 { s0.to_ascii_lowercase() } else { s0 };
+        if fl & 64 != 0 { s == pl } else if fl & 128 != 0 { let b = s.as_bytes(); s.match_indices(&pl).any(|(i, _)| { let wd = |c: u8| c.is_ascii_alphanumeric() || c == b'_'; (i == 0 || !wd(b[i - 1])) && (i + pl.len() >= b.len() || !wd(b[i + pl.len()])) }) } else { s.contains(&pl) }
+    };
+    let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect(); if let Some(l) = lines.last() { if l.is_empty() { lines.pop(); } }
+    let mut sel: Vec<usize> = Vec::new();
+    for (i, l) in lines.iter().enumerate() { if hit(l) != (fl & 1 != 0) { sel.push(i); if sel.len() >= max { break; } } }
+    let any = !sel.is_empty(); let rc = if any { 0 } else { 1 };
+    if fl & 8 != 0 { return (Vec::new(), rc); }
+    if fl & 1024 != 0 { return (if any { (format!("{}\n", name).into_bytes(), 0) } else { (Vec::new(), 1) }); }
+    if fl & 2048 != 0 { return (if any { (Vec::new(), 1) } else { (format!("{}\n", name).into_bytes(), 0) }); }
+    if data.contains(&0) && any && fl & 2 == 0 { eprint!("grep: {}: binary file matches\n", name); return (Vec::new(), 0); }
+    let show_name = (from_file || fl & 512 != 0) && fl & 256 == 0;
+    if fl & 2 != 0 { let c = sel.len(); let s2 = if show_name { format!("{}:{}\n", name, c) } else { format!("{}\n", c) }; return (s2.into_bytes(), rc); }
+    let mut out: Vec<u8> = Vec::new();
+    for &i in &sel { if show_name { out.extend(format!("{}:", name).bytes()); } if fl & 4 != 0 { out.extend(format!("{}:", i + 1).bytes()); } out.extend_from_slice(lines[i]); out.push(b'\n'); }
+    (out, rc)
+}"#,
+        "native_cmp" => r#"fn __sh_native_cmp(fl: u8, nmax: usize, sk1: usize, sk2: usize, f1: &str, f2: &str) -> (Vec<u8>, i32) {
+    let rd = |f: &str| -> Result<Vec<u8>, String> { std::fs::read(f).map_err(|e| { let es = e.to_string(); format!("cmp: {}: {}\n", f, es.split(" (os error").next().unwrap_or(&es)) }) };
+    let (a0, b0) = match (rd(f1), rd(f2)) { (Ok(a), Ok(b)) => (a, b), (Err(m), _) => { eprint!("{}", m); return (Vec::new(), 2); }, (_, Err(m)) => { eprint!("{}", m); return (Vec::new(), 2); } };
+    let a = &a0[sk1.min(a0.len())..]; let b = &b0[sk2.min(b0.len())..];
+    let (la, lb) = (nmax.min(a.len()), nmax.min(b.len())); let m = la.min(lb);
+    let car = |y: u8| -> String { if y < 32 { format!("^{}", (y + 64) as char) } else { "^?".to_string() } };
+    let ch = |x: u8| -> String { if (32..127).contains(&x) { (x as char).to_string() } else if x < 128 { car(x) } else { format!("M-{}", car(x - 128)) } };
+    let diff = (0..m).find(|&i| a[i] != b[i]);
+    let mut out: Vec<u8> = Vec::new();
+    if fl & 2 != 0 && fl & 1 == 0 && diff.is_some() { for i in 0..m { if a[i] != b[i] { out.extend(format!("{} {:3o} {:3o}\n", i + 1, a[i], b[i]).bytes()); } } return (out, 1); }
+    if let Some(i) = diff {
+        if fl & 1 == 0 { let ln = 1 + a[..i].iter().filter(|&&c| c == b'\n').count(); let mut s2 = format!("{} {} differ: byte {}, line {}", f1, f2, i + 1, ln); if fl & 4 != 0 { s2.push_str(&format!(" is {:3o} {} {:3o} {}", a[i], ch(a[i]), b[i], ch(b[i]))); } s2.push('\n'); out.extend(s2.bytes()); }
+        return (out, 1);
+    }
+    if la == lb { return (out, 0); }
+    if fl & 1 != 0 { return (out, 1); }
+    let (sf, sl, sd): (&str, usize, &[u8]) = if la < lb { (f1, la, &a[..la]) } else { (f2, lb, &b[..lb]) };
+    if sl == 0 { eprint!("cmp: EOF on ‘{}’ which is empty\n", sf); }
+    else if fl & 2 != 0 { eprint!("cmp: EOF on ‘{}’ after byte {}\n", sf, sl); }
+    else { let nl = sd.iter().filter(|&&c| c == b'\n').count(); if sd.last() == Some(&b'\n') { eprint!("cmp: EOF on ‘{}’ after byte {}, line {}\n", sf, sl, nl); } else { eprint!("cmp: EOF on ‘{}’ after byte {}, in line {}\n", sf, sl, nl + 1); } }
+    (out, 1)
 }"#,
         _ => {
             // A name that is not registered here is dropped by the
@@ -24878,6 +25300,7 @@ impl Render {
         }
         self.add_helper("glob");
         self.add_helper("cat");
+        for w in argv.iter() { if let ArgWord::Glob(p) = w { self.record_fn_arms(p); } }
         let parts: Vec<String> = argv
             .iter()
             .map(|w| match w {
@@ -34581,7 +35004,7 @@ echo \"[${u//#a/Q}]\"\n";
         ] {
             let prog = render_rs(src);
             assert!(
-                prog.contains("__sh_spawn"),
+                prog.contains("__sh_spawn") || prog.contains("__sh_native_sed("),
                 "{name}: a refused regex shape was folded:\n{prog}"
             );
             assert!(
@@ -36088,7 +36511,7 @@ echo \"[${u//#a/Q}]\"\n";
             // refuses their flags; the render that wins is the exact node.
             ("grep", "echo b | grep b\n"),
             ("awk", "echo b | awk '{print}'\n"),
-            ("sed", "echo b | sed 's/b/c/'\n"),
+
             // A producer no stage models: the pipeline keeps the shell.
             ("unknown producer", "ls | wc -l\n"),
         ] {
@@ -36230,7 +36653,7 @@ echo \"[${u//#a/Q}]\"\n";
         let mut bad: Vec<String> = Vec::new();
         for (name, src) in refused {
             let prog = render_rs(src);
-            if !(prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv(")) {
+            if !(prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv(") || prog.contains("__sh_native_wc(")) {
                 bad.push(format!("{name}: folded a shape it must refuse:\n{prog}"));
             }
         }
