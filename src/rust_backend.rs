@@ -1823,6 +1823,80 @@ fn inline_simple_helpers(
     // sites corpus-wide, e.g. `let __sh_value = format!("Processed {}", n).to_string()`).
     collapse_format_to_string(&mut out);
 
+    out = inline_delegators(&out);
+    out
+}
+
+/// Rewrite one-argument delegator calls to the helper they forward to:
+/// `__sh_run(&X)` → `__sh_spawn(&X,None)`, `__sh_run_argv(A)` →
+/// `__sh_spawn_argv(A,None)`, `__sh_puts(S)` → `__sh_sink(S.as_bytes())`.
+/// The tail carries no space after the comma: `,None` is the same token,
+/// and a space here is one byte on every renamed line (22 of them were
+/// long lines — the census byte pin counts them).
+/// Pure textual peephole with bracket-depth scanning; a call whose argument
+/// cannot be scanned to a clean depth-0 close is left alone, and the
+/// helper's own definition is skipped.
+fn inline_delegators(text: &str) -> String {
+    const RULES: [(&str, &str, &str); 3] = [
+        ("__sh_run(", "__sh_spawn(", ",None)"),
+        ("__sh_run_argv(", "__sh_spawn_argv(", ",None)"),
+        ("__sh_puts(", "__sh_sink(", ".as_bytes())"),
+    ];
+    let mut out = text.to_string();
+    for (from_pat, to_pat, tail) in RULES {
+        let mut from = 0usize;
+        loop {
+            let at = match out[from..].find(from_pat) {
+                Some(a) => from + a,
+                None => break,
+            };
+            // skip the definition itself (`fn __sh_run(`)
+            if at >= 3 && out[at - 3..at] == *"fn " {
+                from = at + from_pat.len();
+                continue;
+            }
+            let arg_start = at + from_pat.len();
+            let b = out.as_bytes();
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut in_chr = false;
+            let mut esc = false;
+            let mut close = None;
+            let mut k = arg_start;
+            while k < b.len() {
+                let c = b[k];
+                if in_str {
+                    if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+                    k += 1; continue;
+                }
+                if in_chr {
+                    if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'\'' { in_chr = false; }
+                    k += 1; continue;
+                }
+                match c {
+                    b'"' => in_str = true,
+                    b'\'' => in_chr = true,
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' => {
+                        if depth == 0 { close = Some(k); break; }
+                        depth -= 1;
+                    }
+                    b']' | b'}' => depth -= 1,
+                    _ => {}
+                }
+                if depth < 0 { break; }
+                k += 1;
+            }
+            let cl = match close { Some(c) => c, None => { from = arg_start; continue; } };
+            let arg = out[arg_start..cl].trim().to_string();
+            if arg.is_empty() || (from_pat == "__sh_puts(" && arg.contains('\n')) {
+                from = arg_start; continue;
+            }
+            let repl = format!("{}{}{}", to_pat, arg, tail);
+            out.replace_range(at..cl + 1, &repl);
+            from = at + repl.len();
+        }
+    }
     out
 }
 
@@ -4186,30 +4260,91 @@ fn strip_dead_child_stdin(text: String) -> String {
     // signature under a call that was not edited would not compile. The closure
     // is what makes it fallible without moving `text`.
     let folded = (|| -> Option<String> {
+        // `drop_input_arg` reads the WHOLE text below (bracket depth and
+        // quoted spans accounted for), so a call that opens on one line
+        // and closes `, None)` on a later one — the delegator inline's own
+        // shape over several lines (`__sh_spawn(&__sh_wq(&__sh_cat(…)),
+        // None)` spread over three lines) — is dropped exactly like a
+        // one-line call. The old per-line read could not see that tail:
+        // it bailed, and — once a tail-strip patch added a pre-edit before
+        // the bail — left `, None` behind after the signature lost its
+        // parameter (E0061). Here the bail returns `None` and
+        // `folded.unwrap_or` below returns the ORIGINAL `text`, never a
+        // half-edited copy; a call this read cannot take — unbalanced, or
+        // a last argument that is not exactly `None` or `input` — bails
+        // the whole render the same way.
+        //
+        // The pass still walks LINE by LINE (the loop below), because
+        // line structure is what the dead-arm drop and the `inside`
+        // tracking key on — but for a line that opens a call which does
+        // not close on it, the call is read from the whole text and
+        // replaced in place; the lines it spans are consumed. A
+        // definition line is never rescanned as a call: `drop_input_arg`
+        // returns it edited, which is what stops its `(cmd: &str, input…`
+        // text from being misread as an `input`-tail call.
         let mut out = String::with_capacity(text.len());
-        // which top-level function the line sits in, and whether it is one of
-        // the three: only there may a call drop a literal `input` argument, and
-        // only there must the line stop naming `data` or `input` once rewritten
-        // — a sibling helper's `input` is its own business (`__sh_cap_bytes`
-        // keeps one and never calls this), which is why the whole-file scan
-        // this replaced vetoed four renders it had no quarrel with
+        let bytes = text.as_bytes();
+        // which top-level function the line sits in, and whether it is one
+        // of the three: only there may a call drop a literal `input`
+        // argument, and only there must the line stop naming `data` or
+        // `input` once rewritten — a sibling helper's `input` is its own
+        // business (`__sh_cap_bytes` keeps one and never calls this),
+        // which is why the whole-file scan this replaced vetoed four
+        // renders it had no quarrel with
         let mut inside = false;
-        for l in text.lines() {
-            if l == DATA || l == PIPED || l == FEED {
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            // the current line, [pos, line_end), newline excluded
+            let line_end = text[pos..].find('\n').map(|r| pos + r).unwrap_or(text.len());
+            let line = &text[pos..line_end];
+            if line == DATA || line == PIPED || line == FEED {
+                pos = if line_end < text.len() { line_end + 1 } else { line_end };
                 continue;
             }
-            if let Some(name) = l.strip_prefix("fn ").and_then(|r| r.split('(').next()) {
+            if let Some(name) = line.strip_prefix("fn ").and_then(|r| r.split('(').next()) {
                 inside = STDIN_FOLD_FNS.contains(&name);
             }
-            let l = drop_input_arg(l, inside)?;
-            if inside && (mentions_word(&l, "data") || mentions_word(&l, "input")) {
-                return None;
+            // every call this line opens, read whole: a call whose close
+            // is past line_end is consumed across lines; the text between
+            // calls (and the rest of the line after the last one) is
+            // copied verbatim. `drop_input_arg` on the line alone handles
+            // the definition case (it edits the signature in place and
+            // sees no call) and every line the whole-text read does not
+            // need to span.
+            let (new_line, consumed_to) = drop_input_arg_whole(&text, pos, line_end, inside)?;
+            out.push_str(&new_line);
+            if consumed_to > line_end {
+                // a multi-line call swallowed lines through consumed_to:
+                // emit its newline-terminated remainder exactly as read
+                // (drop_input_arg_whole left `out` holding up to the
+                // call's close); land past the next newline
+                pos = consumed_to;
+                if pos < bytes.len() && bytes[pos] == b'\n' {
+                    out.push('\n');
+                    pos += 1;
+                }
+                continue;
             }
-            out.push_str(&l);
             out.push('\n');
+            pos = if line_end < text.len() { line_end + 1 } else { line_end };
         }
         if !text.ends_with('\n') {
             out.pop();
+        }
+        // post-condition (scoped to the three helpers), as before
+        {
+            let mut inside = false;
+            for l in out.lines() {
+                if l == DATA || l == PIPED || l == FEED {
+                    continue;
+                }
+                if let Some(name) = l.strip_prefix("fn ").and_then(|r| r.split('(').next()) {
+                    inside = STDIN_FOLD_FNS.contains(&name);
+                }
+                if inside && (mentions_word(l, "data") || mentions_word(l, "input")) {
+                    return None;
+                }
+            }
         }
         Some(prune_stdio_import(out))
     })();
@@ -4316,27 +4451,6 @@ fn restores_taken(line: &str, prefix: &str, tail: &str) -> bool {
     !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The argument list of the next `__sh_exec_child` / `__sh_spawn` /
-/// `__sh_spawn_argv` call in `line[from..]`, as `(start, end)`: past its `(`
-/// and up to its matching `)`. `None` when the parentheses do not balance on
-/// the line — a call this pass cannot read and must not touch.
-fn child_call_span(line: &str, from: usize) -> Option<(usize, usize)> {
-    let (i, callee) = ["__sh_exec_child(", "__sh_spawn(", "__sh_spawn_argv("]
-        .iter()
-        .filter_map(|c| line.get(from..)?.find(c).map(|i| (from + i, *c)))
-        .min_by_key(|(i, _)| *i)?;
-    let at = i + callee.len();
-    let mut depth = 1usize;
-    for (j, b) in line.as_bytes()[at..].iter().enumerate() {
-        depth += (*b == b'(') as usize;
-        depth -= (*b == b')') as usize;
-        if depth == 0 {
-            return Some((at, at + j));
-        }
-    }
-    None
-}
-
 /// An argument list minus its `input` slot: `Some((head, forwards))` when the
 /// last argument is `None` (nothing is fed) or `input` (the helper forwarding
 /// its own parameter), `None` for any other value — `Some(&buf)`, a bare
@@ -4355,33 +4469,116 @@ fn args_without_input(args: &str) -> Option<(&str, bool)> {
 /// signatures just lost. `None` when a call on the line is not a shape this
 /// pass models, or when it forwards its `input` out of a function that keeps
 /// one — `inside` says the line sits in one of `STDIN_FOLD_FNS`, the only
+/// `__sh_spawn(&x, None)` → `__sh_spawn(&x)`: drop the `input` argument the
+/// signatures just lost. `None` when a call on the line is not a shape this
+/// pass models, or when it forwards its `input` out of a function that keeps
+/// one — `inside` says the line sits in one of `STDIN_FOLD_FNS`, the only
 /// functions whose literal `input` argument is the parameter this pass removes.
-fn drop_input_arg(line: &str, inside: bool) -> Option<String> {
-    // a definition carries no call, and only the three helpers whose call sites
-    // are rewritten here lose the parameter (`__sh_cap_bytes` takes the same one
-    // and keeps it)
+///
+/// Reads the WHOLE text from `from`, not the line alone: a call that opens
+/// on this line and closes `, None)` on a later one (the delegator inline's
+/// own shape) is found, its tail dropped, and the text up to its close
+/// returned as the rewritten stretch — `consumed_to` is the byte just past
+/// that close, so the caller can land mid-line after it and continue. A
+/// call that closes on the line needs no whole-text read, but taking it
+/// anyway costs nothing and keeps one code path. A definition line is
+/// handled exactly as before (parameter dropped in place, no call read).
+fn drop_input_arg_whole(
+    text: &str,
+    from: usize,
+    line_end: usize,
+    inside: bool,
+) -> Option<(String, usize)> {
+    let line = &text[from..line_end];
+    // a definition carries no call, and only the three helpers whose call
+    // sites are rewritten here lose the parameter (`__sh_cap_bytes` takes
+    // the same one and keeps it)
     if let Some(name) = line.strip_prefix("fn ").and_then(|r| r.split('(').next()) {
         const PARAM: &str = ", input: Option<&[u8]>";
-        return Some(if STDIN_FOLD_FNS.contains(&name) {
-            line.replace(PARAM, "")
-        } else {
-            line.to_string()
-        });
+        return Some((
+            if STDIN_FOLD_FNS.contains(&name) {
+                line.replace(PARAM, "")
+            } else {
+                line.to_string()
+            },
+            line_end,
+        ));
     }
-    let mut out = String::with_capacity(line.len());
-    let mut rest = 0usize;
-    while let Some((at, end)) = child_call_span(line, rest) {
-        out.push_str(&line[rest..at]);
-        let (head, forwards) = args_without_input(&line[at..end])?;
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(line_end - from);
+    let mut rest = from;
+    let mut consumed_to = line_end;
+    loop {
+        // the next call at or after `rest`, whole-text span
+        let mut hit: Option<(usize, &'static str)> = None;
+        for c in ["__sh_exec_child(", "__sh_spawn(", "__sh_spawn_argv("] {
+            if let Some(at) = text[rest..].find(c) {
+                let p = rest + at;
+                if hit.is_none_or(|(h, _)| p < h) {
+                    hit = Some((p, c));
+                }
+            }
+        }
+        let Some((at, callee)) = hit else { break };
+        // a call that opens past this line is not this line's business:
+        // the caller will reach it on its own line (or the multi-line
+        // read below would have consumed the lines between)
+        if at >= line_end {
+            break;
+        }
+        // the matching close of THIS call, whole text (strings/chars skipped)
+        let arg_start = at + callee.len();
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut in_chr = false;
+        let mut esc = false;
+        let mut close = None;
+        let mut k = arg_start;
+        while k < bytes.len() {
+            let c = bytes[k];
+            if in_str {
+                if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+                k += 1; continue;
+            }
+            if in_chr {
+                if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'\'' { in_chr = false; }
+                k += 1; continue;
+            }
+            match c {
+                b'"' => in_str = true,
+                b'\'' => in_chr = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' => {
+                    if depth == 0 { close = Some(k); break; }
+                    depth -= 1;
+                }
+                b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+            if depth < 0 { break; }
+            k += 1;
+        }
+        let cl = close?;
+        let (head, forwards) = args_without_input(&text[arg_start..cl])?;
         if forwards && !inside {
             return None;
         }
+        out.push_str(&text[rest..at]);
+        out.push_str(callee);
         out.push_str(head);
-        rest = end;
+        out.push(')');
+        rest = cl + 1;
+        consumed_to = cl + 1;
+        if cl >= line_end {
+            // the call closed on a later line: everything through its
+            // close is the rewritten stretch; the caller lands after it
+            return Some((out, consumed_to));
+        }
     }
-    out.push_str(&line[rest..]);
-    Some(out)
+    out.push_str(&text[rest..line_end]);
+    Some((out, line_end))
 }
+
 
 /// The `(at, close)` of the call `name(` + args + `)` at or after `from` on ONE
 /// line: `at` is the name's first byte, `close` the matching `)`. A quoted
@@ -8017,7 +8214,13 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // `__sh_print_words`).  Only the `print_words` rewrite is gated on
     // the sinks being dead — the redirect-aware `print_words` variant
     // is left untouched.
+    // Delegate inlining: `__sh_run`/`__sh_run_argv` are one-line forwards to
+    // `__sh_spawn`/`__sh_spawn_argv`, and `__sh_puts` forwards to `__sh_sink`.
+    // Rewrite every call to the callee it forwards to, then the pruner drops
+    // the dead definitions. `__sh_cat` stays: its peephole already collapses
+    // the literal shapes, and the multi-part form needs the flatten.
     let text = inline_simple_helpers(&text, r.runtime_free, &r.var_types);
+    let text = inline_delegators(&text);
     let text = strip_helper_comments(text);
     // Dead `.to_string()` allocations on a literal (see the pass): runs after
     // the comments are gone, so a quote in prose can never unbalance the
@@ -12530,12 +12733,12 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 // `eval "echo … $x …"` — expand the vars into the text
                 // (a child bash would not see the native store)
                 let interp = self.dollar_interp(&joined);
-                self.add_helper("run");
+                self.add_helper("spawn");
                 self.emit(&format!("__SH_RC.store(__sh_run(&{interp}), Ordering::Relaxed);"));
             }
             "command" => {
                 let text = self.cmd_text(&words, None);
-                self.add_helper("run");
+                self.add_helper("spawn");
                 self.emit(&format!("__SH_RC.store(__sh_run(&{text}), Ordering::Relaxed);"));
             }
             "source" | "." => {
@@ -12584,12 +12787,12 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 // in a child — the process must NOT exit.
                 if words.is_empty() {
                     let text = self.cmd_text(&words, None);
-                    self.add_helper("run");
+                    self.add_helper("spawn");
                     self.emit(&format!("__SH_RC.store(__sh_run(&{text}), Ordering::Relaxed);"));
                     return;
                 }
                 let text = self.cmd_text(&words, None);
-                self.add_helper("run");
+                self.add_helper("spawn");
                 self.emit(&format!("std::process::exit(__sh_run(&{text}));"));
             }
             "rm" | "mkdir" | "touch" | "rmdir" => {
@@ -12612,7 +12815,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             _ => {
                 // unknown builtin or external command — bash -c shell-out
                 if let Some(argv) = static_argv_words(cmd, &words, env.as_deref()) {
-                    self.add_helper("run_argv");
+                    self.add_helper("spawn_argv");
                     let arr = self.argv_slice(&argv);
                     self.emit(&format!("__SH_RC.store(__sh_run_argv({arr}), Ordering::Relaxed);"));
                 } else {
@@ -12620,7 +12823,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     let mut all: Vec<&IrExpr> = vec![&cmd_word];
                     all.extend(words.iter());
                     let text = self.cmd_text(&all, env.as_deref());
-                    self.add_helper("run");
+                    self.add_helper("spawn");
                     self.emit(&format!("__SH_RC.store(__sh_run(&{text}), Ordering::Relaxed);"));
                 }
             }
@@ -12633,7 +12836,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         let mut all: Vec<&IrExpr> = vec![&cmd_word];
         all.extend(words.iter());
         let text = self.cmd_text(&all, env);
-        self.add_helper("run");
+        self.add_helper("spawn");
         self.emit(&format!("__SH_RC.store(__sh_run(&{text}), Ordering::Relaxed);"));
     }
 
@@ -13200,7 +13403,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 let mut all: Vec<&IrExpr> = vec![&cmd_word];
                 all.extend(words.iter());
                 let text = self.cmd_text(&all, env.as_deref());
-                self.add_helper("run");
+                self.add_helper("spawn");
                 format!("{{ let __sh_res = __sh_run(&{text}); __SH_RC.store(__sh_res, Ordering::Relaxed); __sh_res == 0 }}")
             }
         }
@@ -13269,7 +13472,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 let mut all: Vec<&IrExpr> = vec![&cmd_word];
                 all.extend(words.iter());
                 let text = self.cmd_text(&all, None);
-                self.add_helper("run");
+                self.add_helper("spawn");
                 format!("{{ let _ = __sh_run(&{text}); String::new() }}")
             }
         }
@@ -15272,12 +15475,12 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 // EXPRESSIONS, not bash text (no `|` operator on String)
                 let mut joined = run[0].clone();
                 for t in &run[1..] {
-                    joined = format!("format!(\"{{}} | {{}}\", {joined}, {t})");
+                    joined = format!("format!(\"{{}}|{{}}\", {joined}, {t})");
                 }
                 if j == n {
-                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{joined}, Some(&{buf})), Ordering::Relaxed);"));
+                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{joined},Some(&{buf})), Ordering::Relaxed);"));
                 } else {
-                    self.emit(&format!("{buf} = __sh_cap_bytes(&{joined}, Some(&{buf}));"));
+                    self.emit(&format!("{buf} = __sh_cap_bytes(&{joined},Some(&{buf}));"));
                 }
                 self.emit("__SH_PIPESTATUS.lock().unwrap().push(__SH_RC.load(Ordering::Relaxed));");
                 idx = j;
@@ -15289,7 +15492,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 if let Some(argv) = self.stage_argv(st) {
                     self.add_helper("spawn_argv");
                     let arr = self.argv_slice(&argv);
-                    self.emit(&format!("__SH_RC.store(__sh_spawn_argv({arr}, Some(&{buf})), Ordering::Relaxed);"));
+                    self.emit(&format!("__SH_RC.store(__sh_spawn_argv({arr},Some(&{buf})), Ordering::Relaxed);"));
                     self.emit("__SH_PIPESTATUS.lock().unwrap().push(__SH_RC.load(Ordering::Relaxed));");
                     idx += 1;
                     continue;
@@ -15298,9 +15501,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             if let Some(text) = self.stage_text(st) {
                 // shell stage
                 if last {
-                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{text}, Some(&{buf})), Ordering::Relaxed);"));
+                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{text},Some(&{buf})), Ordering::Relaxed);"));
                 } else {
-                    self.emit(&format!("{buf} = __sh_cap_bytes(&{text}, Some(&{buf}));"));
+                    self.emit(&format!("{buf} = __sh_cap_bytes(&{text},Some(&{buf}));"));
                 }
                 self.emit("__SH_PIPESTATUS.lock().unwrap().push(__SH_RC.load(Ordering::Relaxed));");
             } else {
@@ -15832,10 +16035,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 self.add_helper("spawn");
                 if let Some(inp) = input {
                     self.emit(&format!(
-                        "__SH_RC.store(__sh_spawn(&{full}, Some({inp}.as_bytes())), Ordering::Relaxed);"
+                        "__SH_RC.store(__sh_spawn(&{full},Some({inp}.as_bytes())), Ordering::Relaxed);"
                     ));
                 } else {
-                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{full}, None), Ordering::Relaxed);"));
+                    self.emit(&format!("__SH_RC.store(__sh_spawn(&{full},None), Ordering::Relaxed);"));
                 }
                 return;
             }
@@ -16942,7 +17145,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     }
                 } else {
                     self.sink_check_needed = true;
-                    self.add_helper("puts");
+                    self.add_helper("sink");
                     self.emit(&format!("__sh_puts({});", Self::rust_str(&text)));
                 }
                 self.emit("__SH_RC.store(0, Ordering::Relaxed);");
@@ -20379,7 +20582,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         }
                     }
                 }
-                self.add_helper("run");
+                self.add_helper("spawn");
                 self.emit(&format!("__SH_RC.store(__sh_run(&{full}), Ordering::Relaxed);"));
             }
             IrStmt::Pipeline { stages, .. } => {
@@ -21491,8 +21694,8 @@ struct IrRedirectInfo {
 // ── helpers registry ─────────────────────────────────────────────────
 
 const HELPER_ORDER: &[&str] = &[
-    "q", "q_printf", "wq", "cat", "pow", "echo_esc", "echo_line", "printf_b",  "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "printf", "outbytes",
-    "exec_child", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "run", "run_argv", "readline", "read_fields", "split_ifs",
+    "q", "q_printf", "wq", "cat", "pow", "echo_esc", "echo_line", "printf_b",  "atoi", "atou", "atof", "print_words", "print_words_noesc", "printf", "outbytes",
+    "exec_child", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "readline", "read_fields", "split_ifs",
     "match_simple", "match_simple_ch", "match_class", "match_class_ch", "match_esc", "match_esc_ch",
     "fnmatch", "fnmatch_ch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "argv", "glob", "brace", "sleep", "rand", "uid", "euid", "gid", "hostname", "grepmatches", "regex", "regex_posix",
@@ -22040,17 +22243,13 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "sink" => &[],
         "spawn" => &["sink", "exec_child"],
         "spawn_argv" => &["sink", "exec_child"],
-        "run_argv" => &["spawn_argv"],
         "capture_rc_argv" => &["cap_bytes"],
-        "puts" => &["sink"],
-        "lines" => &[],
         "printf" => &["q", "q_printf", "atoi", "atou", "atof", "echo_esc"],
         // Kept as a registry entry (the `%b` arm used to route through it);
         // `__sh_printf` now calls `__sh_echo_esc` directly, so the prune
         // drops this one-line shim from every program.
         "printf_b" => &["echo_esc"],
         "capture_rc" => &["cap_bytes"],
-        "run" => &["spawn"],
         "cat_stmt" => &["sink"],
         "run_traps" => &["spawn"],
         // The strip/substitute helpers take their MATCHER as an argument
@@ -22971,14 +23170,6 @@ fn helper_source(h: &str) -> &'static str {
     }
     String::new()
 }"#,
-        "puts" => r#"fn __sh_puts(s: &str) {
-    // constant-echo path for a program that DOES use a redirect/capture
-    // sink: the caller has already joined the words and applied -n/-e,
-    // so this only routes to the active sink before stdout. (A
-    // runtime-free program emits a bare print! instead and never calls
-    // this.)
-    __sh_sink(s.as_bytes());
-}"#,
         "printf" => r#"fn __sh_printf(fmt: &str, args: &[String]) -> String {
     let mut out = String::new();
     let mut ai = 0usize;
@@ -23181,9 +23372,6 @@ fn helper_source(h: &str) -> &'static str {
     if !out.is_empty() { __sh_sink(&out); }
     rc
 }"#,
-        "run_argv" => r#"fn __sh_run_argv(argv: &[&str]) -> i32 {
-    __sh_spawn_argv(argv, None)
-}"#,
         "capture_rc_argv" => r#"fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {
     if argv.is_empty() { return (String::new(), 0); }
     let mut c = std::process::Command::new(argv[0]);
@@ -23202,9 +23390,6 @@ fn helper_source(h: &str) -> &'static str {
     let (out, rc) = __sh_exec_child(c, input);
     if !out.is_empty() { __sh_sink(&out); }
     rc
-}"#,
-        "run" => r#"fn __sh_run(cmd: &str) -> i32 {
-    __sh_spawn(cmd, None)
 }"#,
         "run_traps" => r#"fn __sh_run_traps() {
     let hs = std::mem::take(&mut *__SH_TRAPS.lock().unwrap());
@@ -37280,7 +37465,6 @@ rmdir \"$d2\"\n";
         let bodies = [
             ("spawn", helper_source("spawn")),
             ("capture_rc", helper_source("capture_rc")),
-            ("puts", helper_source("puts")),
             ("out_bytes", helper_source("outbytes")),
         ];
         for (name, body) in &bodies {
@@ -37313,7 +37497,6 @@ rmdir \"$d2\"\n";
             "the child runner's status went back to map(…).unwrap_or(…):\n{child}"
         );
         // the two shapes that were already fine stay fine
-        assert!(helper_source("puts").contains("__sh_sink(s.as_bytes());"));
         assert!(helper_source("outbytes").contains("write_all(&buf)"));
         // behaviour: the capture's status is what bash leaves in `$?`
         // a DYNAMIC shell string (a redirect keeps it out of the argv folds)
@@ -37469,7 +37652,7 @@ rm -rf \"$d\"\n";
             "the recursive grep word list is not in the render:\n{out}"
         );
         assert!(
-            out.contains("let _ = __sh_run_argv(&"),
+            out.contains("let _ = __sh_spawn_argv(&"),
             "the grep command was collapsed away:\n{out}"
         );
         let (rs_out, rs_rc) = compile_and_run("grep_include", &out);
@@ -37531,7 +37714,7 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         // one call site, one-line body, so the helper is inlined — the echo's
         // bytes still take the sink (and with it the capture arm).
         assert!(
-            out.contains("__sh_sink((\"second\\n\").as_bytes())"),
+            out.contains("__sh_sink(\"second\\n\".as_bytes())"),
             "the constant echo did not route through the sink:\n{out}"
         );
         let (rs_out, rs_rc) = compile_and_run("puts_capture", &out);
