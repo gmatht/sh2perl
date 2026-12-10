@@ -3009,6 +3009,34 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // converted. Otherwise take probe_select, which can only shrink
     // call sites and prune now-uncalled `__sh_q`/`__sh_wq` bodies.
     let probe_all = string_spawns_to_argv_pass(text, true, false);
+    // Per-file pipe gate: the old rule took a pipe conversion only
+    // when NO bash spawn survived, so every render that kept one real
+    // shell site (an `xargs` pipe, a `bc` capture) paid for `bash -c`
+    // on every pipe too. Now a pipe converts on its own measured win:
+    // run the full conversion (pipes to `__sh_pipe_argv`), inject the
+    // argv helpers it calls, fold, and take it only when the folded
+    // scaffold is strictly smaller than the folded original — with
+    // the same register-gain veto the native families use. A render
+    // whose pipes do not pay keep the old probe_select text.
+    if probe_all.contains("__sh_pipe_argv(") {
+        let orig_t = p3_folded_probe(text);
+        let orig = p3_scaffold_bytes(&orig_t);
+        let probe_t = p3_folded_probe(&p3_injected(&probe_all));
+        let probe = p3_scaffold_bytes(&probe_t);
+        let final_of = |t: &str| -> String { fold_steps(p3_injected(t), FOLD_FINAL_STEPS) };
+        let fin_orig_t = final_of(text);
+        let fin_cand_t = final_of(&probe_all);
+        let fin_orig = p3_scaffold_bytes(&fin_orig_t);
+        let fin_cand = p3_scaffold_bytes(&fin_cand_t);
+        let rc_static = |t: &str| t.lines().any(|l| l.contains("static __SH_RC"));
+        let final_rc_gain = fin_cand_t.matches("__SH_RC").count()
+            > fin_orig_t.matches("__SH_RC").count()
+            || (rc_static(&fin_cand_t) && !rc_static(&fin_orig_t));
+        let gained_rc = probe_t.contains("__SH_RC") && !orig_t.contains("__SH_RC");
+        if !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_orig)) {
+            return probe_all;
+        }
+    }
     let pbody_at = probe_all.find("\nfn main").unwrap_or(0);
     let pbody = &probe_all[pbody_at..];
     let mut mentions = 0usize;
@@ -3204,6 +3232,40 @@ fn string_spawns_to_argv_pass(text: &str, allow_pipe: bool, existing_only: bool)
                 continue;
             }
             from = at + from_name.len();
+        }
+    }
+    // spawn(&__sh_wq(&[...]), tail?) -> spawn_argv(&[...], tail): the words
+    // are already a visible argv; only the quoting join is needless.
+    {
+        let from_name = "__sh_spawn(&__sh_wq(&[";
+        let mut from = 0usize;
+        loop {
+            let at = match out[from..].find(from_name) { Some(a) => from + a, None => break };
+            if at >= 3 && out[at - 3..at] == *"fn " { from = at + from_name.len(); continue; }
+            let open = at + "__sh_spawn".len();
+            let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
+            // close includes the spawn's `)`; the wq call ends one `)` earlier
+            // (plus an optional `,tail` before the final `)`). Reuse the
+            // rsplit on the spawn inner text to recover (first, tail).
+            let inner = &out[at + "__sh_spawn(".len()..close - 1];
+            let (first, tail_s) = match p3_rsplit_top(inner) {
+                Some((f, t)) if !p3_word_expr_words(f.trim().strip_prefix('&').unwrap_or(f.trim())).map_or(true, |ws| ws.is_empty()) => (f, format!(",{}", t.trim_start())),
+                _ => {
+                    // no tail: `__sh_spawn(&__sh_wq(&[..]))`
+                    let f = inner.trim().strip_prefix('&').unwrap_or(inner.trim());
+                    if p3_word_expr_words(f).map_or(true, |ws| ws.is_empty()) { from = at + from_name.len(); continue; }
+                    (f.to_string(), String::new())
+                }
+            };
+            let Some(words) = p3_word_expr_words(first.trim().strip_prefix('&').unwrap_or(first.trim())) else { from = at + from_name.len(); continue; };
+            // first elem literal names the command: keep-bash argv0 stays bash
+            let a0 = p3_bare_word(&words[0]);
+            if p3_keep_bash(&a0) { from = at + from_name.len(); continue; }
+            if existing_only && !text.contains("fn __sh_spawn_argv(") { from = at + from_name.len(); continue; }
+            let repl = format!("__sh_spawn_argv(&[{}]{})", words.join(", "), tail_s);
+            if p3_line_grows(&out, at, close, &repl) { from = at + from_name.len(); continue; }
+            out.replace_range(at..close, &repl);
+            from = at + repl.len();
         }
     }
     // spawn_argv(&__sh_wq(&[...]), tail) -> spawn_argv(&[...], tail)
@@ -41668,21 +41730,19 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
     /// `.to_string()` per literal word. A command line is now a LITERAL array
     /// with its runtime words borrowed (`&*(…)` covers a `String` place, a
     /// `String` temporary and an `&str` word alike) and no allocation.
+    /// A `__sh_spawn(&__sh_wq(&[…]))` site converts to the argv spawn
+    /// directly, so the word list never passes through the quoting join.
     #[test]
     fn a_shell_out_word_list_is_a_borrowed_str_slice() {
         let src = "diff <(echo a) <(echo b)\n";
         let rs = render_rs(src);
         assert!(
-            rs.contains("fn __sh_wq(ws: &[&str]) -> String {"),
-            "wq must take the borrowed slice:\n{rs}"
+            rs.contains("__sh_spawn_argv(&[\"diff\", &*("),
+            "a literal word stays literal, a runtime word is borrowed, and the spawn is argv:\n{rs}"
         );
         assert!(
-            rs.contains("__sh_wq(&[\"diff\", &*("),
-            "a literal word stays literal, a runtime word is borrowed:\n{rs}"
-        );
-        assert!(
-            !rs.contains("__sh_wq(&vec![") && !rs.contains("__sh_wq(&__sh_cat(&[vec!["),
-            "no owned word list may survive:\n{rs}"
+            !rs.contains("__sh_wq(&vec![") && !rs.contains("__sh_wq(&__sh_cat(&[vec![") && !rs.contains("__sh_spawn(&__sh_wq("),
+            "no owned word list and no quoting join may survive:\n{rs}"
         );
         let bash = run_bash_full(src);
         let rust = compile_and_run_full("argv_str_slice", &rs);
