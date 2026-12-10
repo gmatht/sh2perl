@@ -977,6 +977,72 @@ fn str_forced_vars(prog: &IrProgram) -> BTreeSet<String> {
 /// eliding the call would move a value that may be used later. The
 /// bracket scan skips string/char literals; on any doubt it aborts
 /// (missed opt, never miscompile). Fixpoint: inner cats simplify first.
+/// Scan a `__sh_cat(&[E1, E2, …])` call at byte `at` (the `__sh_cat(`
+/// start) into its element expression texts plus the index just past
+/// the closing `)`. Returns None on any doubt: nested `__sh_cat(` in an
+/// element is fine (the outer fixpoint pass simplifies it first), but an
+/// unbalanced scan, an empty element, or a non-`])` close refuses.
+/// Element boundaries are top-level commas only (depth over `[](){}`,
+/// string/char literal aware); this mirrors `p3_split_top`'s policy.
+fn cat_flatten_elems(s: &str, at: usize) -> Option<(Vec<String>, usize)> {
+    let b = s.as_bytes();
+    let start = at + "__sh_cat(&[".len();
+    if !s[at..].starts_with("__sh_cat(&[") { return None; }
+    let mut elems: Vec<String> = Vec::new();
+    let mut depth = 0i32; // inside [](){} within the outer list
+    let mut in_str = false;
+    let mut in_chr = false;
+    let mut esc = false;
+    let mut elem_start = start;
+    let mut i = start;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+            i += 1; continue;
+        }
+        if in_chr {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'\'' { in_chr = false; }
+            i += 1; continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'\'' => {
+                // exact char literal shapes only; a lifetime desyncs the scan
+                let rest = &s[i..];
+                if rest.len() > 3 && rest.as_bytes()[1] == b'\\' && rest.as_bytes()[3] == b'\'' { i += 4; continue; }
+                if rest.len() > 2 && rest.as_bytes()[1] != b'\'' && rest.as_bytes()[2] == b'\'' { i += 3; continue; }
+                return None;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b'}' => { depth -= 1; if depth < 0 { return None; } }
+            b']' => {
+                if depth == 0 {
+                    let e = s[elem_start..i].trim();
+                    if e.is_empty() && !elems.is_empty() { return None; }
+                    if !e.is_empty() { elems.push(e.to_string()); }
+                    // must close with `])`
+                    if i + 1 < b.len() && b[i + 1] == b')' {
+                        if elems.len() < 2 { return None; } // single-element cases handled above (or by the caller)
+                        return Some((elems, i + 2));
+                    }
+                    return None;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                let e = s[elem_start..i].trim();
+                if e.is_empty() { return None; }
+                elems.push(e.to_string());
+                elem_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn cat_peephole(text: &str) -> String {
     /// Copy one char (boundary-safe for UTF-8 in literals).
     fn push_char(s: &str, out: &mut String, i: &mut usize) {
@@ -985,7 +1051,7 @@ fn cat_peephole(text: &str) -> String {
         *i += ch.len_utf8();
     }
 
-    fn one_pass(s: &str) -> (String, bool) {
+    fn one_pass(s: &str, allow_flatten: bool) -> (String, bool) {
         let mut out = String::with_capacity(s.len());
         let b = s.as_bytes();
         let mut i = 0;
@@ -1225,6 +1291,29 @@ fn cat_peephole(text: &str) -> String {
                     changed = true;
                     continue;
                 }
+                // Multi-element flatten fallback: `__sh_cat(&[E1, E2, …])`
+                // where some element is not a `vec![…]` literal (a call, a
+                // glob vec, a split result). `cat` is a pure left-to-right
+                // extend, so one `[…].concat()` over the
+                // element array is the identical value — each element is a
+                // `Vec<String>` by the call's own signature, and concat
+                // clones each String once, exactly as `extend` did. The
+                // element scan is depth/string aware and refuses on any
+                // doubt (helper definition line included).
+                if allow_flatten && !single_done && !ok {
+                    // do not rewrite the definition header itself
+                    let is_def = i >= 3 && &s[i - 3..i] == "fn ";
+                    if !is_def {
+                        if let Some((elems, after)) = cat_flatten_elems(s, i) {
+                            out.push('[');
+                            out.push_str(&elems.join(", "));
+                            out.push_str("].concat()");
+                            i = after;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
                 // not the shape (or doubt) — copy one char, move on
                 push_char(s, &mut out, &mut i);
                 continue;
@@ -1233,38 +1322,51 @@ fn cat_peephole(text: &str) -> String {
         }
         (out, changed)
     }
-    let mut cur = text.to_string();
-    let mut passes = 0usize;
-    loop {
-        let (next, changed) = one_pass(&cur);
-        passes += 1;
-        // A peephole that re-finds its own output would spin forever
-        // (the inline_print_words hang that once took down the core
-        // gate's cargo test --lib). Bound the passes and name the input
-        // so a stuck shape fails loudly instead of wedging a suite.
-        assert!(
-            passes <= 64,
-            "cat_peephole did not converge; state after 64 passes: {:.400}",
-            next
-        );
-        cur = next;
-        if !changed {
-            break;
-        }
-    }
-    // collect the helper when the last call collapsed (a def without
-    // calls is dead weight regardless of whether rustc flags it)
-    if !cur.contains("__sh_cat(&") {
-        let def = "fn __sh_cat(ws: &[Vec<String>]) -> Vec<String> {\n    let mut o = Vec::new();\n    for w in ws { o.extend(w.iter().cloned()); }\n    o\n}\n";
-        if let Some(pos) = cur.find(def) {
-            let mut end = pos + def.len();
-            while cur[end..].starts_with('\n') {
-                end += 1;
+    // Per-file shrink gate for the multi-element flatten: run the whole
+    // peephole with the flatten enabled; if the shipped text is LONGER
+    // than the input (the flatten spelling costs more than the helper
+    // body it removes in a file with a single 2-element site), rerun
+    // with only the historical shapes. No rendered file grows.
+    let run = |allow_flatten: bool| -> String {
+        let mut cur = text.to_string();
+        let mut passes = 0usize;
+        loop {
+            let (next, changed) = one_pass(&cur, allow_flatten);
+            passes += 1;
+            // A peephole that re-finds its own output would spin forever
+            // (the inline_print_words hang that once took down the core
+            // gate's cargo test --lib). Bound the passes and name the input
+            // so a stuck shape fails loudly instead of wedging a suite.
+            assert!(
+                passes <= 64,
+                "cat_peephole did not converge; state after 64 passes: {:.400}",
+                next
+            );
+            cur = next;
+            if !changed {
+                break;
             }
-            cur.replace_range(pos..end, "");
         }
+        // collect the helper when the last call collapsed (a def without
+        // calls is dead weight regardless of whether rustc flags it)
+        if !cur.contains("__sh_cat(&") {
+            let def = "fn __sh_cat(ws: &[Vec<String>]) -> Vec<String> {\n    let mut o = Vec::new();\n    for w in ws { o.extend(w.iter().cloned()); }\n    o\n}\n";
+            if let Some(pos) = cur.find(def) {
+                let mut end = pos + def.len();
+                while cur[end..].starts_with('\n') {
+                    end += 1;
+                }
+                cur.replace_range(pos..end, "");
+            }
+        }
+        cur
+    };
+    let cand = run(true);
+    if cand.len() <= text.len() {
+        cand
+    } else {
+        run(false)
     }
-    cur
 }
 
 /// Textual peephole: collapse `&"literal".to_string()` → `"literal"`.
@@ -41499,7 +41601,7 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         );
         // multi-element cats flatten (cat is a pure extend — one
         // concatenated vec is the identical value); a NON-vec element
-        // (variable, call) still refuses the fold
+        // (variable, call) goes through the `[…].concat()` fallback
         assert_eq!(
             super::cat_peephole("__sh_cat(&[vec![a], vec![b]])"),
             "vec![a, b]"
@@ -41508,9 +41610,16 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
             super::cat_peephole("__sh_cat(&[vec![\"x\".to_string()], vec![\"y\".to_string()]])"),
             "vec![\"x\".to_string(), \"y\".to_string()]"
         );
+        // a multi-element mix (a vec literal plus a bare expr) also
+        // flattens: `[…].concat()` is the helper's own body over the
+        // element array — identical value, no helper call
         assert_eq!(
             super::cat_peephole("__sh_cat(&[vec![a], b])"),
-            "__sh_cat(&[vec![a], b])"
+            "[vec![a], b].concat()"
+        );
+        assert_eq!(
+            super::cat_peephole("__sh_cat(&[__sh_glob(p), vec![x]])"),
+            "[__sh_glob(p), vec![x]].concat()"
         );
         // UTF-8 passes through unsplit
         assert_eq!(super::cat_peephole("x = \"caf\u{e9}\";"), "x = \"caf\u{e9}\";");
@@ -41519,8 +41628,12 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
             super::cat_peephole("fn __sh_cat(ws: &[Vec<String>]) -> Vec<String> {\n    let mut o = Vec::new();\n    for w in ws { o.extend(w.iter().cloned()); }\n    o\n}\n\nuse x;\n"),
             "use x;\n"
         );
-        // ...but kept while any call survives
-        assert!(super::cat_peephole("fn __sh_cat(ws: &[Vec<String>]) -> Vec<String> {\n    let mut o = Vec::new();\n    for w in ws { o.extend(w.iter().cloned()); }\n    o\n}\n\n__sh_cat(&[a, b])\n").contains("fn __sh_cat"));
+        // ...and a surviving multi-element call flattens too, so the
+        // helper goes with its last call
+        assert_eq!(
+            super::cat_peephole("fn __sh_cat(ws: &[Vec<String>]) -> Vec<String> {\n    let mut o = Vec::new();\n    for w in ws { o.extend(w.iter().cloned()); }\n    o\n}\n\n__sh_cat(&[a, b])\n"),
+            "[a, b].concat()\n"
+        );
     }
 
     #[test]
