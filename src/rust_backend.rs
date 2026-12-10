@@ -3312,7 +3312,18 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
             > fin_orig_t.matches("__SH_RC").count()
             || (rc_static(&fin_cand_t) && !rc_static(&fin_orig_t));
         let gained_rc = probe_t.contains("__SH_RC") && !orig_t.contains("__SH_RC");
-        if !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_orig)) {
+        // Shipped-length guard (2026-12-10): the scaffold bytes above
+        // can shrink while the body grows past the win (008: scaffold
+        // -84 B, full render +245 B). But the converse also happens:
+        // `064_09` measures ship_all 5554 > ship_text 5506 while its
+        // scaffold win is -262 B and its finished render is -385 B
+        // (the shipped-length probe cannot see the body-cell fold
+        // that the real pipeline applies later). So accept on BOTH
+        // measures' agreement with the scaffold: scaffold win AND
+        // (shipped win OR scaffold win >= 200 B). The 200 B floor
+        // keeps small scaffold wins (008: -84 B) refused.
+        let ship_ok = p3_shipped_len(&probe_all) < p3_shipped_len(text) || orig - probe >= 200;
+        if ship_ok && !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_orig)) {
             return probe_all;
         }
     }
@@ -3381,6 +3392,17 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         if !has_pipe {
             return probe_all;
         }
+        if !(p3_shipped_len(&probe_all) < p3_shipped_len(text)) {
+            // Same two-measure rule as the scaffold gate above: a
+            // large scaffold win (-262 B on `064_09`) pays even when
+            // the shipped-length probe, blind to the later body-cell
+            // fold, reads +48 B. Small wins stay refused.
+            let sc = p3_scaffold_bytes(&p3_folded_probe(&p3_injected(&probe_all)));
+            let so = p3_scaffold_bytes(&p3_folded_probe(text));
+            if so - sc < 200 {
+                return string_spawns_to_argv_pass(text, false, true, false);
+            }
+        }
         // Fold-aware accounting: helper spans measured BEFORE the hygiene
         // folds over-credit helpers the folds would prune anyway (the
         // banked Phase 2 savings). So run the folds that decide helper
@@ -3428,7 +3450,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         }
         let probe_folded = p3_folded(&probe_folded_in);
         let _ = p3_def_span;
-        if p3_scaffold(&probe_folded) < p3_scaffold(&orig_folded) {
+        if p3_scaffold(&probe_folded) < p3_scaffold(&orig_folded) && (p3_shipped_len(&probe_all) < p3_shipped_len(text) || p3_scaffold(&orig_folded) - p3_scaffold(&probe_folded) >= 200) {
             return probe_all;
         }
     }
@@ -3751,7 +3773,8 @@ fn inline_format_pipes_redirects(text: &str) -> String {
         }
         if fmt == "{} 2> {}" && args.len() == 2 {
             let inp = tail.as_deref().map(|s| s.trim());
-            let blk = p3_multiline_block(&p3_redirect_err_spawn(&args[0], &args[1], inp, out.contains("fn __sh_sink("))?);
+            let sink_live = { let pre = &out[..at]; let opens = pre.matches("= Some(Vec::new())").count() + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count(); let restores = pre.matches("= __sh_savedout").count() + pre.matches("*v.borrow_mut() = __oldout").count() + pre.matches("*v.borrow_mut() = __sh_oldout").count(); opens > restores && out.contains("fn __sh_sink(") };
+            let blk = p3_multiline_block(&p3_redirect_err_spawn(&args[0], &args[1], inp, sink_live)?);
             return Some((at, blk, close));
         }
         if fmt == "{} 2>&{}" && args.len() == 2 && args[1].trim() == "1" {
@@ -3793,7 +3816,8 @@ fn inline_format_pipes_redirects(text: &str) -> String {
             return Some((at, blk, close));
         }
         if fmt == "{} < {}" && args.len() == 2 && tail.is_none() {
-            let blk = p3_multiline_block(&p3_redirect_in_spawn(&args[0], &args[1], out.contains("fn __sh_sink("))?);
+            let sink_live = { let pre = &out[..at]; let opens = pre.matches("= Some(Vec::new())").count() + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count(); let restores = pre.matches("= __sh_savedout").count() + pre.matches("*v.borrow_mut() = __oldout").count() + pre.matches("*v.borrow_mut() = __sh_oldout").count(); opens > restores && out.contains("fn __sh_sink(") };
+            let blk = p3_multiline_block(&p3_redirect_in_spawn(&args[0], &args[1], sink_live)?);
             return Some((at, blk, close));
         }
         None
@@ -4267,8 +4291,10 @@ fn p3_redirect_out_spawn(cmd: &str, tgt: &str, input: Option<&str>) -> Option<St
         }
     };
     let inp = inp_owned.as_str();
+    let sin = if inp == "None" { "" } else { "c.stdin(std::process::Stdio::piped());" };
+    let tail = if inp == "None" { "ch.wait().map_or(1,|s|s.code().unwrap_or(1))".to_string() } else { format!("if let Some(d)={inp}{{let _=std::io::Write::write_all(&mut ch.stdin.take().unwrap(),d);}}ch.wait().map_or(1,|s|s.code().unwrap_or(1))") };
     Some(format!(
-        "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); match std::fs::File::create({t}) {{ Ok(f) => {{ c.stdout(std::process::Stdio::from(f)); }}, Err(_) => {{ c.stdout(std::process::Stdio::null()); }} }} c.stdin(std::process::Stdio::piped()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; if let Some(d) = {inp} {{ if let Some(mut si) = ch.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} ch.wait().map_or(1, |s| s.code().unwrap_or(1)) }}"
+        "'__b:{{let mut c=std::process::Command::new({a}[0]);c.args(&{a}[1..]);match std::fs::File::create({t}){{Ok(f)=>{{c.stdout(std::process::Stdio::from(f));}},Err(_)=>{{c.stdout(std::process::Stdio::null());}}}}{sin}let Ok(mut ch)=c.spawn()else{{break '__b 127}};{tail}}}"
     ))
 }
 
@@ -4464,22 +4490,27 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
         }
     }
     let last = n - 1;
-    let kill_rest = (0..n).filter(|&i| i != last).map(|i| format!("let _=h{i}.kill();let _=h{i}.wait();")).collect::<Vec<_>>().join("");
+    // Earlier stages are waited (not killed): bash waits every stage;
+    // a stage blocked on a full pipe dies by SIGPIPE once the next
+    // stage exits, and `wait` reaps it. Killing first could truncate
+    // bytes the last stage has not read yet.
+    let kill_rest = (0..n).filter(|&i| i != last).map(|i| format!("let _=h{i}.wait();")).collect::<Vec<_>>().join("");
     // wait_with_output reads the last stage to EOF and reaps it in
     // one call — the same read+wait the sink form spelled out, minus
     // the take/if-let shell (~70 B). The sink/capture tails differ
     // only in what they do with the bytes (sink them, or return them).
     let tail = if capture {
-        format!("{pi_write}h{last}.wait_with_output().map(|o|o.stdout).unwrap_or_default()")
+        format!("{pi_write}let o=h{last}.wait_with_output().ok();{kill_rest}o.map(|o|o.stdout).unwrap_or_default()")
     } else if use_sink {
-        format!("{pi_write}let o=h{last}.wait_with_output().ok();if let Some(v)=o.as_ref().map(|o|&o.stdout){{if !v.is_empty(){{__sh_sink(v);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))")
+        format!("{pi_write}let o=h{last}.wait_with_output().ok();{kill_rest}if let Some(v)=o.as_ref().map(|o|&o.stdout){{if !v.is_empty(){{__sh_sink(v);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))")
     } else {
-        format!("{pi_write}h{last}.wait().map_or(1,|s|s.code().unwrap_or(1))")
+        format!("{pi_write}{kill_rest}h{last}.wait().map_or(1,|s|s.code().unwrap_or(1))")
     };
     let need_pipe = use_sink || capture;
-    let flush = if need_pipe && outs[last].is_none() { "let _=<std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout());" } else { "" };
+    let flush = if !use_sink && !capture && outs[last].is_none() { "let _=std::io::stdout().flush();" } else { "" };
+    let wimp = if flush.is_empty() { "" } else { "use std::io::Write;" };
     Some(format!(
-        "'__b:{{use std::process::Stdio as S;{setup}{flush}{spawns} {tail} }}"
+        "'__b:{{use std::process::Stdio as S;{wimp}{setup}{flush}{spawns} {tail} }}"
     ))
 }
 fn p3_redirect_err_spawn(cmd: &str, tgt: &str, input: Option<&str>, use_sink: bool) -> Option<String> {
@@ -4499,14 +4530,16 @@ fn p3_redirect_err_spawn(cmd: &str, tgt: &str, input: Option<&str>, use_sink: bo
     };
     let inp = inp_owned.as_str();
     let tail = if use_sink {
-        "let mut out = Vec::new(); if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut out); }} if !out.is_empty() {{ __sh_sink(&out); }} "
+        "let o=ch.wait_with_output().ok();if let Some(v)=o.as_ref().map(|o|&o.stdout){{if !v.is_empty(){{__sh_sink(v);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))"
     } else {
-        ""
+        "ch.wait().map_or(1,|s|s.code().unwrap_or(1))"
     };
-    let pipe = if use_sink { "c.stdout(std::process::Stdio::piped()); " } else { "" };
-    let inpipe = if inp == "None" { "" } else { "c.stdin(std::process::Stdio::piped()); " };
+    let pipe = if use_sink { "c.stdout(std::process::Stdio::piped());" } else { "" };
+    let inpipe = if inp == "None" { "" } else { "c.stdin(std::process::Stdio::piped());" };
+    let wr = if inp == "None" { "" } else { "if let Some(d)={inp}{{let _=std::io::Write::write_all(&mut ch.stdin.take().unwrap(),d);}}" };
+    let pre = if use_sink { "" } else { "let _=std::io::Write::flush(&mut std::io::stdout());" };
     Some(format!(
-        "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); match std::fs::File::create({t}) {{ Ok(f) => {{ c.stderr(std::process::Stdio::from(f)); }}, Err(_) => {{ break '__b 1 }} }} {inpipe}{pipe}let _ = <std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; if let Some(d) = {inp} {{ if let Some(mut si) = ch.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} {tail}ch.wait().map_or(1, |s| s.code().unwrap_or(1)) }}"
+        "'__b:{{let mut c=std::process::Command::new({a}[0]);c.args(&{a}[1..]);match std::fs::File::create({t}){{Ok(f)=>{{c.stderr(std::process::Stdio::from(f));}},Err(_)=>{{break '__b 1}}}}{pre}{inpipe}{pipe}let Ok(mut ch)=c.spawn()else{{break '__b 127}};{wr}{tail}}}"
     ))
 }
 
@@ -4522,7 +4555,8 @@ fn p3_redirect_both_spawn(cmd: &str, tgt: &str, input: Option<&str>) -> Option<S
         Some(s) => { let s = s.trim(); if s == "None" || (s.starts_with("Some(") && s.ends_with(')')) { s.to_string() } else { format!("Some({s})") } }
     };
     let inpipe = if inp_owned == "None" { "" } else { "c.stdin(std::process::Stdio::piped());" };
-    Some(format!("'__b:{{let a={a};let mut c=std::process::Command::new(a[0]);c.args(&a[1..]);match std::fs::File::create({t}){{Ok(f)=>{{match f.try_clone(){{Ok(f2)=>{{c.stdout(std::process::Stdio::from(f));c.stderr(std::process::Stdio::from(f2));}},Err(_)=>{{break '__b 1;}}}}}},Err(_)=>{{break '__b 1;}}}}{inpipe}let Ok(mut ch)=c.spawn()else{{break '__b 127}};if let Some(d)={inp_owned}{{if let Some(mut si)=ch.stdin.take(){{let _=std::io::Write::write_all(&mut si,d);}}}}ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}"))
+    let wrboth = if inp_owned == "None" { "" } else { "if let Some(d)={inp_owned}{{let _=std::io::Write::write_all(&mut ch.stdin.take().unwrap(),d);}}" };
+    Some(format!("'__b:{{let a={a};let mut c=std::process::Command::new(a[0]);c.args(&a[1..]);match std::fs::File::create({t}){{Ok(f)=>{{match f.try_clone(){{Ok(f2)=>{{c.stdout(std::process::Stdio::from(f));c.stderr(std::process::Stdio::from(f2));}},Err(_)=>{{break '__b 1;}}}}}},Err(_)=>{{break '__b 1;}}}}{inpipe}let Ok(mut ch)=c.spawn()else{{break '__b 127}};{wrboth}ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}"))
 }
 
 fn p3_redirect_in_spawn(cmd: &str, tgt: &str, use_sink: bool) -> Option<String> {
@@ -4530,13 +4564,14 @@ fn p3_redirect_in_spawn(cmd: &str, tgt: &str, use_sink: bool) -> Option<String> 
     let a = p3_stage_argv(&words)?;
     let t = p3_target_expr(tgt)?;
     let tail = if use_sink {
-        "let mut out = Vec::new(); if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut out); }} if !out.is_empty() {{ __sh_sink(&out); }} "
+        "let o=ch.wait_with_output().ok();if let Some(v)=o.as_ref().map(|o|&o.stdout){{if !v.is_empty(){{__sh_sink(v);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))"
     } else {
-        ""
+        "ch.wait().map_or(1,|s|s.code().unwrap_or(1))"
     };
-    let pipe = if use_sink { "c.stdout(std::process::Stdio::piped()); " } else { "" };
+    let pipe = if use_sink { "c.stdout(std::process::Stdio::piped());" } else { "" };
+    let pre = if use_sink { "" } else { "let _=std::io::Write::flush(&mut std::io::stdout());" };
     Some(format!(
-        "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); {pipe}match std::fs::File::open({t}) {{ Ok(f) => {{ c.stdin(std::process::Stdio::from(f)); }}, Err(_) => {{ break '__b 1 }} }} let _ = <std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; {tail}ch.wait().map_or(1, |s| s.code().unwrap_or(1)) }}"
+        "'__b:{{let mut c=std::process::Command::new({a}[0]);c.args(&{a}[1..]);{pipe}match std::fs::File::open({t}){{Ok(f)=>{{c.stdin(std::process::Stdio::from(f));}},Err(_)=>{{break '__b 1}}}}{pre}let Ok(mut ch)=c.spawn()else{{break '__b 127}};{tail}}}"
     ))
 }
 
@@ -27032,17 +27067,18 @@ fn helper_source(h: &str) -> &'static str {
 "#,
         "pipe_argv" => r#"fn __sh_pipe_argv(stages: &[Vec<&str>], input: &[u8]) -> i32 {
     use std::process::Stdio;
-    let mut cmds = Vec::new(); for a in stages { let mut c = std::process::Command::new(a[0]); c.args(&a[1..]); cmds.push(c); }
-    let n = cmds.len(); let sink_on = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
-    let mut prev = None; let mut chs = Vec::new();
-    for i in 0..n { let last = i + 1 == n;
-        if i == 0 { cmds[i].stdin(Stdio::piped()); } else if let Some(po) = prev.take() { cmds[i].stdin(Stdio::from(po)); }
-        if !last || sink_on { cmds[i].stdout(Stdio::piped()); }
-        match cmds[i].spawn() { Ok(mut ch) => { if !last { prev = ch.stdout.take(); } chs.push(ch); }, Err(_) => { for mut ch in chs { let _ = ch.kill(); let _ = ch.wait(); } return 1; } } }
-    let oh = chs.last_mut().unwrap().stdout.take().map(|mut so| std::thread::spawn(move || { let mut v = Vec::new(); let _ = std::io::Read::read_to_end(&mut so, &mut v); v }));
-    { if let Some(mut si) = chs[0].stdin.take() { let _ = std::io::Write::write_all(&mut si, input); } }
-    let mut rc = 0; for ch in &mut chs { rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1)); }
-    if let Some(h) = oh { let out = h.join().unwrap_or_default(); if !out.is_empty() { __sh_sink(&out); } } rc
+    let sink_on = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
+    if !sink_on { let _ = std::io::stdout().flush(); }
+    let n = stages.len(); let mut prev = None; let mut chs = Vec::new();
+    for (i, a) in stages.iter().enumerate() { let last = i + 1 == n;
+        let mut c = std::process::Command::new(a[0]); c.args(&a[1..]);
+        c.stdin(if i == 0 { Stdio::piped() } else { Stdio::from(prev.take().unwrap()) });
+        if !last || sink_on { c.stdout(Stdio::piped()); }
+        match c.spawn() { Ok(mut ch) => { if !last { prev = ch.stdout.take(); } chs.push(ch); }, Err(_) => { for mut ch in chs { let _ = ch.kill(); let _ = ch.wait(); } return 1; } } }
+    if let Some(mut si) = chs[0].stdin.take() { let _ = std::io::Write::write_all(&mut si, input); }
+    let last = chs.len() - 1; let o = chs[last].wait_with_output().ok();
+    for ch in &mut chs[..last] { let _ = ch.wait(); }
+    if let Some(o) = o { if sink_on && !o.stdout.is_empty() { __sh_sink(&o.stdout); } o.status.code().unwrap_or(1) } else { 1 }
 }"#,
         "cap_bytes" => r#"fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {
     let mut c = std::process::Command::new("bash");
