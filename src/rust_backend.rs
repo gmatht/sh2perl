@@ -1950,6 +1950,13 @@ fn inline_simple_helpers(
     // `inline_wait_all`. No-op on any other shape.
     out = inline_cat_stmt(&out);
 
+    // Zero-arg `__sh_uid`/`__sh_euid`/`__sh_gid` calls inline the
+    // `/proc/self/status` read (`inline_proc_id`) when the shipped
+    // length strictly shrinks. `inline_single_call_helpers` refuses
+    // them: multi-line body and (in `access`) two call sites whose
+    // sizes the byte guard there cannot judge. No-op on any other shape.
+    out = inline_proc_id(&out);
+
     // Simplify `if { let __sh_buf = EXPR;  __sh_buf }` → `if EXPR`
     // This wrapper is left behind by `rc_strip` after it removes the
     // `__SH_RC.store(...)` tail from conditionally-rendered expressions.
@@ -5547,6 +5554,249 @@ fn inline_wait_all(text: &str) -> String {
         return text.to_string();
     }
     // Shipped-tail long-line veto, census-exact (lines over 200 B).
+    let long_rows = |t: &str| -> (usize, usize) {
+        t.lines()
+            .filter(|l| l.len() > 200)
+            .fold((0usize, 0usize), |(_n, b), l| (_n + 1, b + l.len()))
+    };
+    let (n0, b0) = long_rows(&shipped0);
+    let (n1, b1) = long_rows(&shipped1);
+    if n1 > n0 || b1 > b0 {
+        return text.to_string();
+    }
+    if p3_shipped_len(&cand) < p3_shipped_len(text) { cand } else { text.to_string() }
+}
+
+fn inline_proc_id(text: &str) -> String {
+    // `__sh_uid`/`__sh_euid`/`__sh_gid` are one `(field, index)` read of
+    // `/proc/self/status`: `read_to_string(..).ok().and_then(..).unwrap_or(0)`.
+    // Bind the read once per enclosing plain `fn` (`let __sh_uid =
+    // EXPR;` after its opening brace) and replace the calls with the
+    // binding when the shipped length strictly shrinks (see
+    // `inline_wait_all` for the vetoes).
+    // Admission is the exact emitted def; refusal keeps the helper.
+    const CASES: [(&str, &str, usize); 3] = [
+        ("uid", "Uid:", 1),
+        ("euid", "Uid:", 2),
+        ("gid", "Gid:", 1),
+    ];
+    let mut cand = text.to_string();
+    let mut did = false;
+    for (name, field, idx) in CASES {
+        let def = format!("fn __sh_{name}() -> u32 {{");
+        if !cand.contains(&def) {
+            continue;
+        }
+        // refuse unless the bytes match the registry body byte-for-byte
+        // (indentation from the multi-line emit normalises to spaces here)
+        // Two lines, each well under the 200 B census limit, so no new
+        // long line is created even inside a long caller line. The
+        // continuation indent matches the def's own shape (8 spaces).
+        let expr = format!(
+            "std::fs::read_to_string(\"/proc/self/status\").ok().and_then(|s| s.lines().find(|l| l.starts_with(\"{field}\"))\n    .and_then(|l| l.split_whitespace().nth({idx})).and_then(|v| v.parse().ok())).unwrap_or(0)"
+        );
+        let def_start = match cand.find(&format!("\n{def}")) { Some(i) => i + 1, None => match cand.find(&def) { Some(i) => i, None => continue } };
+        let def_close = match cand[def_start..].find("\n}") { Some(i) => def_start + i + 2, None => continue };
+        let def_text = &cand[def_start..=def_close];
+        let norm = |s: &str| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") };
+        let expect = format!(
+            "fn __sh_{name}() -> u32 {{ std::fs::read_to_string(\"/proc/self/status\").ok() .and_then(|s| s.lines().find(|l| l.starts_with(\"{field}\")) .and_then(|l| l.split_whitespace().nth({idx})).and_then(|v| v.parse().ok())) .unwrap_or(0) }}"
+        );
+        if norm(def_text) != norm(&expect) {
+            continue;
+        }
+        let call = format!("__sh_{name}()");
+        let total = cand.matches(&call).count();
+        // total = def signature + call sites; refuse unless at least one call
+        if total < 2 {
+            continue;
+        }
+        // Bind the value once per enclosing fn: insert
+        // `let __sh_<name> = EXPR;` after that fn's opening brace and
+        // replace its calls with the binding. Caller fns are found by
+        // scanning for the last `\nfn ` before each call site.
+        let bind = format!("__sh_{name}");
+        let mut next = String::new();
+        let mut seen = 0usize;
+        // collect call positions in the original cand
+        let mut positions: Vec<usize> = Vec::new();
+        {
+            let mut r = cand.as_str();
+            let mut off = 0usize;
+            while let Some(i) = r.find(&call) {
+                positions.push(off + i);
+                off += i + call.len();
+                r = &r[i + call.len()..];
+            }
+        }
+        // group by enclosing fn start (last "\nfn " at or before position)
+        let fn_starts: Vec<usize> = {
+            let mut v = Vec::new();
+            let mut r = cand.as_str();
+            let mut off = 0usize;
+            while let Some(i) = r.find("\nfn ") {
+                v.push(off + i + 1);
+                off += i + 1;
+                r = &r[i + 1..];
+            }
+            v
+        };
+        let mut last = 0usize;
+        for &pos in &positions {
+            seen += 1;
+            if seen == 1 { continue; } // the def signature itself
+            let fstart = fn_starts.iter().rev().find(|&&s| s <= pos).copied().unwrap_or(0);
+            next.push_str(&cand[last..pos]);
+            next.push_str(&bind);
+            last = pos + call.len();
+        }
+        next.push_str(&cand[last..]);
+        // insert one binding per enclosing fn, right to left so offsets hold
+        let mut fns_used: Vec<usize> = Vec::new();
+        for &pos in &positions[1.min(positions.len())..] {
+            let fstart = fn_starts.iter().rev().find(|&&s| s <= pos).copied().unwrap_or(0);
+            // the def fn itself (its signature carries the call token)
+            // never receives a binding
+            if cand[fstart..fstart + def.len()].starts_with(&def) { continue; }
+            if !fns_used.contains(&fstart) { fns_used.push(fstart); }
+        }
+        // Bind only at a plain `fn` anchor: the fn line must end
+        // with `{`, and no line between that line and the first call
+        // of this helper in the fn may be a real statement (a line
+        // whose trimmed head is not `use`/`let`/empty/`{`). The
+        // corpus shape that wins (`__sh_access`) keeps its calls in
+        // the leading use/let stretch; a call inside a nested block
+        // in `main` sits after real statements and is refused.
+        let mut ok_all = true;
+        for &fstart in &fns_used {
+            let fline_end = cand[fstart..].find('\n').map(|x| fstart + x).unwrap_or(cand.len());
+            let fline = &cand[fstart..fline_end];
+            // the registry wrappers bind the id themselves (`let uid =
+            // __sh_uid();` inside `__sh_fowner`); binding again there
+            // is the broken shape — refuse those fns outright.
+            if fline.contains("__sh_fowner") || fline.contains("__sh_fgroup") || fline.contains("__sh_samefile") { ok_all = false; break; }
+            // plain-fn anchor: signature line opens the body with `{`
+            // (it may already carry a binding from an earlier case:
+            // `fn f(...) { let __sh_uid = ...` still qualifies).
+            let body_open_ok = fline.starts_with("fn ")
+                && fline[..fline.find('{').unwrap_or(usize::MAX)].matches('{').count() == 0;
+            if !body_open_ok { ok_all = false; break; }
+            let fend = fn_starts.iter().find(|&&s| s > fstart).copied().unwrap_or(cand.len());
+            let ftext = &cand[fstart..fend];
+            let first_call = match ftext.find(&call) { Some(x) => x, None => { ok_all = false; break; } };
+            // depth at the first call: must be exactly the fn body level
+            // (1). A call in a nested block (`if {..}`) sits deeper.
+            let upto = &ftext[..first_call];
+            let mut depth: i32 = 0;
+            let mut in_str2 = false;
+            let mut esc2 = false;
+            for ch in upto.chars() {
+                if in_str2 {
+                    if esc2 { esc2 = false; } else if ch == '\\' { esc2 = true; } else if ch == '"' { in_str2 = false; }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str2 = true,
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            let bad = depth != 1;
+            if bad { ok_all = false; break; }
+        }
+        if !ok_all {
+            continue;
+        }
+        let mut next2 = next.clone();
+        for &fstart in fns_used.iter().rev() {
+            let brace = next2[fstart..].find('{').map(|x| fstart + x + 1).unwrap_or(fstart);
+            let binding = format!(" let {bind} = {expr};");
+            next2.insert_str(brace, &binding);
+        }
+        let next = next2;
+        // def deletion: the def lines plus the blank line that follows
+        let mut cut = String::with_capacity(next.len());
+        // delete def lines only in the helper region (before `fn main`),
+        // matching the def's normalised body; call-site copies of the
+        // expression are untouched. A def can sit at any line there.
+        let main_at = next.find("\nfn main").map(|x| x + 1).unwrap_or(next.len());
+        let (head, tail) = next.split_at(main_at);
+        let mut kept: Vec<String> = Vec::new();
+        let mut lines_it = head.lines().peekable();
+        let mut removed = false;
+        while let Some(l) = lines_it.next() {
+            if !removed && l.starts_with(&def) {
+                // skip until the closing column-0 `}` (def bodies have no
+                // nested column-0 brace in this family)
+                removed = true;
+                while let Some(nl) = lines_it.next() {
+                    if nl == "}" { break; }
+                }
+                continue;
+            }
+            kept.push(l.to_string());
+        }
+        let deleted = removed;
+        let kept_refs: Vec<&str> = kept.iter().map(|s| s.as_str()).collect();
+        if !deleted {
+            continue;
+        }
+        // drop one blank line that followed the def (now between helpers)
+        // — find the join point: a pair of adjacent blanks collapses to one
+        // collapse any run of blank lines left by the deletion in the
+        // helper region (head only); tail passes through verbatim
+        let mut joined: Vec<&str> = Vec::new();
+        let mut prev_blank = false;
+        for l in &kept_refs {
+            if l.is_empty() && prev_blank {
+                continue;
+            }
+            prev_blank = l.is_empty();
+            joined.push(l);
+        }
+        let mut head_out = joined.join("\n");
+        if !head_out.is_empty() { head_out.push('\n'); }
+        cut.push_str(&head_out);
+        cut.push_str(tail);
+        cand = cut;
+        did = true;
+    }
+    if !did {
+        return text.to_string();
+    }
+    // Vetoes + strict shrink, same shape as `inline_wait_all`.
+    let rc_rows = |t: &str| -> (usize, usize) {
+        let body = match t.find("\nfn main") { Some(i) => &t[i..], None => t };
+        let store = body.matches("__SH_RC.store(").count() + body.matches("__SH_RC.set(").count();
+        let solo = body
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                (l.starts_with("__SH_RC.store(") || l.starts_with("__SH_RC.load("))
+                    && l.ends_with(");")
+                    || ((l.starts_with("__SH_RC.set(") || l.starts_with("__SH_RC.get("))
+                        && l.ends_with(");"))
+            })
+            .count();
+        (store, solo)
+    };
+    let shipped0 = p3_shipped_text(text);
+    let shipped1 = p3_shipped_text(&cand);
+    let (s0, o0) = rc_rows(&shipped0);
+    let (s1, o1) = rc_rows(&shipped1);
+    if s1 > s0 || o1 > o0 {
+        return text.to_string();
+    }
+    let root_bytes = |t: &str| -> usize {
+        t.lines()
+            .take_while(|l| !l.starts_with("fn "))
+            .map(|l| l.len() + 1)
+            .sum()
+    };
+    if root_bytes(&shipped1) > root_bytes(&shipped0) {
+        return text.to_string();
+    }
     let long_rows = |t: &str| -> (usize, usize) {
         t.lines()
             .filter(|l| l.len() > 200)
