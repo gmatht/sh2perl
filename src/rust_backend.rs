@@ -3398,6 +3398,26 @@ fn p3_convert_format(first: &str, tail: &Option<String>, from_name: &str, to_nam
     }
     // single-command shapes with a redirect: `>`, `2>`, `<`, `2>&1`-style dups stay bash
     // (the argv child has no fd plumbing here) — only the plain shapes below convert.
+    //
+    // Lean inline redirect blocks (`File::create` stdout/stderr,
+    // `File::open` stdin, fed through `__sh_exec_child`) were measured
+    // here and refused, 2026-12-10. An inline block costs ~280 bytes
+    // against a ~90-160 byte call, so it only pays when the whole bash
+    // helper family dies with the last site. On the corpus that held
+    // for four renders (73-128 bytes shipped each), but the same forms
+    // grew eleven others (up to 191 bytes) and, in the `__sh_exec_child`
+    // 1-arg `i32` fold, destructured a tuple the fold no longer returns.
+    // No gate available at this pass predicted the shipped length:
+    // the shipment folds statics, the prelude, the sink and body-only
+    // cells after this pass, and drift beyond every fold run here
+    // reached 1,127 bytes (`018_grep_params`). The pipe twin measured
+    // the same way: a child-to-child block costs ~1,116 bytes for a
+    // 3-stage pipe against a ~106 byte call (`003_pipeline`), so pipes
+    // convert only through the shared `__sh_pipe_argv` gate above,
+    // which takes them where that helper pays on its own. Converting
+    // these sites therefore needs a form that is shorter than its call
+    // or a gate that runs the shipment folds; until one exists the
+    // spawns stay, by measurement, not by oversight.
     if matches!(fmt.as_str(), "{} > {}" | "{} 2> {}" | "{} < {}" | "{} 2>&{}" | "{} >> {}" | "{} 2>> {}") {
         return None;
     }
