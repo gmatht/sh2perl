@@ -1957,6 +1957,11 @@ fn inline_simple_helpers(
     // sizes the byte guard there cannot judge. No-op on any other shape.
     out = inline_proc_id(&out);
 
+    // Literal-mode `__sh_case(&EXPR, "^")` calls inline the one
+    // matching `match` arm (`inline_case`), deleting the def when
+    // the shipped length strictly shrinks. No-op on any other shape.
+    out = inline_case(&out);
+
     // Simplify `if { let __sh_buf = EXPR;  __sh_buf }` → `if EXPR`
     // This wrapper is left behind by `rc_strip` after it removes the
     // `__SH_RC.store(...)` tail from conditionally-rendered expressions.
@@ -5765,6 +5770,189 @@ fn inline_proc_id(text: &str) -> String {
     if !did {
         return text.to_string();
     }
+    // Vetoes + strict shrink, same shape as `inline_wait_all`.
+    let rc_rows = |t: &str| -> (usize, usize) {
+        let body = match t.find("\nfn main") { Some(i) => &t[i..], None => t };
+        let store = body.matches("__SH_RC.store(").count() + body.matches("__SH_RC.set(").count();
+        let solo = body
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                (l.starts_with("__SH_RC.store(") || l.starts_with("__SH_RC.load("))
+                    && l.ends_with(");")
+                    || ((l.starts_with("__SH_RC.set(") || l.starts_with("__SH_RC.get("))
+                        && l.ends_with(");"))
+            })
+            .count();
+        (store, solo)
+    };
+    let shipped0 = p3_shipped_text(text);
+    let shipped1 = p3_shipped_text(&cand);
+    let (s0, o0) = rc_rows(&shipped0);
+    let (s1, o1) = rc_rows(&shipped1);
+    if s1 > s0 || o1 > o0 {
+        return text.to_string();
+    }
+    let root_bytes = |t: &str| -> usize {
+        t.lines()
+            .take_while(|l| !l.starts_with("fn "))
+            .map(|l| l.len() + 1)
+            .sum()
+    };
+    if root_bytes(&shipped1) > root_bytes(&shipped0) {
+        return text.to_string();
+    }
+    let long_rows = |t: &str| -> (usize, usize) {
+        t.lines()
+            .filter(|l| l.len() > 200)
+            .fold((0usize, 0usize), |(_n, b), l| (_n + 1, b + l.len()))
+    };
+    let (n0, b0) = long_rows(&shipped0);
+    let (n1, b1) = long_rows(&shipped1);
+    if n1 > n0 || b1 > b0 {
+        return text.to_string();
+    }
+    if p3_shipped_len(&cand) < p3_shipped_len(text) { cand } else { text.to_string() }
+}
+
+fn inline_case(text: &str) -> String {
+    // `__sh_case(s, "^")` is the `${v^}` shape: first char uppercased
+    // (whole Unicode uppercase mapping), rest verbatim. The emitter
+    // writes whole-string `^^`/`,,` as std calls, so every corpus
+    // call carries a literal first-char mode; this pass replaces
+    // `__sh_case(&EXPR, "^")` (and symmetrically `","`) with that
+    // arm's body and deletes the def, under the same vetoes as
+    // `inline_wait_all`: shipped register rows, shipped root bytes,
+    // shipped long lines, then a strict shipped shrink. Admission
+    // is an exact normalized-body match against the registry def,
+    // so a hand-varied body keeps the helper. `inline_single_call_helpers`
+    // refuses the def (5-line `let`-body with an early iterator it
+    // cannot carry), so a statement-form arm is the only way the
+    // layer dies.
+    let def = "fn __sh_case(s: &str, mode: &str) -> String {";
+    if !text.contains(def) || text.matches("__sh_case(").count() < 2 {
+        return text.to_string();
+    }
+    // Strip `//` line comments before normalizing: the registry def
+    // carries no comment, but the normalizer must judge code bytes
+    // only if a comment ever lands in the def header (mirrors the
+    // admission discipline of the other inline passes).
+    let norm = |s: &str| -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for l in s.lines() {
+            let cut = l.find("//").unwrap_or(l.len());
+            let code = l[..cut].trim();
+            if !code.is_empty() { lines.push(code.to_string()); }
+        }
+        lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let expect = "fn __sh_case(s: &str, mode: &str) -> String { let mut it = s.chars(); match mode { \"^^\" => s.to_uppercase(), \",,\" => s.to_lowercase(), \"^\" => it.next().map(|c| c.to_uppercase().collect::<String>() + it.as_str()).unwrap_or_default(), \",\" => it.next().map(|c| c.to_lowercase().collect::<String>() + it.as_str()).unwrap_or_default(), _ => s.to_string(), } }";
+    let def_start = match text.find(&format!("\n{def}")) {
+        Some(i) => i + 1,
+        None => match text.find(def) { Some(i) => i, None => return text.to_string() },
+    };
+    let def_close = match text[def_start..].find("\n}") {
+        Some(i) => def_start + i + 2,
+        None => return text.to_string(),
+    };
+    if norm(&text[def_start..=def_close]) != norm(expect) {
+        return text.to_string();
+    }
+    // Every `__sh_case(` token must be the definition signature or a
+    // 2-arg call whose second argument is the literal mode string
+    // `"^"` or `","`; the first arg must be `&EXPR` (the emitter's
+    // shape) with EXPR evaluated once via the bind. Anything else
+    // (a non-literal mode, a runtime `&str` first arg, a call from
+    // another helper's body) refuses the file, so the def only dies
+    // when every site converted.
+    let block = |e: &str, mode: &str| -> String {
+        // One `{...}` block: bind the operand once (side effects once,
+        // as in the helper call), then the chosen `match` arm.
+        let arm = if mode == "^" {
+            "c.to_uppercase().collect::<String>()"
+        } else {
+            "c.to_lowercase().collect::<String>()"
+        };
+        // Three lines so the caller line never crosses the 200 B
+        // census limit once the block lands inside it.
+        format!(
+            "{{ let __s = {e};\n    let mut it = __s.chars();\n    it.next().map(|c| {arm} + it.as_str()).unwrap_or_default() }}"
+        )
+    };
+    let mut cand = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut converted = 0usize;
+    loop {
+        let Some(rel) = rest.find("__sh_case(") else { break };
+        if rest[..rel].ends_with("fn ") {
+            let upto = rel + "__sh_case".len();
+            cand.push_str(&rest[..upto]);
+            rest = &rest[upto..];
+            continue;
+        }
+        let Some((_, close)) = capture_call_span(rest, "__sh_case", rel) else {
+            return text.to_string();
+        };
+        let inner_start = rel + "__sh_case".len() + 1;
+        let inner = &rest[inner_start..close];
+        let args = split_top_level_args(inner);
+        if args.len() != 2 {
+            return text.to_string();
+        }
+        let (a, m) = (args[0].trim(), args[1].trim());
+        let Some(mode) = p3_decode_rust(m) else {
+            return text.to_string();
+        };
+        if mode != "^" && mode != "," {
+            return text.to_string();
+        }
+        let Some(expr) = a.strip_prefix('&') else {
+            return text.to_string();
+        };
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return text.to_string();
+        }
+        cand.push_str(&rest[..rel]);
+        cand.push_str(&block(expr, &mode));
+        converted += 1;
+        rest = &rest[close + 1..];
+    }
+    if converted == 0 {
+        return text.to_string();
+    }
+    cand.push_str(rest);
+    // Delete the def lines in the helper region (before `fn main`),
+    // collapsing one blank line the deletion leaves behind.
+    let main_at = cand.find("\nfn main").map(|x| x + 1).unwrap_or(cand.len());
+    let (head, tail) = cand.split_at(main_at);
+    let mut kept: Vec<String> = Vec::new();
+    let mut removed = false;
+    let mut lines_it = head.lines().peekable();
+    while let Some(l) = lines_it.next() {
+        if !removed && l.starts_with(def) {
+            removed = true;
+            while let Some(nl) = lines_it.next() {
+                if nl == "}" { break; }
+            }
+            continue;
+        }
+        kept.push(l.to_string());
+    }
+    if !removed {
+        return text.to_string();
+    }
+    let mut joined: Vec<&str> = Vec::new();
+    let mut prev_blank = false;
+    for l in &kept {
+        if l.is_empty() && prev_blank { continue; }
+        prev_blank = l.is_empty();
+        joined.push(l);
+    }
+    let mut head_out = joined.join("\n");
+    if !head_out.is_empty() { head_out.push('\n'); }
+    let mut cand = head_out;
+    cand.push_str(tail);
     // Vetoes + strict shrink, same shape as `inline_wait_all`.
     let rc_rows = |t: &str| -> (usize, usize) {
         let body = match t.find("\nfn main") { Some(i) => &t[i..], None => t };
