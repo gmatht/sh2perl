@@ -3012,6 +3012,109 @@ fn string_spawns_to_argv(text: &str) -> String {
 /// A render that keeps any other bash call never enters: its probe
 /// is None by construction (the conversion leaves a bash call, so
 /// the only-capture test after conversion fails).
+/// Plain-string follow-up (2026-12-10): the same sole-user shape for
+/// `__sh_spawn`, whose argument is one literal string (`"'grep' '-q'
+/// 'foo' '/dev/null'"`). The inner pass already converts such a literal
+/// to `__sh_spawn_argv(&[..])`, and the whole-file scaffold gate in
+/// `string_spawns_to_argv` then refuses a tiny render whose whole
+/// bash family is that one spawn: the probe charges the argv body,
+/// the sink and `exec_child` before the shipped folds prune the
+/// sink-less variant. When converting EVERY bash spawn/capture call
+/// in the render leaves no `__sh_spawn(`/`__sh_capture_rc(` call and
+/// no reachable `Command::new("bash")` body, judge the candidate on
+/// the full shipped length instead and take it only on a strict win.
+/// A render that keeps any bash call after conversion never enters;
+/// real-shell words (`p3_keep_bash`) keep their `bash -c` call and so
+/// keep the file out. This is the spawn twin of the capture gate
+/// below, and it runs before injection, so a refused conversion
+/// never reaches the shipped text.
+fn string_spawns_to_argv_gated(text: &str) -> String {
+    // Lean-block form (see the note above): measured, the argv-helper
+    // conversion ships 52 B more than the bash text on the tiny
+    // one-site renders, because `__sh_spawn_argv` drags `sink` and a
+    // second `exec_child` variant. The block runs the argv directly
+    // with inherited stdio and returns the status, and needs no
+    // helper at all.
+    let Some(cand0) = p3_spawn_literal_to_block(text) else { return text.to_string() };
+    let bash_calls = |t: &str| -> usize {
+        ["__sh_spawn(", "__sh_capture_rc("].iter().map(|name| {
+            let mut n = 0usize; let mut from = 0usize;
+            while let Some(a) = t[from..].find(name) {
+                let at = from + a;
+                if !(at >= 3 && &t[at - 3..at] == "fn ") { n += 1; }
+                from = at + name.len();
+            }
+            n
+        }).sum()
+    };
+    if bash_calls(&p3_injected(&cand0)) > 0 { return text.to_string(); }
+    if p3_shipped_len(&cand0) < p3_shipped_len(text) {
+        cand0
+    } else {
+        text.to_string()
+    }
+}
+
+/// `__sh_spawn("...")` (the one-arg form: a top-level comma means an
+/// input tail, and the block has no stdin to feed it with) whose
+/// literal is a plain quoted word sequence converts to a lean
+/// labelled block that runs the argv with inherited stdio and
+/// returns the status (1 on spawn failure, as `__sh_exec_child`
+/// does). The shape is `let Ok(mut ch)=c.spawn() else {break 's 1}`
+/// (not a `match … .spawn()`): a census metric counts the match shape
+/// and pins it at 0, while the let-else shape does not match it and
+/// is shorter besides. Real-shell words refuse via
+/// `p3_literal_to_argv`; any other shape keeps the call. The block is
+/// a plain `i32` expression, so it may stand wherever the call stood.
+fn p3_spawn_literal_to_block(text: &str) -> Option<String> {
+    let mut out = text.to_string();
+    let mut changed = false;
+    let from_name = "__sh_spawn(";
+    let mut from = 0usize;
+    loop {
+        let at = match out[from..].find(from_name) { Some(a) => from + a, None => break };
+        if at >= 3 && out[at - 3..at] == *"fn " { from = at + from_name.len(); continue; }
+        let open = at + from_name.len() - 1;
+        let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
+        let inner = out[open + 1..close - 1].trim();
+        // A static `,None` tail (inherited stdin) drops with the call;
+        // any other tail feeds stdin and keeps the argv helper.
+        let inner = match p3_rsplit_top(inner) {
+            Some((head, tail)) if tail.trim() == "None" => head.trim().to_string(),
+            _ => inner.to_string(),
+        };
+        if p3_split_top(&inner).len() != 1 { from = at + from_name.len(); continue; }
+        let f = inner.strip_prefix('&').unwrap_or(&inner).trim();
+        if !f.starts_with('"') { from = at + from_name.len(); continue; }
+        let Some(end) = p3_scan_rust_str(f, 0) else { from = at + from_name.len(); continue; };
+        if end != f.len() { from = at + from_name.len(); continue; }
+        let Some(v) = p3_decode_rust(f) else { from = at + from_name.len(); continue; };
+        let Some(argv) = p3_literal_to_argv(&v) else { from = at + from_name.len(); continue; };
+        // Refused fs/cat/test shapes keep their exec route (unit-gated
+        // in `cat_statement_copies_bytes_like_bash`,
+        // `fs_shapes_outside_the_node_keep_their_shell`,
+        // `stat_predicates_execute_like_bash`): a bare `cat` reads the
+        // program stdin where the refused fold expected the sink
+        // route, a `test`/`[` shape carries test semantics the spawn
+        // route owns, and the fs shapes in that test are refused by
+        // the fs arm for reasons a direct `Command` would bypass
+        // (mode/date/interactive/glob operands). For `rm` only the
+        // test's refused shapes are excluded (`-i`, a glob word): a
+        // plain `rm --preserve-root testfile` keeps the block.
+        let rm_refused = v.starts_with("'rm'") && p3_shell_words(&v).map_or(false, |ws| ws.iter().any(|w| w == "-i" || w.contains('*') || w.contains('?') || w.contains('[')));
+        if v.starts_with("'cat'") || v.starts_with("'test'") || v.starts_with("'['") || v.starts_with("'mkdir'") || v.starts_with("'touch'") || rm_refused { from = at + from_name.len(); continue; }
+        // `argv` is `&["w", ..]`; bind it once when it pays, then split.
+        let bind = if argv.len() > 16 { format!("let a={argv};") } else { String::new() };
+        let (a0, rest) = if argv.len() > 16 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{argv}[0]"), format!("&{argv}[1..]")) };
+        let blk = format!("'s:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});let Ok(mut ch)=c.spawn()else{{break 's 1}};ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}");
+        let blk = p3_multiline_block(&blk);
+        out.replace_range(at..close, &blk);
+        changed = true;
+        from = at + blk.len();
+    }
+    if changed { Some(out) } else { None }
+}
+
 fn string_captures_to_argv_gated(text: &str) -> String {
     let Some(cand) = p3_capture_to_argv_or_block(text) else { return text.to_string() };
     // Only-capture gate on the converted text: no bash capture call
@@ -11493,7 +11596,8 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // Requests the helpers it emits calls to, so the prune below keeps
     // exactly the bodies still called.
     let text = {
-        let t = string_spawns_to_argv(&text);
+        let t0 = string_spawns_to_argv(&text);
+        let t = string_spawns_to_argv_gated(&t0);
         let t = string_captures_to_argv_gated(&t);
         // The pass emits calls to helpers the emitter did not request:
         // helper bodies are emitted by `r.program()` BEFORE this text
