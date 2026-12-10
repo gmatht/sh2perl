@@ -1924,6 +1924,12 @@ fn inline_simple_helpers(
         inline_print_words(&mut out, false);
     }
 
+    // Sink-live residue: single-word `__sh_print_words` calls the folds
+    // above could not touch (the sink is live at their sites) inline to
+    // their sink body when every call in the file converts and the
+    // shipped length strictly shrinks (`inline_print_words_sink`).
+    out = inline_print_words_sink(&out);
+
     // Simplify `if { let __sh_buf = EXPR;  __sh_buf }` → `if EXPR`
     // This wrapper is left behind by `rc_strip` after it removes the
     // `__SH_RC.store(...)` tail from conditionally-rendered expressions.
@@ -5087,6 +5093,185 @@ fn inline_print_words(text: &mut String, all_sites: bool) {
     }
     out.push_str(&text[emit_from..]);
     *text = out;
+}
+
+/// Inline the sink-live residue of `__sh_print_words`: the
+/// `inline_print_words` folds above only fire where the sink is provably
+/// dead, so calls inside capture/redirect regions (and every call in a
+/// file whose sink is live somewhere) keep the helper. For a single-word
+/// call the helper body is just guard + join (identity on one word) +
+/// optional newline + `__sh_sink`, so the call can be replaced by that
+/// body spelled out:
+///
+///   `__sh_print_words(&[vec![EXPR]], false, false);` →
+///   `{if !__SH_ARITH_WORD_FAIL.swap(false, Ordering::Relaxed){__sh_sink((EXPR).as_bytes());}}`
+///   `__sh_print_words(&[vec![EXPR]], true, false);` → same + `__sh_sink(b"\n");`
+///
+/// Semantics are the helper's own, byte for byte: the arith-word-fail
+/// early return is preserved verbatim (even in files that `.store(true`
+/// it), and the sink routing is unchanged — only the join/one-word
+/// identity and the def are removed. Admission is whole-file: EVERY
+/// `__sh_print_words(` call site in the render must match the
+/// single-word shape with literal `esc=false` (multi-word joins,
+/// dynamic flags, and `esc=true` unescape sites refuse the file), and
+/// the shipped length (`p3_shipped_len`, which prunes the now-dead def)
+/// must strictly shrink — inlining costs ~40-55 B per call against the
+/// ~280 B def, so few-call files win and many-call files refuse.
+fn inline_print_words_sink(text: &str) -> String {
+    if !text.contains("fn __sh_sink(") || !text.contains("__SH_ARITH_WORD_FAIL") {
+        return text.to_string();
+    }
+    let pat = "__sh_print_words(&[vec![";
+    // Any call site that is not the single-word shape refuses the file:
+    // the def must die for the inline to pay, and a leftover call would
+    // keep it alive while every converted site grew.
+    let calls = text.matches("__sh_print_words(").count();
+    let sites = text.matches(pat).count();
+    if calls == 0 || sites != calls - 1 {
+        // `calls - 1` discounts the `fn __sh_print_words(` definition.
+        return text.to_string();
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut from = 0usize;
+    loop {
+        let at = match text[from..].find(pat) {
+            Some(a) => from + a,
+            None => break,
+        };
+        let start = at + pat.len();
+        let bytes = text.as_bytes();
+        let mut depth: i32 = 1;
+        let mut i = start;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut found_close = None;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if in_str {
+                if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+            } else {
+                match c {
+                    b'"' => in_str = true,
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => {
+                        depth -= 1;
+                        if depth == 0 { found_close = Some(i); break; }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        let close = match found_close { Some(c) => c, None => return text.to_string() };
+        // After the `]` closing `vec![`: expect `], <nl>, false)`.
+        let rest = &text[close + 1..];
+        let mut j = 0;
+        while j < rest.len() && rest.as_bytes()[j].is_ascii_whitespace() { j += 1; }
+        if j >= rest.len() || rest.as_bytes()[j] != b']' { return text.to_string(); }
+        let rest = &rest[j + 1..];
+        let mut k = 0;
+        while k < rest.len() && rest.as_bytes()[k].is_ascii_whitespace() { k += 1; }
+        let (flags, nl) = if rest[k..].starts_with(", true, false)") {
+            (", true, false", true)
+        } else if rest[k..].starts_with(", false, false)") {
+            (", false, false", false)
+        } else {
+            return text.to_string();
+        };
+        let expr = &text[start..close];
+        if expr.trim().is_empty() || has_top_level_comma(expr) { return text.to_string(); }
+        let expr = Render::drop_trailing_clone(expr);
+        // `end` must consume the call's closing `)` too — the replacement
+        // block is a whole statement, so a leftover `)` unbalances the
+        // enclosing scope (measured: 35 renders failed to compile).
+        let after_flags = close + 1 + j + 1 + k + flags.len();
+        if text.as_bytes().get(after_flags) != Some(&b')') { return text.to_string(); }
+        let end = after_flags + 1;
+        let mut replacement = String::from("{if !__SH_ARITH_WORD_FAIL.swap(false, Ordering::Relaxed){");
+        replacement.push_str(&format!("__sh_sink(({expr}).as_bytes());"));
+        if nl {
+            replacement.push_str("__sh_sink(b\"\\n\");");
+        }
+        replacement.push_str("}}");
+        // Keep the census long-line metrics flat: a one-line block on an
+        // already-long line (or with a long EXPR) would add a >200 B
+        // line. `p3_multiline_block` splits at statement boundaries
+        // when the block is long; refuse the site when even the split
+        // form (or a short block) would push its line past 200 B — the
+        // whole-file gate would shrink bytes while the census grew.
+        replacement = p3_multiline_block(&replacement);
+        if p3_line_grows(text, at, end, &replacement) { return text.to_string(); }
+        edits.push((at, end, replacement));
+        from = end;
+    }
+    if edits.is_empty() { return text.to_string(); }
+    let mut cand = String::with_capacity(text.len());
+    let mut emit = 0usize;
+    for (s, e, r) in &edits {
+        cand.push_str(&text[emit..*s]);
+        cand.push_str(r);
+        emit = *e;
+    }
+    cand.push_str(&text[emit..]);
+    // Register veto, census-exact: the shipped-length measure cannot
+    // see the census register rows. Splitting a `print_words(…);
+    // __SH_RC.set(0);` tail with the inline block can un-drop a dead
+    // capture store before it (measured on `000__04h_complex_examples`:
+    // rcStore 4 -> 5, rcSolo 3 -> 4 in `get_file_size`, where the
+    // shipped length still fell). The guard must count the text that
+    // SHIPS, not this pre-fold text — the pipeline's
+    // `drop_dead_rc_stores` runs after this pass and its verdict
+    // depends on the block shape — so run the shipped tail over both
+    // texts and compare the census rows there, exactly as
+    // `rs-idiom-census.sh` counts them (body-scoped from `fn main`).
+    let rc_rows = |t: &str| -> (usize, usize) {
+        let body = match t.find("\nfn main") { Some(i) => &t[i..], None => t };
+        let store = body.matches("__SH_RC.store(").count() + body.matches("__SH_RC.set(").count();
+        let solo = body
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                (l.starts_with("__SH_RC.store(") || l.starts_with("__SH_RC.load("))
+                    && l.ends_with(");")
+                    || ((l.starts_with("__SH_RC.set(") || l.starts_with("__SH_RC.get("))
+                        && l.ends_with(");"))
+            })
+            .count();
+        (store, solo)
+    };
+    let shipped0 = p3_shipped_tail(text.to_string());
+    let shipped1 = p3_shipped_tail(cand.clone());
+    let (s0, o0) = rc_rows(&shipped0);
+    let (s1, o1) = rc_rows(&shipped1);
+    if s1 > s0 || o1 > o0 { return text.to_string(); }
+    if p3_shipped_len(&cand) < p3_shipped_len(text) { cand } else { text.to_string() }
+}
+
+/// True when `expr` carries a comma at bracket depth 0 (outside string
+/// literals) — i.e. the `vec![…]` held more than one element, so the
+/// single-word identity this pass relies on does not hold.
+fn has_top_level_comma(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+        } else {
+            match c {
+                b'"' => in_str = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Byte range of `fn main`'s body (the braces themselves), string-literal
@@ -36590,8 +36775,11 @@ echo \"n=$# 1=[$1]\"\n";
     fn echo_inside_redirected_block_stays_sink_routed() {
         let out = render("g() { :; }\n{ g; echo \"inner\"; } > /tmp/sh2_probe_b.txt\n");
         assert!(out.contains("__SH_OUTFILE_TL"), "{out}");
+        // The single-word call inlines to its sink body
+        // (`inline_print_words_sink`): still routed into the file sink,
+        // never a bare print.
         assert!(
-            out.contains("__sh_print_words"),
+            out.contains("__sh_sink((\"inner\").as_bytes())") && !out.contains("print!(\"inner"),
             "redirected-block echo leaked to a bare print!:\n{out}"
         );
     }
@@ -40244,18 +40432,22 @@ echo \"[${u//#a/Q}]\"\n";
     fn print_words_folds_outside_a_capture_but_never_inside_one() {
         let src = "v=there\nx=$(echo \"$v\")\necho \"x=$x\"\n";
         let out = render_rs(src);
+        // The captured echo no longer calls the helper — it inlines to
+        // the helper's sink body (`inline_print_words_sink`), guard and
+        // all. The pin is the ROUTING, not the spelling: the bytes must
+        // still go through `__sh_sink` into the capture buffer.
         assert_eq!(
             out.matches("__sh_print_words(&[vec![").count(),
-            1,
-            "expected exactly the captured echo to keep the helper:\n{out}"
+            0,
+            "captured echo kept the helper call:\n{out}"
         );
         // The cell may spell as a plain local read (folded into `main`)
         // or as a `thread_local!` `.with(|v| …)` read — either routes the
         // same bytes through the sink; what must NOT happen is the
         // captured echo folding to a bare `println!`.
         assert!(
-            out.contains("__sh_print_words(&[vec![__SHV_v.borrow().clone()]], true, false)")
-                || out.contains("__sh_print_words(&[vec![__SHV_v.with(|v| v.borrow().clone())]], true, false)"),
+            out.contains("__sh_sink((__SHV_v.borrow().clone()).as_bytes())")
+                || out.contains("__sh_sink((__SHV_v.with(|v| v.borrow().clone())).as_bytes())"),
             "the captured echo lost its sink routing:\n{out}"
         );
         assert!(
@@ -42712,8 +42904,10 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
     #[test]
     fn sigless_fn_called_under_redirect_keeps_the_helper() {
         let out = render("m() { echo \"in-m\"; }\nm > /tmp/sh2_probe_e.txt\n");
+        // The body's output is captured and sink-routed at the call
+        // site — a native print in the body would leak past the file.
         assert!(
-            out.contains("__sh_print_words"),
+            out.contains("__sh_sink((m()).as_bytes())") && !out.contains("print!(\"in-m"),
             "sink-called sig-less body printed natively:\n{out}"
         );
     }
@@ -42724,8 +42918,10 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
     #[test]
     fn fn_called_under_a_redirect_keeps_the_helper() {
         let out = render("h() { echo \"in-h\"; }\nh > /tmp/sh2_probe_c.txt\n");
+        // The body's output is captured and sink-routed at the call
+        // site — a native print in the body would leak past the file.
         assert!(
-            out.contains("__sh_print_words"),
+            out.contains("__sh_sink((h()).as_bytes())") && !out.contains("print!(\"in-h"),
             "sink-called fn body printed natively:\n{out}"
         );
     }
@@ -43098,8 +43294,11 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         // bare `print!` would bypass the file.
         let dyn_out = render("echo hi > \"$1\"\n");
         assert!(dyn_out.contains("__SH_OUTFILE_TL"), "{dyn_out}");
+        // The single-word call inlines to its sink body
+        // (`inline_print_words_sink`): guard + `__sh_sink` (+ newline
+        // sink) — still routed into the file sink, never a bare print.
         assert!(
-            dyn_out.contains("__sh_print_words(&[vec![\"hi\".to_string()]], true, false)"),
+            dyn_out.contains("__sh_sink((\"hi\").as_bytes())") && !dyn_out.contains("print!(\"hi"),
             "sink-aware print dropped:\n{dyn_out}"
         );
     }
@@ -43126,23 +43325,27 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
 
     #[test]
     fn redirected_function_keeps_the_sink_check() {
-        // `f > file` must route the body's output into the file.
+        // `f > file` must route the body's output into the file. The
+        // echo calls inline to their sink body (`inline_print_words_sink`);
+        // the routing, not the helper spelling, is the pin.
         let out = render("f() { echo a; echo b; }\nf > /tmp/sh2_redir_probe.txt\n");
         let body = out.split("fn f()").nth(1).unwrap_or("");
         assert!(
-            body.contains("__sh_print_words"),
-            "sink helper dropped:\n{out}"
+            body.contains("__sh_sink((\"a\").as_bytes())"),
+            "sink routing dropped from the fn body:\n{out}"
         );
     }
 
     #[test]
     fn both_call_shapes_keep_the_sink_check() {
-        // Sometimes-redirected: the conservative verdict.
+        // Sometimes-redirected: the conservative verdict. The echo calls
+        // inline to their sink body (`inline_print_words_sink`); the
+        // routing, not the helper spelling, is the pin.
         let out = render("f() { echo a; echo b; }\nf\nf > /tmp/sh2_both_probe.txt\n");
         let body = out.split("fn f()").nth(1).unwrap_or("");
         assert!(
-            body.contains("__sh_print_words"),
-            "sink helper dropped:\n{out}"
+            body.contains("__sh_sink((\"a\").as_bytes())"),
+            "sink routing dropped from the fn body:\n{out}"
         );
     }
 
