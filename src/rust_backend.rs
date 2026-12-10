@@ -3234,6 +3234,33 @@ fn string_spawns_to_argv_pass(text: &str, allow_pipe: bool, existing_only: bool)
             from = at + from_name.len();
         }
     }
+    // capture_rc(&"plain words...") -> capture_rc_argv(&["plain", "words"]):
+    // a literal with no shell syntax, no quotes and no escapes is a visible
+    // argv (e.g. `"uname -r"`, `"whoami"`), so the bash re-parse is needless.
+    {
+        let from_name = "__sh_capture_rc(&\"";
+        let mut from = 0usize;
+        loop {
+            let at = match out[from..].find(from_name) { Some(a) => from + a, None => break };
+            if at >= 3 && out[at - 3..at] == *"fn " { from = at + from_name.len(); continue; }
+            let open = at + "__sh_capture_rc".len();
+            let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
+            let inner = out[open + 1..close - 1].trim();
+            let inner = inner.strip_prefix('&').unwrap_or(inner);
+            let Some(v) = p3_decode_rust(inner) else { from = at + from_name.len(); continue; };
+            if v.is_empty() || v.contains('\\') || v.contains('"') || v.contains('\'')
+                || v.chars().any(|c| matches!(c, '$' | '|' | '<' | '>' | ';' | '(' | ')' | '`' | '*' | '?' | '\\' | '\n' | '\t'))
+                || v.split(' ').any(|w| w.is_empty()) { from = at + from_name.len(); continue; }
+            let words: Vec<&str> = v.split(' ').collect();
+            if p3_keep_bash(words[0]) { from = at + from_name.len(); continue; }
+            if existing_only && !text.contains("fn __sh_capture_rc_argv(") { from = at + from_name.len(); continue; }
+            let argv = format!("&[{}]", words.iter().map(|w| p3_encode_rust(w)).collect::<Vec<_>>().join(","));
+            let repl = format!("__sh_capture_rc_argv({argv})");
+            if p3_line_grows(&out, at, close, &repl) { from = at + from_name.len(); continue; }
+            out.replace_range(at..close, &repl);
+            from = at + repl.len();
+        }
+    }
     // spawn(&__sh_wq(&[...]), tail?) -> spawn_argv(&[...], tail): the words
     // are already a visible argv; only the quoting join is needless.
     {
