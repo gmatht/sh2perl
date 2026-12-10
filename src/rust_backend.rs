@@ -7193,11 +7193,39 @@ fn prune_stdio_import(text: String) -> String {
 /// keyed to an exact line, and a render with any other shape — a second copy of
 /// one of those lines, an absent import, a call site that is not the three-line
 /// tail — is left untouched.
+/// `Read` in the child's import served only its stdout collect, which the
+/// `wait_with_output` tail no longer needs; the stdin fallback's `r.bytes()`
+/// is the only other `Read` use in the body, so a body without it drops
+/// `Read, ` even when a capture keeps the tail (the stdout fold's own
+/// downgrade covers the folded path). Scoped to the child's span: the
+/// import is function-local, and a body shape this does not model (no
+/// `wait_with_output`, a `read` still present) is left alone.
+fn prune_exec_child_read_import(text: String) -> String {
+    const SIG: &str = "fn __sh_exec_child(";
+    const IMP: &str = "    use std::io::{Read, Write};\n";
+    let Some(at) = text.find(SIG) else { return text };
+    let Some(rel) = text[at..].find("\n}\n") else { return text };
+    let seg = &text[at..at + rel];
+    if !seg.contains("ch.wait_with_output()")
+        || !seg.contains(IMP)
+        || seg.contains(".bytes()")
+        || seg.contains(".read(")
+        || seg.contains("read_to_end")
+        || seg.contains("Read::")
+    {
+        return text;
+    }
+    let mut out = text;
+    let at = out.find(SIG).unwrap();
+    let imp_at = at + out[at..].find(IMP).unwrap();
+    out.replace_range(imp_at..imp_at + IMP.len(), "    use std::io::Write;\n");
+    out
+}
+
 fn strip_dead_child_stdout(text: String) -> String {
     const STDOUT: &str = "    if __SH_OUT.lock().unwrap().is_some() { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }\n";
     const FLUSH: &str = "    let _ = std::io::stdout().flush();\n";
-    const COLLECT: &str = "    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }\n";
-    const RET: &str = "    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))\n";
+    const TAIL: &str = "    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }\n";
     const WAIT: &str = "    ch.wait().map_or(1, |s| s.code().unwrap_or(1))\n";
     const SPAWNED: &str = "    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n";
     const CALL: &str = "    let (out, rc) = __sh_exec_child(c);\n    if !out.is_empty() { __sh_sink(&out); }\n    rc\n}\n";
@@ -7207,25 +7235,23 @@ fn strip_dead_child_stdout(text: String) -> String {
     // has (`__sh_sink` only reads the cell, and a FILE redirect is excluded by
     // `STDOUT` above), so this is the whole capture veto
     if text.matches(STDOUT).count() != 1
-        || text.matches(COLLECT).count() != 1
-        || text.matches(RET).count() != 1
+        || text.matches(TAIL).count() != 1
         || text.matches(SPAWNED).count() != 1
         || !text.contains("    use std::io::{Read, Write};\n")
         || text.contains("*__SH_OUT.lock().unwrap() = ")
     {
-        return text;
+        return prune_exec_child_read_import(text);
     }
     let folded = text
         .replace(STDOUT, FLUSH)
-        .replace(COLLECT, "")
-        .replace(RET, WAIT)
+        .replace(TAIL, WAIT)
         .replace(SPAWNED, "    let Ok(mut ch) = c.spawn() else { return 1 };\n")
         .replace(CALL, "    __sh_exec_child(c)\n}\n")
         .replace(CALL_IN, "    __sh_exec_child(c, input)\n}\n")
         // the child is the render's only `(Vec<u8>, i32)`; the stdin fold may
         // already have shortened the parameter list, which this keeps
         .replace(") -> (Vec<u8>, i32) {", ") -> i32 {");
-    // `Read` served the removed `read_to_end` — but the stdin arm's `r.bytes()`
+    // `Read` served the removed collect — but the stdin arm's `r.bytes()`
     // still needs it on the renders where that arm survived
     let folded = if folded.contains(".bytes()") {
         folded
@@ -8749,7 +8775,9 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
 ///   folded read itself, now a local that holds a constant;
 /// * `if data.is_none() && path.is_none() { data = None; }` — when the guard
 ///   holds, `data` is already `None`, so assigning `None` is a no-op and the
-///   statement is one;
+///   statement is one (the one-line form carrying the live stdin-fallback
+///   read — `data = __SH_STDIN.lock()…collect()` — is NOT this shape and
+///   stays, `mut` included);
 /// * the redirect test's trailing ` || false`, which
 ///   `strip_dead_outfile_cell` manufactures when it folds
 ///   `__SH_OUTFILE_TL…is_some()`: `a || false` is `a`;
@@ -8764,52 +8792,64 @@ fn strip_unwritten_prelude_cells(text: String) -> String {
 /// the fold does not trade bytes for an `unused_mut` warning in 151 programs.
 fn prune_folded_cell_remnants(text: String) -> String {
     const NONE_PATH: &str = " = None::<std::path::PathBuf>;";
-    let lines: Vec<&str> = text.lines().collect();
+    let mut owned: Vec<String> = text.lines().map(ToString::to_string).collect();
     // `mentions_word` is word-bounded: `path` must not match `__SH_STDIN_PATH`
     // or `pathbuf`
-    let mut folded: Vec<&str> = Vec::new();
-    for l in &lines {
+    let mut folded: Vec<String> = Vec::new();
+    for l in &owned {
         if let Some(name) = l.trim().strip_prefix("let ").and_then(|r| r.strip_suffix(NONE_PATH))
         {
             if !name.is_empty() && !name.contains(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-                folded.push(name);
+                folded.push(name.to_string());
             }
         }
     }
-    let mut dead = vec![false; lines.len()];
+    let mut dead = vec![false; owned.len()];
     // the no-op assignment was the only other write `data` had
     let mut wrote_noop = false;
     for name in &folded {
         let decl = format!("let {name}{NONE_PATH}");
         let guard = format!("if data.is_none() && {name}.is_none() {{");
         let pattern = format!(") = (&data, &{name})");
-        let Some(at) = lines.iter().position(|l| l.trim() == decl) else {
+        let Some(at) = owned.iter().position(|l| l.trim() == decl) else {
             continue;
         };
         // Only the function that declares the binding can mention it: a comment
         // further down the module (`rm: a missing path is not an error`) is prose
         // about a different `path`, and treating it as a mention would bail on
         // every render whose body happens to say the word.
-        let lo = lines[..at].iter().rposition(|l| l.starts_with("fn ")).unwrap_or(0);
-        let hi = lines[at..]
+        let lo = owned[..at].iter().rposition(|l| l.starts_with("fn ")).unwrap_or(0);
+        let hi = owned[at..]
             .iter()
-            .position(|l| *l == "}")
-            .map_or(lines.len(), |i| at + i);
+            .position(|l| l.trim_end() == "}")
+            .map_or(owned.len(), |i| at + i);
         let mut dead_here = vec![at];
         let mut saw_noop = false;
         let mut known = true;
-        for (i, l) in lines.iter().enumerate().take(hi).skip(lo) {
+        for i in lo..hi {
+            let l = &owned[i];
             let t = l.trim();
             if i == at || !mentions_word(l, name) {
                 continue;
             }
             if t == guard
-                && i + 2 < lines.len()
-                && lines[i + 1].trim() == "data = None;"
-                && lines[i + 2].trim() == "}"
+                && i + 2 < owned.len()
+                && owned[i + 1].trim() == "data = None;"
+                && owned[i + 2].trim() == "}"
             {
                 dead_here.extend([i, i + 1, i + 2]);
                 saw_noop = true;
+            } else if t == guard
+                && i + 2 < owned.len()
+                && owned[i + 2].trim() == "}"
+            {
+                // the multi-line guard carries a LIVE assignment (the stdin
+                // fallback read): the assignment stays; only the dead
+                // `name.is_none()` conjunct goes, leaving `data.is_none()`
+                owned[i] = "    if data.is_none() {".to_string();
+            } else if t.starts_with(&guard) && t.ends_with('}') {
+                // the one-line guard carries a LIVE assignment (the stdin
+                // fallback read): the line stays, and `data` keeps its `mut`
             } else if t.starts_with("if let (None, Some(") && t.contains(&pattern) && t.ends_with('}')
             {
                 dead_here.push(i);
@@ -8828,11 +8868,11 @@ fn prune_folded_cell_remnants(text: String) -> String {
     }
     // no early return: `a || false` is `a` on any render, folded or not
     let mut out = String::with_capacity(text.len());
-    for (i, l) in lines.iter().enumerate() {
+    for i in 0..owned.len() {
         if dead[i] {
             continue;
         }
-        out.push_str(&l.replace(" || false {", " {"));
+        out.push_str(&owned[i].replace(" || false {", " {"));
         out.push('\n');
     }
     if !text.ends_with('\n') {
@@ -26987,10 +27027,9 @@ fn helper_source(h: &str) -> &'static str {
     if data.is_some() { c.stdin(Stdio::piped()); }
     let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
     if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }
-    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))
-}"#,
+    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }
+}
+"#,
         "pipe_argv" => r#"fn __sh_pipe_argv(stages: &[Vec<&str>], input: &[u8]) -> i32 {
     use std::process::Stdio;
     let mut cmds = Vec::new(); for a in stages { let mut c = std::process::Command::new(a[0]); c.args(&a[1..]); cmds.push(c); }
@@ -27508,8 +27547,7 @@ fn helper_source(h: &str) -> &'static str {
     v.get(k as usize).cloned().unwrap_or_default()
 }"#,
         "native_sort" => r#"fn __sh_native_sort(neg: bool, input: Option<&[u8]>, file: &str) -> (Vec<u8>, i32) {
-    let rd = |f: &str| -> Result<Vec<u8>, String> { std::fs::read(f).map_err(|e| { let es = e.to_string(); es.split(" (os error").next().unwrap_or(&es).to_string() }) };
-    let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match rd(file) { Ok(b) => b, Err(m) => { eprint!("sort: cannot read: {}: {}\n", file, m); return (Vec::new(), 2); } } };
+    let data: Vec<u8> = match input { Some(b) => b.to_vec(), None => match std::fs::read(file) { Ok(b) => b, Err(e) => { let es = e.to_string(); eprint!("sort: cannot read: {}: {}\n", file, es.split(" (os error").next().unwrap_or(&es)); return (Vec::new(), 2); } } };
     let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
     if let Some(l) = lines.last() { if l.is_empty() { lines.pop(); } }
     if neg {
@@ -34320,6 +34358,28 @@ mod tests {
         );
     }
 
+
+    /// The one-line guard with the LIVE stdin-fallback read is not the
+    /// three-line `data = None` no-op: the line and `data`'s `mut` stay, and
+    /// only the dead `let path` and the dead `if let` go.
+    #[test]
+    fn folded_cell_remnants_keep_a_live_one_line_stdin_fallback() {
+        let src = concat!(
+            "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n",
+            "    let path = None::<std::path::PathBuf>;\n",
+            "    let mut data = input.map(<[u8]>::to_vec);\n",
+            "    if data.is_none() && path.is_none() { data = __SH_STDIN.lock().unwrap().take().map(|r| r.bytes().map_while(Result::ok).collect()); }\n",
+            "    if let (None, Some(p)) = (&data, &path) { if let Ok(f) = std::fs::File::open(p) { c(); } }\n",
+            "    if data.is_some() { d(); }\n",
+            "}\n",
+        );
+        let out = prune_folded_cell_remnants(src.to_string());
+        assert!(!out.contains("None::<std::path::PathBuf>"), "{out}");
+        assert!(!out.contains("File::open(p)"), "{out}");
+        assert!(out.contains("let mut data = input.map"), "{out}");
+        assert!(out.contains("data = __SH_STDIN.lock()"), "{out}");
+    }
+
     /// Every render is a text file: exactly one newline at EOF. The module is
     /// `r.out.join("\n")`, which puts no newline after the last line, and no
     /// pass ever adds one — so a program that ends on a `}` (a heredoc body,
@@ -36730,9 +36790,7 @@ fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u
     if data.is_some() { c.stdin(Stdio::piped()); }
     let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
     if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }
-    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))
+    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }
 }
 fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     let mut c = std::process::Command::new(\"bash\");
@@ -37086,7 +37144,7 @@ fn main() {
     /// and a literal `input` argument is only removable inside them.
     #[test]
     fn a_sibling_helpers_own_input_does_not_veto_the_stdin_fold() {
-        let base = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n    use std::io::{Read, Write};\n    use std::process::Stdio;\n    let data = input.map(<[u8]>::to_vec);\n    if data.is_some() { c.stdin(Stdio::piped()); }\n    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }\n    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))\n}\nfn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {\n    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n    out\n}\nfn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]);\n    __sh_exec_child(c, input)\n}\nfn main() {\n    __sh_spawn(\"'ls'\", None);\n}\n";
+        let base = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n    use std::io::{Read, Write};\n    use std::process::Stdio;\n    let data = input.map(<[u8]>::to_vec);\n    if data.is_some() { c.stdin(Stdio::piped()); }\n    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }\n    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }\n}\nfn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {\n    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n    out\n}\nfn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]);\n    __sh_exec_child(c, input)\n}\nfn main() {\n    __sh_spawn(\"'ls'\", None);\n}\n";
         let out = strip_dead_child_stdin(base.to_string());
         assert!(
             out.contains("fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {"),
@@ -37184,9 +37242,7 @@ fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {
     use std::process::Stdio;
     if __SH_OUT.lock().unwrap().is_some() { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }
     let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() { let _ = so.read_to_end(&mut out); }
-    (out, ch.wait().map_or(1, |s| s.code().unwrap_or(1)))
+    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }
 }
 fn __sh_spawn(cmd: &str) -> i32 {
     let mut c = std::process::Command::new(\"bash\");
@@ -37221,8 +37277,15 @@ fn __sh_spawn(cmd: &str) -> i32 {
             "fn __sh_spawn",
             "*__SH_OUT.lock().unwrap() = Some(Vec::new());\nfn __sh_spawn",
         );
-        assert_eq!(strip_dead_child_stdout(cap.clone()), cap);
+        // the tail is kept, but its now-unused `Read` import goes
+        let cap_folded = cap.replace(
+            "    use std::io::{Read, Write};\n",
+            "    use std::io::Write;\n",
+        );
+        assert_eq!(strip_dead_child_stdout(cap.clone()), cap_folded);
         // …and a caller that keeps `out` for itself vetoes the rewrite
+        // wholesale (the post-condition returns the original text, prune
+        // included)
         let kept = base.replace("    rc\n}\n", "    let _ = out; rc\n}\n");
         assert_eq!(strip_dead_child_stdout(kept.clone()), kept);
         // …and a FILE redirect keeps the `|| __SH_OUTFILE_TL…` switch, so the
@@ -37232,7 +37295,12 @@ fn __sh_spawn(cmd: &str) -> i32 {
             "__SH_OUT.lock().unwrap().is_some() {",
             "__SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some()) {",
         );
-        assert_eq!(strip_dead_child_stdout(to_file.clone()), to_file);
+        // the switch line never matched, but the unused `Read` goes as above
+        let to_file_folded = to_file.replace(
+            "    use std::io::{Read, Write};\n",
+            "    use std::io::Write;\n",
+        );
+        assert_eq!(strip_dead_child_stdout(to_file.clone()), to_file_folded);
     }
 
     #[test]
@@ -41332,7 +41400,7 @@ rmdir \"$d2\"\n";
         );
         let child = helper_source("exec_child");
         assert!(
-            child.contains("ch.wait().map_or(1, |s| s.code().unwrap_or(1))")
+            child.contains("o.status.code().unwrap_or(1)")
                 && !child.contains(")).unwrap_or(1)"),
             "the child runner's status went back to map(…).unwrap_or(…):\n{child}"
         );
