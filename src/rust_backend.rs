@@ -3025,31 +3025,51 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // refused whole (never partly) and the committed gates below
     // decide over the probe_select text.
     //
-    // Measured landing (2026-12-10, class B): exactly 2 of 557
-    // baseline renders shrink under this gate (`064_08_...` -160 B,
-    // `heredoc-singlequote-span` -84 B, after the multi-line split
-    // that keeps every block line under the census's 200-byte limit;
-    // strict shipped-length win. Review (2026-12-10): measured
-    // case-by-case, only the `{} > {}` spawn shape ever ships; the
-    // pipe block, the `<`/`2>`/`2>&1` templates, the capture forms
-    // and the `__sh_exec_in` helper never fired on the corpus and
-    // were removed. What remains is one template plus the gate,
-    // kept because it is the only measured way to remove
-    // `bashSpawn`/`spawnCall`/`qCall` rows at those two sites
-    // (heredoc `cat > file`); the file-size win is small (-244 B
-    // corpus total) and no other shape should be re-added without a
-    // measured corpus win first.
+    // Measured landing (2026-12-10, class B): the `{} > {}` spawn
+    // shape ships in exactly 2 of 557 baseline renders
+    // (`064_08_...` -160 B, `heredoc-singlequote-span` -84 B, after
+    // the multi-line split that keeps every block line under the
+    // census's 200-byte limit; strict shipped-length win). Review
+    // (2026-12-10): measured case-by-case, only `{} > {}` shipped;
+    // the pipe block, the capture forms and the `__sh_exec_in`
+    // helper never fired and were removed. Second batch landed
+    // (2026-12-10): `{} 2> {}` / `{} < {}` lean templates ship in
+    // exactly 2 more of the 557 baseline renders
+    // (`heredoc-redirects-same-line` -563 B,
+    // `heredoc-with-redirect-same-line` -141 B); in both the whole
+    // `__sh_spawn`/`__sh_exec_child` family dies (`__sh_sink`
+    // survives in the former for an unrelated site). The two
+    // blockers that kept these shapes from firing, both measured:
+    // (i) store-wrapped sites were refused whenever `$?` is read
+    // anywhere in the file — the conversion now keeps
+    // `__SH_RC.store(<block>, …)` (the block evaluates to the same
+    // status the spawn returned); (ii) the register-gain veto
+    // refused a 604 B win carrying +2 `__SH_RC` spellings from the
+    // preserved store — it now vetoes only a gain whose spelled
+    // cost (~90 B each) is not beaten by the measured win. What
+    // keeps the other format!-pipe/redirect spawns alive, measured
+    // on the rendered corpus: (a) 50 of the files hold ONLY such
+    // spawns — the family dies only if EVERY site converts, and
+    // their other sites are pipes (the `{}|{}` shape, not a lean
+    // template) or 1-site files where `__sh_pipe_argv` (~1307 B)
+    // never pays; (b) 9 files keep a real-shell stage
+    // (`xargs`/`awk`/`bc`/`perl`) in a pipe, which stays `bash -c`
+    // by rule; (c) 10 keep a bash `__sh_capture_rc`, 6 keep a
+    // plain-string bash spawn. Pipes do not convert here: the
+    // per-file pipe gate below (scaffold measure) regressed the
+    // 3 files it had already converted when widened to the full
+    // shipped length (measured 2026-12-10, reverted).
     // 0 renders grown). Every other format!-pipe/redirect site keeps
     // its spawn for one of these measured reasons: (a) the file keeps
     // another bash spawn, so the `__sh_spawn`/`__sh_exec_child`/
     // `__sh_sink` helpers survive and the ~280-550 B block never pays
     // (62 pipe + 67 redirect spawns remain); (b) a stage is real shell
     // (bc/awk/perl/xargs/process-substitution/trap) and stays
-    // `bash -c`; (c) the site is store-wrapped while `$?` is read, so
-    // dropping the store would lose the status half. The register
+    // `bash -c`; (c) the count of lean blocks in the file times
+    // ~280-550 B beats the pruned bash helper family. The register
     // veto below also refuses any candidate that would un-fuse the
     // exit tail (measured on `test_find`: +288 B).</
-    let lean_markers = ["match std::fs::File::create("];
+    let lean_markers = ["match std::fs::File::create(", "match std::fs::File::open("];
     if lean_markers.iter().any(|m| probe_all.contains(m)) {
         let fallback = string_spawns_to_argv_pass(text, false, true);
         // Register veto, mirror of the native-family gate: the
@@ -3063,15 +3083,28 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         let fin = |x: &str| -> String { p3_shipped_tail(p3_injected(x)) };
         let fin_orig = fin(text);
         let fin_cand = fin(&probe_all);
-        let rc_static = |s: &str| s.lines().any(|l| l.contains("static __SH_RC"));
-        let rc_gain = fin_cand.matches("__SH_RC").count() > fin_orig.matches("__SH_RC").count()
-            || (rc_static(&fin_cand) && !rc_static(&fin_orig));
-        if !rc_gain
-            && p3_shipped_len(&probe_all) < p3_shipped_len(text)
-            && p3_shipped_len(&probe_all) < p3_shipped_len(&fallback)
-        {
+        // Register veto: a net gain in `__SH_RC` spellings vetoes
+        // UNLESS the candidate is strictly smaller than both the
+        // original and the fallback by more than the register cost
+        // the gain carries (~90 B per fresh static/cell spelling:
+        // a new get/set pair). Measured 2026-12-10 on
+        // `heredoc-redirects-same-line`: candidate ships 604 B
+        // smaller with +2 spellings (the preserved store now reads
+        // back through `.get()` where the spawn tail fused); the
+        // plain count veto refused a real win. The old
+        // static-disjunct also vetoed the opposite move (measured
+        // on `003_pipeline`: same count, strictly smaller).
+        let rc_gain = fin_cand.matches("__SH_RC").count().saturating_sub(fin_orig.matches("__SH_RC").count());
+        let len_all = p3_shipped_len(&probe_all);
+        let len_text = p3_shipped_len(text);
+        let len_fb = p3_shipped_len(&fallback);
+        if len_all < len_text && len_all < len_fb && len_text - len_all > 90 * rc_gain {
             return probe_all;
         }
+        // No strict win: refuse the whole candidate (probe_select).
+        // Measured 2026-12-10: falling through let the scaffold-only
+        // pipe gate take probe_all on helper deaths alone while the
+        // lean blocks grew the body (+5.8 KB over 10 renders).
         return fallback;
     }
     // Per-file pipe gate: the old rule took a pipe conversion only
@@ -3218,7 +3251,6 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
             return probe_all;
         }
     }
-
     string_spawns_to_argv_pass(text, false, true)
 }
 
@@ -3341,10 +3373,19 @@ fn inline_format_pipes_redirects(text: &str) -> String {
             }
         };
         if let Some(sat) = sat {
-            if out.contains("__SH_RC.load(") || out.contains("__SH_RC.get()") {
-                return None;
-            }
             let (_, blk, close) = convert_inner_at(out, at, is_spawn)?;
+            if out.contains("__SH_RC.load(") || out.contains("__SH_RC.get()") {
+                // `$?` is read somewhere: keep the store, replace only
+                // the spawn call with the block (it evaluates to the
+                // child status, exactly what the store stored). The
+                // shipped-length gate still decides the whole file.
+                let open = out[sat..].find('(')? + sat;
+                let send = p3_match_call(out, open)?;
+                if close > send || !out[open + 1..at].trim().is_empty() {
+                    return None;
+                }
+                return Some((at, blk, close));
+            }
             let open = out[sat..].find('(')? + sat;
             let send = p3_match_call(out, open)?;
             if close > send || !out[open + 1..at].trim().is_empty() {
@@ -3378,15 +3419,15 @@ fn inline_format_pipes_redirects(text: &str) -> String {
     }
 
     fn convert_inner_at(out: &str, at: usize, is_spawn: bool) -> Option<(usize, String, usize)> {
-        // Only one shape converts (measured 2026-12-10): a spawn
-        // `__sh_spawn(&format!("{} > {}", CMD, TGT), INPUT)` whose words
-        // are a visible argv. It returns the child status itself, so it
-        // never calls `__sh_exec_child` (whose folded signatures vary,
-        // measured E0308) and no fold can change its type. Every other
-        // format!-pipe/redirect/capture shape keeps its spawn: the
-        // block costs ~280-550 B against a ~90-160 B call and pays only
-        // when it kills the whole bash helper family, which measured
-        // true for 2 of 557 baseline renders (see the gate receipt).
+        // Lean shapes: a spawn whose words are a visible argv and
+        // whose format is one redirect (`>`, `2>`, `<`). Each block
+        // returns the child status itself, so it never calls
+        // `__sh_exec_child` (whose folded signatures vary, measured
+        // E0308) and no fold can change its type. Pipes and captures
+        // keep their spawns here (pipes convert to `__sh_pipe_argv`
+        // in the pass below). A block costs ~280-550 B against a
+        // ~90-160 B call and pays only when it kills the bash
+        // helper family; the shipped-length gate decides.
         if !is_spawn { return None; }
         let name = "__sh_spawn(";
         let open = at + name.len() - 1;
@@ -3400,6 +3441,15 @@ fn inline_format_pipes_redirects(text: &str) -> String {
         if fmt == "{} > {}" && args.len() == 2 {
             let inp = tail.as_deref().map(|s| s.trim());
             let blk = p3_multiline_block(&p3_redirect_out_spawn(&args[0], &args[1], inp)?);
+            return Some((at, blk, close));
+        }
+        if fmt == "{} 2> {}" && args.len() == 2 {
+            let inp = tail.as_deref().map(|s| s.trim());
+            let blk = p3_multiline_block(&p3_redirect_err_spawn(&args[0], &args[1], inp, out.contains("fn __sh_sink("))?);
+            return Some((at, blk, close));
+        }
+        if fmt == "{} < {}" && args.len() == 2 && tail.is_none() {
+            let blk = p3_multiline_block(&p3_redirect_in_spawn(&args[0], &args[1], out.contains("fn __sh_sink("))?);
             return Some((at, blk, close));
         }
         None
@@ -3685,7 +3735,7 @@ fn p3_convert_format(first: &str, tail: &Option<String>, from_name: &str, to_nam
 /// (`p3_shipped_len`): the folds `shir_to_rust` runs after this pass,
 /// in shipped order, must measure the candidate strictly smaller
 /// than the original text and the probe_select fallback. Measured:
-/// exactly 2 of 557 baseline renders shrink; every other shape keeps
+/// exactly 4 of 557 baseline renders shrink; every other shape keeps
 /// its spawn (see the gate receipt in `string_spawns_to_argv_inner`).
 fn p3_stage_argv(words: &[String]) -> Option<String> {
     if words.is_empty() { return None; }
@@ -3825,7 +3875,8 @@ fn p3_redirect_out_spawn(cmd: &str, tgt: &str, input: Option<&str>) -> Option<St
     // `cat > file` with byte input. It converts only when the whole
     // file ships smaller (see the gate in `string_spawns_to_argv_inner`):
     // it pays when killing the bash helper family beats the block, which
-    // measured true for exactly 2 of 557 baseline renders. Every other
+    // measured true for exactly 4 of 557 baseline renders (this shape
+    // and the `2>`/`<` siblings below). Every other
     // pipe/redirect shape keeps its spawn (see the gate receipt).
     let words = p3_join_words(cmd)?;
     let a = p3_stage_argv(&words)?;
@@ -3846,6 +3897,56 @@ fn p3_redirect_out_spawn(cmd: &str, tgt: &str, input: Option<&str>) -> Option<St
     let inp = inp_owned.as_str();
     Some(format!(
         "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); match std::fs::File::create({t}) {{ Ok(f) => {{ c.stdout(std::process::Stdio::from(f)); }}, Err(_) => {{ c.stdout(std::process::Stdio::null()); }} }} c.stdin(std::process::Stdio::piped()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; if let Some(d) = {inp} {{ if let Some(mut si) = ch.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} ch.wait().map_or(1, |s| s.code().unwrap_or(1)) }}"
+    ))
+}
+
+/// `{} 2> {}` (stderr to file) and `{} < {}` (stdin from file) shapes,
+/// same discipline as `p3_redirect_out_spawn`: visible argv in,
+/// labelled block out, no helper call (besides `__sh_sink` when the
+/// render already ships it), so no fold can change the block's type.
+/// A failed redirect open breaks 1 without running the command, as
+/// bash does. `use_sink` mirrors `__sh_exec_child`: pipe stdout into
+/// the sink when one is live, else flush and inherit fd 1.
+fn p3_redirect_err_spawn(cmd: &str, tgt: &str, input: Option<&str>, use_sink: bool) -> Option<String> {
+    let words = p3_join_words(cmd)?;
+    let a = p3_stage_argv(&words)?;
+    let t = p3_target_expr(tgt)?;
+    let inp_owned: String = match input {
+        None => "None".to_string(),
+        Some(s) => {
+            let s = s.trim();
+            if s == "None" || (s.starts_with("Some(") && s.ends_with(')')) {
+                s.to_string()
+            } else {
+                format!("Some({s})")
+            }
+        }
+    };
+    let inp = inp_owned.as_str();
+    let tail = if use_sink {
+        "let mut out = Vec::new(); if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut out); }} if !out.is_empty() {{ __sh_sink(&out); }} "
+    } else {
+        ""
+    };
+    let pipe = if use_sink { "c.stdout(std::process::Stdio::piped()); " } else { "" };
+    let inpipe = if inp == "None" { "" } else { "c.stdin(std::process::Stdio::piped()); " };
+    Some(format!(
+        "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); match std::fs::File::create({t}) {{ Ok(f) => {{ c.stderr(std::process::Stdio::from(f)); }}, Err(_) => {{ break '__b 1 }} }} {inpipe}{pipe}let _ = <std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; if let Some(d) = {inp} {{ if let Some(mut si) = ch.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} {tail}ch.wait().map_or(1, |s| s.code().unwrap_or(1)) }}"
+    ))
+}
+
+fn p3_redirect_in_spawn(cmd: &str, tgt: &str, use_sink: bool) -> Option<String> {
+    let words = p3_join_words(cmd)?;
+    let a = p3_stage_argv(&words)?;
+    let t = p3_target_expr(tgt)?;
+    let tail = if use_sink {
+        "let mut out = Vec::new(); if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut out); }} if !out.is_empty() {{ __sh_sink(&out); }} "
+    } else {
+        ""
+    };
+    let pipe = if use_sink { "c.stdout(std::process::Stdio::piped()); " } else { "" };
+    Some(format!(
+        "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); {pipe}match std::fs::File::open({t}) {{ Ok(f) => {{ c.stdin(std::process::Stdio::from(f)); }}, Err(_) => {{ break '__b 1 }} }} let _ = <std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; {tail}ch.wait().map_or(1, |s| s.code().unwrap_or(1)) }}"
     ))
 }
 
