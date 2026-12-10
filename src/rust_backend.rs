@@ -4058,18 +4058,34 @@ fn p3_pipe_spawn(cmd: &str, input: Option<&str>, use_sink: bool) -> Option<Strin
     for (i, a) in avs.iter().enumerate() {
         setup.push_str(&format!("let a{i}={a};let mut c{i}=std::process::Command::new(a{i}[0]);c{i}.args(&a{i}[1..]);"));
     }
+    // Tail input bound once as `__pi`. Stage 0 gets a piped stdin only
+    // when it holds bytes; a `None` input leaves the setter unset, so
+    // stage 0 inherits our stdin (as the redirect templates do) instead
+    // of reading an empty pipe. When stage i fails to spawn, every
+    // earlier stage is killed and waited before the 127 break, so no
+    // writer is left blocked on a pipe with no reader. Fifth batch
+    // (2026-12-10): both behaviours measured here; +101 B on the only
+    // two inline pipe renders vs batch 4, still strictly under the
+    // /tmp/pB0 baseline, zero renders grown vs that baseline.
     let mut spawns = String::new();
+    let need_pi = inp != "None";
+    if need_pi {
+        spawns.push_str(&format!("let __pi={inp};"));
+    }
     for i in 0..n {
         let last = i + 1 == n;
         if i == 0 {
-            if inp != "None" { spawns.push_str("c0.stdin(S::piped());"); }
+            if need_pi {
+                spawns.push_str("if __pi.is_some(){c0.stdin(S::piped());}");
+            }
         } else {
             spawns.push_str(&format!("c{i}.stdin(S::from(p{i}));"));
         }
         if !last || (last && use_sink) {
             spawns.push_str(&format!("c{i}.stdout(S::piped());"));
         }
-        spawns.push_str(&format!("let Ok(mut h{i})=c{i}.spawn()else{{break '__b 127}};"));
+        let cleanup: String = (0..i).map(|k| format!("let _=h{k}.kill();let _=h{k}.wait();")).collect();
+        spawns.push_str(&format!("let Ok(mut h{i})=c{i}.spawn()else{{{cleanup}break '__b 127}};"));
         if !last {
             spawns.push_str(&format!("let p{}=h{i}.stdout.take().unwrap();", i + 1));
         }
@@ -4084,7 +4100,7 @@ fn p3_pipe_spawn(cmd: &str, input: Option<&str>, use_sink: bool) -> Option<Strin
     let flush = if use_sink { "let _=<std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout());" } else { "" };
     // `use std::process::Stdio as S;` costs 30 B once and saves the
     // `std::process::` prefix on every setter above.
-    let write_in = if inp == "None" { String::new() } else { format!("if let Some(d)={inp}{{if let Some(mut si)=h0.stdin.take(){{let _=std::io::Write::write_all(&mut si,d);}}}}") };
+    let write_in = if inp == "None" { String::new() } else { "if let Some(d)=__pi{if let Some(mut si)=h0.stdin.take(){let _=std::io::Write::write_all(&mut si,d);}};".to_string() };
     Some(format!(
         "'__b:{{use std::process::Stdio as S;{setup}{flush}{spawns}{write_in} {tail} }}"
     ))
