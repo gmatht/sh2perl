@@ -3055,7 +3055,20 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // never pays; (b) 9 files keep a real-shell stage
     // (`xargs`/`awk`/`bc`/`perl`) in a pipe, which stays `bash -c`
     // by rule; (c) 10 keep a bash `__sh_capture_rc`, 6 keep a
-    // plain-string bash spawn. Third batch (2026-12-10): direct-Rust
+    // plain-string bash spawn. Fourth batch (2026-12-10): the pipe
+    // block itself shrinks (`std::process::Stdio as S` once, argv
+    // bound once per stage instead of spelled twice, no stdin
+    // plumbing when the spawn input is statically `None`) and the
+    // sink tail is owed only by sites inside a live capture or
+    // outfile region (opens minus restores before the site), not
+    // by every render that merely ships `__sh_sink` helper text:
+    // `063_11_...` shrinks a further 173 B and
+    // `escaped-singlequote-...` converts inline (-433 B; it sat on
+    // `__sh_pipe_argv`). `000__04g_...` and `000__07_...` were
+    // measured refused by the full shipped-length gate even with
+    // the region sink (their capture-bash family survives for other
+    // sites) and keep their spawns. Zero grown baseline renders.
+    // Third batch (2026-12-10): direct-Rust
     // inline pipes (`p3_pipe_spawn`, child-to-child `Command` piping,
     // last stage's status) behind the same shipped-length gate ship
     // in 2 more baseline renders (`063_11_...` -621 B: its one pipe
@@ -3088,7 +3101,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // ~280-550 B beats the pruned bash helper family. The register
     // veto below also refuses any candidate that would un-fuse the
     // exit tail (measured on `test_find`: +288 B).</
-    let lean_markers = ["match std::fs::File::create(", "match std::fs::File::open(", "let Ok(mut h0) = c0.spawn()"];
+    let lean_markers = ["match std::fs::File::create(", "match std::fs::File::open(", "let Ok(mut h0)=c0.spawn()"];
     if lean_markers.iter().any(|m| probe_all.contains(m)) {
         let fallback = string_spawns_to_argv_pass(text, false, true, false);
         // Register veto, mirror of the native-family gate: the
@@ -3482,7 +3495,26 @@ fn inline_format_pipes_redirects(text: &str) -> String {
         }
         if fmt == "{}|{}" && args.len() == 2 {
             let inp = tail.as_deref().map(|s| s.trim());
-            let blk = p3_multiline_block(&p3_pipe_spawn(&first, inp, out.contains("fn __sh_sink("))?);
+            // Sink needed iff the site sits in a live output region:
+            // the capture cell is `Some` (a `= Some(Vec::new())` with
+            // no balancing restore before the site) or an outfile is
+            // installed (`= Some(...File...` likewise). Counting
+            // opens vs restores up to the site is the lexical test
+            // the emitter's own region shape guarantees (opens and
+            // restores pair up 1:1 corpus-wide). A site outside any
+            // region inherits fd 1 (no sink, no read-back) — that is
+            // what lets the small renders (`test_find` etc.) pay no
+            // sink tail. Sites inside a region keep the read-back.
+            let sink_live = {
+                let pre = &out[..at];
+                let opens = pre.matches("= Some(Vec::new())").count()
+                    + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count();
+                let restores = pre.matches("= __sh_savedout").count()
+                    + pre.matches("*v.borrow_mut() = __oldout").count()
+                    + pre.matches("*v.borrow_mut() = __sh_oldout").count();
+                opens > restores
+            };
+            let blk = p3_multiline_block(&p3_pipe_spawn(&first, inp, sink_live)?);
             return Some((at, blk, close));
         }
         if fmt == "{} < {}" && args.len() == 2 && tail.is_none() {
@@ -3836,6 +3868,29 @@ fn p3_multiline_block(blk: &str) -> String {
     // Also put a match arm's `{ c.stdout(...);` pattern on its own
     // lines. Each break costs a newline plus indent; the shipped-
     // length gate still decides whether the block may ship at all.
+    // A block that already fits on one line stays one line: the
+    // per-statement split costs a newline plus 8 spaces of indent
+    // per break and buys nothing under the census limit. Measured
+    // 2026-12-10: the 2-stage pipe block splits into ~20 lines
+    // (+~180 B of indent) and that indent, not the code, is what
+    // kept small renders (`test_find`: block ~700 B vs the 622 B
+    // bash family) on the wrong side of the shipped-length gate.
+    // The caller keeps `p3_line_grows` in charge: a one-line block
+    // whose line would pass 200 B is refused there as before... but
+    // a long line buried mid-statement (not at a spawn call) is not
+    // the gate's concern; the split below still runs when the block
+    // as one line would pass 200 B.
+    // Split only when a line would pass the census limit: breaking
+    // a short line costs indent bytes and buys nothing. The census
+    // counts BODY lines over 200 B (`longLineBytes`), and a block
+    // sits mid-statement, so its first line joins the statement's
+    // prefix — measured 2026-12-10, a 210 B block on a 30 B prefix
+    // refused under `p3_line_grows` either way (the split form's
+    // lines fit but each costs +9 B indent, and the one-line form
+    // trips the census on the joined line). Threshold at block
+    // level: under 170 B the joined line cannot pass 200 B on any
+    // corpus prefix (max measured prefix 29 B); at or over, split.
+    if !blk.contains('\n') && blk.len() < 170 { return blk.to_string(); }
     let bytes = blk.as_bytes();
     let mut s = String::with_capacity(blk.len() + 96);
     let mut i = 0usize;
@@ -3991,46 +4046,49 @@ fn p3_pipe_spawn(cmd: &str, input: Option<&str>, use_sink: bool) -> Option<Strin
     };
     let inp = inp_owned.as_str();
     let n = avs.len();
+    // Compact form (measured 2026-12-10): alias the two long paths
+    // (`std::process::Command` once per stage, `Stdio` per setter)
+    // and chain the args/stdin/stdout setters. This is what lets a
+    // 2-stage pipe fit under the bash family it kills in the small
+    // renders (`test_find`, `063_05`, ...). Semantics unchanged:
+    // stage i's stdin is stage i-1's stdout handle, taken after that
+    // spawn; stage 0 takes the spawn input; the last stage's status
+    // is the block value; earlier stages are killed (no reader).
     let mut setup = String::new();
     for (i, a) in avs.iter().enumerate() {
-        setup.push_str(&format!("let mut c{i} = std::process::Command::new({a}[0]); c{i}.args({a}[1..].iter()); "));
+        setup.push_str(&format!("let a{i}={a};let mut c{i}=std::process::Command::new(a{i}[0]);c{i}.args(&a{i}[1..]);"));
     }
-    // IO plumbing is wired per stage, in spawn order: stage 0 takes
-    // piped stdin; stage i>0 already holds its input handle from
-    // stage i-1's spawn (`Stdio::from(p{i})` — the handle must be
-    // taken after that spawn, so it cannot be set before all spawns).
     let mut spawns = String::new();
     for i in 0..n {
         let last = i + 1 == n;
         if i == 0 {
-            spawns.push_str("c0.stdin(std::process::Stdio::piped()); ");
+            if inp != "None" { spawns.push_str("c0.stdin(S::piped());"); }
         } else {
-            spawns.push_str(&format!("c{i}.stdin(std::process::Stdio::from(p{i})); "));
+            spawns.push_str(&format!("c{i}.stdin(S::from(p{i}));"));
         }
+        if !last || (last && use_sink) {
+            spawns.push_str(&format!("c{i}.stdout(S::piped());"));
+        }
+        spawns.push_str(&format!("let Ok(mut h{i})=c{i}.spawn()else{{break '__b 127}};"));
         if !last {
-            spawns.push_str(&format!("c{i}.stdout(std::process::Stdio::piped()); "));
-        }
-        if last && use_sink {
-            spawns.push_str(&format!("c{i}.stdout(std::process::Stdio::piped()); "));
-        }
-        spawns.push_str(&format!("let Ok(mut h{i}) = c{i}.spawn() else {{ break '__b 127 }}; "));
-        if !last {
-            spawns.push_str(&format!("let p{} = h{i}.stdout.take().unwrap(); ", i + 1));
+            spawns.push_str(&format!("let p{}=h{i}.stdout.take().unwrap();", i + 1));
         }
     }
     let last = n - 1;
-    let kill_rest = (0..n).filter(|&i| i != last).map(|i| format!("let _ = h{i}.kill(); let _ = h{i}.wait();")).collect::<Vec<_>>().join(" ");
+    let kill_rest = (0..n).filter(|&i| i != last).map(|i| format!("let _=h{i}.kill();let _=h{i}.wait();")).collect::<Vec<_>>().join("");
     let tail = if use_sink {
-        format!("let mut v = Vec::new(); if let Some(mut so) = h{last}.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut v); }} if !v.is_empty() {{ __sh_sink(&v); }} let mut rc = h{last}.wait().map_or(1, |s| s.code().unwrap_or(1)); {kill_rest} rc")
+        format!("let mut v=Vec::new();if let Some(mut so)=h{last}.stdout.take(){{let _=std::io::Read::read_to_end(&mut so,&mut v);}}if !v.is_empty(){{__sh_sink(&v);}}let rc=h{last}.wait().map_or(1,|s|s.code().unwrap_or(1));{kill_rest}rc")
     } else {
-        format!("h{last}.wait().map_or(1, |s| s.code().unwrap_or(1))")
+        format!("h{last}.wait().map_or(1,|s|s.code().unwrap_or(1))")
     };
-    let flush = if use_sink { "let _ = <std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout()); " } else { "" };
+    let flush = if use_sink { "let _=<std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout());" } else { "" };
+    // `use std::process::Stdio as S;` costs 30 B once and saves the
+    // `std::process::` prefix on every setter above.
+    let write_in = if inp == "None" { String::new() } else { format!("if let Some(d)={inp}{{if let Some(mut si)=h0.stdin.take(){{let _=std::io::Write::write_all(&mut si,d);}}}}") };
     Some(format!(
-        "'__b: {{ {setup}{flush}{spawns}if let Some(d) = {inp} {{ if let Some(mut si) = h0.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} {tail} }}"
+        "'__b:{{use std::process::Stdio as S;{setup}{flush}{spawns}{write_in} {tail} }}"
     ))
 }
-
 fn p3_redirect_err_spawn(cmd: &str, tgt: &str, input: Option<&str>, use_sink: bool) -> Option<String> {
     let words = p3_join_words(cmd)?;
     let a = p3_stage_argv(&words)?;
