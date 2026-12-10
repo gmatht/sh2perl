@@ -3012,7 +3012,12 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // helper bodies) beats the pipeline helper cost when pipes were
     // converted. Otherwise take probe_select, which can only shrink
     // call sites and prune now-uncalled `__sh_q`/`__sh_wq` bodies.
-    let mut probe_all = string_spawns_to_argv_pass(text, true, false, true);
+    // probe_all below is the lean-FREE probe (computed first, so a
+    // refused lean candidate falls through to the gates under it with
+    // no recompute); probe_lean adds the inline blocks and ships only
+    // on the strict shipped-length win measured further down.
+    let probe_all = string_spawns_to_argv_pass(text, true, false, false);
+    let probe_lean = string_spawns_to_argv_pass(text, true, false, true);
     // Lean inline candidates (direct-Rust blocks for format!-pipe and
     // redirect spawns): take one only when the FULL shipped length
     // (`p3_shipped_len`, the real shipment folds) is strictly smaller
@@ -3102,7 +3107,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // veto below also refuses any candidate that would un-fuse the
     // exit tail (measured on `test_find`: +288 B).</
     let lean_markers = ["match std::fs::File::create(", "match std::fs::File::open(", "let Ok(mut h0)=c0.spawn()"];
-    if lean_markers.iter().any(|m| probe_all.contains(m)) {
+    if lean_markers.iter().any(|m| probe_lean.contains(m)) {
         let fallback = string_spawns_to_argv_pass(text, false, true, false);
         // Register veto, mirror of the native-family gate: the
         // shipped-length measure cannot see the tail fusion when the
@@ -3114,7 +3119,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // candidate gained a `Cell` the baseline never shipped.
         let fin = |x: &str| -> String { p3_shipped_tail(p3_injected(x)) };
         let fin_orig = fin(text);
-        let fin_cand = fin(&probe_all);
+        let fin_cand = fin(&probe_lean);
         // Register veto: a net gain in `__SH_RC` spellings vetoes
         // UNLESS the candidate is strictly smaller than both the
         // original and the fallback by more than the register cost
@@ -3127,25 +3132,18 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // static-disjunct also vetoed the opposite move (measured
         // on `003_pipeline`: same count, strictly smaller).
         let rc_gain = fin_cand.matches("__SH_RC").count().saturating_sub(fin_orig.matches("__SH_RC").count());
-        let len_all = p3_shipped_len(&probe_all);
+        let len_all = p3_shipped_len(&probe_lean);
         let len_text = p3_shipped_len(text);
         let len_fb = p3_shipped_len(&fallback);
         if len_all < len_text && len_all < len_fb && len_text - len_all > 90 * rc_gain {
-            return probe_all;
+            return probe_lean;
         }
-        // No strict win: refuse the lean blocks, but do NOT return
-        // probe_select outright. Falling through with the lean probe
-        // let the scaffold-only pipe gate take it on helper deaths
-        // alone while the lean blocks grew the body (+5.8 KB over 10
-        // renders, measured 2026-12-10) — so fall through with the
-        // LEAN-FREE probe instead: the same conversion with no inline
-        // blocks, exactly the committed pre-lean candidate. The pipe
-        // and mentions==0 gates below then judge that text as they
-        // always have (this preserves the 3 already-converted pipe
-        // files, whose scaffold acceptance the bare probe_select
-        // return regressed to bash spawns on 2026-12-10), and refuse
-        // to probe_select when they refuse it too.
-        probe_all = string_spawns_to_argv_pass(text, true, false, false);
+        // No strict win: refuse the lean blocks and fall through with
+        // probe_all (the lean-free probe). Do NOT return probe_select
+        // outright: that skipped the scaffold pipe gate below and
+        // regressed the converted pipe files to bash spawns
+        // (2026-12-10). A marker-free probe_lean is byte-identical to
+        // probe_all (no lean block fired), so the else path is safe.
     }
     // Per-file pipe gate: the old rule took a pipe conversion only
     // when NO bash spawn survived, so every render that kept one real
@@ -3295,18 +3293,13 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
 }
 
 fn p3_line_grows(text: &str, at: usize, close: usize, repl: &str) -> bool {
-    // A multiline replacement whose every line fits the census limit
-    // cannot grow a long line no matter how long the old line was
-    // (measured 2026-12-10 on `064_09_...`: the old spawn line is
-    // 190 B and the block is 1,373 B over 30 lines, each <=200 B).
+    // Only the census total can grow: a replacement whose every line
+    // fits the 200-byte long-line limit never adds a long line, so it
+    // cannot grow longLineBytes however long the old line was.
     if repl.contains('\n') && repl.lines().all(|l| l.len() <= 200) { return false; }
-    // census longLineBytes counts body lines over 200 bytes: a conversion
-    // that lengthens such a line grows the gated total even when the
-    // render shrinks overall. The argv callee name is 5 bytes longer than
-    // the bash one, so a conversion may spend up to 8 bytes on a long
-    // line (the name delta plus the `&[` opener); larger growth is
-    // refused. Measured on the Phase 2 corpus this admits exactly the
-    // sites whose growth the longLineBytes budget headroom covers.
+    // Single-line replacement on an already-long line: refuse growth
+    // past the headroom the argv callee name delta (+5) plus the `&[`
+    // opener (+2) would spend (8 B).
     let ls = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let le = text[close..].find('\n').map(|i| close + i).unwrap_or(text.len());
     let line_len = le - ls;
@@ -3861,35 +3854,12 @@ fn p3_newline_stmts(x: &str) -> String {
 /// if any line would still pass the census threshold (a very long
 /// literal input), keep the original form rather than split badly.
 fn p3_multiline_block(blk: &str) -> String {
-    // Split a lean block at statement boundaries: after each `;`
-    // outside a string/char literal, and after an opening `{` that
-    // starts a nested statement (so a long `if let ... { if let ...`
-    // line still breaks under the census's 200-byte line limit).
-    // Also put a match arm's `{ c.stdout(...);` pattern on its own
-    // lines. Each break costs a newline plus indent; the shipped-
-    // length gate still decides whether the block may ship at all.
-    // A block that already fits on one line stays one line: the
-    // per-statement split costs a newline plus 8 spaces of indent
-    // per break and buys nothing under the census limit. Measured
-    // 2026-12-10: the 2-stage pipe block splits into ~20 lines
-    // (+~180 B of indent) and that indent, not the code, is what
-    // kept small renders (`test_find`: block ~700 B vs the 622 B
-    // bash family) on the wrong side of the shipped-length gate.
-    // The caller keeps `p3_line_grows` in charge: a one-line block
-    // whose line would pass 200 B is refused there as before... but
-    // a long line buried mid-statement (not at a spawn call) is not
-    // the gate's concern; the split below still runs when the block
-    // as one line would pass 200 B.
-    // Split only when a line would pass the census limit: breaking
-    // a short line costs indent bytes and buys nothing. The census
-    // counts BODY lines over 200 B (`longLineBytes`), and a block
-    // sits mid-statement, so its first line joins the statement's
-    // prefix — measured 2026-12-10, a 210 B block on a 30 B prefix
-    // refused under `p3_line_grows` either way (the split form's
-    // lines fit but each costs +9 B indent, and the one-line form
-    // trips the census on the joined line). Threshold at block
-    // level: under 170 B the joined line cannot pass 200 B on any
-    // corpus prefix (max measured prefix 29 B); at or over, split.
+    // Split at statement boundaries (after `;` and after a `{` that
+    // opens a nested statement) so no emitted line passes the census
+    // 200-byte long-line limit; each break costs 9 B of indent, so a
+    // block already under 170 B stays on one line (its joined line
+    // cannot pass 200 B on any corpus prefix; max measured 29 B).
+    // The caller keeps `p3_line_grows` in charge of the joined line.
     if !blk.contains('\n') && blk.len() < 170 { return blk.to_string(); }
     let bytes = blk.as_bytes();
     let mut s = String::with_capacity(blk.len() + 96);
@@ -4032,19 +4002,28 @@ fn p3_pipe_spawn(cmd: &str, input: Option<&str>, use_sink: bool) -> Option<Strin
         let a = p3_stage_argv(w)?;
         avs.push(a);
     }
-    // input expr: spawn tail is `Some(EXPR)` (usual) or bare bytes.
-    let inp_owned: String = match input {
-        None => "None".to_string(),
+    // Input tail shapes the emitter produces at pipe sites:
+    // `Some(&__sh_pbufN)` (corpus-wide, static Some) and `None`
+    // (inherit). `p3_convert_format`'s pipe arm accepts a tail only
+    // when it starts with `Some(`, which is the scaffold sibling's
+    // gate; this block mirrors it: a bare bytes expr would wrap to
+    // `Some(expr)` (type-safe only for `&[u8]` exprs such as
+    // `body.as_bytes()`), and a runtime `Option` tail wraps to
+    // `Some(Option<..>)`, which does not compile against
+    // `__sh_pipe_argv(.., &[u8])` upstream either — but no emitter
+    // shape produces it, so the bind-once below keeps the static
+    // shapes only and refuses anything else cheaply.
+    enum Inp<'a> { None, Some(&'a str) }
+    let inp = match input {
+        None => Inp::None,
         Some(s) => {
             let s = s.trim();
-            if s == "None" || (s.starts_with("Some(") && s.ends_with(')')) {
-                s.to_string()
-            } else {
-                format!("Some({s})")
-            }
+            if s == "None" { Inp::None }
+            else if s.starts_with("Some(") && s.ends_with(')') { Inp::Some(s.trim_start_matches("Some(").trim_end_matches(')')) }
+            else if !s.starts_with("Some") { Inp::Some(s) }
+            else { return None; }
         }
     };
-    let inp = inp_owned.as_str();
     let n = avs.len();
     // Compact form (measured 2026-12-10): alias the two long paths
     // (`std::process::Command` once per stage, `Stdio` per setter)
@@ -4058,26 +4037,40 @@ fn p3_pipe_spawn(cmd: &str, input: Option<&str>, use_sink: bool) -> Option<Strin
     for (i, a) in avs.iter().enumerate() {
         setup.push_str(&format!("let a{i}={a};let mut c{i}=std::process::Command::new(a{i}[0]);c{i}.args(&a{i}[1..]);"));
     }
-    // Tail input bound once as `__pi`. Stage 0 gets a piped stdin only
-    // when it holds bytes; a `None` input leaves the setter unset, so
-    // stage 0 inherits our stdin (as the redirect templates do) instead
-    // of reading an empty pipe. When stage i fails to spawn, every
-    // earlier stage is killed and waited before the 127 break, so no
-    // writer is left blocked on a pipe with no reader. Fifth batch
-    // (2026-12-10): both behaviours measured here; +101 B on the only
-    // two inline pipe renders vs batch 4, still strictly under the
-    // /tmp/pB0 baseline, zero renders grown vs that baseline.
-    let mut spawns = String::new();
-    let need_pi = inp != "None";
-    if need_pi {
-        spawns.push_str(&format!("let __pi={inp};"));
-    }
+    // Static tail. `Some(&buf)` (every corpus pipe tail) pipes stage 0
+    // and writes `&buf` directly, with no `__pi` bind and no runtime
+    // check; a `None` tail leaves the setter unset, so stage 0 inherits
+    // our stdin (as the redirect templates do). A bare bytes expr takes
+    // the `__pi=Some(..)` bind (type-safe only for `&[u8]` exprs such
+    // as `body.as_bytes()`); anything else refuses above. When stage i
+    // fails to spawn, every earlier stage is killed and waited before
+    // the 127 break. The last-stage read-back follows the input write
+    // in caller order, as in `__sh_pipe_argv`: a thread reader would
+    // avoid a full-pipe stall on huge inputs but costs +63 shipped B,
+    // and the gate then refuses the inline form whole (measured
+    // 2026-12-10 on both inline pipe renders). Fifth batch
+    // (2026-12-10): inherit + cleanup, +101 B vs batch 4, zero grown
+    // vs the pre-lean baseline.
+    let (pi_bind, pi_set, pi_write) = match &inp {
+        Inp::None => (String::new(), String::new(), String::new()),
+        Inp::Some(e) if e.starts_with('&') => (
+            String::new(),
+            "c0.stdin(S::piped());".to_string(),
+            // write_all on the taken handle; the handle drops (EOF) at
+            // the block end of this statement.
+            format!("{{let mut si=h0.stdin.take().unwrap();let _=std::io::Write::write_all(&mut si,{e});}}"),
+        ),
+        Inp::Some(e) => (
+            format!("let __pi=Some({e});"),
+            "if __pi.is_some(){c0.stdin(S::piped());}".to_string(),
+            "if let Some(d)=__pi{if let Some(mut si)=h0.stdin.take(){let _=std::io::Write::write_all(&mut si,d);}};".to_string(),
+        ),
+    };
+    let mut spawns = pi_bind;
     for i in 0..n {
         let last = i + 1 == n;
         if i == 0 {
-            if need_pi {
-                spawns.push_str("if __pi.is_some(){c0.stdin(S::piped());}");
-            }
+            spawns.push_str(&pi_set);
         } else {
             spawns.push_str(&format!("c{i}.stdin(S::from(p{i}));"));
         }
@@ -4093,16 +4086,13 @@ fn p3_pipe_spawn(cmd: &str, input: Option<&str>, use_sink: bool) -> Option<Strin
     let last = n - 1;
     let kill_rest = (0..n).filter(|&i| i != last).map(|i| format!("let _=h{i}.kill();let _=h{i}.wait();")).collect::<Vec<_>>().join("");
     let tail = if use_sink {
-        format!("let mut v=Vec::new();if let Some(mut so)=h{last}.stdout.take(){{let _=std::io::Read::read_to_end(&mut so,&mut v);}}if !v.is_empty(){{__sh_sink(&v);}}let rc=h{last}.wait().map_or(1,|s|s.code().unwrap_or(1));{kill_rest}rc")
+        format!("{pi_write}let mut v=Vec::new();if let Some(mut so)=h{last}.stdout.take(){{let _=std::io::Read::read_to_end(&mut so,&mut v);}}if !v.is_empty(){{__sh_sink(&v);}}let rc=h{last}.wait().map_or(1,|s|s.code().unwrap_or(1));{kill_rest}rc")
     } else {
-        format!("h{last}.wait().map_or(1,|s|s.code().unwrap_or(1))")
+        format!("{pi_write}h{last}.wait().map_or(1,|s|s.code().unwrap_or(1))")
     };
     let flush = if use_sink { "let _=<std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout());" } else { "" };
-    // `use std::process::Stdio as S;` costs 30 B once and saves the
-    // `std::process::` prefix on every setter above.
-    let write_in = if inp == "None" { String::new() } else { "if let Some(d)=__pi{if let Some(mut si)=h0.stdin.take(){let _=std::io::Write::write_all(&mut si,d);}};".to_string() };
     Some(format!(
-        "'__b:{{use std::process::Stdio as S;{setup}{flush}{spawns}{write_in} {tail} }}"
+        "'__b:{{use std::process::Stdio as S;{setup}{flush}{spawns} {tail} }}"
     ))
 }
 fn p3_redirect_err_spawn(cmd: &str, tgt: &str, input: Option<&str>, use_sink: bool) -> Option<String> {
