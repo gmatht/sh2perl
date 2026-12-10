@@ -3012,7 +3012,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // helper bodies) beats the pipeline helper cost when pipes were
     // converted. Otherwise take probe_select, which can only shrink
     // call sites and prune now-uncalled `__sh_q`/`__sh_wq` bodies.
-    let probe_all = string_spawns_to_argv_pass(text, true, false);
+    let mut probe_all = string_spawns_to_argv_pass(text, true, false, true);
     // Lean inline candidates (direct-Rust blocks for format!-pipe and
     // redirect spawns): take one only when the FULL shipped length
     // (`p3_shipped_len`, the real shipment folds) is strictly smaller
@@ -3055,10 +3055,29 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // never pays; (b) 9 files keep a real-shell stage
     // (`xargs`/`awk`/`bc`/`perl`) in a pipe, which stays `bash -c`
     // by rule; (c) 10 keep a bash `__sh_capture_rc`, 6 keep a
-    // plain-string bash spawn. Pipes do not convert here: the
-    // per-file pipe gate below (scaffold measure) regressed the
-    // 3 files it had already converted when widened to the full
-    // shipped length (measured 2026-12-10, reverted).
+    // plain-string bash spawn. Third batch (2026-12-10): direct-Rust
+    // inline pipes (`p3_pipe_spawn`, child-to-child `Command` piping,
+    // last stage's status) behind the same shipped-length gate ship
+    // in 2 more baseline renders (`063_11_...` -621 B: its one pipe
+    // site converts inline and `__sh_pipe_argv` dies;
+    // `heredoc-backtick-quote-span` -84 B via the `{} > {}` shape the
+    // `p3_line_grows` fix below admits). Zero grown, no regression
+    // in the 3 converted pipe files (`064_09_...` and
+    // `escaped-singlequote-...` byte-identical: their inline probes
+    // measure larger shipped — 064_09 len_all 7887 vs len_text 5570,
+    // three ~1,230 B blocks against the 1,307 B helper credited
+    // once). The blockers were in the measures, not the shapes:
+    // (i) the lean gate returned probe_select on refusal, skipping
+    // the scaffold pipe gate that had converted `064_09` — it now
+    // falls through with the lean-free probe (the committed
+    // pre-lean candidate); (ii) `p3_line_grows` compared a
+    // multiline block's TOTAL length to the old line's headroom,
+    // refusing every multiline block — it now refuses only when a
+    // resulting line would pass 200 B. Widening the pipe gate to
+    // full shipped length was measured and NOT repeated: it
+    // accepts nothing the scaffold gate refuses (all 14 refused
+    // pipe files also lose on true shipped length) and is what
+    // regressed the 3 converted files the first time.
     // 0 renders grown). Every other format!-pipe/redirect site keeps
     // its spawn for one of these measured reasons: (a) the file keeps
     // another bash spawn, so the `__sh_spawn`/`__sh_exec_child`/
@@ -3069,9 +3088,9 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // ~280-550 B beats the pruned bash helper family. The register
     // veto below also refuses any candidate that would un-fuse the
     // exit tail (measured on `test_find`: +288 B).</
-    let lean_markers = ["match std::fs::File::create(", "match std::fs::File::open("];
+    let lean_markers = ["match std::fs::File::create(", "match std::fs::File::open(", "let Ok(mut h0) = c0.spawn()"];
     if lean_markers.iter().any(|m| probe_all.contains(m)) {
-        let fallback = string_spawns_to_argv_pass(text, false, true);
+        let fallback = string_spawns_to_argv_pass(text, false, true, false);
         // Register veto, mirror of the native-family gate: the
         // shipped-length measure cannot see the tail fusion when the
         // candidate's block drops the store line the fold fuses
@@ -3101,11 +3120,19 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         if len_all < len_text && len_all < len_fb && len_text - len_all > 90 * rc_gain {
             return probe_all;
         }
-        // No strict win: refuse the whole candidate (probe_select).
-        // Measured 2026-12-10: falling through let the scaffold-only
-        // pipe gate take probe_all on helper deaths alone while the
-        // lean blocks grew the body (+5.8 KB over 10 renders).
-        return fallback;
+        // No strict win: refuse the lean blocks, but do NOT return
+        // probe_select outright. Falling through with the lean probe
+        // let the scaffold-only pipe gate take it on helper deaths
+        // alone while the lean blocks grew the body (+5.8 KB over 10
+        // renders, measured 2026-12-10) — so fall through with the
+        // LEAN-FREE probe instead: the same conversion with no inline
+        // blocks, exactly the committed pre-lean candidate. The pipe
+        // and mentions==0 gates below then judge that text as they
+        // always have (this preserves the 3 already-converted pipe
+        // files, whose scaffold acceptance the bare probe_select
+        // return regressed to bash spawns on 2026-12-10), and refuse
+        // to probe_select when they refuse it too.
+        probe_all = string_spawns_to_argv_pass(text, true, false, false);
     }
     // Per-file pipe gate: the old rule took a pipe conversion only
     // when NO bash spawn survived, so every render that kept one real
@@ -3190,7 +3217,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
             (main_at) as i64
         }
         if kept_mentions > 0 {
-            return string_spawns_to_argv_pass(text, false, true);
+            return string_spawns_to_argv_pass(text, false, true, false);
         }
         // measured win vs the pipeline helper cost (only when a pipe
         // was actually converted; without pipes the cost is zero and
@@ -3251,10 +3278,15 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
             return probe_all;
         }
     }
-    string_spawns_to_argv_pass(text, false, true)
+    string_spawns_to_argv_pass(text, false, true, false)
 }
 
 fn p3_line_grows(text: &str, at: usize, close: usize, repl: &str) -> bool {
+    // A multiline replacement whose every line fits the census limit
+    // cannot grow a long line no matter how long the old line was
+    // (measured 2026-12-10 on `064_09_...`: the old spawn line is
+    // 190 B and the block is 1,373 B over 30 lines, each <=200 B).
+    if repl.contains('\n') && repl.lines().all(|l| l.len() <= 200) { return false; }
     // census longLineBytes counts body lines over 200 bytes: a conversion
     // that lengthens such a line grows the gated total even when the
     // render shrinks overall. The argv callee name is 5 bytes longer than
@@ -3448,6 +3480,11 @@ fn inline_format_pipes_redirects(text: &str) -> String {
             let blk = p3_multiline_block(&p3_redirect_err_spawn(&args[0], &args[1], inp, out.contains("fn __sh_sink("))?);
             return Some((at, blk, close));
         }
+        if fmt == "{}|{}" && args.len() == 2 {
+            let inp = tail.as_deref().map(|s| s.trim());
+            let blk = p3_multiline_block(&p3_pipe_spawn(&first, inp, out.contains("fn __sh_sink("))?);
+            return Some((at, blk, close));
+        }
         if fmt == "{} < {}" && args.len() == 2 && tail.is_none() {
             let blk = p3_multiline_block(&p3_redirect_in_spawn(&args[0], &args[1], out.contains("fn __sh_sink("))?);
             return Some((at, blk, close));
@@ -3475,9 +3512,9 @@ fn inline_format_pipes_redirects(text: &str) -> String {
     out
 }
 
-fn string_spawns_to_argv_pass(text: &str, allow_pipe: bool, existing_only: bool) -> String {
+fn string_spawns_to_argv_pass(text: &str, allow_pipe: bool, existing_only: bool, do_lean: bool) -> String {
     let mut out = text.to_string();
-    if !existing_only {
+    if !existing_only && do_lean {
         out = inline_format_pipes_redirects(&out);
     }
     // two helper spellings, same conversion
@@ -3907,6 +3944,93 @@ fn p3_redirect_out_spawn(cmd: &str, tgt: &str, input: Option<&str>) -> Option<St
 /// A failed redirect open breaks 1 without running the command, as
 /// bash does. `use_sink` mirrors `__sh_exec_child`: pipe stdout into
 /// the sink when one is live, else flush and inherit fd 1.
+/// `{}|{}` spawn with a visible-argv tail-less pipeline input (`Some(&__sh_pbufN)`, the captured-stdin cell) becomes a direct-Rust
+/// child-to-child piping block. It returns the LAST stage's status, the
+/// same value `__sh_pipe_argv` returns, and it never calls a helper
+/// (besides `__sh_sink` when the render already ships it), so no fold
+/// can change its type. Stage 0 takes its input from the same cells
+/// `__sh_exec_child` reads (spawn input first, then the stdin path cell,
+/// then the stdin cell); later stages chain by `Stdio::from(prev.stdout)`.
+/// The tail is `Option<&[u8]>`-shaped in the spawn call, so the block
+/// accepts either a `Some(...)` input or `None` (inherit). A stage whose
+/// argv resolves to a keep-bash command refuses the whole site, as do a
+/// redirect-bearing stage string (p3_stage_words already rejects those).
+fn p3_pipe_spawn(cmd: &str, input: Option<&str>, use_sink: bool) -> Option<String> {
+    let (fmt, args) = p3_format_join(cmd)?;
+    if fmt != "{}|{}" || args.len() != 2 { return None; }
+    fn flatten(e: &str, stages: &mut Vec<Vec<String>>) -> Option<()> {
+        if let Some((f2, a2)) = p3_format_join(e.trim()) {
+            if f2 == "{}|{}" && a2.len() == 2 { flatten(&a2[0], stages)?; flatten(&a2[1], stages)?; return Some(()); }
+        }
+        let words = p3_stage_words(e.trim())?;
+        stages.push(words);
+        Some(())
+    }
+    let mut stages: Vec<Vec<String>> = Vec::new();
+   
+    flatten(&args[0], &mut stages)?;    flatten(&args[1], &mut stages)?;
+    if stages.len() < 2 { return None; }
+    if stages.iter().any(|w| w.is_empty()) { return None; }
+    if stages.iter().any(|w| p3_keep_bash(&p3_bare_word(&w[0]))) { return None; }
+    let mut avs: Vec<String> = Vec::new();
+    for w in &stages {
+        let a = p3_stage_argv(w)?;
+        avs.push(a);
+    }
+    // input expr: spawn tail is `Some(EXPR)` (usual) or bare bytes.
+    let inp_owned: String = match input {
+        None => "None".to_string(),
+        Some(s) => {
+            let s = s.trim();
+            if s == "None" || (s.starts_with("Some(") && s.ends_with(')')) {
+                s.to_string()
+            } else {
+                format!("Some({s})")
+            }
+        }
+    };
+    let inp = inp_owned.as_str();
+    let n = avs.len();
+    let mut setup = String::new();
+    for (i, a) in avs.iter().enumerate() {
+        setup.push_str(&format!("let mut c{i} = std::process::Command::new({a}[0]); c{i}.args({a}[1..].iter()); "));
+    }
+    // IO plumbing is wired per stage, in spawn order: stage 0 takes
+    // piped stdin; stage i>0 already holds its input handle from
+    // stage i-1's spawn (`Stdio::from(p{i})` — the handle must be
+    // taken after that spawn, so it cannot be set before all spawns).
+    let mut spawns = String::new();
+    for i in 0..n {
+        let last = i + 1 == n;
+        if i == 0 {
+            spawns.push_str("c0.stdin(std::process::Stdio::piped()); ");
+        } else {
+            spawns.push_str(&format!("c{i}.stdin(std::process::Stdio::from(p{i})); "));
+        }
+        if !last {
+            spawns.push_str(&format!("c{i}.stdout(std::process::Stdio::piped()); "));
+        }
+        if last && use_sink {
+            spawns.push_str(&format!("c{i}.stdout(std::process::Stdio::piped()); "));
+        }
+        spawns.push_str(&format!("let Ok(mut h{i}) = c{i}.spawn() else {{ break '__b 127 }}; "));
+        if !last {
+            spawns.push_str(&format!("let p{} = h{i}.stdout.take().unwrap(); ", i + 1));
+        }
+    }
+    let last = n - 1;
+    let kill_rest = (0..n).filter(|&i| i != last).map(|i| format!("let _ = h{i}.kill(); let _ = h{i}.wait();")).collect::<Vec<_>>().join(" ");
+    let tail = if use_sink {
+        format!("let mut v = Vec::new(); if let Some(mut so) = h{last}.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut v); }} if !v.is_empty() {{ __sh_sink(&v); }} let mut rc = h{last}.wait().map_or(1, |s| s.code().unwrap_or(1)); {kill_rest} rc")
+    } else {
+        format!("h{last}.wait().map_or(1, |s| s.code().unwrap_or(1))")
+    };
+    let flush = if use_sink { "let _ = <std::io::Stdout as std::io::Write>::flush(&mut std::io::stdout()); " } else { "" };
+    Some(format!(
+        "'__b: {{ {setup}{flush}{spawns}if let Some(d) = {inp} {{ if let Some(mut si) = h0.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} {tail} }}"
+    ))
+}
+
 fn p3_redirect_err_spawn(cmd: &str, tgt: &str, input: Option<&str>, use_sink: bool) -> Option<String> {
     let words = p3_join_words(cmd)?;
     let a = p3_stage_argv(&words)?;
