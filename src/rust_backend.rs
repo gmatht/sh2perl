@@ -2235,7 +2235,6 @@ const P3_INJECT_CALLS: &[(&str, &str)] = &[
     ("__sh_native_sed(", "native_sed"),
     ("__sh_gpf(", "gpf"),
     ("__sh_native_grep0(", "native_grep0"),
-    ("__sh_exec_in(", "exec_in"),
     ("__sh_cpp(", "cpp"),
     ("__sh_cps(", "cps"),
 ];
@@ -3030,7 +3029,16 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // baseline renders shrink under this gate (`064_08_...` -160 B,
     // `heredoc-singlequote-span` -84 B, after the multi-line split
     // that keeps every block line under the census's 200-byte limit;
-    // strict shipped-length win,
+    // strict shipped-length win. Review (2026-12-10): measured
+    // case-by-case, only the `{} > {}` spawn shape ever ships; the
+    // pipe block, the `<`/`2>`/`2>&1` templates, the capture forms
+    // and the `__sh_exec_in` helper never fired on the corpus and
+    // were removed. What remains is one template plus the gate,
+    // kept because it is the only measured way to remove
+    // `bashSpawn`/`spawnCall`/`qCall` rows at those two sites
+    // (heredoc `cat > file`); the file-size win is small (-244 B
+    // corpus total) and no other shape should be re-added without a
+    // measured corpus win first.
     // 0 renders grown). Every other format!-pipe/redirect site keeps
     // its spawn for one of these measured reasons: (a) the file keeps
     // another bash spawn, so the `__sh_spawn`/`__sh_exec_child`/
@@ -3041,12 +3049,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // dropping the store would lose the status half. The register
     // veto below also refuses any candidate that would un-fuse the
     // exit tail (measured on `test_find`: +288 B).</
-    let lean_markers = [
-        "match std::fs::File::create(",
-        "match std::fs::File::open(",
-        "let Ok(mut h0) = c0.spawn()",
-        "__sh_exec_in(",
-    ];
+    let lean_markers = ["match std::fs::File::create("];
     if lean_markers.iter().any(|m| probe_all.contains(m)) {
         let fallback = string_spawns_to_argv_pass(text, false, true);
         // Register veto, mirror of the native-family gate: the
@@ -3375,13 +3378,17 @@ fn inline_format_pipes_redirects(text: &str) -> String {
     }
 
     fn convert_inner_at(out: &str, at: usize, is_spawn: bool) -> Option<(usize, String, usize)> {
-        // Refuse a site nested inside a status-store wrapper: the
-        // block returns its own status value, but the wrapper's
-        // remaining `, Ordering::Relaxed)` residue would not compile
-        // around it (measured on `064_08_...`: `let _ = {block},
-        // Ordering::Relaxed;`). A store/set call opened before the
-        // site on the same statement keeps the spawn.
-        let name = if is_spawn { "__sh_spawn(" } else { "__sh_capture_rc(" };
+        // Only one shape converts (measured 2026-12-10): a spawn
+        // `__sh_spawn(&format!("{} > {}", CMD, TGT), INPUT)` whose words
+        // are a visible argv. It returns the child status itself, so it
+        // never calls `__sh_exec_child` (whose folded signatures vary,
+        // measured E0308) and no fold can change its type. Every other
+        // format!-pipe/redirect/capture shape keeps its spawn: the
+        // block costs ~280-550 B against a ~90-160 B call and pays only
+        // when it kills the whole bash helper family, which measured
+        // true for 2 of 557 baseline renders (see the gate receipt).
+        if !is_spawn { return None; }
+        let name = "__sh_spawn(";
         let open = at + name.len() - 1;
         let close = p3_match_call(out, open)?;
         let inner = &out[open + 1..close - 1];
@@ -3390,49 +3397,17 @@ fn inline_format_pipes_redirects(text: &str) -> String {
             _ => (inner.trim().to_string(), None),
         };
         let (fmt, args) = p3_format_join(&first)?;
-        if is_spawn {
-            if fmt == "{}|{}" && args.len() == 2 {
-                let mut stages: Vec<Vec<String>> = Vec::new();
-                fn flatten(e: &str, stages: &mut Vec<Vec<String>>) -> Option<()> {
-                    if let Some((f2, a2)) = p3_format_join(e.trim()) {
-                        if f2 == "{}|{}" && a2.len() == 2 { flatten(&a2[0], stages)?; flatten(&a2[1], stages)?; return Some(()); }
-                    }
-                    stages.push(p3_join_words(e.trim())?);
-                    Some(())
-                }
-                flatten(&args[0], &mut stages)?;
-                flatten(&args[1], &mut stages)?;
-                if stages.len() < 2 { return None; }
-                let input = match &tail {
-                    Some(tt) => {
-                        let s = tt.trim();
-                        let s = s.strip_prefix("Some(")?.strip_suffix(')')?;
-                        s.trim().to_string()
-                    }
-                    None => return None,
-                };
-                let blk = p3_multiline_block(&p3_pipe_block(&stages, &input)?);
-                return Some((at, blk, close));
-            }
-            if matches!(fmt.as_str(), "{} > {}" | "{} 2> {}" | "{} < {}") && args.len() == 2 {
-                let inp = tail.as_deref().map(|s| s.trim());
-                let blk = p3_multiline_block(&p3_redirect_spawn(&fmt, &args[0], &args[1], inp)?);
-                return Some((at, blk, close));
-            }
-            None
-        } else {
-            if matches!(fmt.as_str(), "{} < {}" | "{} 2>&{}" | "{} 2> {}") && args.len() == 2 {
-                if tail.is_some() { return None; }
-                let blk = p3_multiline_block(&p3_redirect_capture(&fmt, &args[0], &args[1])?);
-                return Some((at, blk, close));
-            }
-            None
+        if fmt == "{} > {}" && args.len() == 2 {
+            let inp = tail.as_deref().map(|s| s.trim());
+            let blk = p3_multiline_block(&p3_redirect_out_spawn(&args[0], &args[1], inp)?);
+            return Some((at, blk, close));
         }
+        None
     }
 
     let mut out = text.to_string();
-    for is_spawn in [true, false] {
-        let name = if is_spawn { "__sh_spawn(" } else { "__sh_capture_rc(" };
+    for is_spawn in [true] {
+        let name = "__sh_spawn(";
         let mut from = 0usize;
         loop {
             let at = match out[from..].find(name) { Some(a) => from + a, None => break };
@@ -3701,27 +3676,17 @@ fn p3_convert_format(first: &str, tail: &Option<String>, from_name: &str, to_nam
 }
 
 
-/// Lean inline class B (2026-12-10, second attempt): a format!-pipe or
-/// redirect spawn whose words are a visible argv becomes direct Rust —
-/// `Command` argv with child-to-child `Stdio` piping for pipes, and
-/// `std::fs::File::create` / `File::open` for `>` / `2>` / `<` — at the
-/// call site. Shapes (statement position only; the emitter places a
-/// spawn statement alone on its line, or wrapped by the capture-status
-/// block the folds remove):
-///   spawn pipe : `{ let mut c0=..; .. }` block producing the `i32`
-///   spawn redirect out/err : block; in : `__sh_exec_in(`, the one
-///     shared helper (files with a `<` capture rarely die to it)
-///   capture `<` : block producing `(String, i32)`; `2>&1` capture: the
-///     stderr-to-stdout form; `2>` capture: block with stderr file
-/// A lean form never calls `__sh_exec_child`: that helper ships in three
-/// signatures after the shipment folds (2-arg tuple, 1-arg tuple, 1-arg
-/// `i32`), and a site destructuring a tuple the fold no longer returns
-/// does not compile (measured E0308, `064_08_…`). Blocks return the
-/// status/be bytes themselves, so no fold can change their type.
+/// Lean inline class B (2026-12-10): a `{} > {}` spawn whose words are
+/// a visible argv becomes a direct-Rust block (`Command` argv with
+/// `std::fs::File::create` for stdout). It returns the child status
+/// itself, so it never calls `__sh_exec_child` (whose folded
+/// signatures vary, measured E0308) and no fold can change its type.
 /// Every candidate is gated on the FULL shipped length
 /// (`p3_shipped_len`): the folds `shir_to_rust` runs after this pass,
-/// imported in shipped order, must measure the candidate strictly
-/// smaller than the same folds over the text it converts from.
+/// in shipped order, must measure the candidate strictly smaller
+/// than the original text and the probe_select fallback. Measured:
+/// exactly 2 of 557 baseline renders shrink; every other shape keeps
+/// its spawn (see the gate receipt in `string_spawns_to_argv_inner`).
 fn p3_stage_argv(words: &[String]) -> Option<String> {
     if words.is_empty() { return None; }
     if words.iter().any(|w| w.chars().any(|c| (c as u32) < 32)) { return None; }
@@ -3854,48 +3819,19 @@ fn p3_multiline_block(blk: &str) -> String {
     s
 }
 
-fn p3_pipe_block(stages: &[Vec<String>], input: &str) -> Option<String> {
-    // `input` is the byte slice to feed stage 0 (the tail unwrapped).
-    let n = stages.len();
-    if n < 2 { return None; }
-    let mut arvs: Vec<String> = Vec::new();
-    for w in stages { arvs.push(p3_stage_argv(w)?); }
-    let mut s = String::from("'__b: {");
-    for (i, a) in arvs.iter().enumerate() {
-        s.push_str(&format!(" let mut c{i} = std::process::Command::new({a}[0]); c{i}.args({a}[1..].iter());"));
-    }
-    s.push_str(" c0.stdin(std::process::Stdio::piped());");
-    for i in 0..n - 1 {
-        s.push_str(&format!(" c{i}.stdout(std::process::Stdio::piped());"));
-    }
-    // child-to-child: spawn stage 0, hand its stdout handle to stage
-    // 1's stdin, spawn it, and so on. Each earlier stage's stdout is
-    // taken from the Child (never from the Command, whose `stdout` is
-    // the setter method).
-    for i in 0..n {
-        s.push_str(&format!(" let Ok(mut h{i}) = c{i}.spawn() else {{ break '__b 127 }};"));
-        if i + 1 < n {
-            s.push_str(&format!(" c{}.stdin(std::process::Stdio::from(h{i}.stdout.take().unwrap()));", i + 1));
-        }
-    }
-    s.push_str(&format!(" if let Some(mut si) = h0.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, {input}); }}"));
-    let last = n - 1;
-    s.push_str(&format!(" let mut o = Vec::new(); if let Some(mut so) = h{last}.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut o); }}"));
-    s.push_str(" let mut rc = 1;");
-    for i in 0..n {
-        s.push_str(&format!(" rc = h{i}.wait().map_or(1, |s| s.code().unwrap_or(1));"));
-    }
-    s.push_str(" if !o.is_empty() { __sh_sink(&o); } rc }");
-    Some(s)
-}
-
-fn p3_redirect_spawn(fmt: &str, cmd: &str, tgt: &str, input: Option<&str>) -> Option<String> {
+fn p3_redirect_out_spawn(cmd: &str, tgt: &str, input: Option<&str>) -> Option<String> {
+    // The one lean shape that fires on the corpus (measured 2026-12-10):
+    // a `{} > {}` spawn whose words are a visible argv, e.g. a heredoc
+    // `cat > file` with byte input. It converts only when the whole
+    // file ships smaller (see the gate in `string_spawns_to_argv_inner`):
+    // it pays when killing the bash helper family beats the block, which
+    // measured true for exactly 2 of 557 baseline renders. Every other
+    // pipe/redirect shape keeps its spawn (see the gate receipt).
     let words = p3_join_words(cmd)?;
     let a = p3_stage_argv(&words)?;
     let t = p3_target_expr(tgt)?;
-    // tail shapes: `Some(&buf)` (Option), `None`, or a bare bytes
-    // expr (`body.as_bytes()` for heredocs). Normalize all to an
-    // Option expr the templates can `if let Some(d) =` over.
+    // tail shapes: `Some(&buf)`, `None`, or a bare bytes expr
+    // (`body.as_bytes()` for heredocs). Normalize to an Option expr.
     let inp_owned: String = match input {
         None => "None".to_string(),
         Some(s) => {
@@ -3908,40 +3844,9 @@ fn p3_redirect_spawn(fmt: &str, cmd: &str, tgt: &str, input: Option<&str>) -> Op
         }
     };
     let inp = inp_owned.as_str();
-    match fmt {
-        "{} > {}" => Some(format!(
-            "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); match std::fs::File::create({t}) {{ Ok(f) => {{ c.stdout(std::process::Stdio::from(f)); }}, Err(_) => {{ c.stdout(std::process::Stdio::null()); }} }} c.stdin(std::process::Stdio::piped()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; if let Some(d) = {inp} {{ if let Some(mut si) = ch.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} ch.wait().map_or(1, |s| s.code().unwrap_or(1)) }}"
-        )),
-        "{} 2> {}" => Some(format!(
-            "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); match std::fs::File::create({t}) {{ Ok(f) => {{ c.stderr(std::process::Stdio::from(f)); }}, Err(_) => {{ c.stderr(std::process::Stdio::null()); }} }} c.stdin(std::process::Stdio::piped()); c.stdout(std::process::Stdio::piped()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; if let Some(d) = {inp} {{ if let Some(mut si) = ch.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} let mut o = Vec::new(); if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut o); }} let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1)); if !o.is_empty() {{ __sh_sink(&o); }} rc }}"
-        )),
-        "{} < {}" => Some(format!(
-            "{{ match std::fs::File::open({t}) {{ Ok(f) => __sh_exec_in(&f, {a}, {inp}), Err(_) => 1 }} }}"
-        )),
-        _ => None,
-    }
-}
-
-fn p3_redirect_capture(fmt: &str, cmd: &str, tgt: &str) -> Option<String> {
-    let words = p3_join_words(cmd)?;
-    let a = p3_stage_argv(&words)?;
-    let t = p3_target_expr(tgt)?;
-    match fmt {
-        "{} < {}" => Some(format!(
-            "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); c.stdout(std::process::Stdio::piped()); match std::fs::File::open({t}) {{ Ok(f) => {{ c.stdin(std::process::Stdio::from(f)); }}, Err(_) => {{ c.stdin(std::process::Stdio::null()); }} }} let Ok(mut ch) = c.spawn() else {{ break '__b (String::new(), 127) }}; let mut o = Vec::new(); if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut o); }} let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1)); (String::from_utf8_lossy(&o).trim_end_matches('\\n').to_string(), rc) }}"
-        )),
-        "{} 2>&{}" => {
-            // `2>&1`: stderr merged into the captured stdout.
-            if tgt.trim() != "1" { return None; }
-            Some(format!(
-                "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); c.stdout(std::process::Stdio::piped()); c.stderr(std::process::Stdio::piped()); let Ok(mut ch) = c.spawn() else {{ break '__b (String::new(), 127) }}; let mut o = Vec::new(); let mut oe = Vec::new(); if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut o); }} if let Some(mut se) = ch.stderr.take() {{ let _ = std::io::Read::read_to_end(&mut se, &mut oe); }} let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1)); o.extend_from_slice(&oe); (String::from_utf8_lossy(&o).trim_end_matches('\\n').to_string(), rc) }}"
-            ))
-        }
-        "{} 2> {}" => Some(format!(
-            "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); c.stdout(std::process::Stdio::piped()); match std::fs::File::create({t}) {{ Ok(f) => {{ c.stderr(std::process::Stdio::from(f)); }}, Err(_) => {{ c.stderr(std::process::Stdio::null()); }} }} let Ok(mut ch) = c.spawn() else {{ break '__b (String::new(), 127) }}; let mut o = Vec::new(); if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut o); }} let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1)); (String::from_utf8_lossy(&o).trim_end_matches('\\n').to_string(), rc) }}"
-        )),
-        _ => None,
-    }
+    Some(format!(
+        "'__b: {{ let mut c = std::process::Command::new({a}[0]); c.args({a}[1..].iter()); match std::fs::File::create({t}) {{ Ok(f) => {{ c.stdout(std::process::Stdio::from(f)); }}, Err(_) => {{ c.stdout(std::process::Stdio::null()); }} }} c.stdin(std::process::Stdio::piped()); let Ok(mut ch) = c.spawn() else {{ break '__b 127 }}; if let Some(d) = {inp} {{ if let Some(mut si) = ch.stdin.take() {{ let _ = std::io::Write::write_all(&mut si, d); }} }} ch.wait().map_or(1, |s| s.code().unwrap_or(1)) }}"
+    ))
 }
 
 /// Bare word text of an argv element for the keep-bash test: a quoted
@@ -25292,7 +25197,6 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "pipe_argv" => &["sink"],
         "spawn" => &["sink", "exec_child"],
         "spawn_argv" => &["sink", "exec_child"],
-        "exec_in" => &["exec_child", "sink"],
         "capture_rc_argv" => &["cap_bytes"],
         "printf" => &["q", "q_printf", "atoi", "atou", "atof", "echo_esc"],
         // Kept as a registry entry (the `%b` arm used to route through it);
@@ -26432,14 +26336,6 @@ fn helper_source(h: &str) -> &'static str {
     let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
     let s = String::from_utf8_lossy(&out).trim_end_matches('\n').to_string();
     (s, rc)
-}"#,
-        "exec_in" => r#"fn __sh_exec_in(file: &std::fs::File, argv: &[&str], input: Option<&[u8]>) -> i32 {
-    let mut c = std::process::Command::new(argv[0]);
-    c.args(&argv[1..]);
-    c.stdin(std::process::Stdio::from(file.try_clone().unwrap_or_else(|_| std::fs::File::open("/dev/null").unwrap())));
-    let (out, rc) = __sh_exec_child(c, input);
-    if !out.is_empty() { __sh_sink(&out); }
-    rc
 }"#,
         "spawn_argv" => r#"fn __sh_spawn_argv(argv: &[&str], input: Option<&[u8]>) -> i32 {
     if argv.is_empty() { return 0; }
