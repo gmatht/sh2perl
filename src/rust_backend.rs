@@ -1930,6 +1930,13 @@ fn inline_simple_helpers(
     // shipped length strictly shrinks (`inline_print_words_sink`).
     out = inline_print_words_sink(&out);
 
+    // Default `__sh_mktemp(false, "")` calls inline the helper's own
+    // uniqueness loop when every call in the file converts and the
+    // shipped length strictly shrinks (`inline_mktemp_default`). Runs
+    // after `inline_print_words_sink` so a just-inlined site can never
+    // be mistaken for one of these. No-op on any other shape.
+    out = inline_mktemp_default(&out);
+
     // Simplify `if { let __sh_buf = EXPR;  __sh_buf }` → `if EXPR`
     // This wrapper is left behind by `rc_strip` after it removes the
     // `__SH_RC.store(...)` tail from conditionally-rendered expressions.
@@ -5272,6 +5279,128 @@ fn has_top_level_comma(expr: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Inline the default-shape `__sh_mktemp(false, "")` calls with the
+/// helper's own uniqueness loop, spelled out at the call site.
+///
+/// The helper (`"mktemp"` registry body) derives each candidate name
+/// from `i` alone: `(i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pid) &
+/// mask`, formatted with width = trailing-X count, prefix = template
+/// minus that run. For the default template `"{tmp}/tmp.XXXXXX"`
+/// (width 6, mask `0xffffff`) and the file arm (`create_new`), that is
+/// one fixed sequence per process — so a call site can run the same
+/// loop verbatim and try the identical names in the identical order:
+/// the first free name wins, `String::new()` on exhaustion, exactly
+/// as the helper does. No counter, no static, no shared state: the
+/// loop is pure, so inlining it anywhere preserves the result.
+///
+/// Admission is whole-file (the def must die for the inline to pay:
+/// every `__sh_mktemp(` token in the file must be the default call,
+/// checked against the call count minus the one definition, so a
+/// `-d`/`tmpl` sibling refuses the file, as does any second def),
+/// then a long-line refusal per site (the block is ~220 B), then the
+/// shipped-tail register veto and shipped-tail long-line veto (same
+/// shape hazard as `inline_print_words_sink`: the block can change
+/// `drop_dead_rc_stores`' verdict, and a split form can strand a
+/// middle line past the census 200 B limit), then a strict
+/// `p3_shipped_len` shrink. The later `fold_mktemp_arms` folds a default call's arms
+/// down to `__sh_mktemp()` and prunes the now-dead def either way;
+/// this pass runs BEFORE it, on the pre-fold signature it reads.
+/// The shipped-length measure runs both texts through the real
+/// folds, so a file the inline would grow still refuses.
+fn inline_mktemp_default(text: &str) -> String {
+    const CALL: &str = "__sh_mktemp(false, \"\")";
+    // The second probe below guards on this exact shape.
+    if !text.contains("fn __sh_mktemp(") {
+        return text.to_string();
+    }
+    // Every `__sh_mktemp(` token must be the one definition plus the
+    // default call: a `-d`/`tmpl` sibling keeps the def, and a caller
+    // this pass cannot read is left alone by refusing the file.
+    let all = text.matches("__sh_mktemp(").count();
+    let sites = text.matches(CALL).count();
+    if all == 0 || sites != all - 1 {
+        return text.to_string();
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut from = 0usize;
+    loop {
+        let at = match text[from..].find(CALL) {
+            Some(a) => from + a,
+            None => break,
+        };
+        let end = at + CALL.len();
+        // The identical name sequence, spelled without the template
+        // arithmetic the default template makes constant: the prefix
+        // is `{tmp}/tmp.` and the width is 6, so the mask is `0xffffff`
+        // and each candidate is `format!("{}/tmp.{:06x}", tmpdir, v)`.
+        // One-line form; `p3_multiline_block` splits it when the
+        // joined line would pass the census 200 B limit. There is no
+        // per-site pre-fold line refusal: the caller line's length
+        // at this stage says nothing about the SHIPPED line (later
+        // folds shorten it), so the long-line check is the shipped-
+        // tail veto below, which is why sites on 117 B call lines
+        // convert while the one stranded at 416 B shipped refuses.
+        let replacement = p3_multiline_block(
+            "{ let mut __sh_g = String::new(); for i in 0..100000u64 { let s = format!(\"{}/tmp.{:06x}\", std::env::temp_dir().display(), (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64) & 0xffffff); if (std::fs::File::create_new(&s).map(|_| ())).is_ok() { __sh_g = s; break; } } __sh_g }",
+        );
+        edits.push((at, end, replacement));
+        from = end;
+    }
+    if edits.is_empty() {
+        return text.to_string();
+    }
+    let mut cand = String::with_capacity(text.len());
+    let mut emit = 0usize;
+    for (s, e, r) in &edits {
+        cand.push_str(&text[emit..*s]);
+        cand.push_str(r);
+        emit = *e;
+    }
+    cand.push_str(&text[emit..]);
+    // Register veto, census-exact and shipped-tail based, mirroring
+    // `inline_print_words_sink`: the inline block is a barrier line
+    // for `plan_stores`, so a preceding dead store can survive after
+    // it and raise `rcStore`/`rcSolo` while the bytes still fall.
+    // Counting the shipped tails of both texts sees that verdict;
+    // counting this pre-fold text does not.
+    let rc_rows = |t: &str| -> (usize, usize) {
+        let body = match t.find("\nfn main") { Some(i) => &t[i..], None => t };
+        let store = body.matches("__SH_RC.store(").count() + body.matches("__SH_RC.set(").count();
+        let solo = body
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                (l.starts_with("__SH_RC.store(") || l.starts_with("__SH_RC.load("))
+                    && l.ends_with(");")
+                    || ((l.starts_with("__SH_RC.set(") || l.starts_with("__SH_RC.get("))
+                        && l.ends_with(");"))
+            })
+            .count();
+        (store, solo)
+    };
+    let shipped0 = p3_shipped_tail(text.to_string());
+    let shipped1 = p3_shipped_tail(cand.clone());
+    let (s0, o0) = rc_rows(&shipped0);
+    let (s1, o1) = rc_rows(&shipped1);
+    if s1 > s0 || o1 > o0 {
+        return text.to_string();
+    }
+    // Shipped-tail long-line veto, census-exact (lines over 200 B): the
+    // split block must not strand a line past it in the shipped text,
+    // even when the pre-fold caller line was short.
+    let long_rows = |t: &str| -> (usize, usize) {
+        t.lines()
+            .filter(|l| l.len() > 200)
+            .fold((0usize, 0usize), |(_n, b), l| (_n + 1, b + l.len()))
+    };
+    let (n0, b0) = long_rows(&shipped0);
+    let (n1, b1) = long_rows(&shipped1);
+    if n1 > n0 || b1 > b0 {
+        return text.to_string();
+    }
+    if p3_shipped_len(&cand) < p3_shipped_len(text) { cand } else { text.to_string() }
 }
 
 /// Byte range of `fn main`'s body (the braces themselves), string-literal
@@ -40152,17 +40281,25 @@ echo \"[${u//#a/Q}]\"\n";
         assert!(out.contains("let v = \"abcdef\""), "dead-stored source:\n{out}");
     }
 
-    /// `mktemp` is emitted ONCE, as the `__sh_mktemp` helper. The
-    /// uniqueness loop used to be spelled inline at every call site too —
-    /// ~30 lines in the middle of `main()` (166 corpus sites, `'__sh_mkloop`)
-    /// — which gave one loop two places to drift; the call site keeps the
-    /// same `__SH_RC` store, so a failed `mktemp` still reports 1.
+    /// `mktemp` is emitted ONCE, as the `__sh_mktemp` helper — with one
+    /// exception: a render whose ONLY calls are the default-file shape
+    /// inlines the helper's own uniqueness loop at the call site
+    /// (`inline_mktemp_default`), because the loop is pure (`i` derives
+    /// every candidate name) and the shipped-length gate admits the
+    /// inline only where killing the def pays. The uniqueness loop used
+    /// to be spelled inline at every call site too — ~30 lines in the
+    /// middle of `main()` (166 corpus sites, `'__sh_mkloop`) — which gave
+    /// one loop two places to drift; the call site keeps the same
+    /// `__SH_RC` store, so a failed `mktemp` still reports 1.
     #[test]
     fn mktemp_emits_one_helper_and_no_inline_loop() {
         // Every foldable shape routes to the SAME helper: default dir, `-d`
         // and its long form, an explicit template, `-d` + template, and the
         // end-of-options marker (`mktemp -- T`, where the word after `--` is
-        // the template even when it looks like a flag).
+        // the template even when it looks like a flag). The DEFAULT-file
+        // shape may instead arrive at its `inline_mktemp_default` block
+        // (no helper at all), so the loop is counted against the call
+        // shape each render admits: exactly ONE uniqueness loop either way.
         // The expected CALL shown is the folded one: a render whose calls all
         // agree on a switch loses that switch from both the signature and the
         // call (v215), so only the arguments the helper still takes remain.
@@ -40178,23 +40315,44 @@ echo \"[${u//#a/Q}]\"\n";
             ("x=$(mktemp -- -d)\n", "__sh_mktemp(\"-d\")"),
         ] {
             let out = render_rs(src);
-            assert_eq!(
-                out.matches("fn __sh_mktemp(").count(),
-                1,
-                "helper not emitted exactly once for {src:?}:\n{out}"
+            // The default-file shape either keeps the folded helper (with
+            // its call) OR drops it for the inline loop: both admit
+            // exactly one `create_new` loop, and neither may keep the
+            // other shape's residue.
+            let defs = out.matches("fn __sh_mktemp(").count();
+            let inlined = out.contains("__sh_g");
+            assert!(
+                defs <= 1,
+                "helper emitted more than once for {src:?}:\n{out}"
             );
-            // the loop lives in the helper ONCE, spelled with the one creation
-            // primitive this render's `dir` arm keeps (v215 folds the other)
+            if inlined {
+                assert_eq!(defs, 0, "inline loop left a dead helper for {src:?}:\n{out}");
+                assert!(
+                    !out.contains("__sh_mktemp("),
+                    "inline loop left a helper call for {src:?}:\n{out}"
+                );
+                assert_eq!(
+                    out.matches("File::create_new").count(),
+                    1,
+                    "the inline uniqueness loop is not spelled once for {src:?}:\n{out}"
+                );
+            } else {
+                assert_eq!(
+                    defs, 1,
+                    "helper not emitted exactly once for {src:?}:\n{out}"
+                );
+                assert!(out.contains(call), "{src:?} did not route to `{call}`:\n{out}");
+            }
+            // exactly one creation loop, in whichever shape the render admits
             assert_eq!(
                 out.matches("File::create_new").count() + out.matches("create_dir(&s)").count(),
                 1,
-                "the uniqueness loop is not in exactly one helper arm for {src:?}:\n{out}"
+                "the uniqueness loop is not in exactly one place for {src:?}:\n{out}"
             );
             assert!(
                 !out.contains("__sh_mkloop"),
                 "inline loop marker came back for {src:?}:\n{out}"
             );
-            assert!(out.contains(call), "{src:?} did not route to `{call}`:\n{out}");
         }
         // ONE helper per FILE however many call sites
         let many = render_rs("a=$(mktemp)\nb=$(mktemp -d)\nc=$(mktemp /tmp/z.XXXXXX)\n");
@@ -40252,21 +40410,37 @@ echo \"[${u//#a/Q}]\"\n";
     #[test]
     fn mktemp_helper_folds_the_arm_its_calls_never_use() {
         // plain `mktemp`: no template, no `-d` — both arms fold and the
-        // signature loses both parameters
+        // signature loses both parameters; or the inline-loop shape
+        // (`inline_mktemp_default`) takes the whole helper with it, which
+        // is the fold carried to its end. Either way no dead arm, no
+        // directory branch and no template machinery may survive.
         let plain = render_rs("x=$(mktemp)\n");
-        assert!(
-            plain.contains("fn __sh_mktemp() -> String {"),
-            "the plain helper kept an arm:\n{plain}"
-        );
-        assert_eq!(
-            plain.matches("__sh_mktemp()").count(),
-            2,
-            "one definition plus one call:\n{plain}"
-        );
-        assert!(
-            !plain.contains("tmpl") && !plain.contains("create_dir"),
-            "a dead arm survived the fold:\n{plain}"
-        );
+        let plain_inlined = plain.contains("__sh_g") && !plain.contains("fn __sh_mktemp(");
+        if plain_inlined {
+            assert!(
+                !plain.contains("__sh_mktemp(") && !plain.contains("tmpl") && !plain.contains("create_dir"),
+                "the inline loop kept a dead arm:\n{plain}"
+            );
+            assert_eq!(
+                plain.matches("File::create_new").count(),
+                1,
+                "the inline loop creation primitive is gone:\n{plain}"
+            );
+        } else {
+            assert!(
+                plain.contains("fn __sh_mktemp() -> String {"),
+                "the plain helper kept an arm:\n{plain}"
+            );
+            assert_eq!(
+                plain.matches("__sh_mktemp()").count(),
+                2,
+                "one definition plus one call:\n{plain}"
+            );
+            assert!(
+                !plain.contains("tmpl") && !plain.contains("create_dir"),
+                "a dead arm survived the fold:\n{plain}"
+            );
+        }
         // `-d` folds the same way, keeping the OTHER creation branch
         let d = render_rs("x=$(mktemp -d)\n");
         assert!(
@@ -40330,9 +40504,12 @@ echo \"[${u//#a/Q}]\"\n";
             "d=$(mktemp -d)\n[ -d \"$d\" ] && echo dir\nrm -rf \"$d\"\n",
         ] {
             let out = render_rs(src);
+            // Either admitted spelling is the folded shape: the zero-arg
+            // helper, or (plain file only) the inlined loop where the
+            // shipped-length gate paid for killing the def.
             assert!(
-                out.contains("fn __sh_mktemp() -> String {"),
-                "the plain helper was not folded:\n{out}"
+                out.contains("fn __sh_mktemp() -> String {") || out.contains("__sh_g"),
+                "neither the folded helper nor the inline loop was emitted:\n{out}"
             );
             let (rs_out, rs_rc) = compile_and_run("mktemp_folded_arm", &out);
             let (sh_out, sh_rc) = run_bash(src);
