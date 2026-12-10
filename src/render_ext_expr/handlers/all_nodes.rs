@@ -1446,7 +1446,7 @@ pub(crate) fn text_filter_rust(src: &str, ops: &str) -> String {
              std::io::ErrorKind::NotFound => \"No such file or directory\".to_string(), \
              std::io::ErrorKind::PermissionDenied => \"Permission denied\".to_string(), \
              std::io::ErrorKind::IsADirectory => \"Is a directory\".to_string(), \
-             _ => format!(\"{}\", __e) } };\n",
+             _ => __e.to_string() } };\n",
         );
     }
     for op in ops.split(';') {

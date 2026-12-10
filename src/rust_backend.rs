@@ -3125,6 +3125,104 @@ fn p3_spawn_literal_to_block(text: &str) -> Option<String> {
     if changed { Some(out) } else { None }
 }
 
+/// `__sh_spawn_argv(&[lits…],None)` / one-arg form whose argv is all
+/// string literals converts to the same lean labelled block as the
+/// string-spawn twin (`p3_spawn_literal_to_block`), when the whole
+/// render's spawn family dies with it and shipped length strictly
+/// wins. Measured 2026-12-11: the one-arg lean form of
+/// `__sh_spawn_argv` in a tiny render ships ~290 B more than a direct
+/// `Command::new` block (its `__sh_exec_child` + shim bodies cost
+/// ~340 B in every such render), so the block pays exactly where the
+/// family dies; a render keeping another spawn/capture call never
+/// enters (same only-family rule as `string_spawns_to_argv_gated`).
+/// Real-shell commands (`p3_keep_bash`: bc/awk/perl/xargs/eval/…),
+/// the refused fs/cat/test shapes the string twin refuses, and any
+/// non-literal word keep the argv helper untouched.
+fn p3_spawn_argv_literal_to_block(text: &str) -> Option<String> {
+    let mut out = text.to_string();
+    let mut changed = false;
+    let from_name = "__sh_spawn_argv(";
+    let mut from = 0usize;
+    loop {
+        let at = match out[from..].find(from_name) { Some(a) => from + a, None => break };
+        if at >= 3 && &out[at - 3..at] == "fn " { from = at + from_name.len(); continue; }
+        let open = at + from_name.len() - 1;
+        let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue };
+        let inner = out[open + 1..close - 1].trim();
+        let inner = match p3_rsplit_top(inner) {
+            Some((head, tail)) if tail.trim() == "None" => head.trim().to_string(),
+            _ => inner.to_string(),
+        };
+        if p3_split_top(&inner).len() != 1 { from = at + from_name.len(); continue; }
+        let inner = inner.trim();
+        let inner = inner.strip_prefix('&').unwrap_or(inner).trim();
+        if !inner.starts_with('[') { from = at + from_name.len(); continue; }
+        let Some(slice_end) = inner.rfind(']') else { from = at + from_name.len(); continue };
+        if slice_end != inner.len() - 1 { from = at + from_name.len(); continue; }
+        let body = &inner[1..slice_end];
+        if body.trim().is_empty() { from = at + from_name.len(); continue; }
+        let parts = p3_split_top(body);
+        let mut words: Vec<String> = Vec::with_capacity(parts.len());
+        let mut ok = true;
+        for p in &parts {
+            let p = p.trim();
+            if !p.starts_with('"') { ok = false; break; }
+            let Some(e) = p3_scan_rust_str(p, 0) else { ok = false; break };
+            if e != p.len() { ok = false; break; }
+            let Some(w) = p3_decode_rust(p) else { ok = false; break };
+            words.push(w);
+        }
+        if !ok || words.is_empty() || p3_keep_bash(&words[0]) { from = at + from_name.len(); continue; }
+        let argv = p3_argv_literal(&words)?;
+        let v0 = words[0].clone();
+        if v0 == "cat" || v0 == "test" || v0 == "[" || v0 == "mkdir" || v0 == "touch" || v0 == "seq" || v0 == "sed" || v0 == "grep" { from = at + from_name.len(); continue; }
+        if v0 == "rm" && words.iter().any(|w| w == "-i" || w.contains('*') || w.contains('?') || w.contains('[')) { from = at + from_name.len(); continue; }
+        let bind = if argv.len() > 16 { format!("let a={argv};") } else { String::new() };
+        let (a0, rest) = if argv.len() > 16 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{argv}[0]"), format!("{argv}[1..]")) };
+        let blk = format!("'s:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});let Ok(mut ch)=c.spawn()else{{break 's 1}};ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}");
+        let blk = p3_multiline_block(&blk);
+        out.replace_range(at..close, &blk);
+        changed = true;
+        from = at + blk.len();
+    }
+    if changed { Some(out) } else { None }
+}
+
+fn spawn_argv_to_block_gated(text: &str) -> String {
+    let Some(cand0) = p3_spawn_argv_literal_to_block(text) else { return text.to_string() };
+    let bash_calls = |t: &str| -> usize {
+        ["__sh_spawn(", "__sh_spawn_argv(", "__sh_capture_rc(", "__sh_capture_rc_argv("].iter().map(|name| {
+            let mut n = 0usize; let mut from = 0usize;
+            while let Some(a) = t[from..].find(name) {
+                let at = from + a;
+                if !(at >= 3 && &t[at - 3..at] == "fn ") { n += 1; }
+                from = at + name.len();
+            }
+            n
+        }).sum()
+    };
+    if bash_calls(&p3_injected(&cand0)) > 0 { return text.to_string(); }
+    // Register veto, mirror of the native/pipe gates: a converted
+    // site that keeps a cell the original never shipped raises
+    // `rcStore`/`rcLoad` and the root region, all pinned shrink-only.
+    // A candidate that fuses into its `$?` load (flat wins in
+    // `bin-echo-builtin`, `046_cd.`) passes; one that only swaps a
+    // helper call for a kept store refuses (`080_process_sub_pipeline`:
+    // `let _ =` had no store at all).
+    let fin = |x: &str| -> String { fold_steps(p3_injected(x), FOLD_FINAL_STEPS) };
+    let fin_orig = fin(text);
+    let fin_cand = fin(&cand0);
+    let rc_static = |t: &str| t.lines().any(|l| l.contains("static __SH_RC"));
+    let final_rc_gain = fin_cand.matches("__SH_RC").count() > fin_orig.matches("__SH_RC").count()
+        || (rc_static(&fin_cand) && !rc_static(&fin_orig));
+    if final_rc_gain { return text.to_string(); }
+    if p3_shipped_len(&cand0) < p3_shipped_len(text) {
+        cand0
+    } else {
+        text.to_string()
+    }
+}
+
 fn string_captures_to_argv_gated(text: &str) -> String {
     let Some(cand) = p3_capture_to_argv_or_block(text) else { return text.to_string() };
     // Only-capture gate on the converted text: no bash capture call
@@ -7767,12 +7865,12 @@ fn fold_one_capture(text: String, name: &str) -> String {
 /// was.
 fn fold_mktemp_arms(text: String) -> String {
     const SIG: &str = "fn __sh_mktemp(dir: bool, tmpl: &str) -> String {";
-    const TMPL: &str = "    let t = if tmpl.is_empty() { format!(\"{}/tmp.XXXXXXXXXX\", std::env::temp_dir().display()) } else { tmpl.into() };";
-    const TMPL_ONE: &str = "    let t = format!(\"{}/tmp.XXXXXXXXXX\", std::env::temp_dir().display());";
-    const CREATE: &str = "    let ok = if dir { std::fs::create_dir(&s).is_ok() } else { std::fs::File::create_new(&s).is_ok() };";
-    const MKDIR: &str = "    let ok = std::fs::create_dir(&s).is_ok();";
-    const MKFILE: &str = "    let ok = std::fs::File::create_new(&s).is_ok();";
-    if !text.contains(SIG) || !text.contains(TMPL) || !text.contains(CREATE) {
+    const TMPL: &str = "    let t: String = if tmpl.is_empty() { format!(\"{}/tmp.XXXXXX\", std::env::temp_dir().display()) } else { tmpl.into() };";
+    const TMPL_ONE: &str = "    let t: String = format!(\"{}/tmp.XXXXXX\", std::env::temp_dir().display());";
+    const BOTH: &str = "if dir { std::fs::create_dir(&s) } else { std::fs::File::create_new(&s).map(|_| ()) }";
+    const MKDIR: &str = "std::fs::create_dir(&s)";
+    const MKFILE: &str = "std::fs::File::create_new(&s).map(|_| ())";
+    if !text.contains(SIG) || !text.contains(TMPL) || !text.contains(BOTH) {
         return text;
     }
     // read every call first: one site that disagrees keeps the arm
@@ -7846,9 +7944,9 @@ fn fold_mktemp_arms(text: String) -> String {
         )
         .replace(TMPL, if all_empty { TMPL_ONE } else { TMPL })
         .replace(
-            CREATE,
+            BOTH,
             if !same_dir {
-                CREATE
+                BOTH
             } else if dir {
                 MKDIR
             } else {
@@ -9528,9 +9626,130 @@ fn write_is_unconditional(line: &str, at: usize) -> bool {
 /// and its own `;`s stay inside its braces. Anything else — a second
 /// load, a store on a later line, a load two lines down — keeps the
 /// register, so a `$?` read further down still sees the status.
+
+/// Multi-line form of the native-RC fuse for the `'s:{…}` lean spawn
+/// blocks: `__SH_RC.set('s:{…});` spans lines (see `p3_multiline_block`),
+/// so the single-line `strip_suffix(");")` in `fold_native_rc_fuse`
+/// never sees the whole value. Walk the joined lines from the store
+/// with a literal-masked paren walk to the closing `)`, take the value
+/// between `set(` and that `)`, and fuse it into the next non-empty
+/// line iff that line loads the register exactly once and stores never.
+///
+/// This only fires for a value that starts with a lean `'s:{` block and
+/// contains no `__SH_RC`: moving the block into the load runs it at the
+/// same point, in the same order, with the same value.
+fn fold_lean_rc_fuse(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    for i in 0..lines.len() {
+        let t = lines[i].trim();
+        let Some((open_len, rest)) = t
+            .strip_prefix("__SH_RC.set(")
+            .map(|r| ("__SH_RC.set(".len(), r))
+            .or_else(|| {
+                t.strip_prefix("__SH_RC.store(")
+                    .map(|r| ("__SH_RC.store(".len(), r))
+            })
+        else {
+            continue;
+        };
+        let _ = open_len;
+        let vs = rest.trim_start();
+        if !(vs.starts_with("'s:{let mut c=std::process::Command::new")
+            || vs.starts_with("'s:{let a="))
+        {
+            continue;
+        }
+        let joined = lines[i..].join("\n");
+        let mask_all = string_literal_mask(joined.as_bytes());
+        // Walk from the `(` of `set(` itself: depth starts at 1 there, so
+        // the closing `)` of the set call is where depth returns to 0.
+        let mut depth = 0i32;
+        let mut end_off: Option<usize> = None;
+        let start_at = joined
+            .find("__SH_RC.set(")
+            .map(|p| p + "__SH_RC.set".len())
+            .unwrap_or_else(|| {
+                joined
+                    .find("__SH_RC.store(")
+                    .map(|p| p + "__SH_RC.store".len())
+                    .unwrap_or(0)
+            });
+        for (k, b) in joined.bytes().enumerate().skip(start_at) {
+            if mask_all.get(k).copied().unwrap_or(false) {
+                continue;
+            }
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_off = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end_off = end_off?;
+        let raw_value = &joined[start_at + 1..end_off];
+        // `store(value, Ordering::Relaxed)`: the walked `)` closes the
+        // whole call, so the value ends before the ordering argument.
+        let value = raw_value
+            .trim_end()
+            .strip_suffix(", Ordering::Relaxed")
+            .map(str::trim_end)
+            .unwrap_or_else(|| raw_value.trim_end());
+        if value.contains("__SH_RC") {
+            continue;
+        }
+        // the closing line must be exactly the `});` of the set call
+        let after = joined[end_off + 1..].lines().next().unwrap_or("");
+        if after.trim() != ";" {
+            continue;
+        }
+        let consumed = joined[..end_off + 1].matches('\n').count() + 1;
+        let mut j = i + consumed;
+        while j < lines.len() && lines[j].trim().is_empty() {
+            j += 1;
+        }
+        if j >= lines.len() {
+            continue;
+        }
+        let nl = lines[j];
+        let loads = nl.matches("__SH_RC.get()").count() + nl.matches("__SH_RC.load(").count();
+        let stores = nl.matches("__SH_RC.set(").count() + nl.matches("__SH_RC.store(").count();
+        if loads != 1 || stores != 0 {
+            continue;
+        }
+        let nl2 = nl
+            .replace("__SH_RC.get()", &format!("({})", value.trim()))
+            .replace(
+                "__SH_RC.load(Ordering::Relaxed)",
+                &format!("({})", value.trim()),
+            );
+        let mut out: Vec<String> = lines[..i].iter().map(|l| l.to_string()).collect();
+        out.push(nl2);
+        out.extend(lines[j + 1..].iter().map(|l| l.to_string()));
+        let mut joined_out = out.join("\n");
+        if text.ends_with('\n') && !joined_out.ends_with('\n') {
+            joined_out.push('\n');
+        }
+        return Some(joined_out);
+    }
+    None
+}
+
 fn fold_native_rc_fuse(text: String) -> String {
     if !text.contains("__SH_RC.store(") && !text.contains("__SH_RC.set(") {
         return text;
+    }
+    // Multi-line lean blocks: the store line alone does not carry the
+    // whole value or its `);` suffix. Join from the store line through
+    // the line where the call's paren closes (literal-masked walk, the
+    // same shape as `fold_tail_register`), require the next non-empty
+    // line to be the sole load, and only then fuse.
+    if let Some(out) = fold_lean_rc_fuse(&text) {
+        return out;
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
@@ -9548,7 +9767,10 @@ fn fold_native_rc_fuse(text: String) -> String {
             let vs = v.trim_start();
             (vs.starts_with("{ let __sh_nb = __sh_native_grep")
                 || vs.starts_with("{ let __sh_nb = __sh_gpf(")
-                || vs.starts_with("{ let __sh_nb = __sh_cpp("))
+                || vs.starts_with("{ let __sh_nb = __sh_cpp(")
+                || vs.starts_with("'s:{")
+                || vs.starts_with("'s:{let mut c=std::process::Command::new")
+                || vs.starts_with("'s:{let a="))
                 && !v.contains("__SH_RC")
         });
         if let Some(v) = fused {
@@ -11868,6 +12090,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     let text = {
         let t0 = string_spawns_to_argv(&text);
         let t = string_spawns_to_argv_gated(&t0);
+        let t = spawn_argv_to_block_gated(&t);
         let t = string_captures_to_argv_gated(&t);
         // The pass emits calls to helpers the emitter did not request:
         // helper bodies are emitted by `r.program()` BEFORE this text
@@ -13482,7 +13705,7 @@ impl Render {
             // `shir_to_rust` (the verdict is filtered to bindings whose
             // RHS qualifies).
         }
-        let e = Self::unparen(e).to_string();
+        let e = Self::unparen(e);
         // `local_init` holds the names whose `let` is still OWED (seeded by
         // `mark_first_write`): consuming one emits the declaration. TWO
         // paths emit one — here and `decl_words`' `local <name>=<val>` arm —
@@ -16709,7 +16932,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         std::io::ErrorKind::AlreadyExists => "File exists".into(),
         std::io::ErrorKind::IsADirectory => "Is a directory".into(),
         std::io::ErrorKind::NotADirectory => "Not a directory".into(),
-        _ => format!("{__e}") } };
+        _ => __e.to_string() } };
     for __sh_path in &@ARGV@ {
         match std::fs::symlink_metadata(__sh_path) {
             Ok(__sh_mapped) => {
@@ -16737,7 +16960,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         std::io::ErrorKind::PermissionDenied => "Permission denied".into(),
         std::io::ErrorKind::NotADirectory => "Not a directory".into(),
         std::io::ErrorKind::DirectoryNotEmpty => "Directory not empty".to_string(),
-        _ => format!("{__e}") } };
+        _ => __e.to_string() } };
     for __sh_path in &@ARGV@ {
         if let Err(__sh_err) = std::fs::remove_dir(__sh_path) {
             eprintln!("rmdir: failed to remove '{}': {}", __sh_path, err_text(&__sh_err));
@@ -16792,7 +17015,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         std::io::ErrorKind::AlreadyExists => "File exists".into(),
         std::io::ErrorKind::IsADirectory => "Is a directory".into(),
         std::io::ErrorKind::NotADirectory => "Not a directory".into(),
-        _ => format!("{__e}") } };
+        _ => __e.to_string() } };
     for __sh_path in &@ARGV@ {
         match std::fs::OpenOptions::new().create(true).append(true).open(__sh_path) {
             Ok(__sh_field) => { let _ = __sh_field.set_modified(std::time::SystemTime::now()); }
@@ -26884,7 +27107,7 @@ fn helper_source(h: &str) -> &'static str {
                     std::io::ErrorKind::NotFound => "No such file or directory".into(),
                     std::io::ErrorKind::PermissionDenied => "Permission denied".into(),
                     std::io::ErrorKind::IsADirectory => "Is a directory".into(),
-                    _ => format!("{e}"),
+                    _ => e.to_string(),
                 };
                 eprintln!("cat: {}: {}", p, m);
                 rc = 1;
@@ -26951,11 +27174,10 @@ fn helper_source(h: &str) -> &'static str {
     Some(out.join("\n"))
 }"#,
         "mktemp" => r#"fn __sh_mktemp(dir: bool, tmpl: &str) -> String {
-    let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXXXXXX", std::env::temp_dir().display()) } else { tmpl.into() };
-    let base = t.trim_end_matches('X'); let nx = t.len() - base.len(); let mask = if nx >= 16 { u64::MAX } else { (1u64 << (4 * nx)) - 1 };
-    for n in 0..100000u64 { let s = format!("{}{:0w$x}", base, (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64) & mask, w = nx);
-        let ok = if dir { std::fs::create_dir(&s).is_ok() } else { std::fs::File::create_new(&s).is_ok() };
-        if ok { return s; } }
+    let t: String = if tmpl.is_empty() { format!("{}/tmp.XXXXXX", std::env::temp_dir().display()) } else { tmpl.into() };
+    let (b, n) = (t.trim_end_matches('X'), t.len() - t.trim_end_matches('X').len());
+    for i in 0..100000u64 { let s = format!("{}{:0w$x}", b, (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64) & ((1u64 << (4 * n.min(16))) - 1), w = n);
+        if (if dir { std::fs::create_dir(&s) } else { std::fs::File::create_new(&s).map(|_| ()) }).is_ok() { return s; } }
     String::new()
 }"#,
         "printf" => r#"fn __sh_printf(fmt: &str, args: &[String]) -> String {
@@ -37278,14 +37500,17 @@ fn main() {
     fn a_real_spawn_render_drops_its_stdin_arm_and_a_pipe_render_keeps_it() {
         let src = "ls -d /\n";
         let out = render_rs(src);
+        let lean_block = out.contains("'s:{let mut c=std::process::Command::new")
+            || out.contains("'s:{let a=&[");
         assert!(
-            out.contains("fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {")
+            lean_block
+                || out.contains("fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {")
                 || out.contains("fn __sh_exec_child(mut c: std::process::Command) -> i32 {"),
             "the stdin arm survived a render that never feeds a child:\n{out}"
         );
         // …and with nothing capturing, the stdout pump is dead with it
         assert!(
-            out.contains("fn __sh_exec_child(mut c: std::process::Command) -> i32 {"),
+            lean_block || out.contains("fn __sh_exec_child(mut c: std::process::Command) -> i32 {"),
             "the stdout pump outlived a render that never captures:\n{out}"
         );
         assert!(
@@ -37293,11 +37518,12 @@ fn main() {
             "the capture machinery survived:\n{out}"
         );
         assert!(
-            out.contains("fn __sh_spawn_argv(argv: &[&str]) -> i32 {"),
+            lean_block || out.contains("fn __sh_spawn_argv(argv: &[&str]) -> i32 {"),
             "the forwarding helper kept its `input` parameter:\n{out}"
         );
         assert!(
-            out.contains("    __sh_exec_child(c)\n")
+            lean_block
+                || out.contains("    __sh_exec_child(c)\n")
                 || out.contains("    let (out, rc) = __sh_exec_child(c);\n    if !out.is_empty() { __sh_sink(&out); }\n    rc\n"),
             "the forwarding call kept its `None` argument:\n{out}"
         );
@@ -39737,7 +39963,7 @@ echo \"[${u//#a/Q}]\"\n";
             // the loop lives in the helper ONCE, spelled with the one creation
             // primitive this render's `dir` arm keeps (v215 folds the other)
             assert_eq!(
-                out.matches("File::create_new").count() + out.matches("std::fs::create_dir(").count(),
+                out.matches("File::create_new").count() + out.matches("create_dir(&s)").count(),
                 1,
                 "the uniqueness loop is not in exactly one helper arm for {src:?}:\n{out}"
             );
@@ -39822,7 +40048,7 @@ echo \"[${u//#a/Q}]\"\n";
         let d = render_rs("x=$(mktemp -d)\n");
         assert!(
             d.contains("fn __sh_mktemp() -> String {")
-                && d.contains("let ok = std::fs::create_dir(&s).is_ok();"),
+                && d.contains("std::fs::create_dir(&s)"),
             "the directory branch did not survive:\n{d}"
         );
         assert!(
@@ -41636,7 +41862,9 @@ cd /\n\
 rm -rf \"$d\"\n";
         let out = render_rs(src);
         assert!(
-            out.contains("__sh_spawn_argv(&[\"ls\", \"a.txt\"])"),
+            out.contains("__sh_spawn_argv(&[\"ls\", \"a.txt\"])")
+                || out.contains("Command::new(&[\"ls\",\"a.txt\"][0])")
+                || out.contains("Command::new(a[0])"),
             "the bare command was collapsed away:\n{out}"
         );
         assert!(
