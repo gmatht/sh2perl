@@ -1937,6 +1937,13 @@ fn inline_simple_helpers(
     // be mistaken for one of these. No-op on any other shape.
     out = inline_mktemp_default(&out);
 
+    // A lone `__sh_wait_all();` statement inlines its drain loops as a
+    // braced block when the shipped length strictly shrinks
+    // (`inline_wait_all`). `inline_single_call_helpers` refuses it
+    // because the body binds `let`s; the block keeps them scoped.
+    // No-op on any other shape.
+    out = inline_wait_all(&out);
+
     // Simplify `if { let __sh_buf = EXPR;  __sh_buf }` → `if EXPR`
     // This wrapper is left behind by `rc_strip` after it removes the
     // `__SH_RC.store(...)` tail from conditionally-rendered expressions.
@@ -3625,7 +3632,14 @@ fn p3_shipped_tail(mut x: String) -> String {
     x
 }
 
-fn p3_shipped_len(t0: &str) -> usize {
+/// The full shipped-text pipeline behind `p3_shipped_len`: injection,
+/// comment stripping, the early folds, helper/static prunes, the late
+/// `p3_shipped_tail` folds, then `strip_str_lit_refs` and (when golf
+/// is on) `golf_rust`. Callers that need a shipped ROW (root bytes,
+/// register rows) rather than the length measure this text, so the
+/// vetoes see the def already pruned and the blanks already gone —
+/// the shipped root boundary moves only after both have run.
+fn p3_shipped_text(t0: &str) -> String {
     let mut x = p3_injected(t0);
     x = strip_helper_comments(x);
     x = fold_dead_string_alloc(x);
@@ -3648,7 +3662,11 @@ fn p3_shipped_len(t0: &str) -> usize {
     if crate::shir::golf_enabled() {
         x = golf_rust(&x);
     }
-    x.len()
+    x
+}
+
+fn p3_shipped_len(t0: &str) -> usize {
+    p3_shipped_text(t0).len()
 }
 
 fn p3_lean_wins(orig: &str, cand: &str) -> bool {
@@ -5390,6 +5408,142 @@ fn inline_mktemp_default(text: &str) -> String {
     // Shipped-tail long-line veto, census-exact (lines over 200 B): the
     // split block must not strand a line past it in the shipped text,
     // even when the pre-fold caller line was short.
+    let long_rows = |t: &str| -> (usize, usize) {
+        t.lines()
+            .filter(|l| l.len() > 200)
+            .fold((0usize, 0usize), |(_n, b), l| (_n + 1, b + l.len()))
+    };
+    let (n0, b0) = long_rows(&shipped0);
+    let (n1, b1) = long_rows(&shipped1);
+    if n1 > n0 || b1 > b0 {
+        return text.to_string();
+    }
+    if p3_shipped_len(&cand) < p3_shipped_len(text) { cand } else { text.to_string() }
+}
+
+/// Inline a lone `__sh_wait_all();` statement with the helper's own
+/// drain loops as a braced block.
+///
+/// The `wait` builtin emits the helper call plus a status store; the
+/// helper (`"wait_all"` registry body) drains `__SH_BG` (background
+/// children) and then `__SH_BGTHREADS` (background threads). Every
+/// corpus render calls it once, and the general single-call inline
+/// (`inline_single_call_helpers`) refuses it: the body binds `let`s,
+/// and a bare multi-statement body cannot stand where the call stood.
+/// A braced block is a statement anywhere the call was, so the
+/// substitution is exact: same lock order (`BG` drain before the
+/// thread joins), same value discarded (`let _ =` on both waits),
+/// same `take` semantics (a second drain in the same render would
+/// see the empty vecs either way — the block form cannot be called
+/// twice because admission requires the one def plus the one
+/// whole-line statement call). The block spells each drain as a
+/// `for` over `take(…)`, folding the body's `let hs`/`let ths`
+/// temporaries into the loop heads: the take still evaluates once,
+/// before its loop, so nothing observable changes.
+///
+/// Admission mirrors `inline_mktemp_default`: the def must be
+/// present, every `__sh_wait_all(` token must be the def or a call
+/// whose whole line (trimmed) is the statement, then the shipped-
+/// tail register veto and long-line veto (the block is a barrier
+/// line for `plan_stores`, and `p3_multiline_block`'s split must not
+/// strand a line past the census 200 B limit in the shipped text),
+/// then a strict `p3_shipped_len` shrink. The def dies in the later
+/// prune once its only call is gone.
+fn inline_wait_all(text: &str) -> String {
+    if !text.contains("fn __sh_wait_all() {") {
+        return text.to_string();
+    }
+    // Root-boundary guard, measured on the shipped tails below:
+    // killing the file's first helper can move an attribute line
+    // above `fn main` (e.g. `#[allow(non_upper_case_globals)]`) from
+    // the helper region into root, raising the scaffold gate's
+    // `root_bytes` even as the total falls. The veto after the
+    // register veto refuses any shipped-root growth; a positional
+    // pre-fold check cannot see it (pre-fold helper order differs
+    // from shipped), so no positional guard lives here.
+    // Every `__sh_wait_all(` token must be the one definition or a
+    // whole-line statement call; anything else (a call inside an
+    // expression, a second def, a call from another helper's body
+    // line) refuses the file.
+    let all = text.matches("__sh_wait_all(").count();
+    let stmt_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.trim() == "__sh_wait_all();")
+        .collect();
+    if all == 0 || stmt_lines.len() != all - 1 {
+        return text.to_string();
+    }
+    // The registry body's two drains, spelled without their `let`s:
+    // iterating `take(…)` directly evaluates the take once, in the
+    // same order (children waited before threads are joined), so the
+    // block is the body with its temporaries folded in. Hand-split
+    // into two short lines (each well under the census 200 B limit);
+    // the shipped-tail long-line veto below still guards the joined
+    // caller line.
+    let replacement = "{ for (_, mut h) in std::mem::take(&mut *__SH_BG.lock().unwrap()) { let _ = h.wait(); }\n    for th in std::mem::take(&mut *__SH_BGTHREADS.lock().unwrap()) { let _ = th.join(); } }";
+    let mut cand = String::with_capacity(text.len());
+    for l in text.lines() {
+        if l.trim() == "__sh_wait_all();" {
+            let indent_len = l.len() - l.trim_start().len();
+            cand.push_str(&l[..indent_len]);
+            cand.push_str(&replacement);
+        } else {
+            cand.push_str(l);
+        }
+        cand.push('\n');
+    }
+    if text.ends_with('\n') {
+        // lines() already consumed the final newline; nothing to fix
+    } else {
+        cand.pop();
+    }
+    // Register veto, census-exact and shipped-tail based, mirroring
+    // `inline_mktemp_default`: the block is a barrier line for
+    // `plan_stores`, so a preceding dead store can survive after it
+    // and raise `rcStore`/`rcSolo` while the bytes still fall.
+    let rc_rows = |t: &str| -> (usize, usize) {
+        let body = match t.find("\nfn main") { Some(i) => &t[i..], None => t };
+        let store = body.matches("__SH_RC.store(").count() + body.matches("__SH_RC.set(").count();
+        let solo = body
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                (l.starts_with("__SH_RC.store(") || l.starts_with("__SH_RC.load("))
+                    && l.ends_with(");")
+                    || ((l.starts_with("__SH_RC.set(") || l.starts_with("__SH_RC.get("))
+                        && l.ends_with(");"))
+            })
+            .count();
+        (store, solo)
+    };
+    // Measure on the FULL shipped text (`p3_shipped_text`), not just
+    // `p3_shipped_tail`: the root boundary moves only after the dead
+    // def is pruned AND golf has dropped the blank lines (`p3_shipped_len`'s
+    // pipeline). Measured on the tail alone, killing the file's first
+    // helper leaves the def standing in both texts, the roots read
+    // equal, and the shipped root still rises by the attribute line
+    // above `fn main` (~33 B) once the prune and golf run.
+    let shipped0 = p3_shipped_text(text);
+    let shipped1 = p3_shipped_text(&cand);
+    let (s0, o0) = rc_rows(&shipped0);
+    let (s1, o1) = rc_rows(&shipped1);
+    let (s1, o1) = rc_rows(&shipped1);
+    if s1 > s0 || o1 > o0 {
+        return text.to_string();
+    }
+    // Shipped-root veto, scaffold-exact: root bytes are the lines
+    // before the first `^fn ` line (each line + its newline). Any
+    // growth refuses the file, even when the total still shrinks.
+    let root_bytes = |t: &str| -> usize {
+        t.lines()
+            .take_while(|l| !l.starts_with("fn "))
+            .map(|l| l.len() + 1)
+            .sum()
+    };
+    if root_bytes(&shipped1) > root_bytes(&shipped0) {
+        return text.to_string();
+    }
+    // Shipped-tail long-line veto, census-exact (lines over 200 B).
     let long_rows = |t: &str| -> (usize, usize) {
         t.lines()
             .filter(|l| l.len() > 200)
