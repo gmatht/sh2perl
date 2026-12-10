@@ -3027,8 +3027,10 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // decide over the probe_select text.
     //
     // Measured landing (2026-12-10, class B): exactly 2 of 557
-    // baseline renders shrink under this gate (`064_08_...` -274 B,
-    // `heredoc-singlequote-span` -198 B; strict shipped-length win,
+    // baseline renders shrink under this gate (`064_08_...` -160 B,
+    // `heredoc-singlequote-span` -84 B, after the multi-line split
+    // that keeps every block line under the census's 200-byte limit;
+    // strict shipped-length win,
     // 0 renders grown). Every other format!-pipe/redirect site keeps
     // its spawn for one of these measured reasons: (a) the file keeps
     // another bash spawn, so the `__sh_spawn`/`__sh_exec_child`/
@@ -3409,19 +3411,19 @@ fn inline_format_pipes_redirects(text: &str) -> String {
                     }
                     None => return None,
                 };
-                let blk = p3_pipe_block(&stages, &input)?;
+                let blk = p3_multiline_block(&p3_pipe_block(&stages, &input)?);
                 return Some((at, blk, close));
             }
             if matches!(fmt.as_str(), "{} > {}" | "{} 2> {}" | "{} < {}") && args.len() == 2 {
                 let inp = tail.as_deref().map(|s| s.trim());
-                let blk = p3_redirect_spawn(&fmt, &args[0], &args[1], inp)?;
+                let blk = p3_multiline_block(&p3_redirect_spawn(&fmt, &args[0], &args[1], inp)?);
                 return Some((at, blk, close));
             }
             None
         } else {
             if matches!(fmt.as_str(), "{} < {}" | "{} 2>&{}" | "{} 2> {}") && args.len() == 2 {
                 if tail.is_some() { return None; }
-                let blk = p3_redirect_capture(&fmt, &args[0], &args[1])?;
+                let blk = p3_multiline_block(&p3_redirect_capture(&fmt, &args[0], &args[1])?);
                 return Some((at, blk, close));
             }
             None
@@ -3764,6 +3766,91 @@ fn p3_newline_stmts(x: &str) -> String {
         if i > 0 { s.push_str("\n    "); }
         s.push_str(ln.trim());
     }
+    s
+}
+
+/// Emit a lean block one statement per line. The old one-line form
+/// raised the census `longLine`/`longLineBytes` rows (body lines over
+/// 200 bytes) even where the render shrank overall. Splitting after
+/// every `;` outside string/char literals costs one newline plus
+/// indent per statement, so the shipped-length gate still decides;
+/// if any line would still pass the census threshold (a very long
+/// literal input), keep the original form rather than split badly.
+fn p3_multiline_block(blk: &str) -> String {
+    // Split a lean block at statement boundaries: after each `;`
+    // outside a string/char literal, and after an opening `{` that
+    // starts a nested statement (so a long `if let ... { if let ...`
+    // line still breaks under the census's 200-byte line limit).
+    // Also put a match arm's `{ c.stdout(...);` pattern on its own
+    // lines. Each break costs a newline plus indent; the shipped-
+    // length gate still decides whether the block may ship at all.
+    let bytes = blk.as_bytes();
+    let mut s = String::with_capacity(blk.len() + 96);
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let starts_stmt = |j: usize| -> bool {
+        let rest = &blk[j..];
+        rest.starts_with("let ") || rest.starts_with("if ") || rest.starts_with("match ") || rest.starts_with("c.") || rest.starts_with("h")
+    };
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if in_str {
+            s.push(c);
+            if esc { esc = false; } else if c == '\\' { esc = true; } else if c == '"' { in_str = false; }
+            i += 1;
+            continue;
+        }
+        if c == '"' { in_str = true; s.push(c); i += 1; continue; }
+        if c == '\'' {
+            // char literal passes whole; a label (`'__b:`) is not one
+            let mut j = i + 1;
+            let is_char = if j < bytes.len() && bytes[j] == b'\\' { j += 2; j < bytes.len() && bytes[j] == b'\'' }
+                else if j < bytes.len() && bytes[j] != b'\'' { j += 1; j < bytes.len() && bytes[j] == b'\'' }
+                else { false };
+            if is_char {
+                while i <= j { s.push(bytes[i] as char); i += 1; }
+                continue;
+            }
+            s.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ';' {
+            s.push(';');
+            i += 1;
+            while i < bytes.len() && bytes[i] == b' ' { i += 1; }
+            if i < bytes.len() { s.push('\n'); s.push_str("        "); }
+            continue;
+        }
+        if c == '{' {
+            s.push('{');
+            i += 1;
+            // break after `{ ` when a nested statement follows, so
+            // `if let Some(d) = .. { if let Some(..) ..` splits.
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+            if j > i && j < bytes.len() && starts_stmt(j) {
+                i = j;
+                s.push('\n');
+                s.push_str("        ");
+            }
+            continue;
+        }
+        if c == '}' {
+            let prev = s.chars().rev().find(|x| *x != ' ' && *x != '\n');
+            if matches!(prev, Some(x) if x != ';' && x != '{' && x != '}') {
+                s.push('\n');
+                s.push_str("        ");
+            }
+            s.push('}');
+            i += 1;
+            continue;
+        }
+        s.push(c);
+        i += 1;
+    }
+    if s.lines().any(|l| l.len() > 200) { return blk.to_string(); }
     s
 }
 
