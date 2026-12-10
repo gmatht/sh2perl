@@ -3873,6 +3873,45 @@ fn inline_format_pipes_redirects(text: &str) -> String {
         };
         let (fmt, args) = p3_format_join(&first)?;
         if fmt == "{} > {}" && args.len() == 2 {
+            // Condition position refuses: in `if NAME(...) == 0` the
+            // block's value goes through the register fold, and a `$?`
+            // read after the `if` then sees the condition's status
+            // instead of the taken branch's (measured: redirect-all
+            // printed exit 127 where bash prints 0; same refusal class
+            // as `check-qx-aa-exec`). Statement sites convert.
+            {
+                // Statement start = text since the last `;` before the
+                // call (the condition head may sit lines above, e.g.
+                // `if !{\n(CALL) == 0`).
+                let ss = out[..at].rfind(';').map(|i| i + 1).unwrap_or(0);
+                let pre = out[ss..at].trim_start();
+                let post = out[close.min(out.len())..].trim_start_matches(')');
+                let post = post.trim_start();
+                let compared = post.starts_with("== 0") || post.starts_with("!= 0");
+                // The pass sees the condition already register-wrapped
+                // (`__SH_RC.set(CALL, Ordering::Relaxed)` in an
+                // `if !{...}` head): the set is a statement spelling
+                // too (heredoc sites convert), so key on the head text
+                // before the wrapper, not the wrapper itself.
+                // Register-wrapped condition head: the wrapper sits
+                // right after `if !{` / `if {` / `while {` (only `!`,
+                // whitespace and the brace between). Statement sites
+                // (`{ let __sh_buf = {` heredoc captures, bare sets)
+                // do not match: their stem does not end in `if`/`while`.
+                let stem = pre.strip_suffix("__SH_RC.set(").or_else(|| pre.strip_suffix("__SH_RC.store(")).unwrap_or(pre);
+                let stem = stem.trim_end();
+                let wrapped_cond = stem.ends_with('{') && {
+                    let before = stem[..stem.len() - 1].trim_end_matches('!').trim_end();
+                    before == "if" || before == "while" || before.ends_with(" if") || before.ends_with(" while")
+                };
+                let cond_head = pre.starts_with("if ") || pre.starts_with("if!") || pre.starts_with("if{") || pre.starts_with("while ") || wrapped_cond;
+                if compared && cond_head {
+                    return None;
+                }
+                if wrapped_cond && post.starts_with(", Ordering::Relaxed)") {
+                    return None;
+                }
+            }
             let inp = tail.as_deref().map(|s| s.trim());
             let blk = p3_multiline_block(&p3_redirect_out_spawn(&args[0], &args[1], inp)?);
             return Some((at, blk, close));
@@ -4400,7 +4439,7 @@ fn p3_redirect_out_spawn(cmd: &str, tgt: &str, input: Option<&str>) -> Option<St
     let sin = if inp == "None" { "" } else { "c.stdin(std::process::Stdio::piped());" };
     let tail = if inp == "None" { "ch.wait().map_or(1,|s|s.code().unwrap_or(1))".to_string() } else { format!("if let Some(d)={inp}{{let _=std::io::Write::write_all(&mut ch.stdin.take().unwrap(),d);}}ch.wait().map_or(1,|s|s.code().unwrap_or(1))") };
     Some(format!(
-        "'__b:{{let mut c=std::process::Command::new({a}[0]);c.args(&{a}[1..]);match std::fs::File::create({t}){{Ok(f)=>{{c.stdout(std::process::Stdio::from(f));}},Err(_)=>{{c.stdout(std::process::Stdio::null());}}}}{sin}let Ok(mut ch)=c.spawn()else{{break '__b 127}};{tail}}}"
+        "'__b:{{let mut c=std::process::Command::new({a}[0]);c.args(&{a}[1..]);match std::fs::File::create({t}){{Ok(f)=>{{c.stdout(std::process::Stdio::from(f));}},Err(_)=>break '__b 1}}{sin}let Ok(mut ch)=c.spawn()else{{break '__b 127}};{tail}}}"
     ))
 }
 
@@ -4516,7 +4555,7 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
         Some(s) => {
             let s = s.trim();
             if s == "None" { Inp::None }
-            else if s.starts_with("Some(") && s.ends_with(')') { Inp::Some(s.trim_start_matches("Some(").trim_end_matches(')')) }
+            else if s.starts_with("Some(") && s.ends_with(')') { let e = s.trim_start_matches("Some(").trim_end_matches(')'); if e.is_empty() { return None; } Inp::Some(e) }
             else if !s.starts_with("Some") { Inp::Some(s) }
             else { return None; }
         }
@@ -4544,11 +4583,11 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
         }
     }
     // Static tail. `Some(&buf)` (every corpus pipe tail) pipes stage 0
-    // and writes `&buf` directly, with no `__pi` bind and no runtime
-    // check; a `None` tail leaves the setter unset, so stage 0 inherits
-    // our stdin (as the redirect templates do). A bare bytes expr takes
-    // the `__pi=Some(..)` bind (type-safe only for `&[u8]` exprs such
-    // as `body.as_bytes()`); anything else refuses above. When stage i
+    // and writes `&buf` directly, with no runtime check; a `None` tail
+    // leaves the setter unset, so stage 0 inherits our stdin (as the
+    // redirect templates do). A bare bytes expr writes directly too
+    // (type-safe only for `&[u8]` exprs such as `body.as_bytes()`).
+    // When stage i
     // fails to spawn, every earlier stage is killed and waited before
     // the 127 break. The last-stage read-back follows the input write
     // in caller order, as in `__sh_pipe_argv`: a thread reader would
@@ -4557,20 +4596,18 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
     // 2026-12-10 on both inline pipe renders). Fifth batch
     // (2026-12-10): inherit + cleanup, +101 B vs batch 4, zero grown
     // vs the pre-lean baseline.
-    let (pi_bind, pi_set, pi_write) = match &inp {
-        Inp::None => (String::new(), String::new(), String::new()),
-        Inp::Some(e) if e.starts_with('&') => (
-            String::new(),
-            "c0.stdin(S::piped());".to_string(),
-            format!("{{let _=std::io::Write::write_all(&mut h0.stdin.take().unwrap(),{e});}}"),
-        ),
+    // A `Some` input is always a concrete bytes expr here (`&__sh_pbufN`
+    // corpus-wide, a bare `&[u8]` expr otherwise): pipe stage 0 and write
+    // it directly. No runtime Option survives to this point (see the
+    // `inp` parse above), so no bind or is_some shell is emitted.
+    let (pi_set, pi_write) = match &inp {
+        Inp::None => (String::new(), String::new()),
         Inp::Some(e) => (
-            format!("let __pi=Some({e});"),
-            "if __pi.is_some(){c0.stdin(S::piped());}".to_string(),
-            "if let Some(d)=__pi{if let Some(mut si)=h0.stdin.take(){let _=std::io::Write::write_all(&mut si,d);}};".to_string(),
+            "c0.stdin(S::piped());".to_string(),
+            format!("let _=std::io::Write::write_all(&mut h0.stdin.take().unwrap(),{e});"),
         ),
     };
-    let mut spawns = pi_bind;
+    let mut spawns = String::new();
     for i in 0..n {
         let last = i + 1 == n;
         if i == 0 {
@@ -4589,15 +4626,14 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
                 spawns.push_str(&format!("match std::fs::File::create({t}){{Ok(f)=>{{c{i}.stdout(S::from(f));}},Err(_)=>{{break '__b 1;}}}}"));
             }
         }
-        let cleanup: String = if n == 2 && i == 1 && !use_sink && !capture {
-            // Stage-1 spawn failure, 2-stage inherit pipe: bash
-            // waits stage 0; wait it (not kill): killing could
-            // truncate bytes the last stage never reads, and the
-            // status is 127 either way (measured 2026-12-10).
-            "let _=h0.wait();".to_string()
-        } else {
-            (0..i).map(|k| format!("let _=h{k}.kill();let _=h{k}.wait();")).collect()
-        };
+        // Spawn failure at stage i: bash still waits every earlier
+        // stage, so wait (never kill — a killed stage loses its side
+        // effects; measured 2026-12-11 against bash on `sleep 3 |
+        // missing`). No stdin close is needed first: `spawn()` closes
+        // the parent's copy of the piped write end, so a reader stage
+        // (cat/wc/grep) already sees EOF and exits (measured; the
+        // input write after the spawns is the only writer).
+        let cleanup: String = (0..i).map(|k| format!("let _=h{k}.wait();")).collect();
         spawns.push_str(&format!("let Ok(mut h{i})=c{i}.spawn()else{{{cleanup}break '__b 127}};"));
         if !last {
             spawns.push_str(&format!("let p{}=h{i}.stdout.take().unwrap();", i + 1));
@@ -4616,15 +4652,14 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
     let tail = if capture {
         format!("{pi_write}let o=h{last}.wait_with_output().ok();{kill_rest}o.map(|o|o.stdout).unwrap_or_default()")
     } else if use_sink {
-        format!("{pi_write}let o=h{last}.wait_with_output().ok();{kill_rest}if let Some(v)=o.as_ref().map(|o|&o.stdout){{if !v.is_empty(){{__sh_sink(v);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))")
+        format!("{pi_write}let o=h{last}.wait_with_output().ok();{kill_rest}if let Some(o)=&o{{if !o.stdout.is_empty(){{__sh_sink(&o.stdout);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))")
     } else {
         format!("{pi_write}{kill_rest}h{last}.wait().map_or(1,|s|s.code().unwrap_or(1))")
     };
     let need_pipe = use_sink || capture;
-    let flush = if !use_sink && !capture && outs[last].is_none() { "let _=std::io::stdout().flush();" } else { "" };
-    let wimp = if flush.is_empty() { "" } else { "use std::io::Write;" };
+    let flush = if !use_sink && !capture && outs[last].is_none() { "let _=std::io::Write::flush(&mut std::io::stdout());" } else { "" };
     Some(format!(
-        "'__b:{{use std::process::Stdio as S;{wimp}{setup}{flush}{spawns} {tail} }}"
+        "'__b:{{use std::process::Stdio as S;{setup}{flush}{spawns}{tail}}}"
     ))
 }
 fn p3_redirect_err_spawn(cmd: &str, tgt: &str, input: Option<&str>, use_sink: bool) -> Option<String> {
@@ -4644,7 +4679,7 @@ fn p3_redirect_err_spawn(cmd: &str, tgt: &str, input: Option<&str>, use_sink: bo
     };
     let inp = inp_owned.as_str();
     let tail = if use_sink {
-        "let o=ch.wait_with_output().ok();if let Some(v)=o.as_ref().map(|o|&o.stdout){{if !v.is_empty(){{__sh_sink(v);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))"
+        "let o=ch.wait_with_output().ok();if let Some(o)=&o{{if !o.stdout.is_empty(){{__sh_sink(&o.stdout);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))"
     } else {
         "ch.wait().map_or(1,|s|s.code().unwrap_or(1))"
     };
@@ -4678,7 +4713,7 @@ fn p3_redirect_in_spawn(cmd: &str, tgt: &str, use_sink: bool) -> Option<String> 
     let a = p3_stage_argv(&words)?;
     let t = p3_target_expr(tgt)?;
     let tail = if use_sink {
-        "let o=ch.wait_with_output().ok();if let Some(v)=o.as_ref().map(|o|&o.stdout){{if !v.is_empty(){{__sh_sink(v);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))"
+        "let o=ch.wait_with_output().ok();if let Some(o)=&o{{if !o.stdout.is_empty(){{__sh_sink(&o.stdout);}}}}o.map_or(1,|o|o.status.code().unwrap_or(1))"
     } else {
         "ch.wait().map_or(1,|s|s.code().unwrap_or(1))"
     };
