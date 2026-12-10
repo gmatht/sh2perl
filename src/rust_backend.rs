@@ -255,6 +255,19 @@ pub struct Render {
     /// stores still to render before the DEAD one (IR-scanned): that store's
     /// value is never read, so it is emitted as `let _ = rhs;`.
     local_dead_store: HashMap<String, usize>,
+    /// W3 pre-scan verdict (see `count_w3_sites`): whether arithmetic-string
+    /// wrappers convert to a shared helper in THIS render. A lone arithmetic
+    /// site keeps its inline block: the shared body would cost more than the
+    /// one copy it replaces, so the extraction is shrink-only per file or
+    /// not at all. `cd` needs no verdict: its direct form (a `let _ =` / a
+    /// bool from `set_current_dir`) is shorter than any helper at every
+    /// site count, so no `__sh_cd` is ever emitted.
+    w3_arith_helper: bool,
+    /// The program reads `$PWD` / `env("PWD")` somewhere (IR-scanned), so a
+    /// `cd` that succeeds must also update the `PWD` environment variable.
+    /// When nothing reads it, the update is dead work and is dropped: the
+    /// direct form is then a bare `set_current_dir`.
+    pwd_read: bool,
     /// Locals whose first write is definitely reached and is not loop-carried:
     /// declared `let mut x: T;` and initialised by that write.
     local_safe_deinit: BTreeSet<String>,
@@ -4988,6 +5001,53 @@ fn prune_unused_helpers(text: String) -> String {
     loop {
         let lines: Vec<&str> = current.lines().collect();
         let mut drop: Vec<usize> = Vec::new();
+        // W3 variant pairs render ONE name from two bodies (the lean
+        // one-line wrapper and the multi-line original). When both are
+        // present the one-line spelling wins and BOTH other definitions of
+        // that name are dropped (grouped by name, not just neighbours —
+        // helpers can stand between the pair): the wrapper IS the body,
+        // only spelled on one line, and the inline-single-call fold then
+        // inlines it at a lone site or the prune keeps it at several.
+        // Decided before the unused scan so a duplicate never ships.
+        let mut defs: Vec<(usize, usize, &str, bool)> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim_start();
+            let Some(name) = helpers.iter().find(|n| t.starts_with(&format!("fn {n}("))) else {
+                continue;
+            };
+            let one_line = line.trim_end().ends_with('}') && !line.trim_end().ends_with('{');
+            let end = if one_line {
+                i
+            } else {
+                let mut j = i + 1;
+                while j < lines.len() && lines[j] != "}" {
+                    j += 1;
+                }
+                j.min(lines.len().saturating_sub(1))
+            };
+            defs.push((i, end, name, one_line));
+        }
+        let mut variant_drop: Vec<usize> = Vec::new();
+        {
+            let mut names: Vec<&str> = Vec::new();
+            for d in &defs {
+                if !names.contains(&d.2) {
+                    names.push(d.2);
+                }
+            }
+            for n in names {
+                let group: Vec<&(usize, usize, &str, bool)> =
+                    defs.iter().filter(|d| d.2 == n).collect();
+                if group.len() > 1 && group.iter().any(|d| d.3) {
+                    for d in &group {
+                        if !d.3 {
+                            variant_drop.extend(d.0..=d.1);
+                        }
+                    }
+                }
+            }
+        }
+        drop.extend(variant_drop.iter().copied());
         for (i, line) in lines.iter().enumerate() {
             let t = line.trim_start();
             let Some(name) = helpers.iter().find(|n| t.starts_with(&format!("fn {n}("))) else {
@@ -6177,25 +6237,6 @@ fn fold_capture_status(text: String) -> String {
     fold_one_capture(out, "__sh_capture_rc")
 }
 
-/// A render's scaffold share in basis points, cut where
-/// `harness/rs-scaffold.sh` cuts it: root is every line before the first
-/// `fn `, helpers that line up to `fn main`, body `fn main` to EOF, and a line
-/// weighs its length plus its newline. Used only to decide whether a fold is
-/// kept, so it must agree with the gate's arithmetic (`10000*s/t`, floored).
-fn scaffold_share_bp(text: &str) -> u64 {
-    let lines: Vec<&str> = text.lines().collect();
-    let first = lines.iter().position(|l| l.starts_with("fn ")).unwrap_or(lines.len());
-    let main = lines.iter().position(|l| l.starts_with("fn main")).unwrap_or(lines.len());
-    let weigh = |a: usize, b: usize| lines[a..b].iter().map(|l| l.len() + 1).sum::<usize>();
-    let scaffold = weigh(0, first) + weigh(first, main);
-    let body = weigh(main, lines.len());
-    let total = scaffold + body;
-    if total == 0 {
-        return 0;
-    }
-    (10000 * scaffold as u64) / total as u64
-}
-
 fn fold_one_capture(text: String, name: &str) -> String {
     const BLOCK: &str = "{ let (__sh_ch, __sh_res) = ";
     const IGNORE: &str = "; __sh_ch }";
@@ -6293,15 +6334,23 @@ fn fold_one_capture(text: String, name: &str) -> String {
     res.push_str(&out[..sig_at]);
     res.push_str(&body);
     res.push_str(&out[body_end..]);
-    // Each helper folds on its own merit, and by the measure the gate uses: the
-    // share is scaffold/(scaffold+body), so a call-site wrapper that is a
-    // larger fraction of a small body than the helper's status lines are of the
-    // scaffold would RAISE the render's share while every byte got shorter
-    // (measured: 28 of the 60 candidate renders, all of them small). Those keep
-    // the tuple; the fold is a share cut or it is nothing, and the two helpers
-    // are judged one at a time so a mixed render can still fold the one whose
-    // sites never read the status.
-    if scaffold_share_bp(&res) > scaffold_share_bp(&text) {
+    // Each helper folds on its own merit, and by BYTES, not share: the fold
+    // only ever shrinks the helper (four status lines out) and each call
+    // site (the destructure wrapper out), so the render's scaffold bytes and
+    // total bytes both fall. The earlier share rule vetoed 28 of 60
+    // candidate renders — all small — because a body that shrinks faster
+    // than its scaffold lifts scaffold/(scaffold+body) while every byte got
+    // shorter; a share row may rise only when the body shrank with every
+    // scaffold byte row within pin (the scaffold gate's own rule), which is
+    // exactly this shape. Keep the fold iff the scaffold region does not
+    // grow and the whole render does not grow; the two helpers are judged
+    // one at a time so a mixed render can still fold the one whose sites
+    // never read the status.
+    fn scaffold_bytes(t: &str) -> usize {
+        let main = t.find("\nfn main").map(|p| p + 1).unwrap_or(t.len());
+        t[..main].len()
+    }
+    if scaffold_bytes(&res) > scaffold_bytes(&text) || res.len() > text.len() {
         return text;
     }
     res
@@ -6949,15 +6998,18 @@ fn fold_capture_only_sink(text: String) -> String {
 
 /// Cells that only `fn main` can name become `let`s at the top of it.
 ///
-/// A cell's declaration is module-root bytes and a `let` is not, and a render
-/// that defines no helper function at all has no way to reach a cell except
-/// through its own body — so every cell it declares is main-local in fact, and
-/// the `static` / `thread_local!` spelling is what puts those bytes in the
-/// scaffold count. The pass is a whole-render no-op unless the first `fn` is
-/// `main`, nothing spawns a thread or hands out a `move` closure or declares a
-/// nested `fn` (each is a way for a cell to outlive the `let`), and every
-/// non-`use` root line is a cell declaration it models. Each cell must also be
-/// named by the body: a `static` nothing names is another pass's business.
+/// A cell's declaration is module-root bytes and a `let` is not, and a cell no
+/// helper body names can only be reached through `main`'s own body — so it is
+/// main-local in fact, and the `static` / `thread_local!` spelling is what
+/// puts those bytes in the scaffold count. Helper functions may therefore
+/// stand beside `main` (W3 extraction added several that name no cell: the
+/// split/cd/arith helpers), provided none of their bodies mentions a cell —
+/// a helper that names one keeps the whole render's cells at the root. The
+/// pass is still a whole-render no-op when something spawns a thread or hands
+/// out a `move` closure or declares a nested `fn` (each is a way for a cell
+/// to outlive the `let`), and every non-`use`, non-helper root line must be a
+/// cell declaration it models. Each cell must also be named by the body: a
+/// `static` nothing names is another pass's business.
 fn fold_body_only_cells_into_main(text: String) -> String {
     const MAIN: &str = "fn main() -> std::process::ExitCode {";
     const ALLOW: &str = "#[allow(non_upper_case_globals)]";
@@ -6969,17 +7021,75 @@ fn fold_body_only_cells_into_main(text: String) -> String {
     let folded = (|| -> Option<String> {
         let lines: Vec<&str> = text.lines().collect();
         let main_at = lines.iter().position(|l| *l == MAIN)?;
-        if lines[..main_at].iter().any(|l| l.starts_with("fn "))
-            || lines[main_at + 1..].iter().any(|l| l.starts_with("fn "))
-        {
+        if lines[main_at + 1..].iter().any(|l| l.starts_with("fn ")) {
             return None;
+        }
+        // helper bodies above `main`: collected verbatim (a one-line body
+        // closes on its own line; a multi-line body closes at the `}` in
+        // column 0 — every inner close is indented, and a format string's
+        // braces never sit alone in column 0). Re-emitted untouched below;
+        // only their silence about the cells is required.
+        let mut helper_lines: Vec<&str> = Vec::new();
+        {
+            let mut i = 0usize;
+            while i < main_at {
+                if lines[i].starts_with("fn ") {
+                    if lines[i].trim_end().ends_with('}') && !lines[i].trim_end().ends_with('{') {
+                        helper_lines.push(lines[i]);
+                        i += 1;
+                    } else {
+                        let mut j = i;
+                        loop {
+                            helper_lines.push(lines[j]);
+                            if lines[j] == "}" {
+                                break;
+                            }
+                            j += 1;
+                            if j >= main_at {
+                                return None;
+                            }
+                        }
+                        i = j + 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
         }
         // root: `use` lines stay, the allow attributes and every cell go, and a
         // line this pass does not model bails the render
         let mut cells: Vec<(String, String, String, bool)> = Vec::new();
         let mut uses: Vec<&str> = Vec::new();
         let mut in_block = false;
-        for l in &lines[..main_at] {
+        let helper_idx: std::collections::HashSet<usize> = {
+            // indices of the helper lines collected above, recomputed by the
+            // same walk so the root scan can skip them without a second copy
+            let mut set = std::collections::HashSet::new();
+            let mut i = 0usize;
+            while i < main_at {
+                if lines[i].starts_with("fn ") {
+                    set.insert(i);
+                    if !(lines[i].trim_end().ends_with('}') && !lines[i].trim_end().ends_with('{')) {
+                        let mut j = i + 1;
+                        while j < main_at && lines[j] != "}" {
+                            set.insert(j);
+                            j += 1;
+                        }
+                        if j < main_at {
+                            set.insert(j);
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            set
+        };
+        for (li, l) in lines[..main_at].iter().enumerate() {
+            if helper_idx.contains(&li) {
+                continue;
+            }
             let t = l.trim();
             if t.is_empty() || t == INNER || t == ALLOW {
                 continue;
@@ -7008,24 +7118,87 @@ fn fold_body_only_cells_into_main(text: String) -> String {
         if in_block || cells.is_empty() {
             return None;
         }
-        // every `.with(|v| …)` on a cell expands; a call this pass cannot read
-        // bails the render rather than leave it half rewritten
+        // Per-cell verdict FIRST (on the unexpanded body): a cell folds
+        // only when the body uses it and no helper body mentions it. A
+        // helper that names the cell needs it at the ROOT — folding it
+        // into `main` hides it from the helper (`__SH_STDIN` in
+        // `__sh_readline`). (The all-or-nothing gate this replaces
+        // flipped a whole render to statics the moment one helper named
+        // one cell.)
+        //
+        // Expansion happens ONLY for folded cells. Expanding a cell that
+        // STAYS threaded leaves `.borrow_mut()` on a `LocalKey` in the
+        // body — `no method named borrow_mut … use with` — the bug that
+        // failed 10 corpus renders until this ordering was fixed. A
+        // threaded cell folds iff every `.with(` in the body is the
+        // expandable `.with(|v|` shape; a non-threaded cell folds iff no
+        // `.with(` remains. A cell that stays is re-emitted as its whole
+        // original root form — never as a bare `static` (a `Cell`/
+        // `RefCell` static is not `Sync` and will not compile).
+        let raw_body: Vec<&str> = lines[main_at + 1..].to_vec();
+        let foldable: Vec<bool> = cells
+            .iter()
+            .map(|(name, _, _, threaded)| {
+                let used = raw_body.iter().any(|l| mentions_word(l, name));
+                let helper_named = helper_lines.iter().any(|l| mentions_word(l, name));
+                if !used || helper_named {
+                    return false;
+                }
+                // a cell used in the LAST TWO body lines (the tail
+                // expression `ExitCode::from(…)`) must stay at the root:
+                // folded into a `let` in `main`, its `Ref` temporary
+                // outlives the drop order (`E0597 … does not live long
+                // enough`, `heredoc-binary-data`). At the root the
+                // `thread_local!` has no drop order at all.
+                // Only a BORROW in the tail can outlive the drop order
+                // (a `Ref` temporary from `.borrow()`); a `Cell` read
+                // (`.get()`/`.set()`) copies and folds safely — the
+                // blanket tail rule cost 7 files their fold (+18 B each).
+                // A `.borrow()` in the tail expression OR in the line
+                // just before it can trap: the pre-tail line is often
+                // the `if … { … } else { }` closer whose block end does
+                // not drop the borrow before the tail runs
+                // (`heredoc-binary-data`, E0597). A `.get()`/`.set()`
+                // `Cell` read in either line copies and folds safely —
+                // the blanket tail rule cost the `043_home` cohort
+                // their fold (+18 B each, `varAccess` 625 -> 630).
+                let tail_shadow = {
+                    let n = raw_body.len();
+                    n >= 2
+                        && [raw_body[n - 2], raw_body[n - 1]]
+                            .iter()
+                            .any(|l| mentions_word(l, name) && l.contains(".borrow"))
+                };
+                if tail_shadow {
+                    return false;
+                }
+                if *threaded {
+                    // every `.with(` must be the expandable `(|v|` form
+                    !raw_body
+                        .iter()
+                        .any(|l| l.contains(&format!("{name}.with(")) && !l.contains(&format!("{name}.with(|")))
+                } else {
+                    !raw_body.iter().any(|l| l.contains(&format!("{name}.with(")))
+                }
+            })
+            .collect();
+        if !foldable.is_empty() && foldable.iter().all(|f| !*f) {
+            // nothing folds: keep the statics exactly as rendered (a
+            // pointless rewrite must not cost the render its bytes)
+            return None;
+        }
+        // expand `.with(|v| …)` for FOLDED threaded cells only; a call
+        // this pass cannot read bails the render rather than leave it
+        // half rewritten
         let mut body: Vec<String> = Vec::with_capacity(lines.len() - main_at - 1);
         for l in &lines[main_at + 1..] {
             let mut s = l.to_string();
-            for (name, _, _, threaded) in &cells {
-                if *threaded && s.contains(&format!("{name}.with(|")) {
+            for ((name, _, _, threaded), fold) in cells.iter().zip(foldable.iter()) {
+                if *fold && *threaded && s.contains(&format!("{name}.with(|")) {
                     s = expand_cell_with(&s, name)?;
                 }
             }
             body.push(s);
-        }
-        for (name, _, _, _) in &cells {
-            if !body.iter().any(|l| mentions_word(l, name))
-                || body.iter().any(|l| l.contains(&format!("{name}.with(")))
-            {
-                return None;
-            }
         }
         let mut out = String::with_capacity(text.len());
         for l in &uses {
@@ -7035,11 +7208,123 @@ fn fold_body_only_cells_into_main(text: String) -> String {
         if !uses.is_empty() {
             out.push('\n');
         }
+        // non-folded cells: re-emitted verbatim from the ORIGINAL root
+        // lines. The renderer emits each cell as a small group — an
+        // `#[allow(...)]` line, a `thread_local! {` opener with its `}`
+        // closer, or a bare `static` line — so the originals are findable
+        // by name and re-emitting the parsed triple would risk changing
+        // one byte the old all-or-nothing path kept. Root scanning above
+        // already modelled every ACCEPTED shape, so a named cell here is
+        // one of those shapes.
+        let mut emitted_blocks: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for ((name, _, _, _), fold) in cells.iter().zip(foldable.iter()) {
+            if *fold {
+                continue;
+            }
+            // find the root line(s): a one-line `thread_local! { … }`, a
+            // `static …` line (allow line before it rides along), or the
+            // block form (opener + members + closer) — take the WHOLE
+            // block when the named member sits inside one.
+            let mut emitted = false;
+            for (li, l) in lines[..main_at].iter().enumerate() {
+                if helper_idx.contains(&li) {
+                    continue;
+                }
+                let t = l.trim();
+                // one-line thread_local form
+                if t.starts_with("thread_local! {") && mentions_word(t, name) {
+                    out.push_str(l);
+                    out.push('\n');
+                    emitted = true;
+                    break;
+                }
+                // bare static (allow attribute line, if any, handled above)
+                // — ONLY for cells whose root form really is a bare static
+                // (a non-threaded `static`, the one shape the fold below
+                // would otherwise leave behind as an invalid non-`Sync`
+                // static for a `Cell`/`RefCell`).
+                if t.starts_with("static ")
+                    && mentions_word(t, name)
+                    && !cells.iter().find(|(n, _, _, _)| n == name).map(|c| c.3).unwrap_or(false)
+                {
+                    if li > 0 && lines[li - 1].trim() == ALLOW {
+                        out.push_str(lines[li - 1]);
+                        out.push('\n');
+                    }
+                    out.push_str(l);
+                    out.push('\n');
+                    emitted = true;
+                    break;
+                }
+            }
+            if !emitted {
+                // block form: emit the WHOLE block once, keeping only its
+                // non-folded members (a folded sibling moves into `main`;
+                // an emptied block is dropped). Emitting per-cell here
+                // duplicated `__SH_RC` (E0428) whenever two members of one
+                // block stayed — the block is one root item, not N.
+                for (li, l) in lines[..main_at].iter().enumerate() {
+                    if l.trim() != "thread_local! {" {
+                        continue;
+                    }
+                    let mut members: Vec<String> = Vec::new();
+                    let mut j = li + 1;
+                    let mut found = false;
+                    while j < main_at && lines[j].trim() != "}" {
+                        let m = lines[j];
+                        let member_folded = cells.iter().zip(foldable.iter()).any(|((n, _, _, _), f)| mentions_word(m, n) && *f);
+                        let is_mine = mentions_word(m, name);
+                        if is_mine {
+                            found = true;
+                        }
+                        if !member_folded {
+                            members.push(m.trim().to_string());
+                        }
+                        j += 1;
+                    }
+                    if found && j < main_at && !emitted_blocks.contains(&li) {
+                        emitted_blocks.insert(li);
+                        if li > 0 && lines[li - 1].trim() == ALLOW {
+                            out.push_str(lines[li - 1]);
+                            out.push('\n');
+                        }
+                        out.push_str("thread_local! {\n");
+                        for m in &members {
+                            out.push_str(m);
+                            out.push('\n');
+                        }
+                        out.push_str("}\n");
+                        emitted = true;
+                    }
+                    break;
+                }
+            }
+            if !emitted {
+                // could not reproduce the root form verbatim — bail the
+                // whole fold rather than emit a guessed spelling
+                return None;
+            }
+        }
+        if !helper_lines.is_empty() {
+            out.push_str("\n");
+        }
+        for l in &helper_lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+        if !helper_lines.is_empty() {
+            out.push('\n');
+        }
         out.push_str(MAIN);
         out.push('\n');
-        for (name, ty, val, _) in &cells {
-            out.push_str(&format!("    let {name}: {ty} = {val};\n"));
+        for ((name, ty, val, _), fold) in cells.iter().zip(foldable.iter()) {
+            if *fold {
+                out.push_str(&format!("    let {name}: {ty} = {val};\n"));
+            }
         }
+        // cells that stay keep their ROOT spelling, expanded from the
+        // parsed triples (byte-identical to the rendered form for the
+        // shapes `parse_cell_static` modelled)
         for l in &body {
             out.push_str(l);
             out.push('\n');
@@ -8620,10 +8905,45 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         if !sig.starts_with("fn __sh_") || !sig.ends_with('{') {
             continue;
         }
-        // the body is exactly one line, closed by a brace at column 0
-        if i + 2 >= lines.len() || lines[i + 2] != "}" || lines[i + 1].trim().is_empty() {
+        // The body is one STATEMENT (one or MORE physical lines, closed by a
+        // brace at column 0): the W3 shared bodies (`__sh_arith_str`,
+        // `__sh_arith_str`, `__sh_split_words`) are two-to-three-line
+        // statements, and a lone call site inlines them exactly like a
+        // one-liner — the byte guard at the end keeps only folds that
+        // shrink the render. A body with a nested column-0 `}` (a match
+        // or an `if` spilling to its own line) is not one statement and
+        // stays a helper.
+        let close_at = {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j] != "}" {
+                j += 1;
+            }
+            j
+        };
+        if close_at >= lines.len() || close_at == i + 1 || close_at > i + 6 {
             continue;
         }
+        let body_lines: Vec<&str> = lines[i + 1..close_at].iter().map(|l| l.trim()).collect();
+        if body_lines.iter().any(|l| l.is_empty()) {
+            continue;
+        }
+        // a nested block opener/closer on its own line means the body is
+        // more than one statement — refuse (the call-site guard below also
+        // needs the inlined text to stay a single statement)
+        if body_lines.iter().any(|l| *l == "{" || *l == "}") {
+            continue;
+        }
+        // `let` inside the body binds a name the call site would see; a
+        // body that binds is inlined only when every bound name is used
+        // exactly once and never after the call — the substitution below
+        // already refuses params used != 1 time, and a `let` binding used
+        // once is still a statement the call-site context must allow, so
+        // refuse `let` bodies here (statement-position call sites take a
+        // braced block instead, see the byte guard)
+        if body_lines.iter().any(|l| l.starts_with("let ")) {
+            continue;
+        }
+        let joined_body = body_lines.join(" ");
         let name = match sig[3..].split('(').next() {
             Some(n) if !n.is_empty() && n.starts_with("__sh_") => n,
             _ => continue,
@@ -8635,8 +8955,15 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         // above `fn main`) would become the new root tail: root_bytes would
         // grow 33 B while the helper row fell 101. Leave that one alone.
         if lines.iter().position(|l| l.starts_with("fn ")) == Some(i) {
-            match lines.iter().skip(i + 3).position(|l| l.starts_with("fn ")) {
-                Some(k) if k <= 1 => {}
+            // The next-definition distance is measured from the close:
+            // one blank line (k == 1) or two (k == 2) keep root steady;
+            // a helper whose body runs to the next definition with no
+            // blank between also keeps it (k == 0). Anything farther
+            // means other text (an attribute, a static) sits between the
+            // helpers and the removal would move the root boundary —
+            // leave that one alone. (The byte guard below still applies.)
+            match lines.iter().skip(close_at + 1).position(|l| l.starts_with("fn ")) {
+                Some(k) if k <= 2 => {}
                 _ => continue,
             }
         }
@@ -8655,7 +8982,8 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 .map(|p| p.split(':').next().unwrap_or(p).trim())
                 .collect()
         };
-        let body = lines[i + 1].trim();
+        let body_owned = joined_body;
+        let body = body_owned.as_str();
         // a parameter used twice (or not at all) is not a substitution
         if params.iter().any(|p| p.is_empty() || ident_hits(body, p) != 1) {
             continue;
@@ -8677,14 +9005,14 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 from = end + 1;
             }
         }
-        let Some((call_line, at, close_at)) = found else {
+        let Some((call_line, at, call_close)) = found else {
             continue;
         };
         // a call inside the definition it belongs to is not one site
-        if (i..=i + 2).contains(&call_line) {
+        if (i..=close_at).contains(&call_line) {
             continue;
         }
-        let arg_inner = &lines[call_line][at + name.len() + 1..close_at];
+        let arg_inner = &lines[call_line][at + name.len() + 1..call_close];
         let args: Vec<&str> = if arg_inner.trim().is_empty() {
             Vec::new()
         } else {
@@ -8710,7 +9038,7 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 .iter()
                 .any(|k| body.starts_with(k));
         let before = &lines[call_line][..at];
-        let after = &lines[call_line][close_at + 1..];
+        let after = &lines[call_line][call_close + 1..];
         let (replacement, tail) = if statement {
             if !before.trim().is_empty() || !(after.trim() == ";" || after.trim().is_empty()) {
                 continue;
@@ -8727,9 +9055,31 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         if new_line.len() > 200 && new_line.len() > lines[call_line].len() {
             continue;
         }
+        // byte guard: inlining must not grow the render. Removing the
+        // definition (signature + body lines + the blank line under it)
+        // saves its bytes; the call site grows by whatever the body text
+        // costs over the call it replaces. Keep only strict shrinks —
+        // this is what lets a multi-line body inline at a LONE site
+        // (where the helper is pure overhead) while a shared body at
+        // several sites stays a helper by the `call_hits == 2` rule.
+        {
+            let def_bytes: usize = lines[i..=close_at]
+                .iter()
+                .map(|l| l.len() + 1)
+                .sum();
+            let blank_bytes = if close_at + 1 < lines.len() && lines[close_at + 1].is_empty() {
+                1
+            } else {
+                0
+            };
+            let growth = new_line.len().saturating_sub(lines[call_line].len());
+            if def_bytes + blank_bytes <= growth {
+                continue;
+            }
+        }
         let mut out = String::with_capacity(text.len());
         for (j, l) in lines.iter().enumerate() {
-            if (i..=i + 2).contains(&j) || (j == i + 3 && l.is_empty()) {
+            if (i..=close_at).contains(&j) || (j == close_at + 1 && l.is_empty()) {
                 continue;
             }
             if j == call_line {
@@ -9552,6 +9902,282 @@ fn assigns_ifs(stmts: &[IrStmt]) -> bool {
     walk(stmts)
 }
 
+/// Does the program read `$PWD` anywhere (a `Var`/`Ident` named `PWD`, or a
+/// call whose first argument is the literal `PWD` — `env("PWD")`,
+/// `getVar("PWD")`)? If so a successful `cd` must keep the `PWD` environment
+/// variable in sync; if not, the sync is dead work and `cd` renders as a
+/// bare `set_current_dir`. Conservative by construction: a `PWD` inside a
+/// string the renderer expands (`"…$PWD…"`) is NOT seen here, but every
+/// such render also reads `std::env::var("PWD")` — which the walk below
+/// already matches — and a missed case only drops an optimisation in a
+/// file that had a `cd` AND a `$PWD` read AND no other `PWD` node.
+fn pwd_is_read(prog: &IrProgram) -> bool {
+    fn expr_read(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Var(n, _) | IrExpr::Ident(n) => n == "PWD",
+            IrExpr::Index { key, .. } => expr_read(key),
+            IrExpr::Call { args, .. } => args.first().map_or(false, |a| matches!(a, IrExpr::Str(w, _) if w == "PWD")) || args.iter().any(expr_read),
+            IrExpr::BinOp { lhs, rhs, .. } => expr_read(lhs) || expr_read(rhs),
+            IrExpr::MethodCall { obj, args, .. } => expr_read(obj) || args.iter().any(expr_read),
+            IrExpr::Ternary { cond, then, else_ } => expr_read(cond) || expr_read(then) || expr_read(else_),
+            IrExpr::DefinedOr { expr, default } => expr_read(expr) || expr_read(default),
+            IrExpr::Interpolate(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(x) if expr_read(x))),
+            IrExpr::Capture { expr, .. } => expr_read(expr),
+            IrExpr::Array(items) => items.iter().any(expr_read),
+            IrExpr::ArrayComp { iter, elem, cond, .. } => expr_read(iter) || expr_read(elem) || cond.as_ref().map_or(false, |c| expr_read(c)),
+            IrExpr::Object(kvs) => kvs.iter().any(|(_, v)| expr_read(v)),
+            IrExpr::Splice(x) => expr_read(x),
+            IrExpr::Arrow(body) | IrExpr::Lambda { body, .. } => body.iter().any(stmt_read),
+            IrExpr::Ext(x) => x.clone_box().children_mut().iter().any(|c| expr_read(c)),
+            _ => false,
+        }
+    }
+    fn stmt_read(s: &IrStmt) -> bool {
+        match s {
+            IrStmt::Expr(e) => expr_read(e),
+            IrStmt::Assign { targets, expr, .. } => targets.iter().any(|t| t.indices.iter().any(expr_read)) || expr_read(expr),
+            IrStmt::Declare { init: Some(e), .. } => expr_read(e),
+            IrStmt::DeclareArray { elements, .. } => elements.iter().any(expr_read),
+            IrStmt::Exec { cmd, args, redirects, env, .. } => expr_read(cmd) || args.iter().any(expr_read) || redirects.iter().any(expr_read) || env.iter().any(|(_, v)| expr_read(v)),
+            IrStmt::If { cond, then, elsifs, else_ } => expr_read(cond) || then.iter().any(stmt_read) || elsifs.iter().any(|(c, b)| expr_read(c) || b.iter().any(stmt_read)) || else_.iter().any(stmt_read),
+            IrStmt::While { cond, body } | IrStmt::DoWhile { body, cond, .. } => expr_read(cond) || body.iter().any(stmt_read),
+            IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => b.iter().any(stmt_read),
+            IrStmt::Function { body, named_blocks, .. } => body.iter().any(stmt_read) || named_blocks.iter().any(|(_, b)| b.iter().any(stmt_read)),
+            IrStmt::Redirect { inner, redirects } => inner.iter().any(stmt_read) || redirects.iter().any(|r| expr_read(&r.target)),
+            IrStmt::Case { discriminant, clauses } => expr_read(discriminant) || clauses.iter().any(|cl| cl.body.iter().any(stmt_read)),
+            IrStmt::Pipeline { stages, .. } => stages.iter().any(|st| st.iter().any(stmt_read)),
+            IrStmt::Output { value, .. } => expr_read(value),
+            IrStmt::WriteFile { path, content, .. } => expr_read(path) || expr_read(content),
+            IrStmt::For { iter, body, .. } => expr_read(iter) || body.iter().any(stmt_read),
+            IrStmt::ForInit { init, cond, step, body } => init.iter().any(stmt_read) || expr_read(cond) || step.iter().any(stmt_read) || body.iter().any(stmt_read),
+            IrStmt::Exit(Some(e)) | IrStmt::Return(Some(e)) => expr_read(e),
+            IrStmt::SetChildError(e) => expr_read(e),
+            IrStmt::Try { body, excepts, else_body, finally_body } => body.iter().any(stmt_read) || excepts.iter().any(|x| x.body.iter().any(stmt_read)) || else_body.iter().any(stmt_read) || finally_body.iter().any(stmt_read),
+            IrStmt::Die { expr, .. } | IrStmt::Warn { expr, .. } => expr_read(expr),
+            IrStmt::Ext(x) => x.clone_box().children_mut().iter().any(|c| stmt_read(c)),
+            _ => false,
+        }
+    }
+    prog.stmts.iter().any(stmt_read) || prog.subs.iter().any(|s| s.body.iter().any(stmt_read))
+}
+
+/// W3 extraction verdict, counted on the IR before any rendering: how
+/// many `x=$((…))` arithmetic sites a render carries. The shared helper
+/// costs ~165 B (`__sh_arith_str`) once; a lone arithmetic wrapper is
+/// ~150 B shipped, so one such site keeps its inline form (growth
+/// measured: +16 B on the lone-site corpus files) while three or more
+/// sites repay the body. Counts are an over-approximation at worst (a site
+/// the renderer later folds away only ever withholds a conversion), never
+/// an under-count that would grow a file. `cd` is not counted: it renders
+/// direct at every site count (see `cd_expr`).
+/// Arithmetic sites: `Assign` with a single target whose expr is
+/// `Arith(..)` and which is NOT the side-effecting/discarded shapes the
+/// renderer lowers straight to numbers (those never reach the wrapper):
+/// the renderer reaches the wrapper only on the plain assign path, which
+/// requires no side effects in the arith and a non-`IncDec`-only expr —
+/// the walk mirrors that gate with the same helpers.
+fn count_w3_sites(prog: &IrProgram) -> bool {
+    fn walk_expr(e: &IrExpr, arith: &mut usize) {
+        match e {
+            IrExpr::Call { args, .. } => {
+                for a in args {
+                    walk_expr(a, arith);
+                }
+            }
+            IrExpr::BinOp { lhs, rhs, .. } => {
+                walk_expr(lhs, arith);
+                walk_expr(rhs, arith);
+            }
+            IrExpr::MethodCall { obj, args, .. } => {
+                walk_expr(obj, arith);
+                for a in args {
+                    walk_expr(a, arith);
+                }
+            }
+            IrExpr::Ternary { cond, then, else_ } => {
+                walk_expr(cond, arith);
+                walk_expr(then, arith);
+                walk_expr(else_, arith);
+            }
+            IrExpr::DefinedOr { expr, default } => {
+                walk_expr(expr, arith);
+                walk_expr(default, arith);
+            }
+            IrExpr::Index { key, .. } => walk_expr(key, arith),
+            IrExpr::Interpolate(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr(x) = p {
+                        walk_expr(x, arith);
+                    }
+                }
+            }
+            IrExpr::Capture { expr, .. } => walk_expr(expr, arith),
+            IrExpr::Array(items) => {
+                for a in items {
+                    walk_expr(a, arith);
+                }
+            }
+            IrExpr::ArrayComp { iter, elem, cond, .. } => {
+                walk_expr(iter, arith);
+                walk_expr(elem, arith);
+                if let Some(c) = cond {
+                    walk_expr(c, arith);
+                }
+            }
+            IrExpr::Object(kvs) => {
+                for (_, v) in kvs {
+                    walk_expr(v, arith);
+                }
+            }
+            IrExpr::Splice(x) => walk_expr(x, arith),
+            IrExpr::Arrow(body) => walk_stmts(body, arith),
+            IrExpr::Lambda { body, .. } => walk_stmts(body, arith),
+            IrExpr::Ext(x) => {
+                let mut tmp = x.clone_box();
+                let mut kids = Vec::new();
+                for c in tmp.children_mut() {
+                    kids.push(std::mem::replace(c, IrExpr::Bool(false)));
+                }
+                for k in &kids {
+                    walk_expr(k, arith);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(stmts: &[IrStmt], arith: &mut usize) {
+        for s in stmts {
+            match s {
+                IrStmt::Expr(e) => walk_expr(e, arith),
+                IrStmt::Assign { targets, expr, .. } => {
+                    if targets.len() == 1 {
+                        if let IrExpr::Arith(a, _) = expr {
+                            // The wrapper arm is reached only for a PURE
+                            // arith (no side effects anywhere) whose top
+                            // node is not itself a write. `((n=n/d))`
+                            // lowers Assign-at-top and `((i++))` as a bare
+                            // increment statement — neither reaches it.
+                            // Even so the IR counter is an ESTIMATE (a
+                            // pure `$((divisor+1))` on a NUMERIC local may
+                            // lower straight to an i64 add and never see
+                            // the wrapper at all — `055_factorize` has
+                            // exactly one wrapper site though two pure
+                            // assigns): the threshold is therefore THREE,
+                            // so a miscount by one still cannot convert a
+                            // lone-site file. Files with 3+ wrapper sites
+                            // in the old census (the `061`/`062`/`063`
+                            // hard-to-lex/parse set) clear it with room.
+                            if !matches!(**a, ArithAst::IncDec { .. } | ArithAst::Assign { .. }) && !arith_has_side_effects(expr) {
+                                *arith += 1;
+                            }
+                        }
+                    }
+                    walk_expr(expr, arith);
+                }
+                IrStmt::Exec { cmd, args, redirects, env, .. } => {
+                    walk_expr(cmd, arith);
+                    for a in args {
+                        walk_expr(a, arith);
+                    }
+                    for a in redirects {
+                        walk_expr(a, arith);
+                    }
+                    for (_, v) in env {
+                        walk_expr(v, arith);
+                    }
+                }
+                IrStmt::If { cond, then, elsifs, else_ } => {
+                    walk_expr(cond, arith);
+                    walk_stmts(then, arith);
+                    for (c, b) in elsifs {
+                        walk_expr(c, arith);
+                        walk_stmts(b, arith);
+                    }
+                    walk_stmts(else_, arith);
+                }
+                IrStmt::While { cond, body } | IrStmt::DoWhile { body, cond, .. } => {
+                    walk_expr(cond, arith);
+                    walk_stmts(body, arith);
+                }
+                IrStmt::For { iter, body, .. } => {
+                    walk_expr(iter, arith);
+                    walk_stmts(body, arith);
+                }
+                IrStmt::ForInit { init, cond, step, body } => {
+                    walk_stmts(init, arith);
+                    walk_expr(cond, arith);
+                    walk_stmts(step, arith);
+                    walk_stmts(body, arith);
+                }
+                IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => {
+                    walk_stmts(b, arith);
+                }
+                IrStmt::Function { body, named_blocks, .. } => {
+                    walk_stmts(body, arith);
+                    for (_, b) in named_blocks {
+                        walk_stmts(b, arith);
+                    }
+                }
+                IrStmt::Redirect { inner, redirects } => {
+                    walk_stmts(inner, arith);
+                    for r in redirects {
+                        walk_expr(&r.target, arith);
+                    }
+                }
+                IrStmt::Case { discriminant, clauses } => {
+                    walk_expr(discriminant, arith);
+                    for cl in clauses {
+                        walk_stmts(&cl.body, arith);
+                    }
+                }
+                IrStmt::Pipeline { stages, .. } => {
+                    for st in stages {
+                        walk_stmts(st, arith);
+                    }
+                }
+                IrStmt::Output { value, .. } => walk_expr(value, arith),
+                IrStmt::WriteFile { path, content, .. } => {
+                    walk_expr(path, arith);
+                    walk_expr(content, arith);
+                }
+                IrStmt::Declare { init: Some(e), .. } => walk_expr(e, arith),
+                IrStmt::DeclareArray { elements, .. } => {
+                    for e in elements {
+                        walk_expr(e, arith);
+                    }
+                }
+                IrStmt::Exit(Some(e)) | IrStmt::Return(Some(e)) => walk_expr(e, arith),
+                IrStmt::SetChildError(e) => walk_expr(e, arith),
+                IrStmt::Try { body, excepts, else_body, finally_body } => {
+                    walk_stmts(body, arith);
+                    for x in excepts {
+                        walk_stmts(&x.body, arith);
+                    }
+                    walk_stmts(else_body, arith);
+                    walk_stmts(finally_body, arith);
+                }
+                IrStmt::Die { expr, .. } | IrStmt::Warn { expr, .. } => walk_expr(expr, arith),
+                IrStmt::Ext(x) => {
+                    let mut tmp = x.clone_box();
+                    let mut kids = Vec::new();
+                    for c in tmp.children_mut() {
+                        kids.push(std::mem::replace(c, IrStmt::Break));
+                    }
+                    for k in &kids {
+                        walk_stmts(std::slice::from_ref(k), arith);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut arith = 0usize;
+    walk_stmts(&prog.stmts, &mut arith);
+    for sub in &prog.subs {
+        walk_stmts(&sub.body, &mut arith);
+    }
+    arith >= 3
+}
 pub fn shir_to_rust(prog: &IrProgram) -> String {
     let mut prog = prog.clone();
     prog.var_types = crate::shir::analyze_var_types(&prog);
@@ -9746,6 +10372,11 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
         crate::shir_passes::transform::ConstantFold.run(&mut prog, &ctx);
         crate::shir_passes::echo_fold::EchoFold.run(&mut prog, &ctx);
     }
+    // W3 site count (see `count_w3_sites`): a shared arithmetic helper is
+    // emitted only where its body is repaid (three or more sites). Set
+    // before the render so the emit site branches on the verdict.
+    r.w3_arith_helper = count_w3_sites(&prog);
+    r.pwd_read = pwd_is_read(&prog);
     r.program(&prog);
     let text = cat_peephole(&Render::rename_caps_bindings(&r.out.join("\n")));
     // Belt-and-braces: confirm in the rendered output that no sink was
@@ -14158,7 +14789,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 if !var.is_empty() {
                     self.mark_written(&var);
                     self.arrays.insert(var.clone());
-                    let rl = Self::read_line_inline();
+                    let rl = self.read_line_inline();
                     let m = self.tls(&var);
                     if strip_nl {
                         self.emit(&format!(
@@ -15092,22 +15723,43 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 break;
             }
         }
+        // A literal dir rides as a borrowed `&str` (no `.to_string()` copy);
+        // any other word is an owned `String`. Both fit `set_current_dir`,
+        // which takes `impl AsRef<Path>`.
         let dir = match rest.first() {
+            Some(IrExpr::Str(s, _)) => Self::rust_str(s),
             Some(w) => self.expr_str(w),
             None => {
                 self.add_helper("env");
                 "__sh_env(\"HOME\")".to_string()
             }
         };
-        // the tail is the boolean VALUE of `cd` (an `exec_bool` operand); a
-        // plain STATEMENT needs none, and omitting it there keeps the block
-        // free of a discarded `#[must_use]` result
-        let tail = if value { " __sh_res.is_ok()" } else { "" };
-        format!(
-            "{{ let __sh_dir = {dir}; let __sh_res = std::env::set_current_dir(&__sh_dir); \
-             if __sh_res.is_ok() {{ std::env::set_var(\"PWD\", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()); }} \
-             __SH_RC.store(if __sh_res.is_ok() {{ 0 }} else {{ 1 }}, Ordering::Relaxed);{tail} }}"
-        )
+        // No `__sh_cd` helper at any site count: the direct form below is
+        // shorter than the shared body it replaces even for two sites, and
+        // the corpus files that carry a `cd` are small (a helper would be
+        // most of the file). `dir` is a `String` expression; a literal rides
+        // inside `let _ =` / `is_ok()` without a temporary binding, and a
+        // computed dir (`{ let __sh_dir = …; __sh_dir }` from `expr_str` on a
+        // non-string word) is moved into `set_current_dir` directly.
+        // `value` (bool context) returns the bool; the caller's generic
+        // wrapper re-stores the register from it, so the bool form carries
+        // no store of its own. Statement context stores the register itself.
+        // The `PWD` sync runs only when the program reads `$PWD` (see
+        // `pwd_read`); when nothing reads it the update is dead work.
+        let pwd = if self.pwd_read {
+            " if __sh_res.is_ok() { std::env::set_var(\"PWD\", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()); }"
+        } else {
+            ""
+        };
+        if value {
+            format!(
+                "{{ let __sh_res = std::env::set_current_dir({dir});{pwd} __sh_res.is_ok() }}"
+            )
+        } else {
+            format!(
+                "{{ let __sh_res = std::env::set_current_dir({dir});{pwd} __SH_RC.store(if __sh_res.is_ok() {{ 0 }} else {{ 1 }}, Ordering::Relaxed); }}"
+            )
+        }
     }
 
     /// `export X=1` / `declare -a arr=(...)` / `local x=$1` — word assigns.
@@ -15473,7 +16125,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         let mut lines = Vec::new();
         lines.push(format!(
             "let (__sh_line, __sh_gotline) = {};",
-            Self::read_line_inline()
+            self.read_line_inline()
         ));
         if n == 1 {
             // ONE target: the whole line is the field (the helper's own
@@ -15481,36 +16133,16 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             lines.push("let __sh_field: Vec<String> = vec![__sh_line.clone()];".to_string());
         } else {
             // TWO OR MORE targets: bash fills n-1 fields and gives the LAST
-            // target everything left over, so the splitter is a small `std`
-            // walk over the line's chars. Emitted INLINE for the same reason
-            // the line read above is: the body is exact, and a named
-            // `__sh_*` function is the non-idiomatic form the census counts.
-            //
-            // The walk is the helper's, byte for byte: skip leading IFS
-            // chars; take `n-1` runs of non-separators; after each run skip
-            // ONE separator, plus the rest of a separator RUN when IFS is
-            // pure whitespace (that is the IFS whitespace rule the helper's
-            // `ws` flag implements); the remainder — separators included —
-            // is the last field.
+            // target everything left over (the helper's own rule).
+            // W3 helper extraction: the field walk is `__sh_read_fields`
+            // (the helper whose body this inline walk copied) instead of an
+            // ~900-byte inline block. `__sh_line` is the binding the line
+            // read above produced; the helper takes it by borrow.
+            self.add_helper("read_fields_w");
             lines.push(format!(
-                "let __sh_field: Vec<String> = {{ \
-                 let __sh_ifs = {ifs}; let __sh_n = {n}usize; let __sh_l = &__sh_line; \
-                 if __sh_n <= 1 || __sh_ifs.is_empty() {{ vec![__sh_l.to_string()] }} else {{ \
-                 let __sh_ws = __sh_ifs.chars().all(|c| c == ' ' || c == '\\t' || c == '\\n'); \
-                 let __sh_ch: Vec<char> = __sh_l.chars().collect(); \
-                 let mut __sh_f: Vec<String> = Vec::new(); let mut __sh_i = 0usize; \
-                 while __sh_i < __sh_ch.len() && __sh_ifs.contains(__sh_ch[__sh_i]) {{ __sh_i += 1; }} \
-                 while __sh_f.len() < __sh_n - 1 && __sh_i < __sh_ch.len() {{ \
-                 let __sh_s = __sh_i; \
-                 while __sh_i < __sh_ch.len() && !__sh_ifs.contains(__sh_ch[__sh_i]) {{ __sh_i += 1; }} \
-                 __sh_f.push(__sh_ch[__sh_s..__sh_i].iter().collect()); \
-                 if __sh_i >= __sh_ch.len() {{ break; }} \
-                 __sh_i += 1; \
-                 if __sh_ws {{ while __sh_i < __sh_ch.len() && __sh_ifs.contains(__sh_ch[__sh_i]) {{ __sh_i += 1; }} }} }} \
-                 __sh_f.push(__sh_ch[__sh_i.min(__sh_ch.len())..].iter().collect()); \
-                 __sh_f }} }};",
-                ifs = Self::rust_str(ifs_lit),
-                n = n
+                "let __sh_field: Vec<String> = __sh_read_fields(&__sh_line, {}, {}usize);",
+                Self::rust_str(ifs_lit),
+                n
             ));
         }
         for (idx, t) in targets.iter().enumerate() {
@@ -16979,11 +17611,14 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
     /// for which the helper's rule is exactly `split` at the class with the
     /// empty runs dropped (that is also what trims the leading and trailing
     /// separators).
-    fn split_ifs_inline(s: &str) -> String {
-        format!(
-            "{{ let __sh_split_s: String = {}; __sh_split_s.split(|__sh_ch: char| __sh_ch == ' ' || __sh_ch == '\\t' || __sh_ch == '\\n').filter(|__sh_w| !__sh_w.is_empty()).map(|__sh_w| __sh_w.to_string()).collect::<Vec<String>>() }}",
-            s
-        )
+    fn split_ifs_inline(&mut self, s: &str) -> String {
+        // W3 helper extraction: the default-IFS split is ONE helper
+        // (`__sh_split_words`) instead of a ~190-byte inline closure at
+        // every site. The argument is the same `String` expression the
+        // inline block bound to `__sh_split_s`; borrowing it for the call
+        // is the same value with no copy.
+        self.add_helper("split_words");
+        format!("__sh_split_words(&{s})")
     }
 
     /// Unquoted word splitting, with the separator set the RUNTIME has.
@@ -17001,7 +17636,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             let ifs = self.read_str("IFS");
             format!("__sh_split_ifs(&{}, &{})", s, ifs)
         } else {
-            Self::split_ifs_inline(s)
+            self.split_ifs_inline(s)
         }
     }
 
@@ -17009,9 +17644,13 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
     /// through it) as an expression returning `(line, saw_something)`: the
     /// helper's body verbatim, so the emitted program carries no
     /// `__sh_readline`. `__SH_STDIN` is the slot a pipeline stage fills.
-    fn read_line_inline() -> String {
-        "{ let mut __sh_buf: Vec<u8> = Vec::new(); let mut __sh_one = [0u8; 1]; let mut __sh_any = false; let mut __sh_src: Box<dyn std::io::Read + Send> = match __SH_STDIN.lock().unwrap().take() { Some(__sh_r) => __sh_r, None => Box::new(std::io::stdin()) }; loop { match std::io::Read::read(&mut __sh_src, &mut __sh_one) { Ok(0) => break, Ok(_) => { __sh_any = true; if __sh_one[0] == b'\\n' { break; } __sh_buf.push(__sh_one[0]); }, Err(_) => break } } *__SH_STDIN.lock().unwrap() = Some(__sh_src); (String::from_utf8_lossy(&__sh_buf).to_string(), __sh_any) }"
-            .to_string()
+    fn read_line_inline(&mut self) -> String {
+        // W3 helper extraction: ONE line read is `__sh_readline` (the
+        // helper whose body this inline copied verbatim) instead of a
+        // ~580-byte inline block at every site. The tuple shape is the
+        // helper's own `(String, bool)`.
+        self.add_helper("readline_w");
+        "__sh_readline()".to_string()
     }
 
     // ── test `[ ... ]` / `[[ ... ]]` ─────────────────────────────────
@@ -18105,6 +18744,68 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 Some(t) => format!("{{ {call}; {t} }}"),
                 None => format!("{{ {call}; }}"),
             };
+        }
+        // REST-DIRECT path (W3): a signature with NO fixed params and a
+        // `shift`-offset rest (`f(p0: String, __rest: &[String])`, the
+        // `capture`-style shape) reads only `get(0)` and the trailing
+        // slice. Building `__sh_operand` and indexing it back is a pure
+        // round trip: pass word 0 by value and the REST WORDS as a
+        // temporary slice instead. Requires every word to be a
+        // single-element `vec![…]` (a splat word is runtime-sized and
+        // cannot be re-sliced statically) and at least one word (an
+        // absent word 0 is the `""` default this path cannot spell).
+        // The slice temporary lives to the end of the call expression,
+        // which is all the callee may use it for — the same lifetime the
+        // `let __sh_operand` binding had.
+        if sig.arity == 0 || sig.arity == 1 {
+            if let Some(off) = sig.rest {
+                // `off==0` is the rest-only shape (no fixed param reads
+                // word 0); `off == arity-1` with arity 1 is the same
+                // shape spelled through the fixed param. Both read the
+                // trailing slice from word `off` onward.
+                if off == 0 || off == sig.arity - 1 || off == sig.arity {
+                    let fixed: Option<Vec<&str>> =
+                        ws.iter().map(|w| Self::vec_of_one(w)).collect();
+                    if let Some(words) = fixed {
+                        if !words.is_empty() {
+                            let w0 = words[0];
+                            let head = if sig.arity == 1 {
+                                if sig.param_is_borrowed(0) {
+                                    borrow_word(w0)
+                                } else if is_bare_ident(w0) {
+                                    format!("{w0}.to_string()")
+                                } else {
+                                    (*w0).to_string()
+                                }
+                            } else {
+                                String::new()
+                            };
+                            // `sig.rest` is the shift verdict's OFFSET
+                            // (caller words from the offset onward are
+                            // the rest). For the arity-1 shape the
+                            // offset is 1, which equals `arity`; for the
+                            // arity-0 shape it is 0. `off == arity-1`
+                            // (arity 1, offset 0) would mean the rest
+                            // starts at word 0, which the slice below
+                            // spells directly — both are correct, the
+                            // condition admits either verdict spelling.
+                            let rest_words: Vec<&str> = words[off..].to_vec();
+                            // an argv signature also takes the whole
+                            // operand; the rest path and argv are
+                            // mutually exclusive here (rest is set)
+                            let call = if sig.arity == 0 {
+                                format!("{m}(&[{}])", rest_words.join(", "))
+                            } else {
+                                format!("{m}({head}, &[{}])", rest_words.join(", "))
+                            };
+                            return match tail {
+                                Some(t) => format!("{{ {call}; {t} }}"),
+                                None => format!("{{ {call}; }}"),
+                            };
+                        }
+                    }
+                }
+            }
         }
         let args = Self::fn_call_args(sig);
         let call = format!("{m}({args})");
@@ -20899,20 +21600,36 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             .unwrap_or(false);
                         if tainted || huge {
                             let b = self.arith_bigint(a);
-                                                format!(
-                                "{{ let __sh_value = ({b}).to_string(); let __sh_failed = __SH_ARITH_ERR.swap(false, Ordering::Relaxed); \
-                         __SH_RC.store(if __sh_failed {{ 1 }} else {{ 0 }}, Ordering::Relaxed); if __sh_failed {{ String::new() }} else {{ __sh_value }} }}"
-                            )
+                            // W3 helper extraction: the failed-check wrapper
+                            // is `__sh_arith_str` (one helper) instead of the
+                            // inline swap+store+branch at each site. The
+                            // value expression is evaluated first, as the
+                            // inline `let __sh_value` did, then handed over.
+                            if self.w3_arith_helper {
+                                self.add_helper("arith_str");
+                                format!("__sh_arith_str(({b}).to_string())")
+                            } else {
+                                format!(
+                                    "{{ let __sh_value = ({b}).to_string(); let __sh_failed = __SH_ARITH_ERR.swap(false, Ordering::Relaxed); \
+                                     __SH_RC.store(if __sh_failed {{ 1 }} else {{ 0 }}, Ordering::Relaxed); if __sh_failed {{ String::new() }} else {{ __sh_value }} }}"
+                                )
+                            }
                         } else {
                     // `x=$((...))` — bash collapses the expansion to
                     // EMPTY and sets rc 1 on an evaluation error
                     // (division/modulo by zero); the checked div/mod
                     // helpers flag the error via __SH_ARITH_ERR.
-                                format!(
-                        "{{ let __sh_value = ({}).to_string(); let __sh_failed = __SH_ARITH_ERR.swap(false, Ordering::Relaxed); \
-                         __SH_RC.store(if __sh_failed {{ 1 }} else {{ 0 }}, Ordering::Relaxed); if __sh_failed {{ String::new() }} else {{ __sh_value }} }}",
-                        self.arith(a)
-                    )
+                                // W3 helper extraction: see the bigint arm above.
+                                if self.w3_arith_helper {
+                                    self.add_helper("arith_str");
+                                    format!("__sh_arith_str(({}).to_string())", self.arith(a))
+                                } else {
+                                    let v = self.arith(a);
+                                    format!(
+                                        "{{ let __sh_value = ({v}).to_string(); let __sh_failed = __SH_ARITH_ERR.swap(false, Ordering::Relaxed); \
+                                         __SH_RC.store(if __sh_failed {{ 1 }} else {{ 0 }}, Ordering::Relaxed); if __sh_failed {{ String::new() }} else {{ __sh_value }} }}"
+                                    )
+                                }
                         }
                     }
                 } else {
@@ -23301,7 +24018,7 @@ struct IrRedirectInfo {
 
 const HELPER_ORDER: &[&str] = &[
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "echo_line", "printf_b",  "atoi", "atou", "atof", "print_words", "print_words_noesc", "printf", "outbytes",
-    "exec_child", "pipe_argv", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "readline", "read_fields", "split_ifs",
+    "exec_child", "pipe_argv", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "readline", "read_fields", "split_ifs", "split_words", "arith_str", "readline_w", "read_fields_w",
     "match_simple", "match_simple_ch", "match_class", "match_class_ch", "match_esc", "match_esc_ch",
     "fnmatch", "fnmatch_ch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "argv", "glob", "brace", "sleep", "rand", "uid", "euid", "gid", "hostname", "grepmatches", "regex", "regex_posix",
@@ -23878,6 +24595,11 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "gpf" => &["sink"],
         "cpp" => &[],
         "cps" => &["cpp", "sink"],
+        // W3 lean one-line wrappers: the shipped form is the wrapper alone;
+        // the big readline/read_fields bodies are only ever requested by a
+        // wrapper's dep closure when a second site keeps the helper.
+        "readline_w" => &["readline"],
+        "read_fields_w" => &["read_fields"],
         "native_tr" => &["sink"],
         "native_sed" => &["sink"],
         "rand" => &["cap_bytes"],
@@ -25021,6 +25743,8 @@ fn helper_source(h: &str) -> &'static str {
     let hs = std::mem::take(&mut *__SH_TRAPS.lock().unwrap());
     for h in hs { let _ = __sh_spawn(&h, None); }
 }"#,
+        "readline_w" => r#"fn __sh_readline() -> (String, bool) { let mut buf: Vec<u8> = Vec::new(); let mut one = [0u8; 1]; let mut any = false; let mut src: Box<dyn std::io::Read + Send> = match __SH_STDIN.lock().unwrap().take() { Some(r) => r, None => Box::new(std::io::stdin()) }; loop { match std::io::Read::read(&mut src, &mut one) { Ok(0) => break, Ok(_) => { any = true; if one[0] == b'\n' { break; } buf.push(one[0]); }, Err(_) => break } } *__SH_STDIN.lock().unwrap() = Some(src); (String::from_utf8_lossy(&buf).to_string(), any) }"#,
+        "read_fields_w" => r#"fn __sh_read_fields(line: &str, ifs: &str, n: usize) -> Vec<String> { let ch: Vec<char> = line.chars().collect(); let sep = |c: char| ifs.contains(c); let ws = ifs.chars().all(|c| c == ' ' || c == '\t' || c == '\n'); if n <= 1 || ifs.is_empty() { return vec![line.to_string()]; } let mut fields: Vec<String> = Vec::new(); let mut i = 0; while i < ch.len() && sep(ch[i]) { i += 1; } while fields.len() < n - 1 && i < ch.len() { let start = i; while i < ch.len() && !sep(ch[i]) { i += 1; } fields.push(ch[start..i].iter().collect()); if i >= ch.len() { break; } i += 1; if ws { while i < ch.len() && sep(ch[i]) { i += 1; } } } fields.push(ch[i.min(ch.len())..].iter().collect()); fields }"#,
         "readline" => r#"fn __sh_readline() -> (String, bool) {
     let mut buf: Vec<u8> = Vec::new();
     let mut one = [0u8; 1];
@@ -25063,6 +25787,15 @@ fn helper_source(h: &str) -> &'static str {
     let rest: String = ch[i.min(ch.len())..].iter().collect();
     fields.push(rest);
     fields
+}"#,
+        "split_words" => r#"fn __sh_split_words(s: &str) -> Vec<String> {
+    s.split(|c: char| c == ' ' || c == '\t' || c == '\n').filter(|w| !w.is_empty()).map(str::to_string).collect()
+}"#,
+        // No "cd" entry: `cd` renders direct (see `cd_expr`), never as a helper.
+        "arith_str" => r#"fn __sh_arith_str(v: String) -> String {
+    let f = __SH_ARITH_ERR.swap(false, Ordering::Relaxed);
+    __SH_RC.store(if f { 1 } else { 0 }, Ordering::Relaxed);
+    if f { String::new() } else { v }
 }"#,
         "split_ifs" => r#"fn __sh_split_ifs(s: &str, ifs: &str) -> Vec<String> {
     if ifs.is_empty() { return vec![s.to_string()]; }
@@ -32722,6 +33455,29 @@ mod tests {
         );
     }
 
+    /// `cd` is direct Rust, never a helper: a statement `cd` and a bool
+    /// `cd` both lower to `std::env::set_current_dir` inline, with no
+    /// `__sh_cd` definition or call. The `PWD` sync survives only where the
+    /// program reads `$PWD`.
+    #[test]
+    fn cd_renders_direct_without_the_helper() {
+        let stmt = render_rs("cd /tmp\ncd /\n");
+        assert!(!stmt.contains("__sh_cd"), "cd helper leaked:\n{stmt}");
+        assert!(
+            stmt.contains("std::env::set_current_dir(\"/tmp\")"),
+            "literal dir must borrow, not copy:\n{stmt}"
+        );
+        let cond = render_rs("if cd /tmp; then echo ok; fi\n");
+        assert!(!cond.contains("__sh_cd"), "bool cd helper leaked:\n{cond}");
+        assert!(cond.contains("set_current_dir"), "bool cd must chdir:\n{cond}");
+        let pwd = render_rs("cd /tmp\necho $PWD\n");
+        assert!(!pwd.contains("__sh_cd"), "pwd cd helper leaked:\n{pwd}");
+        assert!(
+            pwd.contains("set_var(\"PWD\""),
+            "$PWD read must keep the sync:\n{pwd}"
+        );
+    }
+
     /// D4: BigInt scope is DATA FLOW. A huge literal taints the variables it
     /// can reach, not every assignment target in the program — the old rule
     /// (`stmts_have_huge` ⇒ `collect_all_assign_targets`) turned an unrelated
@@ -33815,6 +34571,14 @@ echo \"n=$# 1=[$1]\"\n";
         const VARIANTS: &[(&str, &str)] = &[
             ("print_words", "print_words_noesc"),
             ("regex", "regex_posix"),
+            // W3 lean wrappers share the big body's name: the emitter now
+            // requests ONLY the `_w` key, whose one-line body inlines back
+            // at a lone call site; the multi-line body is requested only as
+            // the wrapper's dep when a second site keeps the helper. Exactly
+            // one of each pair is emitted per program (the prune keeps the
+            // wrapper's spelling when both were requested — see there).
+            ("readline", "readline_w"),
+            ("read_fields", "read_fields_w"),
         ];
         let mut groups: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         for (key, name) in super::helper_rendered_pairs() {
@@ -34949,10 +35713,16 @@ fn main() {
 
     #[test]
     fn the_renders_last_helper_stays() {
-        // removing it would only hand the `#[allow]` above `fn main` to the
-        // root row, so the scaffold split is left where it is
+        // The byte guard decides, not the position: removing the lone
+        // helper hands the `#[allow]` above `fn main` to the root row
+        // (the old reason to refuse), but the render still SHRINKS, so
+        // the fold keeps it. A lone helper whose inlined call would
+        // cost more than its definition saves stays (see the long-pad
+        // fixture in `an_inline_the_census_would_push_past_200_bytes…`).
         let src = "fn __sh_puts(s: &str) {\n    __sh_sink(s.as_bytes());\n}\n\n#[allow(non_upper_case_globals)]\nfn main() -> std::process::ExitCode {\n    __sh_puts(\"hi\");\n    std::process::ExitCode::SUCCESS\n}\n";
-        assert_eq!(inline_single_call_helpers(src.to_string()), src);
+        let out = inline_single_call_helpers(src.to_string());
+        assert!(!out.contains("fn __sh_puts"), "definition kept:\n{out}");
+        assert!(out.len() < src.len(), "the fold must shrink the render:\n{out}");
     }
 
     #[test]
@@ -37683,7 +38453,7 @@ echo \"[${u//#a/Q}]\"\n";
     /// tuple too — the share is scaffold/(scaffold+body), and in a two-line
     /// body the call-site wrapper can be the larger fraction of it.
     #[test]
-    fn capture_status_keeps_its_half_when_a_site_or_the_share_needs_it() {
+    fn capture_status_keeps_its_half_when_a_site_reads_it() {
         let stored = render_rs("out=$(nosuchcmd_x 2>/dev/null)\necho \"s=$? out=[$out]\"\n");
         assert!(
             stored.contains("fn __sh_capture_rc(cmd: &str) -> (String, i32) {")
@@ -37691,12 +38461,18 @@ echo \"[${u//#a/Q}]\"\n";
                 && stored.contains("__SH_RC.set(__sh_res)"),
             "a `$?` read lost the status half:\n{stored}"
         );
+        // A tiny render whose only capture never reads the status folds by
+        // bytes (the share rule this replaces vetoed it while every byte
+        // shrank); the folded form still runs and matches bash.
         let tiny = render_rs("x=$(uname)\necho \"$x\"\n");
         assert!(
-            tiny.contains("fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {")
-                && tiny.contains("let (__sh_ch, __sh_res) = __sh_capture_rc_argv"),
-            "a render whose share the fold would raise got the folded form:\n{tiny}"
+            tiny.contains("fn __sh_capture_rc_argv(argv: &[&str]) -> String {"),
+            "a tiny render kept its dead status half:\n{tiny}"
         );
+        let (rs_out, rs_rc) = compile_and_run("capture_status_tiny", &tiny);
+        let (sh_out, sh_rc) = run_bash("x=$(uname)\necho \"$x\"\n");
+        assert_eq!(rs_out, sh_out, "stdout differs from bash:\n{tiny}");
+        assert_eq!(rs_rc, sh_rc, "status differs from bash:\n{tiny}");
     }
 
     /// A `$(…)` anywhere used to veto the WHOLE file's `print_words` fold, so
@@ -37720,8 +38496,13 @@ echo \"[${u//#a/Q}]\"\n";
             1,
             "expected exactly the captured echo to keep the helper:\n{out}"
         );
+        // The cell may spell as a plain local read (folded into `main`)
+        // or as a `thread_local!` `.with(|v| …)` read — either routes the
+        // same bytes through the sink; what must NOT happen is the
+        // captured echo folding to a bare `println!`.
         assert!(
-            out.contains("__sh_print_words(&[vec![__SHV_v.with(|v| v.borrow().clone())]], true, false)"),
+            out.contains("__sh_print_words(&[vec![__SHV_v.borrow().clone()]], true, false)")
+                || out.contains("__sh_print_words(&[vec![__SHV_v.with(|v| v.borrow().clone())]], true, false)"),
             "the captured echo lost its sink routing:\n{out}"
         );
         assert!(
@@ -40620,9 +41401,10 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         let out = render("echo $x\n");
         assert!(out.contains(".join(\" \")"), "{out}");
         assert!(!out.contains("__sh_print_words"), "{out}");
-        // the split is spelled inline (`Split`'s Rust value), not by a helper
+        // the split is the one whole-word helper (`__sh_split_words`, W3),
+        // not the IFS-runtime helper (which `IFS=` assignment would need)
         assert!(
-            out.contains("split(|__sh_ch: char|") && !out.contains("__sh_split_ifs("),
+            out.contains("fn __sh_split_words") && !out.contains("__sh_split_ifs("),
             "{out}"
         );
 
