@@ -3000,6 +3000,46 @@ fn string_spawns_to_argv(text: &str) -> String {
     }
 }
 
+/// Capture-bash follow-up (2026-12-10): `string_spawns_to_argv`'s
+/// whole-file scaffold gate refuses a capture conversion when the
+/// render keeps any other bash spawn whose helpers stay, because the
+/// argv capture body is charged whole while the bash body it replaces
+/// is not pruned. That gate is correct for renders that keep bash.
+/// For a render whose ONLY bash user is the capture helper itself,
+/// the conversion kills the family; judge it on the full shipped
+/// length (`p3_shipped_len`, the real shipment folds) and take it
+/// only on a strict win over both the original and the taken text.
+/// A render that keeps any other bash call never enters: its probe
+/// is None by construction (the conversion leaves a bash call, so
+/// the only-capture test after conversion fails).
+fn string_captures_to_argv_gated(text: &str) -> String {
+    let Some(cand) = p3_capture_to_argv_or_block(text) else { return text.to_string() };
+    // Only-capture gate on the converted text: no bash capture call
+    // and no `Command::new("bash")` helper body may remain reachable.
+    // A helper body that still spells `bash` but is never called is
+    // pruned by the shipped folds and charged correctly there; a
+    // REACHABLE one is a kept bash user and refuses here.
+    let call_count = |name: &str| -> usize {
+        let pat = format!("{name}(");
+        let mut n = 0usize;
+        let mut from = 0usize;
+        while let Some(a) = cand[from..].find(&pat) {
+            let at = from + a;
+            if !(at >= 3 && &cand[at - 3..at] == "fn ") { n += 1; }
+            from = at + pat.len();
+        }
+        n
+    };
+    if call_count("__sh_capture_rc") + call_count("__sh_spawn") > 0 {
+        return text.to_string();
+    }
+    if p3_shipped_len(&cand) < p3_shipped_len(text) {
+        cand
+    } else {
+        text.to_string()
+    }
+}
+
 fn string_spawns_to_argv_inner(text: &str) -> String {
     // Two probes, one rule: a conversion must not ADD scaffold. The
     // render under measurement is the probe text BEFORE the pruner; the
@@ -3374,6 +3414,131 @@ fn p3_lean_wins(orig: &str, cand: &str) -> bool {
     // that fallback: refuse unless it ships strictly smaller than
     // each.
     p3_shipped_len(cand) < p3_shipped_len(orig)
+}
+
+/// Capture shapes that keep the bash capture helper alive in a render
+/// whose only bash user is that helper (2026-12-10). Two conversions,
+/// both gated whole-file on `p3_shipped_len` below:
+/// (a) a literal `&"words"` capture whose words are plain (no shell
+///     syntax, no quotes) converts to `__sh_capture_rc_argv(&["w", ..])`
+///     — the same rule the late pass applies, brought forward so the
+///     conversion runs before the folds that decide helper survival;
+/// (b) a `{} < {}` capture (`format!("{}\"{}\"", words, __sh_q(file))`)
+///     converts to a lean input-redirect block that returns the
+///     captured text (the `p3_redirect_in_spawn` shape with the
+///     read-back kept and the status dropped): it never calls a
+///     helper, so `__sh_capture_rc` and `__sh_q` die with it.
+/// Real-shell words (bc/awk/perl/xargs/... via `p3_keep_bash`) and
+/// shell syntax keep the bash capture, as before. The block is a
+/// plain expression of type `String`, so it may stand wherever the
+/// call stood (a let binding, a function argument, a method chain).
+/// A tuple site (`let (a, b)` destructure storing the status)
+/// refuses: the block returns text alone.
+fn p3_capture_to_argv_or_block(text: &str) -> Option<String> {
+    let mut out = text.to_string();
+    let mut changed = false;
+    let from_name = "__sh_capture_rc(";
+    let mut from = 0usize;
+    loop {
+        let at = match out[from..].find(from_name) { Some(a) => from + a, None => break };
+        if at >= 3 && out[at - 3..at] == *"fn " { from = at + from_name.len(); continue; }
+        let open = at + from_name.len() - 1;
+        let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
+        let arg = out[open + 1..close - 1].trim().to_string();
+        let bare = arg.strip_prefix('&').map(|s| s.trim()).unwrap_or(&arg);
+        // (b) `{} < {}` shape: lean block, statement sites only.
+        if let Some((fmt, args)) = p3_format_join(&arg) {
+            if fmt == "{} < {}" && args.len() == 2 {
+                // statement shape: post-call text must start with `.` (a
+                // method chain on the String) or `;`/newline (whole
+                // statement), and the pre-call text on this line must end
+                // with `= ` (let/assign) or be empty-ish (trailing expr).
+                // A labelled block is an expression of type String:
+                // it may stand wherever the call stood, in a function
+                // argument, a method chain or a binary operand, as
+                // long as it is not the callee of a tuple destructure
+                // that stores the status (the block has no status).
+                let ls = out[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                let pre = &out[ls..at];
+                // The destructure wrapper `{ let (__sh_ch, __sh_res) =
+                // CALL; __sh_ch }` (status dropped at the site) is
+                // replaced whole: the block returns the text alone, so
+                // the tuple pattern the fold writes for helper calls is
+                // dead here and would not typecheck (measured E0308).
+                // A wrapper that STORES the status refuses.
+                const WRAP: &str = "{ let (__sh_ch, __sh_res) = ";
+                const TAIL: &str = "; __sh_ch }";
+                let is_wrap = pre.ends_with(WRAP);
+                if is_wrap {
+                    if let Some(blk) = p3_capture_in_block(&args[0], &args[1], &out) {
+                        let blk = p3_multiline_block(&blk);
+                        let wstart = at - WRAP.len();
+                        let wend = close + out[close..].find(TAIL).unwrap() + TAIL.len();
+                        out.replace_range(wstart..wend, &blk);
+                        changed = true;
+                        from = wstart + blk.len();
+                        continue;
+                    }
+                }
+                if !pre.contains("let (") && !pre.contains("__SH_RC.store(") {
+                    if let Some(blk) = p3_capture_in_block(&args[0], &args[1], &out) {
+                        let blk = p3_multiline_block(&blk);
+                        out.replace_range(at..close, &blk);
+                        changed = true;
+                        from = at + blk.len();
+                        continue;
+                    }
+                }
+            }
+            from = at + from_name.len();
+            continue;
+        }
+        // (a) plain literal words -> capture_rc_argv.
+        let _ = bare;
+        let inner = arg.strip_prefix('&').unwrap_or(&arg).trim();
+        if let Some(v) = p3_decode_rust(inner) {
+            if !v.is_empty() && !v.contains('\\') && !v.contains('"') && !v.contains('\'')
+                && !v.chars().any(|c| matches!(c, '$' | '|' | '<' | '>' | ';' | '(' | ')' | '`' | '*' | '?' | '\n' | '\t' | '~'))
+                && !v.split(' ').any(|w| w.is_empty()) {
+                let words: Vec<&str> = v.split(' ').collect();
+                if !p3_keep_bash(words[0]) {
+                    let argv = format!("&[{}]", words.iter().map(|w| p3_encode_rust(w)).collect::<Vec<_>>().join(","));
+                    let repl = format!("__sh_capture_rc_argv({argv})");
+                    if !p3_line_grows(&out, at, close, &repl) {
+                        out.replace_range(at..close, &repl);
+                        changed = true;
+                        from = at + repl.len();
+                        continue;
+                    }
+                }
+            }
+        }
+        from = at + from_name.len();
+    }
+    if changed { Some(out) } else { None }
+}
+
+/// `{} < {}` capture block: run argv with stdin from the target file,
+/// piped stdout, read to end, trim trailing newlines (the exact tail
+/// the capture helper computes), return the text. Spawn failure
+/// returns the empty text, as the helper does. File-open failure
+/// breaks with the empty text.
+fn p3_capture_in_block(cmd: &str, tgt: &str, _whole: &str) -> Option<String> {
+    let words = p3_join_words(cmd)?;
+    let a = p3_stage_argv(&words)?;
+    let t = p3_target_expr(tgt)?;
+    // Compact spelling. `a` is the `[..]` slice from `p3_stage_argv`.
+    // `std::io::copy` reads to end without a trait import; the Vec +
+    // lossy tail matches the capture helper byte for byte (trim
+    // trailing newlines only, as `__sh_capture_rc` does).
+    // Bind the argv slice once when it is long enough to pay; read the
+    // pipe back through `wait_with_output` (reads to EOF, then reaps),
+    // which is the helper's own read+wait in one call.
+    let bind = if a.len() > 12 { format!("let a={a};") } else { String::new() };
+    let (a0, rest) = if a.len() > 12 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{a}[0]"), format!("&{a}[1..]")) };
+    Some(format!(
+        "'b:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});c.stdout(std::process::Stdio::piped());match std::fs::File::open({t}){{Ok(f)=>{{c.stdin(std::process::Stdio::from(f));}},Err(_)=>break 'b String::new()}}let Ok(mut ch)=c.spawn()else{{break 'b String::new()}};ch.wait_with_output().map(|o|String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string()).unwrap_or_default()}}"
+    ))
 }
 
 /// Lean inline pass: convert every format!-pipe and redirect-format
@@ -11329,6 +11494,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // exactly the bodies still called.
     let text = {
         let t = string_spawns_to_argv(&text);
+        let t = string_captures_to_argv_gated(&t);
         // The pass emits calls to helpers the emitter did not request:
         // helper bodies are emitted by `r.program()` BEFORE this text
         // exists, so requesting now cannot add them. Inject the missing
