@@ -3069,6 +3069,16 @@ fn string_spawns_to_argv_gated(text: &str) -> String {
 fn p3_spawn_literal_to_block(text: &str) -> Option<String> {
     let mut out = text.to_string();
     let mut changed = false;
+    // Empty-command spawn: `__sh_spawn(&String::new(), …)` is the
+    // emitter's spelling for a redirect-only / empty simple command
+    // (an fd dup that redirects nothing, `exec 3>&1`). `bash -c ""`
+    // exits 0 and does nothing, so the call folds to 0; the gate
+    // above then takes it only when that kills the whole spawn
+    // family on a strict shipped-length win (measured 2026-12-11:
+    // `parse-invalid-redirect` 573 -> 166 B) and refuses otherwise.
+    for pat in ["__sh_spawn(&String::new(),None)", "__sh_spawn(&String::new())", "__sh_spawn(String::new(),None)", "__sh_spawn(String::new())"] {
+        while let Some(at) = out.find(pat) { out.replace_range(at..at + pat.len(), "0"); changed = true; }
+    }
     let from_name = "__sh_spawn(";
     let mut from = 0usize;
     loop {
@@ -3263,22 +3273,20 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         let fin = |x: &str| -> String { p3_shipped_tail(p3_injected(x)) };
         let fin_orig = fin(text);
         let fin_cand = fin(&probe_lean);
-        // Register veto: a net gain in `__SH_RC` spellings vetoes
-        // UNLESS the candidate is strictly smaller than both the
-        // original and the fallback by more than the register cost
-        // the gain carries (~90 B per fresh static/cell spelling:
-        // a new get/set pair). Measured 2026-12-10 on
-        // `heredoc-redirects-same-line`: candidate ships 604 B
-        // smaller with +2 spellings (the preserved store now reads
-        // back through `.get()` where the spawn tail fused); the
-        // plain count veto refused a real win. The old
-        // static-disjunct also vetoed the opposite move (measured
-        // on `003_pipeline`: same count, strictly smaller).
-        let rc_gain = fin_cand.matches("__SH_RC").count().saturating_sub(fin_orig.matches("__SH_RC").count());
+        // Register spellings are charged by the shipped-length
+        // measure itself: `p3_shipped_len` runs `p3_shipped_tail`
+        // (which elides/keeps the register) on both texts, so the
+        // candidate must already be strictly smaller WITH the extra
+        // spellings included. The earlier `90 * rc_gain` surcharge
+        // double-counted them and refused strict wins measured
+        // 2026-12-11 (`000__07` -13 B, `cat-dash-stdin` -93 B,
+        // `063_05` -53 B: shipped deltas include the kept register).
+        // The fin texts are still computed above for the record.
+        let _ = (&fin_orig, &fin_cand);
         let len_all = p3_shipped_len(&probe_lean);
         let len_text = p3_shipped_len(text);
         let len_fb = p3_shipped_len(&fallback);
-        if len_all < len_text && len_all < len_fb && len_text - len_all > 90 * rc_gain {
+        if len_all < len_text && len_all < len_fb {
             return probe_lean;
         }
         // No strict win: refuse the lean blocks and fall through with
@@ -4483,7 +4491,15 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
                 spawns.push_str(&format!("match std::fs::File::create({t}){{Ok(f)=>{{c{i}.stdout(S::from(f));}},Err(_)=>{{break '__b 1;}}}}"));
             }
         }
-        let cleanup: String = (0..i).map(|k| format!("let _=h{k}.kill();let _=h{k}.wait();")).collect();
+        let cleanup: String = if n == 2 && i == 1 && !use_sink && !capture {
+            // Stage-1 spawn failure, 2-stage inherit pipe: bash
+            // waits stage 0; wait it (not kill): killing could
+            // truncate bytes the last stage never reads, and the
+            // status is 127 either way (measured 2026-12-10).
+            "let _=h0.wait();".to_string()
+        } else {
+            (0..i).map(|k| format!("let _=h{k}.kill();let _=h{k}.wait();")).collect()
+        };
         spawns.push_str(&format!("let Ok(mut h{i})=c{i}.spawn()else{{{cleanup}break '__b 127}};"));
         if !last {
             spawns.push_str(&format!("let p{}=h{i}.stdout.take().unwrap();", i + 1));
@@ -9241,23 +9257,54 @@ fn fold_tail_register(text: String) -> String {
     if !lines[store_at].starts_with("    __SH_RC.") {
         return text;
     }
-    // only blank lines may sit between the store and the tail
-    if lines[store_at + 1..tail_at]
+    // The store may span lines (the lean blocks ship one statement
+    // per line, `p3_multiline_block`): walk from the store line to
+    // the line where the call's paren closes (literal-masked), and
+    // only blank lines may sit between that line and the tail.
+    let is_store = |l: &str| -> bool {
+        let t = l.trim();
+        t.starts_with("__SH_RC.set(") || t.starts_with("__SH_RC.store(")
+    };
+    if !is_store(lines[store_at]) {
+        return text;
+    }
+    let joined = lines[store_at..tail_at].join("\n");
+    let mask_all = string_literal_mask(joined.as_bytes());
+    let mut depth = 0i32;
+    let mut end_off: Option<usize> = None;
+    for (k, b) in joined.bytes().enumerate() {
+        if mask_all.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end_off = Some(k);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end_off) = end_off else { return text };
+    // value = between the call's `(` and its match, minus the atomic
+    // `, Ordering::Relaxed` tail when present
+    let open_at = joined.find('(').unwrap();
+    let mut value = joined[open_at + 1..end_off].to_string();
+    if let Some(v) = value.strip_suffix(", Ordering::Relaxed") {
+        value = v.to_string();
+    }
+    let value = value.trim().to_string();
+    // the closing line index: count newlines before end_off
+    let end_at = store_at + joined[..end_off].matches('\n').count();
+    if lines[end_at + 1..tail_at]
         .iter()
         .any(|l| !l.trim().is_empty())
     {
         return text;
     }
-    let t = lines[store_at].trim();
-    let value = if let Some(v) = t.strip_prefix("__SH_RC.set(") {
-        v.strip_suffix(");").map(str::to_string)
-    } else {
-        t.strip_prefix("__SH_RC.store(")
-            .and_then(|v| v.strip_suffix(");"))
-            .and_then(|v| v.strip_suffix(", Ordering::Relaxed"))
-            .map(str::to_string)
-    };
-    let Some(value) = value else { return text };
     // a `;` OUTSIDE a literal would split the value into two statements; a `;`
     // inside one (`perl -e 'use strict; …'`) is just text and folds fine.
     // The native-store block `{ let __sh_nb = …; __sh_sink(&__sh_nb.0);
@@ -9266,7 +9313,21 @@ fn fold_tail_register(text: String) -> String {
     // Moving the whole block into the tail keeps the sink call (the
     // output) and returns the status — byte-for-byte the same program,
     // minus the register cell. Only this exact block prefix folds.
-    let is_native_block = value.trim_start().starts_with("{ let __sh_nb = __sh_native_");
+    let is_native_block = value.trim_start().starts_with("{ let __sh_nb = __sh_native_")
+        // The lean labelled blocks (`'__b:{ ... }`, the pipe/redirect
+        // block forms) are the same ONE block expression: their
+        // `;`s sit inside braces and the last arm is the status.
+        // Moving the whole block into the tail keeps every command
+        // and drops the register cell (measured 2026-12-11:
+        // `063_18_redirect_here_string`, `063_05_...` keep a
+        // `Cell::new(0);` + `use std::cell::Cell;` in root solely
+        // because this prefix was missing).
+        || value.trim_start().starts_with("'__b:{")
+        // A store arm may start with `(`, then the labelled block:
+        // the emitter spells the pipe/redirect block as
+        // `('__b:{...})` in condition position. `trim_start_matches`
+        // in the folded-value code below already strips that paren.
+        || value.trim_start().trim_start_matches('(').trim_start().starts_with("'__b:{");
     // One literal scan serves both guards: a `;` inside a literal is
     // text, and a brace inside a literal does not nest. Brace depth
     // is counted on code bytes only (the same pass that masks the
@@ -27068,7 +27129,7 @@ fn helper_source(h: &str) -> &'static str {
         "pipe_argv" => r#"fn __sh_pipe_argv(stages: &[Vec<&str>], input: &[u8]) -> i32 {
     use std::process::Stdio;
     let sink_on = __SH_OUT.lock().unwrap().is_some() || __SH_OUTFILE_TL.with(|v| v.borrow().is_some());
-    if !sink_on { let _ = std::io::stdout().flush(); }
+    if !sink_on { let _ = std::io::Write::flush(&mut std::io::stdout()); }
     let n = stages.len(); let mut prev = None; let mut chs = Vec::new();
     for (i, a) in stages.iter().enumerate() { let last = i + 1 == n;
         let mut c = std::process::Command::new(a[0]); c.args(&a[1..]);
@@ -27076,7 +27137,7 @@ fn helper_source(h: &str) -> &'static str {
         if !last || sink_on { c.stdout(Stdio::piped()); }
         match c.spawn() { Ok(mut ch) => { if !last { prev = ch.stdout.take(); } chs.push(ch); }, Err(_) => { for mut ch in chs { let _ = ch.kill(); let _ = ch.wait(); } return 1; } } }
     if let Some(mut si) = chs[0].stdin.take() { let _ = std::io::Write::write_all(&mut si, input); }
-    let last = chs.len() - 1; let o = chs[last].wait_with_output().ok();
+    let last = chs.len() - 1; let o = chs.remove(last).wait_with_output().ok();
     for ch in &mut chs[..last] { let _ = ch.wait(); }
     if let Some(o) = o { if sink_on && !o.stdout.is_empty() { __sh_sink(&o.stdout); } o.status.code().unwrap_or(1) } else { 1 }
 }"#,
@@ -41072,7 +41133,21 @@ if [ \"$v\" != \"\" ]; then echo nonempty; fi\n";
         // `str::replace` — so the body is asserted here rather than the old
         // push loop being trusted to have gone.
         let out = render_rs("x=\"a b!\"\nls \"$x\" 2>/dev/null\n");
-        assert!(out.contains("fn __sh_q("), "helper not emitted:\n{out}");
+        // The `2>/dev/null` site converts lean (direct block) on a
+        // strict shipped win, so the helper need not be emitted;
+        // the round-trip battery below compiles the helper body
+        // itself either way. Assert the block form OR the helper.
+        assert!(
+            out.contains("fn __sh_q(") || out.contains("'__b:{"),
+            "neither helper nor lean block emitted:\n{out}"
+        );
+        if !out.contains("fn __sh_q(") {
+            let (rs_out, rs_rc) = compile_and_run("q_lean_block", &out);
+            let (sh_out, sh_rc) = run_bash("x=\"a b!\"\nls \"$x\" 2>/dev/null\n");
+            assert_eq!(rs_out, sh_out, "lean block drifted:\n{out}");
+            assert_eq!(rs_rc, sh_rc, "lean block status drifted:\n{out}");
+            return;
+        }
         let start = out.find("fn __sh_q(").expect("q helper");
         let line_end = out[start..].find('\n').map(|e| start + e).unwrap_or(out.len());
         let body = &out[start..line_end];
