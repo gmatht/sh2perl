@@ -22580,6 +22580,28 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
     /// for `${v#"x"}`. `var` binds once so a complex read is not
     /// evaluated twice; a no-match keeps the original string, exactly like
     /// `__sh_strippre`/`__sh_stripsuf`.
+    /// `${v#*lit}` / `${v##*lit}` (resp. `${v%lit*}` / `${v%%lit*}`) as one
+    /// `split_once`/`rsplit_once` slice: the `*` absorbs up to the first
+    /// (resp. last) occurrence of the literal, so the kept half is exactly
+    /// the bash result, and a miss (`map_or` default) keeps the value.
+    /// Result is a `&str` view of the subject (the helper returned an
+    /// owned `String`): every consumer either borrows it or goes through
+    /// `write_str`, which owns a bare `&str` value for the store. The
+    /// subject is named TWICE (receiver + `map_or` default), so admission
+    /// requires a bare-identifier subject — a pure read with no
+    /// evaluation cost and no side effect to run twice.
+    fn star_strip(var: &str, lit: &str, prefix: bool, greedy: bool) -> String {
+        debug_assert!(is_ident(var));
+        let (find, pick) = match (prefix, greedy) {
+            (true, true) | (false, false) => ("rsplit_once", if prefix { ".1" } else { ".0" }),
+            (true, false) | (false, true) => ("split_once", if prefix { ".1" } else { ".0" }),
+        };
+        format!(
+            "{var}.{find}({}).map_or({var}, |x| x{pick})",
+            Self::rust_str(lit)
+        )
+    }
+
     fn strip_lit(var: &str, lit: &str, prefix: bool) -> String {
         let m = if prefix { "strip_prefix" } else { "strip_suffix" };
         format!(
@@ -22923,6 +22945,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             return Self::strip_lit(&var_expr, lit, true);
                         }
                         let greedy = op == "##";
+                        if is_ident(&var_expr) {
+                            if let Some(lit) = star_strip_pat(&pat, true) {
+                                return Self::star_strip(&var_expr, &lit, true, greedy);
+                            }
+                        }
                         let m = self.param_matcher(&pat);
                         self.add_helper("strippre");
                         format!("__sh_strippre(&{var_expr}, {pat_expr}, {greedy}, {m})")
@@ -22932,6 +22959,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             return Self::strip_lit(&var_expr, lit, false);
                         }
                         let greedy = op == "%%";
+                        if is_ident(&var_expr) {
+                            if let Some(lit) = star_strip_pat(&pat, false) {
+                                return Self::star_strip(&var_expr, &lit, false, greedy);
+                            }
+                        }
                         let m = self.param_matcher(&pat);
                         self.add_helper("stripsuf");
                         format!("__sh_stripsuf(&{var_expr}, {pat_expr}, {greedy}, {m})")
@@ -23036,6 +23068,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 }
                 let pat_expr = self.param_pattern_operand(&pat);
                 let greedy = op.starts_with("##");
+                if is_ident(&var_expr) {
+                    if let Some(lit) = star_strip_pat(&pat, true) {
+                        return Self::star_strip(&var_expr, &lit, true, greedy);
+                    }
+                }
                 let m = self.param_matcher(&pat);
                 self.add_helper("strippre");
                 format!("__sh_strippre(&{var_expr}, {pat_expr}, {greedy}, {m})")
@@ -23047,6 +23084,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 }
                 let pat_expr = self.param_pattern_operand(&pat);
                 let greedy = op.starts_with("%%");
+                if is_ident(&var_expr) {
+                    if let Some(lit) = star_strip_pat(&pat, false) {
+                        return Self::star_strip(&var_expr, &lit, false, greedy);
+                    }
+                }
                 let m = self.param_matcher(&pat);
                 self.add_helper("stripsuf");
                 format!("__sh_stripsuf(&{var_expr}, {pat_expr}, {greedy}, {m})")
@@ -31740,6 +31782,30 @@ fn printf_format_template(raw: &str) -> Option<(String, Vec<bool>)> {
 /// with: a compile-time literal with no expansion and no glob metachar.
 /// Greedy vs non-greedy is irrelevant for such a pattern (only the whole
 /// string matches it), so both forms collapse to the same call.
+/// The `*lit` / `lit*` shapes a `#`/`%` strip can render as one
+/// `find`/`rfind` slice: a single leading (resp. trailing) `*` over a
+/// nonempty literal tail (resp. head) with no other glob metacharacter.
+/// The `*` absorbs everything before (resp. after) the literal, so the
+/// shortest/longest hit is exactly the first/last occurrence — no
+/// matcher, no helper. `*lit` SUFFIX and `lit*` PREFIX patterns are
+/// refused: the match must also reach the string end (resp. start),
+/// which a bare `find` cannot say.
+fn star_strip_pat(raw: &str, prefix: bool) -> Option<String> {
+    if raw.contains('$') {
+        return None;
+    }
+    let lit = Render::unescape_operand(raw);
+    let tail = if prefix {
+        lit.strip_prefix('*')?
+    } else {
+        lit.strip_suffix('*')?
+    };
+    if tail.is_empty() || glob_like(tail) {
+        return None;
+    }
+    Some(tail.to_string())
+}
+
 fn literal_strip_pat(raw: &str) -> Option<String> {
     if raw.contains('$') {
         return None;
@@ -36191,7 +36257,7 @@ mod tests {
             "the store feeding a test condition was dropped:\n{out}"
         );
         assert!(
-            out.contains("__sh_strippre(&MAXWAIT"),
+            out.contains("rsplit_once(\" \")") && out.contains("split_once(\" \")"),
             "the condition lost its read:\n{out}"
         );
     }
@@ -36867,15 +36933,15 @@ mod tests {
     /// answer as bash.
     #[test]
     fn golf_shortens_a_matcher_passed_as_an_argument() {
-        let src = "p=/a/b/c\nif [ \"${p##*/}\" = c ]; then echo one; fi\n";
+        let src = "p=/a/b/c\nif [ \"${p##*[/]}\" = c ]; then echo one; fi\n";
         let out = render_rs(src);
         assert!(
-            out.contains("__sh_strippre") && out.contains(", __sh_match_simple_ch)"),
+            out.contains("__sh_strippre") && out.contains(", __sh_match_class_ch)"),
             "setup: the small matcher is not passed as an argument:\n{out}"
         );
         let g = super::golf_rust(&out);
         assert!(
-            !g.contains("__sh_strippre") && !g.contains("__sh_match_simple"),
+            !g.contains("__sh_strippre") && !g.contains("__sh_match_simple") && !g.contains("__sh_match_class_ch"),
             "a long renderer-owned name survived the golf:\n{g}"
         );
         let (rs_out, rs_rc) = compile_and_run("golf_strip", &g);
@@ -43766,12 +43832,18 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
     fn glob_strip_pattern_keeps_the_matcher_but_takes_the_small_one() {
         let out = render_rs("p=/a/b/c\nif [ \"${p##*/}\" = c ]; then echo one; fi\n");
         assert!(
-            out.contains("__sh_strippre(&p, \"*/\", true, __sh_match_simple_ch)"),
-            "a glob strip must not fold to strip_prefix, and must pass its matcher:\n{out}"
+            out.contains("rsplit_once(\"/\")"),
+            "a `*lit` prefix strip must fold to a split_once slice:\n{out}"
         );
         assert!(
-            !out.contains("fn __sh_fnmatch("),
-            "the 136-line engine came along for a `*` pattern:\n{out}"
+            !out.contains("__sh_strippre(") && !out.contains("fn __sh_fnmatch("),
+            "the strip helper or the 136-line engine came along for a `*` pattern:\n{out}"
+        );
+        // a bracket tail is not a literal: it keeps the helper + bracket walker
+        let br = render_rs("p=/a/b\nif [ \"${p##*[/]}\" = c ]; then echo one; fi\n");
+        assert!(
+            br.contains("__sh_strippre("),
+            "a bracket tail must keep the matcher path:\n{br}"
         );
     }
 
@@ -43789,11 +43861,11 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
             bracket.contains("__sh_replace(&input, \"[^a-zA-Z0-9]\", \"_\", true, __sh_match_class_ch)"),
             "the bracket substitute did not pass the bracket matcher:\n{bracket}"
         );
-        // ... and the `*` site beside it is routed to that same matcher, so the
-        // render still carries exactly ONE matcher body.
+        // ... and the `*` site beside it folds to a find/rfind slice, so the
+        // render still carries exactly ONE matcher body (the bracket one).
         assert!(
-            bracket.contains("__sh_strippre(&input, \"*/\", true, __sh_match_class_ch)"),
-            "the simple site was not routed to the shipped matcher:\n{bracket}"
+            bracket.contains("rsplit_once(\"/\")") && !bracket.contains("__sh_strippre("),
+            "the simple site was not folded to a slice:\n{bracket}"
         );
         assert!(
             !bracket.contains("__sh_match_simple"),
