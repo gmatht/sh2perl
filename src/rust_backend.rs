@@ -1900,6 +1900,7 @@ fn inline_simple_helpers(
     let sinks_dead = runtime_free
         || (!out.contains("__SH_ARITH_WORD_FAIL.store(true")
             && !out.contains("*__SH_OUT.lock().unwrap() = Some")
+            && !out.contains(".replace(Vec::new())")
             && !out.contains("__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some"));
 
     if sinks_dead {
@@ -4110,7 +4111,7 @@ fn inline_format_pipes_redirects(text: &str) -> String {
         }
         if fmt == "{} 2> {}" && args.len() == 2 {
             let inp = tail.as_deref().map(|s| s.trim());
-            let sink_live = { let pre = &out[..at]; let opens = pre.matches("= Some(Vec::new())").count() + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count(); let restores = pre.matches("= __sh_savedout").count() + pre.matches("*v.borrow_mut() = __oldout").count() + pre.matches("*v.borrow_mut() = __sh_oldout").count(); opens > restores && out.contains("fn __sh_sink(") };
+            let sink_live = { let pre = &out[..at]; let opens = pre.matches("= Some(Vec::new())").count() + pre.matches(".replace(Vec::new())").count() + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count(); let restores = pre.matches("= __sh_savedout").count() + pre.matches("*v.borrow_mut() = __oldout").count() + pre.matches("*v.borrow_mut() = __sh_oldout").count(); opens > restores && out.contains("fn __sh_sink(") };
             let blk = p3_multiline_block(&p3_redirect_err_spawn(&args[0], &args[1], inp, sink_live)?);
             return Some((at, blk, close));
         }
@@ -4142,7 +4143,7 @@ fn inline_format_pipes_redirects(text: &str) -> String {
             // sink tail. Sites inside a region keep the read-back.
             let sink_live = {
                 let pre = &out[..at];
-                let opens = pre.matches("= Some(Vec::new())").count()
+                let opens = pre.matches("= Some(Vec::new())").count() + pre.matches(".replace(Vec::new())").count()
                     + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count();
                 let restores = pre.matches("= __sh_savedout").count()
                     + pre.matches("*v.borrow_mut() = __oldout").count()
@@ -4153,7 +4154,7 @@ fn inline_format_pipes_redirects(text: &str) -> String {
             return Some((at, blk, close));
         }
         if fmt == "{} < {}" && args.len() == 2 && tail.is_none() {
-            let sink_live = { let pre = &out[..at]; let opens = pre.matches("= Some(Vec::new())").count() + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count(); let restores = pre.matches("= __sh_savedout").count() + pre.matches("*v.borrow_mut() = __oldout").count() + pre.matches("*v.borrow_mut() = __sh_oldout").count(); opens > restores && out.contains("fn __sh_sink(") };
+            let sink_live = { let pre = &out[..at]; let opens = pre.matches("= Some(Vec::new())").count() + pre.matches(".replace(Vec::new())").count() + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count(); let restores = pre.matches("= __sh_savedout").count() + pre.matches("*v.borrow_mut() = __oldout").count() + pre.matches("*v.borrow_mut() = __sh_oldout").count(); opens > restores && out.contains("fn __sh_sink(") };
             let blk = p3_multiline_block(&p3_redirect_in_spawn(&args[0], &args[1], sink_live)?);
             return Some((at, blk, close));
         }
@@ -6582,9 +6583,13 @@ fn main_body_range(text: &str) -> Option<(usize, usize)> {
 /// it only moves a sink toward `None`, so a block that takes without storing
 /// is safe to fold in.
 fn sink_live_ranges(text: &str) -> Vec<(usize, usize)> {
-    const ASSIGNS: [&str; 2] = [
+    const ASSIGNS: [&str; 3] = [
         "__SH_OUT.lock().unwrap() = ",
         "__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = ",
+        // the capture save/set pair names the cell without the store
+        // arrow: `__SH_OUT.lock().unwrap().replace(Vec::new())`
+        // stores `Some(..)` — that is a set for range purposes
+        "__SH_OUT.lock().unwrap().replace(",
     ];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let (open, close) = match main_body_range(text) {
@@ -6597,9 +6602,12 @@ fn sink_live_ranges(text: &str) -> Vec<(usize, usize)> {
         .collect();
     markers.sort_unstable();
     let is_set = |off: usize| {
-        ASSIGNS
-            .iter()
-            .any(|a| text[off..].starts_with(a) && text[off + a.len()..].starts_with("Some("))
+        ASSIGNS.iter().any(|a| {
+            text[off..].starts_with(a)
+                && (text[off + a.len()..].starts_with("Some(")
+                    // the `replace(Vec::new())` marker stores `Some(empty)`
+                    || text[off + a.len()..].starts_with("Vec::new()"))
+        })
     };
     let bytes = text.as_bytes();
     // (offset of `{`, did this block assign a sink directly?)
@@ -7554,7 +7562,8 @@ fn inline_sh_replace(text: &str) -> String {
 /// Only the helper body is touched: it is the sole reader of the sinks
 /// in this case, and the callers are unchanged.
 fn inline_sinks_when_unused(text: String, sink_check_needed: bool) -> String {
-    let sets_out = text.contains("*__SH_OUT.lock().unwrap() = Some");
+    let sets_out = text.contains("*__SH_OUT.lock().unwrap() = Some")
+        || text.contains(".replace(Vec::new())");
     let sets_file = text.contains("__SH_OUTFILE_TL.with(|v| *v.borrow_mut() = Some");
     if sink_check_needed || sets_out || sets_file {
         return text;
@@ -8868,6 +8877,7 @@ fn strip_dead_child_stdout(text: String) -> String {
         || !(text.contains("    use std::io::{Read, Write};\n")
             || text.contains("    use std::io::Write;\n"))
         || text.contains("*__SH_OUT.lock().unwrap() = ")
+        || text.contains("__SH_OUT.lock().unwrap().replace(")
     {
         return prune_exec_child_read_import(text);
     }
@@ -9784,7 +9794,9 @@ fn fold_stdout_only_sink(text: String) -> String {
         return text;
     }
     // the store arm is live only where something stores into the cell
-    if text.contains("*__SH_OUT.lock().unwrap() = ") {
+    if text.contains("*__SH_OUT.lock().unwrap() = ")
+        || text.contains("__SH_OUT.lock().unwrap().replace(")
+    {
         return text;
     }
     let folded = (|| -> Option<String> {
@@ -9879,9 +9891,12 @@ fn fold_capture_only_sink(text: String) -> String {
     const CAP: &str = "    if let Some(o) = __SH_OUT.lock().unwrap().as_mut() { o.extend_from_slice(b); return; }";
     const OUT: &str = "    let _ = std::io::Write::write_all(&mut std::io::stdout(), b);";
     const FILE: &str = "    if __SH_OUTFILE_TL.with(";
-    const OPEN: &str = "*__SH_OUT.lock().unwrap() = Some(Vec::new());";
+    const OPEN: &str = "__SH_OUT.lock().unwrap().replace(Vec::new());";
     const CLOSE: &str = "let __sh_captured = __SH_OUT.lock().unwrap().take()";
-    if !text.contains(SIG) || !text.contains("*__SH_OUT.lock().unwrap() = ") {
+    if !text.contains(SIG)
+        || !(text.contains("*__SH_OUT.lock().unwrap() = ")
+            || text.contains("__SH_OUT.lock().unwrap().replace("))
+    {
         return text;
     }
     for guard in ["move |", "thread::spawn", "std::thread::scope", "scope(|"] {
@@ -9926,8 +9941,9 @@ fn fold_capture_only_sink(text: String) -> String {
     }
     // capture windows, innermost allowed: every open pairs with its own close
     let mut windows: Vec<(usize, usize)> = Vec::new();
+    const OPEN_OLD: &str = "*__SH_OUT.lock().unwrap() = Some(Vec::new());";
     for (i, l) in lines.iter().enumerate() {
-        if l.contains(OPEN) {
+        if l.contains(OPEN) || l.contains(OPEN_OLD) {
             if let Some(rel) = lines[i + 1..].iter().position(|l| l.contains(CLOSE)) {
                 windows.push((i, i + 1 + rel));
             }
@@ -20849,8 +20865,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         // captured output (the inner mktemp would write its path into
         // the outer producer's file)
         self.emit("let __cap_oldout = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());");
-        self.emit("let __sh_savedout = __SH_OUT.lock().unwrap().take();");
-        self.emit("*__SH_OUT.lock().unwrap() = Some(Vec::new());");
+        self.emit("let __sh_savedout = __SH_OUT.lock().unwrap().replace(Vec::new());");
         // the captured commands must NOT consume the stage's stdin (a
         // nested mktemp would eat the pipeline buffer)
         self.emit("let __cap_oldin = __SH_STDIN.lock().unwrap().take();");
@@ -21043,8 +21058,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     // OUTFILE away for the capture
                     let oldout = self.gensym("__sh_oldout");
                     self.emit(&format!("let {oldout} = __SH_OUTFILE_TL.with(|v| v.borrow_mut().take());"));
-                    self.emit("let __sh_savedout = __SH_OUT.lock().unwrap().take();");
-                    self.emit("*__SH_OUT.lock().unwrap() = Some(Vec::new());");
+                    self.emit("let __sh_savedout = __SH_OUT.lock().unwrap().replace(Vec::new());");
                     let oldout2 = oldout.clone();
                     // sink region: prints in an intermediate stage land
                     // in the pipeline buffer, not process stdout
