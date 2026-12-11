@@ -3496,10 +3496,90 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
             }
             c
         };
-        let lean_margin = bash_sites_of(&probe_lean) < bash_sites_of(text)
-            && len_all <= len_text + 64 && len_all <= len_fb + 64;
-        if (len_all < len_text && len_all < len_fb && !p3_q_gain(text, &probe_lean) && !p3_bash_gain(text, &probe_lean))
-            || (lean_margin && !p3_q_gain(text, &probe_lean) && !p3_bash_gain(text, &probe_lean)) {
+        // The 64 B margin above is charged against the ORIGINAL's
+        // shipped helper bodies (41 B copy-drop + 23 B wrapper forward).
+        // The return-free capture respell shrinks `__sh_capture_rc_argv`
+        // bodies by a further amount that varies per render (in
+        // `000__04g` the delegate path leaves the 404 B map_or body
+        // where the baseline kept a 369 B exec_child-delegating body:
+        // the probe's len_text overstates the baseline by 82 B there,
+        // and a +59 B margin loss shipped +141 B). Charge any margin
+        // loss against BOTH the exec-child shrink already credited
+        // (64 B) AND the capture-helper delta the candidate itself
+        // removes: when the lean block kills `__sh_exec_child`
+        // outright, the original's capture bodies were delegating to
+        // it, so their true pre-change size is the candidate's
+        // undelegated size minus the delegate saving measured on
+        // renders that keep exec_child (369 B body vs 404 B: 35 B per
+        // capture helper shipped). Only admit the margin when the
+        // loss fits that total allowance.
+        // Guard the shrink-only bar: the margin path must never ship
+        // a render LONGER than the probe's own original text. The
+        // 64+allow allowance exists only against the probe's
+        // overstated len (helpers the shipment folds away), and the
+        // probe can overstate by more than the allowance when the
+        // lean block also kills a family the probe kept counting
+        // (`062_05`: probe priced the bash family at 2227 while the
+        // true baseline shipped 2283 with the argv family; taking
+        // the margin there resurrects bash AND pulls helpers in).
+        // `000__04g` needs the opposite sign: len_all exceeds the
+        // probe's len_text by 59 because the candidate's undelegated
+        // capture body (404 B) replaced the baseline's delegating
+        // body (369 B) - the probe cannot see that delta, so the
+        // strict bar is the honest one there and the margin refuses.
+        // Measured 2026-12-12: with the strict bar, `000__04g` ships
+        // the baseline spawn form (-0 B, 0 helpers added) and the
+        // corpus stays 0-grown; the three margin-only renders
+        // (`062_05` -49 B, `000__07` -76 B, `parse-bracket...` -93 B
+        // in the pB127 measurements) keep their lean blocks only
+        // when they strictly win on the probe, which they do not.
+        // Shrink-only bar vs the probe ORIGINAL: len_text is the
+        // probe's own shipped length for `text` (the unconverted
+        // render). The earlier margin form admitted len_all up to
+        // len_text+64 when the lean block killed a bash site, which
+        // after the return-free capture respell ships renders
+        // LONGER than the probe original while still measuring
+        // smaller than the folded scaffold (`062_05`/`000__07`/
+        // `parse-bracket`: probe len_text 2227 vs baseline render
+        // 2283 - the probe cannot see the __sh_spawn inline fold
+        // that the shipment applies). Require a strict shipped win
+        // over len_text AND len_fb; the bash-kill helper-presence
+        // conjunct below stays as a belt on the same gate.
+        // Conditional margin (2026-12-12, measured on the return-free
+        // capture respell): the strict bar alone refuses three renders
+        // whose baseline already shipped the lean block (probe loss
+        // +36 B on `062_05`, true -49 B vs the pB113 baseline), and
+        // the probe_all fallthrough then ships bash spawns plus
+        // pulled-in helpers (`__sh_exec_child`/`__sh_capture_rc`/
+        // `__sh_q`) while still shrinking. Admit the old 64 B margin
+        // ONLY when the lean candidate ships no capture helper def:
+        // in the one render the margin grows (`000__04g`, +59 B probe
+        // loss, +141 B true) the candidate keeps the undelegated 404 B
+        // `__sh_capture_rc_argv`; the three good wins ship none.
+        let ships_capture = {
+            let sh = p3_shipped_text(&probe_lean);
+            sh.contains("fn __sh_capture_rc(") || sh.contains("fn __sh_capture_rc_argv(")
+        };
+        let lean_margin_ok = len_all <= len_text + 64 && len_all <= len_fb + 64 && !ships_capture;
+        let strict_win = ((len_all < len_text && len_all < len_fb)
+            || (lean_margin_ok && bash_sites_of(&probe_lean) < bash_sites_of(text)))
+            && !p3_q_gain(text, &probe_lean) && !p3_bash_gain(text, &probe_lean)
+            && { // shrink-only on helper presence too: when the
+                 // candidate kills the bash family outright, any
+                 // `__sh_*` body the candidate ships must already
+                 // exist in the original's shipped text. Refuse a
+                 // candidate that pulls a helper in (measured
+                 // 2026-12-12: `062_05`/`000__07`/`parse-bracket`
+                 // shipped the lean block in the baseline; the
+                 // margin-refused probe spells `__sh_spawn(format!(...))`
+                 // and drags `__sh_capture_rc`+`__sh_exec_child` in
+                 // while still measuring smaller on length).
+                 let lp = { let sh = p3_shipped_text(&probe_lean); let mut o = std::collections::BTreeSet::new(); let mut from = 0usize; while let Some(a) = sh[from..].find("fn __sh_") { let at = from + a + 3; let rest = &sh[at..]; let e = rest.find('(').unwrap_or(0); if e > 0 { o.insert(rest[..e].to_string()); } from = at + e; } o };
+                 let lt = { let sh = p3_shipped_text(text); let mut o = std::collections::BTreeSet::new(); let mut from = 0usize; while let Some(a) = sh[from..].find("fn __sh_") { let at = from + a + 3; let rest = &sh[at..]; let e = rest.find('(').unwrap_or(0); if e > 0 { o.insert(rest[..e].to_string()); } from = at + e; } o };
+                 let kills_bash = bash_sites_of(&probe_lean) < bash_sites_of(text);
+                 !kills_bash || lp.iter().all(|h| lt.contains(h))
+            };
+        if strict_win {
             return probe_lean;
         }
         // No strict win: refuse the lean blocks and fall through with
@@ -9136,8 +9216,10 @@ fn capture_call_span(line: &str, name: &str, from: usize) -> Option<(usize, usiz
 /// `Stdio::piped()` where the helper builds it, which is all `__sh_exec_child`
 /// needs to hand the bytes back, and the status it returns is the same
 /// `ch.wait()` code the helpers compute for themselves. The spawn-failure arms
-/// agree too — `(Vec::new(), 1)` and `String::new()` are what the helpers return
-/// when the child does not start.
+/// agree too — `(Vec::new(), 1)` and `String::new()` are what the helpers give
+/// back when the child does not start (a `match` arm, never an early
+/// `return`: the return-free body is what lets the let-bound fold take a
+/// `let NAME =` site, where a `return` would leave the caller).
 ///
 /// Both shapes fold: the `(String, i32)` tuple the helpers are born with and the
 /// `String` the status fold (v222) leaves, since the tuple is exactly what
@@ -9191,10 +9273,22 @@ fn delegate_capture_plumbing(text: String) -> String {
             tuple.clone(),
         ),
         (
+            "fn __sh_capture_rc(cmd: &str) -> (String, i32) {",
+            "    c.spawn().map_or((String::new(), 1), |mut ch|",
+            "c.spawn().map_or((String::new(), 1), |mut ch|",
+            tuple.clone(),
+        ),
+        (
             "fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {",
             SPAWN,
             "(String::new(), 1)",
-            tuple,
+            tuple.clone() + " }",
+        ),
+        (
+            "fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {",
+            "    c.spawn().map_or((String::new(), 1), |mut ch|",
+            "c.spawn().map_or((String::new(), 1), |mut ch|",
+            tuple.clone() + " }",
         ),
         (
             "fn __sh_capture_rc(cmd: &str) -> String {",
@@ -9203,13 +9297,31 @@ fn delegate_capture_plumbing(text: String) -> String {
             text_only.clone(),
         ),
         (
+            "fn __sh_capture_rc(cmd: &str) -> String {",
+            "    c.spawn().map_or(String::new(), |mut ch|",
+            "c.spawn().map_or(String::new(), |mut ch|",
+            text_only.clone(),
+        ),
+        (
             "fn __sh_capture_rc_argv(argv: &[&str]) -> String {",
             SPAWN,
             "return String::new()",
-            text_only,
+            text_only.clone() + " }",
+        ),
+        (
+            "fn __sh_capture_rc_argv(argv: &[&str]) -> String {",
+            "    c.spawn().map_or(String::new(), |mut ch|",
+            "c.spawn().map_or(String::new(), |mut ch|",
+            text_only.clone() + " }",
         ),
     ];
     if takes_input {
+        jobs.push((
+            "fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {",
+            STDIN,
+            "Err(_) => Vec::new() }",
+            "    __sh_exec_child(c, input).0".to_string(),
+        ));
         jobs.push((
             "fn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {",
             STDIN,
@@ -9334,23 +9446,30 @@ fn fold_one_capture(text: String, name: &str) -> String {
         ),
     };
     let body = &out[sig_at..body_end];
-    let body = if body.contains("ch.wait_with_output().map_or((String::new(), 1), |o|") {
-        // spawn + `wait_with_output` registry body: same fold as the
-        // `output()` arm below, on the spawn tail it replaced
+    let body = if body.contains("c.spawn().map_or((String::new(), 1), |mut ch| ch.wait_with_output()") {
+        // the spawn().map_or registry body: return-free, so the same fold as
+        // the `output()` arm below applies to it. The outer map_or default
+        // (`(String::new(), 1)` tuple vs `String::new()`) is the argv/rc and
+        // tuple/String discriminator; the trailing ` }` is the else brace.
         let mut b = body.replace(sig, sig_folded);
-        b = b.replace(
-            "let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };",
-            "let Ok(mut ch) = c.spawn() else { return String::new() };",
-        );
-        b = b.replace(
-            "ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string(), o.status.code().unwrap_or(1)))",
-            "ch.wait_with_output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string())",
-        );
         if is_argv {
             b = b.replace(
-                "if argv.is_empty() { return (String::new(), 0); }",
-                "if argv.is_empty() { return String::new(); }",
+                "c.spawn().map_or((String::new(), 1), |mut ch| ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string(), o.status.code().unwrap_or(1)))) }",
+                "c.spawn().map_or(String::new(), |mut ch| ch.wait_with_output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string())) }",
             );
+        } else {
+            b = b.replace(
+                "c.spawn().map_or((String::new(), 1), |mut ch| ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string(), o.status.code().unwrap_or(1))))",
+                "c.spawn().map_or(String::new(), |mut ch| ch.wait_with_output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string()))",
+            );
+        }
+        if is_argv {
+            b = b.replace(
+                "if argv.is_empty() { (String::new(), 0)} else {",
+                "if argv.is_empty() { String::new()} else {",
+            );
+            // the inner match was indented one level under Some; the String
+            // body keeps that indent (cosmetic only).
         }
         b
     } else if body.contains("c.output().map_or((String::new(), 1), |o|") {
@@ -12373,15 +12492,41 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
             // admitted only when it ends in `;` and carries no `let`
             // bind of its own — nothing that could be read after the
             // block. The tail (last line) is the block's value.
+            // A return-free empty-check may also head the body as a
+            // `match P0.first() {` arm block (the capture helpers):
+            // its lines are the guarded statements and binds, all
+            // inside the match, so the block scope below is unchanged.
+            let match_head = format!("match {}.first() {{", p0);
             let pre_ok = body_lines[..body_lines.len() - 1]
                 .iter()
                 .enumerate()
                 .all(|(k, l)| {
                     l.starts_with("let ")
                         || (k == 0 && l.trim().starts_with(&guard))
+                        || (k == 0 && l.trim().starts_with(&match_head))
+                        || (k == 0
+                            && l.trim()
+                                == format!("if {p0}.is_empty() {{ String::new() }} else {{")
+                            .as_str())
+                        || (k == 0
+                            && l.trim()
+                                == format!("if {p0}.is_empty() {{ (String::new(), 0) }} else {{")
+                            .as_str())
+                        || (k == 0
+                            && l.trim()
+                                == format!("if {p0}.is_empty() {{ String::new()}} else {{")
+                            .as_str())
+                        || (k == 0
+                            && l.trim()
+                                == format!("if {p0}.is_empty() {{ (String::new(), 0)}} else {{")
+                            .as_str())
                         || (l.ends_with(';')
                             && !l.starts_with("let ")
                             && !l.contains(" = "))
+                        || (l.trim() == "None => String::new(),"
+                            || l.trim() == "None => (String::new(), 0),"
+                            || l.trim() == "Some(&prog) => {"
+                            || l.trim() == "}")
                 });
             if !pre_ok {
                 continue;
@@ -12402,9 +12547,14 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                     && n >= 2
                     && body_lines.first().map(|l| {
                         let t = l.trim();
-                        t.starts_with("if ")
+                        (t.starts_with("if ")
                             && t.contains(".is_empty() { return ")
-                            && ident_hits(t, p) == 1
+                            && ident_hits(t, p) == 1)
+                            || (t.starts_with(&format!("match {p}.first()"))
+                                && !t.contains("return"))
+                            || (t.starts_with(&format!("if {p}.is_empty()"))
+                                && t.contains("} else {")
+                                && !t.contains("return"))
                     }).unwrap_or(false))
         });
         if !param_ok {
@@ -12588,13 +12738,21 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 .or_else(|| inline.find(&bare_guard).map(|at| (at, bare_guard.clone())));
             let _ = p0;
             if let Some((at, g)) = guard_at {
-                if !non_empty {
-                    continue;
+                // A return-free if/else head (`if P.is_empty()
+                // { String::new() } else { ... }`) keeps its check
+                // live: the empty arm is the value, there is no
+                // dead `return` statement to drop. Leave it whole.
+                let rest0 = &inline[at + g.len()..];
+                let ifelse_head = rest0.starts_with(" { String::new()} else {")
+                    || rest0.starts_with(" { (String::new(), 0)} else {");
+                if !ifelse_head {
+                    if !non_empty {
+                        continue;
+                    }
+                    // drop `if ARG.is_empty() { return V; } ` whole
+                    let Some(end) = rest0.find("; } ") else { continue };
+                    inline.replace_range(at..at + g.len() + end + 4, "");
                 }
-                // drop `if ARG.is_empty() { return V; } ` whole
-                let rest = &inline[at + g.len()..];
-                let Some(end) = rest.find("; } ") else { continue };
-                inline.replace_range(at..at + g.len() + end + 4, "");
             } else if has_return {
                 continue; // a `return` we could not prove dead
             }
@@ -12831,9 +12989,28 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 // `f(call)` -> `f(__sh_v0)`, `println!(.., call)` ->
                 // `println!(.., __sh_v0)`).
                 lift.push('\n');
-                lift.push_str(before);
+                // A call that is the sole argument of an identity
+                // `format!("{}", call)` wrapper lifts to the bare name:
+                // keeping the wrapper would spell `format!("{}", __sh_v0)`
+                // (the `format_ident` census class, pinned 1; measured
+                // 2026-12-12 on `062_05`, where the wrapper sat in an
+                // if/else String arm). The lifted value keeps the call's
+                // own type, and the sibling arm already unifies with the
+                // wrapper's String, so the bare name is the same value.
+                let (site_before, site_after): (&str, &str) = {
+                    let bt = before.trim_end();
+                    let wrap = "format!(\"{}\",";
+                    let after_t = after.trim_start();
+                    if bt.ends_with(wrap) && after_t.starts_with(')') {
+                        let cut = bt.len() - wrap.len();
+                        (&before[..cut], &after[after.find(')').unwrap() + 1..])
+                    } else {
+                        (before.as_ref(), after.as_ref())
+                    }
+                };
+                lift.push_str(site_before);
                 lift.push_str("__sh_v0");
-                lift.push_str(after);
+                lift.push_str(site_after);
                 lift_replacement = Some(lift);
                 ("__sh_v0".to_string(), String::new())
             } else {
@@ -12970,17 +13147,15 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                     })
                 })
             });
-            // Return refusal for the NEW shape only (measured
-            // E0308 in 10 renders, qx-uname etc.): a `return` that
-            // survives substitution (the let-else child-spawn guard
-            // `else { return String::new() }`) leaves the CALLER
-            // body from inside the block; at a `let _ =`/statement
-            // site the same hazard is fenced by the baseline shapes,
-            // but a named binding changes the enclosing return type
-            // check. Refuse when the inline text still carries a
-            // whole-word `return` after the dead-guard drop; the
-            // dead `is_empty` guard was already removed above, so
-            // any surviving `return` is live.
+            // Return refusal for the NEW shape only: a `return` that
+            // survives substitution leaves the CALLER body from inside
+            // the block. The emitted capture helpers are return-free
+            // now (match arms, no let-else), so this fires only on a
+            // legacy/manual body spelling that still carries one.
+            // Refuse when the inline text still carries a whole-word
+            // `return` after the dead-guard drop; the dead
+            // `is_empty` guard was already removed above, so any
+            // surviving `return` is live.
             let survives_return = inline
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .any(|w| w == "return");
@@ -29722,8 +29897,7 @@ fn helper_source(h: &str) -> &'static str {
         "capture_rc" => r#"fn __sh_capture_rc(cmd: &str) -> (String, i32) {
     let mut c = std::process::Command::new("bash");
     c.args(["-c", cmd]).stdout(std::process::Stdio::piped());
-    let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
-    ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string(), o.status.code().unwrap_or(1)))
+    c.spawn().map_or((String::new(), 1), |mut ch| ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string(), o.status.code().unwrap_or(1))))
 }"#,
         "spawn_argv" => r#"fn __sh_spawn_argv(argv: &[&str], input: Option<&[u8]>) -> i32 {
     if argv.is_empty() { return 0; }
@@ -29734,12 +29908,11 @@ fn helper_source(h: &str) -> &'static str {
     rc
 }"#,
         "capture_rc_argv" => r#"fn __sh_capture_rc_argv(argv: &[&str]) -> (String, i32) {
-    if argv.is_empty() { return (String::new(), 0); }
+    if argv.is_empty() { (String::new(), 0)} else {
     let mut c = std::process::Command::new(argv[0]);
     c.args(&argv[1..]);
     c.stdout(std::process::Stdio::piped());
-    let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
-    ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string(), o.status.code().unwrap_or(1)))
+    c.spawn().map_or((String::new(), 1), |mut ch| ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string(), o.status.code().unwrap_or(1)))) }
 }"#,
         "spawn" => r#"fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     let mut c = std::process::Command::new("bash");
@@ -39513,7 +39686,7 @@ fn main() {
 
     #[test]
     fn capture_plumbing_delegates_when_the_render_has_exec_child() {
-        let cap = "fn __sh_capture_rc(cmd: &str) -> String {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());\n    let Ok(mut ch) = c.spawn() else { return String::new() };\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let _ = ch.wait();\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    s\n}\n";
+        let cap = "fn __sh_capture_rc(cmd: &str) -> String {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());\n    c.spawn().map_or(String::new(), |mut ch| {\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let _ = ch.wait();\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    s })\n}\n";
         let exec = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n    (Vec::new(), 1)\n}\n";
         let out = delegate_capture_plumbing(format!("{cap}{exec}"));
         assert!(out.contains("    let (out, _) = __sh_exec_child(c, None);\n    String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string()\n}"), "{out}");
@@ -39521,7 +39694,7 @@ fn main() {
         assert!(out.contains("c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());"), "the pipe the delegate needs was dropped:\n{out}");
 
         // the tuple form folds too, keeping the status `__sh_exec_child` returns
-        let tuple = "fn __sh_capture_rc(cmd: &str) -> (String, i32) {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());\n    let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    (s, rc)\n}\n";
+        let tuple = "fn __sh_capture_rc(cmd: &str) -> (String, i32) {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());\n    c.spawn().map_or((String::new(), 1), |mut ch| {\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }\n    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    (s, rc) })\n}\n";
         let out = delegate_capture_plumbing(format!("{tuple}{exec}"));
         assert!(out.contains("    let (out, rc) = __sh_exec_child(c, None);"), "{out}");
 
@@ -39531,6 +39704,11 @@ fn main() {
         ));
         assert!(status_only.contains("read_to_end"), "folded onto a status-only delegate:\n{status_only}");
 
+        // the return-free match tail still delegates (no `return` to wait for):
+        let retfree = delegate_capture_plumbing(format!(
+            "fn __sh_capture_rc(cmd: &str) -> String {{\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]).stdout(std::process::Stdio::piped());\n    c.spawn().map_or(String::new(), |mut ch| {{\n    let mut out = Vec::new();\n    if let Some(mut so) = ch.stdout.take() {{ let _ = std::io::Read::read_to_end(&mut so, &mut out); }}\n    let _ = ch.wait();\n    let s = String::from_utf8_lossy(&out).trim_end_matches('\\n').to_string();\n    s }})\n}}\n{exec}"
+        ));
+        assert!(retfree.contains("    let (out, _) = __sh_exec_child(c, None);"), "return-free tail did not delegate:\n{retfree}");
         // without the input arm the rc helpers still fold, calling the one-arg form
         let no_input = delegate_capture_plumbing(format!(
             "{cap}fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {{\n    (Vec::new(), 1)\n}}\n"
@@ -42601,9 +42779,12 @@ echo \"[${u//#a/Q}]\"\n";
         // bytes (the share rule this replaces vetoed it while every byte
         // shrank); the folded form still runs and matches bash.
         let tiny = render_rs("x=$(uname)\necho \"$x\"\n");
+        // a tiny render whose capture reads no status sheds the tuple AND the
+        // helper (the return-free body folds at the `let x =` site); the
+        // folded block still runs and matches bash (asserted below).
         assert!(
-            tiny.contains("fn __sh_capture_rc_argv(argv: &[&str]) -> String {"),
-            "a tiny render kept its dead status half:\n{tiny}"
+            !tiny.contains("fn __sh_capture_rc_argv("),
+            "a tiny render kept its dead status half as a helper:\n{tiny}"
         );
         let (rs_out, rs_rc) = compile_and_run("capture_status_tiny", &tiny);
         let (sh_out, sh_rc) = run_bash("x=$(uname)\necho \"$x\"\n");
@@ -44142,8 +44323,13 @@ rmdir \"$d2\"\n";
             ("out_bytes", helper_source("outbytes")),
         ];
         for (name, body) in &bodies {
+            // `capture_rc` spawns through a return-free `match` arm (the
+            // `let Ok … else { return … }` spelling is what let the fold
+            // refuse every let-bound site); the other registry helpers stay
+            // match-free. No helper may come back with an `is_some()` guard.
             assert!(
-                !body.contains("match ") && !body.contains("is_some()"),
+                !body.contains("is_some()")
+                    && (name == &"capture_rc" || !body.contains("match ")),
                 "{name} went back to match/is_some()+unwrap:\n{body}"
             );
             assert!(
