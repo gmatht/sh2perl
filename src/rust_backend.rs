@@ -12652,6 +12652,17 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 continue;
             }
         }
+        // [let_bodies lift] When the call sits in a position the bare
+        // block cannot stand in (macro operand, call argument,
+        // condition head, paren tail — measured rustc accepts a
+        // paren-wrapped block there, but the fold's tail rule turns
+        // `f({..};` into a delimiter break and the abandoned
+        // multiline-span cure grew renders), the call lifts to a
+        // preceding `let __sh_v0 = {body};` statement and the site
+        // reads the new name. `lift: Some(..)` carries the whole
+        // replacement LINE (lift stmt + site line); `None` keeps the
+        // in-place block form below, byte-for-byte.
+        let mut lift_replacement: Option<String> = None;
         let (replacement, tail) = if let_bound {
             // The block is an expression, so it may stand wherever the
             // call stood (a `let _ =` value, a `__SH_RC.set(..)`
@@ -12704,28 +12715,152 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 || in_call_args
                 || paren_tail
             {
-                continue;
-            }
-            let _ = &before;
-            // The block is one expression; when the call's own `;`
-            // follows it stays, and when the body's tail needs none
-            // the block needs none either. `let _ =` sites take the
-            // call's `;` as the statement end.
-            let tail = if after.trim() == ";" || after.trim().is_empty() {
-                after
+                // [let_bodies lift] refuse the in-place block, but a
+                // lift may still convert the site when it is SAFE:
+                // (a) the whole call sits on ONE line inside an
+                // enclosing paren depth that returns to the line's
+                // start depth by the line end (no bracket crosses
+                // the statement boundary — checked against the
+                // rendered line text below via `after`);
+                // (b) the lift name is fresh: `__sh_v0` occurs
+                // nowhere in the file;
+                // (c) no `;` of the call line precedes the call
+                // except as the statement's own end (a preceding
+                // `;` in `before` means the call follows another
+                // statement on the same line — the earlier split
+                // lines in the corpus are all separate statements,
+                // but a `;` inside a for-header or closure body on
+                // this line would put the lift inside a block that
+                // closes before the site reads it);
+                // (d) the enclosing construct is not a closure
+                // (`|..| call` on this line): the lift would bind
+                // outside the closure body scope where the site
+                // reads it. Textual: a `|` before the call on this
+                // line refuses.
+                let bt2 = before.trim_end();
+                let cond_lift = !(cond_pos && after.trim_start().starts_with('{'));
+                let macro_lift = before.contains("!(");
+                let callarg_lift = in_call_args;
+                let paren_lift = paren_tail;
+                let liftable_pos = cond_lift || macro_lift || callarg_lift || paren_lift;
+                let fresh = !text.contains("__sh_v0")
+                    && !text.contains("__sh_v1");
+                // a `;` before the call (outside strings is hard to
+                // prove textually; any `;` in `before` refuses — the
+                // body strings that carry `;` in arguments sit AFTER
+                // the call name, i.e. in `args`, not in `before`).
+                let semi_before = before.contains(';');
+                // a closure `|` before the call on this line refuses
+                // (also rejects `||` logical-or: `a || call` — the
+                // lift would bind before the `||`, changing
+                // short-circuit: the call would run unconditionally.
+                // Conservative and correct.)
+                let pipe_before = before.contains('|');
+                // Chain-flip refusal (measured `double-bracket-and-chain`
+                // +58 B): when this helper's body calls
+                // `__sh_exec_child` AND another lone helper in the
+                // file also calls it (`__sh_spawn` + `__sh_spawn_argv`
+                // pair), lifting this one keeps the sibling from
+                // inlining at its own site and the pair nets
+                // positive. Refuse the lift in that pair case; the
+                // in-place block form is untouched.
+                let chain_risk = inline.contains("__sh_exec_child(") && {
+                    lines.iter().enumerate().filter(|(k, l)| {
+                        *k != i && l.starts_with("fn __sh_")
+                    }).any(|(k, l)| {
+                        let name2 = l[3..].split('(').next().unwrap_or("");
+                        !name2.is_empty()
+                            && text.matches(&format!("fn {name2}(")).count() == 1
+                            && text.matches(&format!("{name2}(")).count() == 2
+                            && lines[k..k + 8].iter().any(|bl| bl.contains("__sh_exec_child("))
+                    })
+                };
+                if !liftable_pos
+                    || !fresh
+                    || semi_before
+                    || pipe_before
+                    || call_line < main_at
+                    || lines.iter().position(|l| l.starts_with("fn ")) == Some(i)
+                    || chain_risk
+                {
+                    continue;
+                }
+                let _ = bt2;
+                // Build the lift: statement line(s) + site line.
+                // The lift statement carries the substituted body as
+                // a braced block; when it exceeds 200 bytes it
+                // splits at `; ` seams like the in-place form (the
+                // seam scan is shared below via `inline`).
+                let mut lift = String::new();
+                let indent_len = before.len() - before.trim_start().len();
+                let indent = &before[..indent_len.min(before.len())];
+                let stmt = format!("let __sh_v0 = {{{inline}}}");
+                if stmt.len() + indent.len() > 200 {
+                    // refuse unless every `; `-seam piece fits (the
+                    // in-place split rule, restated for the lift)
+                    let mut in_q2: Option<u8> = None;
+                    let mut esc2 = false;
+                    let mut bad2 = false;
+                    for ch in inline.bytes() {
+                        if esc2 { esc2 = false; continue; }
+                        if ch == b'\\' { esc2 = true; continue; }
+                        match in_q2 {
+                            None if ch == b'"' || ch == b'\'' => in_q2 = Some(ch),
+                            Some(q) if ch == q => in_q2 = None,
+                            Some(_) if ch == b';' => bad2 = true,
+                            _ => {}
+                        }
+                    }
+                    if bad2 {
+                        continue;
+                    }
+                    let pieces: Vec<&str> = inline.split("; ").collect();
+                    if !pieces.iter().all(|pc| pc.len() + indent.len() + 20 <= 200) {
+                        continue;
+                    }
+                    lift.push_str(&format!("{indent}let __sh_v0 = {{"));
+                    for (k2, pc) in pieces.iter().enumerate() {
+                        if k2 > 0 {
+                            lift.push_str(&format!(";\n{indent}"));
+                        }
+                        lift.push_str(pc);
+                    }
+                    lift.push_str("};");
+                } else {
+                    lift.push_str(&format!("{indent}{stmt};"));
+                }
+                // site line: before + name + after, verbatim (the
+                // call's parens stay: `(call)` -> `(__sh_v0)`,
+                // `f(call)` -> `f(__sh_v0)`, `println!(.., call)` ->
+                // `println!(.., __sh_v0)`).
+                lift.push('\n');
+                lift.push_str(before);
+                lift.push_str("__sh_v0");
+                lift.push_str(after);
+                lift_replacement = Some(lift);
+                ("__sh_v0".to_string(), String::new())
             } else {
-                ";"
-            };
-            (format!("{{{inline}}}"), tail)
+                let _ = &before;
+                // The block is one expression; when the call's own `;`
+                // follows it stays, and when the body's tail needs none
+                // the block needs none either. `let _ =` sites take the
+                // call's `;` as the statement end.
+                let tail = if after.trim() == ";" || after.trim().is_empty() {
+                    after
+                } else {
+                    ";"
+                };
+                (format!("{{{inline}}}"), tail.to_string())
+            }
         } else if statement {
             if !before.trim().is_empty() || !(after.trim() == ";" || after.trim().is_empty()) {
                 continue;
             }
             // a body that carries its own `;` takes the call's with it
             let tail = if inline.ends_with(';') { "" } else { after };
-            (inline.clone(), tail)
+            (inline.clone(), tail.to_string())
         } else {
-            (format!("({inline})"), after)
+            (format!("({inline})"), after.to_string())
         };
         // [let_bodies] a block over the 200-byte row breaks at its own
         // `; ` seams (one statement per line, the established block
@@ -12734,7 +12869,9 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         // leading indent and the closing `}`/`;` ride on their own
         // lines harmlessly. The census counts the SAME shipped text
         // the gates see, so a split that still crosses 200 refuses.
-        let new_line = if let_bound && format!("{before}{replacement}{tail}").len() > 200 {
+        let new_line = if let Some(lift) = &lift_replacement {
+            lift.clone()
+        } else if let_bound && format!("{before}{replacement}{tail}").len() > 200 {
             let indent_len = before.len() - before.trim_start().len();
             let indent = &before[..indent_len.min(before.len())];
             let stmt_ok = before.trim().is_empty()
@@ -12765,6 +12902,8 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
             }
             let pieces: Vec<&str> = inline.split("; ").collect();
             let fits = stmt_ok
+                && !before.contains('{')
+                && call_line >= main_at
                 && pieces.iter().all(|p| p.len() + indent.len() + 4 <= 200);
             if !fits {
                 continue;
@@ -12784,8 +12923,37 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         };
         // the census: no line may cross 200 bytes, and one already over it may
         // not grow (`longLineBytes` has 810 B in hand for the whole corpus)
-        if new_line.len() > 200 && new_line.len() > lines[call_line].len() {
+        if new_line.split('\n').any(|l| l.len() > 200 && lines[call_line].len() <= 200) {
             continue;
+        }
+        if !new_line.contains('\n') && new_line.len() > 200 && new_line.len() > lines[call_line].len() {
+            continue;
+        }
+        // Net guard (whole-file, for the chain flip measured on
+        // `double-bracket-and-chain` +58 B): inlining THIS helper
+        // (the `__sh_spawn` lift) can keep a SIBLING lone helper
+        // (`__sh_spawn_argv`) from inlining at its own site, so the
+        // pair nets positive even though each inline alone shrinks.
+        // The probe below disables the fold entirely, so it cannot
+        // see that interaction. Compare the SHIPPED lengths with the
+        // fold ON (the real pipeline): if the candidate does not
+        // ship strictly smaller than the folded original, refuse.
+        // Runs only for a lift (the in-place forms were measured
+        // flip-free against the baseline before this slice); the
+        // thread-local guard keeps the probe from recursing.
+        if lift_replacement.is_some() && !p3_fold_guard() {
+            let mut built = String::with_capacity(text.len());
+            for (j, l) in lines.iter().enumerate() {
+                if (i..=close_at).contains(&j) || (j == close_at + 1 && l.is_empty()) { continue; }
+                if j == call_line { built.push_str(&new_line); } else { built.push_str(l); }
+                built.push('\n');
+            }
+            // p3_shipped_len runs the real folds (incl. this one, via
+            // p3_shipped_tail) with the guard set inside the probe,
+            // so nested single-call inlines still happen there.
+            if p3_shipped_len(&built) >= p3_shipped_len(text) {
+                continue;
+            }
         }
         // Net guard for the lean-gate flip (checkqx-qx-var-mv): inlining
         // the exec-child tail makes the argv block ~75 B longer, so a
@@ -40715,7 +40883,11 @@ echo \"[${u//#a/Q}]\"\n";
         ] {
             let prog = render_rs(src);
             assert!(
-                prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv(") || prog.contains("'__b:{"),
+                prog.contains("__sh_spawn")
+                    || prog.contains("__sh_pipe_argv(")
+                    || prog.contains("'__b:{")
+                    || prog.contains("Command::new(")
+                    || prog.contains("let __sh_v0 = {"),
                 "a refused fs shape lost its exec route: {src:?}\n{prog}"
             );
         }
@@ -43809,13 +43981,14 @@ rmdir \"$d2\"\n";
         // `ls` spawns an argv child; `eval` a `bash -c` child.
         let src = "ls /nonexistent_sh2\neval \"echo hi\"\n";
         let out = render_rs(src);
-        // Both spawn entry points are used here, but a lone argv site
+        // Both spawn entry points are used here, but a lone site
         // may now inline to a direct `Command::new(argv[0])` child
-        // (the let-bound fold), so `fn __sh_spawn_argv(` may be gone
-        // exactly when that direct spelling is present. The bash
-        // string entry (`eval`) stays a helper.
+        // (the let-bound fold) or lift to a `let __sh_v0 = {..}`
+        // statement (the lift form), so a `fn __sh_spawn*(` may be
+        // gone exactly when its direct spelling is present. The
+        // bash string entry (`eval`) inlines the same way.
         assert!(
-            out.contains("fn __sh_spawn(")
+            (out.contains("fn __sh_spawn(") || out.contains("let __sh_v0 = {"))
                 && (out.contains("fn __sh_spawn_argv(") || out.contains("Command::new((")),
             "both spawn entry points should be emitted here:\n{out}"
         );
@@ -44061,6 +44234,7 @@ rm -rf \"$d\"\n";
         assert!(
             out.contains("__sh_spawn_argv(&[\"ls\", \"a.txt\"])")
                 || out.contains("Command::new(&[\"ls\",\"a.txt\"][0])")
+                || out.contains("Command::new((&[\"ls\", \"a.txt\"])[0])")
                 || out.contains("Command::new(a[0])"),
             "the bare command was collapsed away:\n{out}"
         );
