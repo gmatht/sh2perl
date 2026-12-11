@@ -1962,6 +1962,12 @@ fn inline_simple_helpers(
     // the shipped length strictly shrinks. No-op on any other shape.
     out = inline_case(&out);
 
+    // `$(cat FILE…)` captures inline the native `fs::read` body
+    // (`inline_catf`) when the shipped length strictly shrinks:
+    // the lone 1-operand site converts, multi-site renders refuse
+    // on the strict-shrink gate. No-op on any other shape.
+    out = inline_catf(&out);
+
     // Simplify `if { let __sh_buf = EXPR;  __sh_buf }` → `if EXPR`
     // This wrapper is left behind by `rc_strip` after it removes the
     // `__SH_RC.store(...)` tail from conditionally-rendered expressions.
@@ -5953,6 +5959,211 @@ fn inline_case(text: &str) -> String {
     if !head_out.is_empty() { head_out.push('\n'); }
     let mut cand = head_out;
     cand.push_str(tail);
+    // Vetoes + strict shrink, same shape as `inline_wait_all`.
+    let rc_rows = |t: &str| -> (usize, usize) {
+        let body = match t.find("\nfn main") { Some(i) => &t[i..], None => t };
+        let store = body.matches("__SH_RC.store(").count() + body.matches("__SH_RC.set(").count();
+        let solo = body
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                (l.starts_with("__SH_RC.store(") || l.starts_with("__SH_RC.load("))
+                    && l.ends_with(");")
+                    || ((l.starts_with("__SH_RC.set(") || l.starts_with("__SH_RC.get("))
+                        && l.ends_with(");"))
+            })
+            .count();
+        (store, solo)
+    };
+    let shipped0 = p3_shipped_text(text);
+    let shipped1 = p3_shipped_text(&cand);
+    let (s0, o0) = rc_rows(&shipped0);
+    let (s1, o1) = rc_rows(&shipped1);
+    if s1 > s0 || o1 > o0 {
+        return text.to_string();
+    }
+    let root_bytes = |t: &str| -> usize {
+        t.lines()
+            .take_while(|l| !l.starts_with("fn "))
+            .map(|l| l.len() + 1)
+            .sum()
+    };
+    if root_bytes(&shipped1) > root_bytes(&shipped0) {
+        return text.to_string();
+    }
+    let long_rows = |t: &str| -> (usize, usize) {
+        t.lines()
+            .filter(|l| l.len() > 200)
+            .fold((0usize, 0usize), |(_n, b), l| (_n + 1, b + l.len()))
+    };
+    let (n0, b0) = long_rows(&shipped0);
+    let (n1, b1) = long_rows(&shipped1);
+    if n1 > n0 || b1 > b0 {
+        return text.to_string();
+    }
+    if p3_shipped_len(&cand) < p3_shipped_len(text) { cand } else { text.to_string() }
+}
+
+fn inline_catf(text: &str) -> String {
+    // `__sh_catf(&vec![…])` is the `$(cat FILE…)` capture helper
+    // (`native_capture_value`'s `"cat"` arm): concat `fs::read` lossy
+    // text of every operand, `None` on the FIRST missing file, then
+    // strip ALL trailing newlines (bash `$(…)`). Its lone 1-operand
+    // site (`heredoc-with-redirect-same-line`: `let __sh_ch =
+    // __sh_catf(&vec![__SHV_tmpf.borrow().clone()]);` inside a
+    // `print!` argument) inlines the body as a braced block when the
+    // shipped length strictly shrinks; the 2-site renders refuse on
+    // the strict-shrink gate (block overhead x2 > def). `return None`
+    // cannot be spelled inside a block in value position (it would
+    // exit the enclosing fn — measured E0308 at `fn main()`), so the
+    // block carries a plain `ok` flag + `break` and yields `None`
+    // exactly where the helper's early return did. Same veto shape
+    // as `inline_wait_all`: shipped register rows, shipped root
+    // bytes, shipped long lines, then strict shipped shrink.
+    // Admission is an exact normalized-body match against the
+    // registry def (comment-stripping norm, as `inline_case`), so a
+    // hand-varied body keeps the helper.
+    let def = "fn __sh_catf(argv: &[String]) -> Option<String> {";
+    if !text.contains(def) || text.matches("__sh_catf(").count() < 2 {
+        return text.to_string();
+    }
+    let norm = |s: &str| -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for l in s.lines() {
+            let cut = l.find("//").unwrap_or(l.len());
+            let code = l[..cut].trim();
+            if !code.is_empty() { lines.push(code.to_string()); }
+        }
+        lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let expect = "fn __sh_catf(argv: &[String]) -> Option<String> { let mut out = String::new(); for p in argv { match std::fs::read(p) { Ok(d) => out.push_str(&String::from_utf8_lossy(&d)), Err(_) => return None, } } while out.ends_with('\\n') { out.pop(); } Some(out) }";
+    let def_start = match text.find(&format!("\n{def}")) {
+        Some(i) => i + 1,
+        None => match text.find(def) { Some(i) => i, None => return text.to_string() },
+    };
+    let def_close = match text[def_start..].find("\n}") {
+        Some(i) => def_start + i + 2,
+        None => return text.to_string(),
+    };
+    let norm_ok = norm(&text[def_start..=def_close]) == norm(expect);
+    if !norm_ok {
+        return text.to_string();
+    }
+    // Every `__sh_catf(` token must be the definition signature or a
+    // 1-arg `&vec![…]` operand list (the emitter's only shape); the
+    // operands ride inside the block's own `for p in &vec![…]` loop so
+    // each is evaluated exactly once, in order. Anything else (a
+    // bare variable, a call from another helper's body) refuses the
+    // file, so the def only dies when every site converted.
+    let block = |ops: &str| -> String {
+        p3_multiline_block(&format!(
+            "{{ let mut o = String::new(); let mut ok = true; for p in &vec![{ops}] {{ match std::fs::read(p) {{ Ok(d) => o.push_str(&String::from_utf8_lossy(&d)), Err(_) => {{ ok = false; break; }} }} }} if !ok {{ None }} else {{ while o.ends_with('\\n') {{ o.pop(); }} Some(o) }} }}"
+        ))
+    };
+    let mut cand = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut converted = 0usize;
+    loop {
+        let Some(rel) = rest.find("__sh_catf(") else { break };
+        if rest[..rel].ends_with("fn ") {
+            let upto = rel + "__sh_catf".len();
+            cand.push_str(&rest[..upto]);
+            rest = &rest[upto..];
+            continue;
+        }
+        let Some((_, close)) = capture_call_span(rest, "__sh_catf", rel) else {
+            return text.to_string();
+        };
+        let inner_start = rel + "__sh_catf".len() + 1;
+        let inner = rest[inner_start..close].trim();
+        let Some(ops) = inner.strip_prefix("&vec![") else {
+            return text.to_string();
+        };
+        let Some(ops) = ops.strip_suffix(']') else {
+            return text.to_string();
+        };
+        if ops.trim().is_empty() {
+            return text.to_string();
+        }
+        cand.push_str(&rest[..rel]);
+        cand.push_str(&block(ops));
+        converted += 1;
+        rest = &rest[close + 1..];
+    }
+    if converted == 0 {
+        return text.to_string();
+    }
+    cand.push_str(rest);
+    // Delete the def lines in the helper region (before `fn main`),
+    // collapsing one blank line the deletion leaves behind.
+    let main_at = cand.find("\nfn main").map(|x| x + 1).unwrap_or(cand.len());
+    let (head, tail) = cand.split_at(main_at);
+    let mut kept: Vec<String> = Vec::new();
+    let mut removed = false;
+    let mut lines_it = head.lines().peekable();
+    while let Some(l) = lines_it.next() {
+        if !removed && l.starts_with(def) {
+            removed = true;
+            while let Some(nl) = lines_it.next() {
+                if nl == "}" { break; }
+            }
+            continue;
+        }
+        kept.push(l.to_string());
+    }
+    if !removed {
+        return text.to_string();
+    }
+    let mut joined: Vec<&str> = Vec::new();
+    let mut prev_blank = false;
+    for l in &kept {
+        if l.is_empty() && prev_blank { continue; }
+        prev_blank = l.is_empty();
+        joined.push(l);
+    }
+    let mut head_out = joined.join("\n");
+    if !head_out.is_empty() { head_out.push('\n'); }
+    let mut cand = head_out;
+    cand.push_str(tail);
+    // The emitter wraps the call as `let __sh_ch = __sh_catf(ARGS);
+    // __SH_RC.store(if __sh_ch.is_some() { 0 } else { 1 }, …);
+    // __sh_ch.unwrap_or_default()`. Once the call becomes our block,
+    // `rc_barrier` reads the block's `for`/`match`/`while` text on
+    // that store's line as a plan barrier and the store survives to
+    // shipped text (measured: rcStore 1→2, blocking the inline). The
+    // status is determined by the block itself, and nothing between
+    // the store and `unwrap_or_default()` can observe `$?`, so fold
+    // the wrapper away here. Any later `$?` read keeps the value the
+    // register plan proved dominated by this store only where the
+    // plan fused it; where the plan dropped the store as dead, no
+    // reader observed it. Same surgery class as the lean tail-fold,
+    // scoped to this one proved emitter shape.
+    {
+        let mut fixed = String::with_capacity(cand.len());
+        let mut rest = cand.as_str();
+        let mut applied = false;
+        while let Some(at) = rest.find("__SH_RC.store(if __sh_ch.is_some() { 0 } else { 1 }") {
+            let prefix_ok = rest[..at].ends_with("}; ");
+            let tail_at = at + "__SH_RC.store(if __sh_ch.is_some() { 0 } else { 1 }".len();
+            let after = &rest[tail_at..];
+            let close = match after.find(", Ordering::Relaxed); __sh_ch.unwrap_or_default()") {
+                Some(c) => c,
+                None => break,
+            };
+            if !prefix_ok { break; }
+            let store_end = tail_at + close + ", Ordering::Relaxed);".len();
+            fixed.push_str(&rest[..at]);
+            if fixed.ends_with("; ") { fixed.truncate(fixed.len() - 2); }
+            fixed.push(';');
+            let mut next = &rest[store_end..];
+            if next.starts_with(' ') { next = &next[1..]; }
+            rest = next;
+            applied = true;
+            if !rest.contains("__SH_RC.store(if __sh_ch.is_some()") { break; }
+        }
+        fixed.push_str(rest);
+        if applied { cand = fixed; }
+    }
     // Vetoes + strict shrink, same shape as `inline_wait_all`.
     let rc_rows = |t: &str| -> (usize, usize) {
         let body = match t.find("\nfn main") { Some(i) => &t[i..], None => t };
