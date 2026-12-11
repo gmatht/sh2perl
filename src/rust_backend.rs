@@ -385,9 +385,6 @@ pub struct Render {
     /// an echo word's expansion is failure-guarded (an arith parse
     /// error or a bad substitution suppresses the print and sets rc 1)
     word_fail_guard: bool,
-    /// some echo used `-e`, so `__sh_print_words` must keep its `esc`
-    /// branch (and its `__sh_echo_esc` dependency). Set by `echo_parts`.
-    print_words_esc: bool,
     /// the shared `RuntimeFootprint` verdict: this program uses no
     /// redirect/capture/pipeline construct, so prints can go straight to
     /// `print!` (set once before rendering).
@@ -1822,8 +1819,8 @@ fn fold_lit_to_string_in_fmt_args(text: String) -> String {
 /// * `__sh_fdir("LIT")`        → `std::path::Path::new("LIT").is_dir()`  (always)
 /// * `__sh_freg("LIT")`        → `std::path::Path::new("LIT").is_file()`  (always)
 /// * `__sh_puts("LIT")`        → `print!("{}", "LIT")`  (only when sinks dead)
-/// * `__sh_print_words(&[vec![EXPR]], true, false)` → `println!("{}", EXPR)`
-///   and the `echo -n` spelling `…, false, false)` → `print!("{}", EXPR)`
+/// * `__sh_print_words(&[vec![EXPR]], true)` → `println!("{}", EXPR)`
+///   and the `echo -n` spelling `…, false)` → `print!("{}", EXPR)`
 ///   (only when the sink-check tail is provably dead — i.e. no sink is
 ///   ever activated AND `__SH_ARITH_WORD_FAIL` is never set)
 fn inline_simple_helpers(
@@ -1910,8 +1907,8 @@ fn inline_simple_helpers(
         inline_str_arg_helper(&mut out, "__sh_puts",
             |lit| format!("print!(\"{{}}\", {})", lit));
 
-        // __sh_print_words(&[vec![EXPR]], true, false) → println!("{}", EXPR)
-        // __sh_print_words(&[vec![EXPR]], false, false) → print!("{}", EXPR)
+        // __sh_print_words(&[vec![EXPR]], true) → println!("{}", EXPR)
+        // __sh_print_words(&[vec![EXPR]], false) → print!("{}", EXPR)
         inline_print_words(&mut out, true);
     } else if !out.contains("__SH_ARITH_WORD_FAIL.store(true") {
         // The file captures or redirects SOMEWHERE, so the whole-file test
@@ -5109,12 +5106,14 @@ fn inline_str_arg_helper(text: &mut String, name: &str, expand: impl Fn(&str) ->
     }
 }
 
-/// Rewrite `__sh_print_words(&[vec![EXPR]], true, false)` → `println!("{}", EXPR)`
-/// and the `echo -n` spelling `…, false, false)` → `print!("{}", EXPR)`.
+/// Rewrite `__sh_print_words(&[vec![EXPR]], true)` → `println!("{}", EXPR)`
+/// and the `echo -n` spelling `…, false)` → `print!("{}", EXPR)`.
 /// Uses bracket-depth tracking (not a fixed suffix) so that expressions
 /// containing `]` or `]]` inside string literals or nested calls are handled.
-/// Only matches a single word with `esc=false`; any other form (multi-word
-/// or multi-vec joins, escape handling, dynamic flags) is left untouched.
+/// Only matches a single word; any other form (multi-word or multi-vec
+/// joins, dynamic flags) is left untouched. The helper has no escape
+/// flag: a `-e` echo routes to the `__sh_echo_esc` arm by construction,
+/// never through this call.
 ///
 /// The `nl` flag is a pure byte difference the two macros already encode —
 /// with sinks dead the helper reduces to `print!("{}", s)` (+ `\n` when
@@ -5205,7 +5204,7 @@ fn inline_print_words(text: &mut String, all_sites: bool) {
             None => break,
         };
         // After the `]` that closes `vec![`, we expect a second `]`
-        // (closing `&[`), then `, true, false)`, with optional whitespace.
+        // (closing `&[`), then `, true)`, with optional whitespace.
         let rest = &text[close + 1..];
         let mut j = 0;
         while j < rest.len() && rest.as_bytes()[j].is_ascii_whitespace() {
@@ -5227,12 +5226,11 @@ fn inline_print_words(text: &mut String, all_sites: bool) {
             j += 1;
         }
         // `nl` picks the macro spelling: `true` → println! (word + '\n'),
-        // `false` → print! (the `echo -n` form). `esc` must be literal
-        // `false` — the escape arm is the helper's __sh_echo_esc dependency.
-        let (flags, mac) = if rest[j..].starts_with(", true, false)") {
-            (", true, false)", "println!")
-        } else if rest[j..].starts_with(", false, false)") {
-            (", false, false)", "print!")
+        // `false` → print! (the `echo -n` form).
+        let (flags, mac) = if rest[j..].starts_with(", true)") {
+            (", true)", "println!")
+        } else if rest[j..].starts_with(", false)") {
+            (", false)", "print!")
         } else {
             search_from = at + pat.len();
             continue;
@@ -5288,17 +5286,17 @@ fn inline_print_words(text: &mut String, all_sites: bool) {
 /// optional newline + `__sh_sink`, so the call can be replaced by that
 /// body spelled out:
 ///
-///   `__sh_print_words(&[vec![EXPR]], false, false);` →
+///   `__sh_print_words(&[vec![EXPR]], false);` →
 ///   `{if !__SH_ARITH_WORD_FAIL.swap(false, Ordering::Relaxed){__sh_sink((EXPR).as_bytes());}}`
-///   `__sh_print_words(&[vec![EXPR]], true, false);` → same + `__sh_sink(b"\n");`
+///   `__sh_print_words(&[vec![EXPR]], true);` → same + `__sh_sink(b"\n");`
 ///
 /// Semantics are the helper's own, byte for byte: the arith-word-fail
 /// early return is preserved verbatim (even in files that `.store(true`
 /// it), and the sink routing is unchanged — only the join/one-word
 /// identity and the def are removed. Admission is whole-file: EVERY
 /// `__sh_print_words(` call site in the render must match the
-/// single-word shape with literal `esc=false` (multi-word joins,
-/// dynamic flags, and `esc=true` unescape sites refuse the file), and
+/// single-word shape (multi-word joins and dynamic flags refuse the
+/// file), and
 /// the shipped length (`p3_shipped_len`, which prunes the now-dead def)
 /// must strictly shrink — inlining costs ~40-55 B per call against the
 /// ~280 B def, so few-call files win and many-call files refuse.
@@ -5310,7 +5308,7 @@ fn inline_print_words_sink(text: &str) -> String {
     // Any call site that is not the single-word shape refuses the file:
     // the def must die for the inline to pay, and a leftover call would
     // keep it alive while every converted site grew.
-    let calls = text.matches("__sh_print_words(").count();
+    let calls = text.matches("__sh_print_words(").count() + text.matches("__sh_print_words_esc(").count();
     let sites = text.matches(pat).count();
     if calls == 0 || sites != calls - 1 {
         // `calls - 1` discounts the `fn __sh_print_words(` definition.
@@ -5348,7 +5346,7 @@ fn inline_print_words_sink(text: &str) -> String {
             i += 1;
         }
         let close = match found_close { Some(c) => c, None => return text.to_string() };
-        // After the `]` closing `vec![`: expect `], <nl>, false)`.
+        // After the `]` closing `vec![`: expect `], <nl>)`.
         let rest = &text[close + 1..];
         let mut j = 0;
         while j < rest.len() && rest.as_bytes()[j].is_ascii_whitespace() { j += 1; }
@@ -5356,10 +5354,10 @@ fn inline_print_words_sink(text: &str) -> String {
         let rest = &rest[j + 1..];
         let mut k = 0;
         while k < rest.len() && rest.as_bytes()[k].is_ascii_whitespace() { k += 1; }
-        let (flags, nl) = if rest[k..].starts_with(", true, false)") {
-            (", true, false", true)
-        } else if rest[k..].starts_with(", false, false)") {
-            (", false, false", false)
+        let (flags, nl) = if rest[k..].starts_with(", true)") {
+            (", true", true)
+        } else if rest[k..].starts_with(", false)") {
+            (", false", false)
         } else {
             return text.to_string();
         };
@@ -14310,7 +14308,7 @@ impl Render {
         // `__SH_OUT`/`__SH_OUTFILE_TL`; requesting either means some print
         // site could see an active sink, so the check must survive
         // (`sink_check_needed`). Every OTHER helper is sink-free.
-        if matches!(h, "puts" | "print_words") {
+        if matches!(h, "puts" | "print_words" | "print_words_noesc") {
             self.sink_check_needed = true;
         }
         if self.helpers.insert(h.to_string()) {
@@ -18135,7 +18133,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         if self.functions.contains(n) {
                             self.add_helper("print_words");
                             self.emit(&format!(
-                                "__sh_print_words(&[vec![format!(\"{{}} is a function\", {})]], true, false);",
+                                "__sh_print_words(&[vec![format!(\"{{}} is a function\", {})]], true);",
                                 Self::rust_str(n)
                             ));
                         }
@@ -18152,7 +18150,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             "pwd" => {
                 self.add_helper("print_words");
                 self.emit(&format!(
-                    "__sh_print_words(&[vec![std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()]], true, false);"
+                    "__sh_print_words(&[vec![std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()]], true);"
                 ));
                 self.emit("__SH_RC.store(0, Ordering::Relaxed);");
             }
@@ -19081,7 +19079,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         };
         self.add_helper("print_words");
         self.emit(&format!(
-            "__sh_print_words(&[vec![format!(\"{tag} {name}=\\\"{{}}\\\"\", {v})]], true, false);"
+            "__sh_print_words(&[vec![format!(\"{tag} {name}=\\\"{{}}\\\"\", {v})]], true);"
         ));
     }
 
@@ -19091,7 +19089,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         if names_only {
             self.add_helper("print_words");
             self.emit(&format!(
-                "__sh_print_words(&[vec![{}]], true, false);",
+                "__sh_print_words(&[vec![{}]], true);",
                 Self::rust_str_expr(name)
             ));
             return;
@@ -19124,7 +19122,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         text.push('}');
         self.add_helper("print_words");
         self.emit(&format!(
-            "__sh_print_words(&[vec![{}]], true, false);",
+            "__sh_print_words(&[vec![{}]], true);",
             Self::rust_str_expr(&text)
         ));
     }
@@ -21262,7 +21260,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         self.add_helper("print_words");
         let call = self.grep_matches_expr(args.first(), args.get(1), args.get(2));
         self.emit(&format!("let (__sh_mapped, __sh_res) = {call};"));
-        self.emit("if !__sh_mapped.is_empty() { __sh_print_words(&[vec![__sh_mapped]], true, false); }");
+        self.emit("if !__sh_mapped.is_empty() { __sh_print_words(&[vec![__sh_mapped]], true); }");
         self.emit("__SH_RC.store(__sh_res, Ordering::Relaxed);");
     }
 
@@ -22436,10 +22434,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             parts.push(Part::Words(self.words_expr(w)));
         }
         if esc {
-            // the `-e` unescape is a runtime branch in __sh_print_words;
-            // record that this program needs it (so the helper keeps its
-            // esc arm and its __sh_echo_esc dependency)
-            self.print_words_esc = true;
+            // the `-e` unescape rides the `__sh_print_words_esc` twin
             self.add_helper("echo_esc");
         }
         (parts, nl, esc)
@@ -22764,12 +22759,13 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             // evaluate — clear it first, then evaluate into a local,
             // print only on success, and report rc 1 on failure (bash
             // suppresses the whole simple command)
+            if esc { self.add_helper("print_words_noesc"); }
             self.add_helper("cat");
             self.emit("__SH_ARITH_WORD_FAIL.store(false, Ordering::Relaxed);");
             self.emit(&format!(
                 "{{ let __sh_wordlist = __sh_cat(&[{}]); let __sh_wordfail = __SH_ARITH_WORD_FAIL.swap(false, Ordering::Relaxed); \
-                 if !__sh_wordfail {{ __sh_print_words(&[__sh_wordlist], {}, {}); }} __SH_RC.store(if __sh_wordfail {{ 1 }} else {{ 0 }}, Ordering::Relaxed); }}",
-                ws.join(", "), nl, esc
+                 if !__sh_wordfail {{ {} }} __SH_RC.store(if __sh_wordfail {{ 1 }} else {{ 0 }}, Ordering::Relaxed); }}",
+                ws.join(", "), if esc { "__sh_print_words_esc(&[__sh_wordlist], ".to_string() + &nl.to_string() + ");" } else { format!("__sh_print_words(&[__sh_wordlist], {});", nl) }
             ));
         } else {
             // Printing words that are each a SINGLE element: the join loop
@@ -22846,7 +22842,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 return;
             }
             self.sink_check_needed = true;
-            self.emit(&format!("__sh_print_words(&[{}], {}, {});", ws.join(", "), nl, esc));
+            if esc { self.add_helper("print_words_noesc"); }
+            self.emit(&format!("{}{}", if esc { "__sh_print_words_esc" } else { "__sh_print_words" }, format!("(&[{}], {});", ws.join(", "), nl)));
             self.emit("__SH_RC.store(0, Ordering::Relaxed);");
         }
     }
@@ -22996,7 +22993,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             }
         } else {
             self.add_helper("print_words");
-            self.emit(&format!("__sh_print_words(&[vec![{call}]], false, false);"));
+            self.emit(&format!("__sh_print_words(&[vec![{call}]], false);"));
         }
         self.emit("__SH_RC.store(0, Ordering::Relaxed);");
     }
@@ -25155,7 +25152,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 }
                 let w = self.words_expr(value);
                 self.add_helper("print_words");
-                self.emit(&format!("__sh_print_words(&[{w}], {}, false);", newline));
+                self.emit(&format!("__sh_print_words(&[{w}], {});", newline));
                 self.emit("__SH_RC.store(0, Ordering::Relaxed);");
             }
             IrStmt::WriteFile { path, content, append } => {
@@ -27120,17 +27117,14 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         self.emit("");
         self.out.extend(decl_out.iter().cloned());
         for h in HELPER_ORDER {
-            // `print_words` has a no-`esc` twin: when no echo used `-e`,
-            // emit the variant that never references __sh_echo_esc and
-            // skip the `print_words` entry (so the 19-line unescaper is
-            // not dragged in).
-            if *h == "print_words" && self.helpers.contains("print_words") && !self.print_words_esc {
-                let src = helper_source("print_words_noesc");
-                self.emit(src);
-                self.emit("");
-                continue;
-            }
+            // `print_words` is two helpers now: the plain one always,
+            // and its `-e` twin (`print_words_noesc` key) only when some
+            // echo used `-e` (the emitters ask for it by that key).
             if *h == "print_words_noesc" {
+                if self.helpers.contains("print_words_noesc") {
+                    self.emit(helper_source("print_words_noesc"));
+                    self.emit("");
+                }
                 continue;
             }
             if self.helpers.contains(*h) {
@@ -27888,15 +27882,14 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
     match h {
         "wq" => &["q"],
         // `echo_esc` is NOT a dep here: when no echo used `-e` the emitter
-        // swaps in the `print_words_noesc` body (which never calls it), so
+        // body is a separate helper (`print_words_noesc` key, the `-e`
         // listing it unconditionally dragged the 19-line unescaper into
-        // every print_words render. The `-e` path sets `print_words_esc`
+        // every print_words render. The `-e` path asks for the twin
         // and adds `echo_esc` itself where it needs it.
         "print_words" => &["sink"],
         "echo_line" => &["echo_esc"],
-        // the no-`esc` variant never calls __sh_echo_esc — the `-e`
-        // support is compiled out of the helper when no echo used it
-        "print_words_noesc" => &["sink"],
+        // the `-e` twin unescapes for real: it needs the unescaper
+        "print_words_noesc" => &["sink", "echo_esc"],
         "sink" => &[],
         "pipe_argv" => &["sink"],
         "spawn" => &["sink", "exec_child"],
@@ -28565,32 +28558,29 @@ fn helper_source(h: &str) -> &'static str {
         "atof" => r#"fn __sh_atof(s: &str) -> f64 {
     s.trim().parse().unwrap_or(0.0)
 }"#,
-        "print_words" => r#"fn __sh_print_words(ws: &[Vec<String>], nl: bool, esc: bool) {
-    // a word's `$((…))` arith expansion FAILED (an empty positional
-    // makes the expanded text a syntax error) — bash suppresses the
-    // WHOLE simple command, not just the word
-    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::Relaxed) { return; }
-    let mut s = ws.iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" ");
-    let mut cut = false;
-    if esc { let (t, c) = __sh_echo_esc(&s); s = t; cut = c; }
-    // bash's `\c` stops all further output, the trailing newline included
-    if nl && !cut { s.push('\n'); }
-    __sh_sink(s.as_bytes());
-}"#,
-        // Same signature and call sites as `print_words`, but with the
-        // `-e` branch compiled out: emitted when no echo in the program
-        // used `-e`, so the 19-line `__sh_echo_esc` need not be dragged
-        // in. `esc` stays a parameter (call sites pass `false`) so the
-        // two variants are drop-in interchangeable.
-        "print_words_noesc" => r#"fn __sh_print_words(ws: &[Vec<String>], nl: bool, _esc: bool) {
-    // no echo in this program used -e, so `esc` is always false — the
-    // unescape arm (and its __sh_echo_esc dependency) is compiled out.
+        "print_words" => r#"fn __sh_print_words(ws: &[Vec<String>], nl: bool) {
     // a word's `$((…))` arith expansion FAILED (an empty positional
     // makes the expanded text a syntax error) — bash suppresses the
     // WHOLE simple command, not just the word
     if __SH_ARITH_WORD_FAIL.swap(false, Ordering::Relaxed) { return; }
     let mut s = ws.iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" ");
     if nl { s.push('\n'); }
+    __sh_sink(s.as_bytes());
+}"#,
+        // The `-e` twin of `print_words`: emitted only when some echo
+        // used `-e`, so the escape arm (and its `__sh_echo_esc`
+        // dependency) rides on its own helper and no plain print pays
+        // for the flag. Call sites pick the name at emit time.
+        "print_words_noesc" => r#"fn __sh_print_words_esc(ws: &[Vec<String>], nl: bool) {
+    // `echo -e`: unescape the joined words (the `\c` cut drops the
+    // trailing newline too, as bash does).
+    // a word's `$((…))` arith expansion FAILED (an empty positional
+    // makes the expanded text a syntax error) — bash suppresses the
+    // WHOLE simple command, not just the word
+    if __SH_ARITH_WORD_FAIL.swap(false, Ordering::Relaxed) { return; }
+    let mut s = ws.iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" ");
+    let (t, cut) = __sh_echo_esc(&s); s = t;
+    if nl && !cut { s.push('\n'); }
     __sh_sink(s.as_bytes());
 }"#,
         "outbytes" => r#"fn __sh_out_bytes(s: &str) {
@@ -36712,7 +36702,7 @@ mod tests {
         // is a runtime function, not plumbing
         let esc = render("a=one\necho -e \"v$a\\tw\"\n");
         assert!(
-            esc.contains("__sh_print_words(…, true)") || esc.contains("__sh_print_words(&["),
+            esc.contains("__sh_print_words_esc(&["),
             "echo -e lost its decoder route:\n{esc}"
         );
         assert!(esc.contains("__sh_echo_esc"), "echo -e has no decoder:\n{esc}");
@@ -37181,7 +37171,7 @@ mod tests {
         // `-Oz` text pass: no full-line comments, no indentation, no
         // long renderer-owned identifiers — and the result still
         // renders the same program.
-        let out = super::golf_rust("fn __sh_print_words(ws: &[Vec<String>]) {\n    // a comment\n    let mut s = String::new();\n    print!(\"{}\", s);\n}\nfn main() {\n    __sh_print_words(&[vec![\"hi\".to_string()]], true, false);\n}\n");
+        let out = super::golf_rust("fn __sh_print_words(ws: &[Vec<String>]) {\n    // a comment\n    let mut s = String::new();\n    print!(\"{}\", s);\n}\nfn main() {\n    __sh_print_words(&[vec![\"hi\".to_string()]], true);\n}\n");
         assert!(!out.contains("//"), "comment kept:\n{out}");
         assert!(!out.contains("__sh_print_words"), "long name kept:\n{out}");
         assert!(!out.contains('\n') || !out.contains("    "), "indent kept:\n{out}");
@@ -37924,13 +37914,13 @@ echo \"n=$# 1=[$1]\"\n";
             "every HELPER_ORDER entry must render a `fn __sh_` body"
         );
         // Variants SHARE a rendered name on purpose: `regex`/`regex_posix`
-        // differ only in the engine crate and `print_words`/`print_words_noesc`
-        // in whether the unescape arm exists, and exactly one of each pair is
+        // differ only in the engine crate, and exactly one of each pair is
         // emitted per program. Any OTHER collision means two unrelated helpers
         // could both be emitted under one name (a duplicate definition), so a
         // new collision has to be declared here deliberately.
         const VARIANTS: &[(&str, &str)] = &[
-            ("print_words", "print_words_noesc"),
+            // (print_words/print_words_noesc no longer share a name:
+            // the `-e` twin renders as `__sh_print_words_esc`.)
             ("regex", "regex_posix"),
             // W3 lean wrappers share the big body's name: the emitter now
             // requests ONLY the `_w` key, whose one-line body inlines back
