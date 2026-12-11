@@ -3037,7 +3037,16 @@ fn string_spawns_to_argv(text: &str) -> String {
     }
     let cand0_probe = p3_scaffold_bytes(&p3_folded_probe(&p3_injected(&cand0)));
     let orig = p3_scaffold_bytes(&p3_folded_probe(text));
-    if cand0_probe <= orig {
+    // The probe tie/growth here is charged on folded-but-unshipped text;
+    // a candidate whose capture sites the shipped folds convert to the
+    // lean inline block can ship smaller while measuring larger here,
+    // and that block reintroduces a `__sh_q(` quoting site the census
+    // gates shrink-only. Judge the tie on the shipped text instead:
+    // take the candidate only when it also ships strictly smaller
+    // than the original (the same bar the capture follow-up uses), so
+    // a probe loss that is a real shipped win still lands, and a
+    // probe tie that only reshuffles quoting refuses.
+    if (cand0_probe <= orig || p3_shipped_len(&cand0) < p3_shipped_len(text)) && !p3_q_gain(text, &cand0) {
         cand0
     } else {
         text.to_string()
@@ -3092,7 +3101,7 @@ fn string_spawns_to_argv_gated(text: &str) -> String {
         }).sum()
     };
     if bash_calls(&p3_injected(&cand0)) > 0 { return text.to_string(); }
-    if p3_shipped_len(&cand0) < p3_shipped_len(text) {
+    if p3_shipped_len(&cand0) < p3_shipped_len(text) && !p3_q_gain(text, &cand0) {
         cand0
     } else {
         text.to_string()
@@ -3260,7 +3269,7 @@ fn spawn_argv_to_block_gated(text: &str) -> String {
     let final_rc_gain = fin_cand.matches("__SH_RC").count() > fin_orig.matches("__SH_RC").count()
         || (rc_static(&fin_cand) && !rc_static(&fin_orig));
     if final_rc_gain { return text.to_string(); }
-    if p3_shipped_len(&cand0) < p3_shipped_len(text) {
+    if p3_shipped_len(&cand0) < p3_shipped_len(text) && !p3_q_gain(text, &cand0) {
         cand0
     } else {
         text.to_string()
@@ -3288,7 +3297,40 @@ fn string_captures_to_argv_gated(text: &str) -> String {
     if call_count("__sh_capture_rc") + call_count("__sh_spawn") > 0 {
         return text.to_string();
     }
-    if p3_shipped_len(&cand) < p3_shipped_len(text) {
+    let ship_cand = p3_shipped_len(&cand);
+    let ship_text = p3_shipped_len(text);
+    if ship_cand < ship_text && !p3_q_gain(text, &cand) {
+        return cand;
+    }
+    // The capture helpers shrank by ~116 B in this slice (spawn +
+    // `wait_with_output` replacing spawn + read_to_end + wait). That
+    // alone can flip this gate: the lean redirect block now ships a
+    // few bytes MORE than the string capture it replaces, so the
+    // byte bar refuses it and the render falls back to
+    // `__sh_capture_rc(&format!("{} < {}", .., __sh_q(file)))` —
+    // buying ~38 B with a new `__sh_q(` call site and a reachable
+    // `Command::new("bash")` body, both census-pinned shrink-only.
+    // Take the block when it strictly cuts both counts on the
+    // shipped texts and its byte loss is within the helper delta
+    // this slice removed: a block that wins that margin won against
+    // the old, larger helper too, so taking it restores the prior
+    // shipped form and grows no render against the baseline.
+    let shipped_q_bash = |t: &str| -> (usize, usize) {
+        let sh = p3_shipped_text(t);
+        let q = ["__sh_q(", "__sh_wq("].iter().map(|n| {
+            let mut c = 0usize; let mut from = 0usize;
+            while let Some(a) = sh[from..].find(n) {
+                let at = from + a;
+                if !(at >= 3 && &sh[at - 3..at] == "fn ") { c += 1; }
+                from = at + n.len();
+            }
+            c
+        }).sum();
+        (q, sh.matches("Command::new(\"bash\")").count())
+    };
+    let (qc, bc) = shipped_q_bash(&cand);
+    let (qt, bt) = shipped_q_bash(text);
+    if qc < qt && bc < bt && ship_cand <= ship_text + 120 && !p3_q_gain(text, &cand) {
         cand
     } else {
         text.to_string()
@@ -3428,7 +3470,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         let len_all = p3_shipped_len(&probe_lean);
         let len_text = p3_shipped_len(text);
         let len_fb = p3_shipped_len(&fallback);
-        if len_all < len_text && len_all < len_fb {
+        if len_all < len_text && len_all < len_fb && !p3_q_gain(text, &probe_lean) {
             return probe_lean;
         }
         // No strict win: refuse the lean blocks and fall through with
@@ -3473,7 +3515,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // (shipped win OR scaffold win >= 200 B). The 200 B floor
         // keeps small scaffold wins (008: -84 B) refused.
         let ship_ok = p3_shipped_len(&probe_all) < p3_shipped_len(text) || orig - probe >= 200;
-        if ship_ok && !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_orig)) {
+        if ship_ok && !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_orig)) && !p3_q_gain(text, &probe_all) {
             return probe_all;
         }
     }
@@ -3540,6 +3582,9 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // mentions==0 branch)
         let has_pipe = pbody.contains("__sh_pipe_argv(");
         if !has_pipe {
+            if p3_q_gain(text, &probe_all) {
+                return string_spawns_to_argv_pass(text, false, true, false);
+            }
             return probe_all;
         }
         if !(p3_shipped_len(&probe_all) < p3_shipped_len(text)) {
@@ -3600,7 +3645,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         }
         let probe_folded = p3_folded(&probe_folded_in);
         let _ = p3_def_span;
-        if p3_scaffold(&probe_folded) < p3_scaffold(&orig_folded) && (p3_shipped_len(&probe_all) < p3_shipped_len(text) || p3_scaffold(&orig_folded) - p3_scaffold(&probe_folded) >= 200) {
+        if p3_scaffold(&probe_folded) < p3_scaffold(&orig_folded) && (p3_shipped_len(&probe_all) < p3_shipped_len(text) || p3_scaffold(&orig_folded) - p3_scaffold(&probe_folded) >= 200) && !p3_q_gain(text, &probe_all) {
             return probe_all;
         }
     }
@@ -3687,6 +3732,30 @@ fn p3_shipped_text(t0: &str) -> String {
         x = golf_rust(&x);
     }
     x
+}
+
+/// True when the shipped candidate carries MORE `__sh_q(`/`__sh_wq(`
+/// call sites than the shipped original. The census gates `qCall`
+/// shrink-only, and a conversion that wins bytes by rewriting a
+/// redirect into the string-capture helper buys them with a quoting
+/// call the original never spelled (measured on the redirect-capture
+/// shapes, where the lean block quotes its file operand). Every gate
+/// that can take a converted candidate checks this on the SHIPPED
+/// texts (`p3_shipped_text`), so the measure cannot hide behind a
+/// fold the probe cannot see.
+fn p3_q_gain(orig: &str, cand: &str) -> bool {
+    fn q_calls(t: &str) -> usize {
+        ["__sh_q(", "__sh_wq("].iter().map(|n| {
+            let mut c = 0usize; let mut from = 0usize;
+            while let Some(a) = t[from..].find(n) {
+                let at = from + a;
+                if !(at >= 3 && &t[at - 3..at] == "fn ") { c += 1; }
+                from = at + n.len();
+            }
+            c
+        }).sum()
+    }
+    q_calls(&p3_shipped_text(cand)) > q_calls(&p3_shipped_text(orig))
 }
 
 fn p3_shipped_len(t0: &str) -> usize {
@@ -9033,10 +9102,9 @@ fn delegate_capture_plumbing(text: String) -> String {
         let Some(off) = out[at..end].find(start) else { continue };
         let cut = at + off;
         let body = &out[cut..end];
-        if !body.contains(must)
-            || !body.contains("ch.stdout.take()")
-            || !body.contains("ch.wait()")
-        {
+        let manual = body.contains("ch.stdout.take()") && body.contains("ch.wait()");
+        let wwo = body.contains("ch.wait_with_output()");
+        if !body.contains(must) || !(manual || wwo) {
             continue;
         }
         out = format!("{}{}{}", &out[..cut], tail, &out[end..]);
@@ -9129,32 +9197,70 @@ fn fold_one_capture(text: String, name: &str) -> String {
     let Some(sig_at) = out.find(sig) else { return out };
     let Some(rel) = out[sig_at..].find("\n}\n") else { return out };
     let body_end = sig_at + rel + 3;
-    let (sig_folded, rc_line) = match name {
+    let (sig_folded, rc_line, is_argv) = match name {
         "__sh_capture_rc_argv" => (
             "fn __sh_capture_rc_argv(argv: &[&str]) -> String {",
             "    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);\n",
+            true,
         ),
         _ => (
             "fn __sh_capture_rc(cmd: &str) -> String {",
             "    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));\n",
+            false,
         ),
     };
     let body = &out[sig_at..body_end];
-    if !body.contains(rc_line) || !body.contains("    (s, rc)\n}") {
-        return out; // the helper is not spelled the way this pass models
-    }
-    let body = body
-        .replace(sig, sig_folded)
-        .replace(
+    let body = if body.contains("ch.wait_with_output().map_or((String::new(), 1), |o|") {
+        // spawn + `wait_with_output` registry body: same fold as the
+        // `output()` arm below, on the spawn tail it replaced
+        let mut b = body.replace(sig, sig_folded);
+        b = b.replace(
             "let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };",
             "let Ok(mut ch) = c.spawn() else { return String::new() };",
-        )
-        .replace(
-            "if argv.is_empty() { return (String::new(), 0); }",
-            "if argv.is_empty() { return String::new(); }",
-        )
-        .replace(rc_line, "    let _ = ch.wait();\n")
-        .replace("    (s, rc)\n}", "    s\n}");
+        );
+        b = b.replace(
+            "ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string(), o.status.code().unwrap_or(1)))",
+            "ch.wait_with_output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string())",
+        );
+        if is_argv {
+            b = b.replace(
+                "if argv.is_empty() { return (String::new(), 0); }",
+                "if argv.is_empty() { return String::new(); }",
+            );
+        }
+        b
+    } else if body.contains("c.output().map_or((String::new(), 1), |o|") {
+        // the `wait_with_output` registry body: the status half is the
+        // second tuple element of one `output()` call
+        let mut b = body.replace(sig, sig_folded);
+        b = b.replace(
+            "c.output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string(), o.status.code().unwrap_or(1)))",
+            "c.output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string())",
+        );
+        if is_argv {
+            b = b.replace(
+                "if argv.is_empty() { return (String::new(), 0); }",
+                "if argv.is_empty() { return String::new(); }",
+            );
+        }
+        b
+    } else if body.contains(rc_line) && body.contains("    (s, rc)\n}") {
+        body
+            .replace(sig, sig_folded)
+            .replace(
+                "let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };",
+                "let Ok(mut ch) = c.spawn() else { return String::new() };",
+            )
+            .replace(
+                "if argv.is_empty() { return (String::new(), 0); }",
+                "if argv.is_empty() { return String::new(); }",
+            )
+            .replace(rc_line, "    let _ = ch.wait();\n")
+            .replace("    (s, rc)\n}", "    s\n}")
+    } else {
+        return out; // the helper is not spelled the way this pass models
+    };
+    let body = body;
     let mut res = String::with_capacity(out.len());
     res.push_str(&out[..sig_at]);
     res.push_str(&body);
@@ -28746,10 +28852,7 @@ fn helper_source(h: &str) -> &'static str {
     if input.is_some() { c.stdin(std::process::Stdio::piped()); }
     let Ok(mut ch) = c.spawn() else { return Vec::new() };
     if let (Some(data), Some(mut si)) = (input, ch.stdin.take()) { let _ = std::io::Write::write_all(&mut si, data); }
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
-    let _ = ch.wait();
-    out
+    ch.wait_with_output().map(|o| o.stdout).unwrap_or_default()
 }"#,
         // (No `c.stdin(…inherit())` here, unlike `capture` above: `spawn`
         // inherits stdin by default, while `output` does NOT — it nulls it,
@@ -28758,11 +28861,7 @@ fn helper_source(h: &str) -> &'static str {
     let mut c = std::process::Command::new("bash");
     c.args(["-c", cmd]).stdout(std::process::Stdio::piped());
     let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
-    let rc = ch.wait().map_or(1, |s| s.code().unwrap_or(1));
-    let s = String::from_utf8_lossy(&out).trim_end_matches('\n').to_string();
-    (s, rc)
+    ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string(), o.status.code().unwrap_or(1)))
 }"#,
         "spawn_argv" => r#"fn __sh_spawn_argv(argv: &[&str], input: Option<&[u8]>) -> i32 {
     if argv.is_empty() { return 0; }
@@ -28778,11 +28877,7 @@ fn helper_source(h: &str) -> &'static str {
     c.args(&argv[1..]);
     c.stdout(std::process::Stdio::piped());
     let Ok(mut ch) = c.spawn() else { return (String::new(), 1) };
-    let mut out = Vec::new();
-    if let Some(mut so) = ch.stdout.take() { let _ = std::io::Read::read_to_end(&mut so, &mut out); }
-    let rc = ch.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-    let s = String::from_utf8_lossy(&out).trim_end_matches('\n').to_string();
-    (s, rc)
+    ch.wait_with_output().map_or((String::new(), 1), |o| (String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string(), o.status.code().unwrap_or(1)))
 }"#,
         "spawn" => r#"fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     let mut c = std::process::Command::new("bash");
@@ -41591,8 +41686,8 @@ echo \"[${u//#a/Q}]\"\n";
             "the tuple survived the fold:\n{out}"
         );
         assert!(
-            out.contains("let _ = ch.wait();"),
-            "the child is no longer reaped:\n{out}"
+            out.contains("ch.wait_with_output().map_or(String::new(),"),
+            "the folded capture does not reap the child through wait_with_output():\n{out}"
         );
         assert!(
             !out.contains("__sh_ch, __sh_res"),
@@ -41624,7 +41719,7 @@ echo \"[${u//#a/Q}]\"\n";
             && stored.contains("(String::from_utf8_lossy(&o)")
             && stored.contains("__SH_RC.set(__sh_res)");
         let half_helper = stored.contains("fn __sh_capture_rc(cmd: &str) -> (String, i32) {")
-            && stored.contains("(s, rc)")
+            && stored.contains("ch.wait_with_output().map_or((String::new(), 1),")
             && stored.contains("__SH_RC.set(__sh_res)");
         assert!(
             half_helper || half_direct,
@@ -43186,9 +43281,11 @@ rmdir \"$d2\"\n";
         }
         let capture = helper_source("capture_rc");
         assert!(
-            capture.contains("ch.wait().map_or(1, |s| s.code().unwrap_or(1))")
-                && !capture.contains(")).unwrap_or(1)"),
-            "capture_rc's status went back to map(…).unwrap_or(…):\n{capture}"
+            capture.contains("ch.wait_with_output().map_or(")
+                && capture.contains("o.status.code().unwrap_or(1)")
+                && !capture.contains("map(|s| s.code()")
+                && !capture.contains("read_to_end"),
+            "capture_rc's status went back to spawn+read+wait plumbing:\n{capture}"
         );
         let child = helper_source("exec_child");
         assert!(
