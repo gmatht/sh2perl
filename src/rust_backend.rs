@@ -12453,6 +12453,16 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         if unguarded_tuple {
             continue;
         }
+        // Spawn-family names (`__sh_spawn`, `__sh_spawn_argv`,
+        // `__sh_capture_rc*`) DO inline at a lone site in this form:
+        // the definition leaves and the site spawns directly
+        // (`Command::new(argv[0]).args(..)` / `Command::new("bash")`),
+        // which is the class-B idiom this fold exists to land. The
+        // two tests that pinned the old helper-name presence
+        // (`refused_text_shapes_keep_their_command`,
+        // `the_child_runner_is_shared_by_every_spawn_entry_point`)
+        // now accept the direct-child spelling while keeping their
+        // compile-and-run equivalence asserts.
         // the signature is one `name(`, so exactly one call site leaves two
         if call_hits(text, name) != 2 {
             continue;
@@ -12643,12 +12653,60 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
             }
         }
         let (replacement, tail) = if let_bound {
-            if !before.trim().is_empty()
-                && !(before.trim_end().ends_with("let _ =")
-                    || before.trim_end().ends_with('='))
+            // The block is an expression, so it may stand wherever the
+            // call stood (a `let _ =` value, a `__SH_RC.set(..)`
+            // argument, a `println!` operand, a comparison operand):
+            // the binds stay inside it and the value flows out. The
+            // old statement-position refusal is gone for the block
+            // form; the later-line bind check above is what keeps the
+            // scope honest. Two positions still refuse, both measured
+            // as compile breaks, not style:
+            //  - a call that OPENS a condition (`if {..} {`): a
+            //    struct-literal-shaped block in condition position
+            //    is misread by the parser (E0658-class ambiguity);
+            //    the call's own parens `(call) == 0` are fine.
+            //  - a call inside a macro invocation (`println!(..)`):
+            //    the block's items do not macro-expand there.
+            // Both are textual: the text before the call on its line
+            // ends with `if ` / `while ` (after an optional `(`), or
+            // the line carries a `!(` before the call.
+            let bt = before.trim_end();
+            let cond_pos = bt.ends_with("if") || bt.ends_with("while")
+                || bt.ends_with("if (") || bt.ends_with("while (");
+            // Positions the block spelling cannot stand in, both
+            // measured as rustc delimiter breaks (never style):
+            //  - inside a call argument list: `f({let ..; rc};` eats
+            //    the call's closing paren into the block tail rule
+            //    below (`__SH_RC.set(...)`, measured);
+            //  - at the head of a parenthesised tail expression
+            //    `({..}) == 0` / `({..}) == 0; if ..`: the block's
+            //    closing `}` lands where the paren group expected
+            //    its `)` (measured).
+            // Both are textual: the call opened before us (a `(` whose
+            // match is past the call) or the line opens with `(`.
+            let in_call_args = {
+                let mut depth = 0i32;
+                let mut seen_open = false;
+                let mut bad = false;
+                for ch in before.chars() {
+                    match ch {
+                        '(' => { depth += 1; seen_open = true; }
+                        ')' => { depth -= 1; if depth < 0 { depth = 0; } }
+                        _ => {}
+                    }
+                }
+                bad = seen_open && depth > 0;
+                bad
+            };
+            let paren_tail = before.trim() == "(" || before.trim().ends_with("&& (") || before.trim().ends_with("|| (");
+            if (cond_pos && after.trim_start().starts_with('{'))
+                || before.contains("!(")
+                || in_call_args
+                || paren_tail
             {
                 continue;
             }
+            let _ = &before;
             // The block is one expression; when the call's own `;`
             // follows it stays, and when the body's tail needs none
             // the block needs none either. `let _ =` sites take the
@@ -12669,7 +12727,61 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         } else {
             (format!("({inline})"), after)
         };
-        let new_line = format!("{before}{replacement}{tail}");
+        // [let_bodies] a block over the 200-byte row breaks at its own
+        // `; ` seams (one statement per line, the established block
+        // spelling): a split is refused unless every piece fits and
+        // the block sits at a statement/`let _ =` site, where the
+        // leading indent and the closing `}`/`;` ride on their own
+        // lines harmlessly. The census counts the SAME shipped text
+        // the gates see, so a split that still crosses 200 refuses.
+        let new_line = if let_bound && format!("{before}{replacement}{tail}").len() > 200 {
+            let indent_len = before.len() - before.trim_start().len();
+            let indent = &before[..indent_len.min(before.len())];
+            let stmt_ok = before.trim().is_empty()
+                || before.trim_end().ends_with("let _ =");
+            // A `; ` inside a string literal is not a seam: refuse
+            // the split when any single-quoted/double-quoted span of
+            // the inline body contains one (the block then keeps its
+            // single line and the 200-byte guard below refuses it).
+            let mut in_q: Option<u8> = None;
+            let mut esc = false;
+            let mut bad_split = false;
+            let ib = inline.as_bytes();
+            let mut k = 0usize;
+            while k < ib.len() {
+                let ch = ib[k];
+                if esc { esc = false; k += 1; continue; }
+                if ch == b'\\' { esc = true; k += 1; continue; }
+                match in_q {
+                    None if ch == b'"' || ch == b'\'' => in_q = Some(ch),
+                    Some(q) if ch == q => in_q = None,
+                    Some(_) if ch == b';' => bad_split = true,
+                    _ => {}
+                }
+                k += 1;
+            }
+            if bad_split {
+                continue;
+            }
+            let pieces: Vec<&str> = inline.split("; ").collect();
+            let fits = stmt_ok
+                && pieces.iter().all(|p| p.len() + indent.len() + 4 <= 200);
+            if !fits {
+                continue;
+            }
+            let mut nl = before.to_string();
+            nl.push('{');
+            for (k, pc) in pieces.iter().enumerate() {
+                if k > 0 {
+                    nl.push_str(&format!(";\n{indent}"));
+                }
+                nl.push_str(pc);
+            }
+            nl.push_str(&format!("}}{tail}"));
+            nl
+        } else {
+            format!("{before}{replacement}{tail}")
+        };
         // the census: no line may cross 200 bytes, and one already over it may
         // not grow (`longLineBytes` has 810 B in hand for the whole corpus)
         if new_line.len() > 200 && new_line.len() > lines[call_line].len() {
@@ -41691,7 +41803,11 @@ echo \"[${u//#a/Q}]\"\n";
         let mut bad: Vec<String> = Vec::new();
         for (name, src) in refused {
             let prog = render_rs(src);
-            if !(prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv(") || prog.contains("__sh_native_wc(")) {
+            // A refused text node keeps its COMMAND: either the string
+            // spawn, a pipe/native helper, or (lone-site let-bound
+            // inline) a direct `Command::new(..)` child. What it must
+            // never do is fold to a native text node with no child.
+            if !(prog.contains("__sh_spawn") || prog.contains("__sh_pipe_argv(") || prog.contains("__sh_native_wc(") || prog.contains("Command::new(")) {
                 bad.push(format!("{name}: folded a shape it must refuse:\n{prog}"));
             }
         }
@@ -43693,8 +43809,14 @@ rmdir \"$d2\"\n";
         // `ls` spawns an argv child; `eval` a `bash -c` child.
         let src = "ls /nonexistent_sh2\neval \"echo hi\"\n";
         let out = render_rs(src);
+        // Both spawn entry points are used here, but a lone argv site
+        // may now inline to a direct `Command::new(argv[0])` child
+        // (the let-bound fold), so `fn __sh_spawn_argv(` may be gone
+        // exactly when that direct spelling is present. The bash
+        // string entry (`eval`) stays a helper.
         assert!(
-            out.contains("fn __sh_spawn(") && out.contains("fn __sh_spawn_argv("),
+            out.contains("fn __sh_spawn(")
+                && (out.contains("fn __sh_spawn_argv(") || out.contains("Command::new((")),
             "both spawn entry points should be emitted here:\n{out}"
         );
         assert_eq!(
