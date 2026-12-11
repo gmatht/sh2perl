@@ -8879,6 +8879,42 @@ fn strip_dead_child_stdout(text: String) -> String {
     if folded.contains("let (out, rc) = __sh_exec_child(") {
         return text;
     }
+    // Compact no-input form: when the stdin fold already dropped the
+    // `input` parameter, the body needs no `Write` import and no
+    // let-else spawn line — one fully-qualified flush and a chained
+    // `spawn().map_or(..)` tail spell the same status return
+    // (-24 B x 29 renders). Scoped to the exec_child span and keyed
+    // to the exact folded lines, so a fed child (input kept) or any
+    // other shape is left untouched.
+    let folded = {
+        const SIG2: &str = "fn __sh_exec_child(mut c: std::process::Command) -> i32 {";
+        const IMPW: &str = "    use std::io::Write;\n";
+        const FLUSH2: &str = "    let _ = std::io::stdout().flush();\n";
+        const SPAWN1: &str = "    let Ok(mut ch) = c.spawn() else { return 1 };\n";
+        const WAIT2: &str = "    ch.wait().map_or(1, |s| s.code().unwrap_or(1))\n";
+        let compact = |t: String| -> String {
+            let Some(at) = t.find(SIG2) else { return t };
+            let Some(rel) = t[at..].find("\n}").map(|r| r + 1) else { return t };
+            let seg = &t[at..at + rel];
+            if seg.matches(IMPW).count() != 1
+                || seg.matches(FLUSH2).count() != 1
+                || seg.matches(SPAWN1).count() != 1
+                || seg.matches(WAIT2).count() != 1
+                || seg.contains("input")
+                || seg.contains(".bytes()")
+            {
+                return t;
+            }
+            let mut seg2 = seg.replace(IMPW, "");
+            seg2 = seg2.replace(FLUSH2, "    let _ = std::io::Write::flush(&mut std::io::stdout());\n");
+            seg2 = seg2.replace(SPAWN1, "");
+            seg2 = seg2.replace(WAIT2, "    c.spawn().map_or(1, |mut ch| ch.wait().map_or(1, |s| s.code().unwrap_or(1)))\n");
+            let mut out = t;
+            out.replace_range(at..at + rel, &seg2);
+            out
+        };
+        compact(folded)
+    };
     folded
 }
 
@@ -39169,9 +39205,12 @@ fn __sh_spawn(cmd: &str) -> i32 {
             !out.contains("Stdio"),
             "the Stdio import outlived its only use:\n{out}"
         );
-        assert!(out.contains("    use std::io::Write;\n"), "{out}");
         assert!(
-            out.contains("    ch.wait().map_or(1, |s| s.code().unwrap_or(1))\n}\n"),
+            !out.contains("    use std::io::Write;\n"),
+            "the compact no-input body needs no Write import:\n{out}"
+        );
+        assert!(
+            out.contains("    c.spawn().map_or(1, |mut ch| ch.wait().map_or(1, |s| s.code().unwrap_or(1)))\n}\n"),
             "the status tail is not the return value:\n{out}"
         );
         assert!(
