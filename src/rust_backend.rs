@@ -3046,7 +3046,7 @@ fn string_spawns_to_argv(text: &str) -> String {
     // than the original (the same bar the capture follow-up uses), so
     // a probe loss that is a real shipped win still lands, and a
     // probe tie that only reshuffles quoting refuses.
-    if (cand0_probe <= orig || p3_shipped_len(&cand0) < p3_shipped_len(text)) && !p3_q_gain(text, &cand0) {
+    if (cand0_probe <= orig || p3_shipped_len(&cand0) < p3_shipped_len(text)) && !p3_q_gain(text, &cand0) && !p3_bash_gain(text, &cand0) {
         cand0
     } else {
         text.to_string()
@@ -3101,7 +3101,7 @@ fn string_spawns_to_argv_gated(text: &str) -> String {
         }).sum()
     };
     if bash_calls(&p3_injected(&cand0)) > 0 { return text.to_string(); }
-    if p3_shipped_len(&cand0) < p3_shipped_len(text) && !p3_q_gain(text, &cand0) {
+    if p3_shipped_len(&cand0) < p3_shipped_len(text) && !p3_q_gain(text, &cand0) && !p3_bash_gain(text, &cand0) {
         cand0
     } else {
         text.to_string()
@@ -3269,7 +3269,7 @@ fn spawn_argv_to_block_gated(text: &str) -> String {
     let final_rc_gain = fin_cand.matches("__SH_RC").count() > fin_orig.matches("__SH_RC").count()
         || (rc_static(&fin_cand) && !rc_static(&fin_orig));
     if final_rc_gain { return text.to_string(); }
-    if p3_shipped_len(&cand0) < p3_shipped_len(text) && !p3_q_gain(text, &cand0) {
+    if p3_shipped_len(&cand0) < p3_shipped_len(text) && !p3_q_gain(text, &cand0) && !p3_bash_gain(text, &cand0) {
         cand0
     } else {
         text.to_string()
@@ -3299,7 +3299,7 @@ fn string_captures_to_argv_gated(text: &str) -> String {
     }
     let ship_cand = p3_shipped_len(&cand);
     let ship_text = p3_shipped_len(text);
-    if ship_cand < ship_text && !p3_q_gain(text, &cand) {
+    if ship_cand < ship_text && !p3_q_gain(text, &cand) && !p3_bash_gain(text, &cand) {
         return cand;
     }
     // The capture helpers shrank by ~116 B in this slice (spawn +
@@ -3330,7 +3330,7 @@ fn string_captures_to_argv_gated(text: &str) -> String {
     };
     let (qc, bc) = shipped_q_bash(&cand);
     let (qt, bt) = shipped_q_bash(text);
-    if qc < qt && bc < bt && ship_cand <= ship_text + 120 && !p3_q_gain(text, &cand) {
+    if qc < qt && bc < bt && ship_cand <= ship_text + 120 && !p3_q_gain(text, &cand) && !p3_bash_gain(text, &cand) {
         cand
     } else {
         text.to_string()
@@ -3470,7 +3470,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         let len_all = p3_shipped_len(&probe_lean);
         let len_text = p3_shipped_len(text);
         let len_fb = p3_shipped_len(&fallback);
-        if len_all < len_text && len_all < len_fb && !p3_q_gain(text, &probe_lean) {
+        if len_all < len_text && len_all < len_fb && !p3_q_gain(text, &probe_lean) && !p3_bash_gain(text, &probe_lean) {
             return probe_lean;
         }
         // No strict win: refuse the lean blocks and fall through with
@@ -3515,7 +3515,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // (shipped win OR scaffold win >= 200 B). The 200 B floor
         // keeps small scaffold wins (008: -84 B) refused.
         let ship_ok = p3_shipped_len(&probe_all) < p3_shipped_len(text) || orig - probe >= 200;
-        if ship_ok && !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_orig)) && !p3_q_gain(text, &probe_all) {
+        if ship_ok && !gained_rc && !final_rc_gain && (probe < orig || (probe == orig && fin_cand < fin_orig)) && !p3_q_gain(text, &probe_all) && !p3_bash_gain(text, &probe_all) {
             return probe_all;
         }
     }
@@ -3582,7 +3582,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // mentions==0 branch)
         let has_pipe = pbody.contains("__sh_pipe_argv(");
         if !has_pipe {
-            if p3_q_gain(text, &probe_all) {
+            if p3_q_gain(text, &probe_all) || p3_bash_gain(text, &probe_all) {
                 return string_spawns_to_argv_pass(text, false, true, false);
             }
             return probe_all;
@@ -3645,7 +3645,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         }
         let probe_folded = p3_folded(&probe_folded_in);
         let _ = p3_def_span;
-        if p3_scaffold(&probe_folded) < p3_scaffold(&orig_folded) && (p3_shipped_len(&probe_all) < p3_shipped_len(text) || p3_scaffold(&orig_folded) - p3_scaffold(&probe_folded) >= 200) && !p3_q_gain(text, &probe_all) {
+        if p3_scaffold(&probe_folded) < p3_scaffold(&orig_folded) && (p3_shipped_len(&probe_all) < p3_shipped_len(text) || p3_scaffold(&orig_folded) - p3_scaffold(&probe_folded) >= 200) && !p3_q_gain(text, &probe_all) && !p3_bash_gain(text, &probe_all) {
             return probe_all;
         }
     }
@@ -3756,6 +3756,30 @@ fn p3_q_gain(orig: &str, cand: &str) -> bool {
         }).sum()
     }
     q_calls(&p3_shipped_text(cand)) > q_calls(&p3_shipped_text(orig))
+}
+
+/// True when the shipped candidate carries more bash-spawn sites than
+/// the shipped original: `__sh_spawn(` body calls or
+/// `Command::new("bash")` bodies. The census gates `spawnCall` and
+/// `bashSpawn` shrink-only, and a shipped-length comparison can flip
+/// between the string and argv forms when a shared helper body
+/// shrinks (measured 2026-12-11 on `062_05`: the shorter
+/// `__sh_exec_child` tail made the string form 11 B shorter than the
+/// argv form, resurrecting two bash calls and three helpers). Every
+/// gate that can take a converted candidate checks this beside
+/// `p3_q_gain`.
+fn p3_bash_gain(orig: &str, cand: &str) -> bool {
+    fn bash_sites(t: &str) -> usize {
+        let mut c = t.matches("Command::new(\"bash\")").count();
+        let mut from = 0usize;
+        while let Some(a) = t[from..].find("__sh_spawn(") {
+            let at = from + a;
+            if !(at >= 3 && &t[at - 3..at] == "fn ") { c += 1; }
+            from = at + 8;
+        }
+        c
+    }
+    bash_sites(&p3_shipped_text(cand)) > bash_sites(&p3_shipped_text(orig))
 }
 
 fn p3_shipped_len(t0: &str) -> usize {
@@ -4737,7 +4761,7 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
         if i == 0 {
             spawns.push_str(&pi_set);
         } else {
-            spawns.push_str(&format!("c{i}.stdin(S::from(p{i}));"));
+            spawns.push_str(&format!("c{i}.stdin(S::from(h{}.stdout.take().unwrap()));", i - 1));
         }
         if let Some(t) = &errs[i] {
             spawns.push_str(&format!("match std::fs::File::create({t}){{Ok(f)=>{{c{i}.stderr(S::from(f));}},Err(_)=>{{break '__b 1;}}}}"));
@@ -4759,9 +4783,7 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
         // input write after the spawns is the only writer).
         let cleanup: String = (0..i).map(|k| format!("let _=h{k}.wait();")).collect();
         spawns.push_str(&format!("let Ok(mut h{i})=c{i}.spawn()else{{{cleanup}break '__b 127}};"));
-        if !last {
-            spawns.push_str(&format!("let p{}=h{i}.stdout.take().unwrap();", i + 1));
-        }
+
     }
     let last = n - 1;
     // Earlier stages are waited (not killed): bash waits every stage;
@@ -8777,7 +8799,7 @@ fn prune_exec_child_read_import(text: String) -> String {
 fn strip_dead_child_stdout(text: String) -> String {
     const STDOUT: &str = "    if __SH_OUT.lock().unwrap().is_some() { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }\n";
     const FLUSH: &str = "    let _ = std::io::stdout().flush();\n";
-    const TAIL: &str = "    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }\n";
+    const TAIL: &str = "    ch.wait_with_output().map_or((Vec::new(), 1), |o| (o.stdout, o.status.code().unwrap_or(1)))\n";
     const WAIT: &str = "    ch.wait().map_or(1, |s| s.code().unwrap_or(1))\n";
     const SPAWNED: &str = "    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n";
     const CALL: &str = "    let (out, rc) = __sh_exec_child(c);\n    if !out.is_empty() { __sh_sink(&out); }\n    rc\n}\n";
@@ -9305,8 +9327,8 @@ fn fold_one_capture(text: String, name: &str) -> String {
 /// was.
 fn fold_mktemp_arms(text: String) -> String {
     const SIG: &str = "fn __sh_mktemp(dir: bool, tmpl: &str) -> String {";
-    const TMPL: &str = "    let t: String = if tmpl.is_empty() { format!(\"{}/tmp.XXXXXX\", std::env::temp_dir().display()) } else { tmpl.into() };";
-    const TMPL_ONE: &str = "    let t: String = format!(\"{}/tmp.XXXXXX\", std::env::temp_dir().display());";
+    const TMPL: &str = "    let t = if tmpl.is_empty() { format!(\"{}/tmp.XXXXXX\", std::env::temp_dir().display()) } else { tmpl.into() };";
+    const TMPL_ONE: &str = "    let t = format!(\"{}/tmp.XXXXXX\", std::env::temp_dir().display());";
     const BOTH: &str = "if dir { std::fs::create_dir(&s) } else { std::fs::File::create_new(&s).map(|_| ()) }";
     const MKDIR: &str = "std::fs::create_dir(&s)";
     const MKFILE: &str = "std::fs::File::create_new(&s).map(|_| ())";
@@ -28656,9 +28678,9 @@ fn helper_source(h: &str) -> &'static str {
     Some(out.join("\n"))
 }"#,
         "mktemp" => r#"fn __sh_mktemp(dir: bool, tmpl: &str) -> String {
-    let t: String = if tmpl.is_empty() { format!("{}/tmp.XXXXXX", std::env::temp_dir().display()) } else { tmpl.into() };
-    let (b, n) = (t.trim_end_matches('X'), t.len() - t.trim_end_matches('X').len());
-    for i in 0..100000u64 { let s = format!("{}{:0w$x}", b, (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64) & ((1u64 << (4 * n.min(16))) - 1), w = n);
+    let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXX", std::env::temp_dir().display()) } else { tmpl.into() };
+    let b = t.trim_end_matches('X'); let n = t.len() - b.len();
+    for i in 0..100000u64 { let s = format!("{}{:0w$x}", b, (i.wrapping_mul(0x9E3779B97F4A7C15) ^ std::process::id() as u64) & ((1u64 << (4 * n.min(16))) - 1), w = n);
         if (if dir { std::fs::create_dir(&s) } else { std::fs::File::create_new(&s).map(|_| ()) }).is_ok() { return s; } }
     String::new()
 }"#,
@@ -28827,7 +28849,7 @@ fn helper_source(h: &str) -> &'static str {
     if data.is_some() { c.stdin(Stdio::piped()); }
     let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
     if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }
-    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }
+    ch.wait_with_output().map_or((Vec::new(), 1), |o| (o.stdout, o.status.code().unwrap_or(1)))
 }
 "#,
         "pipe_argv" => r#"fn __sh_pipe_argv(stages: &[Vec<&str>], input: &[u8]) -> i32 {
@@ -38607,7 +38629,7 @@ fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u
     if data.is_some() { c.stdin(Stdio::piped()); }
     let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
     if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }
-    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }
+    ch.wait_with_output().map_or((Vec::new(), 1), |o| (o.stdout, o.status.code().unwrap_or(1)))
 }
 fn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {
     let mut c = std::process::Command::new(\"bash\");
@@ -38961,7 +38983,7 @@ fn main() {
     /// and a literal `input` argument is only removable inside them.
     #[test]
     fn a_sibling_helpers_own_input_does_not_veto_the_stdin_fold() {
-        let base = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n    use std::io::{Read, Write};\n    use std::process::Stdio;\n    let data = input.map(<[u8]>::to_vec);\n    if data.is_some() { c.stdin(Stdio::piped()); }\n    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }\n    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }\n}\nfn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {\n    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n    out\n}\nfn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]);\n    __sh_exec_child(c, input)\n}\nfn main() {\n    __sh_spawn(\"'ls'\", None);\n}\n";
+        let base = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n    use std::io::{Read, Write};\n    use std::process::Stdio;\n    let data = input.map(<[u8]>::to_vec);\n    if data.is_some() { c.stdin(Stdio::piped()); }\n    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }\n    ch.wait_with_output().map_or((Vec::new(), 1), |o| (o.stdout, o.status.code().unwrap_or(1)))\n}\nfn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {\n    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n    out\n}\nfn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]);\n    __sh_exec_child(c, input)\n}\nfn main() {\n    __sh_spawn(\"'ls'\", None);\n}\n";
         let out = strip_dead_child_stdin(base.to_string());
         assert!(
             out.contains("fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {"),
@@ -39063,7 +39085,7 @@ fn __sh_exec_child(mut c: std::process::Command) -> (Vec<u8>, i32) {
     use std::process::Stdio;
     if __SH_OUT.lock().unwrap().is_some() { c.stdout(Stdio::piped()); } else { let _ = std::io::stdout().flush(); }
     let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };
-    match ch.wait_with_output() { Ok(o) => (o.stdout, o.status.code().unwrap_or(1)), Err(_) => (Vec::new(), 1) }
+    ch.wait_with_output().map_or((Vec::new(), 1), |o| (o.stdout, o.status.code().unwrap_or(1)))
 }
 fn __sh_spawn(cmd: &str) -> i32 {
     let mut c = std::process::Command::new(\"bash\");
