@@ -5461,7 +5461,7 @@ fn has_top_level_comma(expr: &str) -> bool {
 /// helper's own uniqueness loop, spelled out at the call site.
 ///
 /// The helper (`"mktemp"` registry body) derives each candidate name
-/// from `i` alone: `(i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pid) &
+/// from `i` alone: `(pid + i * 0x9E37) & mask` (the step is odd, so
 /// mask`, formatted with width = trailing-X count, prefix = template
 /// minus that run. For the default template `"{tmp}/tmp.XXXXXX"`
 /// (width 6, mask `0xffffff`) and the file arm (`create_new`), that is
@@ -5519,7 +5519,7 @@ fn inline_mktemp_default(text: &str) -> String {
         // tail veto below, which is why sites on 117 B call lines
         // convert while the one stranded at 416 B shipped refuses.
         let replacement = p3_multiline_block(
-            "{ let mut __sh_g = String::new(); for i in 0..100000u64 { let s = format!(\"{}/tmp.{:06x}\", std::env::temp_dir().display(), (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64) & 0xffffff); if (std::fs::File::create_new(&s).map(|_| ())).is_ok() { __sh_g = s; break; } } __sh_g }",
+            "{ let mut __sh_g = String::new(); for i in 0..100000u64 { let s = format!(\"{}/tmp.{:06x}\", std::env::temp_dir().display(), (std::process::id() as u64 + i * 0x9E37) & 0xffffff); if (std::fs::File::create_new(&s).map(|_| ())).is_ok() { __sh_g = s; break; } } __sh_g }",
         );
         edits.push((at, end, replacement));
         from = end;
@@ -28818,7 +28818,7 @@ fn helper_source(h: &str) -> &'static str {
         "mktemp" => r#"fn __sh_mktemp(dir: bool, tmpl: &str) -> String {
     let t = if tmpl.is_empty() { format!("{}/tmp.XXXXXX", std::env::temp_dir().display()) } else { tmpl.into() };
     let b = t.trim_end_matches('X'); let n = t.len() - b.len();
-    for i in 0..100000u64 { let s = format!("{}{:0w$x}", b, (i.wrapping_mul(0x9E3779B97F4A7C15) ^ std::process::id() as u64) & ((1u64 << (4 * n.min(16))) - 1), w = n);
+    for i in 0..100000u64 { let s = format!("{}{:0w$x}", b, (std::process::id() as u64 + i * 0x9E37) & ((1u64 << (4 * n.min(16))) - 1), w = n);
         if (if dir { std::fs::create_dir(&s) } else { std::fs::File::create_new(&s).map(|_| ()) }).is_ok() { return s; } }
     String::new()
 }"#,
