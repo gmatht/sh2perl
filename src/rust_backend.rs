@@ -3825,7 +3825,10 @@ fn p3_bash_gain(orig: &str, cand: &str) -> bool {
 }
 
 fn p3_shipped_len(t0: &str) -> usize {
-    p3_shipped_text(t0).len()
+    let prev = P3_FOLD_GUARD.with(|g| { let v = g.get(); g.set(true); v });
+    let n = p3_shipped_text(t0).len();
+    P3_FOLD_GUARD.with(|g| g.set(prev));
+    n
 }
 
 fn p3_lean_wins(orig: &str, cand: &str) -> bool {
@@ -12103,6 +12106,20 @@ fn fold_argv_readers_into_main(text: String) -> String {
 /// A parameter is parenthesised only where it sits in a postfix position
 /// (`p.` / `p[`), because anywhere else the call's own brackets already delimit
 /// the argument: `__sh_spawn(cmd)` takes a compound expression as it stands.
+thread_local! {
+    static P3_FOLD_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True while a `p3_shipped_len` probe is running the folds: the
+/// single-call fold must not recurse into another shipped-length
+/// probe from inside its own probe (stack overflow measured), and it
+/// must not fire at all inside the probe, or the candidate and the
+/// original inline identically and the comparison cannot tell them
+/// apart.
+fn p3_fold_guard() -> bool {
+    P3_FOLD_GUARD.with(|g| g.get())
+}
+
 fn inline_single_call_helpers(text: String) -> String {
     let mut current = text;
     // to a fixpoint: inlining `__sh_puts` can leave `__sh_sink` with one caller
@@ -12176,6 +12193,7 @@ fn substitute_param(hay: &str, param: &str, arg: &str) -> String {
 /// One fold, or `None` when no helper qualifies; the caller loops so a chain can
 /// walk all the way into `main`.
 fn inline_one_single_call_helper(text: &str) -> Option<String> {
+    if p3_fold_guard() { return None; }
     const MAIN: &str = "fn main() -> std::process::ExitCode {";
     let lines: Vec<&str> = text.lines().collect();
     let main_at = lines.iter().position(|l| *l == MAIN)?;
@@ -12199,7 +12217,7 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
             }
             j
         };
-        if close_at >= lines.len() || close_at == i + 1 || close_at > i + 6 {
+        if close_at >= lines.len() || close_at == i + 1 || close_at > i + 7 {
             continue;
         }
         let body_lines: Vec<&str> = lines[i + 1..close_at].iter().map(|l| l.trim()).collect();
@@ -12212,15 +12230,57 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         if body_lines.iter().any(|l| *l == "{" || *l == "}") {
             continue;
         }
-        // `let` inside the body binds a name the call site would see; a
-        // body that binds is inlined only when every bound name is used
-        // exactly once and never after the call — the substitution below
-        // already refuses params used != 1 time, and a `let` binding used
-        // once is still a statement the call-site context must allow, so
-        // refuse `let` bodies here (statement-position call sites take a
-        // braced block instead, see the byte guard)
-        if body_lines.iter().any(|l| l.starts_with("let ")) {
+        // A `let _ = ..;` line discards its value: it binds nothing the
+        // call site could see, so it inlines exactly ([let_bodies]).
+        // (Measured: this admits the 200-byte `__sh_exec_child`
+        // no-input variant at its 28 lone tail sites; the
+        // `return`-bearing variants stay helpers because their bodies
+        // are refused below.)
+        // [let_bodies] A let-BOUND body inlines at a statement site as a
+        // braced block `{ let ...; tail }`, so the binds stay scoped to
+        // the block and never become names the call site could see. The
+        // body lines before the tail must ALL be `let` binds (or a
+        // discarded `let _`): any other statement (a mutation, a loop,
+        // a call) in that slot refuses — the substitution below could
+        // still move it, but the braced block would read as a value
+        // where the call was a statement. Guards: no early `return`
+        // (refused next), no bind used after the tail (the block scope
+        // drops it there — a use after the call would dangle, so bound
+        // names must not occur on the call line past the call or in any
+        // later line), and no bind repeated (shadowing by a second `let`
+        // of the same name in one body never happens here).
+        // The shape check itself lives further down, past the
+        // signature parse: the guard line it must admit names the
+        // first PARAMETER, which only exists once the signature is
+        // read. `let_bound` here is the cheap pre-filter.
+        let let_bound = body_lines
+            .iter()
+            .any(|l| l.starts_with("let ") && !l.starts_with("let _"));
+        // [let_bodies] the sixth body line is admitted only for a
+        // let-bound body (the shape check below re-proves the binds);
+        // a longer plain body keeps the old window.
+        if !let_bound && close_at > i + 6 {
             continue;
+        }
+
+        // [let_bodies] the one `return` a let-bound body may carry is a
+        // leading empty-check `if p.is_empty() { return V; }` on its
+        // FIRST parameter: after substitution the guarded argument is
+        // re-proved non-empty below and the statement is dropped, so
+        // no `return` survives the inline. Any other `return` refuses.
+        let has_return = body_lines.iter().any(|l| {
+            l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|w| w == "return")
+        });
+        if has_return {
+            let first_guard = body_lines.first().map(|l| {
+                let t = l.trim();
+                t.starts_with("if ")
+                    && t.contains(".is_empty() { return ")
+            }).unwrap_or(false);
+            if !let_bound || !first_guard {
+                continue;
+            }
         }
         let joined_body = body_lines.join(" ");
         let name = match sig[3..].split('(').next() {
@@ -12245,6 +12305,17 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 Some(k) if k <= 2 => {}
                 _ => continue,
             }
+            // An attribute line just above the next definition becomes
+            // root text once this first helper goes (root +33 B on
+            // `param-expand-hashhash`). Refuse those first helpers.
+            if body_lines.iter().any(|l| l.starts_with("let _"))
+                && lines
+                .get(close_at + 1..close_at + 3)
+                .map(|w| w.iter().any(|l| l.starts_with("#[")))
+                .unwrap_or(false)
+            {
+                continue;
+            }
         }
         let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) else {
             continue;
@@ -12258,13 +12329,128 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         } else {
             split_top_level_args(inner)
                 .into_iter()
-                .map(|p| p.split(':').next().unwrap_or(p).trim())
+                .map(|p| {
+                    let n = p.split(':').next().unwrap_or(p).trim();
+                    n.strip_prefix("mut ").unwrap_or(n).trim()
+                })
                 .collect()
         };
         let body_owned = joined_body;
         let body = body_owned.as_str();
+        // [let_bodies] shape: every line before the tail is a `let`
+        // bind, except one optional leading empty-check guard on the
+        // first parameter. The tail is the LAST line.
+        if let_bound {
+            let p0 = params.first().copied().unwrap_or("");
+            let guard = format!("if {}.is_empty() {{ return ", p0);
+            // Every line except the last is a bind, a dropped guard,
+            // or a plain statement the block carries in order
+            // (`c.args(..);`, `__sh_sink(..);`). A statement line is
+            // admitted only when it ends in `;` and carries no `let`
+            // bind of its own — nothing that could be read after the
+            // block. The tail (last line) is the block's value.
+            let pre_ok = body_lines[..body_lines.len() - 1]
+                .iter()
+                .enumerate()
+                .all(|(k, l)| {
+                    l.starts_with("let ")
+                        || (k == 0 && l.trim().starts_with(&guard))
+                        || (l.ends_with(';')
+                            && !l.starts_with("let ")
+                            && !l.contains(" = "))
+                });
+            if !pre_ok {
+                continue;
+            }
+        }
         // a parameter used twice (or not at all) is not a substitution
-        if params.iter().any(|p| p.is_empty() || ident_hits(body, p) != 1) {
+        // — except on a [let_bodies] empty-check guard, where the
+        // parameter occurs twice BY DESIGN (the check and the use):
+        // the guard statement is dropped when the argument proves
+        // non-empty, leaving exactly one use. Count accordingly.
+        let param_ok = params.iter().all(|p| {
+            if p.is_empty() {
+                return false;
+            }
+            let n = ident_hits(body, p);
+            n == 1
+                || (let_bound
+                    && n >= 2
+                    && body_lines.first().map(|l| {
+                        let t = l.trim();
+                        t.starts_with("if ")
+                            && t.contains(".is_empty() { return ")
+                            && ident_hits(t, p) == 1
+                    }).unwrap_or(false))
+        });
+        if !param_ok {
+            continue;
+        }
+        // [let_bodies] the binds must not outlive the block: no bound
+        // name may occur in the tail lines after the call, nor in any
+        // later line of the file (a use there would dangle once the
+        // bind is scoped to the inlined block).
+        let bound_names: Vec<String> = if let_bound {
+            body_lines[..body_lines.len() - 1]
+                .iter()
+                .filter(|l| l.starts_with("let "))
+                .filter_map(|l| {
+                    let rest = l.strip_prefix("let ")?.trim_start();
+                    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+                    let nm: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    (!nm.is_empty() && nm != "_").then_some(nm)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // A destructuring bind (`let (out, rc) = ...`) names no plain
+        // identifier to guard: both halves stay inside the block and
+        // the tail is the only reader. Collect every identifier the
+        // bind(s) introduce so the later-line check still refuses a
+        // name the file reads after the call.
+        let bound_names: Vec<String> = if let_bound {
+            let mut v = bound_names;
+            for l in body_lines[..body_lines.len() - 1]
+                .iter()
+                .filter(|l| l.starts_with("let "))
+            {
+                let rest = l.strip_prefix("let ").unwrap_or(l).trim_start();
+                if rest.starts_with('(') {
+                    if let Some(end) = rest.find(')') {
+                        for part in rest[1..end].split(',') {
+                            let nm = part.trim().trim_start_matches("mut ").trim();
+                            if !nm.is_empty()
+                                && nm.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                && nm != "_"
+                            {
+                                v.push(nm.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        } else {
+            bound_names
+        };
+        // A tuple/destructuring bind that yielded no plain name at all
+        // cannot be guarded by the later-line check — refuse it. (A
+        // plain `let` always yields its name above, and a tuple bind
+        // yields every part, so this only fires on a shape the
+        // collector does not model.)
+        let unguarded_tuple = body_lines[..body_lines.len().saturating_sub(1)]
+            .iter()
+            .filter(|l| l.starts_with("let ") && !l.starts_with("let _"))
+            .any(|l| {
+                let rest = l.strip_prefix("let ").unwrap_or(l).trim_start();
+                rest.starts_with('(')
+                    && !rest.contains(')')
+            });
+        if unguarded_tuple {
             continue;
         }
         // the signature is one `name(`, so exactly one call site leaves two
@@ -12300,6 +12486,29 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         if args.len() != params.len() {
             continue;
         }
+        // [let_bodies] a parameter substituted more than once (the
+        // guard + its uses) duplicates its argument text: admit only
+        // a pure argument — a slice/array literal or a bare
+        // identifier/borrow of one. A call, a format!, or any computed
+        // expression would run twice. Single-use parameters keep the
+        // old rule (any argument, substituted once).
+        if let_bound {
+            let dup_bad = params.iter().zip(&args).any(|(p, a)| {
+                let uses = ident_hits(body, p);
+                if uses <= 1 {
+                    return false;
+                }
+                let a = a.trim();
+                let lit = a.strip_prefix('&').unwrap_or(a).trim();
+                let pure = (lit.starts_with('[') && lit.ends_with(']'))
+                    || a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '&' || c == '.')
+                        && !a.contains('(');
+                !pure
+            });
+            if dup_bad {
+                continue;
+            }
+        }
         let mut inline = body.to_string();
         for (p, a) in params.iter().zip(&args) {
             let a = a.trim();
@@ -12312,13 +12521,145 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         if inline.is_empty() {
             continue;
         }
+        // [let_bodies] a parameter in postfix position (`p[`, `p.`) takes
+        // parentheses around its argument: `&["x"][0]` needs none, but a
+        // slice expression `&vec` already carries its `&`; a literal
+        // list argument keeps its shape, so substitute_param's own
+        // paren rule fires only on the ident-followed-by-`[`/`.` forms.
+        // [let_bodies] a dead empty-check on a proved-non-empty argv:
+        // `if argv.is_empty() { return 0; }` is the one statement that
+        // may sit before the binds. After substitution it would read on
+        // the argument (`&["x"][0].is_empty()`-shaped text is still
+        // wrong), so drop it — but only when the argument is a
+        // non-empty slice literal, where the check can never fire. Any
+        // other argument keeps the helper (the check may be live).
+        let mut inline = inline;
+        if let_bound {
+            let p0 = params.first().copied().unwrap_or("");
+            let a0 = args.first().map(|a| a.trim()).unwrap_or("");
+            let lit = a0.strip_prefix('&').unwrap_or(a0).trim();
+            let non_empty = lit.starts_with('[')
+                && lit.len() > 2
+                && !lit[1..].trim_start().starts_with(']');
+            // After substitution the guard reads on the argument, in
+            // one of the two spellings substitute_param made: bare
+            // (`if a.is_empty()`) for a bare ident/slice argument, or
+            // parenthesised at a postfix (`if (a).is_empty()` never
+            // occurs: `.is_empty` IS a postfix, so it IS parenthesised).
+            let bare_guard = format!("if {}.is_empty()", a0);
+            let paren_guard = format!("if ({a0}).is_empty()");
+            let guard_at = inline
+                .find(&paren_guard)
+                .map(|at| (at, paren_guard.clone()))
+                .or_else(|| inline.find(&bare_guard).map(|at| (at, bare_guard.clone())));
+            let _ = p0;
+            if let Some((at, g)) = guard_at {
+                if !non_empty {
+                    continue;
+                }
+                // drop `if ARG.is_empty() { return V; } ` whole
+                let rest = &inline[at + g.len()..];
+                let Some(end) = rest.find("; } ") else { continue };
+                inline.replace_range(at..at + g.len() + end + 4, "");
+            } else if has_return {
+                continue; // a `return` we could not prove dead
+            }
+        }
         let statement = body.ends_with(';')
             || ["if ", "for ", "while ", "loop ", "let "]
                 .iter()
                 .any(|k| body.starts_with(k));
         let before = &lines[call_line][..at];
         let after = &lines[call_line][call_close + 1..];
-        let (replacement, tail) = if statement {
+        // [let_bodies] a bound body inlines only where the call IS the
+        // whole statement, as a braced block: `{ let ...; tail }` keeps
+        // every bind scoped to the block, and the block is an
+        // expression, so it may stand as a statement, a tail, or a
+        // `let _ =` value. A bound name used later on the same line
+        // past the call, or in any later line, refuses (it would
+        // dangle outside the block).
+        if let_bound {
+            // A bound name counts as used-later only when it is not
+            // REBOUND by a `let` on that later line before any read:
+            // `let c = ...` later shadows the block's `c`, so the
+            // block's bind is dead there by scope, not by use. Text
+            // scan: on a later line, a `let NAME` (or `let (.., NAME,
+            // ..)`) that precedes every `NAME` read on that line
+            // rebinds it. Any other later hit refuses.
+            let bound_again = |line: &str, name: &str| -> bool {
+                // Whole-word hits only (ident_hits): `let c` rebinds
+                // `c`, and a hit inside a longer word is not a read.
+                // Walk hits in order; a hit rebinds when a `let` bind
+                // of this name starts at or before it AND no earlier
+                // hit on this line was read while still bound to the
+                // block (the first such hit decides).
+                let mut from = 0usize;
+                let mut shadowed = false;
+                while let Some(rel) = line[from..].find(name) {
+                    let at = from + rel;
+                    let end = at + name.len();
+                    let before_ok = at == 0
+                        || !(line.as_bytes()[at - 1].is_ascii_alphanumeric()
+                            || line.as_bytes()[at - 1] == b'_');
+                    let after_ok = end >= line.len()
+                        || !(line.as_bytes()[end].is_ascii_alphanumeric()
+                            || line.as_bytes()[end] == b'_');
+                    from = end;
+                    if !before_ok || !after_ok {
+                        continue;
+                    }
+                    if shadowed {
+                        continue;
+                    }
+                    // Is this hit itself the bind? `let NAME`, `let
+                    // mut NAME`, `let (.., NAME, ..)` — text before the
+                    // hit on this line ends with `let `, `let mut `,
+                    // a tuple-open `(` of a let pattern, or `, ` inside
+                    // a let tuple (checked by the `let (`/`let mut (`
+                    // presence earlier on the line).
+                    let pre = &line[..at];
+                    let t = pre.trim_end();
+                    let is_bind = t.ends_with("let ")
+                        || t.ends_with("let mut ")
+                        || (t.ends_with('(') || t.ends_with(','))
+                            && (pre.contains("let (") || pre.contains("let mut ("));
+                    if is_bind {
+                        shadowed = true;
+                        continue;
+                    }
+                    return true;
+                }
+                false
+            };
+            let later_same = &lines[call_line][call_close + 1..];
+            let later_ok = !bound_names
+                .iter()
+                .any(|n| bound_again(later_same, n))
+                && lines[call_line + 1..]
+                    .iter()
+                    .all(|l| bound_names.iter().all(|n| !bound_again(l, n)));
+            if !later_ok {
+                continue;
+            }
+        }
+        let (replacement, tail) = if let_bound {
+            if !before.trim().is_empty()
+                && !(before.trim_end().ends_with("let _ =")
+                    || before.trim_end().ends_with('='))
+            {
+                continue;
+            }
+            // The block is one expression; when the call's own `;`
+            // follows it stays, and when the body's tail needs none
+            // the block needs none either. `let _ =` sites take the
+            // call's `;` as the statement end.
+            let tail = if after.trim() == ";" || after.trim().is_empty() {
+                after
+            } else {
+                ";"
+            };
+            (format!("{{{inline}}}"), tail)
+        } else if statement {
             if !before.trim().is_empty() || !(after.trim() == ";" || after.trim().is_empty()) {
                 continue;
             }
@@ -12333,6 +12674,26 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         // not grow (`longLineBytes` has 810 B in hand for the whole corpus)
         if new_line.len() > 200 && new_line.len() > lines[call_line].len() {
             continue;
+        }
+        // Net guard for the lean-gate flip (checkqx-qx-var-mv): inlining
+        // the exec-child tail makes the argv block ~75 B longer, so a
+        // later lean gate flips that site to the bash-string form
+        // (+1 bashSpawn, +1 spawnCall, +1 qCall, +1 root byte) even
+        // though the file shrinks overall. The flip is invisible to the
+        // line-local guard below, so compare shipped lengths with the
+        // single-call fold disabled inside the probe (p3_fold_guard):
+        // if the folded candidate ships no smaller than the folded
+        // original, refuse this inline.
+        if !p3_fold_guard() {
+            let mut built = String::with_capacity(text.len());
+            for (j, l) in lines.iter().enumerate() {
+                if (i..=close_at).contains(&j) || (j == close_at + 1 && l.is_empty()) { continue; }
+                if j == call_line { built.push_str(&new_line); } else { built.push_str(l); }
+                built.push('\n');
+            }
+            if p3_shipped_len(&built) >= p3_shipped_len(text) {
+                continue;
+            }
         }
         // byte guard: inlining must not grow the render. Removing the
         // definition (signature + body lines + the blank line under it)

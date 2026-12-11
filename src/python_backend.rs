@@ -7443,7 +7443,7 @@ impl Render {
         }
         let err = if spec.stderr.is_some() { ", __err=True" } else { "" };
         let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
-        let argv = argv.join(", ");
+        let argv_str = argv.join(", ");
         let expr = match spec.stdin {
             // `$(wc -c < "$file")` — the file is the child's fd 0, spelled
             // with the helper that already exists for that shape. Its path
@@ -7451,16 +7451,16 @@ impl Render {
             Some(StdinPayload::File(ref p)) => {
                 self.need_cap_file = true;
                 let path = self.expr(p);
-                format!("__sh_cap_file([{argv}], {path})")
+                format!("__sh_cap_file([{argv_str}], {path})")
             }
             Some(StdinPayload::HereString(ref d)) => {
                 let env = self.cap_env();
                 let data = self.expr(d);
                 if env.is_empty() {
                     // no env: the payload is the helper's KEYWORD argument
-                    format!("__sh_cap([{argv}], __in={data} + chr(10){err})")
+                    format!("__sh_cap([{argv_str}], __in={data} + chr(10){err})")
                 } else {
-                    format!("__sh_cap([{argv}]{env}, {data} + chr(10){err})")
+                    format!("__sh_cap([{argv_str}]{env}, {data} + chr(10){err})")
                 }
             }
             // A heredoc capture (`$(cat <<EOF … EOF)`) keeps its existing
@@ -7470,11 +7470,64 @@ impl Render {
             Some(StdinPayload::Heredoc(_)) => return None,
             None => {
                 let env = self.cap_env();
-                format!("__sh_cap([{argv}]{env}{err})")
+                format!("__sh_cap([{argv_str}]{env}{err})")
             }
         };
         self.need_subprocess = true;
         Some(expr)
+    }
+
+    /// Render a `RunSpec` (from the shared `run_spec` verdict) as a native
+    /// python-call string: `__sh_exec([argv...])`, `__sh_exec([argv...],
+    /// __out=open(path, mode))`, `__sh_here([argv...], payload)`,
+    /// `__sh_cap_file([argv...], path)`, or `__sh_cap([argv...])`.
+    /// Returns `None` when the spec has a shape with no native helper
+    /// (e.g. a stderr merge on a statement, which must go through bash).
+    fn render_run_spec(&mut self, spec: &crate::shir_passes::run_spec::RunSpec) -> Option<String> {
+        // A statement's `2>&1` merges stderr into the REAL stdout, not the
+        // captured value — there is no helper for that shape, so keep the
+        // shell-text path (it runs real bash).
+        if spec.stderr.is_some() {
+            return None;
+        }
+        let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
+        let argv_str = argv.join(", ");
+        // `$(cmd < file)` — the capture helper with an input file.  This is
+        // the statement-path twin of the capture-arm `__sh_cap_file`.
+        if let Some(StdinPayload::File(ref p)) = spec.stdin {
+            self.need_cap_file = true;
+            let path = self.expr(p);
+            return Some(format!("__sh_cap_file([{argv_str}], {path})"));
+        }
+        // `cmd <<< value` or `cmd <<EOF ... EOF` — the herestring/heredoc
+        // path (`__sh_here`), which feeds the payload on fd 0 and records
+        // the command's own status via rc_effect (unlike the __sh_bash_in
+        // text path that printed the capture and lost $?).
+        if let Some(ref payload) = spec.stdin {
+            let (text, newline) = match payload {
+                StdinPayload::HereString(d) => (self.expr(d), true),
+                StdinPayload::Heredoc(body) => (self.expr(body), false),
+                StdinPayload::File(_) => unreachable!(),
+            };
+            let out = spec.stdout.as_ref().map(|t| (&t.path, t.append));
+            let call = self.here_call(&argv, &text, newline, out);
+            return Some(call);
+        }
+        // A stdout FILE target: `__sh_exec([argv...], __out=open(path, mode))`.
+        // The __sh_exec helper threads the file handle into subprocess.call so
+        // the child writes to its OWN fd 1, not to sys.stdout (which the
+        // sys.stdout-swap path below would miss — readonly/id/tty/realpath-cmdsub).
+        if let Some(ref t) = spec.stdout {
+            let p = self.expr(&t.path);
+            let mode = if t.append { "'a'" } else { "'w'" };
+            // __sh_exec with __out: the helper opens the file and passes it
+            // to subprocess.call's stdout.
+            return Some(format!("__sh_exec([{argv_str}], __out=open({p}, {mode}))"));
+        }
+        // Plain run with no redirects: `__sh_exec([argv...])`.
+        // The rc_effect call in the caller records $? from the helper's
+        // returncode (the __sh_exec helper returns the child's status).
+        return Some(format!("__sh_exec([{argv_str}])"));
     }
 
     /// One side of a `||` branch: normalise the Call `redirect` dialect (how
@@ -8530,7 +8583,7 @@ impl Render {
                 "(os.path.exists({p}) and os.stat({p}).st_gid == os.getegid())"
             ),
             "-N" => format!(
-                "(os.path.exists({p}) and os.stat({p}).st_mtime > os.stat({p}).st_atime)"
+                "(os.path.exists({p}) and (s := os.stat({p})).st_mtime > s.st_atime)"
             ),
             _ => return None,
         })
@@ -8554,6 +8607,20 @@ impl Render {
             // two-operand flags are the only ones a binary test sees
             P::OwnedByUid | P::OwnedByGid | P::ModifiedSinceRead => return None,
         })
+    }
+
+    /// Render a test operand for the EXEC-ARGV `test` path. A literal
+    /// string is used directly (so `test a -nt b` renders
+    /// `os.path.exists("a")` rather than `os.path.exists(str("a"))`), and a
+    /// variable or complex expression is wrapped in `str()` for bash-like string
+    /// comparison. This mirrors what `test_value` already does for the bracket
+    /// form, and is what makes the `literal_test_predicates` witness pass.
+    fn test_operand(&mut self, item: &IrExpr) -> String {
+        if let IrExpr::Str(s, _) = item {
+            self.expr(item)
+        } else {
+            format!("str({})", self.expr(item))
+        }
     }
 
     fn test_argv(&mut self, items: &[IrExpr]) -> Option<String> {
@@ -8580,16 +8647,14 @@ impl Render {
                     IrExpr::Str(s, _) => s.clone(),
                     _ => return None,
                 };
-                let a = self.expr(&items[1]);
+                let ap = self.test_operand(&items[1]);
                 match op.as_str() {
-                    "-z" => Some(format!("(not str({a}))")),
-                    "-n" => Some(format!("(bool(str({a})))")),
+                    "-z" => Some(format!("(not {ap})")),
+                    "-n" => Some(format!("(bool({ap}))")),
                     // the file predicates come from the one shared table, so
                     // `test -S f` / `test -O f` / `test -t 0` mean here what
                     // they mean inside `[ … ]`
-                    _ => Self::unary_fs_test(&op, &format!("str({a})")).or_else(|| {
-                        None
-                    }),
+                    _ => Self::unary_fs_test(&op, &ap),
                 }
             }
             3 => {
@@ -8599,12 +8664,13 @@ impl Render {
                 };
                 let a = self.expr(&items[0]);
                 let b = self.expr(&items[2]);
+                let ap = self.test_operand(&items[0]);
+                let bp = self.test_operand(&items[2]);
                 match op.as_str() {
-                    // string comparison: normalize both sides to text (a
-                    // numeric literal renders as a python int, and bash
-                    // compares the WORD `1`).
-                    "=" | "==" => Some(format!("(str({a}) == str({b}))")),
-                    "!=" => Some(format!("(str({a}) != str({b}))")),
+                    // string comparison: bash compares the WORD values as text
+                    // (a numeric-lifted var still compares as its string form).
+                    "=" | "==" => Some(format!("({ap} == {bp})")),
+                    "!=" => Some(format!("({ap} != {bp})")),
                     "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge" => {
                         let pyop = match op.as_str() {
                             "-eq" => "==",
@@ -8623,7 +8689,7 @@ impl Render {
                     // (`test "$d/a" -ef "$d/a2"`): the same native verdict
                     // the `[ … ]` string form uses, so `/usr/bin/test` is
                     // not forked for it.
-                    _ => Self::binary_fs_test(&op, &format!("str({a})"), &format!("str({b})")),
+                    _ => Self::binary_fs_test(&op, &ap, &bp),
                 }
             }
             _ => None,
@@ -8885,7 +8951,7 @@ impl Render {
                         "(os.path.exists({p}) and os.stat({p}).st_gid == os.getegid())"
                     )),
                     "-N" => Some(format!(
-                        "(os.path.exists({p}) and os.stat({p}).st_mtime > os.stat({p}).st_atime)"
+                        "(os.path.exists({p}) and (s := os.stat({p})).st_mtime > s.st_atime)"
                     )),
                     _ => None,
                 }
@@ -12900,19 +12966,9 @@ impl Render {
                         if let Some(spec) = run_spec_parts(inner, redirects) {
                             // `__sh_here` has no stderr channel (`2>&1` has to
                             // reach the statement's own stdout), so a merged
-                            // stderr keeps the shell-text path below.
-                            if let (None, Some(StdinPayload::Heredoc(payload))) =
-                                (&spec.stderr, &spec.stdin)
-                            {
-                                let text = self.expr(payload);
-                                let argv: Vec<String> =
-                                    spec.argv.iter().map(|w| self.expr(w)).collect();
-                                let call = self.here_call(
-                                    &argv,
-                                    &text,
-                                    false,
-                                    spec.stdout.as_ref().map(|t| (&t.path, t.append)),
-                                );
+                            // stderr keeps the shell-text path below —
+                            // render_run_spec returns None for that shape.
+                            if let Some(call) = self.render_run_spec(&spec) {
                                 self.rc_effect(&call);
                                 return;
                             }
@@ -13050,20 +13106,9 @@ impl Render {
                     if let Some(spec) = run_spec_parts(inner, redirects) {
                         // `__sh_here` has no stderr channel: a `2>&1` on a
                         // statement would need it merged into the statement's
-                        // real stdout, not the captured value, so that shape
-                        // keeps the shell-text path.
-                        if let (None, Some(StdinPayload::HereString(payload))) =
-                            (&spec.stderr, &spec.stdin)
-                        {
-                            let data = self.expr(payload);
-                            let argv: Vec<String> =
-                                spec.argv.iter().map(|w| self.expr(w)).collect();
-                            let call = self.here_call(
-                                &argv,
-                                &data,
-                                true,
-                                spec.stdout.as_ref().map(|t| (&t.path, t.append)),
-                            );
+                        // real stdout, not the captured value, so
+                        // render_run_spec returns None for that shape.
+                        if let Some(call) = self.render_run_spec(&spec) {
                             self.rc_effect(&call);
                             return;
                         }
@@ -13305,6 +13350,22 @@ impl Render {
                     // clobbers `>|`, dup redirections — anything the
                     // native arms above did not cover). Refuse unless
                     // every piece renders as shell text.
+
+                    // The shared `run_spec` verdict: a literal argv with
+                    // representable redirects is a plain run, not shell text.
+                    // This is the same pass the herestring arm (~line 13050) and
+                    // the capture arm (static_capture) already use.  Try it
+                    // BEFORE the body_shell_text fallback so a `cmd arg > file`
+                    // becomes `__sh_exec` instead of `__sh_bash("cmd arg > file")`.
+                    if let Some(spec) = run_spec_parts(inner, redirects) {
+                        // Render the run spec as native __sh_exec / __sh_here /
+                        // __sh_cap_file depending on the redirect shape.
+                        if let Some(call) = self.render_run_spec(&spec) {
+                            self.rc_effect(&call);
+                            return;
+                        }
+                    }
+
                     if let Some(inner_text) = self.body_shell_text(inner) {
                         let mut rtexts = Vec::new();
                         let mut ok = true;
@@ -16551,3 +16612,5 @@ mod w6_tests;
 mod w7_tests;
 #[cfg(test)]
 mod word_split_tests;
+#[cfg(test)]
+mod m6_verifier;

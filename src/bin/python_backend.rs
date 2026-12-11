@@ -31,3 +31,7 @@ fn main() {
     let prog = debashl::shir::ast_to_ir(&commands);
     print!("{}", debashl::python_backend::shir_to_python(&prog));
 }
+
+// ---- M6a/M6b independent shape verifier (main) ----
+// Mirrors src/python_backend/m6_verifier.rs but as a runnable binary.
+// (main_m6 kept as a runnable verifier; invoked separately)
