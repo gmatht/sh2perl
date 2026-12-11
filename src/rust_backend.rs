@@ -12874,8 +12874,31 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         } else if let_bound && format!("{before}{replacement}{tail}").len() > 200 {
             let indent_len = before.len() - before.trim_start().len();
             let indent = &before[..indent_len.min(before.len())];
+            // [let_bodies split] a plain `let NAME =` site also takes
+            // the split: the braced block is the RHS expression, so
+            // the split lines sit inside the assignment harmlessly
+            // (`let x = { piece;\n piece };`). Only when the call is
+            // the WHOLE right-hand side (`before` ends at the `=` of
+            // a line-start `let`, and nothing but the statement `;`
+            // follows), so no postfix or operator is stranded.
+            let let_named = {
+                let t = before.trim();
+                let named = t.strip_prefix("let ")
+                    .map(|r| r.trim_start())
+                    .map(|r| r.strip_prefix("mut ").unwrap_or(r))
+                    .map(|r| r.split(|c: char| c == ' ' || c == ':' || c == '=').next().unwrap_or(""))
+                    .map_or(false, |n| !n.is_empty() && n != "_");
+                // `let _ =` is a BASELINE shape (admitted before this
+                // slice): the flip guard below must never refuse it,
+                // so it stays out of `let_named` even though the text
+                // also starts with `let ` and ends with `=`.
+                named
+                    && t.ends_with('=')
+                    && (after.trim() == ";" || after.trim().is_empty())
+            };
             let stmt_ok = before.trim().is_empty()
-                || before.trim_end().ends_with("let _ =");
+                || before.trim_end().ends_with("let _ =")
+                || let_named;
             // A `; ` inside a string literal is not a seam: refuse
             // the split when any single-quoted/double-quoted span of
             // the inline body contains one (the block then keeps its
@@ -12901,7 +12924,90 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 continue;
             }
             let pieces: Vec<&str> = inline.split("; ").collect();
+            // Chain-flip refusal for the NEW `let NAME =` shape
+            // (measured 000__02 +125 B, then +192/+125 B in
+            // 011/062/063_20/open3/exitScript): when this split
+            // block binds a name a LONE sibling helper also binds
+            // (`let mut c`), the sibling's later-line guard refuses
+            // its own inline once this block's `c.` lines exist, so
+            // the pair nets positive even though THIS inline alone
+            // ships smaller (its whole-file probe cannot see the
+            // interaction: the probe re-runs the fold and the
+            // sibling inline happens inside the probe instead).
+            // Textual, word-boundary counts (the `__sh_spawn(`
+            // substring also matches inside `__sh_spawn_argv(`):
+            // refuse when a lone sibling (def once, call once,
+            // call ABOVE this site) binds a name this body binds.
+            let flip_names: Vec<String> = body_lines[..body_lines.len().saturating_sub(1)]
+                .iter()
+                .filter(|l| l.starts_with("let "))
+                .filter_map(|l| {
+                    let rest = l.strip_prefix("let ")?.trim_start();
+                    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+                    if rest.starts_with('(') {
+                        return None;
+                    }
+                    let nm: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if nm.is_empty() || nm == "_" {
+                        None
+                    } else {
+                        Some(nm)
+                    }
+                })
+                .collect();
+            let sibling_flip = let_named && flip_names.iter().any(|n| {
+                lines.iter().enumerate().filter(|(k, l)| {
+                    *k != i && l.starts_with("fn __sh_")
+                }).any(|(k, l)| {
+                    let name2 = l[3..].split('(').next().unwrap_or("");
+                    if name2.is_empty()
+                        || text.matches(&format!("fn {name2}(")).count() != 1
+                        || call_hits(text, name2) != 2
+                    {
+                        return false;
+                    }
+                    // sibling binds n at its first `let` (lines k+1..=k+3)
+                    let binds_n = lines[(k + 1)..=(k + 3).min(lines.len().saturating_sub(1))]
+                        .iter()
+                        .any(|bl| {
+                            let t = bl.trim_start();
+                            let t = t.strip_prefix("let ").unwrap_or(t);
+                            let t = t.strip_prefix("mut ").unwrap_or(t);
+                            t.starts_with(n)
+                                && t[n.len()..]
+                                    .chars()
+                                    .next()
+                                    .map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_'))
+                        });
+                    if !binds_n {
+                        return false;
+                    }
+                    // sibling's lone call sits ABOVE this site
+                    lines.iter().enumerate().any(|(j, ll)| {
+                        j < call_line && capture_call_span(ll, name2, 0).is_some()
+                    })
+                })
+            });
+            // Return refusal for the NEW shape only (measured
+            // E0308 in 10 renders, qx-uname etc.): a `return` that
+            // survives substitution (the let-else child-spawn guard
+            // `else { return String::new() }`) leaves the CALLER
+            // body from inside the block; at a `let _ =`/statement
+            // site the same hazard is fenced by the baseline shapes,
+            // but a named binding changes the enclosing return type
+            // check. Refuse when the inline text still carries a
+            // whole-word `return` after the dead-guard drop; the
+            // dead `is_empty` guard was already removed above, so
+            // any surviving `return` is live.
+            let survives_return = inline
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|w| w == "return");
             let fits = stmt_ok
+                && !(let_named && survives_return)
+                && !sibling_flip
                 && !before.contains('{')
                 && call_line >= main_at
                 && pieces.iter().all(|p| p.len() + indent.len() + 4 <= 200);
@@ -12971,7 +13077,9 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 if j == call_line { built.push_str(&new_line); } else { built.push_str(l); }
                 built.push('\n');
             }
-            if p3_shipped_len(&built) >= p3_shipped_len(text) {
+            let base_len = p3_shipped_len(text);
+            let cand_len = p3_shipped_len(&built);
+            if cand_len >= base_len {
                 continue;
             }
         }
