@@ -14734,6 +14734,69 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
             }
         }
     }
+    // Count numeric-read candidates hidden in source text for the
+    // `num_of` verdict. A `$name` / `${name}` / `${name[idx]}` /
+    // `${name:off:len}` / `(( name ... ))` text reaches the same
+    // text-to-i64 emitters (`key_num_expr`, `slice_index_expr`,
+    // `arith_text` -> `getvar_num`, `expr_num`) as a bare Var read, so
+    // identifier tokens inside a `${...}` or `((...))` span, a bare
+    // `$name`, and a positional `$1` all count. Plain words outside
+    // those spans are data, not reads, and do not count (counting
+    // them would ship the helper into renders whose few converted
+    // sites cannot pay its body -- a render that grows; only
+    // over-counts of real candidate reads are safe, because the
+    // helper ships only via `add_helper` at a converted site).
+    fn scan_num_text(text: &str, num_of: &mut usize) {
+        let ch: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while i < ch.len() {
+            if ch[i] == '$' && i + 1 < ch.len() && ch[i + 1].is_ascii_digit() {
+                *num_of += 1;
+                i += 2;
+                continue;
+            }
+            if ch[i] == '$' && i + 1 < ch.len() && (ch[i + 1].is_ascii_alphabetic() || ch[i + 1] == '_') {
+                *num_of += 1;
+                let mut j = i + 2;
+                while j < ch.len() && (ch[j].is_ascii_alphanumeric() || ch[j] == '_') { j += 1; }
+                i = j;
+                continue;
+            }
+            if ch[i] == '$' && i + 1 < ch.len() && ch[i + 1] == '{' {
+                let mut depth = 0i32;
+                let mut j = i + 1;
+                while j < ch.len() {
+                    if ch[j] == '{' { depth += 1; }
+                    if ch[j] == '}' {
+                        depth -= 1;
+                        if depth == 0 { break; }
+                    }
+                    if ch[j].is_ascii_alphabetic() || ch[j] == '_' {
+                        *num_of += 1;
+                        while j < ch.len() && (ch[j].is_ascii_alphanumeric() || ch[j] == '_') { j += 1; }
+                        continue;
+                    }
+                    j += 1;
+                }
+                i = j + 1;
+                continue;
+            }
+            if ch[i] == '(' && i + 1 < ch.len() && ch[i + 1] == '(' {
+                let mut j = i + 2;
+                while j + 1 < ch.len() && !(ch[j] == ')' && ch[j + 1] == ')') {
+                    if ch[j].is_ascii_alphabetic() || ch[j] == '_' {
+                        *num_of += 1;
+                        while j < ch.len() && (ch[j].is_ascii_alphanumeric() || ch[j] == '_') { j += 1; }
+                        continue;
+                    }
+                    j += 1;
+                }
+                i = j + 2;
+                continue;
+            }
+            i += 1;
+        }
+    }
     fn walk_expr2(e: &IrExpr, trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize, substr: &mut usize, aindex_str: &mut usize, cand_arrays: &std::collections::BTreeSet<String>, cand_assoc: &std::collections::BTreeSet<String>, num_of: &mut usize) {
         match e {
             IrExpr::Ext(x) => {
@@ -14762,6 +14825,15 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                 }
             }
             IrExpr::Str(s, _) => {
+                // Numeric text reads hidden in source text (`${arr[$i]}`,
+                // a `while` condition string, a slice offset) reach the
+                // same text-to-i64 emitters (`key_num_expr`,
+                // `slice_index_expr`, `getvar_num`) as bare Var reads, so
+                // `$name` / `${name...}` occurrences in a Str node count
+                // toward the same verdict. Over-count is safe: the
+                // helper ships only via `add_helper` at a converted
+                // site, so an unconverted render stays byte-identical.
+                scan_num_text(s, num_of);
                 // `[[ … =~ … ]]` texts can arrive as bare strings (and as
                 // `test` call args, handled below). A lone `=~` inside an
                 // arbitrary data string must not count — require a test
@@ -14901,6 +14973,11 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                 }
                 walk_arith(a, num_of);
             }
+            // Numeric reads outside an Arith node (a condition or an
+            // index key over a text variable) reach the same
+            // text-to-i64 emitters via `expr_num`, so they count
+            // toward the same verdict.
+            IrExpr::Var(..) | IrExpr::Ident(..) => *num_of += 1,
             IrExpr::Capture { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of),
             IrExpr::Array(items) => {
                 for a in items {
@@ -14938,7 +15015,7 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
         cutat_last >= 2,
         substr >= 2,
         aindex_str >= 4, // candidate count double-counts (070: 1 emit site reads 3); >=4 keeps only proven multi-site renders
-        num_of >= 6, // each converted site saves ~18 B; the 1-line body costs ~71 B, so >=6 candidate Var reads (a superset of emit sites) keeps multi-site renders only
+        num_of >= 6, // each converted site saves ~18 B; the helper body costs ~85 B, so >=6 candidate reads (Arith Vars + bare Var/Ident numeric reads, a superset of emit sites) keeps multi-site renders only
     )
 }
 pub fn shir_to_rust(prog: &IrProgram) -> String {
@@ -16644,11 +16721,12 @@ impl Render {
             match self.fn_param(ci) {
                 Some((b, FnParamTy::Num)) => return b,
                 Some((b, FnParamTy::Str)) | Some((b, FnParamTy::StrRef)) => {
-                    return format!("{b}.trim().parse::<i64>().unwrap_or(0)")
+                    return self.num_of_str(&b.clone());
                 }
                 None => {}
             }
-            return format!("__sh_arg({ci}).trim().parse::<i64>().unwrap_or(0)");
+            let a = format!("__sh_arg({ci})");
+            return self.num_of_str(&a);
         }
         if self.local_vars.contains_key(name) {
             return self.var_ident(name);
@@ -16769,6 +16847,19 @@ impl Render {
             };
         }
         format!("{s}.trim().parse::<i64>().unwrap_or(0)")
+    }
+
+    /// `EXPR.trim().parse::<i64>().unwrap_or(0)` for a String-typed
+    /// `EXPR`, via `__sh_num_of` when the slice-5 verdict ships it.
+    /// The receiver is borrowed, so a temporary lives to the end of
+    /// the enclosing statement exactly as with `.trim()`.
+    fn num_of_str(&mut self, expr: &str) -> String {
+        if self.w3_num_of {
+            self.add_helper("num_of");
+            format!("__sh_num_of(&{expr})")
+        } else {
+            format!("{expr}.trim().parse::<i64>().unwrap_or(0)")
+        }
     }
 
     fn read_arr(&mut self, name: &str) -> String {
@@ -17483,14 +17574,15 @@ impl Render {
             return if self.is_num(name) {
                 l.clone()
             } else {
-                format!("{l}.trim().parse::<i64>().unwrap_or(0)")
+                self.num_of_str(&l.clone())
             };
         }
         if self.declared(name) {
             if self.is_num(name) {
                 self.read_num(name)
             } else if self.is_array(name) {
-                format!("{}.trim().parse::<i64>().unwrap_or(0)", self.array_elem(name, "0"))
+                let elem0 = self.array_elem(name, "0");
+                self.num_of_str(&elem0)
             } else {
                 self.read_num_of_str(name)
             }
@@ -17514,16 +17606,17 @@ impl Render {
                     match self.fn_param(ci) {
                         Some((b, FnParamTy::Num)) => b,
                         Some((b, FnParamTy::Str)) | Some((b, FnParamTy::StrRef)) => {
-                            format!("{b}.trim().parse::<i64>().unwrap_or(0)")
+                            self.num_of_str(&b.clone())
                         }
                         None => {
-                            format!("__sh_arg({ci}).trim().parse::<i64>().unwrap_or(0)")
+                            let a = format!("__sh_arg({ci})");
+                            self.num_of_str(&a)
                         }
                     }
                 }
                 _ => {
                     self.add_helper("env");
-                    format!("__sh_env({}).trim().parse::<i64>().unwrap_or(0)", Self::rust_str(name))
+                    self.num_of_str(&format!("__sh_env({})", Self::rust_str(name)))
                 }
             }
         }
@@ -17554,7 +17647,7 @@ impl Render {
         let inner = Self::rust_str(text);
         let cap = format!("__sh_capture_rc(&format!(\"echo \\\"$(( {{}} ))\\\"\", {inner}))");
         if as_num {
-            format!("{cap}.0.trim().parse::<i64>().unwrap_or(0)")
+            self.num_of_str(&format!("{cap}.0"))
         } else {
             format!("{cap}.0.trim().to_string()")
         }
@@ -17567,7 +17660,7 @@ impl Render {
                 Some(s) => s,
                 // The pre-existing fallback for a numeric Ext node: render it
                 // as a string and parse. Unchanged for every other tag.
-                None => format!("{}.trim().parse::<i64>().unwrap_or(0)", self.expr_str(e)),
+                None => { let v = self.expr_str(e); self.num_of_str(&v) }
             },
             IrExpr::Int(i) => int_lit(*i),
             IrExpr::Str(s, _) => {
@@ -17687,12 +17780,13 @@ impl Render {
                                 return format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().copied().min().unwrap_or(0) }}");
                             }
                         }
+                        let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)".to_string() } else { "s.trim().parse::<i64>().unwrap_or(0)".to_string() };
                         if func == "sum" {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).sum::<i64>() }}")
+                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).sum::<i64>() }}")
                         } else if func == "max" {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).max().unwrap_or(0) }}")
+                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).max().unwrap_or(0) }}")
                         } else {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).min().unwrap_or(0) }}")
+                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).min().unwrap_or(0) }}")
                         }
                     }
                     None => "0".to_string(),
@@ -17728,7 +17822,8 @@ impl Render {
             IrExpr::Call { func, args } if func == "int" => match args.first() {
                 Some(inner) if Self::is_arith_operand(inner) => self.expr_num(inner),
                 Some(inner) => {
-                    format!("{}.trim().parse::<i64>().unwrap_or(0)", self.expr_str(inner))
+                    let v = self.expr_str(inner);
+                    self.num_of_str(&v)
                 }
                 None => "0".to_string(),
             },
@@ -17750,7 +17845,7 @@ impl Render {
             {
                 self.expr_num(&args[0])
             }
-            other => format!("{}.trim().parse::<i64>().unwrap_or(0)", self.expr_str(other)),
+            other => { let v = self.expr_str(other); self.num_of_str(&v) }
         }
     }
 
@@ -19297,7 +19392,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     // arith-index stays forgiving (shell `$((arr[i]))`
                     // uses this path; OOB gives 0 via unwrap_or below).
                     let e = self.array_elem(var, &k);
-                    format!("{e}.trim().parse::<i64>().unwrap_or(0)")
+                    self.num_of_str(&e)
                 } else {
                     // an undeclared (never-written) array element is 0 in
                     // arithmetic (e.g. `${array[i]:-0}` inside an eval text)
@@ -25305,11 +25400,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             }
                         }
                         if func == "sum" {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).sum::<i64>().to_string() }}")
+                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).sum::<i64>().to_string() }}") }
                         } else if func == "max" {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).max().map(|v| v.to_string()).unwrap_or_default() }}")
+                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).max().map(|v| v.to_string()).unwrap_or_default() }}") }
                         } else {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| s.trim().parse::<i64>().unwrap_or(0)).min().map(|v| v.to_string()).unwrap_or_default() }}")
+                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).min().map(|v| v.to_string()).unwrap_or_default() }}") }
                         }
                     }
                     None => "String::new()".to_string(),
@@ -25327,7 +25422,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         if self.is_int_array(name) {
                             return format!("{{ let mut __sh_sorted = {m}.with(|v| v.borrow().clone()); __sh_sorted.sort_unstable(); __sh_sorted.dedup(); __sh_sorted.iter().map(|n| n.to_string()).collect::<Vec<String>>().join(\", \") }}");
                         }
-                        format!("{{ let mut __sh_sorted = {m}.with(|v| v.borrow().clone()); __sh_sorted.sort_by_key(|s| s.trim().parse::<i64>().unwrap_or(0)); __sh_sorted.dedup_by(|a, b| a.trim().parse::<i64>().unwrap_or(0) == b.trim().parse::<i64>().unwrap_or(0));  __sh_sorted.join(\", \") }}")
+                        { let (k1, k2, k3) = if self.w3_num_of { self.add_helper("num_of"); ("__sh_num_of(s)", "__sh_num_of(a)", "__sh_num_of(b)") } else { ("s.trim().parse::<i64>().unwrap_or(0)", "a.trim().parse::<i64>().unwrap_or(0)", "b.trim().parse::<i64>().unwrap_or(0)") }; format!("{{ let mut __sh_sorted = {m}.with(|v| v.borrow().clone()); __sh_sorted.sort_by_key(|s| {k1}); __sh_sorted.dedup_by(|a, b| {k2} == {k3});  __sh_sorted.join(\", \") }}") }
                     }
                     None => "String::new()".to_string(),
                 }
