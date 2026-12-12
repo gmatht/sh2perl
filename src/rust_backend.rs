@@ -18340,11 +18340,17 @@ __sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\
                     self.add_helper("trmap");
                     format!("__sh_trmap(&({t}), {from}, {to})")
                 } else {
+                    // No Vec<char> build below the trmap verdict: the
+                    // sets are short literals, so search them in place.
+                    // `__sh_n - 1` underflows when TO is empty, but
+                    // that case is the `x.to.is_empty()` arm above and
+                    // never reaches here; `nth` past either end falls
+                    // back to the char, as the Vec index did for a
+                    // short TO. -64 B a site (W3 slice 12).
                     format!(
-                        "{{ let __sh_from_set: Vec<char> = {from}.chars().collect(); \
-let __sh_to_set: Vec<char> = {to}.chars().collect(); \
-{t}.chars().map(|__sh_ch| match __sh_from_set.iter().position(|&__sh_from_ch| __sh_from_ch == __sh_ch) {{ \
-Some(__sh_begin) => __sh_to_set[__sh_begin.min(__sh_to_set.len() - 1)], None => __sh_ch }}).collect::<String>() }}"
+                        "{{ let __sh_t = {to}; let __sh_n = __sh_t.chars().count(); \
+{t}.chars().map(|__sh_ch| match {from}.chars().position(|__sh_from_ch| __sh_from_ch == __sh_ch) {{ \
+Some(i) => __sh_t.chars().nth(i.min(__sh_n - 1)).unwrap_or(__sh_ch), None => __sh_ch }}).collect::<String>() }}"
                     )
                 };
                 if !x.squeeze {
@@ -42820,17 +42826,17 @@ echo \"[${u//#a/Q}]\"\n";
             // The BYTE map, over non-ASCII input too: `tr` leaves É/é alone.
             (
                 "CharTranslateNonAscii",
-                                "__sh_from_set.iter().position(|&__sh_from_ch|",
+                                ".chars().position(|__sh_from_ch| __sh_from_ch == __sh_ch)",
                 "w=$(echo \"Éé ABC\" | tr '[:upper:]' '[:lower:]')\necho \"$w\"\n",
             ),
             (
                 "CharTranslateDigitClass",
-                                "__sh_from_set.iter().position(|&__sh_from_ch|",
+                                ".chars().position(|__sh_from_ch| __sh_from_ch == __sh_ch)",
                 "w=$(echo a1b2c3 | tr '[:digit:]' 'x')\necho \"$w\"\n",
             ),
             (
                 "CharTranslate",
-                                "__sh_from_set.iter().position(|&__sh_from_ch|",
+                                ".chars().position(|__sh_from_ch| __sh_from_ch == __sh_ch)",
                 "w=$(echo abc-xyz | tr 'a-c' 'x')\necho \"$w\"\n",
             ),
 
