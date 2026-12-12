@@ -3501,7 +3501,21 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         let kills_bash = bash_sites_of(&probe_lean) < bash_sites_of(text);
         let cand_helpers = shipped_helpers(&probe_lean);
         let orig_helpers = shipped_helpers(text);
-        let strict_win = ((len_all < len_text && len_all < len_fb)
+        // Spawn-family presence beside the kills_bash-scoped rule below
+        // (measured 2026-12-12, `redirect-all`/`ps-system-call`/
+        // `check-qx-aa-exec` equal-size shape flips): the unguarded
+        // shipped-text measures (`p3_q_gain`, `bash_sites_of`) run the
+        // single-call fold, so a one-line `__sh_q` inline inside the
+        // probe changes the candidate's helper set even when the lean
+        // block itself is refused — the fall-through then ships
+        // `__sh_spawn` where the baseline shipped its inlined block.
+        // Refuse the lean candidate outright when it ships a spawn-
+        // family helper the original shipped text did not; the
+        // fall-through probe_select then keeps the baseline spelling.
+        let gains_spawn_helper = ["__sh_spawn", "__sh_wq", "__sh_capture_rc"]
+            .iter()
+            .any(|h| cand_helpers.contains(*h) && !orig_helpers.contains(*h));
+        let strict_win = !gains_spawn_helper && ((len_all < len_text && len_all < len_fb)
             || (lean_margin_ok && kills_bash))
             && !p3_q_gain(text, &probe_lean) && !p3_bash_gain(text, &probe_lean)
             && (!kills_bash
@@ -3621,7 +3635,52 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // mentions==0 branch)
         let has_pipe = pbody.contains("__sh_pipe_argv(");
         if !has_pipe {
-            if p3_q_gain(text, &probe_all) || p3_bash_gain(text, &probe_all) {
+            // Helper-presence rule beside the q/bash gain vetoes, scoped
+            // to the spawn family (`__sh_spawn`, `__sh_wq`,
+            // `__sh_capture_rc`): a conversion must not make the shipped
+            // text carry another spawn-family helper the shipped
+            // original did not. Measured 2026-12-12 on the one-line
+            // `__sh_q` admission (`011_brace_expansion` +11 B,
+            // `ps-system-call`/`redirect-all`/`check-qx-aa-exec`/
+            // `test_simple_function` equal-size with a pulled-in
+            // `__sh_spawn`/`__sh_capture_rc`): with `__sh_q` gone the
+            // probe conversion wins, but the pipeline's real folds at
+            // that site ship `__sh_spawn(...)` / `__sh_wq(...)` /
+            // `__sh_capture_rc(...)` — helpers the baseline pruned —
+            // so the render changes shape (and census spawn rows) for no
+            // shrink. Refusing the conversion here keeps the site's
+            // original spelling; the later single-call fold inlines
+            // `__sh_q` itself where it still pays. The scope is the
+            // spawn family only: `__sh_exec_child`/`__sh_sink` travel
+            // with any surviving spawn, and a pulled-in non-spawn helper
+            // (a `__sh_mktemp` the folds newly need, say) is charged by
+            // the shipped-length measures, not this veto — refusing on
+            // it regressed the process-substitution render
+            // (`a_shell_out_word_list_is_a_borrowed_str_slice`:
+            // `diff <(echo a) <(echo b)` kept its `__sh_wq` bash spawn
+            // instead of the argv conversion).
+            fn ships_new_spawn_helper(orig_t: &str, cand_t: &str) -> bool {
+                const SPAWN_FAMILY: &[&str] = &["__sh_spawn", "__sh_wq", "__sh_capture_rc"];
+                fn names(t: &str) -> std::collections::BTreeSet<String> {
+                    let sh = p3_shipped_text(t);
+                    let mut o = std::collections::BTreeSet::new();
+                    let mut from = 0usize;
+                    while let Some(a) = sh[from..].find("fn __sh_") {
+                        let at = from + a + 3;
+                        let rest = &sh[at..];
+                        let e = rest.find('(').unwrap_or(0);
+                        if e > 0 { o.insert(rest[..e].to_string()); }
+                        from = at + e;
+                    }
+                    o
+                }
+                let prev = P3_FOLD_GUARD.with(|g| { let v = g.get(); g.set(true); v });
+                let cand_names = names(cand_t);
+                let orig_names = names(orig_t);
+                P3_FOLD_GUARD.with(|g| g.set(prev));
+                SPAWN_FAMILY.iter().any(|h| cand_names.contains(*h) && !orig_names.contains(*h))
+            }
+            if p3_q_gain(text, &probe_all) || p3_bash_gain(text, &probe_all) || ships_new_spawn_helper(text, &probe_all) {
                 return string_spawns_to_argv_pass(text, false, true, false);
             }
             return probe_all;
@@ -12222,9 +12281,21 @@ fn p3_fold_guard() -> bool {
 }
 
 fn inline_single_call_helpers(text: String) -> String {
+    inline_single_call_helpers_ex(text, false)
+}
+
+/// `allow_oneline` admits physically one-line helpers (the `__sh_q`
+/// shape). Only the real pipeline pass passes true: the gate probes
+/// (`p3_shipped_tail` via `p3_shipped_text`, unguarded in `p3_q_gain`/
+/// `bash_sites_of`/`shipped_helpers`) must keep measuring the OLD
+/// fold set, or deleting a one-line def flips upstream probe gates
+/// (measured 2026-12-12: five heredoc renders flipped from a native
+/// argv block to a bash-string block, `bashSpawn` 103 -> 108, while
+/// shrinking — the census class is mechanism-pinned, not size-pinned).
+fn inline_single_call_helpers_ex(text: String, allow_oneline: bool) -> String {
     let mut current = text;
     // to a fixpoint: inlining `__sh_puts` can leave `__sh_sink` with one caller
-    while let Some(next) = inline_one_single_call_helper(&current) {
+    while let Some(next) = inline_one_single_call_helper(&current, allow_oneline) {
         current = next;
     }
     current
@@ -12315,16 +12386,58 @@ fn body_has_quoted_semi(body: &str) -> bool {
     false
 }
 
+/// The index just past the `(` at `open` in `sig`: where its matching
+/// `)` sits, or `None` when the paren never closes. Signature text has
+/// no string literals, so a depth scan is exact here.
+fn matching_paren(sig: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, ch) in sig[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The body of a ONE-LINE helper definition
+/// (`fn NAME(PARAMS) -> RET { BODY }` on a single physical line), and
+/// the index of the parameter list's closing paren, or `None` when the
+/// line is not that shape. The closing paren is the one MATCHING the
+/// parameter list's open — the signature's last `)` may belong to a
+/// tuple return type (`-> (String, bool)`), so `rfind` would misread
+/// it. The body runs from the first `{` after that paren to the line's
+/// last `}`; an empty body refuses.
+fn oneline_helper_body(sig: &str) -> Option<(&str, usize)> {
+    if !sig.ends_with('}') || sig.ends_with('{') {
+        return None;
+    }
+    let close_paren = matching_paren(sig, sig.find('(')?)?;
+    let brace = sig[close_paren..].find('{')? + close_paren;
+    let end = sig.rfind('}')?;
+    if end <= brace + 1 {
+        return None;
+    }
+    let body = sig[brace + 1..end].trim();
+    (!body.is_empty()).then_some((body, close_paren))
+}
+
 /// One fold, or `None` when no helper qualifies; the caller loops so a chain can
 /// walk all the way into `main`.
-fn inline_one_single_call_helper(text: &str) -> Option<String> {
+fn inline_one_single_call_helper(text: &str, allow_oneline: bool) -> Option<String> {
     if p3_fold_guard() { return None; }
     const MAIN: &str = "fn main() -> std::process::ExitCode {";
     let lines: Vec<&str> = text.lines().collect();
     let main_at = lines.iter().position(|l| *l == MAIN)?;
     for i in 0..main_at {
         let sig = lines[i];
-        if !sig.starts_with("fn __sh_") || !sig.ends_with('{') {
+        if !sig.starts_with("fn __sh_") {
             continue;
         }
         // The body is one STATEMENT (one or MORE physical lines, closed by a
@@ -12335,17 +12448,42 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         // shrink the render. A body with a nested column-0 `}` (a match
         // or an `if` spilling to its own line) is not one statement and
         // stays a helper.
-        let close_at = {
-            let mut j = i + 1;
-            while j < lines.len() && lines[j] != "}" {
-                j += 1;
-            }
-            j
-        };
-        if close_at >= lines.len() || close_at == i + 1 || close_at > i + 7 {
-            continue;
-        }
-        let body_lines: Vec<&str> = lines[i + 1..close_at].iter().map(|l| l.trim()).collect();
+        //
+        // [one-line helpers] A definition that is already ONE physical
+        // line (`fn __sh_q(s: &str) -> String { format!(...) }`) carries
+        // its whole body on the signature line, so `ends_with('{')` and
+        // the column-0 close scan both skip it and the helper ships even
+        // at a lone call site. Admit that shape with the same arithmetic:
+        // `close_at == i` (the definition IS the one line) and the body
+        // is the single line between the signature's `{` and the final
+        // `}`. Every guard below — parameter single-use, call count,
+        // census line lengths, the shipped-length probe and the byte
+        // guard — runs unchanged, so a one-liner inlines only where the
+        // fold provably shrinks the shipped render.
+        let (close_at, body_lines, oneline_close): (usize, Vec<&str>, Option<usize>) =
+            if sig.ends_with('{') {
+                let close_at = {
+                    let mut j = i + 1;
+                    while j < lines.len() && lines[j] != "}" {
+                        j += 1;
+                    }
+                    j
+                };
+                if close_at >= lines.len() || close_at == i + 1 || close_at > i + 7 {
+                    continue;
+                }
+                let body_lines: Vec<&str> =
+                    lines[i + 1..close_at].iter().map(|l| l.trim()).collect();
+                (close_at, body_lines, None)
+            } else if allow_oneline {
+                if let Some((body, close_paren)) = oneline_helper_body(sig) {
+                    (i, vec![body], Some(close_paren))
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
         if body_lines.iter().any(|l| l.is_empty()) {
             continue;
         }
@@ -12442,7 +12580,13 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 continue;
             }
         }
-        let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) else {
+        // The parameter list's closing paren: the matched one for a
+        // one-line definition (its last `)` may close a tuple return
+        // type), the signature's last `)` for the multi-line form.
+        let (Some(open), Some(close)) = (
+            sig.find('('),
+            oneline_close.or_else(|| sig.rfind(')')),
+        ) else {
             continue;
         };
         if open >= close {
@@ -12642,6 +12786,101 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
         // a call inside the definition it belongs to is not one site
         if (i..=close_at).contains(&call_line) {
             continue;
+        }
+        // [one-line helpers] Order guard, two shapes:
+        //
+        // (a) The lone call sits inside ANOTHER helper's definition
+        //     (`__sh_q(w)` in `__sh_wq`'s body, `011_brace_expansion`).
+        //     That enclosing helper precedes this helper in the file
+        //     only sometimes; inlining the one-liner first rewrites
+        //     the enclosing body (it grows past a guard) and the
+        //     enclosing helper — the one carrying the win — can no
+        //     longer inline, stranding its definition. Deferring lets
+        //     the enclosing inline carry the untouched call outward;
+        //     the next pass iteration then inlines the one-liner at
+        //     its new site (or refuses it there on its own guards).
+        //
+        // (b) The lone call is nested inside ANOTHER lone-call
+        //     helper's call in `main` (`__sh_q("/dev/null")` as an
+        //     argument of the sole `__sh_spawn(&format!(…))` call,
+        //     `redirect-all`/`ps-system-call`/`check-qx-aa-exec`).
+        //     Helpers are scanned top-down and this helper's def
+        //     comes first, so inlining it first removes its 74 B
+        //     definition and makes the enclosing helper the FIRST
+        //     top-level `fn` — a position the let-lift refuses (the
+        //     lift guard `position(fn) == i` exists because removing
+        //     the first fn pulls an attribute line into the root row).
+        //     The enclosing helper then cannot lift, its definition
+        //     ships, and the render flips shape at equal size. Defer
+        //     the same way: the enclosing inline runs first, carries
+        //     the untouched call into the lifted block in `main`, and
+        //     the one-liner inlines there on the next iteration (or
+        //     refuses on its own guards, matching the baseline where
+        //     the one-line form never inlined).
+        //
+        // Only the one-line form defers: the multi-line form has
+        // always ordered this way. The enclosing helper must itself
+        // qualify (one def, one call, call outside its own
+        // definition). A shared enclosing helper keeps the old
+        // behaviour.
+        if oneline_close.is_some() {
+            // (a) call inside another helper's definition region
+            if call_line < main_at {
+                let host_i = (0..main_at).rev().find(|&k| {
+                    k != i && k < call_line && lines[k].starts_with("fn __sh_")
+                });
+                if let Some(host_i) = host_i {
+                    let host_name = lines[host_i][3..].split('(').next().unwrap_or("");
+                    if !host_name.is_empty()
+                        && text.matches(&format!("fn {host_name}(")).count() == 1
+                        && call_hits(text, host_name) == 2
+                    {
+                        // The host's definition line itself holds a
+                        // `host_name(` hit, so skip definition lines —
+                        // and this helper's own line — when looking for
+                        // the call. Mutual nesting would defer forever;
+                        // the fixpoint byte guard stops it, but refuse
+                        // here so the plain order stands.
+                        let host_call_outside = lines.iter().enumerate().any(|(j, l)| {
+                            j != i
+                                && j != host_i
+                                && !l.starts_with("fn ")
+                                && capture_call_span(l, host_name, 0).is_some()
+                        });
+                        if host_call_outside {
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                // (b) call nested in another lone-call helper's call
+                // on the same line (the call text precedes this call).
+                let line = lines[call_line];
+                let mut defer = false;
+                for (k, l) in lines.iter().enumerate() {
+                    if k >= main_at || k == i || !l.starts_with("fn __sh_") {
+                        continue;
+                    }
+                    let host_name = l[3..].split('(').next().unwrap_or("");
+                    if host_name.is_empty() || host_name == name {
+                        continue;
+                    }
+                    if text.matches(&format!("fn {host_name}(")).count() != 1
+                        || call_hits(text, host_name) != 2
+                    {
+                        continue;
+                    }
+                    if let Some((hat, _)) = capture_call_span(line, host_name, 0) {
+                        if hat < at {
+                            defer = true;
+                            break;
+                        }
+                    }
+                }
+                if defer {
+                    continue;
+                }
+            }
         }
         let arg_inner = &lines[call_line][at + name.len() + 1..call_close];
         let args: Vec<&str> = if arg_inner.trim().is_empty() {
@@ -13185,6 +13424,61 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 if (i..=close_at).contains(&j) || (j == close_at + 1 && l.is_empty()) { continue; }
                 if j == call_line { built.push_str(&new_line); } else { built.push_str(l); }
                 built.push('\n');
+            }
+            // Helper-presence veto (measured on the one-line `__sh_q`
+            // admission: `011_brace_expansion` +11 B, `ps-system-call`,
+            // `redirect-all`, `check-qx-aa-exec`, `test_simple_function`):
+            // deleting a one-line helper can FLIP a probe gate upstream —
+            // the shipped text inside the probe re-expands the inlined
+            // site into a `__sh_wq(...)` / `__sh_spawn(...)` /
+            // `__sh_capture_rc(...)` call and ships that helper's
+            // definition, a helper the shipped original never carried.
+            // The length comparison alone misses it (the probe's helper
+            // body is credited against the deleted def), so refuse any
+            // inline whose shipped candidate ships a `fn __sh_*` the
+            // shipped original did not — the same presence rule the lean
+            // gate applies (`cand_helpers` vs `orig_helpers`). Helpers
+            // that merely shrink or die in the candidate are fine.
+            // The probe runs under the fold guard, exactly like
+            // `p3_shipped_len`: without it `p3_shipped_text` re-enters
+            // this fold and recurses without bound.
+            {
+                let prev = P3_FOLD_GUARD.with(|g| { let v = g.get(); g.set(true); v });
+                let cand_shipped = p3_shipped_text(&built);
+                let orig_shipped = p3_shipped_text(text);
+                P3_FOLD_GUARD.with(|g| g.set(prev));
+                let shipped_names = |sh: &str| -> std::collections::BTreeSet<String> {
+                    let mut o = std::collections::BTreeSet::new();
+                    let mut from = 0usize;
+                    while let Some(a) = sh[from..].find("fn __sh_") {
+                        let at = from + a + 3;
+                        let rest = &sh[at..];
+                        let e = rest.find('(').unwrap_or(0);
+                        if e > 0 { o.insert(rest[..e].to_string()); }
+                        from = at + e;
+                    }
+                    o
+                };
+                let cand_helpers = shipped_names(&cand_shipped);
+                let orig_helpers = shipped_names(&orig_shipped);
+                if cand_helpers.iter().any(|h| !orig_helpers.contains(h)) {
+                    continue;
+                }
+                // Bash-spawn veto (same measured class, one level down:
+                // `heredoc-with-braces`, `heredoc-singlequote-span`,
+                // `heredoc-backtick-quote-span`, `parse-heredoc-or-dangling`,
+                // `test_simple_function`): deleting the one-line def can
+                // also flip an upstream gate to the bash-string BLOCK
+                // form in `main` — no new helper name appears, but the
+                // candidate ships one more `Command::new("bash")` than
+                // the original (the census `bashSpawn` class is pinned
+                // shrink-only, so the file shrinking is not enough).
+                // Refuse when the guarded shipped candidate carries
+                // more bash spawns than the guarded shipped original.
+                let bash_of = |sh: &str| sh.matches("Command::new(\"bash\")").count();
+                if bash_of(&cand_shipped) > bash_of(&orig_shipped) {
+                    continue;
+                }
             }
             let base_len = p3_shipped_len(text);
             let cand_len = p3_shipped_len(&built);
@@ -14677,7 +14971,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     let text = fold_argv_readers_into_main(text);
     // …and a one-line helper with a single call site is that call's own text —
     // v224's rule for the sink, without the "is a write" part (see the pass).
-    let text = inline_single_call_helpers(text);
+    let text = inline_single_call_helpers_ex(text, true);
     // A render with no helper function can only reach its cells through `main`,
     // so each one is a `let` there rather than a root `static`.
     let text = fold_body_only_cells_into_main(text);
@@ -39967,6 +40261,32 @@ fn main() {
         );
     }
 
+    // [one-line helpers] A helper defined on ONE physical line (the
+    // `__sh_q` shape) inlines at its lone call exactly like a multi-line
+    // one: the expression body substitutes parenthesised, the `s.`
+    // dereference parenthesises its argument, the definition goes, and
+    // the render shrinks. The parameter close is the MATCHED paren:
+    // a tuple return type (`-> (String, bool)`) must not be read as it.
+    #[test]
+    fn a_physically_one_line_helper_inlines_at_its_lone_call() {
+        let src = "fn __sh_q(s: &str) -> String { format!(\"'{}'\", s.replace('\\'', \"'\\\\''\")) }\n\nfn __sh_big(x: i64) -> i64 {\n    x * 4096\n}\n\nfn main() -> std::process::ExitCode {\n    let y = __sh_q(\"/dev/null\");\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = inline_single_call_helpers_ex(src.to_string(), true);
+        assert!(!out.contains("fn __sh_q"), "definition kept:\n{out}");
+        assert!(
+            out.contains("let y = (format!(\"'{}'\", (\"/dev/null\").replace('\\'', \"'\\\\''\")));"),
+            "{out}"
+        );
+        assert!(out.len() < src.len(), "the fold must shrink the render:\n{out}");
+        // a tuple return type does not steal the parameter close
+        let src = "fn __sh_pair(s: &str) -> (String, bool) { (s.to_string(), true) }\n\nfn __sh_big(x: i64) -> i64 {\n    x * 4096\n}\n\nfn main() -> std::process::ExitCode {\n    let p = __sh_pair(&x);\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = inline_single_call_helpers_ex(src.to_string(), true);
+        assert!(!out.contains("fn __sh_pair"), "definition kept:\n{out}");
+        assert!(out.contains("let p = (((&x).to_string(), true));"), "{out}");
+        // two call sites keep the one-line helper, like any helper
+        let src = "fn __sh_q(s: &str) -> String { format!(\"'{}'\", s.replace('\\'', \"'\\\\''\")) }\n\nfn __sh_big(x: i64) -> i64 {\n    x * 4096\n}\n\nfn main() -> std::process::ExitCode {\n    let a = __sh_q(\"x\");\n    let b = __sh_q(\"y\");\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert_eq!(inline_single_call_helpers_ex(src.to_string(), true), src);
+    }
+
     #[test]
     fn a_cell_a_thread_could_see_keeps_its_static() {
         let src = "static __SH_RC: Cell<i32> = Cell::new(0);\n\nfn main() -> std::process::ExitCode {\n    let h = std::thread::spawn(move || __SH_RC.get());\n    let _ = h.join();\n    std::process::ExitCode::SUCCESS\n}\n";
@@ -44385,8 +44705,17 @@ od -c /dev/null\n\
 ls /definitely-not-here-sh2 2>/dev/null\n\
 echo rc=$?\n";
         let out = render_rs(src);
+        // Either form must run and report like bash: the `__sh_spawn`
+        // registry helper, or — when every spawn site inlined and the
+        // render shrank (the one-line `__sh_q` inlines too, leaving the
+        // direct quoting expression at the `2>/dev/null` site) — the
+        // direct `Command::new("bash")` child with `__sh_exec_child`.
+        // The behavioral asserts below pin the output either way.
         assert!(
-            out.contains("fn __sh_spawn(")
+            (out.contains("fn __sh_spawn(")
+                || (out.contains("Command::new(\"bash\")")
+                    && !out.contains("fn __sh_q(")
+                    && out.contains("fn __sh_exec_child(")))
                 && out.contains("fn __sh_capture_rc_argv(")
                 && out.contains("__sh_capture_rc_argv(&[\"od\""),
             "the capture did not route through the registry helpers:\n{out}"
