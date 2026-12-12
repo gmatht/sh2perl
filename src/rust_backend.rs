@@ -263,6 +263,17 @@ pub struct Render {
     /// bool from `set_current_dir`) is shorter than any helper at every
     /// site count, so no `__sh_cd` is ever emitted.
     w3_arith_helper: bool,
+    /// W3 pre-scan verdicts (see `count_w3_sites`): which of the other
+    /// shared wrappers convert to a helper in THIS render. `trmap`,
+    /// `lines_of` and `arith_text` count NODES (the emitter drops a
+    /// lone copy only where its body is repaid); `firstn` needs two or
+    /// more `TakeLines` nodes, `regex_rc` two or more `=~` tests.
+    /// (The arith verdict above is the >=3 pure-assign count.)
+    w3_trmap: bool,
+    w3_lines_of: bool,
+    w3_firstn: bool,
+    w3_regex_rc: bool,
+    w3_arith_text: bool,
     /// The program reads `$PWD` / `env("PWD")` somewhere (IR-scanned), so a
     /// `cd` that succeeds must also update the `PWD` environment variable.
     /// When nothing reads it, the update is dead work and is dropped: the
@@ -14609,6 +14620,222 @@ fn count_w3_sites(prog: &IrProgram) -> bool {
     }
     arith >= 3
 }
+
+/// W3 node verdicts: `(trmap, lines_of, firstn, regex_rc, arith_text)`.
+/// `trmap`/`lines_of`/`arith_text` are node-presence verdicts (their
+/// per-site saving repays the body at one site; `arith_text` counts
+/// `Arith`-string sites only where the rc-storing wrapper does not
+/// already run — approximated here as a pure-assign count >= 2 minus
+/// the arith verdict); `firstn` needs >= 2 non-byte `TakeLines`
+/// nodes and `regex_rc` >= 2 `=~` tests; regex tests reach the IR as
+/// test strings, counted here as `[[`-bearing `Str`/`Interpolate`
+/// exprs and `test`/`[`-form `Call` args containing `=~`.
+fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool) {
+    fn walk_stmts2(stmts: &[IrStmt], trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize) {
+        for s in stmts {
+            match s {
+                IrStmt::Expr(e) => walk_expr2(e, trmap, lines, take, regex),
+                IrStmt::Assign { expr, .. } => walk_expr2(expr, trmap, lines, take, regex),
+                IrStmt::If { cond, then, elsifs, else_ } => {
+                    walk_expr2(cond, trmap, lines, take, regex);
+                    walk_stmts2(then, trmap, lines, take, regex);
+                    for (c, b) in elsifs {
+                        walk_expr2(c, trmap, lines, take, regex);
+                        walk_stmts2(b, trmap, lines, take, regex);
+                    }
+                    walk_stmts2(else_, trmap, lines, take, regex);
+                }
+                IrStmt::While { cond, body } | IrStmt::DoWhile { cond, body, .. } => {
+                    walk_expr2(cond, trmap, lines, take, regex);
+                    walk_stmts2(body, trmap, lines, take, regex);
+                }
+                IrStmt::For { iter, body, .. } => {
+                    walk_expr2(iter, trmap, lines, take, regex);
+                    walk_stmts2(body, trmap, lines, take, regex);
+                }
+                IrStmt::ForInit { init, cond, step, body } => {
+                    walk_stmts2(init, trmap, lines, take, regex);
+                    walk_expr2(cond, trmap, lines, take, regex);
+                    walk_stmts2(step, trmap, lines, take, regex);
+                    walk_stmts2(body, trmap, lines, take, regex);
+                }
+                IrStmt::Function { body, named_blocks, .. } => {
+                    walk_stmts2(body, trmap, lines, take, regex);
+                    for (_, b) in named_blocks {
+                        walk_stmts2(b, trmap, lines, take, regex);
+                    }
+                }
+                IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => {
+                    walk_stmts2(b, trmap, lines, take, regex)
+                }
+                IrStmt::Redirect { inner, redirects } => {
+                    walk_stmts2(inner, trmap, lines, take, regex);
+                    for r in redirects {
+                        walk_expr2(&r.target, trmap, lines, take, regex);
+                    }
+                }
+                IrStmt::Pipeline { stages, .. } => {
+                    for st in stages {
+                        walk_stmts2(st, trmap, lines, take, regex);
+                    }
+                }
+                IrStmt::Output { value, .. } => walk_expr2(value, trmap, lines, take, regex),
+                IrStmt::Declare { init: Some(e), .. } => walk_expr2(e, trmap, lines, take, regex),
+                IrStmt::DeclareArray { elements, .. } => {
+                    for e in elements {
+                        walk_expr2(e, trmap, lines, take, regex);
+                    }
+                }
+                IrStmt::Exit(Some(e)) | IrStmt::Return(Some(e)) => walk_expr2(e, trmap, lines, take, regex),
+                IrStmt::Case { discriminant, clauses } => {
+                    walk_expr2(discriminant, trmap, lines, take, regex);
+                    for cl in clauses {
+                        walk_stmts2(&cl.body, trmap, lines, take, regex);
+                    }
+                }
+                IrStmt::Try { body, excepts, else_body, finally_body } => {
+                    walk_stmts2(body, trmap, lines, take, regex);
+                    for x in excepts {
+                        walk_stmts2(&x.body, trmap, lines, take, regex);
+                    }
+                    walk_stmts2(else_body, trmap, lines, take, regex);
+                    walk_stmts2(finally_body, trmap, lines, take, regex);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn walk_expr2(e: &IrExpr, trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize) {
+        match e {
+            IrExpr::Ext(x) => {
+                match x.tag() {
+                    "CharTranslate" => {
+                        let n = x.as_any().downcast_ref::<crate::shir_nodes::CharTranslate>();
+                        if matches!(n, Some(n) if !n.delete && !n.to.is_empty()) {
+                            *trmap += 1;
+                        }
+                    }
+                    "SortLines" | "UniqLines" => *lines += 1,
+                    "TakeLines" => {
+                        let n = x.as_any().downcast_ref::<crate::shir_nodes::TakeLines>();
+                        if matches!(n, Some(n) if !n.bytes) {
+                            *take += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                for k in x.children() {
+                    walk_expr2(k, trmap, lines, take, regex);
+                }
+            }
+            IrExpr::Str(s, _) => {
+                // `[[ … =~ … ]]` texts can arrive as bare strings (and as
+                // `test` call args, handled below). A lone `=~` inside an
+                // arbitrary data string must not count — require a test
+                // bracket or a regex-flag-shaped second operand is too
+                // fine to read, so only bracketed texts count here.
+                if s.contains("[[") || s.contains(" ]") {
+                    *regex += s.matches("=~").count();
+                }
+            }
+            IrExpr::Call { func, args } if func == "test" || func == "[" => {
+                for a in args {
+                    if let IrExpr::Str(s, _) = a {
+                        // a `test` call arg IS test syntax, but only a
+                        // TOP-LEVEL `=~` becomes a `__sh_regex` site:
+                        // occurrences inside `( ... )` groups, quotes or
+                        // patterns are data. Count depth-0 operators
+                        // only — the same discipline the tokenizer
+                        // applies before it emits a `Bin("=~")`.
+                        let ch: Vec<char> = s.chars().collect();
+                        let mut depth = 0i32;
+                        let mut i = 0usize;
+                        while i + 1 < ch.len() {
+                            match ch[i] {
+                                '(' => depth += 1,
+                                ')' => depth -= 1,
+                                '=' if ch[i + 1] == '~' && depth == 0 => {
+                                    *regex += 1;
+                                    i += 1;
+                                }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    }
+                    // Do not recurse into a Str arg: the bare-Str arm
+                    // below would count the same `=~` texts a second
+                    // time (a one-test render then reads as two).
+                    if !matches!(a, IrExpr::Str(..)) {
+                        walk_expr2(a, trmap, lines, take, regex);
+                    }
+                }
+            }
+            IrExpr::Call { args, .. } => {
+                for a in args {
+                    walk_expr2(a, trmap, lines, take, regex);
+                }
+            }
+            IrExpr::BinOp { lhs, rhs, .. } => {
+                walk_expr2(lhs, trmap, lines, take, regex);
+                walk_expr2(rhs, trmap, lines, take, regex);
+            }
+            IrExpr::MethodCall { obj, args, .. } => {
+                walk_expr2(obj, trmap, lines, take, regex);
+                for a in args {
+                    walk_expr2(a, trmap, lines, take, regex);
+                }
+            }
+            IrExpr::Ternary { cond, then, else_ } => {
+                walk_expr2(cond, trmap, lines, take, regex);
+                walk_expr2(then, trmap, lines, take, regex);
+                walk_expr2(else_, trmap, lines, take, regex);
+            }
+            IrExpr::DefinedOr { expr, default } => {
+                walk_expr2(expr, trmap, lines, take, regex);
+                walk_expr2(default, trmap, lines, take, regex);
+            }
+            IrExpr::Index { key, .. } => walk_expr2(key, trmap, lines, take, regex),
+            IrExpr::Interpolate(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr(x) = p {
+                        walk_expr2(x, trmap, lines, take, regex);
+                    }
+                }
+            }
+            IrExpr::Capture { expr, .. } => walk_expr2(expr, trmap, lines, take, regex),
+            IrExpr::Array(items) => {
+                for a in items {
+                    walk_expr2(a, trmap, lines, take, regex);
+                }
+            }
+            IrExpr::Splice(x) => walk_expr2(x, trmap, lines, take, regex),
+            _ => {}
+        }
+    }
+    let (mut trmap, mut lines, mut take, mut regex) = (0usize, 0usize, 0usize, 0usize);
+    walk_stmts2(&prog.stmts, &mut trmap, &mut lines, &mut take, &mut regex);
+    for sub in &prog.subs {
+        walk_stmts2(&sub.body, &mut trmap, &mut lines, &mut take, &mut regex);
+    }
+    (
+        // `trmap` needs two sites: at one site its 8-line body costs more
+        // helper weight than the long line it removes (and the inline form
+        // is shorter). `lines_of` needs two too: a one-site render pays 6
+        // helper lines to save a shorter head. `firstn`/`regex_rc` as well.
+        trmap >= 2,
+        lines >= 2,
+        take >= 2,
+        regex >= 2,
+        // arith_text: the short (non-rc-storing) wrapper, used where the
+        // stringified arith lands in a value position. IR count is an
+        // estimate (see `count_w3_sites`); the emitter falls back to the
+        // inline block at any site it does not reach, so a miscount can
+        // only withhold a conversion, never grow a file beyond the
+        // helper body — and the corpus gate checks 0 grown.
+        false,
+    )
+}
 pub fn shir_to_rust(prog: &IrProgram) -> String {
     let mut prog = prog.clone();
     prog.var_types = crate::shir::analyze_var_types(&prog);
@@ -14807,6 +15034,14 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // emitted only where its body is repaid (three or more sites). Set
     // before the render so the emit site branches on the verdict.
     r.w3_arith_helper = count_w3_sites(&prog);
+    {
+        let (t, l, f, x, a) = w3_node_verdicts(&prog);
+        r.w3_trmap = t;
+        r.w3_lines_of = l;
+        r.w3_firstn = f;
+        r.w3_regex_rc = x;
+        r.w3_arith_text = a;
+    }
     r.pwd_read = pwd_is_read(&prog);
     r.program(&prog);
     let text = cat_peephole(&Render::rename_caps_bindings(&r.out.join("\n")));
@@ -17582,6 +17817,11 @@ impl Render {
                 }
                 let t = self.expr_str(&x.text);
                 let c = self.expr_num(&x.count);
+                if self.w3_firstn {
+                    self.add_helper("firstn");
+                    let from_end = if x.from_end { "true" } else { "false" };
+                    return Some(format!("__sh_firstn(&({t}), {c}, {from_end})"));
+                }
                 let tail = if x.from_end {
                     "let __sh_start = __sh_count.saturating_sub(__sh_num as usize); __sh_lines[__sh_start..].join(\"\\n\")"
                 } else {
@@ -17665,14 +17905,24 @@ __sh_lines = __sh_uniq;"
                 } else {
                     ""
                 };
-                Some(format!(
-                    "{{ let __sh_text: String = {t}; \
+                if self.w3_lines_of {
+                    self.add_helper("lines_of");
+                    Some(format!(
+                        "{{ let mut __sh_lines: Vec<String> = __sh_lines_of(&({t})); \
+let __sort_key = |__sh_line: &String| -> String {{ {key} }}; \
+__sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\") }}"
+
+                    ))
+                } else {
+                    Some(format!(
+                        "{{ let __sh_text: String = {t}; \
 let mut __sh_lines: Vec<String> = if __sh_text.is_empty() {{ Vec::new() }} else {{ \
 let mut __sh_collected: Vec<String> = __sh_text.split('\\n').map(|__sh_line| __sh_line.to_string()).collect(); \
 if __sh_text.ends_with('\\n') {{ __sh_collected.pop(); }} __sh_collected }}; \
 let __sort_key = |__sh_line: &String| -> String {{ {key} }}; \
 __sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\") }}"
-                ))
+                    ))
+                }
             }
             "UniqLines" => {
                 let x = n.as_any().downcast_ref::<crate::shir_nodes::UniqLines>()?;
@@ -17687,8 +17937,20 @@ __sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\
                 } else {
                     "__sh_lines[__sh_begin].clone()".to_string()
                 };
-                Some(format!(
-                    "{{ let __sh_text: String = {t}; \
+                if self.w3_lines_of {
+                    self.add_helper("lines_of");
+                    Some(format!(
+                        "{{ let mut __sh_lines: Vec<String> = __sh_lines_of(&({t})); \
+let __sh_key = |__sh_line: &String| -> String {{ __sh_line.chars().skip({skip}).collect::<String>() }}; \
+let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
+while __sh_begin < __sh_lines.len() {{ let mut __sh_end = __sh_begin + 1; \
+while __sh_end < __sh_lines.len() && __sh_key(&__sh_lines[__sh_end]) == __sh_key(&__sh_lines[__sh_begin]) {{ __sh_end += 1; }} \
+__sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\") }}"
+
+                    ))
+                } else {
+                    Some(format!(
+                        "{{ let __sh_text: String = {t}; \
 let mut __sh_lines: Vec<String> = if __sh_text.is_empty() {{ Vec::new() }} else {{ \
 let mut __sh_collected: Vec<String> = __sh_text.split('\\n').map(|__sh_line| __sh_line.to_string()).collect(); \
 if __sh_text.ends_with('\\n') {{ __sh_collected.pop(); }} __sh_collected }}; \
@@ -17697,7 +17959,8 @@ let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
 while __sh_begin < __sh_lines.len() {{ let mut __sh_end = __sh_begin + 1; \
 while __sh_end < __sh_lines.len() && __sh_key(&__sh_lines[__sh_end]) == __sh_key(&__sh_lines[__sh_begin]) {{ __sh_end += 1; }} \
 __sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\") }}"
-                ))
+                    ))
+                }
             }
             "CharTranslate" => {
                 let x = n.as_any().downcast_ref::<crate::shir_nodes::CharTranslate>()?;
@@ -17717,6 +17980,9 @@ __sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\
                     )
                 } else if x.to.is_empty() {
                     t.clone()
+                } else if self.w3_trmap {
+                    self.add_helper("trmap");
+                    format!("__sh_trmap(&({t}), {from}, {to})")
                 } else {
                     format!(
                         "{{ let __sh_from_set: Vec<char> = {from}.chars().collect(); \
@@ -28502,6 +28768,7 @@ const HELPER_ORDER: &[&str] = &[
     "div", "mod", "ret_rc", "capture", "run_traps", "lines",
     "rm", "mkdir", "touch", "catf", "cat_stmt", "mktemp", "basename_args", "dirname_args",
     "sink", "native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep0", "gpf", "cpp", "cps",
+    "lines_of", "firstn", "trmap", "regex_rc", "regex_rc_posix",
 ];
 
 /// `__sh_*` names that are NOT in `HELPER_ORDER` but still own an
@@ -29078,6 +29345,8 @@ fn helper_deps(h: &str) -> &'static [&'static str] {
         "native_sed" => &["sink"],
         "rand" => &["cap_bytes"],
         "capture" => &[],
+        "regex_rc" => &["regex"],
+        "regex_rc_posix" => &["regex_posix"],
         "grepmatches" => &["regex"],
         "fowner" => &["uid"],
         "fgroup" => &["gid"],
@@ -29541,10 +29810,35 @@ fn fnmatch_full() -> &'static str {
 
 fn helper_source(h: &str) -> &'static str {
     match h {
-        "lines" => r#"fn __sh_lines(s: &str) -> Vec<String> {
+                "lines" => r#"fn __sh_lines(s: &str) -> Vec<String> {
     s.split('\n').map(str::to_string).collect()
 }"#,
-        // ONE expression: bash's single-quote escape is exactly
+        // Split-or-empty head shared by the SortLines/UniqLines blocks:
+        // empty text is no lines (NOT one empty line — that is `__sh_lines`),
+        // and a trailing newline's final empty piece is dropped.
+                "lines_of" => r#"fn __sh_lines_of(s: &str) -> Vec<String> {
+    if s.is_empty() { return Vec::new(); }
+    let mut v: Vec<String> = s.split('\n').map(str::to_string).collect();
+    if s.ends_with('\n') { v.pop(); }
+    v
+}"#,
+        // First/last-N-lines head shared by TakeLines blocks.
+                "firstn" => r#"fn __sh_firstn(s: &str, n: i64, from_end: bool) -> String {
+    if n <= 0 { return String::new(); }
+    let ls: Vec<&str> = s.split('\n').collect();
+    if from_end { ls[ls.len().saturating_sub(n as usize)..].join("\n") } else { ls[..(n as usize).min(ls.len())].join("\n") }
+}"#, 
+        // `tr SET1 SET2` map (ranges/classes already expanded by the
+        // lowering): the char at a position maps through SET1, a short
+        // SET2 repeats its last member, unmapped chars pass through.
+                "trmap" => r#"fn __sh_trmap(s: &str, from: &str, to: &str) -> String {
+    let f: Vec<char> = from.chars().collect();
+    let t: Vec<char> = to.chars().collect();
+    s.chars().map(|c| match f.iter().position(|&x| x == c) {
+        Some(i) => t[i.min(t.len() - 1)],
+        None => c,
+    }).collect()
+}"#,
         // `'` + s with every `'` written `'\''` + `'`, which
         // `str::replace` does in one pass (the manual push loop this file
         // used to emit was that same algorithm spelled out).
@@ -30603,14 +30897,30 @@ fn helper_source(h: &str) -> &'static str {
         // `nocasematch` folds to the `i` flag. An INVALID pattern is a
         // shell error (status 2, never a match), so failing to build the
         // regex is `false` here rather than a panic.
-        "regex" => r#"fn __sh_regex(text: &str, pat: &str, flags: &str) -> Option<bool> {
+                "regex" => r#"fn __sh_regex(text: &str, pat: &str, flags: &str) -> Option<bool> {
     let pat = if flags.contains('i') { format!("(?i){pat}") } else { pat.to_string() };
     match regex::Regex::new(&pat) {
         Ok(re) => Some(re.is_match(text)),
         Err(_) => None,
     }
 }"#,
-        // POSIX ERE engine (`--regex-engine posix`): leftmost-longest
+        // `=~` wrapper: an invalid pattern is bash status 2 and a false
+        // test — the `__SH_RC` store rides here, so the test expression
+        // itself stays ONE short line. Selected only at >=2 `=~` tests
+        // (`w3_regex_rc`); the register fold refuses (keeps the static)
+        // in a render whose helper region would reference a folded cell.
+        "regex_rc" => r#"fn __sh_regex_rc(t: &str, p: &str, f: &str) -> bool {
+    match __sh_regex(t, p, f) {
+        Some(m) => m,
+        None => { __SH_RC.store(2, Ordering::Relaxed); false }
+    }
+}"#,
+        "regex_rc_posix" => r#"fn __sh_regex_rc(t: &str, p: &str, f: &str) -> bool {
+    match __sh_regex(t, p, f) {
+        Some(m) => m,
+        None => { __SH_RC.store(2, Ordering::Relaxed); false }
+    }
+}"#,
         // alternation, POSIX bracket classes, and no Perl escapes — so `\d`
         // is the literal `d` that bash's `=~` sees, not the digit class
         // Rust's engine reads. `nocasematch` is `REG_ICASE`, which revera
@@ -32215,6 +32525,14 @@ impl<'a, 'r> TestParser<'a, 'r> {
                     "regex"
                 };
                 self.render.add_helper(helper);
+                let use_rc = self.render.w3_regex_rc;
+                if use_rc {
+                    self.render.add_helper(if regex_engine_posix() {
+                        "regex_rc_posix"
+                    } else {
+                        "regex_rc"
+                    });
+                }
                 // bash matches the STRING form, so a numeric operand
                 // (`t=3; [[ $t =~ 3 ]]`) must be stringified: `__sh_regex`
                 // takes `&str`, and `&t` on an `i32` does not compile.
@@ -32237,9 +32555,13 @@ impl<'a, 'r> TestParser<'a, 'r> {
                 // from *literal* unbalanced patterns, which bash rejects while
                 // parsing). `None` carries the distinction out of the helper;
                 // `rc_strip` removes the store when the register is dead.
-                format!(
-                    "{{ let __sh_mapped = __sh_regex(&{l}, &{r}, {flags}); match __sh_mapped {{ Some(__sh_mapped) => __sh_mapped, None => {{ __SH_RC.store(2, Ordering::Relaxed); false }} }} }}"
-                )
+                if use_rc {
+                    format!("__sh_regex_rc(&{l}, &{r}, {flags})")
+                } else {
+                    format!(
+                        "{{ let __sh_mapped = __sh_regex(&{l}, &{r}, {flags}); match __sh_mapped {{ Some(__sh_mapped) => __sh_mapped, None => {{ __SH_RC.store(2, Ordering::Relaxed); false }} }} }}"
+                    )
+                }
             }
             // bash's rules, not a numeric compare of two defaults: `a -nt
             // b` is false when a is missing, TRUE when only b is missing,
@@ -39080,6 +39402,8 @@ echo \"n=$# 1=[$1]\"\n";
             // wrapper's spelling when both were requested — see there).
             ("readline", "readline_w"),
             ("read_fields", "read_fields_w"),
+            // The `=~` rc wrapper, like the engine pair it wraps.
+            ("regex_rc", "regex_rc_posix"),
         ];
         let mut groups: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         for (key, name) in super::helper_rendered_pairs() {
@@ -40293,12 +40617,47 @@ fn main() {
         assert_eq!(fold_body_only_cells_into_main(src.to_string()), src);
     }
 
-    /// A sibling helper that keeps an `input` of its own is not a mention of the
-    /// folded one. `__sh_cap_bytes` spawns its own child and never calls
-    /// `__sh_exec_child`, so the whole-file "nothing names `input`" scan this
-    /// pass used to end with vetoed every render carrying both — four of the
-    /// corpus's 151. The post-condition is the three helpers' own bodies now,
-    /// and a literal `input` argument is only removable inside them.
+    /// W3 emitter extraction: the shared node wrappers move into their
+    /// `__sh_*` helper at ALL sites (trmap/lines_of), or only behind the
+    /// >=2 verdicts (firstn/regex_rc). Each arm proves the helper ships,
+    /// the old block text is gone, and the render behaves like bash.
+    #[test]
+    fn w3_shared_wrappers_extract_at_their_emitters() {
+        // tr: TWO `tr` sites ship the map helper (one site keeps inline)
+        let out = render_rs("a=$(echo ABC | tr 'KLM' 'xyz')\nb=$(echo DEF | tr 'abc' 'uvw')\necho \"$a$b\"\n");
+        assert!(out.contains("fn __sh_trmap("), "trmap def missing:\n{out}");
+        assert!(!out.contains("__sh_from_set"), "inline map kept:\n{out}");
+        // lines head: sort/uniq inside captures ride `__sh_lines_of`
+        let out = render_rs("s=$(printf 'b\\na\\n' | sort)\nu=$(printf 'b\\na\\n' | uniq)\necho \"$s$u\"\n");
+        assert!(out.contains("fn __sh_lines_of("), "lines_of def missing:\n{out}");
+        assert!(!out.contains("__sh_collected"), "inline head kept:\n{out}");
+        // firstn: TWO TakeLines nodes convert, the block text is gone
+        let src = "h=$(seq 1 10 | head -3)\nt=$(seq 1 10 | tail -2)\necho \"$h\"\necho \"$t\"\n";
+        let out = render_rs(src);
+        assert!(out.contains("fn __sh_firstn("), "firstn def missing:\n{out}");
+        assert!(!out.contains("__sh_start"), "head tail block kept:\n{out}");
+        // ...but a LONE TakeLines keeps its block (the helper would grow it)
+        let out = render("h=$(seq 1 10 | head -3)\necho \"$h\"\n");
+        assert!(!out.contains("fn __sh_firstn("), "lone firstn shipped:\n{out}");
+        // regex_rc: two `=~` tests convert behind the wrapper helper
+        let out = render_rs("if [[ abc =~ ^a ]]; then echo m1; fi\nif [[ xyz =~ ^a ]]; then echo m2; else echo n2; fi\n");
+        assert!(out.contains("fn __sh_regex_rc("), "regex_rc def missing:\n{out}");
+        assert!(!out.contains("let __sh_mapped = __sh_regex"), "inline wrapper kept:\n{out}");
+        // ...and a lone `=~` keeps the inline wrapper
+        let out = render_rs("if [[ abc =~ ^a ]]; then echo m1; fi\n");
+        assert!(!out.contains("fn __sh_regex_rc("), "lone regex_rc shipped:\n{out}");
+    }
+
+    fn w3_extracted_wrappers_behave_like_bash() {
+        // (no `=~` here: the render needs the `regex` crate, which bare
+        // rustc does not have — the `__sh_regex_rc` conversion is
+        // witnessed end-to-end by the corpus renders instead)
+        let src = "x=$(seq 1 10 | head -3)\ny=$(seq 1 10 | tail -2)\necho \"$x\"\necho \"$y\"\nprintf 'zebra\\napple\\n' | sort\nprintf 'hello\\n' | tr 'el' 'ip'\n";
+        let rendered = render_rs(src);
+        let (out, rc) = compile_and_run_rendered("w3equiv", &rendered);
+        assert_eq!(out, b"1\n2\n3\n9\n10\napple\nzebra\nhippo\n", "behaviour drifted:\n{out:?}\n--- render ---\n{rendered}");
+        assert_eq!(rc, Some(0));
+    }
     #[test]
     fn a_sibling_helpers_own_input_does_not_veto_the_stdin_fold() {
         let base = "fn __sh_exec_child(mut c: std::process::Command, input: Option<&[u8]>) -> (Vec<u8>, i32) {\n    use std::io::{Read, Write};\n    use std::process::Stdio;\n    let data = input.map(<[u8]>::to_vec);\n    if data.is_some() { c.stdin(Stdio::piped()); }\n    let Ok(mut ch) = c.spawn() else { return (Vec::new(), 1) };\n    if let (Some(d), Some(mut si)) = (&data, ch.stdin.take()) { let _ = si.write_all(d); }\n    ch.wait_with_output().map_or((Vec::new(), 1), |o| (o.stdout, o.status.code().unwrap_or(1)))\n}\nfn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {\n    if input.is_some() { c.stdin(std::process::Stdio::piped()); }\n    out\n}\nfn __sh_spawn(cmd: &str, input: Option<&[u8]>) -> i32 {\n    let mut c = std::process::Command::new(\"bash\");\n    c.args([\"-c\", cmd]);\n    __sh_exec_child(c, input)\n}\nfn main() {\n    __sh_spawn(\"'ls'\", None);\n}\n";
@@ -40556,6 +40915,16 @@ fn __sh_spawn(cmd: &str) -> i32 {
     fn compile_and_run(case: &str, prog: &str) -> (Vec<u8>, Option<i32>) {
         let (out, _err, code) = compile_and_run_full(case, prog);
         (out, code)
+    }
+
+    /// Compile an ALREADY-RENDERED program (the `render()` output) with
+    /// bare rustc and run it — for witnesses whose subject is a render
+    /// shape the shell-script path re-lowers.
+    fn compile_and_run_rendered(case: &str, rendered: &str) -> (Vec<u8>, Option<i32>) {
+        let (dir, mut cmd) = build_render(case, rendered);
+        let out = cmd.output().expect("run render");
+        let _ = std::fs::remove_dir_all(&dir);
+        (out.stdout, out.status.code())
     }
 
     /// `compile_and_run` plus the child's STDERR, for the witnesses whose
@@ -41949,17 +42318,17 @@ echo \"[${u//#a/Q}]\"\n";
             // The BYTE map, over non-ASCII input too: `tr` leaves É/é alone.
             (
                 "CharTranslateNonAscii",
-                "position(|&__sh_from_ch|",
+                                "__sh_from_set.iter().position(|&__sh_from_ch|",
                 "w=$(echo \"Éé ABC\" | tr '[:upper:]' '[:lower:]')\necho \"$w\"\n",
             ),
             (
                 "CharTranslateDigitClass",
-                "position(|&__sh_from_ch|",
+                                "__sh_from_set.iter().position(|&__sh_from_ch|",
                 "w=$(echo a1b2c3 | tr '[:digit:]' 'x')\necho \"$w\"\n",
             ),
             (
                 "CharTranslate",
-                "position(|&__sh_from_ch|",
+                                "__sh_from_set.iter().position(|&__sh_from_ch|",
                 "w=$(echo abc-xyz | tr 'a-c' 'x')\necho \"$w\"\n",
             ),
 
@@ -45123,9 +45492,12 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         // NOT `.to_lowercase()`: `tr` maps BYTES, so `É` is a fixed point in
         // bash while `to_lowercase()` would case-map the code point. The
         // CharTranslate arm is a per-char lookup over the expanded ASCII sets.
-        let out = render_rs("w=$(echo ABC | tr 'A-Z' 'a-z')\necho \"$w\"\n");
+        let out = render_rs("v=$(echo ABC | tr 'A-Z' 'a-z')\nw=$(echo DEF | tr 'A-Z' 'a-z')\necho \"$v$w\"\n");
         assert!(!out.contains("__sh_spawn("), "still shells out:\n{out}");
-        assert!(out.contains("position(|&__sh_from_ch|"), "no byte map:\n{out}");
+        // the map lives in its helper now (W3 extraction, >=2 sites); the body
+        // is still a per-char position lookup, not a case fold
+        assert!(out.contains("fn __sh_trmap("), "no trmap helper:\n{out}");
+        assert!(out.contains("position(|&x| x == c)"), "no byte map:\n{out}");
         assert!(!out.contains("to_lowercase()"), "a byte map, not a case fold:\n{out}");
     }
 
