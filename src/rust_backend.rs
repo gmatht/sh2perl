@@ -3545,22 +3545,28 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // that the shipment applies). Require a strict shipped win
         // over len_text AND len_fb; the bash-kill helper-presence
         // conjunct below stays as a belt on the same gate.
-        // Conditional margin (2026-12-12, measured on the return-free
-        // capture respell): the strict bar alone refuses three renders
-        // whose baseline already shipped the lean block (probe loss
-        // +36 B on `062_05`, true -49 B vs the pB113 baseline), and
-        // the probe_all fallthrough then ships bash spawns plus
-        // pulled-in helpers (`__sh_exec_child`/`__sh_capture_rc`/
-        // `__sh_q`) while still shrinking. Admit the old 64 B margin
-        // ONLY when the lean candidate ships no capture helper def:
-        // in the one render the margin grows (`000__04g`, +59 B probe
-        // loss, +141 B true) the candidate keeps the undelegated 404 B
-        // `__sh_capture_rc_argv`; the three good wins ship none.
-        let ships_capture = {
-            let sh = p3_shipped_text(&probe_lean);
-            sh.contains("fn __sh_capture_rc(") || sh.contains("fn __sh_capture_rc_argv(")
-        };
-        let lean_margin_ok = len_all <= len_text + 64 && len_all <= len_fb + 64 && !ships_capture;
+        // Conditional margin (2026-12-12, general form): the strict
+        // bar alone refuses renders whose baseline already shipped
+        // the lean block (probe loss +36 B on `062_05`, true -49 B
+        // vs the pB113 baseline), and the probe_all fallthrough then
+        // ships bash spawns plus pulled-in helpers while still
+        // shrinking. Admit the old 64 B margin only to the extent
+        // shipped helper bodies do not grow in the candidate
+        // (`shipped_helper_growth`): growth is the measured sign
+        // that the probe under-prices the true baseline (in
+        // `000__04g` the candidate kept the undelegated 404 B
+        // `__sh_capture_rc_argv` where the baseline shipped the
+        // 369 B delegating body — 35 B of growth, and the +59 B
+        // probe loss shipped +141 B true). A candidate that ships
+        // no grown helper keeps the full margin; growth eats it
+        // byte for byte. The earlier name-based form refused the
+        // margin for any render shipping a capture helper, grown
+        // or not; the growth charge is the same boundary stated
+        // as a size, for every helper.
+        let growth = shipped_helper_growth(text, &probe_lean);
+        let lean_margin_ok = growth <= 64
+            && len_all + growth <= len_text + 64
+            && len_all + growth <= len_fb + 64;
         let strict_win = ((len_all < len_text && len_all < len_fb)
             || (lean_margin_ok && bash_sites_of(&probe_lean) < bash_sites_of(text)))
             && !p3_q_gain(text, &probe_lean) && !p3_bash_gain(text, &probe_lean)
@@ -3909,6 +3915,61 @@ fn p3_shipped_len(t0: &str) -> usize {
     let n = p3_shipped_text(t0).len();
     P3_FOLD_GUARD.with(|g| g.set(prev));
     n
+}
+
+/// Total bytes by which shipped `fn __sh_*` bodies GROW in `cand`
+/// versus `orig`, summed per helper name. A helper absent on a side
+/// counts 0 there, so a newly pulled-in body charges its full size
+/// and a dropped body charges nothing. (Duplicate definitions of one
+/// name: the largest body on each side wins, matching the pruner's
+/// one-line-wins reading closely enough for a size charge.)
+///
+/// This is the general form of the old `ships_capture` veto on the
+/// lean margin: that veto refused the margin whenever the candidate
+/// shipped `__sh_capture_rc`/`__sh_capture_rc_argv`, because in
+/// `000__04g` the candidate kept the undelegated 404 B capture body
+/// where the baseline kept the 369 B delegating one — a 35 B growth
+/// the probe's length already contains, yet the probe still under-
+/// priced the true baseline by more than the growth, so the margin
+/// shipped a longer render. Names are the wrong boundary for that
+/// mechanism: ANY helper whose shipped body grows between the two
+/// texts (a wrapper forward lost, a delegate tail refused, a body
+/// pulled in) carries the same under-price risk, and a helper that
+/// ships unchanged carries none. Charging the measured growth
+/// against the margin refuses exactly the renders where growth
+/// eats the allowance, whatever the helper is called.
+fn shipped_helper_growth(orig: &str, cand: &str) -> usize {
+    fn bodies(t: &str) -> HashMap<String, usize> {
+        let mut out: HashMap<String, usize> = HashMap::new();
+        let mut from = 0usize;
+        while let Some(a) = t[from..].find("fn __sh_") {
+            let sig = from + a;
+            let rest = &t[sig + 3..];
+            let Some(paren) = rest.find('(') else { break };
+            let name = rest[..paren].to_string();
+            // body end: the `\n}\n` that closes a top-level fn (the
+            // pruner's own rule); a one-line def ends at its newline
+            let one_line_end = t[sig..].find('\n').map(|n| sig + n);
+            let (start, size) = if let Some(nl) = one_line_end {
+                if t[sig..nl].trim_end().ends_with('}') && !t[sig..nl].trim_end().ends_with('{') {
+                    (sig, nl - sig)
+                } else if let Some(rel) = t[sig..].find("\n}\n") {
+                    (sig, rel + 3)
+                } else {
+                    (sig, nl - sig)
+                }
+            } else {
+                (sig, t.len() - sig)
+            };
+            let slot = out.entry(name).or_insert(0);
+            *slot = (*slot).max(size);
+            from = start + size;
+        }
+        out
+    }
+    let o = bodies(&p3_shipped_text(orig));
+    let c = bodies(&p3_shipped_text(cand));
+    c.iter().map(|(n, s)| s.saturating_sub(o.get(n).copied().unwrap_or(0))).sum()
 }
 
 fn p3_lean_wins(orig: &str, cand: &str) -> bool {
