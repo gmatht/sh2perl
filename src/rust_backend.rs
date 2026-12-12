@@ -25310,8 +25310,15 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         // mean "to the end". Rewrite MIN to `n` at the
                         // call site is impossible (n unknown here), so
                         // keep the inline walk for MIN and use the helper
-                        // for every other fallback shape.
-                        if self.w3_substr && len != "i64::MIN" {
+                        // for every other fallback shape. A positive
+                        // literal length converts even below the verdict:
+                        // the walk costs ~523 B more than the call here,
+                        // which repays the whole 302 B body at one site
+                        // (W3 slice 10 — the four dynamic-offset,
+                        // length-1 walks: 010, 011, 063_09, 063_hard).
+                        if len != "i64::MIN"
+                            && (self.w3_substr || len_lit.is_some_and(|l| l > 0))
+                        {
                             self.add_helper("substr");
                             return format!("__sh_substr(&({v}), {off}, {len})", v = var_expr, off = off, len = len);
                         }
