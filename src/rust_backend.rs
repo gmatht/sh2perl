@@ -283,6 +283,10 @@ pub struct Render {
     /// bodies and grow the render).
     w3_cutat: bool,
     w3_cutat_last: bool,
+    /// W3-3 verdict: `__sh_substr` ships for the scalar `${v:off:len}`
+    /// fallback walk only at >=2 fallback sites in this render (the
+    /// literal-pair arms above it stay inline `chars().skip/take`).
+    w3_substr: bool,
     /// The program reads `$PWD` / `env("PWD")` somewhere (IR-scanned), so a
     /// `cd` that succeeds must also update the `PWD` environment variable.
     /// When nothing reads it, the update is dead work and is dropped: the
@@ -14639,82 +14643,82 @@ fn count_w3_sites(prog: &IrProgram) -> bool {
 /// nodes and `regex_rc` >= 2 `=~` tests; regex tests reach the IR as
 /// test strings, counted here as `[[`-bearing `Str`/`Interpolate`
 /// exprs and `test`/`[`-form `Call` args containing `=~`.
-fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bool, bool) {
-    fn walk_stmts2(stmts: &[IrStmt], trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize) {
+fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool) {
+    fn walk_stmts2(stmts: &[IrStmt], trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize, substr: &mut usize) {
         for s in stmts {
             match s {
-                IrStmt::Expr(e) => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last),
-                IrStmt::Assign { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last),
+                IrStmt::Expr(e) => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
+                IrStmt::Assign { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
                 IrStmt::If { cond, then, elsifs, else_ } => {
-                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                    walk_stmts2(then, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(then, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     for (c, b) in elsifs {
-                        walk_expr2(c, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                        walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_expr2(c, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
-                    walk_stmts2(else_, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_stmts2(else_, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
                 IrStmt::While { cond, body } | IrStmt::DoWhile { cond, body, .. } => {
-                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
                 IrStmt::For { iter, body, .. } => {
-                    walk_expr2(iter, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(iter, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
                 IrStmt::ForInit { init, cond, step, body } => {
-                    walk_stmts2(init, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                    walk_stmts2(step, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_stmts2(init, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(step, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
                 IrStmt::Function { body, named_blocks, .. } => {
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     for (_, b) in named_blocks {
-                        walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
                 }
                 IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => {
-                    walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last)
+                    walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr)
                 }
                 IrStmt::Redirect { inner, redirects } => {
-                    walk_stmts2(inner, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_stmts2(inner, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     for r in redirects {
-                        walk_expr2(&r.target, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_expr2(&r.target, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
                 }
                 IrStmt::Pipeline { stages, .. } => {
                     for st in stages {
-                        walk_stmts2(st, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_stmts2(st, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
                 }
-                IrStmt::Output { value, .. } => walk_expr2(value, trmap, lines, take, regex, arrslice, cutat, cutat_last),
-                IrStmt::Declare { init: Some(e), .. } => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last),
+                IrStmt::Output { value, .. } => walk_expr2(value, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
+                IrStmt::Declare { init: Some(e), .. } => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
                 IrStmt::DeclareArray { elements, .. } => {
                     for e in elements {
-                        walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
                 }
-                IrStmt::Exit(Some(e)) | IrStmt::Return(Some(e)) => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last),
+                IrStmt::Exit(Some(e)) | IrStmt::Return(Some(e)) => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
                 IrStmt::Case { discriminant, clauses } => {
-                    walk_expr2(discriminant, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(discriminant, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     for cl in clauses {
-                        walk_stmts2(&cl.body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_stmts2(&cl.body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
                 }
                 IrStmt::Try { body, excepts, else_body, finally_body } => {
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     for x in excepts {
-                        walk_stmts2(&x.body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_stmts2(&x.body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
-                    walk_stmts2(else_body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                    walk_stmts2(finally_body, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_stmts2(else_body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(finally_body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
                 _ => {}
             }
         }
     }
-    fn walk_expr2(e: &IrExpr, trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize) {
+    fn walk_expr2(e: &IrExpr, trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize, substr: &mut usize) {
         match e {
             IrExpr::Ext(x) => {
                 match x.tag() {
@@ -14738,7 +14742,7 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                     _ => {}
                 }
                 for k in x.children() {
-                    walk_expr2(k, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(k, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
             }
             IrExpr::Str(s, _) => {
@@ -14780,7 +14784,7 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                     // below would count the same `=~` texts a second
                     // time (a one-test render then reads as two).
                     if !matches!(a, IrExpr::Str(..)) {
-                        walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
                 }
             }
@@ -14792,58 +14796,59 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                 let is_slice = matches!(args.get(0), Some(IrExpr::Str(op, _)) if op == "slice");
                 if is_slice {
                     *arrslice += 1;
+                    *substr += 1;
                 }
                 for a in args {
-                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
             }
             IrExpr::Call { args, .. } => {
                 for a in args {
-                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
             }
             IrExpr::BinOp { lhs, rhs, .. } => {
-                walk_expr2(lhs, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                walk_expr2(rhs, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                walk_expr2(lhs, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                walk_expr2(rhs, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
             }
             IrExpr::MethodCall { obj, args, .. } => {
-                walk_expr2(obj, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                walk_expr2(obj, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 for a in args {
-                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
             }
             IrExpr::Ternary { cond, then, else_ } => {
-                walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                walk_expr2(then, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                walk_expr2(else_, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                walk_expr2(then, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                walk_expr2(else_, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
             }
             IrExpr::DefinedOr { expr, default } => {
-                walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last);
-                walk_expr2(default, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                walk_expr2(default, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
             }
-            IrExpr::Index { key, .. } => walk_expr2(key, trmap, lines, take, regex, arrslice, cutat, cutat_last),
+            IrExpr::Index { key, .. } => walk_expr2(key, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
             IrExpr::Interpolate(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(x) = p {
-                        walk_expr2(x, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                        walk_expr2(x, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                     }
                 }
             }
-            IrExpr::Capture { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last),
+            IrExpr::Capture { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
             IrExpr::Array(items) => {
                 for a in items {
-                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last);
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
                 }
             }
-            IrExpr::Splice(x) => walk_expr2(x, trmap, lines, take, regex, arrslice, cutat, cutat_last),
+            IrExpr::Splice(x) => walk_expr2(x, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
             _ => {}
         }
     }
-    let (mut trmap, mut lines, mut take, mut regex, mut arrslice, mut cutat, mut cutat_last) =
-        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-    walk_stmts2(&prog.stmts, &mut trmap, &mut lines, &mut take, &mut regex, &mut arrslice, &mut cutat, &mut cutat_last);
+    let (mut trmap, mut lines, mut take, mut regex, mut arrslice, mut cutat, mut cutat_last, mut substr) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    walk_stmts2(&prog.stmts, &mut trmap, &mut lines, &mut take, &mut regex, &mut arrslice, &mut cutat, &mut cutat_last, &mut substr);
     for sub in &prog.subs {
-        walk_stmts2(&sub.body, &mut trmap, &mut lines, &mut take, &mut regex, &mut arrslice, &mut cutat, &mut cutat_last);
+        walk_stmts2(&sub.body, &mut trmap, &mut lines, &mut take, &mut regex, &mut arrslice, &mut cutat, &mut cutat_last, &mut substr);
     }
     (
         // `trmap` needs two sites: at one site its 8-line body costs more
@@ -14864,6 +14869,7 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
         arrslice >= 2,
         cutat >= 2,
         cutat_last >= 2,
+        substr >= 2,
     )
 }
 pub fn shir_to_rust(prog: &IrProgram) -> String {
@@ -15065,7 +15071,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // before the render so the emit site branches on the verdict.
     r.w3_arith_helper = count_w3_sites(&prog);
     {
-        let (t, l, f, x, a, arr, cut, cutl) = w3_node_verdicts(&prog);
+        let (t, l, f, x, a, arr, cut, cutl, sub) = w3_node_verdicts(&prog);
         r.w3_trmap = t;
         r.w3_lines_of = l;
         r.w3_firstn = f;
@@ -15074,6 +15080,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
         r.w3_arrslice = arr;
         r.w3_cutat = cut;
         r.w3_cutat_last = cutl;
+        r.w3_substr = sub;
     }
     r.pwd_read = pwd_is_read(&prog);
     r.program(&prog);
@@ -24917,7 +24924,20 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         o = o,
                         l = l
                     ),
-                    _ => format!(
+                    _ => {
+                        // The `i64::MIN` omitted-length sentinel must NOT
+                        // reach `__sh_substr`: its body reads any negative
+                        // length as "up to n+len" (overflow-saturating),
+                        // so MIN would collapse to empty where bash/inline
+                        // mean "to the end". Rewrite MIN to `n` at the
+                        // call site is impossible (n unknown here), so
+                        // keep the inline walk for MIN and use the helper
+                        // for every other fallback shape.
+                        if self.w3_substr && len != "i64::MIN" {
+                            self.add_helper("substr");
+                            return format!("__sh_substr(&({v}), {off}, {len})", v = var_expr, off = off, len = len);
+                        }
+                        format!(
                         "{{ let __sh_s = &{v}; let __sh_o = {off}; let __sh_l = {len}; \
                          let __sh_n = __sh_s.chars().count() as i64; \
                          let mut __sh_st = if __sh_o < 0 {{ __sh_n + __sh_o }} else {{ __sh_o }}; \
@@ -24931,7 +24951,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         v = var_expr,
                         off = off,
                         len = len
-                    ),
+                    )
+                    }
                 }
             }
             "len" => {
