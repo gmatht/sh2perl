@@ -19685,6 +19685,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 if *prefix {
                     let new = self.getvar_num(var);
                     format!("{{ {stmt} {new} }}")
+                } else if let Some(x) = Self::incdec_postfix_once(var, &cur, &stmt, &d) {
+                    x
                 } else {
                     format!("{{ let __sh_out = {cur}; {stmt} __sh_out }}")
                 }
@@ -21521,6 +21523,57 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         }
     }
 
+    /// Postfix `i++`/`i--` when the read and the store both touch the
+    /// same TLS cell: spell the increment INSIDE one `.with(|v| {…})`
+    /// closure, reading the cell once instead of spelling the read
+    /// expression twice (`{ let __sh_out = CUR; M.with(|v| *v.borrow_mut()
+    /// = (CUR +1).to_string()); __sh_out }` → `{ M.with(|v| { let
+    /// __sh_old = CURINNER; *v.borrow_mut() = (__sh_old +1).to_string();
+    /// __sh_old }) }`). W3 slice 15. Only the proven TLS-string and
+    /// Cell-i64 shapes qualify; every other shape keeps the old block
+    /// verbatim, and any live-file growth reverts the whole class.
+    fn incdec_postfix_once(_name: &str, cur: &str, stmt: &str, d: &str) -> Option<String> {
+        // TLS String cell: CUR = `M.with(|v| __sh_num_of(&v.borrow()))`
+        // or the inline-parse twin; STMT stores `(CUR d).to_string()`.
+        // TLS String cell: CUR = `M.with(|v| INNER)`, STMT stores the
+        // incremented CUR back through the same M. The read expression
+        // is spelled once, inside the store's own closure.
+        if let Some(m) = cur.split(".with(|v| ").next() {
+            if m.starts_with("__SHV_") && !m.contains('.') {
+                if let Some(inner_expr) = cur.strip_prefix(&format!("{m}.with(|v| ")).and_then(|r| r.strip_suffix(")")) {
+                    let store = format!("{m}.with(|v| *v.borrow_mut() = (({cur} {d}).to_string()));");
+                    let store2 = format!("{m}.with(|v| *v.borrow_mut() = ({cur} {d}).to_string());");
+                    if stmt == store || stmt == store2 {
+                        return Some(format!("{{ {m}.with(|v| {{ let __sh_old = {inner_expr}; *v.borrow_mut() = (__sh_old {d}).to_string(); __sh_old }}) }}"));
+                    }
+                }
+            }
+        }
+        // Cell<i64>: CUR = `M.with(|v| v.get())`, STMT = `M.with(|v|
+        // v.set(CUR d))` with CUR possibly nested one more `.with`.
+        if let Some(m) = cur.strip_suffix(".with(|v| v.get())") {
+            if !m.contains('.') && m.starts_with("__SHV_") {
+                let store = format!("{m}.with(|v| v.set({cur} {d}));");
+                let store2 = format!("{m}.with(|v| v.set({}.with(|v| v.get()) {d}));", cur.strip_suffix(".with(|v| v.get())").unwrap_or(""));
+                if stmt == store || stmt == store2 {
+                    return Some(format!("{{ let __sh_old = {cur}; {m}.with(|v| v.set(__sh_old {d})); __sh_old }}"));
+                }
+            }
+        }
+        // Local String: CUR = `__sh_num_of(&i)`, STMT = `i = (CUR d).to_string();`
+        if let Some(id) = cur.strip_prefix("__sh_num_of(&").and_then(|s| s.strip_suffix(")")) {
+            let store = format!("{id} = ({cur} {d}).to_string();");
+            let store2 = format!("{id} = {cur} {d};");
+            if stmt == store && !id.contains('.') {
+                return Some(format!("{{ let __sh_old = {cur}; {id} = (__sh_old {d}).to_string(); __sh_old }}"));
+            }
+            if stmt == store2 && !id.contains('.') {
+                return Some(format!("{{ let __sh_old = {cur}; {id} = __sh_old {d}; __sh_old }}"));
+            }
+        }
+        None
+    }
+
     fn incdec(&mut self, name: &str, delta: i64, prefix: bool) -> String {
         let d = if delta >= 0 { format!("+{delta}") } else { format!("{delta}") };
         let cur = self.getvar_num(name);
@@ -21528,6 +21581,8 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         if prefix {
             let new = self.getvar_num(name);
             format!("{{ {stmt} {new} }}")
+        } else if let Some(x) = Self::incdec_postfix_once(name, &cur, &stmt, &d) {
+            x
         } else {
             format!("{{ let __sh_out = {cur}; {stmt} __sh_out }}")
         }
