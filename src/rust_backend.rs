@@ -16575,6 +16575,18 @@ impl Render {
         out
     }
 
+    /// The `print!`/`__sh_puts` spelling of a constant text: a raw
+    /// string when it holds 3+ newlines and no quote that could end
+    /// it (one real newline per line beats the `\n` escape; two
+    /// newlines only break even on the `r#""#` frame). W3 slice 13.
+    fn rust_print_lit(s: &str) -> String {
+        if s.matches('\n').count() >= 3 && !s.contains('"') && !s.contains("#\"") {
+            format!("r#\"{}\"#", s)
+        } else {
+            Self::rust_str(s)
+        }
+    }
+
     fn rust_str_expr(s: &str) -> String {
         format!("{}.to_string()", Self::rust_str(s))
     }
@@ -19213,7 +19225,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         if idx.is_empty() {
             return "String::new()".to_string();
         }
-        let zero: Vec<String> = idx.iter().map(|i| format!("{}usize", i - 1)).collect();
+        let zero: Vec<String> = idx.iter().map(|i| format!("{}", i - 1)).collect();
         let od = match &x.output_delimiter {
             Some(o) => Self::rust_str(o),
             None => d.clone(),
@@ -19222,10 +19234,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         format!(
             "{{ let __sh_s: String = {t}; let __sh_d: &str = {d}; \
              if !__sh_s.contains(__sh_d) {{ if {suppress} {{ String::new() }} else {{ __sh_s }} }} \
-             else {{ let __sh_f: Vec<&str> = __sh_s.split(__sh_d).collect(); \
-             vec![{}].iter().copied() \
-             .filter(|&__sh_i| __sh_i < __sh_f.len()) \
-             .map(|__sh_i| __sh_f[__sh_i]).collect::<Vec<&str>>().join({od}) }} }}",
+             else {{ __sh_s.split(__sh_d).enumerate() \
+             .filter(|(i, _)| [{}].contains(i)) \
+             .map(|(_, f)| f).collect::<Vec<&str>>().join({od}) }} }}",
             zero.join(", ")
         )
     }
@@ -24573,10 +24584,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         if text.contains('{') || text.contains('}') {
                             self.emit(&format!(
                                 "print!(\"{{}}\", {});",
-                                Self::rust_str(&text)
+                                Self::rust_print_lit(&text)
                             ));
                         } else {
-                            self.emit(&format!("print!({});", Self::rust_str(&text)));
+                            self.emit(&format!("print!({});", Self::rust_print_lit(&text)));
                         }
                     }
                 } else {
@@ -27016,10 +27027,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                                 // through the `"{}"` placeholder instead
                                 self.emit(&format!(
                                     "print!(\"{{}}\", {});",
-                                    Self::rust_str(&text)
+                                    Self::rust_print_lit(&text)
                                 ));
                             } else {
-                                self.emit(&format!("print!({});", Self::rust_str(&text)));
+                                self.emit(&format!("print!({});", Self::rust_print_lit(&text)));
                             }
                         }
                         self.emit("__SH_RC.store(0, Ordering::Relaxed);");
@@ -42784,7 +42795,7 @@ echo \"[${u//#a/Q}]\"\n";
             // is the node this case pins.
             (
                 "SplitFieldExtract",
-                ".iter().copied()",
+                ".contains(i)",
                 "x=$(echo \"a:b:c\" | cut -d: -f2)\necho \"$x\"\n",
             ),
             (
@@ -42888,27 +42899,27 @@ echo \"[${u//#a/Q}]\"\n";
             // and a selected field the line lacks contributes nothing.
             (
                 "FieldList",
-                ".iter().copied()",
+                ".contains(i)",
                 "v=$(echo \"a:b:c:d\" | cut -d: -f1,3)\necho \"$v\"\n",
             ),
             (
                 "FieldListInputOrder",
-                ".iter().copied()",
+                ".contains(i)",
                 "v=$(echo \"a:b:c:d\" | cut -d: -f3,1)\necho \"$v\"\n",
             ),
             (
                 "FieldListDuplicate",
-                ".iter().copied()",
+                ".contains(i)",
                 "v=$(echo \"a:b:c\" | cut -d: -f2,2-3)\necho \"$v\"\n",
             ),
             (
                 "FieldOpenRange",
-                ".iter().copied()",
+                ".contains(i)",
                 "v=$(echo \"a:b:c:d\" | cut -d: -f2-)\necho \"$v\"\n",
             ),
             (
                 "FieldRangePastEnd",
-                ".iter().copied()",
+                ".contains(i)",
                 "v=$(echo \"a:b\" | cut -d: -f1-5)\necho \"$v\"\n",
             ),
             // COMMAND-PRODUCER pipelines: a producer whose exact bytes are
@@ -42938,7 +42949,7 @@ echo \"[${u//#a/Q}]\"\n";
             // `$(yes X | head -n K)` strips exactly one trailing newline.
             (
                 "YesHeadCapture",
-                "Hi\\nHi\\nHi",
+                "Hi\nHi\nHi\n",
                 "r=$(yes Hi | head -n 3)\necho \"$r\"\n",
             ),
             (
@@ -45983,7 +45994,7 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         // ONE template for every selection: split on the delimiter, keep the
         // indices the line has, join with the delimiter.
         assert!(out.contains(".split(__sh_d)"), "no split:\n{out}");
-        assert!(out.contains("vec![1usize]"), "no field take:\n{out}");
+        assert!(out.contains("[1].contains(i)"), "no field take:\n{out}");
     }
 
     /// `yes x | head -n 3` is a repeat of the literal line.
