@@ -14684,6 +14684,18 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                 }
                 IrStmt::ForInit { init, cond, step, body } => {
                     walk_stmts2(init, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of);
+                    // A C-style cond/step is often TEXT (`i<${#array[@]}`,
+                    // `i++`): `expr_bool`/`expr_num` parse it with
+                    // `arith_text`, whose Var leaves are text-to-i64
+                    // sites. Identifiers in a Str cond/step count.
+                    if let IrExpr::Str(t, _) = cond {
+                        scan_idents(&t.replace(GLOB_SENTINEL, ""), num_of);
+                    }
+                    for st in step {
+                        if let IrStmt::Expr(IrExpr::Str(t, _)) = st {
+                            scan_idents(&t.replace(GLOB_SENTINEL, ""), num_of);
+                        }
+                    }
                     walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of);
                     walk_stmts2(step, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of);
                     walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of);
@@ -14729,6 +14741,26 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                     }
                     walk_stmts2(else_body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of);
                     walk_stmts2(finally_body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of);
+                }
+                IrStmt::Ext(x) => {
+                    // Extension nodes (a pipeline group, a captured
+                    // block) carry stmt children the walker must
+                    // reach: their bodies render through the same
+                    // emitters.
+                    let mut tmp = x.clone_box();
+                    let mut kids = Vec::new();
+                    for c in tmp.children_mut() {
+                        kids.push(std::mem::replace(c, IrStmt::Break));
+                    }
+                    for k in &kids {
+                        // num_of only: reaching every Ext child for the
+                        // other verdicts ships helpers into renders
+                        // whose sites cannot repay them (corpus helper
+                        // weight rose on the full walk).
+                        let (mut t2, mut l2, mut tk2, mut r2, mut as2, mut c2, mut cl2, mut sb2, mut ai2) =
+                            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+                        walk_stmts2(std::slice::from_ref(k), &mut t2, &mut l2, &mut tk2, &mut r2, &mut as2, &mut c2, &mut cl2, &mut sb2, &mut ai2, cand_arrays, cand_assoc, num_of);
+                    }
                 }
                 _ => {}
             }
@@ -14795,6 +14827,23 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                 continue;
             }
             i += 1;
+        }
+    }
+    // Count bare identifier tokens in arith/subscript TEXT. Each
+    // becomes a Var leaf under `arith_text` (or a key name under
+    // `key_num_expr`), whose read is a text-to-i64 site.
+    // Over-count is safe: the helper ships only via `add_helper`
+    // at a converted site, so an unconverted render is unchanged.
+    fn scan_idents(text: &str, num_of: &mut usize) {
+        let ch: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while i < ch.len() {
+            if ch[i].is_ascii_alphabetic() || ch[i] == '_' {
+                *num_of += 1;
+                while i < ch.len() && (ch[i].is_ascii_alphanumeric() || ch[i] == '_') { i += 1; }
+            } else {
+                i += 1;
+            }
         }
     }
     fn walk_expr2(e: &IrExpr, trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize, substr: &mut usize, aindex_str: &mut usize, cand_arrays: &std::collections::BTreeSet<String>, cand_assoc: &std::collections::BTreeSet<String>, num_of: &mut usize) {
@@ -14902,6 +14951,40 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                         }
                     }
                 }
+                // Subscript text in the name (`args[i]`) reaches
+                // `key_num_expr` -> `getvar_num`; slice off/len
+                // texts reach `slice_index_expr` -> `getvar_num`.
+                // Identifier tokens there count as candidates.
+                if let Some(IrExpr::Str(nm, _)) = args.get(1) {
+                    if let Some(open) = nm.find('[') {
+                        let inner = nm.get(open + 1..nm.len().saturating_sub(1)).unwrap_or("");
+                        scan_idents(inner, num_of);
+                    }
+                }
+                if is_slice {
+                    for a in args.iter().skip(2) {
+                        if let IrExpr::Str(t, _) = a {
+                            scan_idents(t, num_of);
+                        }
+                    }
+                }
+                for a in args {
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of);
+                }
+            }
+            IrExpr::Call { func, args } if func == "arith" => {
+                // The arith operand is TEXT (`i < ${#args[@]}`,
+                // `i++`, `array[i] > threshold`): the emitter parses
+                // it with `arith_text`, whose Var leaves reach
+                // `getvar_num`/`read_num_of_str` -- the same
+                // text-to-i64 sites. Identifier tokens in the text
+                // count, with the glob sentinel stripped (its fake
+                // identifiers are not reads).
+                if let Some(IrExpr::Str(t, _)) = args.first() {
+                    let t = t.replace(GLOB_SENTINEL, "");
+                    scan_num_text(&t, num_of);
+                    scan_idents(&t, num_of);
+                }
                 for a in args {
                     walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of);
                 }
@@ -14978,6 +15061,15 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
             // text-to-i64 emitters via `expr_num`, so they count
             // toward the same verdict.
             IrExpr::Var(..) | IrExpr::Ident(..) => *num_of += 1,
+            IrExpr::Arrow(stmts) => {
+                // Stmt-list payloads (`pipeline`/`redirect`/`subshell`
+                // call args): `num_of` only (see the `Ext` arm in
+                // `walk_stmts2`): the other verdicts must not spread
+                // on this reach.
+                let (mut t2, mut l2, mut tk2, mut r2, mut as2, mut c2, mut cl2, mut sb2, mut ai2) =
+                    (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+                walk_stmts2(stmts, &mut t2, &mut l2, &mut tk2, &mut r2, &mut as2, &mut c2, &mut cl2, &mut sb2, &mut ai2, cand_arrays, cand_assoc, num_of);
+            }
             IrExpr::Capture { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc, num_of),
             IrExpr::Array(items) => {
                 for a in items {
@@ -15015,7 +15107,7 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
         cutat_last >= 2,
         substr >= 2,
         aindex_str >= 4, // candidate count double-counts (070: 1 emit site reads 3); >=4 keeps only proven multi-site renders
-        num_of >= 6, // each converted site saves ~18 B; the helper body costs ~85 B, so >=6 candidate reads (Arith Vars + bare Var/Ident numeric reads, a superset of emit sites) keeps multi-site renders only
+        num_of >= 8, // each converted site saves ~18 B; the helper body costs ~85 B. The candidate count is a superset of emit sites (text scans over-count: 047/typeset read 6 candidates for 1-3 emit sites and grew at >=6; >=8 keeps 055/064 at 5 emit sites too, which 051/055 proved need the lower threshold)
     )
 }
 pub fn shir_to_rust(prog: &IrProgram) -> String {
