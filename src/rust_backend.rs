@@ -3454,37 +3454,11 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         // pair un-fuses the tail and the register survives where the
         // original's died) — measured on `test_find`, where the
         // candidate gained a `Cell` the baseline never shipped.
-        let fin = |x: &str| -> String { p3_shipped_tail(p3_injected(x)) };
-        let fin_orig = fin(text);
-        let fin_cand = fin(&probe_lean);
-        // Register spellings are charged by the shipped-length
-        // measure itself: `p3_shipped_len` runs `p3_shipped_tail`
-        // (which elides/keeps the register) on both texts, so the
-        // candidate must already be strictly smaller WITH the extra
-        // spellings included. The earlier `90 * rc_gain` surcharge
-        // double-counted them and refused strict wins measured
-        // 2026-12-11 (`000__07` -13 B, `cat-dash-stdin` -93 B,
-        // `063_05` -53 B: shipped deltas include the kept register).
-        // The fin texts are still computed above for the record.
-        let _ = (&fin_orig, &fin_cand);
+        // Register spellings are already charged: `p3_shipped_len`
+        // runs `p3_shipped_tail` on both texts.
         let len_all = p3_shipped_len(&probe_lean);
         let len_text = p3_shipped_len(text);
         let len_fb = p3_shipped_len(&fallback);
-        // Margin form (2026-12-11): the `__sh_exec_child` copy-drop
-        // shrank the ORIGINAL's shipped helper by 41 B in renders
-        // where the lean candidate kills that helper outright, so a
-        // strict-win bar measured against the pre-shrink helper now
-        // refuses a lean block that still removes every bash site
-        // (`062_05`: shipped 2320 vs 2287, the baseline form). Take
-        // the block when it strictly cuts the shipped bash-site
-        // count and the byte loss is within that 41 B shrink.
-        // The unguarded spawn-wrapper forward (2026-12-11) shrinks
-        // the two wrapper bodies by a further 23 B each in renders
-        // where only one wrapper shipped, so the same margin now
-        // covers 41 + 23 = 64 B (`062_05` still exits through
-        // `__sh_spawn` in the string form). Strict-win and gain
-        // vetoes are unchanged; the margin only admits a lean block
-        // that still cuts the shipped bash-site count.
         let bash_sites_of = |t: &str| -> usize {
             let sh = p3_shipped_text(t);
             let mut c = sh.matches("Command::new(\"bash\")").count();
@@ -3496,95 +3470,42 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
             }
             c
         };
-        // The 64 B margin above is charged against the ORIGINAL's
-        // shipped helper bodies (41 B copy-drop + 23 B wrapper forward).
-        // The return-free capture respell shrinks `__sh_capture_rc_argv`
-        // bodies by a further amount that varies per render (in
-        // `000__04g` the delegate path leaves the 404 B map_or body
-        // where the baseline kept a 369 B exec_child-delegating body:
-        // the probe's len_text overstates the baseline by 82 B there,
-        // and a +59 B margin loss shipped +141 B). Charge any margin
-        // loss against BOTH the exec-child shrink already credited
-        // (64 B) AND the capture-helper delta the candidate itself
-        // removes: when the lean block kills `__sh_exec_child`
-        // outright, the original's capture bodies were delegating to
-        // it, so their true pre-change size is the candidate's
-        // undelegated size minus the delegate saving measured on
-        // renders that keep exec_child (369 B body vs 404 B: 35 B per
-        // capture helper shipped). Only admit the margin when the
-        // loss fits that total allowance.
-        // Guard the shrink-only bar: the margin path must never ship
-        // a render LONGER than the probe's own original text. The
-        // 64+allow allowance exists only against the probe's
-        // overstated len (helpers the shipment folds away), and the
-        // probe can overstate by more than the allowance when the
-        // lean block also kills a family the probe kept counting
-        // (`062_05`: probe priced the bash family at 2227 while the
-        // true baseline shipped 2283 with the argv family; taking
-        // the margin there resurrects bash AND pulls helpers in).
-        // `000__04g` needs the opposite sign: len_all exceeds the
-        // probe's len_text by 59 because the candidate's undelegated
-        // capture body (404 B) replaced the baseline's delegating
-        // body (369 B) - the probe cannot see that delta, so the
-        // strict bar is the honest one there and the margin refuses.
-        // Measured 2026-12-12: with the strict bar, `000__04g` ships
-        // the baseline spawn form (-0 B, 0 helpers added) and the
-        // corpus stays 0-grown; the three margin-only renders
-        // (`062_05` -49 B, `000__07` -76 B, `parse-bracket...` -93 B
-        // in the pB127 measurements) keep their lean blocks only
-        // when they strictly win on the probe, which they do not.
-        // Shrink-only bar vs the probe ORIGINAL: len_text is the
-        // probe's own shipped length for `text` (the unconverted
-        // render). The earlier margin form admitted len_all up to
-        // len_text+64 when the lean block killed a bash site, which
-        // after the return-free capture respell ships renders
-        // LONGER than the probe original while still measuring
-        // smaller than the folded scaffold (`062_05`/`000__07`/
-        // `parse-bracket`: probe len_text 2227 vs baseline render
-        // 2283 - the probe cannot see the __sh_spawn inline fold
-        // that the shipment applies). Require a strict shipped win
-        // over len_text AND len_fb; the bash-kill helper-presence
-        // conjunct below stays as a belt on the same gate.
-        // Conditional margin (2026-12-12, general form): the strict
-        // bar alone refuses renders whose baseline already shipped
-        // the lean block (probe loss +36 B on `062_05`, true -49 B
-        // vs the pB113 baseline), and the probe_all fallthrough then
-        // ships bash spawns plus pulled-in helpers while still
-        // shrinking. Admit the old 64 B margin only to the extent
-        // shipped helper bodies do not grow in the candidate
-        // (`shipped_helper_growth`): growth is the measured sign
-        // that the probe under-prices the true baseline (in
-        // `000__04g` the candidate kept the undelegated 404 B
-        // `__sh_capture_rc_argv` where the baseline shipped the
-        // 369 B delegating body — 35 B of growth, and the +59 B
-        // probe loss shipped +141 B true). A candidate that ships
-        // no grown helper keeps the full margin; growth eats it
-        // byte for byte. The earlier name-based form refused the
-        // margin for any render shipping a capture helper, grown
-        // or not; the growth charge is the same boundary stated
-        // as a size, for every helper.
+        // Take the lean block on a strict shipped win over both the
+        // original and the fallback. Failing that, allow the 64 B
+        // margin (41 B copy-drop + 23 B wrapper forward) only while
+        // it still cuts the bash-site count, and only to the extent
+        // shipped helper bodies do not grow in the candidate: growth
+        // is the sign the probe under-prices the true baseline
+        // (`000__04g`: 404 B undelegated body kept, 369 B delegating
+        // body shipped — growth eats the margin byte for byte).
         let growth = shipped_helper_growth(text, &probe_lean);
         let lean_margin_ok = growth <= 64
             && len_all + growth <= len_text + 64
             && len_all + growth <= len_fb + 64;
+        // Shrink-only on helper presence too: when the candidate kills
+        // the bash family, any `__sh_*` body it ships must already
+        // exist in the original. Refuse a pulled-in helper.
+        fn shipped_helpers(t: &str) -> std::collections::BTreeSet<String> {
+            let sh = p3_shipped_text(t);
+            let mut o = std::collections::BTreeSet::new();
+            let mut from = 0usize;
+            while let Some(a) = sh[from..].find("fn __sh_") {
+                let at = from + a + 3;
+                let rest = &sh[at..];
+                let e = rest.find('(').unwrap_or(0);
+                if e > 0 { o.insert(rest[..e].to_string()); }
+                from = at + e;
+            }
+            o
+        }
+        let kills_bash = bash_sites_of(&probe_lean) < bash_sites_of(text);
+        let cand_helpers = shipped_helpers(&probe_lean);
+        let orig_helpers = shipped_helpers(text);
         let strict_win = ((len_all < len_text && len_all < len_fb)
-            || (lean_margin_ok && bash_sites_of(&probe_lean) < bash_sites_of(text)))
+            || (lean_margin_ok && kills_bash))
             && !p3_q_gain(text, &probe_lean) && !p3_bash_gain(text, &probe_lean)
-            && { // shrink-only on helper presence too: when the
-                 // candidate kills the bash family outright, any
-                 // `__sh_*` body the candidate ships must already
-                 // exist in the original's shipped text. Refuse a
-                 // candidate that pulls a helper in (measured
-                 // 2026-12-12: `062_05`/`000__07`/`parse-bracket`
-                 // shipped the lean block in the baseline; the
-                 // margin-refused probe spells `__sh_spawn(format!(...))`
-                 // and drags `__sh_capture_rc`+`__sh_exec_child` in
-                 // while still measuring smaller on length).
-                 let lp = { let sh = p3_shipped_text(&probe_lean); let mut o = std::collections::BTreeSet::new(); let mut from = 0usize; while let Some(a) = sh[from..].find("fn __sh_") { let at = from + a + 3; let rest = &sh[at..]; let e = rest.find('(').unwrap_or(0); if e > 0 { o.insert(rest[..e].to_string()); } from = at + e; } o };
-                 let lt = { let sh = p3_shipped_text(text); let mut o = std::collections::BTreeSet::new(); let mut from = 0usize; while let Some(a) = sh[from..].find("fn __sh_") { let at = from + a + 3; let rest = &sh[at..]; let e = rest.find('(').unwrap_or(0); if e > 0 { o.insert(rest[..e].to_string()); } from = at + e; } o };
-                 let kills_bash = bash_sites_of(&probe_lean) < bash_sites_of(text);
-                 !kills_bash || lp.iter().all(|h| lt.contains(h))
-            };
+            && (!kills_bash
+                || cand_helpers.iter().all(|h| orig_helpers.contains(h)));
         if strict_win {
             return probe_lean;
         }
@@ -13059,12 +12980,11 @@ fn inline_one_single_call_helper(text: &str) -> Option<String> {
                 // own type, and the sibling arm already unifies with the
                 // wrapper's String, so the bare name is the same value.
                 let (site_before, site_after): (&str, &str) = {
-                    let bt = before.trim_end();
                     let wrap = "format!(\"{}\",";
-                    let after_t = after.trim_start();
-                    if bt.ends_with(wrap) && after_t.starts_with(')') {
-                        let cut = bt.len() - wrap.len();
-                        (&before[..cut], &after[after.find(')').unwrap() + 1..])
+                    if before.trim_end().ends_with(wrap) && after.trim_start().starts_with(')') {
+                        let cut = before.trim_end().len() - wrap.len();
+                        let close = after.find(')').unwrap_or(after.len());
+                        (&before[..cut], &after[(close + 1).min(after.len())..])
                     } else {
                         (before.as_ref(), after.as_ref())
                     }
