@@ -25227,6 +25227,21 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     (Some(o), Some(i64::MIN)) if o >= 0 => {
                         format!("{v}.chars().skip({o}).collect::<String>()", v = var_expr, o = o)
                     }
+                    // `${v:-N}` with no length is the last N chars.
+                    // A collected char vec reversed, taken, and
+                    // reversed again spells the inline walk's
+                    // clamped `n-N..n` window with no helper body
+                    // and no `i64::MIN` sentinel read (the helper
+                    // would read MIN as a negative length and empty
+                    // the result). `Chars` itself cannot take the
+                    // second `rev()` (`Take<Rev<Chars>>` is not
+                    // double-ended), hence the vec. N == 0 needs no
+                    // separate arm: `take(0)` is already empty.
+                    (Some(o), Some(i64::MIN)) if o < 0 => format!(
+                        "{{ let __sh_rev: Vec<char> = {v}.chars().collect(); __sh_rev.iter().rev().take({n}).rev().collect::<String>() }}",
+                        v = var_expr,
+                        n = -o
+                    ),
                     (Some(o), Some(l)) if o >= 0 && l >= 0 => format!(
                         "{v}.chars().skip({o}).take({l}).collect::<String>()",
                         v = var_expr,
