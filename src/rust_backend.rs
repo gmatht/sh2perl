@@ -287,6 +287,10 @@ pub struct Render {
     /// fallback walk only at >=2 fallback sites in this render (the
     /// literal-pair arms above it stay inline `chars().skip/take`).
     w3_substr: bool,
+    /// W3-4 verdict: `__sh_aindex_slice` ships for the lenient indexed
+    /// negative-index string read only at >=2 same-shape sites in
+    /// this render (see `array_index_strict`).
+    w3_aindex_str: bool,
     /// The program reads `$PWD` / `env("PWD")` somewhere (IR-scanned), so a
     /// `cd` that succeeds must also update the `PWD` environment variable.
     /// When nothing reads it, the update is dead work and is dropped: the
@@ -14643,82 +14647,90 @@ fn count_w3_sites(prog: &IrProgram) -> bool {
 /// nodes and `regex_rc` >= 2 `=~` tests; regex tests reach the IR as
 /// test strings, counted here as `[[`-bearing `Str`/`Interpolate`
 /// exprs and `test`/`[`-form `Call` args containing `=~`.
-fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool) {
-    fn walk_stmts2(stmts: &[IrStmt], trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize, substr: &mut usize) {
+fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) {
+    // Exact-ish `__sh_aindex_slice` candidate sets (the emitter drops
+    // assoc / int-home / const-local / PIPESTATUS arms, which a bare
+    // node count cannot see — 009/070 read 2 candidates but convert 1).
+    let (cand_arrays, cand_assoc) = {
+        let (mut a, mut b) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        collect_arrays(&prog.stmts, &mut a, &mut b);
+        (a, b)
+    };
+    fn walk_stmts2(stmts: &[IrStmt], trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize, substr: &mut usize, aindex_str: &mut usize, cand_arrays: &std::collections::BTreeSet<String>, cand_assoc: &std::collections::BTreeSet<String>) {
         for s in stmts {
             match s {
-                IrStmt::Expr(e) => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
-                IrStmt::Assign { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
+                IrStmt::Expr(e) => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc),
+                IrStmt::Assign { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc),
                 IrStmt::If { cond, then, elsifs, else_ } => {
-                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                    walk_stmts2(then, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                    walk_stmts2(then, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     for (c, b) in elsifs {
-                        walk_expr2(c, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                        walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_expr2(c, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                        walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
-                    walk_stmts2(else_, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(else_, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
                 IrStmt::While { cond, body } | IrStmt::DoWhile { cond, body, .. } => {
-                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
                 IrStmt::For { iter, body, .. } => {
-                    walk_expr2(iter, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(iter, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
                 IrStmt::ForInit { init, cond, step, body } => {
-                    walk_stmts2(init, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                    walk_stmts2(step, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(init, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                    walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                    walk_stmts2(step, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
                 IrStmt::Function { body, named_blocks, .. } => {
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     for (_, b) in named_blocks {
-                        walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
                 }
                 IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => {
-                    walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr)
+                    walk_stmts2(b, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc)
                 }
                 IrStmt::Redirect { inner, redirects } => {
-                    walk_stmts2(inner, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(inner, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     for r in redirects {
-                        walk_expr2(&r.target, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_expr2(&r.target, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
                 }
                 IrStmt::Pipeline { stages, .. } => {
                     for st in stages {
-                        walk_stmts2(st, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_stmts2(st, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
                 }
-                IrStmt::Output { value, .. } => walk_expr2(value, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
-                IrStmt::Declare { init: Some(e), .. } => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
+                IrStmt::Output { value, .. } => walk_expr2(value, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc),
+                IrStmt::Declare { init: Some(e), .. } => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc),
                 IrStmt::DeclareArray { elements, .. } => {
                     for e in elements {
-                        walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
                 }
-                IrStmt::Exit(Some(e)) | IrStmt::Return(Some(e)) => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
+                IrStmt::Exit(Some(e)) | IrStmt::Return(Some(e)) => walk_expr2(e, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc),
                 IrStmt::Case { discriminant, clauses } => {
-                    walk_expr2(discriminant, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(discriminant, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     for cl in clauses {
-                        walk_stmts2(&cl.body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_stmts2(&cl.body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
                 }
                 IrStmt::Try { body, excepts, else_body, finally_body } => {
-                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     for x in excepts {
-                        walk_stmts2(&x.body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_stmts2(&x.body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
-                    walk_stmts2(else_body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                    walk_stmts2(finally_body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_stmts2(else_body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                    walk_stmts2(finally_body, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
                 _ => {}
             }
         }
     }
-    fn walk_expr2(e: &IrExpr, trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize, substr: &mut usize) {
+    fn walk_expr2(e: &IrExpr, trmap: &mut usize, lines: &mut usize, take: &mut usize, regex: &mut usize, arrslice: &mut usize, cutat: &mut usize, cutat_last: &mut usize, substr: &mut usize, aindex_str: &mut usize, cand_arrays: &std::collections::BTreeSet<String>, cand_assoc: &std::collections::BTreeSet<String>) {
         match e {
             IrExpr::Ext(x) => {
                 match x.tag() {
@@ -14742,7 +14754,7 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                     _ => {}
                 }
                 for k in x.children() {
-                    walk_expr2(k, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(k, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
             }
             IrExpr::Str(s, _) => {
@@ -14784,7 +14796,7 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                     // below would count the same `=~` texts a second
                     // time (a one-test render then reads as two).
                     if !matches!(a, IrExpr::Str(..)) {
-                        walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
                 }
             }
@@ -14798,57 +14810,93 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
                     *arrslice += 1;
                     *substr += 1;
                 }
+                // Element reads `${arr[i]}` (name carries `[i]`, not the
+                // whole-array `[@]`/`[*]` forms) reach the lenient TLS
+                // string read in `array_index_name` — a `__sh_aindex_str`
+                // site when the emitter takes the `.with(` family.
+                if let Some(IrExpr::Str(nm, _)) = args.get(1) {
+                    if nm.contains('[') && nm.ends_with(']')
+                        && !nm.ends_with("[@]") && !nm.ends_with("[*]")
+                        && !nm.starts_with('#') && !nm.starts_with('!')
+                    {
+                        // base name before `[`
+                        let base = nm.split('[').next().unwrap_or("");
+                        if cand_arrays.contains(base) && !cand_assoc.contains(base) {
+                            *aindex_str += 1;
+                        }
+                    }
+                }
                 for a in args {
-                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                }
+            }
+            IrExpr::Call { func, args } if func == "arrayIndex" => {
+                // `arrayIndex(arr, k)` reads via `array_elem`, not this
+                // emitter — not counted (counting it converted
+                // one-site renders and grew them).
+                for a in args {
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
             }
             IrExpr::Call { args, .. } => {
                 for a in args {
-                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
             }
             IrExpr::BinOp { lhs, rhs, .. } => {
-                walk_expr2(lhs, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                walk_expr2(rhs, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                walk_expr2(lhs, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                walk_expr2(rhs, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
             }
             IrExpr::MethodCall { obj, args, .. } => {
-                walk_expr2(obj, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                walk_expr2(obj, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 for a in args {
-                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
             }
             IrExpr::Ternary { cond, then, else_ } => {
-                walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                walk_expr2(then, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                walk_expr2(else_, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                walk_expr2(cond, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                walk_expr2(then, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                walk_expr2(else_, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
             }
             IrExpr::DefinedOr { expr, default } => {
-                walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
-                walk_expr2(default, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+                walk_expr2(default, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
             }
-            IrExpr::Index { key, .. } => walk_expr2(key, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
+            IrExpr::Index { var, key } => {
+                // `__sh_aindex_slice` sites: a lenient shell string
+                // read (see `array_index_strict`): non-assoc,
+                // non-const-local, non-int-array, non-PIPSTATUS, shell
+                // source. The emitter re-checks the render-time sets;
+                // a miscount here can only withhold/add the helper
+                // body, never change a read's meaning. PIPESTATUS and
+                // the int-home dispatch stay uncounted (different arms).
+                if *var != "PIPESTATUS" && cand_arrays.contains(var) && !cand_assoc.contains(var) {
+                    *aindex_str += 1;
+                }
+                walk_expr2(key, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
+            }
             IrExpr::Interpolate(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(x) = p {
-                        walk_expr2(x, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                        walk_expr2(x, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                     }
                 }
             }
-            IrExpr::Capture { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
+            IrExpr::Capture { expr, .. } => walk_expr2(expr, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc),
             IrExpr::Array(items) => {
                 for a in items {
-                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr);
+                    walk_expr2(a, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc);
                 }
             }
-            IrExpr::Splice(x) => walk_expr2(x, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr),
+            IrExpr::Splice(x) => walk_expr2(x, trmap, lines, take, regex, arrslice, cutat, cutat_last, substr, aindex_str, cand_arrays, cand_assoc),
             _ => {}
         }
     }
-    let (mut trmap, mut lines, mut take, mut regex, mut arrslice, mut cutat, mut cutat_last, mut substr) =
-        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-    walk_stmts2(&prog.stmts, &mut trmap, &mut lines, &mut take, &mut regex, &mut arrslice, &mut cutat, &mut cutat_last, &mut substr);
+    let (mut trmap, mut lines, mut take, mut regex, mut arrslice, mut cutat, mut cutat_last, mut substr, mut aindex_str) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    walk_stmts2(&prog.stmts, &mut trmap, &mut lines, &mut take, &mut regex, &mut arrslice, &mut cutat, &mut cutat_last, &mut substr, &mut aindex_str, &cand_arrays, &cand_assoc);
     for sub in &prog.subs {
-        walk_stmts2(&sub.body, &mut trmap, &mut lines, &mut take, &mut regex, &mut arrslice, &mut cutat, &mut cutat_last, &mut substr);
+        walk_stmts2(&sub.body, &mut trmap, &mut lines, &mut take, &mut regex, &mut arrslice, &mut cutat, &mut cutat_last, &mut substr, &mut aindex_str, &cand_arrays, &cand_assoc);
     }
     (
         // `trmap` needs two sites: at one site its 8-line body costs more
@@ -14870,6 +14918,7 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
         cutat >= 2,
         cutat_last >= 2,
         substr >= 2,
+        aindex_str >= 4, // candidate count double-counts (070: 1 emit site reads 3); >=4 keeps only proven multi-site renders
     )
 }
 pub fn shir_to_rust(prog: &IrProgram) -> String {
@@ -15071,7 +15120,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // before the render so the emit site branches on the verdict.
     r.w3_arith_helper = count_w3_sites(&prog);
     {
-        let (t, l, f, x, a, arr, cut, cutl, sub) = w3_node_verdicts(&prog);
+        let (t, l, f, x, a, arr, cut, cutl, sub, aidx) = w3_node_verdicts(&prog);
         r.w3_trmap = t;
         r.w3_lines_of = l;
         r.w3_firstn = f;
@@ -15081,6 +15130,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
         r.w3_cutat = cut;
         r.w3_cutat_last = cutl;
         r.w3_substr = sub;
+        r.w3_aindex_str = aidx;
     }
     r.pwd_read = pwd_is_read(&prog);
     r.program(&prog);
@@ -17003,6 +17053,41 @@ impl Render {
                 "{{ let __sh_idx = {key} as usize; \
                    {m}.with(|v| v.borrow().get(__sh_idx).cloned().unwrap_or_default()) }}"
             )
+        } else if self.w3_aindex_str /* TLS statics and bare RefCell locals both convert (see helper overloads) */ {
+            // W3-4: the shared lenient read. One borrow, taken inside the
+            // helper; the key is evaluated exactly once (here, as the
+            // argument) as in the inline block. A bare-RefCell local
+            // (`m.borrow()`, no `.with(`) keeps the inline block: the
+            // helper signature takes the thread-local static shape.
+            // Storage class decides the overload: a pass-2 local (`m` is a
+            // bare `__SHV_` local, no `.with(`) takes the slice form; a
+            // thread-local static takes the `LocalKey` form. The text
+            // check alone is wrong when a post-pass rewrites `.with(`
+            // reads of a local into bare `.borrow()` reads, so consult
+            // the local set by the resolved (unprefixed) base name too.
+            // Slice form: the borrow is taken at the call site (the
+            // helper cannot take a `LocalKey` by ref — `with` needs
+            // `'static`). The key is bound FIRST, exactly as the inline
+            // block's `let __sh_idx = {key}` did, so a key that reads
+            // the same cell still evaluates before any borrow is held.
+            // Storage class (nameref-resolved) picks the accessor: a
+            // pass-2 local is a bare `RefCell` (`m.borrow()`), anything
+            // else is a `thread_local!` static (`m.with(..)`).
+            self.add_helper("aindex_slice");
+            let resolved = {
+                let mut r = var.to_string();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(t) = self.namerefs.get(&r).cloned() {
+                    if !seen.insert(r.clone()) { break; }
+                    r = t;
+                }
+                r
+            };
+            if self.local_vars.contains_key(&resolved) {
+                format!("{{ let __sh_k = {key}; __sh_aindex_slice(&{m}.borrow(), __sh_k) }}")
+            } else {
+                format!("{{ let __sh_k = {key}; {m}.with(|v| __sh_aindex_slice(&v.borrow(), __sh_k)) }}")
+            }
         } else {
             // key is i64 expr (may be negative); len from Vec. In-range →
             // element, anything else → String::new() (bash empty).
@@ -28849,7 +28934,7 @@ const HELPER_ORDER: &[&str] = &[
     "div", "mod", "ret_rc", "capture", "run_traps", "lines",
     "rm", "mkdir", "touch", "catf", "cat_stmt", "mktemp", "basename_args", "dirname_args",
     "sink", "native_sort", "native_wc", "native_ht", "native_tr", "native_sed", "native_grep0", "gpf", "cpp", "cps",
-        "lines_of", "firstn", "trmap", "regex_rc", "regex_rc_posix", "arrslice", "cutat", "cutat_last",
+        "lines_of", "firstn", "trmap", "regex_rc", "regex_rc_posix", "arrslice", "cutat", "cutat_last", "aindex_slice",
 ];
 
 /// `__sh_*` names that are NOT in `HELPER_ORDER` but still own an
@@ -29937,6 +30022,14 @@ fn helper_source(h: &str) -> &'static str {
 }"#,
         "cutat_last" => r#"fn __sh_cutat_last(s: &str, d: &str, head: bool) -> String {
     match s.rfind(d) { Some(i) => if head { s[..i].to_string() } else { s[i + d.len()..].to_string() }, None => s.to_string() }
+}"#,
+        // Shared lenient indexed read for a bare
+        // `RefCell<Vec<String>>` local: `&m.borrow()` borrows the vec
+        // for the call's duration only.
+        "aindex_slice" => r#"fn __sh_aindex_slice(v: &[String], k: i64) -> String {
+    let n = v.len() as i64;
+    let p = if k < 0 { n + k } else { k };
+    if p >= 0 && p < n { v[p as usize].clone() } else { String::new() }
 }"#,
         // `'` + s with every `'` written `'\''` + `'`, which
         // `str::replace` does in one pass (the manual push loop this file
