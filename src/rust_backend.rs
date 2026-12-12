@@ -22110,6 +22110,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     if let Some(p) = self.probe.as_mut() {
                         p.argv_read = true;
                     }
+                    if let Some(e) = Self::arr_slice_literal(&b, &off, &len, true, false) {
+                        return e;
+                    }
                     if self.w3_arrslice {
                         self.add_helper("arrslice");
                         return format!("__sh_arrslice({b}, ({off} - 1), {len})");
@@ -22123,6 +22126,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     );
                 }
                 self.probe_wild();
+                if let Some(e) = Self::arr_slice_literal("__SH_ARGV.lock().unwrap().clone()", &off, &len, true, false) {
+                    return e;
+                }
                 if self.w3_arrslice {
                     self.add_helper("arrslice");
                     return format!("__sh_arrslice(__SH_ARGV.lock().unwrap().clone(), ({off} - 1), {len})");
@@ -22154,6 +22160,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         Some(x) => self.slice_index_expr(x),
                     };
                     let arr = self.read_arr(var);
+                    if let Some(e) = Self::arr_slice_literal(&arr, &off, &len, false, false) {
+                        return e;
+                    }
                     if self.w3_arrslice {
                         self.add_helper("arrslice");
                         return format!("__sh_arrslice({arr}, {off}, {len})");
@@ -22348,6 +22357,45 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
 
     /// A slice offset/length arg (`${s:j:1}` — the arg is SOURCE text:
     /// a number literal, a var name, or an arith expression).
+    /// Spell a whole-array/argv slice with LITERAL bounds directly,
+    /// with no clamp walk and no `__sh_arrslice` body (W3 slice 9):
+    /// offset 0 to the end is the list itself, a positive offset to
+    /// the end is `get(off..)` (clamped empty past the end, where
+    /// `[off..]` would panic), a negative offset is the last N items
+    /// (`rev`/`take`/`rev`, the slice form of slice 8's char spelling),
+    /// and a non-negative length from a non-negative offset is one
+    /// clamped range on a single binding. `argv1` marks the 1-based
+    /// `$@` offsets. Returns None for the shapes left to the helper
+    /// or the walk (a negative offset with an explicit length).
+    fn arr_slice_literal(arr: &str, off: &str, len: &str, argv1: bool, join: bool) -> Option<String> {
+        let o: i64 = off.parse().ok()?;
+        let l: i64 = if len == "i64::MIN" { i64::MIN } else { len.parse().ok()? };
+        let start = if argv1 { o.saturating_sub(1) } else { o };
+        let finish = |core: String| -> String {
+            if join { format!("{core}.join(\" \")") } else { format!("{core}.to_vec()") }
+        };
+        if l < 0 {
+            if start == 0 {
+                return Some(if join { format!("{arr}.join(\" \")") } else { arr.to_string() });
+            }
+            if start > 0 {
+                return Some(finish(format!("{arr}.get({start}..).unwrap_or(&[])")));
+            }
+            let k = start.saturating_neg();
+            let core = format!("__sh_rev.iter().rev().take({k}).rev().cloned().collect::<Vec<String>>()" );
+            let core = if join { format!("{core}.join(\" \")") } else { core };
+            return Some(format!("{{ let __sh_rev: Vec<String> = {arr}; {core} }}"));
+        }
+        if start >= 0 {
+            let end = start.saturating_add(l);
+            let core = finish(format!(
+                "__sh_value[{start}.min(__sh_value.len())..{end}.min(__sh_value.len())]"
+            ));
+            return Some(format!("{{ let __sh_value = {arr}; {core} }}"));
+        }
+        None
+    }
+
     fn slice_index_expr(&mut self, x: &IrExpr) -> String {
         if let Some(s) = str_arg(&[x.clone()], 0) {
             let k = s.trim();
@@ -25182,6 +25230,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 if name == "@" || name == "*" {
                     // `${@:off:len}` — the positional params (1-based off)
                     self.probe_wild();
+                    if let Some(e) = Self::arr_slice_literal("__SH_ARGV.lock().unwrap().clone()", &off, &len, true, true) {
+                        return e;
+                    }
                     if self.w3_arrslice {
                         self.add_helper("arrslice");
                         return format!("__sh_arrslice(__SH_ARGV.lock().unwrap().clone(), ({off} - 1), {len}).join(\" \")");
@@ -25198,6 +25249,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     && (self.is_array(&name.to_string()) || self.is_assoc(&name.to_string()))
                 {
                     let arr = self.read_arr(&name.to_string());
+                    if let Some(e) = Self::arr_slice_literal(&arr, &off, &len, false, true) {
+                        return e;
+                    }
                     if self.w3_arrslice {
                         self.add_helper("arrslice");
                         return format!("__sh_arrslice({arr}, {off}, {len}).join(\" \")");
