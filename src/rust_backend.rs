@@ -18222,6 +18222,15 @@ impl Render {
                     }
                     Some((sep, n))
                 };
+                // Whole-line, case-sensitive identity: the key closure
+                // is `__sh_line.clone()`, and every use either takes
+                // `.cmp(&__sort_key(other))` (non-numeric can spell
+                // `a.cmp(b)` on the `String`s directly) or
+                // `.trim().parse::<f64>()` (numeric can spell it on
+                // `__sh_left`/`__sh_right`/`__sh_last`/`&__sh_state`
+                // directly). Dropping the closure saves it whole.
+                // W3 slice 14.
+                let identity = field.is_none() && !x.ignore_case;
                 let key = match field {
                     None => {
                         if x.ignore_case {
@@ -18244,27 +18253,42 @@ impl Render {
                     }
                 };
                 let (ka, kb) = if x.reverse { ("__sh_right", "__sh_left") } else { ("__sh_left", "__sh_right") };
+                let key_of = |v: &str| if identity { v.to_string() } else { format!("__sort_key({v})") };
                 let cmp = if x.numeric {
                     format!(
-                        "{{ let (__sh_state, __sh_put) = (__sort_key({ka}).trim().parse::<f64>().unwrap_or(0.0), \
-__sort_key({kb}).trim().parse::<f64>().unwrap_or(0.0)); \
-__sh_state.partial_cmp(&__sh_put).unwrap_or(std::cmp::Ordering::Equal) }}"
+                        "{{ let (__sh_state, __sh_put) = ({}.trim().parse::<f64>().unwrap_or(0.0), \
+{}.trim().parse::<f64>().unwrap_or(0.0)); \
+__sh_state.partial_cmp(&__sh_put).unwrap_or(std::cmp::Ordering::Equal) }}",
+                        key_of(ka), key_of(kb)
                     )
+                } else if identity {
+                    format!("{ka}.cmp({kb})")
                 } else {
                     format!("__sort_key({ka}).cmp(&__sort_key({kb}))")
                 };
                 let uniq = if x.unique {
-                    if x.numeric {
+                    if identity {
+                        let (last_e, state_e) = if x.numeric {
+                            ("__sh_last.trim().parse::<f64>().unwrap_or(0.0)", "__sh_state.trim().parse::<f64>().unwrap_or(0.0)")
+                        } else {
+                            ("__sh_last", "&__sh_state")
+                        };
+                        format!(
+                            "let mut __sh_uniq: Vec<String> = Vec::new(); \
+for __sh_state in __sh_lines.drain(..) {{ if __sh_uniq.last().map(|__sh_last| {last_e} != {state_e}).unwrap_or(true) {{ __sh_uniq.push(__sh_state); }} }} \
+__sh_lines = __sh_uniq;"
+                        )
+                    } else if x.numeric {
                         "let mut __sh_uniq: Vec<String> = Vec::new(); \
 for __sh_state in __sh_lines.drain(..) { if __sh_uniq.last().map(|__sh_last| __sort_key(__sh_last).trim().parse::<f64>().unwrap_or(0.0) != __sort_key(&__sh_state).trim().parse::<f64>().unwrap_or(0.0)).unwrap_or(true) { __sh_uniq.push(__sh_state); } } \
-__sh_lines = __sh_uniq;"
+__sh_lines = __sh_uniq;".to_string()
                     } else {
                         "let mut __sh_uniq: Vec<String> = Vec::new(); \
 for __sh_state in __sh_lines.drain(..) { if __sh_uniq.last().map(|__sh_last| __sort_key(__sh_last) != __sort_key(&__sh_state)).unwrap_or(true) { __sh_uniq.push(__sh_state); } } \
-__sh_lines = __sh_uniq;"
+__sh_lines = __sh_uniq;".to_string()
                     }
                 } else {
-                    ""
+                    String::new()
                 };
                     // The bare head also serves a one-site sort whose
                     // inline head would otherwise ride the >=2 verdict:
@@ -18273,12 +18297,12 @@ __sh_lines = __sh_uniq;"
                     // direct call nets ~31 B after the 206 B body
                     // (W3 slice 11 - 082, 103). Short texts keep the
                     // verdict form.
+                let key_decl = if identity { String::new() } else { format!("let __sort_key = |__sh_line: &String| -> String {{ {key} }}; ") };
                 if self.w3_lines_of || t.len() > 15 {
                     self.add_helper("lines_of");
                     Some(format!(
                         "{{ let mut __sh_lines: Vec<String> = __sh_lines_of(&({t})); \
-let __sort_key = |__sh_line: &String| -> String {{ {key} }}; \
-__sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\") }}"
+{key_decl}__sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\") }}"
 
                     ))
                 } else {
@@ -18287,8 +18311,7 @@ __sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\
 let mut __sh_lines: Vec<String> = if __sh_text.is_empty() {{ Vec::new() }} else {{ \
 let mut __sh_collected: Vec<String> = __sh_text.split('\\n').map(|__sh_line| __sh_line.to_string()).collect(); \
 if __sh_text.ends_with('\\n') {{ __sh_collected.pop(); }} __sh_collected }}; \
-let __sort_key = |__sh_line: &String| -> String {{ {key} }}; \
-__sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\") }}"
+{key_decl}__sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\") }}"
                     ))
                 }
             }
@@ -18299,6 +18322,19 @@ __sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\
                     None => self.expr_str(&x.text),
                 };
                 let skip = x.skip.max(0) as usize;
+                // `skip == 0` makes the key the line itself: comparing
+                // lines directly drops the identity closure whole.
+                // W3 slice 14.
+                let key_eq = if skip == 0 {
+                    "__sh_lines[__sh_end] == __sh_lines[__sh_begin]".to_string()
+                } else {
+                    "__sh_key(&__sh_lines[__sh_end]) == __sh_key(&__sh_lines[__sh_begin])".to_string()
+                };
+                let uniq_key_decl = if skip == 0 {
+                    String::new()
+                } else {
+                    format!("let __sh_key = |__sh_line: &String| -> String {{ __sh_line.chars().skip({skip}).collect::<String>() }}; ")
+                };
                 let projected = if x.count {
                     // GNU `uniq -c` pads the run length to width 7.
                     "format!(\"{:>7} {}\", __sh_end - __sh_begin, __sh_lines[__sh_begin])".to_string()
@@ -18309,10 +18345,9 @@ __sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\
                     self.add_helper("lines_of");
                     Some(format!(
                         "{{ let mut __sh_lines: Vec<String> = __sh_lines_of(&({t})); \
-let __sh_key = |__sh_line: &String| -> String {{ __sh_line.chars().skip({skip}).collect::<String>() }}; \
-let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
+{uniq_key_decl}let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
 while __sh_begin < __sh_lines.len() {{ let mut __sh_end = __sh_begin + 1; \
-while __sh_end < __sh_lines.len() && __sh_key(&__sh_lines[__sh_end]) == __sh_key(&__sh_lines[__sh_begin]) {{ __sh_end += 1; }} \
+while __sh_end < __sh_lines.len() && {key_eq} {{ __sh_end += 1; }} \
 __sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\") }}"
 
                     ))
@@ -18322,10 +18357,9 @@ __sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\
 let mut __sh_lines: Vec<String> = if __sh_text.is_empty() {{ Vec::new() }} else {{ \
 let mut __sh_collected: Vec<String> = __sh_text.split('\\n').map(|__sh_line| __sh_line.to_string()).collect(); \
 if __sh_text.ends_with('\\n') {{ __sh_collected.pop(); }} __sh_collected }}; \
-let __sh_key = |__sh_line: &String| -> String {{ __sh_line.chars().skip({skip}).collect::<String>() }}; \
-let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
+{uniq_key_decl}let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
 while __sh_begin < __sh_lines.len() {{ let mut __sh_end = __sh_begin + 1; \
-while __sh_end < __sh_lines.len() && __sh_key(&__sh_lines[__sh_end]) == __sh_key(&__sh_lines[__sh_begin]) {{ __sh_end += 1; }} \
+while __sh_end < __sh_lines.len() && {key_eq} {{ __sh_end += 1; }} \
 __sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\") }}"
                     ))
                 }
