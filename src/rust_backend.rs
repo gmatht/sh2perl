@@ -18254,7 +18254,14 @@ __sh_lines = __sh_uniq;"
                 } else {
                     ""
                 };
-                if self.w3_lines_of {
+                    // The bare head also serves a one-site sort whose
+                    // inline head would otherwise ride the >=2 verdict:
+                    // the inline form binds __sh_text, so a text
+                    // expression longer than ~15 B pays twice and the
+                    // direct call nets ~31 B after the 206 B body
+                    // (W3 slice 11 - 082, 103). Short texts keep the
+                    // verdict form.
+                if self.w3_lines_of || t.len() > 15 {
                     self.add_helper("lines_of");
                     Some(format!(
                         "{{ let mut __sh_lines: Vec<String> = __sh_lines_of(&({t})); \
@@ -18286,7 +18293,7 @@ __sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\
                 } else {
                     "__sh_lines[__sh_begin].clone()".to_string()
                 };
-                if self.w3_lines_of {
+                if self.w3_lines_of || t.len() > 15 {
                     self.add_helper("lines_of");
                     Some(format!(
                         "{{ let mut __sh_lines: Vec<String> = __sh_lines_of(&({t})); \
