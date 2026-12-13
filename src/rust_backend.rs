@@ -2348,6 +2348,7 @@ fn fold_steps(text: String, steps: &[&str]) -> String {
             "fold_stdout_only_sink" => fold_stdout_only_sink(text),
             "fold_tail_register" => fold_tail_register(text),
             "drop_dead_rc_stores" => drop_dead_rc_stores(text),
+            "fold_arith_str_dead_rc" => fold_arith_str_dead_rc(text),
             "fold_native_rc_fuse" => fold_native_rc_fuse(text),
             "strip_dead_outfile_cell" => strip_dead_outfile_cell(text),
             other => panic!("unknown fold step: {other}"),
@@ -2374,6 +2375,7 @@ const FOLD_FINAL_STEPS: &[&str] = &[
     "strip_dead_child_stdout",
     "drop_empty_trap_call",
     "drop_dead_rc_stores",
+    "fold_arith_str_dead_rc",
     "fold_native_rc_fuse",
     "fold_tail_register",
     "prune_unused_helpers",
@@ -11607,6 +11609,71 @@ fn fold_native_rc_fuse(text: String) -> String {
     joined
 }
 
+/// W3 slice 16: a render that never loads the status register
+/// (`__SH_RC.load` nowhere) cannot observe the store half of the
+/// arithmetic fail-guard wrapper, so the wrapper in those renders
+/// is the no-register form's to convert: the statement wrapper
+/// (`let __sh_value…; let __sh_failed…; let _ = if __sh_failed…; if __sh_failed…`)
+/// and the expression wrapper (`{ let __sh_value…; if __SH_ARITH_ERR.swap… }`)
+/// both become a call to `__sh_arith_str_norc`, which keeps the
+/// swap+branch and drops the dead store. The helper body is inserted
+/// before `fn main` when it is not already present; a render that
+/// cannot pay for the body (a single expression-site wrapper: 93 B
+/// saved against a 131 B body) keeps its inline form untouched.
+fn fold_arith_str_dead_rc(text: String) -> String {
+    if text.contains("__SH_RC.load(") || !text.contains("__sh_failed") && !text.contains("__SH_ARITH_ERR.swap(false, Ordering::Relaxed) { String::new() } else { __sh_value }") {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    let mut stmt_sites = 0usize;
+    let mut expr_sites = 0usize;
+    // statement wrapper pieces, exactly as emitted (the store is the
+    // `let _ = …;` the register strip leaves behind)
+    while let Some(i) = rest.find("{ let __sh_value = (") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        // classify by what follows the value expression: the
+        // statement form names `__sh_failed` right after the value
+        // binding; the expression form swaps inline.
+        if tail.starts_with("{ let __sh_value = (") && tail.contains(").to_string(); let __sh_failed = __SH_ARITH_ERR.swap(false, Ordering::Relaxed); let _ = if __sh_failed { 1 } else { 0 }; if __sh_failed { String::new() } else { __sh_value } }") {
+            let close = ").to_string(); let __sh_failed = __SH_ARITH_ERR.swap(false, Ordering::Relaxed); let _ = if __sh_failed { 1 } else { 0 }; if __sh_failed { String::new() } else { __sh_value } }";
+            let vend = tail.find(close).expect("checked above");
+            let expr = &tail["{ let __sh_value = (".len()..vend];
+            out.push_str(&format!("__sh_arith_str_norc(({expr}).to_string())"));
+            rest = &tail[vend + close.len()..];
+            stmt_sites += 1;
+        } else if tail.contains(").to_string(); if __SH_ARITH_ERR.swap(false, Ordering::Relaxed) { String::new() } else { __sh_value } }") {
+            let close = ").to_string(); if __SH_ARITH_ERR.swap(false, Ordering::Relaxed) { String::new() } else { __sh_value } }";
+            let vend = tail.find(close).expect("checked above");
+            let expr = &tail["{ let __sh_value = (".len()..vend];
+            out.push_str(&format!("__sh_arith_str_norc(({expr}).to_string())"));
+            rest = &tail[vend + close.len()..];
+            expr_sites += 1;
+        } else {
+            out.push('{');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    // pay test: a statement site saves 187 B, an expression site
+    // 93 B; the body costs 131 B. Converted text is kept only when
+    // it pays; otherwise the original stands byte for byte.
+    let pays = stmt_sites * 187 + expr_sites * 93 > 131;
+    if !pays || (stmt_sites == 0 && expr_sites == 0) {
+        return text;
+    }
+    let mut out = out;
+    if !out.contains("fn __sh_arith_str_norc") {
+        let body = helper_source("arith_str_norc");
+        match out.find("\nfn main(") {
+            Some(at) => out.insert_str(at + 1, &format!("{body}\n\n")),
+            None => return text,
+        }
+    }
+    out
+}
+
 fn drop_dead_rc_stores(text: String) -> String {
     use crate::shir_passes::status_register::{plan_stores, LineAction, Spelling};
     let text = strip_dead_pipestatus(text);
@@ -15450,7 +15517,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     let text = fold_mktemp_arms(text);
     let text = prune_unused_helpers(text);
     let text = prune_unused_imports(text);
-    let text = fold_steps(text, &["drop_dead_rc_stores"]);
+    let text = fold_steps(text, &["drop_dead_rc_stores", "fold_arith_str_dead_rc"]);
     // …which can orphan a static it was the only mention of: the first
     // prune saw a `__SH_RC.store(…)` line, `drop_dead_rc_stores` then
     // removed it, leaving a `static __SH_RC` (and its `Ordering` import)
@@ -29338,7 +29405,7 @@ struct IrRedirectInfo {
 
 const HELPER_ORDER: &[&str] = &[
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "echo_line", "printf_b",  "atoi", "atou", "atof", "print_words", "print_words_noesc", "printf", "outbytes",
-    "exec_child", "pipe_argv", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "readline", "read_fields", "split_ifs", "split_words", "arith_str", "readline_w", "read_fields_w",
+    "exec_child", "pipe_argv", "cap_bytes", "capture_rc", "capture_rc_argv", "spawn", "spawn_argv", "readline", "read_fields", "split_ifs",  "split_words", "arith_str", "arith_str_norc", "readline_w", "read_fields_w",
     "match_simple", "match_simple_ch", "match_class", "match_class_ch", "match_esc", "match_esc_ch",
     "fnmatch", "fnmatch_ch", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
     "dirname", "env", "arg", "argv", "glob", "brace", "sleep", "rand", "uid", "euid", "gid", "hostname", "grepmatches", "regex", "regex_posix",
@@ -31151,6 +31218,9 @@ fn helper_source(h: &str) -> &'static str {
     s.split(|c: char| c == ' ' || c == '\t' || c == '\n').filter(|w| !w.is_empty()).map(str::to_string).collect()
 }"#,
         // No "cd" entry: `cd` renders direct (see `cd_expr`), never as a helper.
+        "arith_str_norc" => r#"fn __sh_arith_str_norc(v: String) -> String {
+    if __SH_ARITH_ERR.swap(false, Ordering::Relaxed) { String::new() } else { v }
+}"#,
         "arith_str" => r#"fn __sh_arith_str(v: String) -> String {
     let f = __SH_ARITH_ERR.swap(false, Ordering::Relaxed);
     __SH_RC.store(if f { 1 } else { 0 }, Ordering::Relaxed);
@@ -38361,7 +38431,7 @@ mod tests {
             "prune_unused_helpers", "strip_dead_outfile_cell", "strip_dead_child_stdin", "strip_dead_child_stdout",
             "drop_empty_trap_call", "fold_capture_status", "delegate_capture_plumbing",
             "fold_capture_only_sink", "fold_stdout_only_sink", "fold_tail_register",
-            "drop_dead_rc_stores", "fold_native_rc_fuse",
+            "drop_dead_rc_stores", "fold_arith_str_dead_rc", "fold_native_rc_fuse",
         ];
         for list in [FOLD_STEPS, FOLD_FINAL_STEPS, FOLD_PIPELINE_EARLY_STEPS, FOLD_POST_SPELLING_STEPS] {
             for step in list {
@@ -38373,8 +38443,9 @@ mod tests {
         // then drops the capture middle and adds the register folds.
         assert_eq!(&FOLD_FINAL_STEPS[..4], &FOLD_STEPS[..4]);
         assert_eq!(FOLD_FINAL_STEPS[5], "drop_dead_rc_stores");
-        assert_eq!(FOLD_FINAL_STEPS[6], "fold_native_rc_fuse");
-        assert_eq!(FOLD_FINAL_STEPS[7], "fold_tail_register");
+        assert_eq!(FOLD_FINAL_STEPS[6], "fold_arith_str_dead_rc");
+        assert_eq!(FOLD_FINAL_STEPS[7], "fold_native_rc_fuse");
+        assert_eq!(FOLD_FINAL_STEPS[8], "fold_tail_register");
     }
 
     fn render(src: &str) -> String {
