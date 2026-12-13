@@ -10296,7 +10296,48 @@ fn fold_body_only_cells_into_main(text: String) -> String {
     let folded = (|| -> Option<String> {
         let lines: Vec<&str> = text.lines().collect();
         let main_at = lines.iter().position(|l| *l == MAIN)?;
-        if lines[main_at + 1..].iter().any(|l| l.starts_with("fn ")) {
+        // User functions render AFTER `main` (`fn_out` in `shir_to_rust`).
+        // They used to veto the whole fold; they need not: a cell folds
+        // iff neither the helpers above `main` nor these functions name
+        // it, which is the same per-cell silence the helpers already
+        // owe. `main`'s body ends at its column-0 `}` (every inner
+        // close is indented).
+        // main's close is its LAST column-0 `}` before the first `fn `
+        // item that follows it, not the first: a body line can sit at
+        // column 0 (an unindented spliced block close), which the old
+        // no-`fn`-after-`main` gate never had to distinguish. With no
+        // such `fn`, the body is everything after `main` (the old
+        // shape) and its close is the last column-0 `}` in the file.
+        // A `#[…]` line does NOT end the scan: an attribute can sit
+        // inside the body at column 0, and stopping there truncated
+        // the body, kept every cell threaded, and grew the render
+        // (`009_arrays`, `049_local`).
+        let main_close = {
+            let fn_at = (main_at + 1..lines.len()).find(|&i| lines[i].starts_with("fn "));
+            let end = fn_at.unwrap_or(lines.len());
+            let mut close = None;
+            for i in main_at + 1..end {
+                if lines[i] == "}" {
+                    close = Some(i);
+                }
+            }
+            close?
+        };
+        let main_body: Vec<&str> = lines[main_at + 1..main_close].to_vec();
+        let fn_after: Vec<&str> = lines[main_close + 1..].to_vec();
+        // The split is exact only when everything after `main` is a
+        // `fn` item: column-0 lines there may only be `fn …` headers,
+        // the `}` closing one, or blanks (indented lines are bodies).
+        // Any other column-0 line (a `const`, a stray block) bails.
+        // `#[…]` attribute lines precede a `fn` header, so they pass.
+        if fn_after.iter().any(|l| {
+            !l.trim().is_empty()
+                && !l.starts_with(' ')
+                && !l.starts_with('\t')
+                && !l.starts_with("fn ")
+                && !l.starts_with("#[")
+                && *l != "}"
+        }) {
             return None;
         }
         // helper bodies above `main`: collected verbatim (a one-line body
@@ -10410,12 +10451,13 @@ fn fold_body_only_cells_into_main(text: String) -> String {
         // `.with(` remains. A cell that stays is re-emitted as its whole
         // original root form — never as a bare `static` (a `Cell`/
         // `RefCell` static is not `Sync` and will not compile).
-        let raw_body: Vec<&str> = lines[main_at + 1..].to_vec();
+        let raw_body: Vec<&str> = main_body.clone();
         let foldable: Vec<bool> = cells
             .iter()
             .map(|(name, _, _, threaded)| {
                 let used = raw_body.iter().any(|l| mentions_word(l, name));
-                let helper_named = helper_lines.iter().any(|l| mentions_word(l, name));
+                let helper_named = helper_lines.iter().any(|l| mentions_word(l, name))
+                    || fn_after.iter().any(|l| mentions_word(l, name));
                 if !used || helper_named {
                     return false;
                 }
@@ -10437,10 +10479,16 @@ fn fold_body_only_cells_into_main(text: String) -> String {
                 // `Cell` read in either line copies and folds safely —
                 // the blanket tail rule cost the `043_home` cohort
                 // their fold (+18 B each, `varAccess` 625 -> 630).
+                // The pair is the tail expression and the line before
+                // it IN THE WHOLE SLICE the old code scanned, whose
+                // last line was main's closing `}`: so the pair here
+                // is (last body line, `}`), i.e. indices n-1 and the
+                // close. Reading raw_body[n-2] instead bars the fold
+                // one line too early (`049_local` grew).
                 let tail_shadow = {
                     let n = raw_body.len();
-                    n >= 2
-                        && [raw_body[n - 2], raw_body[n - 1]]
+                    n >= 1
+                        && [raw_body[n - 1], lines[main_close]]
                             .iter()
                             .any(|l| mentions_word(l, name) && l.contains(".borrow"))
                 };
@@ -10448,10 +10496,19 @@ fn fold_body_only_cells_into_main(text: String) -> String {
                     return false;
                 }
                 if *threaded {
-                    // every `.with(` must be the expandable `(|v|` form
-                    !raw_body
+                    // every `.with(` must be the expandable `(|v|` form,
+                    // and expansion must succeed LINE-LOCALLY: a
+                    // multi-line closure body cannot be expanded by the
+                    // per-line pass below, so this cell alone stays
+                    // threaded (it used to bail the whole render).
+                    !raw_body.iter().any(|l| {
+                        let pat = format!("{name}.with(");
+                        let _ = &pat;
+                        l.contains(&pat) && !l.contains(&format!("{name}.with(|"))
+                    }) && raw_body
                         .iter()
-                        .any(|l| l.contains(&format!("{name}.with(")) && !l.contains(&format!("{name}.with(|")))
+                        .filter(|l| l.contains(&format!("{name}.with(|")))
+                        .all(|l| expand_cell_with(l, name).is_some())
                 } else {
                     !raw_body.iter().any(|l| l.contains(&format!("{name}.with(")))
                 }
@@ -10465,8 +10522,8 @@ fn fold_body_only_cells_into_main(text: String) -> String {
         // expand `.with(|v| …)` for FOLDED threaded cells only; a call
         // this pass cannot read bails the render rather than leave it
         // half rewritten
-        let mut body: Vec<String> = Vec::with_capacity(lines.len() - main_at - 1);
-        for l in &lines[main_at + 1..] {
+        let mut body: Vec<String> = Vec::with_capacity(main_close - main_at - 1);
+        for l in &main_body {
             let mut s = l.to_string();
             for ((name, _, _, threaded), fold) in cells.iter().zip(foldable.iter()) {
                 if *fold && *threaded && s.contains(&format!("{name}.with(|")) {
@@ -10601,6 +10658,15 @@ fn fold_body_only_cells_into_main(text: String) -> String {
         // parsed triples (byte-identical to the rendered form for the
         // shapes `parse_cell_static` modelled)
         for l in &body {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str("}\n");
+        // user functions that rendered after `main` go back after it,
+        // verbatim: none of them names a folded cell (that is the
+        // `helper_named` scan above), and a cell that stays threaded
+        // keeps its root spelling for them to name.
+        for l in &fn_after {
             out.push_str(l);
             out.push('\n');
         }
