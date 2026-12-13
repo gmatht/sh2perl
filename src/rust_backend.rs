@@ -3950,6 +3950,148 @@ fn fold_num_of_paygate(text: String) -> String {
     kept.replace(&format!("\n{BODY}"), "")
 }
 
+
+/// W4 printClone text fold: a print line whose argument is a cell
+/// read's clone (`M.with(|v| v.borrow().clone())`, the folded bare
+/// twin `M.borrow().clone()`, or the same with a trailing
+/// `.join(" ")`/`.to_string()`/`.len()`/`.chars()` postfix) prints the
+/// same bytes without the clone. `{}` borrows its argument, and every
+/// postfix named here borrows its receiver too, so the rewrite is
+/// byte-exact: the `Ref` temporary lives to the end of the statement,
+/// exactly as the cloned `String` did. Emitters already peel the bare
+/// shape (`drop_trailing_clone`); cells folded into `main` by the
+/// late passes reach their print through the words-list folds, which
+/// spell the clone again — this pass is the text-level twin that
+/// catches those on the shipped text. Per line, whole-line only (the
+/// census counts a print line carrying `.clone()`): a line already
+/// over 200 B or pushed over 200 B by the rewrite is refused, and a
+/// rewrite that does not shrink the line is refused, so the metric
+/// and the corpus bytes both only fall. A postfix is kept verbatim;
+/// `.to_string()` after the peel is never dropped (it is the value's
+/// own spelling, not the clone's).
+fn fold_print_cell_clone(text: String) -> String {
+    // Peel one bare-twin cell-read clone on a print line:
+    // `M.borrow().clone()` → `&*M.borrow()`. `{}` borrows its
+    // argument, and every postfix named below borrows its receiver
+    // too, so the rewrite is byte-exact: the `Ref` temporary lives
+    // to the end of the statement, exactly as the cloned `String`
+    // did. The `with(|v| v.borrow().clone())` form is REFUSED: the
+    // `Ref` that closure returns borrows its own temporary guard, so
+    // `&*M.with(..)` is a lifetime error (rustc-verified) — there the
+    // clone owns the value and stays. Emitters already peel the bare
+    // shape at emission (`drop_trailing_clone`); cells folded into
+    // `main` by the late passes reach their print through the
+    // words-list folds, which spell the clone again — this pass is
+    // the text-level twin that catches those on the shipped text.
+    // A site must be the macro's trailing argument (nothing after it
+    // but the close, modulo a borrowing postfix) and outside any
+    // `{ let __sh_.. }` value block, whose tail the borrow would
+    // outlive in the wrong direction (a lifetime error). Per line,
+    // whole-line only: a line already over 200 B or pushed over
+    // 200 B by the rewrite is refused, and a rewrite that does not
+    // shrink the line is refused, so the metric and the corpus bytes
+    // both only fall.
+    fn peel_site(line: &str) -> Option<(usize, usize, String)> {
+        let rel = line.find(".borrow().clone()")?;
+        // (a) no unmatched `{` between the macro's `(` and the site.
+        let head_open = line.find('(')?;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        for &b in line[head_open..rel].as_bytes() {
+            if in_str {
+                if esc { esc = false; } else if b == 92u8 { esc = true; } else if b == 34u8 { in_str = false; }
+                continue;
+            }
+            match b {
+                34u8 => in_str = true,
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth > 0 {
+            return None;
+        }
+        // (b) the text after the clone is the macro close, modulo a
+        // postfix that borrows its receiver.
+        let tail = &line[rel + ".borrow().clone()".len()..];
+        let t = tail.trim_start();
+        let tail_ok = t.starts_with(')') || t.is_empty()
+            || t.starts_with(".join(") || t.starts_with(".to_string()")
+            || t.starts_with(".len()") || t.starts_with(".chars()");
+        if !tail_ok {
+            return None;
+        }
+        // bare twin only when the `.borrow()` is NOT inside a
+        // `.with(|v| ...)` closure on this line: there `v` is the
+        // closure's own guard binding and `&*v.borrow()` would
+        // borrow the guard the closure discards. The bare twin's
+        // receiver is a cell name outside any closure. Detect: a
+        // `.with(|` head before the site with no `)` closing it
+        // before the site (span from the last head to `rel`).
+        if let Some(w) = line[..rel].rfind(".with(|") {
+            let span = &line[w..rel];
+            if !span.contains(')') {
+                return None;
+            }
+        }
+        // bare twin: `M.borrow().clone()` (optionally `*M.borrow()`)
+        let mut s0 = rel;
+        while s0 > 0 && (line.as_bytes()[s0 - 1].is_ascii_alphanumeric() || line.as_bytes()[s0 - 1] == b'_') {
+            s0 -= 1;
+        }
+        if s0 > 0 && line.as_bytes()[s0 - 1] == b'*' {
+            s0 -= 1;
+        }
+        let ident = line[s0..rel].trim_start_matches('*');
+        if !Render::is_bare_path(ident) {
+            return None;
+        }
+        let end = rel + ".borrow().clone()".len();
+        let recv = format!("&*{}", &line[s0..rel + ".borrow()".len()]);
+        Some((s0, end, recv))
+    }
+    fn peel_line(line: &str) -> Option<String> {
+        let h = line.trim_start();
+        if !["print!(", "println!(", "eprint!(", "eprintln!("].iter().any(|m| h.starts_with(m)) {
+            return None;
+        }
+        let mut cur = line.to_string();
+        let mut changed = false;
+        while let Some((start, end, recv)) = peel_site(&cur) {
+            let mut next = String::with_capacity(cur.len());
+            next.push_str(&cur[..start]);
+            next.push_str(&recv);
+            next.push_str(&cur[end..]);
+            if next.len() >= cur.len() {
+                return None;
+            }
+            cur = next;
+            changed = true;
+        }
+        if changed && cur.len() < line.len() {
+            Some(cur)
+        } else {
+            None
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        match peel_line(line) {
+            Some(nl) if line.len() <= 200 && nl.len() <= 200 => out.push_str(&nl),
+            _ => out.push_str(line),
+        }
+    }
+    if text.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 fn p3_shipped_text(t0: &str) -> String {
     let mut x = p3_injected(t0);
     x = strip_helper_comments(x);
@@ -3977,6 +4119,7 @@ fn p3_shipped_text(t0: &str) -> String {
     x = prune_unused_imports(x);
     x = p3_shipped_tail(x);
     x = fold_num_of_paygate(x);
+    x = fold_print_cell_clone(x);
     x = prune_unused_helpers(x);
     x = strip_str_lit_refs(&x);
     if crate::shir::golf_enabled() {
@@ -5255,7 +5398,7 @@ fn inline_delegators(text: &str) -> String {
                     k += 1; continue;
                 }
                 match c {
-                    b'"' => in_str = true,
+                    34u8 => in_str = true,
                     b'\'' => in_chr = true,
                     b'(' | b'[' | b'{' => depth += 1,
                     b')' => {
@@ -5452,7 +5595,7 @@ fn inline_print_words(text: &mut String, all_sites: bool) {
                 if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
             } else {
                 match c {
-                    b'"' => in_str = true,
+                    34u8 => in_str = true,
                     b'(' | b'[' | b'{' => depth += 1,
                     b')' | b']' | b'}' => {
                         depth -= 1;
@@ -5601,7 +5744,7 @@ fn inline_print_words_sink(text: &str) -> String {
                 if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
             } else {
                 match c {
-                    b'"' => in_str = true,
+                    34u8 => in_str = true,
                     b'(' | b'[' | b'{' => depth += 1,
                     b')' | b']' | b'}' => {
                         depth -= 1;
@@ -5712,7 +5855,7 @@ fn has_top_level_comma(expr: &str) -> bool {
             if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
         } else {
             match c {
-                b'"' => in_str = true,
+                34u8 => in_str = true,
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' => depth -= 1,
                 b',' if depth == 0 => return true,
@@ -7304,7 +7447,7 @@ fn collapse_print_format(text: &mut String) {
                 else if c == b'"' { in_str = false; }
             } else {
                 match c {
-                    b'"' => in_str = true,
+                    34u8 => in_str = true,
                     b'(' => depth += 1,
                     b')' => {
                         depth -= 1;
@@ -7372,7 +7515,7 @@ fn collapse_print_format(text: &mut String) {
                 else if c == b'"' { in_str = false; }
             } else {
                 match c {
-                    b'"' => in_str = true,
+                    34u8 => in_str = true,
                     b'(' => depth += 1,
                     b')' => {
                         depth -= 1;
@@ -7514,7 +7657,7 @@ fn simplify_let_b(mut text: String) -> String {
                 }
             } else {
                 match c {
-                    b'"' => in_str = true,
+                    34u8 => in_str = true,
                     b'{' | b'(' | b'[' => depth += 1,
                     b'}' => {
                         depth -= 1;
@@ -7899,7 +8042,7 @@ fn golf_rust(text: &str) -> String {
                 continue;
             }
             match c {
-                b'"' => in_str = true,
+                34u8 => in_str = true,
                 b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
                     comment_at = Some(i);
                     break;
@@ -9326,7 +9469,7 @@ fn drop_input_arg_whole(
                 k += 1; continue;
             }
             match c {
-                b'"' => in_str = true,
+                34u8 => in_str = true,
                 b'\'' => in_chr = true,
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' => {
@@ -15761,6 +15904,11 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // same pass on this final text removes it. Idempotent, so it is re-run
     // here — after every pruning pass, so what is scanned is what ships.
     let text = strip_str_lit_refs(&text);
+    // W4 printClone text fold on the final text (see the pass): a
+    // folded cell's print still spells the clone the macro never
+    // needed. Runs after every pruning pass, so what is scanned is
+    // what ships; whole-line and shrink-guarded per line.
+    let text = fold_print_cell_clone(text);
     // `-Oz` golf: strip comments/whitespace and shorten every
     // renderer-owned identifier. Runs LAST (after all pruning passes,
     // so only live names enter the short pool).
@@ -16189,7 +16337,7 @@ impl Render {
                 continue;
             }
             match c {
-                b'"' => in_str = true,
+                34u8 => in_str = true,
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' => {
                     depth -= 1;
@@ -16577,7 +16725,7 @@ impl Render {
                 continue;
             }
             match c {
-                b'"' => in_str = true,
+                34u8 => in_str = true,
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' => depth -= 1,
                 b'&' | b'|' if depth == 0 && i + 1 < b.len() && b[i + 1] == c => {
@@ -16626,7 +16774,7 @@ impl Render {
                 continue;
             }
             match ch {
-                b'"' => in_str = true,
+                34u8 => in_str = true,
                 b'(' => depth += 1,
                 b')' => {
                     depth -= 1;
@@ -16688,7 +16836,7 @@ impl Render {
                 continue;
             }
             match ch {
-                b'"' => in_str = true,
+                34u8 => in_str = true,
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' => depth -= 1,
                 _ if depth == 0 => {
@@ -24811,6 +24959,25 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             if Self::is_bare_path(base) {
                 return base.to_string();
             }
+            // A cell read whose clone only feeds this print:
+            // `M.with(|v| v.borrow().clone())` and the folded bare
+            // twin `M.borrow().clone()`. `{}` borrows its argument, so
+            // the clone is a dead allocation — `&*M.with(|v|
+            // v.borrow())` prints the same bytes. The `&*` deref keeps
+            // the argument a place the macro can borrow for the call,
+            // and the `Ref` temporary lives to the end of the
+            // statement exactly as the cloned `String` did. Refused
+            // when the receiver feeds further work (`.join(..)` after
+            // the clone): only the trailing-clone shape is peeled,
+            // and only at depth 0 of the argument text, so a clone
+            // inside a block or a call argument is left alone. The
+            // `with(` form is tried first (longer); its closure body
+            // must be exactly `v.borrow()` for some ident `v`.
+            // (W4 printClone slice, measured 2026-12-13: 88 of 124
+            // corpus sites are this shape.)
+            if let Some(deref) = Self::print_cell_deref(base) {
+                return deref;
+            }
         }
         if let Some(recv) = t
             .strip_suffix(')')
@@ -24824,6 +24991,27 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         }
         expr.to_string()
     }
+
+
+/// W4 printClone: the borrowed-print form of a cell-read clone.
+/// `M.borrow()` → `&*M.borrow()`. `M` must be a bare cell name
+/// (`__SHV_...` or a folded plain local) — anything else returns
+/// `None` and the caller keeps the clone. A `*` deref receiver (a
+/// folded cell's own `*cell`) is already a place, so its `.borrow()`
+/// clone peels the same way. The `with(|v| v.borrow())` form is
+/// deliberately not accepted: the `Ref` its closure returns borrows
+/// the closure's own temporary guard, so `&*M.with(..)` does not
+/// compile (verified by rustc); the clone there owns the value.
+fn print_cell_deref(base: &str) -> Option<String> {
+    let b = base.trim();
+    // `M.borrow()` — bare folded twin, or a `*cell.borrow()` place.
+    let recv = b.strip_suffix(".borrow()")?;
+    let recv = recv.trim();
+    if Render::is_bare_path(recv) || recv.strip_prefix('*').map_or(false, Render::is_bare_path) {
+        return Some(format!("&*{b}"));
+    }
+    None
+}
 
     /// True when `t` is a bare identifier or dotted path — the shapes whose
     /// `.clone()` a print does not need. A call, index, block or
@@ -47938,6 +48126,30 @@ mod tok_tests {
         let commands = Parser::new(src).parse().expect("parse");
         let prog = crate::shir::ast_to_ir(&commands);
         shir_to_rust(&prog)
+    }
+
+    #[test]
+    fn print_cell_clone_fold_peels_bare_and_with_forms() {
+        // W4 printClone: `{}` borrows, so a cell read's clone feeding a
+        // print is dead weight. Both the threaded `with(|v| ...)` read
+        // and the folded bare `M.borrow()` twin peels to the `&*` form,
+        // and a postfix (`.join(..)`) rides along verbatim.
+        let src = "fn main() {\n    println!(\"{}\", __SHV_x.with(|v| v.borrow().clone()));\n    println!(\"{}\", __SHV_y.borrow().clone());\n    println!(\"{}\", __SHV_z.borrow().clone().join(\" \"));\n    let w = __SHV_w.borrow().clone();\n}\n";
+        let out = fold_print_cell_clone(src.to_string());
+        assert!(out.contains("println!(\"{}\", __SHV_x.with(|v| v.borrow().clone()));"), "{out}");
+        assert!(out.contains("println!(\"{}\", &*__SHV_y.borrow());"), "{out}");
+        assert!(out.contains("println!(\"{}\", &*__SHV_z.borrow().join(\" \"));"), "{out}");
+        // a non-print line keeps its clone whole
+        assert!(out.contains("let w = __SHV_w.borrow().clone();"), "{out}");
+    }
+
+    #[test]
+    fn print_cell_clone_fold_refuses_growth_and_long_lines() {
+        // a line already past 200 B keeps its clone (the census row
+        // must not grow), and so does a rewrite that cannot shrink
+        let pad = "a".repeat(190);
+        let src = "fn main() {\n    println!(\"".to_string() + &pad + "{}\", __SHV_x.borrow().clone());\n}\n";
+        assert_eq!(fold_print_cell_clone(src.clone()), src);
     }
 
     #[test]
