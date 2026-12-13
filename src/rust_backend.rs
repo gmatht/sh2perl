@@ -3133,6 +3133,34 @@ fn string_spawns_to_argv_gated(text: &str) -> String {
         }).sum()
     };
     if bash_calls(&p3_injected(&cand0)) > 0 { return text.to_string(); }
+    // Census vetoes on the shipped texts (the same texts the census
+    // measures): killing the spawn family can flip local cells to
+    // statics and re-spell their reads `__SHV_x.with(`, raising
+    // `varAccess` (measured +6 on `064_07_complex_array_operations`,
+    // whose every cell flipped) where the byte win is real — refuse
+    // any candidate that pays bytes for a `.with(` read. A gained
+    // `__SH_RC` mention refuses for the same reason (the register
+    // metrics are pinned shrink-only), as does a gained register
+    // static where the original shipped none.
+    let var_access = |t: &str| -> usize {
+        let body = match t.find("\nfn main") { Some(p) => &t[p..], None => t };
+        let mut n = 0usize; let mut from = 0usize;
+        while let Some(a) = body[from..].find("__SHV_") {
+            let at = from + a;
+            let rest = &body[at..];
+            let mut e = 5usize;
+            for ch in rest[5..].chars() { if ch.is_ascii_alphanumeric() || ch == '_' { e += ch.len_utf8(); } else { break; } }
+            if rest[e..].starts_with(".with(") { n += 1; }
+            from = at + 5;
+        }
+        n
+    };
+    let ship_orig = p3_shipped_text(text);
+    let ship_cand = p3_shipped_text(&cand0);
+    if var_access(&ship_cand) > var_access(&ship_orig) { return text.to_string(); }
+    let rc_static = |t: &str| t.lines().any(|l| l.contains("static __SH_RC"));
+    if ship_cand.matches("__SH_RC").count() > ship_orig.matches("__SH_RC").count()
+        || (rc_static(&ship_cand) && !rc_static(&ship_orig)) { return text.to_string(); }
     if p3_shipped_len(&cand0) < p3_shipped_len(text) && !p3_q_gain(text, &cand0) && !p3_bash_gain(text, &cand0) {
         cand0
     } else {
@@ -3172,13 +3200,15 @@ fn p3_spawn_literal_to_block(text: &str) -> Option<String> {
         let open = at + from_name.len() - 1;
         let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
         let inner = out[open + 1..close - 1].trim();
-        // A static `,None` tail (inherited stdin) drops with the call;
-        // any other tail feeds stdin and keeps the argv helper.
-        let inner = match p3_rsplit_top(inner) {
-            Some((head, tail)) if tail.trim() == "None" => head.trim().to_string(),
-            _ => inner.to_string(),
+        // A static `,None` tail (inherited stdin) drops with the call.
+        // A `Some(..)` tail feeds the child's stdin (the Class B
+        // input form below); anything else keeps its helper call.
+        let (inner, feed): (String, Option<String>) = match p3_rsplit_top(inner) {
+            Some((head, tail)) if tail.trim() == "None" => (head.trim().to_string(), None),
+            Some((head, tail)) if tail.trim().starts_with("Some(") && tail.trim().ends_with(')') => (head.trim().to_string(), Some(tail.trim().to_string())),
+            _ => (inner.to_string(), None),
         };
-        if p3_split_top(&inner).len() != 1 { from = at + from_name.len(); continue; }
+        if feed.is_none() && p3_split_top(&inner).len() != 1 { from = at + from_name.len(); continue; }
         let f = inner.strip_prefix('&').unwrap_or(&inner).trim();
         if !f.starts_with('"') { from = at + from_name.len(); continue; }
         let Some(end) = p3_scan_rust_str(f, 0) else { from = at + from_name.len(); continue; };
@@ -3201,7 +3231,33 @@ fn p3_spawn_literal_to_block(text: &str) -> Option<String> {
         // `argv` is `&["w", ..]`; bind it once when it pays, then split.
         let bind = if argv.len() > 16 { format!("let a={argv};") } else { String::new() };
         let (a0, rest) = if argv.len() > 16 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{argv}[0]"), format!("&{argv}[1..]")) };
-        let blk = format!("'s:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});let Ok(mut ch)=c.spawn()else{{break 's 1}};ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}");
+        let blk = match &feed {
+            None => format!("'s:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});let Ok(mut ch)=c.spawn()else{{break 's 1}};ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}"),
+            // Input-fed form: stdin is piped and fed, stdout stays
+            // inherited exactly as through the sink's no-capture arm
+            // (a site inside a live `$(..)` capture region keeps its
+            // helper: there the capture wrapper's `__SH_OUT` cell
+            // survives into the candidate, the family does not die,
+            // and the gate below refuses). A plain `&place` tail feeds
+            // directly; any other tail is hoisted into a named
+            // binding first, because a borrow through `Some(..)`
+            // gets no temporary lifetime extension (rustc E0716,
+            // measured on `064_07_complex_array_operations`).
+            Some(t) => {
+                let tt = t.trim();
+                let body = tt.strip_prefix("Some(").and_then(|x| if x.ends_with(')') { Some(x[..x.len() - 1].trim()) } else { None }).unwrap_or("");
+                let (hoist, data) = if body.starts_with('&') {
+                    (String::new(), body.to_string())
+                } else if let Some(owner) = body.strip_suffix(".as_bytes()") {
+                    (format!("let __sh_in={owner};"), "__sh_in.as_bytes()".to_string())
+                } else if let Some(owner) = body.strip_suffix(".as_slice()") {
+                    (format!("let __sh_in={owner};"), "__sh_in.as_slice()".to_string())
+                } else {
+                    (format!("let __sh_in={body};"), "__sh_in.as_slice()".to_string())
+                };
+                format!("'s:{{{hoist}{bind}let mut c=std::process::Command::new({a0});c.args({rest});c.stdin(std::process::Stdio::piped());let Ok(mut ch)=c.spawn()else{{break 's 1}};{{use std::io::Write as _;let _=ch.stdin.take().map(|mut si|si.write_all({data}));}}ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}")
+            }
+        };
         let blk = p3_multiline_block(&blk);
         out.replace_range(at..close, &blk);
         changed = true;
@@ -11775,7 +11831,8 @@ fn fold_lean_rc_fuse(text: &str) -> Option<String> {
         let _ = open_len;
         let vs = rest.trim_start();
         if !(vs.starts_with("'s:{let mut c=std::process::Command::new")
-            || vs.starts_with("'s:{let a="))
+            || vs.starts_with("'s:{let a=")
+            || vs.starts_with("'s:{let __sh_in="))
         {
             continue;
         }
@@ -41822,6 +41879,41 @@ fn main() {
             "fn helper(cmd: &str, input: Option<&[u8]>) -> i32 {\n    let mut c = std::process::Command::new(\"bash\");\n    __sh_exec_child(c, input)\n}\nfn __sh_cap_bytes(cmd: &str, input: Option<&[u8]>) -> Vec<u8> {",
         );
         assert_eq!(strip_dead_child_stdin(foreign.clone()), foreign);
+    }
+
+    /// Class B input-fed literal spawns convert to a direct block only
+    /// when the whole spawn family dies and no pinned metric rises
+    /// (slice 22): a herestring `grep -q` over literal input loses
+    /// `__sh_spawn`/`__sh_exec_child` (and runs byte-identically),
+    /// while a `cat` literal keeps its spawn (the sink-route refusal)
+    /// and a real-shell `bc` program keeps its `bash -c` spawn.
+    #[test]
+    fn literal_input_spawn_converts_only_when_the_family_dies() {
+        let here = render_rs("grep -q hello <<< \"hello world\"\necho exit:$?\n");
+        assert!(
+            here.contains("let __sh_in=format!") && here.contains("ch.stdin.take()"),
+            "the input-fed block did not land:\n{here}"
+        );
+        assert!(
+            !here.contains("fn __sh_spawn(") && !here.contains("Command::new(\"bash\")"),
+            "the bash family survived:\n{here}"
+        );
+        let (rs_out, rs_rc) = compile_and_run("input_spawn_block", &here);
+        let (sh_out, sh_rc) = run_bash("grep -q hello <<< \"hello world\"\necho exit:$?\n");
+        assert_eq!(rs_out, sh_out, "stdout differs from bash:\n{here}");
+        assert_eq!(rs_rc, sh_rc, "status differs from bash:\n{here}");
+
+        let cat = render_rs("echo hi | cat\n");
+        assert!(
+            cat.contains("__sh_spawn(\"'cat'\", Some(&__sh_pbuf")
+                || cat.contains("Some(&__sh_pbuf"),
+            "the cat refusal regressed:\n{cat}"
+        );
+        let bc = render_rs("echo 1+1 | bc\n");
+        assert!(
+            bc.contains("Command::new(\"bash\")") || bc.contains("__sh_spawn(\"'bc'\""),
+            "a real-shell bc program lost its spawn:\n{bc}"
+        );
     }
 
     /// The fold on a REAL render, not a hand-written fragment: `ls -d /` spawns
