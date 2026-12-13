@@ -18452,6 +18452,20 @@ __sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\
                 } else if self.w3_trmap {
                     self.add_helper("trmap");
                     format!("__sh_trmap(&({t}), {from}, {to})")
+                } else if Self::rust_str(&x.to) == to && Self::rust_str(&x.from) == from {
+                    // W3 slice 17: literal from/to sets (the common
+                    // shape) spell the map with the to-set searched
+                    // in place. The last-char clamp is a literal
+                    // index when the to-set is non-empty (the empty
+                    // case is the arm above), so the preamble block
+                    // and its `__sh_n` underflow go away: -70 B a
+                    // site. Non-literal sets keep the preamble form
+                    // below, whose `nth` fallback matches the helper.
+                    let last = x.to.chars().count().saturating_sub(1);
+                    format!(
+                        "{t}.chars().map(|__sh_ch| match {from}.chars().position(|__sh_from_ch| __sh_from_ch == __sh_ch) {{ \
+Some(i) => {to}.chars().nth(i.min({last})).unwrap_or(__sh_ch), None => __sh_ch }}).collect::<String>()"
+                    )
                 } else {
                     // No Vec<char> build below the trmap verdict: the
                     // sets are short literals, so search them in place.
