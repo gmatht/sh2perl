@@ -3132,7 +3132,7 @@ fn string_spawns_to_argv_gated(text: &str) -> String {
             n
         }).sum()
     };
-    if bash_calls(&p3_injected(&cand0)) > 0 { return text.to_string(); }
+    if bash_calls(&cand0) > 0 { return text.to_string(); }
     // Census vetoes on the shipped texts (the same texts the census
     // measures): killing the spawn family can flip local cells to
     // statics and re-spell their reads `__SHV_x.with(`, raising
@@ -3386,90 +3386,115 @@ fn spawn_argv_to_block_gated(text: &str) -> String {
 /// typecheck (measured E0308 in the `p3_capture_in_block` note).
 /// Refusals from the spawn twin (cat/test/fs shapes, real-shell
 /// words via `p3_keep_bash`) apply to the capture arm too.
-fn literal_family_to_blocks_gated(text: &str) -> String {
-    fn p3_capture_literal_block(words: &[String]) -> Option<String> {
-        if words.is_empty() { return None; }
-        if words.iter().any(|w| w.chars().any(|c| (c as u32) < 32)) { return None; }
-        if p3_keep_bash(&words[0]) { return None; }
-        // Encoded literals: `p3_stage_argv` joins raw word values,
-        // which are already encoded Rust tokens on its call paths;
-        // this arm's words are decoded values, so encode them here.
-        let a = format!("[{}]", words.iter().map(|w| p3_encode_rust(w)).collect::<Vec<_>>().join(", "));
-        let bind = if a.len() > 12 { format!("let a={a};") } else { String::new() };
-        let (a0, rest) = if a.len() > 12 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{a}[0]"), format!("&{a}[1..]")) };
-        Some(format!(
-            "'b:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});c.stdout(std::process::Stdio::piped());let Ok(mut ch)=c.spawn()else{{break 'b String::new()}};ch.wait_with_output().map(|o|String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string()).unwrap_or_default()}}"
-        ))
-    }
-    // Capture arm: plain-word literals only (no shell syntax, no
-    // escapes — the same refusal set `p3_capture_to_argv_or_block`
-    // arm (a) uses), converted to the lean block instead of the
-    // argv helper so the candidate carries no helper call at all.
-    fn p3_capture_literals_to_blocks(text: &str) -> Option<String> {
-        let mut out = text.to_string();
-        let mut changed = false;
-        const WRAP: &str = "{ let (__sh_ch, __sh_res) = ";
-        let from_name = "__sh_capture_rc(";
-        let mut from = 0usize;
-        loop {
-            let at = match out[from..].find(from_name) { Some(a) => from + a, None => break };
-            if at >= 3 && out[at - 3..at] == *"fn " { from = at + from_name.len(); continue; }
-            // A status-storing destructure wraps the call: refused.
-            if at >= WRAP.len() && &out[at - WRAP.len()..at] == WRAP { from = at + from_name.len(); continue; }
-            let open = at + from_name.len() - 1;
-            let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
-            let inner = out[open + 1..close - 1].trim();
-            let inner = inner.strip_prefix('&').unwrap_or(inner).trim();
-            let Some(v) = p3_decode_rust(inner) else { from = at + from_name.len(); continue; };
-            // Quote-aware plain-word split: `readlink "/path"` is the
-            // visible argv [readlink, /path] (quotes dropped). Any
-            // shell syntax anywhere in the string refuses (`$`, `` ` ``,
-            // `|`, `<`, `>`, `;`, parens, glob/tilde metachars, a
-            // backslash, an unterminated quote): inside double quotes
-            // `$` would still expand under bash, so no position is
-            // exempt. A word that dequotes to empty refuses too (an
-            // explicit empty argv word is not the shape this arm owns).
-            if v.is_empty() || v.contains('\\')
-                || v.chars().any(|c| matches!(c, '$' | '|' | '<' | '>' | ';' | '(' | ')' | '`' | '*' | '?' | '~' | '\n' | '\t')) { from = at + from_name.len(); continue; }
-            let mut words: Vec<String> = Vec::new();
-            {
-                let mut cur = String::new();
-                let mut has = false;
-                let mut q: Option<char> = None;
-                let mut bad = false;
-                for c in v.chars() {
-                    match q {
-                        Some('"') if c == '"' => q = None,
-                        Some('\'') if c == '\'' => q = None,
-                        Some(_) => cur.push(c),
-                        None if c == '"' || c == '\'' => { q = Some(c); has = true; }
-                        None if c == ' ' => { if has { words.push(std::mem::take(&mut cur)); has = false; } else if !words.is_empty() || has { bad = true; } }
-                        None => { cur.push(c); has = true; }
-                    }
+fn p3_capture_literal_block(words: &[String]) -> Option<String> {
+    if words.is_empty() { return None; }
+    if words.iter().any(|w| w.chars().any(|c| (c as u32) < 32)) { return None; }
+    if p3_keep_bash(&words[0]) { return None; }
+    // Encoded literals: `p3_stage_argv` joins raw word values,
+    // which are already encoded Rust tokens on its call paths;
+    // this arm's words are decoded values, so encode them here.
+    let (prog, args) = if words.len() == 1 {
+        (format!("{}", p3_encode_rust(&words[0])), String::new())
+    } else {
+        (format!("{}", p3_encode_rust(&words[0])),
+         format!(".args([{}])", words[1..].iter().map(|w| p3_encode_rust(w)).collect::<Vec<_>>().join(", ")))
+    };
+    Some(format!(
+        "{{let o=std::process::Command::new({prog}){args}.output();match o{{Ok(o)=>String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string(),Err(_)=>String::new()}}}}"
+    ))
+}
+fn p3_capture_labelled_block(words: &[String]) -> Option<String> {
+    if words.is_empty() { return None; }
+    if words.iter().any(|w| w.chars().any(|c| (c as u32) < 32)) { return None; }
+    if p3_keep_bash(&words[0]) { return None; }
+    let a = format!("[{}]", words.iter().map(|w| p3_encode_rust(w)).collect::<Vec<_>>().join(", "));
+    let bind = if a.len() > 12 { format!("let a={a};") } else { String::new() };
+    let (a0, rest) = if a.len() > 12 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{a}[0]"), format!("&{a}[1..]")) };
+    Some(format!(
+        "'b:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});c.stdout(std::process::Stdio::piped());let Ok(mut ch)=c.spawn()else{{break 'b String::new()}};ch.wait_with_output().map(|o|String::from_utf8_lossy(&o.stdout).trim_end_matches('\\n').to_string()).unwrap_or_default()}}"
+    ))
+}
+// Capture arm: plain-word literals only (no shell syntax, no
+// escapes — the same refusal set `p3_capture_to_argv_or_block`
+// arm (a) uses), converted to the lean block instead of the
+// argv helper so the candidate carries no helper call at all.
+fn p3_capture_literals_to_blocks2(text: &str, labelled: bool) -> Option<String> {
+    let mut out = text.to_string();
+    let mut changed = false;
+    const WRAP: &str = "{ let (__sh_ch, __sh_res) = ";
+    let from_name = "__sh_capture_rc(";
+    let mut from = 0usize;
+    loop {
+        let at = match out[from..].find(from_name) { Some(a) => from + a, None => break };
+        if at >= 3 && out[at - 3..at] == *"fn " { from = at + from_name.len(); continue; }
+        // A status-storing destructure wraps the call: refused.
+        if at >= WRAP.len() && &out[at - WRAP.len()..at] == WRAP { from = at + from_name.len(); continue; }
+        let open = at + from_name.len() - 1;
+        let Some(close) = p3_match_call(&out, open) else { from = at + from_name.len(); continue; };
+        let inner = out[open + 1..close - 1].trim();
+        let inner = inner.strip_prefix('&').unwrap_or(inner).trim();
+        let Some(v) = p3_decode_rust(inner) else { from = at + from_name.len(); continue; };
+        // Quote-aware plain-word split: `readlink "/path"` is the
+        // visible argv [readlink, /path] (quotes dropped). Any
+        // shell syntax anywhere in the string refuses (`$`, `` ` ``,
+        // `|`, `<`, `>`, `;`, parens, glob/tilde metachars, a
+        // backslash, an unterminated quote): inside double quotes
+        // `$` would still expand under bash, so no position is
+        // exempt. A word that dequotes to empty refuses too (an
+        // explicit empty argv word is not the shape this arm owns).
+        if v.is_empty() || v.contains('\\')
+            || v.chars().any(|c| matches!(c, '$' | '|' | '<' | '>' | ';' | '(' | ')' | '`' | '*' | '?' | '~' | '\n' | '\t')) { from = at + from_name.len(); continue; }
+        let mut words: Vec<String> = Vec::new();
+        {
+            let mut cur = String::new();
+            let mut has = false;
+            let mut q: Option<char> = None;
+            let mut bad = false;
+            for c in v.chars() {
+                match q {
+                    Some('"') if c == '"' => q = None,
+                    Some('\'') if c == '\'' => q = None,
+                    Some(_) => cur.push(c),
+                    None if c == '"' || c == '\'' => { q = Some(c); has = true; }
+                    None if c == ' ' => { if has { words.push(std::mem::take(&mut cur)); has = false; } else if !words.is_empty() || has { bad = true; } }
+                    None => { cur.push(c); has = true; }
                 }
-                if q.is_some() || bad || has && cur.is_empty() { from = at + from_name.len(); continue; }
-                if has { words.push(cur); }
-                if words.is_empty() || words.iter().any(|w| w.is_empty()) { from = at + from_name.len(); continue; }
             }
-            if p3_keep_bash(&words[0]) { from = at + from_name.len(); continue; }
-            let v0 = words[0].clone();
-            if v0 == "cat" || v0 == "test" || v0 == "[" || v0 == "mkdir" || v0 == "touch" || v0 == "seq" || v0 == "sed" || v0 == "grep" { from = at + from_name.len(); continue; }
-            if v0 == "rm" && words.iter().any(|w| w == "-i" || w.contains('*') || w.contains('?') || w.contains('[')) { from = at + from_name.len(); continue; }
-            let Some(blk) = p3_capture_literal_block(&words) else { from = at + from_name.len(); continue; };
-            let blk = p3_multiline_block(&blk);
-            if p3_line_grows(&out, at, close, &blk) { from = at + from_name.len(); continue; }
-            // A trailing `.0` (the emitter's tuple projection on a
-            // capture call whose status nobody reads) folds away with
-            // the call: the block already returns the text alone.
-            let end = close + if out[close..].starts_with(".0") { 2 } else { 0 };
-            out.replace_range(at..end, &blk);
-            changed = true;
-            from = at + blk.len();
+            if q.is_some() || bad || has && cur.is_empty() { from = at + from_name.len(); continue; }
+            if has { words.push(cur); }
+            if words.is_empty() || words.iter().any(|w| w.is_empty()) { from = at + from_name.len(); continue; }
         }
-        if changed { Some(out) } else { None }
+        if p3_keep_bash(&words[0]) { from = at + from_name.len(); continue; }
+        let v0 = words[0].clone();
+        if v0 == "cat" || v0 == "test" || v0 == "[" || v0 == "mkdir" || v0 == "touch" || v0 == "seq" || v0 == "sed" || v0 == "grep" { from = at + from_name.len(); continue; }
+        if v0 == "rm" && words.iter().any(|w| w == "-i" || w.contains('*') || w.contains('?') || w.contains('[')) { from = at + from_name.len(); continue; }
+        let blk_opt = if labelled { p3_capture_labelled_block(&words) } else { p3_capture_literal_block(&words) };
+        let Some(blk) = blk_opt else { from = at + from_name.len(); continue; };
+        let blk = p3_multiline_block(&blk);
+        if p3_line_grows(&out, at, close, &blk) { from = at + from_name.len(); continue; }
+        // A trailing `.0` (the emitter's tuple projection on a
+        // capture call whose status nobody reads) folds away with
+        // the call: the block already returns the text alone.
+        let end = close + if out[close..].starts_with(".0") { 2 } else { 0 };
+        out.replace_range(at..end, &blk);
+        changed = true;
+        from = at + blk.len();
     }
-    let Some(spawn_cand) = p3_spawn_literal_to_block(text) else { return text.to_string() };
-    let Some(cand0) = p3_capture_literals_to_blocks(&spawn_cand) else { return text.to_string() };
+    if changed { Some(out) } else { None }
+}
+
+/// Slice 24: capture-only arm of the slice-23 combined gate. A
+/// render whose only bash-family calls are plain-word literal
+/// captures (`uname -r`, `echo "pattern"`) never entered the
+/// combined pass (no spawn sibling seeds it), and the argv gate
+/// refuses a lean `.output()` block only on a strict shipped win
+/// that the shorter helper body erases. Convert every plain-word
+/// literal capture to the labelled direct block and take it only
+/// when no bash-family call remains, shipped length strictly
+/// wins, and the same census vetoes hold (no varAccess rise, no
+/// `__SH_RC` rise or new register static, no quoting/bash gain).
+fn literal_captures_to_blocks_gated(text: &str) -> String {
+    let Some(cand0) = p3_capture_literals_to_blocks2(text, false) else { return text.to_string() };
     let bash_calls = |t: &str| -> usize {
         ["__sh_spawn(", "__sh_capture_rc("].iter().map(|name| {
             let mut n = 0usize; let mut from = 0usize;
@@ -3481,7 +3506,48 @@ fn literal_family_to_blocks_gated(text: &str) -> String {
             n
         }).sum()
     };
-    if bash_calls(&p3_injected(&cand0)) > 0 { return text.to_string(); }
+    if bash_calls(&cand0) > 0 { return text.to_string(); }
+    let var_access = |t: &str| -> usize {
+        let body = match t.find("\nfn main") { Some(p) => &t[p..], None => t };
+        let mut n = 0usize; let mut from = 0usize;
+        while let Some(a) = body[from..].find("__SHV_") {
+            let at = from + a;
+            let rest = &body[at..];
+            let mut e = 5usize;
+            for ch in rest[5..].chars() { if ch.is_ascii_alphanumeric() || ch == '_' { e += ch.len_utf8(); } else { break; } }
+            if rest[e..].starts_with(".with(") { n += 1; }
+            from = at + 5;
+        }
+        n
+    };
+    let ship_orig = p3_shipped_text(text);
+    let ship_cand = p3_shipped_text(&cand0);
+    if var_access(&ship_cand) > var_access(&ship_orig) { return text.to_string(); }
+    let rc_static = |t: &str| t.lines().any(|l| l.contains("static __SH_RC"));
+    if ship_cand.matches("__SH_RC").count() > ship_orig.matches("__SH_RC").count()
+        || (rc_static(&ship_cand) && !rc_static(&ship_orig)) { return text.to_string(); }
+    if p3_shipped_len(&cand0) < p3_shipped_len(text) && !p3_q_gain(text, &cand0) && !p3_bash_gain(text, &cand0) {
+        cand0
+    } else {
+        text.to_string()
+    }
+}
+
+fn literal_family_to_blocks_gated(text: &str) -> String {
+    let Some(spawn_cand) = p3_spawn_literal_to_block(text) else { return text.to_string() };
+    let Some(cand0) = p3_capture_literals_to_blocks2(&spawn_cand, true) else { return text.to_string() };
+    let bash_calls = |t: &str| -> usize {
+        ["__sh_spawn(", "__sh_capture_rc("].iter().map(|name| {
+            let mut n = 0usize; let mut from = 0usize;
+            while let Some(a) = t[from..].find(name) {
+                let at = from + a;
+                if !(at >= 3 && &t[at - 3..at] == "fn ") { n += 1; }
+                from = at + name.len();
+            }
+            n
+        }).sum()
+    };
+    if bash_calls(&cand0) > 0 { return text.to_string(); }
     let var_access = |t: &str| -> usize {
         let body = match t.find("\nfn main") { Some(p) => &t[p..], None => t };
         let mut n = 0usize; let mut from = 0usize;
@@ -15990,6 +16056,7 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
         let t = string_spawns_to_argv_gated(&t0);
         let t = literal_family_to_blocks_gated(&t);
         let t = spawn_argv_to_block_gated(&t);
+        let t = literal_captures_to_blocks_gated(&t);
         let t = string_captures_to_argv_gated(&t);
         // The pass emits calls to helpers the emitter did not request:
         // helper bodies are emitted by `r.program()` BEFORE this text
@@ -42104,6 +42171,30 @@ fn main() {
     /// no `Command::new("bash")` body, compiles, and its output
     /// matches bash byte for byte. A capture with real shell syntax
     /// (`$`, a pipe, a backslash) keeps its helper.
+    #[test]
+    fn literal_captures_only_to_blocks_exact() {
+        let bash_src = "if [[ 5.4.* == $(uname -r) ]]; then echo match; else echo no; fi\n";
+        let rs = render_rs(bash_src);
+        assert!(!rs.contains("Command::new(\"bash\")"), "bash spawn survived:\n{rs}");
+        assert!(!rs.contains("__sh_capture_rc("), "capture call survived:\n{rs}");
+        let (rs_out, rs_rc) = compile_and_run("literal_capture_only", &rs);
+        let (sh_out, sh_rc) = run_bash(bash_src);
+        assert_eq!(rs_out, sh_out, "stdout differs from bash:\n{rs}");
+        assert_eq!(rs_rc, sh_rc, "status differs from bash:\n{rs}");
+        // Real shell syntax in the capture string keeps its helper.
+        let shell_src = "X=$(awk 'BEGIN { print 1 }'); echo \"[$X]\n\"";
+        let shell_rs = render_rs(shell_src);
+        assert!(shell_rs.contains("Command::new(\"bash\")"), "awk-program capture lost its bash body:\n{shell_rs}");
+        let case_src = "case word in $(echo pattern) ) echo matched;; *) echo no;; esac\n";
+        let case_rs = render_rs(case_src);
+        if !case_rs.contains("Command::new(\"bash\")") {
+            let (rs_out, rs_rc) = compile_and_run("literal_capture_case", &case_rs);
+            let (sh_out, sh_rc) = run_bash(case_src);
+            assert_eq!(rs_out, sh_out, "case stdout differs:\n{case_rs}");
+            assert_eq!(rs_rc, sh_rc, "case status differs:\n{case_rs}");
+        }
+    }
+
     #[test]
     fn literal_family_both_twins_to_blocks_exacts() {
         let bash_src = "if [ \"$(readlink /bin/ls)\" = \"\" ] && dpkg --compare-versions -- 1.0 le 2.0; then echo yes; else echo no; fi\n";
