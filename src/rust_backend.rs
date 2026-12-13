@@ -3843,6 +3843,113 @@ fn p3_shipped_tail(mut x: String) -> String {
 /// register rows) rather than the length measure this text, so the
 /// vetoes see the def already pruned and the blanks already gone —
 /// the shipped root boundary moves only after both have run.
+
+/// W2 atoi homing pay gate (slice 20): the emitters now spell every
+/// byte-exact inline atoi as `__sh_num_of(&ARG)` and ship the 76 B body
+/// (`fn __sh_num_of(s: &str) -> i64 {\n    s.trim().parse::<i64>().unwrap_or(0)\n}`
+/// plus its blank line = 72 B of definition text). Each converted site
+/// saves the 35 B tail `.trim().parse::<i64>().unwrap_or(0)` minus the
+/// 12 B wrapper `__sh_num_of(&` + `)` and keeps the argument text, so a
+/// site saves ~23 B (a bare-ident argument) to ~21 B (a parenthesised
+/// one). The body pays only at >= 4 sites, so below that the gate
+/// de-converts: every `__sh_num_of(&ARG)` becomes the emitter's plain
+/// `ARG.trim()...` inline (ARG un-borrowed, its parens only when ARG is
+/// not an atom) and the body goes. This is the text-level twin of the
+/// w3 verdict threshold in `read_num_of_str`: the verdict decides at
+/// emission time for the counted shapes, this gate decides on the
+/// SHIPPED text for every shape, so a lone converted site can never
+/// ship a body it does not pay for. `fold_arith_str_dead_rc` is the
+/// precedent shape (count sites, convert only if the body pays).
+/// Sites are counted in main's body only (`\nfn main` onward): a call
+/// inside another helper ships with that helper, and the helper's own
+/// definition does not count as a site. A `__sh_num_of(` inside a
+/// string literal would miscount; the emitter never spells the call
+/// into a literal, so the count is exact for shipped text.
+fn fold_num_of_paygate(text: String) -> String {
+    const BODY: &str = "fn __sh_num_of(s: &str) -> i64 {\n    s.trim().parse::<i64>().unwrap_or(0)\n}";
+    if !text.contains(BODY) || !text.contains("__sh_num_of(") {
+        return text;
+    }
+    let Some(main_at) = text.find("\nfn main") else { return text };
+    // body-scoped site count (the helper def sits before main)
+    let mut sites = 0usize;
+    let mut at = main_at;
+    while let Some(rel) = text[at..].find("__sh_num_of(") {
+        sites += 1;
+        at += rel + "__sh_num_of(".len();
+    }
+    if sites >= 4 {
+        return text;
+    }
+    // De-convert every site in the whole text (a helper-body site
+    // converts too, and prune then drops the now-unused body). Each
+    // site is `__sh_num_of(&ARG)` where ARG is the matched-paren span
+    // after the leading `&`. The replacement is the emitter's plain
+    // inline form: ARG without the borrow, parenthesised only when ARG
+    // is not a bare atom (ident, literal, or call chain ending in
+    // `)`/`]`/ident char). A site whose ARG cannot be read leaves the
+    // text byte-identical (missed opt, never miscompile).
+    let mut out = String::with_capacity(text.len());
+    let mut rest = &text[..];
+    loop {
+        let Some(rel) = rest.find("__sh_num_of(") else {
+            out.push_str(rest);
+            break;
+        };
+        let (head, tail) = rest.split_at(rel);
+        // the definition site itself (`fn __sh_num_of(`) is left in
+        // place: its body line is deleted below once no site remains
+        if head.ends_with("fn ") {
+            out.push_str(head);
+            out.push_str("__sh_num_of(");
+            rest = &tail["__sh_num_of(".len()..];
+            continue;
+        }
+        let after = &tail["__sh_num_of(".len()..];
+        if !after.starts_with('&') {
+            return text; // a shape we cannot read: bail whole
+        }
+        let arg = &after[1..];
+        // matched-paren span of ARG
+        let mut depth = 0i32;
+        let mut end = usize::MAX;
+        let mut in_str = false;
+        let mut esc = false;
+        for (k, c) in arg.char_indices() {
+            if in_str {
+                if esc { esc = false; } else if c == '\\' { esc = true; } else if c == '"' { in_str = false; }
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 { end = k; break; }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if end == usize::MAX {
+            return text;
+        }
+        let arg_text = arg[..end].trim();
+        let atom = arg_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let call_tail = arg_text.ends_with(')') || arg_text.ends_with(']');
+        let recv = if atom || call_tail {
+            arg_text.to_string()
+        } else {
+            format!("({arg_text})")
+        };
+        out.push_str(head);
+        out.push_str(&format!("{recv}.trim().parse::<i64>().unwrap_or(0)"));
+        rest = &arg[end + 1..];
+    }
+    // drop the now-unused body (and its blank separator line)
+    let kept = out.replace(&format!("{BODY}\n\n"), "");
+    kept.replace(&format!("\n{BODY}"), "")
+}
+
 fn p3_shipped_text(t0: &str) -> String {
     let mut x = p3_injected(t0);
     x = strip_helper_comments(x);
@@ -3869,6 +3976,8 @@ fn p3_shipped_text(t0: &str) -> String {
     x = prune_unused_helpers(x);
     x = prune_unused_imports(x);
     x = p3_shipped_tail(x);
+    x = fold_num_of_paygate(x);
+    x = prune_unused_helpers(x);
     x = strip_str_lit_refs(&x);
     if crate::shir::golf_enabled() {
         x = golf_rust(&x);
@@ -13651,6 +13760,19 @@ fn inline_one_single_call_helper(text: &str, allow_oneline: bool) -> Option<Stri
                 continue;
             }
         }
+        // W2 atoi homing: a lone `__sh_num_of` call must NOT inline back
+        // here. The inline form parenthesises the borrowed argument
+        // (`((&ARG).trim().parse::<i64>().unwrap_or(0))`, +5 B over the
+        // emitter's plain `ARG.trim()...` line), so an inline at a lone
+        // site GROWS the render even though the definition dies. The
+        // pay gate (`fold_num_of_paygate`, in `p3_shipped_text`) runs
+        // after this fold and decides from the shipped site count
+        // whether the 76 B body pays: sites stay in helper form until
+        // that gate de-converts the ones that do not.
+        // (Measured 2026-12-13 on 078_*, 059_issue3, parse-question-mark.)
+        if name == "__sh_num_of" {
+            continue;
+        }
         // byte guard: inlining must not grow the render. Removing the
         // definition (signature + body lines + the blank line under it)
         // saves its bytes; the call site grows by whatever the body text
@@ -15620,6 +15742,14 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // …and a one-line helper with a single call site is that call's own text —
     // v224's rule for the sink, without the "is a write" part (see the pass).
     let text = inline_single_call_helpers_ex(text, true);
+    // W2 atoi homing pay gate on the final text: a lone converted site
+    // must never ship the 76 B body (see `fold_num_of_paygate`). It runs
+    // AFTER the single-call inline fold above, which now refuses to
+    // inline `__sh_num_of` back to the +5 B `((&ARG).trim()...` form;
+    // this gate is the one place that de-converts to the emitter's
+    // plain inline form and drops the body.
+    let text = fold_num_of_paygate(text);
+    let text = prune_unused_helpers(text);
     // A render with no helper function can only reach its cells through `main`,
     // so each one is a `let` there rather than a root `static`.
     let text = fold_body_only_cells_into_main(text);
@@ -17099,6 +17229,16 @@ impl Render {
         }
     }
 
+    /// `__sh_num_of(&(EXPR))` for a String-valued EXPR text, adding the
+    /// helper. The paren is dropped when EXPR is already one unit
+    /// (`Self::atom_or_paren`): `&x.trim()` would borrow the trim result
+    /// (a `&str` temporary) instead of x, and a bare complex receiver
+    /// would bind the `&` to its last method call only.
+    fn num_of_ref(&mut self, expr: &str) -> String {
+        self.add_helper("num_of");
+        format!("__sh_num_of(&{})", Self::atom_or_paren(expr))
+    }
+
     fn read_arr(&mut self, name: &str) -> String {
         // LOCAL ARRAY: hand the fixed array over as a slice (no clone of
         // a static, no growable container).
@@ -17232,9 +17372,9 @@ impl Render {
         );
         let m = self.tls(name);
         if self.is_int_array(name) {
+            let num = self.num_of_ref(Self::unparen(e));
             return format!(
-                "{m}.with(|v| v.borrow_mut().push(({}).trim().parse::<i64>().unwrap_or(0)));",
-                Self::unparen(e)
+                "{m}.with(|v| v.borrow_mut().push({num}));"
             );
         }
         format!("{m}.with(|v| v.borrow_mut().push({}));", Self::unparen(e))
@@ -17569,24 +17709,27 @@ impl Render {
                 let idx = if k < 0 { k + n as i64 } else { k };
                 if idx >= 0 && (idx as usize) < n {
                     if self.local_array_is_int(name) {
+                        let num = self.num_of_ref(val);
                         return format!(
-                            "{{ let v = ({val}).trim().parse::<i64>().unwrap_or(0); {m}[{idx}] = v; }}"
+                            "{{ let v = {num}; {m}[{idx}] = v; }}"
                         );
                     }
                     return format!("{m}[{idx}] = {val};");
                 }
             }
             if self.local_array_is_int(name) {
+                let num = self.num_of_ref(val);
                 return format!(
-                    "{{ let v = ({val}).trim().parse::<i64>().unwrap_or(0); let i: usize = {key} as usize; {m}[i] = v; }}"
+                    "{{ let v = {num}; let i: usize = {key} as usize; {m}[i] = v; }}"
                 );
             }
             return format!("{{ let i: usize = {key} as usize; {m}[i] = {val}; }}");
         }
         let m = self.tls(name);
         if self.is_int_array(name) {
+            let num = self.num_of_ref(val);
             return format!(
-                "{{ let __sh_piece = ({val}).trim().parse::<i64>().unwrap_or(0); {m}.with(|v| {{ let mut b = v.borrow_mut(); let i = {key} as usize; \
+                "{{ let __sh_piece = {num}; {m}.with(|v| {{ let mut b = v.borrow_mut(); let i = {key} as usize; \
                  if b.len() <= i {{ b.resize(i + 1, 0); }} b[i] = __sh_piece; }}); }}"
             );
         }
@@ -17998,7 +18141,7 @@ impl Render {
                     }
                 }
                 let s = self.expr_str(&IrExpr::Call { func: func.clone(), args: args.to_vec() });
-                format!("{s}.trim().parse::<i64>().unwrap_or(0)")
+                self.num_of_ref(&s)
             }
             // numeric reductions (t98 `s += min(xs)`; empty max/min → 0,
             // Python raises — documented gap, no test covers it).
@@ -20253,7 +20396,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         let v = self.dollar_interp(rest);
                         self.mark_written(name);
                         let st = if self.is_num(name) {
-                            self.write_num(name, &format!("{v}.trim().parse::<i64>().unwrap_or(0)"))
+                            let numv = self.num_of_ref(&v); self.write_num(name, &numv)
                         } else if self.is_array(name) {
                             self.array_elem_set(name, "0", &v)
                         } else {
@@ -20293,9 +20436,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         continue;
                     }
                     let m = self.tls(v);
+                    if self.is_num(v) { self.add_helper("num_of"); }
                     let st = if self.is_num(v) {
                         format!(
-                            "{m}.with(|v| v.set(__sh_value.trim().parse::<i64>().unwrap_or(0)))"
+                            "{m}.with(|v| v.set(__sh_num_of(&__sh_value)))"
                         )
                     } else {
                         format!("{m}.with(|v| *v.borrow_mut() = __sh_value.trim().to_string())")
@@ -21471,7 +21615,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         let ty = if self.is_num(name) && !self.i64_omittable.contains(name) { "" } else { "" };
                         let m = self.var_ident(name);
                         let val = if self.is_num(name) {
-                            format!("{get}.trim().parse::<i64>().unwrap_or(0)")
+                            self.num_of_ref(&get)
                         } else {
                             get.clone()
                         };
@@ -21479,7 +21623,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     } else {
                         let m = self.var_ident(name);
                         let val = if self.is_num(name) {
-                            format!("{get}.trim().parse::<i64>().unwrap_or(0)")
+                            self.num_of_ref(&get)
                         } else {
                             get.clone()
                         };
@@ -21487,8 +21631,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     }
                 } else if self.is_num(name) {
                     let m = self.tls(name);
+                    self.add_helper("num_of");
                     lines.push(format!(
-                        "{m}.with(|v| v.set({get}.trim().parse::<i64>().unwrap_or(0)));"
+                        "{m}.with(|v| v.set(__sh_num_of(&{get})));"
                     ));
                 } else {
                     let m = self.tls(name);
@@ -22318,10 +22463,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             return s;
                         }
                         s.push_str(".with(|v| v.borrow().clone()); ");
-                        s.push_str("__sh_sorted.sort_by_key(|s| s.trim().parse::<i64>().unwrap_or(0)); ");
+                        self.add_helper("num_of");
+                        s.push_str("__sh_sorted.sort_by_key(|s| __sh_num_of(s)); ");
                         // set semantics: dedupe (numeric equality; t88 sqrt
                         // pushes i and n//i twice when equal).
-                        s.push_str("__sh_sorted.dedup_by(|a, b| a.trim().parse::<i64>().unwrap_or(0) == b.trim().parse::<i64>().unwrap_or(0)); ");
+                        s.push_str("__sh_sorted.dedup_by(|a, b| __sh_num_of(a) == __sh_num_of(b)); ");
                         s.push_str("__sh_sorted.join(\", \") }] ");
                         s
                     }
@@ -24065,7 +24211,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             // the param is i64: the word is a String expr — the
                             // callee's signature forces a parse at the boundary
                             FnParamTy::Num => {
-                                format!("({w}).trim().parse::<i64>().unwrap_or(0)")
+                                self.num_of_ref(w)
                             }
                         }
                     })
@@ -24094,6 +24240,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         } else {
             ws[0].clone()
         };
+        if sig.tys.iter().any(|t| *t == FnParamTy::Num) { self.add_helper("num_of"); }
         let args = Self::fn_call_args(sig);
         format!("{{ let __sh_operand: Vec<String> = {constr}; {m}({args}) }}")
     }
@@ -24141,7 +24288,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             },
                             FnParamTy::StrRef => borrow_word(w),
                             FnParamTy::Num => {
-                                format!("({w}).trim().parse::<i64>().unwrap_or(0)")
+                                self.num_of_ref(w)
                             }
                         }
                     })
@@ -24219,6 +24366,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 }
             }
         }
+        if sig.tys.iter().any(|t| *t == FnParamTy::Num) { self.add_helper("num_of"); }
         let args = Self::fn_call_args(sig);
         let call = format!("{m}({args})");
         let mut inner = String::new();
@@ -24259,7 +24407,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         format!("__sh_operand.get({i}).map(|s| s.as_str()).unwrap_or(\"\")")
                     }
                     FnParamTy::Num => format!(
-                        "__sh_operand.get({i}).map(|s| s.trim().parse::<i64>().unwrap_or(0)).unwrap_or(0)"
+                        "__sh_operand.get({i}).map(|s| __sh_num_of(s)).unwrap_or(0)"
                     ),
                 }
             })
@@ -24508,9 +24656,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         self.add_helper("cat");
         let m = self.tls(name);
         if self.is_int_array(name) {
+            self.add_helper("num_of");
             // int home: parse each pushed word once, on the way in
             self.emit(&format!(
-                "{m}.with(|v| {{ let mut b = v.borrow_mut(); for __sh_word in __sh_cat(&[{}]) {{ b.push(__sh_word.trim().parse::<i64>().unwrap_or(0)); }} }});",
+                "{m}.with(|v| {{ let mut b = v.borrow_mut(); for __sh_word in __sh_cat(&[{}]) {{ b.push(__sh_num_of(&__sh_word)); }} }});",
                 items.join(", ")
             ));
             return;
@@ -25112,7 +25261,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         if let Some(t) = target {
             self.mark_written(&t);
             if self.is_num(&t) {
-                let st = self.write_num(&t, &format!("{call}.trim().parse::<i64>().unwrap_or(0)"));
+                let numc = self.num_of_ref(&call); let st = self.write_num(&t, &numc);
                 self.emit(&st);
             } else {
                 let st = self.write_str(&t, &call);
@@ -25906,10 +26055,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         "{}.to_string()",
                         Self::atom_or_paren(&self.expr_num(inner))
                     ),
-                    Some(inner) => format!(
-                        "{}.trim().parse::<i64>().unwrap_or(0).to_string()",
-                        self.expr_str(inner)
-                    ),
+                    Some(inner) => {
+                        let e = self.expr_str(inner);
+                        format!("{}.to_string()", self.num_of_ref(&e))
+                    }
                     None => "\"0\".to_string()".to_string(),
                 }
             }
@@ -27063,7 +27212,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                                 if is_i64 {
                                     self.write_num(&tvar, &v)
                                 } else {
-                                    self.write_num(&tvar, &format!("({v}).trim().parse::<i64>().unwrap_or(0)"))
+                                    let numv = self.num_of_ref(&v); self.write_num(&tvar, &numv)
                                 }
                             } else {
                                 self.write_str(&tvar, &format!("{v}.clone()"))
@@ -27084,8 +27233,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             "__SH_RC.store(if {nv} != 0 {{ 0 }} else {{ 1 }}, Ordering::Relaxed);"
                         ));
                     } else {
+                        self.add_helper("num_of");
                         self.emit(&format!(
-                            "{{ let __sh_value = {v}; let __sh_num = __sh_value.trim().parse::<i64>().unwrap_or(0); __SH_RC.store(if __sh_num != 0 {{ 0 }} else {{ 1 }}, Ordering::Relaxed); __sh_value }};"
+                            "{{ let __sh_value = {v}; let __sh_num = __sh_num_of(&__sh_value); __SH_RC.store(if __sh_num != 0 {{ 0 }} else {{ 1 }}, Ordering::Relaxed); __sh_value }};"
                         ));
                     }
                     return;
@@ -27943,9 +28093,12 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                                 (Some(b), true) if int_list => {
                                     self.emit(&format!("{attr}for {b} in {iter} {{"))
                                 }
-                                (Some(b), true) => self.emit(&format!(
-                                    "for {b} in {iter}.iter().map(|__sh_str| __sh_str.trim().parse::<i64>().unwrap_or(0)) {{"
-                                )),
+                                (Some(b), true) => {
+                                    self.add_helper("num_of");
+                                    self.emit(&format!(
+                                        "for {b} in {iter}.iter().map(|__sh_str| __sh_num_of(__sh_str)) {{"
+                                    ))
+                                }
                                 (Some(b), false) => {
                                     self.emit(&format!("{attr}for {b} in {iter} {{"))
                                 }
@@ -27962,7 +28115,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                             let elem_expr = if int_list {
                                 elem_g.clone()
                             } else if is_num {
-                                format!("{elem_g}.trim().parse::<i64>().unwrap_or(0)")
+                                self.num_of_ref(&elem_g)
                             } else {
                                 format!("{elem_g}.to_string()")
                             };
@@ -28025,7 +28178,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         self.loop_depth += 1;
                         self.depth += 1;
                         if self.is_num(var) {
-                            let st = self.write_num(var, &format!("{items_g}[{idx_g}].trim().parse::<i64>().unwrap_or(0)"));
+                            let receiver = format!("{items_g}[{idx_g}]"); let numr = self.num_of_ref(&receiver); let st = self.write_num(var, &numr);
                             self.emit(&st);
                         } else {
                             let st = self.write_str(var, &format!("{items_g}[{idx_g}].clone()"));
@@ -29181,8 +29334,9 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     }
                     let i = n.parse::<usize>().unwrap_or(1).saturating_sub(1);
                     self.add_helper("arg");
+                    self.add_helper("num_of");
                     self.emit(&format!(
-                        "let __pn_{n} = __sh_arg({i}).trim().parse::<i64>().unwrap_or(0);"
+                        "let __pn_{n} = __sh_num_of(&__sh_arg({i}));"
                     ));
                 }
             }
@@ -33130,8 +33284,8 @@ impl<'a, 'r> TestParser<'a, 'r> {
                     "-gt" => ">",
                     _ => ">=",
                 };
-                let l = if lhs_num { lhs.to_string() } else { format!("{lhs}.trim().parse::<i64>().unwrap_or(0)") };
-                let r = if rhs_num { rhs.to_string() } else { format!("{rhs}.trim().parse::<i64>().unwrap_or(0)") };
+                let l = if lhs_num { lhs.to_string() } else { self.render.add_helper("num_of"); format!("__sh_num_of(&{})", Render::atom_or_paren(lhs)) };
+                let r = if rhs_num { rhs.to_string() } else { self.render.add_helper("num_of"); format!("__sh_num_of(&{})", Render::atom_or_paren(rhs)) };
                 format!("({l} {rs} {r})")
             }
             "=" | "==" | "!=" => {
@@ -34074,8 +34228,9 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                     .unwrap_or(t);
                 self.pos += 1;
                 self.render.add_helper("capture_rc");
+                self.render.add_helper("num_of");
                 Some(format!(
-                    "__sh_capture_rc(&{}).0.trim().parse::<i64>().unwrap_or(0)",
+                    "__sh_num_of(&__sh_capture_rc(&{}).0)",
                     Render::rust_str(inner)
                 ))
             }
@@ -34148,7 +34303,8 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                             return Some(self.render.array_index_num(name, &k));
                         }
                         let e = self.render.array_elem(name, &k);
-                        return Some(format!("{e}.trim().parse::<i64>().unwrap_or(0)"));
+                        self.render.add_helper("num_of");
+                        return Some(format!("__sh_num_of(&{})", Render::atom_or_paren(&e)));
                     }
                     // an undeclared (never-written) array element is 0 in
                     // arithmetic — emitting a read would reference an
