@@ -18357,6 +18357,26 @@ __sh_lines = __sh_uniq;".to_string()
                 } else {
                     String::new()
                 };
+                // W3 slice 18: an identity key (whole line, case
+                // sensitive) sorts the Vec<String> itself — `sort()`
+                // is the same comparator with no closure. A reverse
+                // sort is sort + reverse (stable either way: equal
+                // lines are identical strings). -52 B a site
+                // (forward), -30 B (reverse).
+                let sort_stmt = if identity && !x.numeric {
+                    if x.reverse {
+                        "__sh_lines.sort(); __sh_lines.reverse();"
+                    } else {
+                        "__sh_lines.sort();"
+                    }
+                } else {
+                    ""
+                };
+                let sort_call = if sort_stmt.is_empty() {
+                    format!("__sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); ")
+                } else {
+                    format!("{sort_stmt} ")
+                };
                     // The bare head also serves a one-site sort whose
                     // inline head would otherwise ride the >=2 verdict:
                     // the inline form binds __sh_text, so a text
@@ -18369,7 +18389,7 @@ __sh_lines = __sh_uniq;".to_string()
                     self.add_helper("lines_of");
                     Some(format!(
                         "{{ let mut __sh_lines: Vec<String> = __sh_lines_of(&({t})); \
-{key_decl}__sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\") }}"
+{key_decl}{sort_call}{uniq} __sh_lines.join(\"\\n\") }}"
 
                     ))
                 } else {
@@ -18378,7 +18398,7 @@ __sh_lines = __sh_uniq;".to_string()
 let mut __sh_lines: Vec<String> = if __sh_text.is_empty() {{ Vec::new() }} else {{ \
 let mut __sh_collected: Vec<String> = __sh_text.split('\\n').map(|__sh_line| __sh_line.to_string()).collect(); \
 if __sh_text.ends_with('\\n') {{ __sh_collected.pop(); }} __sh_collected }}; \
-{key_decl}__sh_lines.sort_by(|__sh_left, __sh_right| {cmp}); {uniq} __sh_lines.join(\"\\n\") }}"
+{key_decl}{sort_call}{uniq} __sh_lines.join(\"\\n\") }}"
                     ))
                 }
             }
@@ -18408,14 +18428,30 @@ if __sh_text.ends_with('\\n') {{ __sh_collected.pop(); }} __sh_collected }}; \
                 } else {
                     "__sh_lines[__sh_begin].clone()".to_string()
                 };
+                // W3 slice 18: plain `uniq` (skip 0, no count) is
+                // `dedup` on the lines themselves — consecutive runs
+                // collapse with no runner temps. -303 B a site.
+                // Counted uniq keeps the runner (the run length is
+                // the output); skip>0 keeps runner + key closure.
+                let plain_uniq = skip == 0 && !x.count;
+                // The runner is shared by both heads; plain uniq ends
+                // the block at the dedup + join, so the runner tail is
+                // spliced by the templates via {uniq_body}.
+                let uniq_body = if plain_uniq {
+                    "__sh_lines.dedup(); __sh_lines.join(\"\\n\")".to_string()
+                } else {
+                    format!(
+                        "let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
+while __sh_begin < __sh_lines.len() {{ let mut __sh_end = __sh_begin + 1; \
+while __sh_end < __sh_lines.len() && {key_eq} {{ __sh_end += 1; }} \
+__sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\")"
+                    )
+                };
                 if self.w3_lines_of || t.len() > 15 {
                     self.add_helper("lines_of");
                     Some(format!(
                         "{{ let mut __sh_lines: Vec<String> = __sh_lines_of(&({t})); \
-{uniq_key_decl}let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
-while __sh_begin < __sh_lines.len() {{ let mut __sh_end = __sh_begin + 1; \
-while __sh_end < __sh_lines.len() && {key_eq} {{ __sh_end += 1; }} \
-__sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\") }}"
+{uniq_key_decl}{uniq_body} }}"
 
                     ))
                 } else {
@@ -18424,10 +18460,7 @@ __sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\
 let mut __sh_lines: Vec<String> = if __sh_text.is_empty() {{ Vec::new() }} else {{ \
 let mut __sh_collected: Vec<String> = __sh_text.split('\\n').map(|__sh_line| __sh_line.to_string()).collect(); \
 if __sh_text.ends_with('\\n') {{ __sh_collected.pop(); }} __sh_collected }}; \
-{uniq_key_decl}let mut __sh_output: Vec<String> = Vec::new(); let mut __sh_begin = 0; \
-while __sh_begin < __sh_lines.len() {{ let mut __sh_end = __sh_begin + 1; \
-while __sh_end < __sh_lines.len() && {key_eq} {{ __sh_end += 1; }} \
-__sh_output.push({projected}); __sh_begin = __sh_end; }} __sh_output.join(\"\\n\") }}"
+{uniq_key_decl}{uniq_body} }}"
                     ))
                 }
             }
@@ -43060,12 +43093,12 @@ echo \"[${u//#a/Q}]\"\n";
             // pipeline is one nested value expression and no stage spawns.
             (
                 "FourStagePipelineChain",
-                "sort_by(",
+                "__sh_lines.sort();",
                 "echo \"b a\" | tr ' ' '\\n' | sort | head -2\n",
             ),
             (
                 "FiveStagePipelineChain",
-                "sort_by(",
+                "__sh_lines.sort();",
                 "echo \"c:c b:b a:a\" | tr ' ' '\\n' | sort | tr ':' '/' | head -2\n",
             ),
             // cut FIELD LISTS and RANGES (`-f1,3`, `-f3,1`, `-f2-`, `-f1-5`):
