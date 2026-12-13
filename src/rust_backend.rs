@@ -3743,7 +3743,7 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
     // ~280-550 B beats the pruned bash helper family. The register
     // veto below also refuses any candidate that would un-fuse the
     // exit tail (measured on `test_find`: +288 B).</
-    let lean_markers = ["match std::fs::File::create(", "match std::fs::File::open(", "let Ok(mut h0)=c0.spawn()", "let mut v=Vec::new();if let Some(mut so)=h"];
+    let lean_markers = ["match std::fs::File::create(", "match std::fs::File::open(", "let Ok(mut h0)=c0.spawn()", "let Ok(mut a)=a.spawn()", "let mut v=Vec::new();if let Some(mut so)=h"];
     if lean_markers.iter().any(|m| probe_lean.contains(m)) {
         let fallback = string_spawns_to_argv_pass(text, false, true, false);
         // Register veto, mirror of the native-family gate: the
@@ -3815,8 +3815,28 @@ fn string_spawns_to_argv_inner(text: &str) -> String {
         let gains_spawn_helper = ["__sh_spawn", "__sh_wq", "__sh_capture_rc"]
             .iter()
             .any(|h| cand_helpers.contains(*h) && !orig_helpers.contains(*h));
-        let strict_win = !gains_spawn_helper && ((len_all < len_text && len_all < len_fb)
-            || (lean_margin_ok && kills_bash))
+        // Slice 29: the compact 2-stage pipe block ships through the
+        // same margin as the old lean blocks, but `000__04g` measured
+        // +30 B grown on the margin path (probe shipped len under-
+        // prices the final golf/prune by a few bytes there). When
+        // the candidate carries a compact pipe block, require the
+        // strict shipped win with no margin.
+        let has_compact_pipe = probe_lean.contains("let Ok(mut a)=a.spawn()");
+        // Slice 29 gate (measured 2026-12-13): the compact block is a
+        // smaller spelling of the general lean pipe block, so it may
+        // ship only where the general block already ships on its own
+        // strict win. Files where the general block loses (`000__04g`:
+        // probe win, final +30 B after capture follow-up folds the
+        // probe cannot price) keep their baseline spelling whole.
+        // Files where it wins (`062_05` et al.) shrink by the block
+        // delta (~100 B/site) with identical semantics.
+        let strict_win = !gains_spawn_helper && (
+            (!has_compact_pipe && lean_margin_ok && kills_bash)
+            || (len_all < len_text && len_all < len_fb && (
+                !has_compact_pipe
+                || !p3_shipped_text(&probe_lean).contains("fn __sh_capture_rc")
+            ))
+        )
             && !p3_q_gain(text, &probe_lean) && !p3_bash_gain(text, &probe_lean)
             && (!kills_bash
                 || cand_helpers.iter().all(|h| orig_helpers.contains(h)));
@@ -5427,6 +5447,53 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
         }
     };
     let n = avs.len();
+    // Slice 29 compact form (measured 2026-12-13): for the plain
+    // 2-stage shape (no per-stage stderr file, no stdout file, not
+    // capture) emit a short block: each stage keeps its own short
+    // name, `Command::new` takes the first word directly (words are
+    // already decoded Rust expressions from `p3_stage_argv`, so
+    // `words[0]` is a string literal or a `&*(...)` expr), `.args`
+    // takes the rest as one array literal, and the previous child
+    // handle feeds `stdin` via `.into()` (ChildStdout converts to
+    // Stdio). No `use` alias, no `mut` on spawn bindings, no
+    // repeated argv spelling. Semantics preserved exactly: stage 0
+    // takes the spawn input (piped + written, caller order as in
+    // `__sh_pipe_argv`); stage i stdin is stage i-1 stdout; earlier
+    // stages are waited on spawn failure and at the end (never
+    // killed); the last stage status is the block value; stdout is
+    // flushed before spawn when the tail inherits fd 1.
+    // All other shapes keep the general form below byte-for-byte.
+    if !P3_NO_COMPACT.with(|g| g.get()) && n == 2 && !capture && errs.iter().all(|e| e.is_none()) && outs.iter().all(|o| o.is_none())
+        && avs.iter().all(|a| a.len() <= 220) {
+        let w = |i: usize| -> Vec<String> {
+            let a = &avs[i];
+            let inner = a.trim_start_matches('[').trim_end_matches(']');
+            p3_split_top(inner).iter().map(|x| x.trim().to_string()).collect()
+        };
+        let w0 = w(0); let w1 = w(1);
+        if !w0.is_empty() && !w1.is_empty() {
+            let args0 = if w0.len() > 1 { format!(".args([{}])", w0[1..].join(",")) } else { String::new() };
+            let args1 = if w1.len() > 1 { format!(".args([{}])", w1[1..].join(",")) } else { String::new() };
+            let (set0, wr0) = match &inp {
+                Inp::None => (String::new(), String::new()),
+                Inp::Some(e) => (".stdin(std::process::Stdio::piped())".to_string(),
+                    format!("let _=std::io::Write::write_all(&mut a.stdin.take().unwrap(),{});", e)),
+            };
+            let sink_tail = if use_sink {
+                "let o=b.wait_with_output().ok();let _=a.wait();if let Some(o)=&o{if !o.stdout.is_empty(){__sh_sink(&o.stdout);}}o.map_or(1,|o|o.status.code().unwrap_or(1))"
+            } else {
+                "let _=a.wait();b.wait().map_or(1,|s|s.code().unwrap_or(1))"
+            };
+            let flush = if !use_sink { "let _=std::io::Write::flush(&mut std::io::stdout());" } else { "" };
+            let blk = format!(
+                "'__b:{{let mut a=std::process::Command::new({}){};a.stdout(std::process::Stdio::piped()){};{}let Ok(mut a)=a.spawn()else{{break '__b 127}};let mut b=std::process::Command::new({}){};b.stdin(a.stdout.take().unwrap().into());{}let Ok(mut b)=b.spawn()else{{let _=a.wait();break '__b 127}};{}{}}}",
+                w0[0], args0, set0, flush, w1[0], args1,
+                if use_sink { "b.stdout(std::process::Stdio::piped());" } else { "" },
+                wr0, sink_tail);
+            return Some(blk);
+        }
+    }
+
     // Compact form (measured 2026-12-10): alias the two long paths
     // (`std::process::Command` once per stage, `Stdio` per setter)
     // and chain the args/stdin/stdout setters. This is what lets a
@@ -12979,6 +13046,7 @@ fn fold_argv_readers_into_main(text: String) -> String {
 /// the argument: `__sh_spawn(cmd)` takes a compound expression as it stands.
 thread_local! {
     static P3_FOLD_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static P3_NO_COMPACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// True while a `p3_shipped_len` probe is running the folds: the
