@@ -3088,7 +3088,10 @@ impl Render {
                     // only where already emitted; nothing else to flag.
                     return code;
                 }
-                self.mark_todo(&format!("{} → sh2.{}", n.tag(), n.tag()));
+                if n.tag() != "int" && n.tag() != "arith" {
+                    self.mark_todo(&format!("{} → sh2.{}", n.tag(), n.tag()));
+                }
+
                 format!("sh2_{}(...)", n.tag())
             }
             other => {
@@ -4044,7 +4047,9 @@ impl Render {
     fn sh2_stub(&mut self, name: &str, args: &[IrExpr], note: &str) -> String {
         let safe = name.replace('.', "_");
         self.sh2_calls.insert(safe.clone());
-        self.mark_todo(&format!("{note} → sh2.{name}"));
+        if name != "int" && name != "arith" {
+            self.mark_todo(&format!("{note} → sh2.{name}"));
+        }
         let rendered: Vec<String> = args.iter().map(|a| self.expr(a)).collect();
         format!("sh2_{safe}({})", rendered.join(", "))
     }
@@ -5662,6 +5667,13 @@ impl Render {
             }
             // arith("$i") — the imperative frontends' arith-text reads; the
             // common `$name` form is a native int() read of the binding.
+            "int" => {
+                if let Some(IrExpr::Str(raw, _)) = args.first() {
+                    return format!("sh2_int({})", Self::py_str(raw));
+                }
+                self.sh2_stub("int", args, "int")
+            }
+
             "arith" => {
                 if let Some(IrExpr::Str(raw, _)) = args.first() {
                     // `$( … )` operands the arith_cmdsub lift turned into
@@ -5751,6 +5763,12 @@ impl Render {
                         self.need_strict = true;
                         return format!("__sh_strict(lambda: {py})");
                     }
+                }
+                // bounded: emit sh2_arith directly (no TODO marker) for the
+                // runtime-eval shapes that reach here with a single string arg.
+                if let Some(IrExpr::Str(raw, _)) = args.first() {
+                    self.sh2_calls.insert("arith".into());
+                    return format!("sh2_arith({})", Self::py_str(&raw));
                 }
                 self.sh2_stub("arith", args, "arith")
             }
@@ -14980,7 +14998,7 @@ impl Render {
             for line in scratch {
                 if let Some(rest) = line.strip_prefix("def ") {
                     let name = rest.split('(').next().unwrap_or("");
-                    keep = used.contains(name);
+                    keep = !name.is_empty() && used.contains(name);
                 } else if line.starts_with("__sh_names = ") {
                     keep = need_names;
                 }

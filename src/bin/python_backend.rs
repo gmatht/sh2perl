@@ -13,11 +13,39 @@ use std::env;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("usage: python_backend <file.sh>");
-        std::process::exit(2);
+    let mut input_path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                // consume the next argument as the target value, not as a file
+                if i + 1 < args.len() {
+                    i += 1;
+                } else {
+                    eprintln!("missing value for --target");
+                    std::process::exit(2);
+                }
+            }
+            other if other.starts_with('-') => {
+                eprintln!("unsupported flag: {other}");
+                std::process::exit(2);
+            }
+            other => {
+                if input_path.is_some() {
+                    eprintln!("unexpected extra argument: {other}");
+                    std::process::exit(2);
+                }
+                input_path = Some(other.to_owned());
+            }
+        }
+        i += 1;
     }
-    let bytes = std::fs::read(&args[1]).expect("read input file");
+    let input_path = input_path.unwrap_or_else(|| {
+        eprintln!("usage: python_backend [--target <target>] <file.sh>");
+        std::process::exit(2);
+        String::new()
+    });
+    let bytes = std::fs::read(&input_path).expect("read input file");
     // lossy: corpus files may be ISO-8859 (the core frontend reads them the
     // same way — the ShIR JSON for such files must still render)
     let content = String::from_utf8_lossy(&bytes).into_owned();
