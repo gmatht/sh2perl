@@ -15880,6 +15880,14 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
             prog.var_types.push((n, crate::ir::IrType::Int));
         }
     }
+    // W2 numeric homing: numeric_observed verdict — vars whose every read
+    // is a numeric coercion. Feed the same var_types channel.
+    let obs = crate::shir_passes::numeric_observed::analyze(&prog);
+    for n in &obs.scalars {
+        if !prog.var_types.iter().any(|(k, _)| k == n) {
+            prog.var_types.push((n.clone(), crate::ir::IrType::Int));
+        }
+    }
     let mut r = Render::default();
     r.var_types = prog.var_types.iter().cloned().collect();
     r.str_forced = str_forced_vars(&prog);
