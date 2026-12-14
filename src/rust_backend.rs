@@ -15873,31 +15873,17 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
 pub fn shir_to_rust(prog: &IrProgram) -> String {
     let mut prog = prog.clone();
     prog.var_types = crate::shir::analyze_var_types(&prog);
-    // W2 numeric homing: shared numstr verdict. Homed names render as
-    // native ints, avoiding inline `.parse::<i64>().unwrap_or(0)`.
-    for n in crate::shir_passes::numstr::int_homed_scalars(&prog) {
-        if !prog.var_types.iter().any(|(k, _)| k == &n) {
-            prog.var_types.push((n, crate::ir::IrType::Int));
-        }
-    }
-    // W2 numeric homing: numeric_observed verdict — vars whose every read
-    // is a numeric coercion. Feed the same var_types channel.
+    // W2 numeric homing: numeric-observed scalars (vars whose every
+    // read is a numeric coercion) are homed to Int. Additive only:
+    // Str->Int replacement for local `let` bindings is unsafe without a
+    // demotion pass (see c_backend::demote_stringy_ints), so only vars
+    // not already typed by analyze_var_types are seeded.
     let obs = crate::shir_passes::numeric_observed::analyze(&prog);
-    // Var leg: every numeric-observed scalar (additive only).
-    // Note: Str→Int replacement is NOT done here because local `let`
-    // bindings derive their type from the expression, not var_types.
-    // Only RefCell vars (mutable shell vars) use var_types for storage.
-    // The remaining atoiInline cases (len, i, j, s) are local lets or
-    // function params whose expression generation doesn't consult var_types.
     for n in &obs.scalars {
         if !prog.var_types.iter().any(|(k, _)| k == n) {
             prog.var_types.push((n.clone(), crate::ir::IrType::Int));
         }
     }
-    // Positional leg removed: positional params are inherently stringy
-    // (text), so promoting them breaks literal_literal_ops_are_widened.
-    // The c_backend promotes them but demotes via demote_stringy_ints;
-    // without that demotion pass, the promotion is unsafe.
     let mut r = Render::default();
     r.var_types = prog.var_types.iter().cloned().collect();
     r.str_forced = str_forced_vars(&prog);
