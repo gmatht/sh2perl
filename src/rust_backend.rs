@@ -5472,8 +5472,8 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
         };
         let w0 = w(0); let w1 = w(1);
         if !w0.is_empty() && !w1.is_empty() {
-            let args0 = if w0.len() > 1 { format!(".args([{}])", w0[1..].join(",")) } else { String::new() };
-            let args1 = if w1.len() > 1 { format!(".args([{}])", w1[1..].join(",")) } else { String::new() };
+            let args0 = if w0.len() > 1 { format!(";a.args([{}])", w0[1..].join(",")) } else { String::new() };
+            let args1 = if w1.len() > 1 { format!(";b.args([{}])", w1[1..].join(",")) } else { String::new() };
             let (set0, wr0) = match &inp {
                 Inp::None => (String::new(), String::new()),
                 Inp::Some(e) => (".stdin(std::process::Stdio::piped())".to_string(),
@@ -5486,7 +5486,7 @@ fn p3_pipe_spawn_inner(cmd: &str, input: Option<&str>, use_sink: bool, capture: 
             };
             let flush = if !use_sink { "let _=std::io::Write::flush(&mut std::io::stdout());" } else { "" };
             let blk = format!(
-                "'__b:{{let mut a=std::process::Command::new({}){};a.stdout(std::process::Stdio::piped()){};{}let Ok(mut a)=a.spawn()else{{break '__b 127}};let mut b=std::process::Command::new({}){};b.stdin(a.stdout.take().unwrap().into());{}let Ok(mut b)=b.spawn()else{{let _=a.wait();break '__b 127}};{}{}}}",
+                "'__b:{{let mut a=std::process::Command::new({}){};a.stdout(std::process::Stdio::piped()){};{}let Ok(mut a)=a.spawn()else{{break '__b 127}};let mut b=std::process::Command::new({}){};b.stdin(a.stdout.take().unwrap());{}let Ok(mut b)=b.spawn()else{{let _=a.wait();break '__b 127}};{}{}}}",
                 w0[0], args0, set0, flush, w1[0], args1,
                 if use_sink { "b.stdout(std::process::Stdio::piped());" } else { "" },
                 wr0, sink_tail);
