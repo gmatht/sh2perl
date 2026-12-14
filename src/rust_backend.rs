@@ -15873,6 +15873,13 @@ fn w3_node_verdicts(prog: &IrProgram) -> (bool, bool, bool, bool, bool, bool, bo
 pub fn shir_to_rust(prog: &IrProgram) -> String {
     let mut prog = prog.clone();
     prog.var_types = crate::shir::analyze_var_types(&prog);
+    // W2 numeric homing: shared numstr verdict. Homed names render as
+    // native ints, avoiding inline `.parse::<i64>().unwrap_or(0)`.
+    for n in crate::shir_passes::numstr::int_homed_scalars(&prog) {
+        if !prog.var_types.iter().any(|(k, _)| k == &n) {
+            prog.var_types.push((n, crate::ir::IrType::Int));
+        }
+    }
     let mut r = Render::default();
     r.var_types = prog.var_types.iter().cloned().collect();
     r.str_forced = str_forced_vars(&prog);
