@@ -19351,6 +19351,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 let x = n.as_any().downcast_ref::<crate::shir_nodes::ArrayLen>()?;
                 Some(format!("({}.len() as i64)", self.words_expr(&x.array)))
             }
+            "StrLen" => {
+                let x = n.as_any().downcast_ref::<crate::shir_nodes::StrLen>()?;
+                Some(format!("({}.len() as i64)", self.expr_str(&x.text)))
+            }
             "WordCount" => {
                 let x = n.as_any().downcast_ref::<crate::shir_nodes::WordCount>()?;
                 Some(format!(
@@ -20997,7 +21001,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 self.add_helper("spawn");
                 self.emit(&format!("std::process::exit(__sh_run(&{text}));"));
             }
-            "rm" | "mkdir" | "touch" | "rmdir" => {
+            "rm" | "mkdir" | "touch" | "rmdir" | "mv" | "cp" => {
                 // Native filesystem commands. `rm` alone was 66 of the
                 // corpus's ~100 literal forked sites; each of these is a
                 // std::fs call, so the child `/bin/bash -c` bought nothing
@@ -21015,6 +21019,15 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                 None => self.shell_stmt(cmd, &words, env.as_deref()),
             },
             _ => {
+                // native fs commands that are not in the dedicated arms above
+                // (mv/cp are handled here so boolean/condition contexts
+                // `if mv …` still go native instead of __sh_spawn).
+                if cmd == "mv" || cmd == "cp" {
+                    if let Some(st) = self.native_fs_stmt(cmd, &words) {
+                        self.emit_block(&st);
+                        return;
+                    }
+                }
                 // unknown builtin or external command — bash -c shell-out
                 if let Some(argv) = static_argv_words(cmd, &words, env.as_deref()) {
                     self.add_helper("spawn_argv");
@@ -21175,6 +21188,30 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         }
         let flags = Self::fs_flags(words);
         let operands = Self::fs_operands(words);
+        // `mv`/`cp` are two-operand commands (src -> dst), not the
+        // rm-style loop over a path list. Handle them up front so the
+        // generic loop below does not misrender them.
+        if cmd == "mv" || cmd == "cp" {
+            if operands.len() != 2 {
+                return None;
+            }
+            let src = self.expr_str(operands[0]);
+            let dst = self.expr_str(operands[1]);
+            let is_mv = cmd == "mv";
+            let mut out = String::new();
+            if is_mv {
+                out.push_str(&format!(
+                    "{{\n    let __sh_src = {src};\n    let __sh_dst = {dst};\n    let __sh_target = if std::path::Path::new(&__sh_dst).is_dir() {{\n        let __sh_name = std::path::Path::new(&__sh_src).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();\n        std::path::Path::new(&__sh_dst).join(__sh_name)\n    }} else {{\n        std::path::PathBuf::from(&__sh_dst)\n    }};\n    if let Err(_) = std::fs::rename(&__sh_src, &__sh_target) {{\n        __SH_RC.store(1, Ordering::Relaxed);\n    }} else {{\n        __SH_RC.store(0, Ordering::Relaxed);\n    }}\n}}\n",
+                    src = src, dst = dst
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{{\n    let __sh_src = {src};\n    let __sh_dst = {dst};\n    let __sh_target = if std::path::Path::new(&__sh_dst).is_dir() {{\n        let __sh_name = std::path::Path::new(&__sh_src).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();\n        std::path::Path::new(&__sh_dst).join(__sh_name)\n    }} else {{\n        std::path::PathBuf::from(&__sh_dst)\n    }};\n    if std::path::Path::new(&__sh_src).is_dir() {{\n        __SH_RC.store(1, Ordering::Relaxed);\n    }} else if let Err(_) = std::fs::copy(&__sh_src, &__sh_target) {{\n        __SH_RC.store(1, Ordering::Relaxed);\n    }} else {{\n        __SH_RC.store(0, Ordering::Relaxed);\n    }}\n}}\n",
+                    src = src, dst = dst
+                ));
+            }
+            return Some(out);
+        }
         let argv = self.fs_argv(&operands)?;
         if operands.is_empty() {
             // No path to work on: `rm -f` is a silent success, the others
@@ -21588,7 +21625,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             "echo" | "printf" | "export" | "local" | "declare" | "typeset" | "readonly"
             | "unset" | "set" | "shift" | "pwd" | "wait" | "eval" | "source" | "."
             | "command" | "exec" | "break" | "continue"
-            | "rm" | "mkdir" | "touch" | "cat" => {
+            | "rm" | "mkdir" | "touch" | "cat" | "mv" | "cp" => {
                 // a builtin in a condition: run it, rc decides
                 let saved = std::mem::take(&mut self.out);
                 let old_depth = self.depth;
@@ -32781,7 +32818,7 @@ fn static_argv_words(cmd: &str, words: &[&IrExpr], env: Option<&[(String, IrExpr
     if NATIVE_CMDS.contains(&cmd) {
         return None;
     }
-    if matches!(cmd, "basename" | "dirname" | "rm" | "mkdir" | "touch" | "rmdir" | "cat" | "mktemp" | "sleep") {
+    if matches!(cmd, "basename" | "dirname" | "rm" | "mkdir" | "touch" | "rmdir" | "cat" | "mktemp" | "sleep" | "mv" | "cp") {
         return None;
     }
     if env.map(|e| !e.is_empty()).unwrap_or(false) {
@@ -32839,7 +32876,7 @@ impl Render {
             [IrStmt::Expr(IrExpr::Call { func, args })] if func == "exec" || func == "builtin" => {
                 let cmd = str_arg(args, 0)?;
                 if is_native_cmd(cmd)
-                    || matches!(cmd, "basename" | "dirname" | "rm" | "mkdir" | "touch" | "rmdir" | "cat" | "mktemp" | "sleep" | "awk" | "perl" | "xargs" | "bc")
+                    || matches!(cmd, "basename" | "dirname" | "rm" | "mkdir" | "touch" | "rmdir" | "cat" | "mktemp" | "sleep" | "mv" | "cp" | "awk" | "perl" | "xargs" | "bc")
                 {
                     return None;
                 }
