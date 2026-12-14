@@ -15883,9 +15883,46 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
     // W2 numeric homing: numeric_observed verdict — vars whose every read
     // is a numeric coercion. Feed the same var_types channel.
     let obs = crate::shir_passes::numeric_observed::analyze(&prog);
+    // Var leg: every numeric-observed scalar (additive only; replacing a Str
+    // verdict is unsound without a demotion pass — see c_backend's
+    // demote_stringy_ints).
     for n in &obs.scalars {
         if !prog.var_types.iter().any(|(k, _)| k == n) {
             prog.var_types.push((n.clone(), crate::ir::IrType::Int));
+        }
+    }
+    // Positional leg: a positional copy `v = $d` whose var is numeric-observed,
+    // in a function whose only bind of `$d` is that copy.
+    {
+        let mut defs: Vec<(String, Vec<crate::ir::IrStmt>, bool)> = Vec::new();
+        collect_fn_defs(&prog.stmts, &mut defs);
+        // Count binds per (func, digit).
+        let mut binds: std::collections::HashMap<(String, usize), usize> = std::collections::HashMap::new();
+        for (fname, body, _) in &defs {
+            for st in body {
+                if let crate::ir::IrStmt::Assign { targets, expr, .. } = st {
+                    if let Some(d) = positional_digit_rust(expr) {
+                        if targets.first().map(|t| t.indices.is_empty()).unwrap_or(false) {
+                            *binds.entry((fname.clone(), d)).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (fname, body, _) in &defs {
+            for st in body {
+                if let crate::ir::IrStmt::Assign { targets, expr, .. } = st {
+                    if let Some(d) = positional_digit_rust(expr) {
+                        if let Some(t) = targets.first() {
+                            if t.indices.is_empty() && obs.scalar(&t.var) && binds.get(&(fname.clone(), d)) == Some(&1) {
+                                if !prog.var_types.iter().any(|(k, _)| k == &t.var) {
+                                    prog.var_types.push((t.var.clone(), crate::ir::IrType::Int));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     let mut r = Render::default();
@@ -39067,6 +39104,29 @@ fn fn_value_used(prog: &IrProgram) -> std::collections::HashSet<String> {
 }
 
 /// Collect every function DEFINITION (top-level and nested).
+fn positional_digit_rust(expr: &crate::ir::IrExpr) -> Option<usize> {
+    let v = match expr {
+        crate::ir::IrExpr::Var(d, _) => d.clone(),
+        crate::ir::IrExpr::Arith(a, _) => match &**a {
+            crate::ir::ArithAst::Var(d) => d.clone(),
+            _ => return None,
+        },
+        crate::ir::IrExpr::Call { func, args } if func == "getVar" => match args.first() {
+            Some(crate::ir::IrExpr::Str(d, _)) => d.clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if v.is_empty() || !v.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let i: usize = v.parse().ok()?;
+    if i == 0 {
+        return None;
+    }
+    Some(i)
+}
+
 fn collect_fn_defs(stmts: &[IrStmt], out: &mut Vec<(String, Vec<IrStmt>, bool)>) {
     for s in stmts {
         match s {
