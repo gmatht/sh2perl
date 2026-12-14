@@ -9014,7 +9014,7 @@ loop-escapability decisions; the first two of those mirror the source's own
 
 ### Pins, executed
 
-All ten rows are MAPPED to generated tests: `pin_specs/uae_terminators.json`
+All twelve rows are MAPPED to generated tests: `pin_specs/uae_terminators.json`
 names each witness, `gen_pin_tests.py` writes
 `src/transforms/uae_terminators_pin_tests.rs` driving the real
 `unreachable_after_exit::transform`, and a row flips to MAPPED only after its
@@ -9022,6 +9022,52 @@ own test passes under `cargo test --lib pin_tests::`. The continue pin uses a
 `Block` rather than a loop body: a break-free `while true` is itself a
 terminator, so the pass keeps it whole and never descends into it — a
 different fact from the one that pin states.
+
+`pin_trunc_forinit` is the executed witness for the `ForInit` arm (the
+source's second loop case): `for ((;;)) do echo tick; done; echo dead` is
+built as `IrStmt::ForInit` with a true condition, and the test asserts the
+real transform reports `changed`, leaves a list of length 1, keeps the loop's
+body (one statement) and drops the `dead` echo. The proof-side pin states the
+same fact over the model's `Stmt::ForS`: the statement terminates, `trunc`
+keeps exactly the loop, and the run's trace is `tick` alone. The pin is
+anti-vacuous by measurement: `harness/pin-mutations.tsv` carries the row
+`uae_terminators.forinit_arm` (the source's `ForInit` case replaced by
+`false`), and `pin-mutation-sweep.sh --only uae_terminators.forinit_arm`
+reports the test red, then restores `src/shir.rs`.
+
+`pin_escapable_forinit_keeps_the_tail` is the MIRROR of that witness: the
+same const-true `for ((;;))`, now with a `break` in the body, so the loop IS
+escapable. `for ((;;)) do echo tick; break; done; echo live` is built as
+`IrStmt::ForInit` with a true condition and a body of two statements; the
+test asserts the real transform reports no change, leaves a list of length 2,
+and keeps both body statements. The proof-side pin states `escapes`, the
+negation of `terminates`, and that `trunc` keeps the loop and the tail. Its
+mutation row is `uae_terminators.forinit_break_ignored` (the source's
+`ForInit` case drops `!loop_escapes(body)`), which reddens the test and
+restores `src/shir.rs`.
+
+### Registration (2026-12-10; the ForInit pin 2026-12-13)
+
+The manifest is produced by the checker now, not maintained by hand:
+`harness/verus-sync-coverage.sh uae_terminators` emits it (two consecutive
+runs byte-identical) and `harness/verus-gate.sh` diffs it. The generator was
+extended for this model because it is a TWO-FILE model: `model_srcs` returns
+`shir transforms/unreachable_after_exit`, and a slash entry is resolved as a
+path under `src/` for the sha line, the guard greps, the module check, the test
+filter and the test-name scan. `src_tests` also reads the `#[path]`-included
+pin-test module, so the twelve MAPPED rows are checked against a real test name
+instead of being assumed.
+
+Five mutation rows in `harness/pin-mutations.tsv` break the law at its source
+side; each turns its named pin red and restores byte-for-byte:
+`escape_walk` (`stmts.iter().any(|_| true)` makes every loop look escapable, so
+`pin_nested_break_does_not_escape` fails), `return_gate` (`Return => true`
+truncates a top-level tail, so `pin_top_level_return_keeps_the_tail` fails),
+`loop_escape_gate` (`||` in place of `&&`, so an escaping `while true` reads as
+infinite and `pin_escapable_loop_keeps_the_tail` fails), and the two ForInit
+rows `forinit_arm` / `forinit_break_ignored` (the source's `ForInit` case
+replaced, respectively, by `false` and by a case that ignores the body's
+breaks).
 
 ### Mutants, measured
 

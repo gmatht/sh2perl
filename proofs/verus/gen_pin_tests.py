@@ -303,6 +303,17 @@ fn while_true(body: Vec<IrStmt>) -> IrStmt {
     }
 }
 
+/// `for ((;;))`: the C-style loop with a constant-true condition — the
+/// source's SECOND loop arm (`IrStmt::ForInit`, `stmt_terminates`).
+fn forinit_true(body: Vec<IrStmt>) -> IrStmt {
+    IrStmt::ForInit {
+        init: vec![],
+        cond: IrExpr::Bool(true),
+        step: vec![],
+        body,
+    }
+}
+
 fn case_break() -> IrStmt {
     IrStmt::Case {
         discriminant: str_("x"),
@@ -373,6 +384,8 @@ BUILDERS = {
     "loop_with_nested_loop": 'vec![while_true(vec![while_true(vec![IrStmt::Break])]), echo("dead")]',
     "loop_with_break_call": 'vec![while_true(vec![break_or()]), echo("live")]',
     "loop_body_break": 'vec![while_true(vec![IrStmt::Break, echo("dead")])]',
+    "loop_forinit_tail": 'vec![forinit_true(vec![echo("tick")]), echo("dead")]',
+    "loop_forinit_break": 'vec![forinit_true(vec![echo("tick"), IrStmt::Break]), echo("live")]',
     "block_continue": 'vec![IrStmt::Block(vec![echo("a"), IrStmt::Continue, echo("dead")])]',
     "if_exit_then_tail": 'vec![if_false_exit(), echo("live")]',
     "case_exit_then_tail": 'vec![case_exit(), echo("live")]',
@@ -555,6 +568,14 @@ def emit_uae_pin(pin: dict) -> list[str]:
                 '        IrStmt::While { body, .. } => assert_eq!(body.len(), %d, "loop body on %s"),'
                 % (case["body_len"], b),
                 '        other => panic!("expected the loop, got {other:?}"),',
+                "    }",
+            ]
+        if "forinit_body_len" in case:
+            out += [
+                "    match &stmts[0] {",
+                '        IrStmt::ForInit { body, .. } => assert_eq!(body.len(), %d, "for-init body on %s"),'
+                % (case["forinit_body_len"], b),
+                '        other => panic!("expected the for-init loop, got {other:?}"),',
                 "    }",
             ]
         if "block_len" in case:
