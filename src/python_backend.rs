@@ -13131,6 +13131,22 @@ impl Render {
                             return;
                         }
                     }
+                    // readarray/mapfile with a herestring payload: the expr()
+                    // method's native lowering (line ~4882) is not reached here
+                    // because the herestring redirect routes through this arm, and
+                    // run_spec refuses these builtins (no program equivalent).
+                    // Emit the native read directly instead of falling back to
+                    // __sh_bash_in.
+                    if let Some((mangled, raw)) = self.readarray_mapfile_herestring_target(inner) {
+                        let data = self.expr(&r.target);
+                        self.written.insert(raw.clone());
+                        self.need_sys = true;
+                        self.emit(&format!(
+                            "{} = ({}).splitlines()",
+                            mangled, data
+                        ));
+                        return;
+                    }
                     if let Some(inner_text) = self.body_shell_text(inner) {
                         let data = self.expr(&r.target);
                         self.need_subprocess = true;
@@ -15368,6 +15384,37 @@ impl Render {
             // to run
             self.flush_pending();
         }
+    }
+
+    // readarray/mapfile with a herestring payload: the expr() method's
+    // native lowering (line ~4882) is not reached here because the
+    // herestring redirect routes through this arm, and run_spec refuses
+    // these builtins (no program equivalent). This helper extracts the
+    // target variable name for the direct Python-native read in the
+    // herestring arm.
+    fn readarray_mapfile_herestring_target(&self, inner: &[IrStmt]) -> Option<(String, String)> {
+        let stmt = inner.first()?;
+        let IrStmt::Expr(IrExpr::Call { func, args }) = stmt else { return None; };
+        // func is "exec"/"builtin"; the command name is args[0].
+        if func != "exec" && func != "builtin" { return None; }
+        let cmd = match args.first() {
+            Some(IrExpr::Str(c, _)) => c.as_str(),
+            _ => return None,
+        };
+        if cmd != "readarray" && cmd != "mapfile" { return None; }
+        let items = match args.get(1) {
+            Some(IrExpr::Array(items)) => items,
+            _ => return None,
+        };
+        for it in items {
+            if let IrExpr::Str(s, _) = it {
+                if s.starts_with('-') { continue; }
+                if Self::is_plain_name(s) {
+                    return Some((self.py_ident(s), s.clone()));
+                }
+            }
+        }
+        None
     }
 }
 
