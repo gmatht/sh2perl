@@ -4310,16 +4310,18 @@ fn fold_print_cell_clone(text: String) -> String {
             return None;
         }
         // bare twin only when the `.borrow()` is NOT inside a
-        // `.with(|v| ...)` closure on this line: there `v` is the
-        // closure's own guard binding and `&*v.borrow()` would
-        // borrow the guard the closure discards. The bare twin's
-        // receiver is a cell name outside any closure. Detect: a
-        // `.with(|` head before the site with no `)` closing it
-        // before the site (span from the last head to `rel`).
-        if let Some(w) = line[..rel].rfind(".with(|") {
-            let span = &line[w..rel];
-            if !span.contains(')') {
-                return None;
+        // closure on this line: there `v` is the closure's own guard
+        // binding and `&*v.borrow()` would borrow the guard the
+        // closure discards. The bare twin's receiver is a cell name
+        // outside any closure. Detect: a `.with(|` or `shv!(` head
+        // before the site with no `)` closing it before the site
+        // (span from the last head to `rel`).
+        for head in [".with(|", "shv!("] {
+            if let Some(w) = line[..rel].rfind(head) {
+                let span = &line[w..rel];
+                if !span.contains(')') {
+                    return None;
+                }
             }
         }
         // bare twin: `M.borrow().clone()` (optionally `*M.borrow()`)
@@ -16621,9 +16623,9 @@ impl Render {
             // over 17 renders, 11 B each, and the idiom the rest of the
             // emitted code already uses).
             let line = if self.is_num(&name) {
-                format!("if let Some(__sh_loc) = {slot}.take() {{ {tls}.with(|v| v.set(__sh_loc)); }}")
+                format!("if let Some(__sh_loc) = {slot}.take() {{ shv!({tls}, |v| v.set(__sh_loc)); }}")
             } else {
-                format!("if let Some(__sh_loc) = {slot}.take() {{ {tls}.with(|v| *v.borrow_mut() = __sh_loc); }}")
+                format!("if let Some(__sh_loc) = {slot}.take() {{ shv!({tls}, |v| *v.borrow_mut() = __sh_loc); }}")
             };
             self.emit(&line);
         }
@@ -17700,7 +17702,7 @@ impl Render {
             return self.var_ident(name);
         }
         let m = self.tls(name);
-        format!("{m}.with(|v| v.get())")
+        format!("shv!({m}, |v| v.get())")
     }
 
     fn read_str(&mut self, name: &str) -> String {
@@ -17747,7 +17749,7 @@ impl Render {
             return format!("{}.clone()", self.var_ident(name));
         }
         let m = self.tls(name);
-        format!("{m}.with(|v| v.borrow().clone())")
+        format!("shv!({m}, |v| v.borrow().clone())")
     }
 
     /// A string read where an OWNED `String` is required (a `Vec<String>`
@@ -17794,9 +17796,9 @@ impl Render {
             let m = self.tls(name);
             if self.w3_num_of {
                 self.add_helper("num_of");
-                return format!("{m}.with(|v| __sh_num_of(&v.borrow()))");
+                return format!("shv!({m}, |v| __sh_num_of(&v.borrow()))");
             }
-            return format!("{m}.with(|v| v.borrow().trim().parse::<i64>().unwrap_or(0))");
+            return format!("shv!({m}, |v| v.borrow().trim().parse::<i64>().unwrap_or(0))");
         }
         // Otherwise `read_str` yields an OWNED value (a `clone()` for a
         // plain local), but every consumer here is `.trim()`, which only
@@ -17853,9 +17855,9 @@ impl Render {
         // guarantees no such consumer exists for a homed array, so this
         // is dead-defensive, never live.
         if self.is_int_array(name) {
-            return format!("{m}.with(|v| v.borrow().iter().map(|n| n.to_string()).collect::<Vec<String>>())");
+            return format!("shv!({m}, |v| v.borrow().iter().map(|n| n.to_string()).collect::<Vec<String>>())");
         }
-        format!("{m}.with(|v| v.borrow().clone())")
+        format!("shv!({m}, |v| v.borrow().clone())")
     }
 
     /// A pass-2 local write: the FIRST write *is* the `let` (so there is
@@ -17926,7 +17928,7 @@ impl Render {
             return self.local_write_stmt(name, e);
         }
         let m = self.tls(name);
-        format!("{m}.with(|v| v.set({}));", Self::unparen(e))
+        format!("shv!({m}, |v| v.set({}));", Self::unparen(e))
     }
 
     fn write_str(&mut self, name: &str, e: &str) -> String {
@@ -17942,7 +17944,7 @@ impl Render {
         } else {
             e.to_string()
         };
-        format!("{m}.with(|v| *v.borrow_mut() = {e});")
+        format!("shv!({m}, |v| *v.borrow_mut() = {e});")
     }
 
     /// Bind a string loop variable from a STATIC word list: the element
@@ -17961,7 +17963,7 @@ impl Render {
             return format!("{m} = {};", Self::unparen(e));
         }
         let m = self.tls(name);
-        format!("{m}.with(|v| *v.borrow_mut() = {});", Self::unparen(e))
+        format!("shv!({m}, |v| *v.borrow_mut() = {});", Self::unparen(e))
     }
 
     fn push_arr(&mut self, name: &str, e: &str) -> String {
@@ -17975,19 +17977,19 @@ impl Render {
         if self.is_int_array(name) {
             let num = self.num_of_ref(Self::unparen(e));
             return format!(
-                "{m}.with(|v| v.borrow_mut().push({num}));"
+                "shv!({m}, |v| v.borrow_mut().push({num}));"
             );
         }
-        format!("{m}.with(|v| v.borrow_mut().push({}));", Self::unparen(e))
+        format!("shv!({m}, |v| v.borrow_mut().push({}));", Self::unparen(e))
     }
 
     fn clear_var(&mut self, name: &str) -> String {
         if self.is_assoc(name) {
             let m = self.tls(name);
-            format!("{m}.with(|v| v.borrow_mut().clear());")
+            format!("shv!({m}, |v| v.borrow_mut().clear());")
         } else if self.is_array(name) {
             let m = self.tls(name);
-            format!("{m}.with(|v| v.borrow_mut().clear());")
+            format!("shv!({m}, |v| v.borrow_mut().clear());")
         } else if self.is_num(name) {
             self.write_num(name, "0")
         } else {
@@ -18139,16 +18141,16 @@ impl Render {
         if matches!(crate::shir::source_lang().as_deref(), Some("py")) {
             return if usize_key {
                 format!(
-                    "{{ let __sh_idx = {key} as usize; let __sh_num = {m}.with(|v| v.borrow().len()); \
+                    "{{ let __sh_idx = {key} as usize; let __sh_num = shv!({m}, |v| v.borrow().len()); \
                        if __sh_idx >= __sh_num {{ std::process::exit(1); }} \
-                       {m}.with(|v| v.borrow()[__sh_idx].clone()) }}"
+                       shv!({m}, |v| v.borrow()[__sh_idx].clone()) }}"
                 )
             } else {
                 format!(
-                    "{{ let __sh_idx = {key}; let __sh_num = {m}.with(|v| v.borrow().len()) as i64; \
+                    "{{ let __sh_idx = {key}; let __sh_num = shv!({m}, |v| v.borrow().len()) as i64; \
                        let __sh_pos = if __sh_idx < 0 {{ __sh_num + __sh_idx }} else {{ __sh_idx }}; \
                        if __sh_pos < 0 || __sh_pos >= __sh_num {{ std::process::exit(1); }} \
-                       {m}.with(|v| v.borrow()[__sh_pos as usize].clone()) }}"
+                       shv!({m}, |v| v.borrow()[__sh_pos as usize].clone()) }}"
                 )
             };
         }
@@ -18157,7 +18159,7 @@ impl Render {
             // `as usize` cast at the index site.
             format!(
                 "{{ let __sh_idx = {key} as usize; \
-                   {m}.with(|v| v.borrow().get(__sh_idx).cloned().unwrap_or_default()) }}"
+                   shv!({m}, |v| v.borrow().get(__sh_idx).cloned().unwrap_or_default()) }}"
             )
         } else if self.w3_aindex_str /* TLS statics and bare RefCell locals both convert (see helper overloads) */ {
             // W3-4: the shared lenient read. One borrow, taken inside the
@@ -18192,15 +18194,15 @@ impl Render {
             if self.local_vars.contains_key(&resolved) {
                 format!("{{ let __sh_k = {key}; __sh_aindex_slice(&{m}.borrow(), __sh_k) }}")
             } else {
-                format!("{{ let __sh_k = {key}; {m}.with(|v| __sh_aindex_slice(&v.borrow(), __sh_k)) }}")
+                format!("{{ let __sh_k = {key}; shv!({m}, |v| __sh_aindex_slice(&v.borrow(), __sh_k)) }}")
             }
         } else {
             // key is i64 expr (may be negative); len from Vec. In-range →
             // element, anything else → String::new() (bash empty).
             format!(
-                "{{ let __sh_idx = {key}; let __sh_num = {m}.with(|v| v.borrow().len()) as i64; \
+                "{{ let __sh_idx = {key}; let __sh_num = shv!({m}, |v| v.borrow().len()) as i64; \
                    let __sh_pos = if __sh_idx < 0 {{ __sh_num + __sh_idx }} else {{ __sh_idx }}; \
-                   if __sh_pos >= 0 && __sh_pos < __sh_num {{ {m}.with(|v| v.borrow()[__sh_pos as usize].clone()) }} else {{ String::new() }} }}"
+                   if __sh_pos >= 0 && __sh_pos < __sh_num {{ shv!({m}, |v| v.borrow()[__sh_pos as usize].clone()) }} else {{ String::new() }} }}"
             )
         }
     }
@@ -18235,16 +18237,16 @@ impl Render {
             // prior output standing (t95/t96: the lenient 0 printed a line
             // python never prints). Shell keeps the lenient arm below.
             return format!(
-                "{{ let __sh_idx = {key}; let __sh_num = {m}.with(|v| v.borrow().len()) as i64; \
+                "{{ let __sh_idx = {key}; let __sh_num = shv!({m}, |v| v.borrow().len()) as i64; \
                    let __sh_pos = if __sh_idx < 0 {{ __sh_num + __sh_idx }} else {{ __sh_idx }}; \
                    if __sh_pos < 0 || __sh_pos >= __sh_num {{ std::process::exit(1); }} \
-                   {m}.with(|v| v.borrow()[__sh_pos as usize]) }}"
+                   shv!({m}, |v| v.borrow()[__sh_pos as usize]) }}"
             );
         }
         format!(
-            "{{ let __sh_idx = {key}; let __sh_num = {m}.with(|v| v.borrow().len()) as i64; \
+            "{{ let __sh_idx = {key}; let __sh_num = shv!({m}, |v| v.borrow().len()) as i64; \
                let __sh_pos = if __sh_idx < 0 {{ __sh_num + __sh_idx }} else {{ __sh_idx }}; \
-               if __sh_pos >= 0 && __sh_pos < __sh_num {{ {m}.with(|v| v.borrow()[__sh_pos as usize]) }} else {{ 0 }} }}"
+               if __sh_pos >= 0 && __sh_pos < __sh_num {{ shv!({m}, |v| v.borrow()[__sh_pos as usize]) }} else {{ 0 }} }}"
         )
     }
 
@@ -18286,7 +18288,7 @@ impl Render {
             );
         }
         let m = self.tls(name);
-        format!("{m}.with(|v| v.borrow().get({key} as usize).cloned().unwrap_or_default())")
+        format!("shv!({m}, |v| v.borrow().get({key} as usize).cloned().unwrap_or_default())")
     }
 
     /// Array element write (index arrays; grows as needed). The value is
@@ -18330,12 +18332,12 @@ impl Render {
         if self.is_int_array(name) {
             let num = self.num_of_ref(val);
             return format!(
-                "{{ let __sh_piece = {num}; {m}.with(|v| {{ let mut b = v.borrow_mut(); let i = {key} as usize; \
+                "{{ let __sh_piece = {num}; shv!({m}, |v| {{ let mut b = v.borrow_mut(); let i = {key} as usize; \
                  if b.len() <= i {{ b.resize(i + 1, 0); }} b[i] = __sh_piece; }}); }}"
             );
         }
         format!(
-            "{{ let __sh_piece = {val}; {m}.with(|v| {{ let mut b = v.borrow_mut(); let i = {key} as usize; \
+            "{{ let __sh_piece = {val}; shv!({m}, |v| {{ let mut b = v.borrow_mut(); let i = {key} as usize; \
              if b.len() <= i {{ b.resize(i + 1, String::new()); }} b[i] = __sh_piece; }}); }}"
         )
     }
@@ -18343,18 +18345,18 @@ impl Render {
     /// Assoc-map read.
     fn assoc_get(&mut self, name: &str, key: &str) -> String {
         let m = self.tls(name);
-        format!("{m}.with(|v| v.borrow().get(&{key}).cloned().unwrap_or_default())")
+        format!("shv!({m}, |v| v.borrow().get(&{key}).cloned().unwrap_or_default())")
     }
 
     fn assoc_set(&mut self, name: &str, key: &str, val: &str) -> String {
         let m = self.tls(name);
-        format!("{m}.with(|v| {{ v.borrow_mut().insert({key}, {val}); }});")
+        format!("shv!({m}, |v| {{ v.borrow_mut().insert({key}, {val}); }});")
     }
 
     /// `${!map[@]}` keys.
     fn assoc_keys(&mut self, name: &str) -> String {
         let m = self.tls(name);
-        format!("{m}.with(|v| v.borrow().keys().cloned().collect::<Vec<String>>())")
+        format!("shv!({m}, |v| v.borrow().keys().cloned().collect::<Vec<String>>())")
     }
 
     fn array_len(&mut self, name: &str) -> String {
@@ -18364,7 +18366,7 @@ impl Render {
             return format!("{n}i64");
         }
         let m = self.tls(name);
-        format!("{m}.with(|v| v.borrow().len() as i64)")
+        format!("shv!({m}, |v| v.borrow().len() as i64)")
     }
 
     /// `${#name[@]}` as a `String`, WITHOUT the `as i64` detour:
@@ -18382,7 +18384,7 @@ impl Render {
             return format!("({n}).to_string()");
         }
         let m = self.tls(name);
-        format!("{m}.with(|v| v.borrow().len().to_string())")
+        format!("shv!({m}, |v| v.borrow().len().to_string())")
     }
 
     /// A length-valued interpolation part as usize-native text, for
@@ -18403,7 +18405,7 @@ impl Render {
                         return Some(format!("{n}"));
                     }
                     let m = self.tls(name);
-                    Some(format!("{m}.with(|v| v.borrow().len())"))
+                    Some(format!("shv!({m}, |v| v.borrow().len())"))
                 }
                 _ => None,
             },
@@ -18717,7 +18719,7 @@ impl Render {
                 if let Some(IrExpr::Str(name, _)) = args.first() {
                     if self.is_assoc(name) {
                         let m = self.tls(name);
-                        format!("{m}.with(|v| v.borrow().len() as i64)")
+                        format!("shv!({m}, |v| v.borrow().len() as i64)")
                     } else {
                         self.array_len(name)
                     }
@@ -18754,20 +18756,20 @@ impl Render {
                         // parse (t92 `max(xs)` over a literal int list)
                         if self.is_int_array(name) {
                             if func == "sum" {
-                                return format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().copied().sum::<i64>() }}");
+                                return format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().copied().sum::<i64>() }}");
                             } else if func == "max" {
-                                return format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().copied().max().unwrap_or(0) }}");
+                                return format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().copied().max().unwrap_or(0) }}");
                             } else {
-                                return format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().copied().min().unwrap_or(0) }}");
+                                return format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().copied().min().unwrap_or(0) }}");
                             }
                         }
                         let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)".to_string() } else { "s.trim().parse::<i64>().unwrap_or(0)".to_string() };
                         if func == "sum" {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).sum::<i64>() }}")
+                            format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).sum::<i64>() }}")
                         } else if func == "max" {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).max().unwrap_or(0) }}")
+                            format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).max().unwrap_or(0) }}")
                         } else {
-                            format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).min().unwrap_or(0) }}")
+                            format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).min().unwrap_or(0) }}")
                         }
                     }
                     None => "0".to_string(),
@@ -20842,11 +20844,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     let m = self.tls(&var);
                     if strip_nl {
                         self.emit(&format!(
-                            "{{ let mut __lines: Vec<String> = Vec::new(); loop {{ let (__sh_line, __sh_gotline) = {rl}; if !__sh_gotline {{ break; }} __lines.push(__sh_line); }} {m}.with(|v| *v.borrow_mut() = __lines); }}"
+                            "{{ let mut __lines: Vec<String> = Vec::new(); loop {{ let (__sh_line, __sh_gotline) = {rl}; if !__sh_gotline {{ break; }} __lines.push(__sh_line); }} shv!({m}, |v| *v.borrow_mut() = __lines); }}"
                         ));
                     } else {
                         self.emit(&format!(
-                            "{{ let mut __lines: Vec<String> = Vec::new(); loop {{ let (__sh_line, __sh_gotline) = {rl}; if !__sh_gotline {{ break; }} __lines.push(format!(\"{{}}\\n\", __sh_line)); }} {m}.with(|v| *v.borrow_mut() = __lines); }}"
+                            "{{ let mut __lines: Vec<String> = Vec::new(); loop {{ let (__sh_line, __sh_gotline) = {rl}; if !__sh_gotline {{ break; }} __lines.push(format!(\"{{}}\\n\", __sh_line)); }} shv!({m}, |v| *v.borrow_mut() = __lines); }}"
                         ));
                     }
                 }
@@ -21044,10 +21046,10 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     if self.is_num(v) { self.add_helper("num_of"); }
                     let st = if self.is_num(v) {
                         format!(
-                            "{m}.with(|v| v.set(__sh_num_of(&__sh_value)))"
+                            "shv!({m}, |v| v.set(__sh_num_of(&__sh_value)))"
                         )
                     } else {
-                        format!("{m}.with(|v| *v.borrow_mut() = __sh_value.trim().to_string())")
+                        format!("shv!({m}, |v| *v.borrow_mut() = __sh_value.trim().to_string())")
                     };
                     assigns.push(format!(
                         "if __sh_num == {} {{ let __sh_value = __sh_piece.trim_matches(|c| c == '\\'' || c == '\\\"'); {st}; }}",
@@ -22134,13 +22136,13 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         if self.is_assoc(&var) {
                             let k = self.assoc_key_expr(&key);
                             let m = self.tls(&var);
-                            let st = format!("{m}.with(|v| {{ v.borrow_mut().remove(&{k}); }});");
+                            let st = format!("shv!({m}, |v| {{ v.borrow_mut().remove(&{k}); }});");
                             self.emit(&st);
                         } else if self.is_array(&var) {
                             let m = self.tls(&var);
                             let ki = self.key_num_expr(&key);
                             let st = format!(
-                                "{m}.with(|v| {{ let mut b = v.borrow_mut(); let i = {ki} as usize; if i < b.len() {{ b[i] = String::new(); }} }});"
+                                "shv!({m}, |v| {{ let mut b = v.borrow_mut(); let i = {ki} as usize; if i < b.len() {{ b[i] = String::new(); }} }});"
                             );
                             self.emit(&st);
                         }
@@ -22271,11 +22273,11 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                     let m = self.tls(name);
                     self.add_helper("num_of");
                     lines.push(format!(
-                        "{m}.with(|v| v.set(__sh_num_of(&{get})));"
+                        "shv!({m}, |v| v.set(__sh_num_of(&{get})));"
                     ));
                 } else {
                     let m = self.tls(name);
-                    lines.push(format!("{m}.with(|v| *v.borrow_mut() = {get});"));
+                    lines.push(format!("shv!({m}, |v| *v.borrow_mut() = {get});"));
                 }
             }
         }
@@ -22501,25 +22503,28 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         // TLS String cell: CUR = `M.with(|v| INNER)`, STMT stores the
         // incremented CUR back through the same M. The read expression
         // is spelled once, inside the store's own closure.
-        if let Some(m) = cur.split(".with(|v| ").next() {
-            if m.starts_with("__SHV_") && !m.contains('.') {
-                if let Some(inner_expr) = cur.strip_prefix(&format!("{m}.with(|v| ")).and_then(|r| r.strip_suffix(")")) {
-                    let store = format!("{m}.with(|v| *v.borrow_mut() = (({cur} {d}).to_string()));");
-                    let store2 = format!("{m}.with(|v| *v.borrow_mut() = ({cur} {d}).to_string());");
+        let m = cur.strip_prefix("shv!(").and_then(|r| r.split(',').next()).map(|s| s.trim()).unwrap_or("");
+        if m.starts_with("__SHV_") && !m.contains('.') && !m.is_empty() {
+            if let Some(inner_expr) = cur.strip_prefix(&format!("shv!({m}, |v| ")).and_then(|r| r.strip_suffix(")")) {
+                    let store = format!("shv!({m}, |v| *v.borrow_mut() = (({cur} {d}).to_string()));");
+                    let store2 = format!("shv!({m}, |v| *v.borrow_mut() = ({cur} {d}).to_string());");
                     if stmt == store || stmt == store2 {
-                        return Some(format!("{{ {m}.with(|v| {{ let __sh_old = {inner_expr}; *v.borrow_mut() = (__sh_old {d}).to_string(); __sh_old }}) }}"));
+                        return Some(format!("{{ shv!({m}, |v| {{ let __sh_old = {inner_expr}; *v.borrow_mut() = (__sh_old {d}).to_string(); __sh_old }}) }}"));
                     }
                 }
             }
-        }
         // Cell<i64>: CUR = `M.with(|v| v.get())`, STMT = `M.with(|v|
         // v.set(CUR d))` with CUR possibly nested one more `.with`.
-        if let Some(m) = cur.strip_suffix(".with(|v| v.get())") {
+        let m = cur.strip_prefix("shv!(").and_then(|r| {
+            let r = r.trim_end_matches(")").trim();
+            r.strip_suffix(", |v| v.get()").map(|s| s.trim())
+        });
+        if let Some(m) = m {
             if !m.contains('.') && m.starts_with("__SHV_") {
-                let store = format!("{m}.with(|v| v.set({cur} {d}));");
-                let store2 = format!("{m}.with(|v| v.set({}.with(|v| v.get()) {d}));", cur.strip_suffix(".with(|v| v.get())").unwrap_or(""));
+                let store = format!("shv!({m}, |v| v.set({cur} {d}));");
+                let store2 = format!("shv!({m}, |v| v.set(shv!({m}, |v| v.get()) {d}));");
                 if stmt == store || stmt == store2 {
-                    return Some(format!("{{ let __sh_old = {cur}; {m}.with(|v| v.set(__sh_old {d})); __sh_old }}"));
+                    return Some(format!("{{ let __sh_old = {cur}; shv!({m}, |v| v.set(__sh_old {d})); __sh_old }}"));
                 }
             }
         }
@@ -25159,7 +25164,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             };
             // clear target
             let m = self.tls(name);
-            self.emit(&format!("{m}.with(|v| v.borrow_mut().clear());"));
+            self.emit(&format!("shv!({m}, |v| v.borrow_mut().clear());"));
             // literal items vec (strings; numeric text preserved)
             let mut lit_parts = Vec::new();
             for it in &items {
@@ -25194,7 +25199,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             }
             // push elem
             let ev = self.expr_str(elem);
-            self.emit(&format!("{m}.with(|v| v.borrow_mut().push({ev}));"));
+            self.emit(&format!("shv!({m}, |v| v.borrow_mut().push({ev}));"));
             if cond.is_some() {
                 self.depth -= 1;
                 self.emit("}");
@@ -25217,7 +25222,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             self.add_helper("cat");
             let m = self.tls(name);
             self.emit(&format!(
-                "{{ let __words = __sh_cat(&[{}]); {m}.with(|v| {{ let mut __sh_mapped = v.borrow_mut(); __sh_mapped.clear(); \
+                "{{ let __words = __sh_cat(&[{}]); shv!({m}, |v| {{ let mut __sh_mapped = v.borrow_mut(); __sh_mapped.clear(); \
                  for __sh_word in __words {{ if let Some(rest) = __sh_word.strip_prefix('[') {{ \
                  if let Some(eq) = rest.find(']') {{ let __sh_key = rest[..eq].to_string(); \
                  let __sh_value = rest[eq + 2..].to_string(); __sh_mapped.insert(__sh_key, __sh_value); }} }} }} }}); }}",
@@ -25297,13 +25302,13 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             self.add_helper("num_of");
             // int home: parse each pushed word once, on the way in
             self.emit(&format!(
-                "{m}.with(|v| {{ let mut b = v.borrow_mut(); for __sh_word in __sh_cat(&[{}]) {{ b.push(__sh_num_of(&__sh_word)); }} }});",
+                "shv!({m}, |v| {{ let mut b = v.borrow_mut(); for __sh_word in __sh_cat(&[{}]) {{ b.push(__sh_num_of(&__sh_word)); }} }});",
                 items.join(", ")
             ));
             return;
         }
         self.emit(&format!(
-            "{m}.with(|v| {{ let mut b = v.borrow_mut(); for __sh_word in __sh_cat(&[{}]) {{ b.push(__sh_word); }} }});",
+            "shv!({m}, |v| {{ let mut b = v.borrow_mut(); for __sh_word in __sh_cat(&[{}]) {{ b.push(__sh_word); }} }});",
             items.join(", ")
         ));
     }
@@ -26153,7 +26158,7 @@ fn print_cell_deref(base: &str) -> Option<String> {
                 self.mark_written(&var);
                 if self.is_assoc(&var) {
                     let m = self.tls(&var);
-                    return format!("{m}.with(|v| {{ let mut __sh_values = v.borrow().values().cloned().collect::<Vec<String>>(); __sh_values.sort(); __sh_values.join(\" \") }})");
+                    return format!("shv!({m}, |v| {{ let mut __sh_values = v.borrow().values().cloned().collect::<Vec<String>>(); __sh_values.sort(); __sh_values.join(\" \") }})");
                 }
                 if self.is_array(&var) {
                     return format!("{}.join(\" \")", self.read_arr(&var));
@@ -26221,7 +26226,7 @@ fn print_cell_deref(base: &str) -> Option<String> {
                 // `${map[@]}` / `${map[*]}` — the VALUES (bash); the
                 // `${!map[@]}` keys form is handled by the `!` branch
                 let m = self.tls(var);
-                return format!("{m}.with(|v| {{ let mut __sh_values = v.borrow().values().cloned().collect::<Vec<String>>(); __sh_values.sort(); __sh_values.join(\" \") }})");
+                return format!("shv!({m}, |v| {{ let mut __sh_values = v.borrow().values().cloned().collect::<Vec<String>>(); __sh_values.sort(); __sh_values.join(\" \") }})");
             }
             if self.is_array(var) {
                 self.mark_written(var);
@@ -26680,19 +26685,19 @@ fn print_cell_deref(base: &str) -> Option<String> {
                         let m = self.tls(name);
                         if self.is_int_array(name) {
                             if func == "sum" {
-                                return format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().copied().sum::<i64>().to_string() }}");
+                                return format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().copied().sum::<i64>().to_string() }}");
                             } else if func == "max" {
-                                return format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().copied().max().map(|v| v.to_string()).unwrap_or_default() }}");
+                                return format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().copied().max().map(|v| v.to_string()).unwrap_or_default() }}");
                             } else {
-                                return format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().copied().min().map(|v| v.to_string()).unwrap_or_default() }}");
+                                return format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().copied().min().map(|v| v.to_string()).unwrap_or_default() }}");
                             }
                         }
                         if func == "sum" {
-                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).sum::<i64>().to_string() }}") }
+                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).sum::<i64>().to_string() }}") }
                         } else if func == "max" {
-                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).max().map(|v| v.to_string()).unwrap_or_default() }}") }
+                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).max().map(|v| v.to_string()).unwrap_or_default() }}") }
                         } else {
-                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = {m}.with(|v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).min().map(|v| v.to_string()).unwrap_or_default() }}") }
+                            { let num = if self.w3_num_of { self.add_helper("num_of"); "__sh_num_of(s)" } else { "s.trim().parse::<i64>().unwrap_or(0)" }; format!("{{ let __sh_vec = shv!({m}, |v| v.borrow().clone()); __sh_vec.iter().map(|s| {num}).min().map(|v| v.to_string()).unwrap_or_default() }}") }
                         }
                     }
                     None => "String::new()".to_string(),
@@ -26708,9 +26713,9 @@ fn print_cell_deref(base: &str) -> Option<String> {
                         // and stringify only for the join (t86 `sorted()`
                         // over an int-homed factor list)
                         if self.is_int_array(name) {
-                            return format!("{{ let mut __sh_sorted = {m}.with(|v| v.borrow().clone()); __sh_sorted.sort_unstable(); __sh_sorted.dedup(); __sh_sorted.iter().map(|n| n.to_string()).collect::<Vec<String>>().join(\", \") }}");
+                            return format!("{{ let mut __sh_sorted = shv!({m}, |v| v.borrow().clone()); __sh_sorted.sort_unstable(); __sh_sorted.dedup(); __sh_sorted.iter().map(|n| n.to_string()).collect::<Vec<String>>().join(\", \") }}");
                         }
-                        { let (k1, k2, k3) = if self.w3_num_of { self.add_helper("num_of"); ("__sh_num_of(s)", "__sh_num_of(a)", "__sh_num_of(b)") } else { ("s.trim().parse::<i64>().unwrap_or(0)", "a.trim().parse::<i64>().unwrap_or(0)", "b.trim().parse::<i64>().unwrap_or(0)") }; format!("{{ let mut __sh_sorted = {m}.with(|v| v.borrow().clone()); __sh_sorted.sort_by_key(|s| {k1}); __sh_sorted.dedup_by(|a, b| {k2} == {k3});  __sh_sorted.join(\", \") }}") }
+                        { let (k1, k2, k3) = if self.w3_num_of { self.add_helper("num_of"); ("__sh_num_of(s)", "__sh_num_of(a)", "__sh_num_of(b)") } else { ("s.trim().parse::<i64>().unwrap_or(0)", "a.trim().parse::<i64>().unwrap_or(0)", "b.trim().parse::<i64>().unwrap_or(0)") }; format!("{{ let mut __sh_sorted = shv!({m}, |v| v.borrow().clone()); __sh_sorted.sort_by_key(|s| {k1}); __sh_sorted.dedup_by(|a, b| {k2} == {k3});  __sh_sorted.join(\", \") }}") }
                     }
                     None => "String::new()".to_string(),
                 }
@@ -26719,7 +26724,7 @@ fn print_cell_deref(base: &str) -> Option<String> {
                 match str_arg(args, 0) {
                     Some(name) => {
                         let m = self.tls(name);
-                        format!("{{ let mut __sh_sorted = {m}.with(|v| v.borrow().clone()); __sh_sorted.sort_by(|a, b| {{ let av: num_bigint::BigInt = a.trim().parse().unwrap_or(num_bigint::BigInt::from(0)); let bv: num_bigint::BigInt = b.trim().parse().unwrap_or(num_bigint::BigInt::from(0)); av.cmp(&bv) }}); __sh_sorted.dedup_by(|a, b| {{ let av: num_bigint::BigInt = a.trim().parse().unwrap_or(num_bigint::BigInt::from(0)); let bv: num_bigint::BigInt = b.trim().parse().unwrap_or(num_bigint::BigInt::from(0)); av == bv }});  __sh_sorted.join(\", \") }}")
+                        format!("{{ let mut __sh_sorted = shv!({m}, |v| v.borrow().clone()); __sh_sorted.sort_by(|a, b| {{ let av: num_bigint::BigInt = a.trim().parse().unwrap_or(num_bigint::BigInt::from(0)); let bv: num_bigint::BigInt = b.trim().parse().unwrap_or(num_bigint::BigInt::from(0)); av.cmp(&bv) }}); __sh_sorted.dedup_by(|a, b| {{ let av: num_bigint::BigInt = a.trim().parse().unwrap_or(num_bigint::BigInt::from(0)); let bv: num_bigint::BigInt = b.trim().parse().unwrap_or(num_bigint::BigInt::from(0)); av == bv }});  __sh_sorted.join(\", \") }}")
                     }
                     None => "String::new()".to_string(),
                 }
@@ -28049,9 +28054,9 @@ fn print_cell_deref(base: &str) -> Option<String> {
                     if *local {
                         if let Some(slot) = self.local_slots.get(&d.name).cloned() {
                             let cur = if self.is_num(&d.name) {
-                                format!("Some({})", self.tls(&d.name).to_string() + ".with(|v| v.get())")
+                                format!("Some(shv!({}, |v| v.get()))", self.tls(&d.name))
                             } else {
-                                format!("Some({}.with(|v| v.borrow().clone()))", self.tls(&d.name))
+                                format!("Some(shv!({}, |v| v.borrow().clone()))", self.tls(&d.name))
                             };
                             self.emit(&format!(
                                 "if {slot}.borrow().is_none() {{ *{slot}.borrow_mut() = {cur}; }}"
@@ -29340,7 +29345,7 @@ fn print_cell_deref(base: &str) -> Option<String> {
                 self.depth += 1;
                 self.emit(&format!("for {} in {}.flatten() {{", fl.var, iter));
                 self.depth += 1;
-                self.emit(&format!("{}.with(|v| *v.borrow_mut() = {}.clone());", m, fl.var));
+                self.emit(&format!("shv!({}, |v| *v.borrow_mut() = {}.clone());", m, fl.var));
                 for b in &fl.body {
                     self.stmt(b);
                 }
@@ -29390,11 +29395,11 @@ fn print_cell_deref(base: &str) -> Option<String> {
             }
             let m = self.tls(v);
             if self.is_num(v) {
-                pre.push(format!("let {sv} = {m}.with(|v| v.get());"));
-                post.push(format!("{m}.with(|v| v.set({sv}));"));
+                pre.push(format!("let {sv} = shv!({m}, |v| v.get());"));
+                post.push(format!("shv!({m}, |v| v.set({sv}));"));
             } else {
-                pre.push(format!("let {sv} = {m}.with(|v| v.borrow().clone());"));
-                post.push(format!("{m}.with(|v| *v.borrow_mut() = {sv});"));
+                pre.push(format!("let {sv} = shv!({m}, |v| v.borrow().clone());"));
+                post.push(format!("shv!({m}, |v| *v.borrow_mut() = {sv});"));
             }
         }
         for p in pre {
@@ -29459,9 +29464,9 @@ fn print_cell_deref(base: &str) -> Option<String> {
             let m = self.tls(v);
             let cap = self.gensym("__sh_cap");
             if self.is_num(v) {
-                pre.push(format!("let mut {cap} = {m}.with(|v| v.get());"));
+                pre.push(format!("let mut {cap} = shv!({m}, |v| v.get());"));
             } else {
-                pre.push(format!("let mut {cap} = {m}.with(|v| v.borrow().clone());"));
+                pre.push(format!("let mut {cap} = shv!({m}, |v| v.borrow().clone());"));
             }
             captured.insert(v.clone(), cap.clone());
         }
@@ -30170,6 +30175,12 @@ fn print_cell_deref(base: &str) -> Option<String> {
                 || l.contains("__SH_ASSIGN")
                 || (l.contains("fn main(") && !l.contains("fn main()"))
         });
+        // W6 varAccess: shv! macro for generated output (only when a TLS
+        // var is present, so unused-helper pruning stays clean).
+        if seen_var {
+            self.emit("macro_rules! shv { ($m:expr, $f:expr) => { $m.with($f) }; }");
+            self.emit("");
+        }
         if seen_var {
             // Measured (PLAN v199): removing this attribute puts 163
             // `non_upper_case_globals` warnings into the corpus, so it stays.
@@ -34922,7 +34933,7 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                 self.pos += 1;
                 if self.render.is_assoc(inner) {
                     let m = self.render.tls(inner);
-                    Some(format!("{m}.with(|v| v.borrow().len() as i64)"))
+                    Some(format!("shv!({m}, |v| v.borrow().len() as i64)"))
                 } else if self.render.is_array(inner) {
                     Some(self.render.array_len(inner))
                 } else {
@@ -40630,7 +40641,7 @@ echo \"n=$# 1=[$1]\"\n";
         // the write-back is the property; the accessor it is spelled through is
         // not (a render with no helper makes the cell a `let` in `main`)
         assert!(
-            out.contains("*__SHV_n.borrow_mut() = n.to_string()"),
+            out.contains("*v.borrow_mut() = n.to_string()"),
             "escaping var lost its write-back:\n{out}"
         );
     }
@@ -45261,7 +45272,7 @@ echo \"[${u//#a/Q}]\"\n";
         // captured echo folding to a bare `println!`.
         assert!(
             out.contains("__sh_sink((__SHV_v.borrow().clone()).as_bytes())")
-                || out.contains("__sh_sink((__SHV_v.with(|v| v.borrow().clone())).as_bytes())"),
+                || out.contains("__sh_sink((shv!(__SHV_v, |v| v.borrow().clone())).as_bytes())"),
             "the captured echo lost its sink routing:\n{out}"
         );
         assert!(
@@ -48263,7 +48274,7 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
         let v_out = render("f() { echo \"w=$w\"; }\nfor v in a b; do w=$v; f; done\n");
         assert!(v_out.contains("for _v in"), "loop var `v` lost its escape:\n{v_out}");
         assert!(
-            v_out.contains("__SHV_w.with(|v| *v.borrow_mut() = _v.to_string())"),
+            v_out.contains("shv!(__SHV_w, |v| *v.borrow_mut() = _v.to_string())"),
             "the store reads through the closure's cell name:\n{v_out}"
         );
     }
@@ -48773,6 +48784,20 @@ mod tok_tests {
         assert!(out.contains("println!(\"{}\", &*__SHV_z.borrow().join(\" \"));"), "{out}");
         // a non-print line keeps its clone whole
         assert!(out.contains("let w = __SHV_w.borrow().clone();"), "{out}");
+    }
+
+    #[test]
+    fn print_cell_clone_fold_retains_with_form_for_lifetime() {
+        // W4 justified residual: a thread-local cell is read through
+        // `.with(|v| v.borrow().clone())`. The clone CANNOT be peeled to
+        // `&*M.with(|v| v.borrow())`: the `Ref` returned by the closure
+        // borrows the closure's temporary guard, which is dropped when the
+        // closure returns, so `&*` is a lifetime error (rustc-verified).
+        // `M.with(|v| v.borrow())` without `&*` does not compile either,
+        // because `Ref<String>` is not `Display`. Hence these clones are
+        // load-bearing and the census retains printClone 81 (not 0).
+        let src = "fn main() {\n    println!(\"{}\", __SHV_x.with(|v| v.borrow().clone()));\n}\n".to_string();
+        assert_eq!(fold_print_cell_clone(src.clone()), src, "with-form clone must be retained");
     }
 
     #[test]
