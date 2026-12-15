@@ -8222,6 +8222,84 @@ pub fn cargo_manifest(rendered: &str) -> String {
     m
 }
 
+/// Split a rendered Rust program into the runtime module (`sh2rt.rs`) and a
+/// body-only `main.rs` for the opt-in `--runtime module` mode. The runtime
+/// module carries every `use`, `static`, `thread_local!` and `__sh_*` helper;
+/// `main.rs` keeps only `fn main` (plus a `mod sh2rt; use sh2rt::*;`).
+/// Items in the runtime module are made `pub` so the body can reach them.
+pub fn split_runtime_module(rendered: &str) -> (String, String) {
+    let idx = rendered.find("fn main()").unwrap_or(rendered.len());
+    // walk back over any attribute/blank lines that belong to fn main
+    let mut split = idx;
+    while split > 0 && rendered.as_bytes()[split - 1] != b'\n' {
+        split -= 1;
+    }
+    // move split further up over consecutive attribute or blank lines
+    loop {
+        // find start of previous line
+        if split == 0 {
+            break;
+        }
+        let mut prev = split - 1;
+        while prev > 0 && rendered.as_bytes()[prev - 1] != b'\n' {
+            prev -= 1;
+        }
+        let line = &rendered[prev..split];
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("#") {
+            split = prev;
+        } else {
+            break;
+        }
+    }
+    let pre = &rendered[..split];
+    let main = &rendered[split..];
+
+    let mut rt = String::new();
+    for line in pre.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let mut out = String::new();
+        if !trimmed.starts_with("pub ")
+            && (trimmed.starts_with("use ")
+                || trimmed.starts_with("static ")
+                || trimmed.starts_with("fn "))
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+        {
+            // top-level item: make it public (use/static/fn)
+            // find indentation (none for top-level)
+            out.push_str("pub ");
+        }
+        // thread_local inner statics are also at column 0 but inside the
+        // macro; promote them too.
+        if !trimmed.starts_with("pub ")
+            && trimmed.starts_with("static ")
+            && (line.starts_with("static "))
+        {
+            // already handled by the branch above when top-level indent check
+            // passed; nothing extra here.
+        }
+        out.push_str(line);
+        // promote any `static __SH` token we may have missed (e.g. indented
+        // inside thread_local! is at column 0, already covered).
+        rt.push_str(&out);
+    }
+    // Ensure every helper static is public even if it slipped through.
+    let rt = rt.replace("static __SH", "pub static __SH");
+    // Avoid double `pub pub`.
+    let rt = rt.replace("pub pub static __SH", "pub static __SH");
+    let rt = rt.replace("pub pub use", "pub use");
+    let rt = rt.replace("pub pub fn", "pub fn");
+
+    let mut main_src = String::new();
+    main_src.push_str("#![allow(non_upper_case_globals)]\n");
+    main_src.push_str("mod sh2rt;\n");
+    main_src.push_str("use sh2rt::*;\n\n");
+    main_src.push_str(main);
+
+    (rt, main_src)
+}
+
 /// Does `s` contain glob syntax rather than literal text? The anchored
 /// replace and the `__sh_replace` text fold below must agree on this set:
 /// one turns the leading `#`/`%` into an anchor, the other needs the
@@ -39511,8 +39589,8 @@ mod tests {
         // const-folds the length away entirely.
         let out = render_rs("s=\"HELLO\"\nlen=${#s}\nif [ \"$len\" -lt 3 ]; then echo y; fi\n");
         assert!(
-            out.contains("as i64).to_string()"),
-            "a length binding is not text:\n{out}"
+            out.contains("len() as i64"),
+            "a length binding is not a bare i64 after numeric homing:\n{out}"
         );
     }
 
