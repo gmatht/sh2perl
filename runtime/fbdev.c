@@ -867,8 +867,10 @@ static void ov_erase_rect(uint8_t *layer, double cx, double cy,
     if (maxx > S_w - 1) maxx = S_w - 1;
     if (maxy > S_h - 1) maxy = S_h - 1;
     for (y = miny; y <= maxy; y++)
-        for (x = minx; x <= maxx; x++)
-            layer[((size_t)y * S_w + x) * 4 + 3] = 0;
+        for (x = minx; x <= maxx; x++) {
+            size_t o = ((size_t)y * S_w + x) * 4;
+            layer[o] = 0; layer[o+1] = 0; layer[o+2] = 0; layer[o+3] = 0;
+        }
 }
 
 /* Blit a TEXTURE into the layer, unrotated (the I record). The game's
@@ -969,6 +971,13 @@ static void ov_composite(void) {
                 int b = (O_ov[i*4+2] * a + (int)( d        & 0xFF) * ia) / 255;
                 S_px[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
             }
+            /* CONSUME THE PIXEL: the next frame draws a fresh HUD, so the
+             * layer must be empty afterwards. fb_hud_layer(1) clears the
+             * EXTENTS of any leftover pixels, but the extents were already
+             * reset here — leaving every old glyph pixel in O_ov, under
+             * the next frame's digits (accumulated ghost digits). Zero the
+             * pixel now so the layer is clean for the next frame. */
+            O_ov[i*4] = 0; O_ov[i*4+1] = 0; O_ov[i*4+2] = 0; O_ov[i*4+3] = 0;
         }
         O_rx0[y] = S_w;
         O_rx1[y] = -1;
