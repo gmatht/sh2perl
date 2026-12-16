@@ -13965,6 +13965,18 @@ fn parse_test_primary(toks: &[String], i: &mut usize) -> String {
             match op {
                 "-z" => format!("!length({})", o),
                 "-n" => format!("length({})", o),
+                // bash `-N FILE`: exists and was modified since last read
+                // (mtime > atime, sub-second precision). Perl has no `-N`
+                // file test and its built-in stat() truncates to whole
+                // seconds, so a just-written file compares equal to its
+                // atime; Time::HiRes::stat keeps the fractional part. The
+                // empty-list result for a missing file is false.
+                "-N" => format!(
+                    "(do {{ require Time::HiRes; my @__s = Time::HiRes::stat({o}); @__s && $__s[9] > $__s[8] }})"
+                ),
+                // bash `-G FILE`: owned by effective gid; Perl has no `-G`,
+                // so compare stat's [5] (gid) with `$)` (effective gid).
+                "-G" => format!("(-e {o} && (stat({o}))[5] == $))"),
                 _ => format!("{} {}", op, o),
             }
         }
@@ -14042,6 +14054,7 @@ fn is_file_test_op(op: &str) -> bool {
         op,
         "-f" | "-d" | "-e" | "-r" | "-w" | "-x" | "-s" | "-z" | "-n"
             | "-h" | "-L" | "-a" | "-S" | "-p" | "-b" | "-c" | "-t" | "-g" | "-u" | "-k"
+            | "-N" | "-O" | "-G"
     )
 }
 

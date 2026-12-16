@@ -198,6 +198,7 @@ pub mod cat_read; // `cat [-n] FILE` → ForEachLine streaming loop (native in e
 pub mod cat_heredoc; // `cat <<'EOF'` (literal body) → a native Output print (retires the `bash -c` spawn; output-line-fold then makes it a line print)
 pub mod process_subst;
 pub mod ternary_desugar; // C frontend's `ternary(cond,a,b)` call → backend-neutral Ternary + test-call (non-estree backends)
+pub mod method_lowerings; // OFFER: `getVar(N).abs()` → ternary; statement `getVar(N).reverse()` → setVar(N, arrayItems(N).reverse())
 pub mod seq_range_for; // worker-submitted: `for i in $(seq A B)` → native numeric range loop
 /// Registered transforms. The estree worker APPENDS entries here (and a
 /// `pub mod <name>;` above) when a worker-submitted transform is accepted
@@ -511,6 +512,13 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         // gate; the census in split_inplace was hardened for activation:
         // full read+write coverage, eval/unknown refusal.)
         ("split-in-place", crate::shir_passes::split_inplace::transform),
+        // method-lowerings: backend-neutral method calls a frontend emits
+        // as MethodCall nodes — `abs` on an int receiver and `reverse` on
+        // an array receiver. The A1 ingress runs it for every frontend;
+        // the shell pipeline never emits these nodes, so it is a no-op
+        // there. `unwrap_or_default` stays in the frontend (its default
+        // depends on the frontend's type inference).
+        ("method-lowerings", method_lowerings::transform),
     ]
 }
 
