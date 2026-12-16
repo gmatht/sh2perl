@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import json
 import pathlib
 import re
 import subprocess
@@ -67,6 +68,7 @@ import stale_state as ss
 
 REPO = pathlib.Path("/home/john/src/sh2loop/sh2perl")
 VERUS = "/home/john/verus-0.2026.10.18.7d82994/verus"
+APPROVED_STATE_PATH = REPO / "scripts" / "cadet" / "v1" / "approved_state.json"
 
 # c_backend cohort (explicit separate-change rule):
 # Manifests whose source key resolves to the shared src/c_backend.rs
@@ -185,7 +187,7 @@ def stale_list():
             f = SOURCE_KEY_TO_FILE.get(key)
             if f is None:
                 continue
-            if key in ("c_backend", "c_backend-walkers"):
+            if key in _SHARED_SOURCE_KEYS() and not cohort_approved_for_one_coordinated_commit(key):
                 continue
 
             path = REPO / f
@@ -231,7 +233,7 @@ def scope_report():
             f = SOURCE_KEY_TO_FILE.get(key)
             if f is None:
                 continue
-            if key in ("c_backend", "c_backend-walkers"):
+            if key in _SHARED_SOURCE_KEYS() and not cohort_approved_for_one_coordinated_commit(key):
                 print(
                     f"{'COHORT(one-change)':18} {mf.name:42} {key:18} {old[:22]:22} "
                     f"{'88bbfbdb90cd':22} {f:34}"
@@ -306,7 +308,6 @@ def scope_report():
     print()
     print("=== shared-source cohort card ===")
     for key, card in _cohort_cards().items():
-        _add_recorded_prefix_to_card(key, card)
         print(f"  shared source key: {key}")
         print(f"    shared file: {card['shared_file']}")
         print(f"    manifest count: {card['manifest_count']}")
@@ -343,6 +344,11 @@ def _validate_hex_recorded(value: str, label: str) -> bool:
         print(f"ABORT: {label} is not a valid hex prefix/digest: {value!r}")
         return False
     return True
+
+
+def has_repinned_note(text: str) -> bool:
+    """True when the manifest text already has a '# RE-PINNED' note."""
+    return any(line.lstrip().startswith("# RE-PINNED") for line in text.splitlines())
 
 
 def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str, old_sha: str) -> bool:
@@ -435,20 +441,6 @@ def _repin_note(key: str, old_sha: str, new_sha: str, manifest_name: str) -> str
     )
 
 
-def _c_backend_cohort_names():
-    names: list[str] = []
-    for mf in sorted((REPO / "proofs/verus").glob("*_sync.txt")):
-        for line in mf.read_text().splitlines():
-            if line.lstrip().startswith("# source sha:"):
-                for k in parse_source_keys(line):
-                    if k in ("c_backend", "c_backend-walkers"):
-                        names.append(mf.name)
-                        break
-                break
-    return names
-
-
-
 def _cohort_cards() -> dict[str, dict[str, object]]:
     """One cohort card per shared-source key that currently triggers cohort
     handling instead of per-row handling.
@@ -522,7 +514,9 @@ def _cohort_refusal_reason(key: str, shared_file: str, manifest_count: int) -> s
     The reason is the same idea that already existed as refusal text; here it is
     a first-class field so the tooling can print, compare, and act on it.
     """
-    if key in ("c_backend", "c_backend-walkers"):
+    if cohort_approved_for_one_coordinated_commit(key):
+        return "none: cohort is approved for one coordinated commit"
+    if key in _SHARED_SOURCE_KEYS():
         return (
             "c_backend cohort: shared-source re-pinning of "
             f"{shared_file} across {manifest_count} manifests is one coordinated "
@@ -539,9 +533,9 @@ def _cohort_refusal_reason(key: str, shared_file: str, manifest_count: int) -> s
 def _cohort_authorization_state(key: str) -> str:
     """Current authorization state for a cohort.
 
-    Today this is always 'refused' for the c_backend cohort (the only shared
-    source that currently triggers cohort handling and is not approved). The
-    approval path is a separate, explicit call — see `mark_cohort_approved` and
+    'approved' when approved_state.json marks the key approved; 'refused' for a
+    shared-source cohort that is not approved; 'not-a-cohort' otherwise. The
+    approval path is `mark_cohort_approved` and the query is
     `cohort_approved_for_one_coordinated_commit`.
     """
     if key in _APPROVED_COHORTS():
@@ -559,8 +553,8 @@ def _cohort_approval_note(key: str) -> str:
         return ""
     return (
         f"cohort approved for one coordinated commit: shared source "
-        f"{SOURCE_KEY_TO_FILE[key]} re-pinned as one commit; "
-        "the repin pass will not touch these rows and will not refuse them per row."
+        f"{SOURCE_KEY_TO_FILE[key]} is approved; scope_report treats these "
+        "rows as repin candidates instead of refusing them."
     )
 
 
@@ -591,25 +585,43 @@ def _SHARED_SOURCE_MANIFEST_COUNT_THRESHOLD() -> int:
 
 
 def _SHARED_SOURCE_KEYS() -> set[str]:
-    return frozenset({"c_backend", "c_backend-walkers"})
+    return {"c_backend", "c_backend-walkers"}
 
 
 def _APPROVED_COHORTS() -> set[str]:
-    return frozenset()
+    """Live mutable set of approved cohort keys, read from approved_state.json."""
+    if not APPROVED_STATE_PATH.is_file():
+        return set()
+    try:
+        data = json.loads(APPROVED_STATE_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return set()
+    approved = data.get("approved", {})
+    if not isinstance(approved, dict):
+        return set()
+    return {key for key, value in approved.items() if value}
+
+
+def _write_approved_cohorts(approved: set[str]) -> None:
+    """Persist approved cohort keys to approved_state.json."""
+    APPROVED_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    data = {"approved": {key: True for key in sorted(approved)}}
+    APPROVED_STATE_PATH.write_text(json.dumps(data, indent=2) + "\n")
 
 
 def mark_cohort_approved(key: str) -> str:
     """Explicit, visible authorization signal: mark a cohort approved for one
     coordinated commit.
 
-    Returns the approval note. This is the lightweight path that turns the
-    former printed refusal into something the tooling can act on: once a cohort
-    is approved, the refusal path prints the cohort card together with the
-    approval state, and the pass will not refuse these rows per row.
+    Persists the approval to approved_state.json and returns the approval note.
+    Once a cohort is approved, scope_report treats its rows as repin candidates
+    instead of refusing them.
     """
     if key not in _SHARED_SOURCE_KEYS():
         raise ValueError(f"not a shared-source cohort key: {key!r}")
-    _APPROVED_COHORTS().add(key)
+    approved = _APPROVED_COHORTS()
+    approved.add(key)
+    _write_approved_cohorts(approved)
     return _cohort_approval_note(key)
 
 
@@ -639,29 +651,6 @@ def _recorded_proof_sha(manifest: pathlib.Path) -> str | None:
             return None
     return None
 
-
-def _add_recorded_prefix_to_card(key: str, card: dict[str, object]) -> None:
-    """Fill card["recorded_prefix"] from the manifest rows that name this shared
-    source key, so the card states the exact recorded prefix the cohort rows
-    carry today (not the cohort identity sha and not the committed blob sha).
-    """
-    names: list[str] = card.get("manifest_names", [])
-    if not names:
-        return
-    for n in names:
-        mf = REPO / "proofs/verus" / n
-        for line in mf.read_text().splitlines():
-            if line.lstrip().startswith("# source sha:"):
-                m = re.search(r"# source sha:\s*(.+)$", line)
-                if m:
-                    parsed = {
-                        km.group(1): km.group(2)
-                        for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", m.group(1))
-                    }
-                    if key in parsed:
-                        card["recorded_prefix"] = parsed[key]
-                        return
-                break
 
 def apply_repins(touched):
     for mf, key, old, new, f in touched:
@@ -755,8 +744,8 @@ def _stale_source_regression_guard(
     Fails the repin pass (prints and returns False) when the stale-source
     failure set after staging is NOT a strict subset of the stale-source
     failure set before staging. A touched row that repinned correctly must
-    leave the stale-source failure set no larger than before, and any new
-    stale-source failure anywhere in proof/verus is a regression.
+    leave the stale-source failure set strictly smaller than before, and any
+    new stale-source failure anywhere in proof/verus is a regression.
     """
     before = _stale_source_failure_keys(before_run)
     after = _stale_source_failure_keys(after_run)
@@ -765,16 +754,16 @@ def _stale_source_regression_guard(
     print(f"stale-source failures before staging: {len(before)}")
     print(f"stale-source failures after staging:  {len(after)}")
 
+    if after == before:
+        print("FAIL: stale-source failure set did not shrink after staging (not a strict subset)")
+        return False
+
     if not before.issuperset(after):
         new = after - before
         print("FAIL: stale-source failure set is not a subset of the pre-staging set")
         for mf, key in sorted(new):
             print(f"  NEW stale-source failure: {mf} [{key}]")
         return False
-
-    if before == after:
-        print("stale-source failure set unchanged by staging (no regression, no new clearance)")
-        return True
 
     cleared = before - after
     print(f"stale-source failures cleared by staging: {len(cleared)}")
