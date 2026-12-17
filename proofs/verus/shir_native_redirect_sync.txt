@@ -4,9 +4,9 @@
 [pins]
 pin pin_append_not_a_write_fold -> test pin_append_not_a_write_fold: MAPPED
 pin pin_dynamic_target_refused -> test pin_dynamic_target_refused: MAPPED
-pin pin_e_decodes_escapes -> test pin_e_decodes_escapes: MAPPED
+pin pin_e_decodes_escapes -> test echo_e_decodes_escapes: MAPPED
 pin pin_fd_other_than_one_refused -> test pin_fd_other_than_one_refused: MAPPED
-pin pin_n_clears_the_newline -> test pin_n_clears_the_newline: MAPPED
+pin pin_n_clears_the_newline -> test echo_n_clears_the_newline: MAPPED
 pin pin_non_write_command_refused -> test pin_non_write_command_refused: MAPPED
 pin pin_printf_has_no_newline -> test pin_printf_has_no_newline: MAPPED
 pin pin_two_specs_refused -> test pin_two_specs_refused: MAPPED
@@ -41,9 +41,9 @@ pins: 8
 # all suites built; per-test verdicts below
 exec pin_append_not_a_write_fold (pin_append_not_a_write_fold): PASS
 exec pin_dynamic_target_refused (pin_dynamic_target_refused): PASS
-exec pin_e_decodes_escapes (pin_e_decodes_escapes): PASS
+exec pin_e_decodes_escapes (echo_e_decodes_escapes): PASS
 exec pin_fd_other_than_one_refused (pin_fd_other_than_one_refused): PASS
-exec pin_n_clears_the_newline (pin_n_clears_the_newline): PASS
+exec pin_n_clears_the_newline (echo_n_clears_the_newline): PASS
 exec pin_non_write_command_refused (pin_non_write_command_refused): PASS
 exec pin_printf_has_no_newline (pin_printf_has_no_newline): PASS
 exec pin_two_specs_refused (pin_two_specs_refused): PASS

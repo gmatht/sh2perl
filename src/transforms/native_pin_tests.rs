@@ -1889,8 +1889,8 @@ fn pin_non_write_command_refused() {
 fn echo_n_clears_the_newline() {
     let mut stmt = rw_write("echo", &["-n", "a"], "f", "w", None);
     let code = rw_fold(&mut stmt).expect("the fold must fire");
-    assert!(code.contains("'a'"), "the emitted Perl must contain it: {code}");
-    assert!(!code.contains(", \\\"\\\\n\\\""), "the emitted Perl must not contain it: {code}");
+    assert!(code.contains("'a'; close"), "the emitted Perl must contain it: {code}");
+    assert!(!code.contains(", \"\\n\""), "the emitted Perl must not contain it: {code}");
 }
 
 /// Manifest row: `pin pin_e_decodes_escapes` in shir_native_redirect_sync.txt.

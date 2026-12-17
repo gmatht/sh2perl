@@ -2841,7 +2841,14 @@ def flip(spec: dict, text: str, passed: set[str]) -> tuple[str, list[str]]:
     eleven), so a flipped pin with no exec row would be `MAPPED but unrun` to
     check_sync — the exact contradiction this script exists to prevent. Missing
     PASS rows are therefore appended at the end of the [exec] section.
+
+    A pin can share its NAME with another spec's pin (the redirect proof has a
+    `pin_n_clears_the_newline` that is a different test from echo's), so the
+    manifest must name the ACTUAL generated test, not always the pin name.
+    `pin_to_test` carries each pin's emitted test name (the spec's `test`
+    override when it has one).
     """
+    pin_to_test = {p["pin"]: p.get("test", p["pin"]) for p in spec["pins"]}
     changed = []
     lines = text.splitlines()
     have_exec: set[str] = set()
@@ -2850,7 +2857,8 @@ def flip(spec: dict, text: str, passed: set[str]) -> tuple[str, list[str]]:
         # `pin X: UNMIRRORED (...)` (the status_reads manifests).
         m = re.match(r"^pin\s+(\w+)\s*:?\s*(?:->\s*)?UNMIRRORED", line)
         if m and m.group(1) in passed:
-            lines[i] = f"pin {m.group(1)} -> test {m.group(1)}: MAPPED"
+            t = pin_to_test.get(m.group(1), m.group(1))
+            lines[i] = f"pin {m.group(1)} -> test {t}: MAPPED"
             changed.append(m.group(1))
             continue
         # The other direction: a MAPPED row whose test no longer passes must
@@ -2867,7 +2875,8 @@ def flip(spec: dict, text: str, passed: set[str]) -> tuple[str, list[str]]:
         # A MAPPED row that names a hand-written test is re-pointed at the
         # generated one: the evidence must be the test this script ran.
         if m and m.group(1) in passed:
-            want = f"pin {m.group(1)} -> test {m.group(1)}: MAPPED"
+            t = pin_to_test.get(m.group(1), m.group(1))
+            want = f"pin {m.group(1)} -> test {t}: MAPPED"
             if line != want:
                 lines[i] = want
                 changed.append(m.group(1))
@@ -2878,7 +2887,7 @@ def flip(spec: dict, text: str, passed: set[str]) -> tuple[str, list[str]]:
         pin = m.group(1)
         have_exec.add(pin)
         if pin in passed:
-            lines[i] = f"exec {pin} ({pin}): PASS"
+            lines[i] = f"exec {pin} ({pin_to_test.get(pin, pin)}): PASS"
         elif "MAPPED" in line or "PASS" in line:
             lines[i] = f"exec {pin}: UNMIRRORED (its generated test is red)"
     missing = [p for p in passed if p not in have_exec]

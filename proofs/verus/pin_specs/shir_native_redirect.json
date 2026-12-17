@@ -89,10 +89,10 @@
       "path": "f",
       "expect": null,
       "expect_contains": [
-        "'a'"
+        "'a'; close"
       ],
       "expect_absent": [
-        ", \\\"\\\\n\\\""
+        ", \"\\n\""
       ],
       "note": "`echo -n a > f` writes `a` with no trailing newline; the emitted Perl writes 'a' and no appended newline",
       "test": "echo_n_clears_the_newline"
