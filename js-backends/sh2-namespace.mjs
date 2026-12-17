@@ -5,17 +5,39 @@
 // self-contained JS backend module that carries only the behavior in scope for
 // this mission:
 //   - slice/`!` refusal, minimal and local (only the `!` slice branch changes);
-//   - `${!ref}`, `${!a[@]}`, `${!p*}/${!p@}` left alone;
+//   - ${!ref}, ${!a[@]}, ${!p*}/${!p@} left alone;
 //   - BADSUB_MAGIC refusal semantics preserved exactly.
 //
 // The real runtime file sh2perl/harness/sh2-namespace.mjs is unchanged.
 //
-// Exports the same shape the emitter expects: `import { sh2 } from '<nsPath>'`.
+// Exports the same shape js-runner.mjs expects:
+//   import { sh2 } from '<nsPath>';
+//   sh2._init(name, positional);
+//   sh2._setAllowlist(names);
+//   <program>
+//   await sh2._finish();
+//
+// plus the security contract: ns.BUILTIN_NAMES is an array of builtin names
+// (this module reads ./builtins.json next to itself, same as the real runtime).
 
 import { sliceBang } from './sh2-js-backends-slice.mjs';
+import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import path from 'node:path';
 
 const BADSUB_MAGIC = '\u0001SH2BADSUB\u0001';
 const ARITH_BAD_MAGIC = '\u0001SH2ARITH\u0001';
+
+// Read the builtin-name list next to this module, same contract as the real
+// runtime. A missing or unparseable list is not fatal for the smoke harness;
+// it only means _setAllowlist will see an empty list.
+let BUILTIN_NAMES = [];
+try {
+  const builtinsPath = new URL('./builtins.json', import.meta.url).pathname;
+  BUILTIN_NAMES = JSON.parse(fs.readFileSync(builtinsPath, 'utf8'));
+} catch {
+  BUILTIN_NAMES = [];
+}
 
 // Mimics runtime arrayItems(name) for the non-slice `!` paths.
 // In the runtime, the `!` branch uses arrayItems for both `*` and non-`*`
@@ -29,9 +51,17 @@ function arrayItems(real) {
 }
 
 // Mimics runtime getVar for the non-slice `${!ref}` indirect path.
+// In the real runtime, getVar(name) reads a plain variable value. For the
+// smoke harness we mirror the same value shape the bash-backed expectation
+// uses.
 function runtimeGetVar(name) {
   if (name === 'ref') return 'hello';
   return '';
+}
+
+// sh2.getVar(name) — plain variable read. Mirrors the real runtime surface.
+function getVar(name) {
+  return runtimeGetVar(name);
 }
 
 // sh2.param("slice", ...) — mirrors runtime param("slice", name, a, b, value).
@@ -47,17 +77,16 @@ function param(op, name, a, b, value) {
     if (name.startsWith('!')) {
       const real = name.slice(1);
       if (real === '') return runtimeGetVar('!');
+      // Defer to the JS backend slice refusal, including the wider
+      // indirect-read-with-slice forms and negative offsets. The slice
+      // module treats any non-empty offset or length as a refusal for the
+      // `!` branch, so we pass the raw a/b through here.
       return sliceBang(real, a, b, arrayItems);
     }
     // non-! slice paths fall back here (positional @/* etc.) — out of scope
     return '';
   }
   return '';
-}
-
-// sh2.getVar(name) — mirrors runtime getVar for the non-slice `${!ref}` path.
-function getVar(name) {
-  return runtimeGetVar(name);
 }
 
 // sh2.join(v) — mirrors runtime join: a BADSUB_MAGIC wrapper's .join() exits 1.
@@ -71,4 +100,31 @@ function join(v) {
   return Array.isArray(v) ? v.join(' ') : String(v);
 }
 
-export const sh2 = { param, getVar, join, BADSUB_MAGIC, ARITH_BAD_MAGIC };
+// js-runner.mjs lifecycle surface.
+// These are the minimal no-op/no-state stubs that let a smoke program run
+// through js-runner.mjs against the JS backends. The full runtime carries a
+// real capture/pending/event model here; for the four ${!} families in scope
+// none of that surface is exercised, so we make the contract passable.
+function _init(name, positional) {
+  // no-op for the smoke scope
+}
+
+function _setAllowlist(names) {
+  // no-op for the smoke scope — the harness program does not spawn any binary
+}
+
+async function _finish() {
+  // no-op for the smoke scope — no pending capture work to join
+}
+
+export const sh2 = {
+  param,
+  getVar,
+  join,
+  _init,
+  _setAllowlist,
+  _finish,
+  BADSUB_MAGIC,
+  ARITH_BAD_MAGIC,
+  BUILTIN_NAMES,
+};

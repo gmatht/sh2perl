@@ -73,7 +73,18 @@ function classify(sliceReal, sliceDisplayNameFull) {
  *   - bare `!` (real === '') → getVar('!')
  *   - any offset or length present → refuse (bad substitution / invalid
  *     indirect expansion), do NOT do `${!name}` indirect expansion and then
- *     slice the result
+ *     slice the result. This covers all of the same shapes the runtime
+ *     refuses in the `!` slice branch:
+ *       - `${!ref:0:2}`        — sliced indirect read
+ *       - `${!ref:-2}`         — negative offset on indirect read
+ *       - `${!ref:2}`          — offset on indirect read
+ *       - `${!ref:0}`          — offset with implicit length
+ *       - `${!a[@]:0:2}`       — sliced keys/indices
+ *       - `${!a[*]:0:2}`       — sliced keys/indices (alternate subscript)
+ *       - `${!p*:0:2}`         — sliced name listing
+ *       - `${!p[@]:0:2}`       — sliced name listing (alternate subscript)
+ *       - `${!prefix@[@]:0:2}` — sliced name listing with [@] subscript
+ *       - `${!prefix*[@]:0:3}` — sliced name listing with [@] subscript
  *   - otherwise:
  *       - * → arrayItems(real)  (name listing)
  *       - otherwise → arrayItems(real)  (keys/indices path; the runtime
@@ -86,6 +97,12 @@ function classify(sliceReal, sliceDisplayNameFull) {
  *   - `${!a[@]}`    → no slice, falls through to arrayItems in the runtime.
  *   - `${!p*}`/${!p@}` → no slice, * present, falls through to arrayItems in
  *                     the runtime.
+ *
+ * Negative offsets are included in the refusal by the same rule that triggers
+ * any other offset-or-length presence: once a or b is a non-empty offset or
+ * length, bash does NOT perform `${!name}` indirect expansion and then slice
+ * the result. It refuses the whole form. We do not parse or interpret the
+ * offset value here.
  */
 function sliceBang(real, a, b, arrayItems) {
   if (real === '') return ''; // bare $! — not a slice shape we model here; mirrors runtime getVar('!') ?? ''
@@ -93,9 +110,15 @@ function sliceBang(real, a, b, arrayItems) {
   const aOff = a !== undefined && a !== null && a !== '';
   const hasSlice = aOff || (b !== undefined && b !== null && b !== '');
   if (hasSlice) {
+    // Cover the same refusal for every sliced `!` shape, including negative
+    // offsets. We do not parse the offset here; we just detect offset-or-length
+    // presence and refuse.
     const { displayName, msg } = classify(real, `!${real}`);
     return badsubRefusal(displayName, msg);
   }
+  // The non-slice paths keep the same behavior: the `*` path and the
+  // non-`*` path both fall through to arrayItems at this point. That mirrors
+  // the runtime's behavior after the refusal check.
   if (real.includes('*')) return arrayItems(real);
   return arrayItems(real);
 }
