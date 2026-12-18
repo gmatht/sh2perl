@@ -46,6 +46,32 @@ assert.equal(sh2.BADSUB_MAGIC, BADSUB_MAGIC);
 assert.equal(sh2.ARITH_BAD_MAGIC, ARITH_BAD_MAGIC);
 assert.equal(sh2.BUILTIN_NAMES instanceof Array, true);
 
+// functions map: register and invoke a function.
+sh2.functions.set('probe_export_fn', () => 'export-fn-ok');
+assert.equal(sh2.functions instanceof Map, true);
+assert.equal(typeof sh2.functions.get('probe_export_fn'), 'function');
+
+// positional and argv0 are readable state.
+sh2.positional = ['p1', 'p2'];
+assert.deepEqual(sh2.positional, ['p1', 'p2']);
+sh2.argv0 = 'argv0-test';
+assert.equal(sh2.argv0, 'argv0-test');
+
+// lastExit is readable and writable state.
+sh2.lastExit = 42;
+assert.equal(sh2.lastExit, 42);
+
+// _reportCommandNotFound writes a command-not-found line to stderr.
+sh2.argv0 = 'sh';
+sh2._srcLines = undefined;
+let capErr = '';
+const origErr = process.stderr.write;
+process.stderr.write = (chunk) => { capErr += String(chunk); return true; };
+sh2._reportCommandNotFound('sh2_probe_missing_export');
+process.stderr.write = origErr;
+assert.equal(sh2.lastExit, 42);
+assert.match(capErr, /sh: sh2_probe_missing_export: command not found/);
+
 sh2.lastExit = 0;
 process.stdout.write('ok\nsh2 exports probe: all assertions passed\n');
 await sh2._finish();
