@@ -309,7 +309,7 @@ builtins.echo = function (args) {
   const nonscalar = args.filter((a) => a !== null && typeof a === 'object');
   if (nonscalar.length === 1 && args.length === 1) {
     this.lastExit = 0;
-    process.stdout.write(String(nonscalar[0]));
+    emit(this, String(nonscalar[0]));
     return true;
   }
   let text;
@@ -317,7 +317,7 @@ builtins.echo = function (args) {
   else if (args[0] === '-e') text = args.slice(1).join(' ').replace(/\\n/g, '\n').replace(/\\t/g, '\t');
   else text = args.join(' ');
   this.lastExit = 0;
-  process.stdout.write(text + (args[0] === '-n' ? '' : '\n'));
+  emit(this, text + (args[0] === '-n' ? '' : '\n'));
   return true;
 };
 
@@ -479,6 +479,34 @@ async function _finish() {
   // no-op for the smoke scope — no pending capture work to join
 }
 
+function emit(sh, text) {
+  const t = sh.fdTargets[1];
+  if (t && t.kind === 'capture') {
+    if (t.closed) return;
+    t.buf = (typeof t.buf === 'string' ? t.buf : '') + String(text);
+  } else if (t && t.kind === 'discard') {
+    // nothing
+  } else {
+    process.stdout.write(String(text));
+  }
+}
+
+function captureSync(fn) {
+  const saved = this.fdTargets[1];
+  const savedStart = this.captureStart;
+  this.fdTargets[1] = { kind: 'capture', buf: '' };
+  this.captureStart = Date.now();
+  try {
+    fn();
+    const raw = this.fdTargets[1].buf;
+    const out = String(raw).replace(/\u0000/g, '').replace(/\n+$/, '');
+    return out;
+  } finally {
+    this.fdTargets[1] = saved;
+    this.captureStart = savedStart;
+  }
+}
+
 export const sh2 = {
   param,
   getVar,
@@ -487,6 +515,7 @@ export const sh2 = {
   fnCall,
   fnValue,
   exec,
+  captureSync,
   functions: new Map(),
   positional: [],
   argv0: 'sh',
@@ -528,3 +557,12 @@ export const sh2 = {
   ARITH_BAD_MAGIC,
   BUILTIN_NAMES,
 };
+
+// Internal capture state (non-enumerable so it stays out of the public
+// export list and the EXEC_GAP machine check).
+Object.defineProperty(sh2, 'fdTargets', {
+  value: { 0: { kind: 'stdin' }, 1: { kind: 'stdout' }, 2: { kind: 'stderr' } },
+  writable: true,
+  enumerable: false,
+});
+Object.defineProperty(sh2, 'captureStart', { value: 0, writable: true, enumerable: false });
