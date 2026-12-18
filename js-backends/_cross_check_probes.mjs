@@ -19,10 +19,13 @@ const probes = fs.readdirSync(here)
 let pass = 0;
 let fail = 0;
 for (const probe of probes) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh2-xcheck-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sh2-xcheck-'));
+  const dir = path.join(root, 'sh2perl', 'js-backends');
+  fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'sh2-namespace.mjs'), refSrc);
   fs.copyFileSync(builtinsPath, path.join(dir, 'builtins.json'));
   fs.copyFileSync(path.join(here, probe), path.join(dir, probe));
+  fs.copyFileSync(path.join(here, '..', 'js-common.mjs'), path.join(root, 'sh2perl', 'js-common.mjs'));
   const r = spawnSync(process.execPath, [probe], { cwd: dir, encoding: 'utf8' });
   if (r.status === 0) {
     pass++;
@@ -33,7 +36,7 @@ for (const probe of probes) {
     if (r.stdout) console.log(r.stdout.trim().split('\n').slice(-5).join('\n'));
     if (r.stderr) console.log(r.stderr.trim().split('\n').slice(-5).join('\n'));
   }
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true });
 }
 console.log(`cross-check: total=${probes.length} pass=${pass} fail=${fail}`);
 process.exit(fail === 0 ? 0 : 1);
