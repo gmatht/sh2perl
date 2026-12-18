@@ -481,13 +481,37 @@ async function _finish() {
 
 function emit(sh, text) {
   const t = sh.fdTargets[1];
-  if (t && t.kind === 'capture') {
+  if (!t) { process.stdout.write(String(text)); return; }
+  if (t.kind === 'capture') {
     if (t.closed) return;
     t.buf = (typeof t.buf === 'string' ? t.buf : '') + String(text);
-  } else if (t && t.kind === 'discard') {
+  } else if (t.kind === 'discard') {
     // nothing
+  } else if (t.kind === 'file') {
+    fs.appendFileSync(t.target, String(text), t.mode === 'a' ? 'utf8' : 'utf8');
+    // truncate on first write for w mode? bash truncates at open time; we already touch. Simpler: w mode writeFileSync with flag w on first? 
+  } else if (t.kind === 'string') {
+    // fd 1 string (heredoc) is read-side; writes go to stdout
+    process.stdout.write(String(text));
+  } else if (t.kind === 'closed') {
+    sh.lastExit = 1;
   } else {
     process.stdout.write(String(text));
+  }
+}
+
+function emitErr(sh, text) {
+  const t = sh.fdTargets[2];
+  if (!t) { process.stderr.write(String(text)); return; }
+  if (t.kind === 'capture') t.buf = (typeof t.buf === 'string' ? t.buf : '') + String(text);
+  else if (t.kind === 'discard') { /* nothing */ }
+  else if (t.kind === 'stdout') process.stdout.write(String(text));
+  else if (t.kind === 'file') {
+    fs.appendFileSync(t.target, String(text), t.mode === 'a' ? 'utf8' : 'utf8');
+  } else if (t.kind === 'closed') {
+    sh.lastExit = 1;
+  } else {
+    process.stderr.write(String(text));
   }
 }
 
@@ -516,6 +540,82 @@ export const sh2 = {
   fnValue,
   exec,
   captureSync,
+  redirectSync(fn, specs = []) {
+    const saved = { ...this.fdTargets };
+    const persistent = (specs || []).filter((s) => s.persist);
+    try {
+      if (!this._applyRedirectSpecs(specs, saved, true)) return false;
+      fn();
+      this._ensureRedirectFiles(specs);
+      return this.lastExit === 0;
+    } finally {
+      this.fdTargets = saved;
+      this._applyRedirectSpecs(persistent, saved, false);
+    }
+  },
+  _applyRedirectSpecs(specs, saved, check) {
+    for (const s of (specs || [])) {
+      const fd = (s.fd !== undefined) ? s.fd : (s.mode === 'r' ? 0 : 1);
+      if (s.mode === 'unsupported') throw new Error('redirect: process substitution not yet supported');
+      // fd duplication: &N
+      if (/^&\d+$/.test(String(s.target ?? ''))) {
+        const src = Number(String(s.target).slice(1));
+        this.fdTargets[fd] = saved[src] ? saved[src] : { kind: 'closed' };
+        continue;
+      }
+      // close: - or &-
+      if (String(s.target ?? '') === '&-' || String(s.target ?? '') === '-') {
+        this.fdTargets[fd] = { kind: 'closed' };
+        continue;
+      }
+      if (s.mode === 'heredoc' || s.mode === 'heredoc-tabs' || s.mode === 'herestring') {
+        let content = String(s.target ?? '');
+        if (s.mode === 'herestring') content += '\n';
+        this.fdTargets[fd] = { kind: 'string', content };
+        this.readBufs && this.readBufs.delete && this.readBufs.delete('s:' + content);
+      } else if (s.mode === 'r' || s.mode === 'r+') {
+        const target = String(s.target ?? '');
+        if (check && !fs.existsSync(target)) {
+          emitErr(this, `bash: ${target}: No such file or directory\n`);
+          this.lastExit = 1;
+          return false;
+        }
+        this.fdTargets[fd] = { kind: 'file', target, readMode: true };
+      } else if (s.mode === 'w' || s.mode === 'a' || s.mode === 'wc') {
+        const t = String(s.target ?? '');
+        if (t === '/dev/null' && process.env.SH2_ASSUME_DEVNULL !== '0') {
+          this.fdTargets[fd] = { kind: 'discard' };
+          continue;
+        }
+        if (!check && !fs.existsSync(t)) {
+          try { fs.closeSync(fs.openSync(t, 'w')); } catch { /* ignore */ }
+        }
+        if (check) {
+          try {
+            fs.closeSync(fs.openSync(t, s.mode === 'a' ? 'a' : 'w'));
+          } catch (e) {
+            emitErr(this, `bash: ${t}: ${e.code === 'EACCES' ? 'Permission denied' : e.code}\n`);
+            this.lastExit = 1;
+            return false;
+          }
+        }
+        this.fdTargets[fd] = { kind: 'file', target: t, mode: s.mode === 'wc' ? 'w' : s.mode };
+      } else {
+        throw new Error(`redirect: unknown mode ${s.mode}`);
+      }
+    }
+    return true;
+  },
+  _ensureRedirectFiles(specs) {
+    for (const s of (specs || [])) {
+      const fd = (s.fd !== undefined) ? s.fd : (s.mode === 'r' ? 0 : 1);
+      const t = this.fdTargets[fd];
+      if (t && t.kind === 'file' && (t.mode === 'w' || t.mode === 'a')) {
+        // ensure file exists (touch) if not already
+        try { if (!fs.existsSync(t.target)) fs.closeSync(fs.openSync(t.target, 'w')); } catch { /* ignore */ }
+      }
+    }
+  },
   functions: new Map(),
   positional: [],
   argv0: 'sh',
@@ -548,7 +648,7 @@ export const sh2 = {
     const msg = line > 0
       ? `${this.argv0}: line ${line}: ${cmd}: command not found\n`
       : `${this.argv0}: ${cmd}: command not found\n`;
-    process.stderr.write(msg);
+    emitErr(this, msg);
   },
   _init,
   _setAllowlist,
@@ -566,3 +666,12 @@ Object.defineProperty(sh2, 'fdTargets', {
   enumerable: false,
 });
 Object.defineProperty(sh2, 'captureStart', { value: 0, writable: true, enumerable: false });
+
+// Internal redirect helpers: keep them out of the public export list.
+for (const k of ['_applyRedirectSpecs', '_ensureRedirectFiles']) {
+  if (Object.prototype.hasOwnProperty.call(sh2, k)) {
+    const v = sh2[k];
+    delete sh2[k];
+    Object.defineProperty(sh2, k, { value: v, writable: true, enumerable: false });
+  }
+}

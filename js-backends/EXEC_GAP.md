@@ -12,6 +12,7 @@ That module exports:
 - `fnValue`
 - `exec`
 - `captureSync`
+- `redirectSync`
 - `functions`
 - `positional`
 - `argv0`
