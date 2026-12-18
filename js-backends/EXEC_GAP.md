@@ -13,6 +13,12 @@ That module exports:
 - `exec`
 - `captureSync`
 - `redirectSync`
+- `pipeline`
+- `pipelineSync`
+- `pipelineCapture`
+- `pipelineCaptureSync`
+- `pipelineInputLines`
+- `pipeStatuses`
 - `functions`
 - `positional`
 - `argv0`

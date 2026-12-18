@@ -321,6 +321,16 @@ builtins.echo = function (args) {
   return true;
 };
 
+builtins.cat = function (args) {
+  const t = this.fdTargets[0];
+  let content = '';
+  if (t && t.kind === 'string') content = t.content;
+  else if (t && t.kind === 'file') { try { content = fs.readFileSync(t.target, 'utf8'); } catch { content = ''; } }
+  this.lastExit = 0;
+  emit(this, content);
+  return true;
+};
+
 // sh2.builtin(name, args = [], env, specs) — minimal sync builtin dispatch.
 // Mirrors the reference runtime's argument flattening, marker skip and env
 // handling; redirect specs are out of scope for this JS backend slice.
@@ -616,6 +626,111 @@ export const sh2 = {
       }
     }
   },
+  pipeStatuses: [],
+  pipeline(stages, capSpec) {
+    const saved = { ...this.fdTargets };
+    let prev = null;
+    const statuses = [];
+    const producerCap = (capSpec && stages.length === 2) ? capSpec : null;
+    try {
+      for (let i = 0; i < stages.length; i++) {
+        // native stage (arrow with >=1 param): pure transform
+        if (i > 0 && prev !== null && typeof stages[i] === 'function' && stages[i].length >= 1) {
+          const r = stages[i](prev);
+          const text = Array.isArray(r) ? String(r[0] ?? '') : String(r ?? '');
+          this.lastExit = Array.isArray(r) ? (Number(r[1]) || 0) : 0;
+          statuses.push(this.lastExit);
+          if (i === stages.length - 1) { this.fdTargets[1] = saved[1]; emit(this, text); }
+          else prev = text;
+          continue;
+        }
+        if (typeof stages[i] !== 'function') {
+          prev = String(stages[i] ?? '');
+          statuses.push(this.lastExit);
+          continue;
+        }
+        if (i > 0 && prev !== null) this.fdTargets[0] = { kind: 'string', content: prev };
+        else if (i === 0) this.fdTargets[0] = saved[0];
+        if (i < stages.length - 1) this.fdTargets[1] = { kind: 'capture', buf: '' };
+        else this.fdTargets[1] = saved[1];
+        if (i === 0 && producerCap) { if (this.fdTargets[1] && this.fdTargets[1].kind === 'capture') this.fdTargets[1].cap = producerCap; }
+        stages[i]();
+        statuses.push(this.lastExit);
+        const cap = this.fdTargets[1];
+        prev = (cap && cap.kind === 'capture') ? cap.buf : null;
+      }
+      this.pipeStatuses = statuses;
+      return this.lastExit === 0;
+    } finally {
+      this.fdTargets = saved;
+    }
+  },
+  pipelineSync(stages, capSpec) {
+    const saved = { ...this.fdTargets };
+    let prev = null;
+    const statuses = [];
+    const producerCap = (capSpec && stages.length === 2) ? capSpec : null;
+    try {
+      for (let i = 0; i < stages.length; i++) {
+        if (i > 0 && prev !== null && typeof stages[i] === 'function' && stages[i].length >= 1) {
+          const r = stages[i](prev);
+          const text = Array.isArray(r) ? String(r[0] ?? '') : String(r ?? '');
+          this.lastExit = Array.isArray(r) ? (Number(r[1]) || 0) : 0;
+          statuses.push(this.lastExit);
+          if (i === stages.length - 1) { this.fdTargets[1] = saved[1]; emit(this, text); }
+          else prev = text;
+          continue;
+        }
+        if (typeof stages[i] !== 'function') {
+          prev = String(stages[i] ?? '');
+          statuses.push(this.lastExit);
+          continue;
+        }
+        if (i > 0 && prev !== null) this.fdTargets[0] = { kind: 'string', content: prev };
+        else if (i === 0) this.fdTargets[0] = saved[0];
+        if (i < stages.length - 1) this.fdTargets[1] = { kind: 'capture', buf: '' };
+        else this.fdTargets[1] = saved[1];
+        if (i === 0 && producerCap) { if (this.fdTargets[1] && this.fdTargets[1].kind === 'capture') this.fdTargets[1].cap = producerCap; }
+        stages[i]();
+        statuses.push(this.lastExit);
+        const cap = this.fdTargets[1];
+        prev = (cap && cap.kind === 'capture') ? cap.buf : null;
+      }
+      this.pipeStatuses = statuses;
+      return this.lastExit === 0;
+    } finally {
+      this.fdTargets = saved;
+    }
+  },
+  pipelineCaptureSync(stages, capSpec) {
+    const savedTarget = this.fdTargets[1];
+    const savedStart = this.captureStart;
+    this.fdTargets[1] = { kind: 'capture', buf: '' };
+    this.captureStart = Date.now();
+    try {
+      this.pipelineSync(stages, capSpec);
+      const raw = this.fdTargets[1].buf;
+      return String(raw).replace(/\u0000/g, '').replace(/\n+$/, '');
+    } finally {
+      this.fdTargets[1] = savedTarget;
+      this.captureStart = savedStart;
+    }
+  },
+  async pipelineCapture(stages, capSpec) {
+    const savedTarget = this.fdTargets[1];
+    const savedStart = this.captureStart;
+    this.fdTargets[1] = { kind: 'capture', buf: '' };
+    this.captureStart = Date.now();
+    try {
+      this.pipeline(stages, capSpec);
+      const raw = this.fdTargets[1].buf;
+      return String(raw).replace(/\u0000/g, '').replace(/\n+$/, '');
+    } finally {
+      this.fdTargets[1] = savedTarget;
+      this.captureStart = savedStart;
+    }
+  },
+  pipelineInputLines() { return []; },
   functions: new Map(),
   positional: [],
   argv0: 'sh',
