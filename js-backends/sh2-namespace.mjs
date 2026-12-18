@@ -127,6 +127,94 @@ builtins.cat = function (args) {
   return true;
 };
 
+
+builtins.mktemp = function (args) {
+  let isDir = false, dry = false, template = null, suffix = '';
+  const pos = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (a === '-d') isDir = true;
+    else if (a === '-u') dry = true;
+    else if (a === '-t' && pos.length === 0) template = path.join(os.tmpdir(), 'tmp.XXXXXXXXXX');
+    else if (a === '--suffix') suffix = String(args[++i] ?? '');
+    else if (a.startsWith('--suffix=')) suffix = a.slice(9);
+    else if (a.startsWith('-')) { /* ignore */ }
+    else pos.push(a);
+  }
+  if (pos.length === 1) template = pos[0];
+  const tpl = template ?? path.join(os.tmpdir(), 'tmp.XXXXXXXXXX');
+  const xRun = tpl.match(/X+$/);
+  if (!xRun || xRun[0].length < 3) {
+    emitErr(this, `mktemp: too few X's in template \`${tpl}'\n`);
+    this.lastExit = 1;
+    return false;
+  }
+  if (suffix.length > xRun[0].length) {
+    emitErr(this, `mktemp: suffix is too long (no room for it in the template)\n`);
+    this.lastExit = 1;
+    return false;
+  }
+  const base = tpl.slice(0, tpl.length - xRun[0].length);
+  const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const rand = (n) => Array.from({ length: n }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const name = base + rand(xRun[0].length - suffix.length) + suffix;
+    try {
+      if (dry) { emit(this, name + '\n'); this.lastExit = 0; return true; }
+      if (isDir) fs.mkdirSync(name);
+      else fs.closeSync(fs.openSync(name, 'wx'));
+      emit(this, name + '\n');
+      this.lastExit = 0;
+      return true;
+    } catch (e) {
+      if (e && e.code === 'EEXIST') continue;
+      emitErr(this, `mktemp: cannot create ${isDir ? 'directory' : 'file'} \`${name}': ${e?.message ?? e}\n`);
+      this.lastExit = 1;
+      return false;
+    }
+  }
+  emitErr(this, `mktemp: failed to create ${isDir ? 'directory' : 'file'} via template \`${tpl}'\n`);
+  this.lastExit = 1;
+  return false;
+};
+
+builtins.rm = function (args) {
+  let force = false, recursive = false;
+  const files = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') { files.push(...args.slice(i + 1)); break; }
+    else if (/^- [frR]+$/.test(a) || /^-[frR]+$/.test(a)) {
+      for (const c of String(a).slice(1)) {
+        if (c === 'f') force = true;
+        else if (c === 'r' || c === 'R') recursive = true;
+      }
+    } else if (a === '--force') force = true;
+    else if (a === '--recursive' || a === '-d' || a === '--dir') recursive = true;
+    else if (String(a).startsWith('-') && String(a).length > 1) {
+      emitErr(this, `rm: invalid option -- '${String(a)[1]}'\n`);
+      this.lastExit = 1;
+      return false;
+    } else files.push(a);
+  }
+  let failed = false;
+  for (const f of files) {
+    try {
+      if (recursive) fs.rmSync(f, { recursive: true, force });
+      else fs.unlinkSync(f);
+    } catch (e) {
+      if (e.code === 'ENOENT' && force) continue;
+      let msg = e.code === 'ENOENT' ? 'No such file or directory'
+        : (e.code === 'EISDIR' || e.code === 'EPERM') ? 'Is a directory'
+        : e.code === 'ENOTEMPTY' ? 'Directory not empty' : e.message;
+      emitErr(this, `rm: cannot remove '${f}': ${msg}\n`);
+      failed = true;
+    }
+  }
+  this.lastExit = failed ? 1 : 0;
+  return !failed;
+};
+
 // sh2.builtin(name, args = [], env, specs) — minimal sync builtin dispatch.
 // Mirrors the reference runtime's argument flattening, marker skip and env
 // handling; redirect specs are out of scope for this JS backend slice.
@@ -148,6 +236,19 @@ function builtin(name, args = [], env = undefined, specs = undefined) {
   const fn = builtins[name];
   if (typeof fn !== 'function') {
     throw new Error(`sh2.builtin: '${name}' is not a sync builtin`);
+  }
+  if (Array.isArray(specs) && specs.length > 0) {
+    const saved = { ...this.fdTargets };
+    const persistent = specs.filter((x) => x && x.persist);
+    try {
+      if (!this._applyRedirectSpecs(specs, saved, true)) return false;
+      const r = fn.call(this, flat, env);
+      this._ensureRedirectFiles(specs);
+      return r;
+    } finally {
+      this.fdTargets = saved;
+      this._applyRedirectSpecs(persistent, saved, false);
+    }
   }
   return fn.call(this, flat, env);
 }

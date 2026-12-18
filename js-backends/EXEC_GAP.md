@@ -126,6 +126,6 @@ now exported.)
 
 `${!ref}`, `${!a[@]}`, `${!p*}` / `${!p@}` are not sliced forms and were not part of this exec run.
 
-## Unsupported in source and JS backends
+## Process-substitution redirects
 
-- Process-substitution redirects (mode `unsupported`) throw `redirect: process substitution not yet supported` in both the reference runtime and the JS backends. This is not a transpose gap.
+- Supported end to end: the emitter rewrites `<(...)`/`>(...)` redirects to here-string redirects before codegen, and both runtimes apply them via builtin specs (input and output forms). Verified with generated programs under node.
