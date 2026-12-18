@@ -1,0 +1,9 @@
+# Bash reference runs for the badslice batch.
+# Each line is one shape; each should exit 1 with the expected stderr class.
+bash -c 'printf "%s\n" "${!ref:0:2}"'
+bash -c 'printf "%s\n" "${!ref:off}"'
+bash -c 'printf "%s\n" "${!ref:-off}"'
+bash -c 'printf "%s\n" "${!ref:off:len}"'
+bash -c 'printf "%s\n" "${!a[@]:0:2}"'
+bash -c 'printf "%s\n" "${!a[*]:0:2}"'
+bash -c 'printf "%s\n" "${!p*:0:2}"'

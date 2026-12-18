@@ -1,0 +1,11 @@
+// builtins.json — minimal builtin name list for the JS backends namespace.
+//
+// js-runner.mjs loads this module, reads ns.BUILTIN_NAMES, and feeds it to
+// _setAllowlist. A nonempty list is enough for the smoke harness because the
+// program does not spawn any external command. The real runtime reads this
+// file from ./builtins.json next to the module; we keep the same contract
+// here so the harness can point js-runner.mjs at sh2perl/js-backends/
+// without a missing-file error.
+[
+  "echo"
+]
