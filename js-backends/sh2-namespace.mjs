@@ -21,6 +21,7 @@
 // (this module reads ./builtins.json next to itself, same as the real runtime).
 
 import { sliceBang } from './sh2-js-backends-slice.mjs';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -100,6 +101,47 @@ function join(v) {
   return Array.isArray(v) ? v.join(' ') : String(v);
 }
 
+// sh2.exec(name, args = [], env) — minimal command route for the JS backend.
+// Mirrors the reference runtime's argument flattening and BADSUB/ARITH
+// string-marker skip; a spawn failure returns false instead of throwing.
+async function exec(name, args = [], env = undefined) {
+  if (env && typeof env === 'object') {
+    for (const [k, v] of Object.entries(env)) process.env[k] = String(v);
+  }
+  if (typeof name === 'string') {
+    const nm = name.trim();
+    if (nm === '') return true;
+    if (/\s/.test(nm)) {
+      const words = nm.split(/\s+/);
+      name = words[0];
+      args = [...words.slice(1), ...args];
+    }
+  } else if (Array.isArray(name)) {
+    const parts = name.map(String);
+    if (parts.length === 0) return true;
+    name = parts[0];
+    args = [...parts.slice(1), ...args];
+  }
+  const flat = [];
+  const flattenOne = (v) => {
+    if (v !== null && typeof v === 'object') flat.push(v);
+    else flat.push(String(v));
+  };
+  for (const a of args) {
+    if (Array.isArray(a)) { for (const x of a) flattenOne(x); }
+    else flattenOne(a);
+  }
+  for (const a of flat) {
+    if (typeof a === 'string' && (a === BADSUB_MAGIC || a === ARITH_BAD_MAGIC)) return false;
+  }
+  try {
+    const r = spawnSync(name, flat, { stdio: 'inherit' });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
 // js-runner.mjs lifecycle surface.
 // These are the minimal no-op/no-state stubs that let a smoke program run
 // through js-runner.mjs against the JS backends. The full runtime carries a
@@ -121,6 +163,7 @@ export const sh2 = {
   param,
   getVar,
   join,
+  exec,
   _init,
   _setAllowlist,
   _finish,
