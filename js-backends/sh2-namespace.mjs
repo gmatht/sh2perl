@@ -673,20 +673,7 @@ export const sh2 = {
     }
   },
   pipelineSync: function (stages, capSpec) { return this.pipeline(stages, capSpec); },
-  pipelineCaptureSync(stages, capSpec) {
-    const savedTarget = this.fdTargets[1];
-    const savedStart = this.captureStart;
-    this.fdTargets[1] = { kind: 'capture', buf: '' };
-    this.captureStart = Date.now();
-    try {
-      this.pipelineSync(stages, capSpec);
-      const raw = this.fdTargets[1].buf;
-      return String(raw).replace(/\u0000/g, '').replace(/\n+$/, '');
-    } finally {
-      this.fdTargets[1] = savedTarget;
-      this.captureStart = savedStart;
-    }
-  },
+  pipelineCaptureSync(stages, capSpec) { return this.pipelineCapture(stages, capSpec); },
   async pipelineCapture(stages, capSpec) {
     const savedTarget = this.fdTargets[1];
     const savedStart = this.captureStart;
