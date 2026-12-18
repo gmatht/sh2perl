@@ -23,11 +23,15 @@
 import { sliceBang } from './sh2-js-backends-slice.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 
 const BADSUB_MAGIC = '\u0001SH2BADSUB\u0001';
 const ARITH_BAD_MAGIC = '\u0001SH2ARITH\u0001';
+const PS_MAGIC = '\u0001SH2PS\u0001';
+const ARRAY_LIT_MAGIC = '\u0001SH2ARRLIT\u0001';
+const GLOB_MAGIC = '\u0001SH2GLOB\u0001';
 
 // Read the builtin-name list next to this module, same contract as the real
 // runtime. A missing or unparseable list is not fatal for the smoke harness;
@@ -101,6 +105,203 @@ function join(v) {
   return Array.isArray(v) ? v.join(' ') : String(v);
 }
 
+// One argument of a script-function call (fnCall). Matches the reference
+// runtime's fnArg: non-array objects pass through, flat scalar arrays become
+// String(array), and arrays with value elements stay one container.
+function isValueArray(a) {
+  if (!Array.isArray(a)) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    if (x !== null && typeof x === 'object') return true;
+  }
+  return false;
+}
+
+function fnArg(a) {
+  if (a !== null && typeof a === 'object') {
+    if (!Array.isArray(a)) return a;
+    return isValueArray(a) ? a : String(a);
+  }
+  return String(a);
+}
+
+function materializePath(content) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh2-ps-'));
+  const f = path.join(dir, 'ps');
+  if (!content.endsWith('\n')) content += '\n';
+  fs.writeFileSync(f, content);
+  return f;
+}
+
+// Minimal glob matcher used by fnCall's GLOB_MAGIC expansion.
+function parseGlob(pattern) {
+  const segs = [];
+  let i = 0;
+  const n = pattern.length;
+  while (i < n) {
+    const c = pattern[i];
+    if (c === '\\' && i + 1 < n) { segs.push({ type: 'lit', ch: pattern[i + 1] }); i += 2; continue; }
+    if (c === '*') { segs.push({ type: 'star' }); i++; continue; }
+    if (c === '?') { segs.push({ type: 'any' }); i++; continue; }
+    if (c === '[') {
+      let j = i + 1;
+      let neg = false;
+      let cls = '';
+      if (pattern[j] === '!' || pattern[j] === '^') { neg = true; j++; }
+      while (j < n && pattern[j] !== ']') { cls += pattern[j]; j++; }
+      if (j < n) { segs.push({ type: 'class', cls, neg }); i = j + 1; continue; }
+      segs.push({ type: 'lit', ch: '[' }); i++; continue;
+    }
+    if (c === '?' || c === '*' || c === '+' || c === '@' || c === '!') {
+      if (pattern[i + 1] === '(') {
+        let depth = 0;
+        let j = i + 1;
+        while (j < n) {
+          if (pattern[j] === '(') depth++;
+          else if (pattern[j] === ')') { depth--; if (depth === 0) break; }
+          j++;
+        }
+        if (j < n) {
+          const inner = pattern.slice(i + 2, j);
+          const parts = [];
+          let depth = 0;
+          let cur = '';
+          for (const ch of inner) {
+            if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            if (ch === '|' && depth === 0) { parts.push(cur); cur = ''; continue; }
+            cur += ch;
+          }
+          parts.push(cur);
+          const alts = parts.map((a) => parseGlob(a));
+          segs.push({ type: 'extglob', op: c, alts });
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+    segs.push({ type: 'lit', ch: c });
+    i++;
+  }
+  return segs;
+}
+
+function classMatch(seg, ch) {
+  const cls = seg.cls;
+  let hit = false;
+  for (let i = 0; i < cls.length; i++) {
+    if (cls[i] === '\\' && i + 1 < cls.length) { if (cls[i + 1] === ch) hit = true; i++; continue; }
+    if (cls[i + 1] === '-' && cls[i + 2] !== undefined && cls[i + 2] !== ']') {
+      if (cls[i] <= ch && ch <= cls[i + 2]) hit = true;
+      i += 2;
+      continue;
+    }
+    if (cls[i] === ch) hit = true;
+  }
+  return seg.neg ? !hit : hit;
+}
+
+function matchEnds(segs, si, s, j) {
+  if (si === segs.length) return j <= s.length ? [j] : [];
+  const seg = segs[si];
+  if (seg.type === 'lit') {
+    if (s.startsWith(seg.ch, j)) return matchEnds(segs, si + 1, s, j + seg.ch.length);
+    return [];
+  }
+  if (seg.type === 'any') {
+    if (j >= s.length) return [];
+    return matchEnds(segs, si + 1, s, j + 1);
+  }
+  if (seg.type === 'star') {
+    const out = [];
+    for (let k = j; k <= s.length; k++) out.push(...matchEnds(segs, si + 1, s, k));
+    return out;
+  }
+  if (seg.type === 'class') {
+    if (j >= s.length) return [];
+    return classMatch(seg, s[j]) ? matchEnds(segs, si + 1, s, j + 1) : [];
+  }
+  const out = [];
+  for (const g of extglobEnds(seg, s, j)) out.push(...matchEnds(segs, si + 1, s, g));
+  return out;
+}
+
+function extglobEnds(seg, s, j) {
+  const seen = new Set();
+  const add = (k) => { if (!seen.has(k)) seen.add(k); };
+  const alts = seg.alts;
+  if (seg.op === '@') {
+    for (const a of alts) for (const k of matchEnds(a, 0, s, j)) add(k);
+  } else if (seg.op === '?') {
+    add(j);
+    for (const a of alts) for (const k of matchEnds(a, 0, s, j)) add(k);
+  } else if (seg.op === '!') {
+    for (let k = j; k <= s.length; k++) {
+      let matched = false;
+      for (const a of alts) if (matchEnds(a, 0, s, j).includes(k)) { matched = true; break; }
+      if (!matched) add(k);
+    }
+  } else {
+    let frontier = [];
+    for (const a of alts) for (const k of matchEnds(a, 0, s, j)) add(k);
+    if (seg.op === '*') add(j);
+    frontier = [...seen];
+    for (let round = 0; round < s.length + 2; round++) {
+      let grew = false;
+      for (const f of frontier) {
+        for (const a of alts) for (const k of matchEnds(a, 0, s, f)) {
+          if (!seen.has(k)) { seen.add(k); grew = true; }
+        }
+      }
+      if (!grew) break;
+      frontier = [...seen];
+    }
+  }
+  return [...seen].sort((x, y) => x - y);
+}
+
+function globMatch(pattern, value) {
+  const s = String(value);
+  try {
+    const ends = matchEnds(parseGlob(pattern), 0, s, 0);
+    return ends.includes(s.length);
+  } catch { return false; }
+}
+
+function globExpand(pattern) {
+  const parts = pattern.split('/');
+  let dirs = [''];
+  let i = 0;
+  if (parts[0] === '') { dirs = ['/']; i = 1; }
+  for (; i < parts.length; i++) {
+    const part = parts[i];
+    const last = i === parts.length - 1;
+    const next = [];
+    for (const d of dirs) {
+      const base = d === '' ? '.' : d;
+      let entries;
+      try { entries = fs.readdirSync(base, { withFileTypes: true }); } catch { continue; }
+      for (const ent of entries) {
+        const name = ent.name;
+        if (name.startsWith('.') && !part.startsWith('.')) continue;
+        if (!globMatch(part, name)) continue;
+        const p = d === '/' ? '/' + name : (d === '' ? name : d + '/' + name);
+        if (last) next.push(p);
+        else if (ent.isDirectory()) next.push(p);
+      }
+    }
+    dirs = next;
+  }
+  return dirs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+// Control signal used by sh2.return and caught by fnCall.
+class Signal {
+  constructor(kind, value, raw) { this.kind = kind; this.value = value; this.raw = raw; }
+}
+
+function isSignal(e, kind) { return e instanceof Signal && e.kind === kind; }
+
 // Minimal sync builtin table matching the reference runtime's echo path.
 const builtins = {};
 builtins.echo = function (args) {
@@ -142,6 +343,61 @@ function builtin(name, args = [], env = undefined, specs = undefined) {
     throw new Error(`sh2.builtin: '${name}' is not a sync builtin`);
   }
   return fn.call(this, flat, env);
+}
+
+// sh2.fnCall(name, args = []) — minimal sync script-function dispatch.
+// Mirrors the reference runtime: fnArg flattening, magic-marker handling,
+// positional save/restore, RETURN-signal unwinding, builtin fallback and
+// command-not-found status 127.
+function fnCall(name, args = []) {
+  const flat = [];
+  for (const a of args) {
+    if (Array.isArray(a) && !isValueArray(a)) flat.push(...a.map(fnArg));
+    else flat.push(fnArg(a));
+  }
+  for (let i = 0; i < flat.length; i++) {
+    if (typeof flat[i] !== 'string' || flat[i].charCodeAt(0) !== 1) continue;
+    if (flat[i] === ARRAY_LIT_MAGIC) {
+      flat.splice(i, 1);
+      i--;
+      continue;
+    }
+    if (flat[i] === BADSUB_MAGIC || flat[i] === ARITH_BAD_MAGIC) {
+      this.lastExit = 1;
+      return false;
+    }
+    if (flat[i].startsWith(PS_MAGIC)) {
+      flat[i] = materializePath(flat[i].slice(PS_MAGIC.length));
+    } else if (flat[i].startsWith(GLOB_MAGIC)) {
+      const pat = flat[i].slice(GLOB_MAGIC.length);
+      const hits = globExpand(pat);
+      if (hits.length > 0) flat.splice(i, 1, ...hits);
+      else flat[i] = pat;
+    }
+  }
+  const fn = this.functions.get(name);
+  if (typeof fn !== 'function') {
+    if (typeof builtins[name] === 'function') {
+      return builtins[name].call(this, flat);
+    }
+    this._reportCommandNotFound(name);
+    this.lastExit = 127;
+    return false;
+  }
+  const saved = this.positional;
+  this.positional = flat;
+  let r;
+  try {
+    r = fn(...flat);
+  } catch (e) {
+    if (isSignal(e, 'RETURN')) r = undefined;
+    else throw e;
+  } finally {
+    this.positional = saved;
+  }
+  if (typeof r === 'string' && (r === '0' || r === '1')) this.lastExit = Number(r);
+  else if (typeof r === 'number') this.lastExit = r;
+  return this.lastExit === 0;
 }
 
 // sh2.exec(name, args = [], env) — minimal command route for the JS backend.
@@ -195,7 +451,8 @@ async function exec(name, args = [], env = undefined) {
 // real capture/pending/event model here; for the four ${!} families in scope
 // none of that surface is exercised, so we make the contract passable.
 function _init(name, positional) {
-  // no-op for the smoke scope
+  if (name !== undefined) this.argv0 = name;
+  if (positional) this.positional = [...positional];
 }
 
 function _setAllowlist(names) {
@@ -211,7 +468,37 @@ export const sh2 = {
   getVar,
   join,
   builtin,
+  fnCall,
   exec,
+  functions: new Map(),
+  positional: [],
+  argv0: 'sh',
+  lastExit: 0,
+  return(value) {
+    this.lastExit = value === undefined || value === null ? 0 : Number(value);
+    throw new Signal('RETURN', this.lastExit, value);
+  },
+  isReturnSignal(e) {
+    return isSignal(e, 'RETURN');
+  },
+  _reportCommandNotFound(cmd) {
+    if (!this._srcLines) {
+      this._srcLines = [];
+      try { this._srcLines = fs.readFileSync(this.argv0, 'utf8').split('\n'); } catch { /* no source */ }
+    }
+    let line = 0;
+    if (this._srcLines.length > 0) {
+      const esc = String(cmd).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(^|[^A-Za-z0-9_./+-])${esc}([^A-Za-z0-9_]|$)`);
+      for (let i = 0; i < this._srcLines.length; i++) {
+        if (re.test(this._srcLines[i])) line = i + 1;
+      }
+    }
+    const msg = line > 0
+      ? `${this.argv0}: line ${line}: ${cmd}: command not found\n`
+      : `${this.argv0}: ${cmd}: command not found\n`;
+    process.stderr.write(msg);
+  },
   _init,
   _setAllowlist,
   _finish,
