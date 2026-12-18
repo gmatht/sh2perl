@@ -16674,6 +16674,8 @@ mod tests {
 #[cfg(test)]
 mod w6_tests;
 #[cfg(test)]
+mod w7_tests;
+#[cfg(test)]
 mod word_split_tests;
 #[cfg(test)]
 mod m6_verifier;
