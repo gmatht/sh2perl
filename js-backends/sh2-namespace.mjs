@@ -72,7 +72,6 @@ function getVar(name) {
 // sh2.param("slice", ...) — mirrors runtime param("slice", name, a, b, value).
 function param(op, name, a, b, value) {
   if (op !== 'slice') throw new Error(`sh2.param: unknown op ${op}`);
-  if (op === 'slice') {
     // #arr[@] length path
     if (name.startsWith('#')) {
       const real = name.slice(1);
@@ -91,8 +90,7 @@ function param(op, name, a, b, value) {
     }
     // non-! slice paths fall back here (positional @/* etc.) — out of scope
     return '';
-  }
-  return '';
+
 }
 
 // sh2.join(v) — mirrors runtime join: a BADSUB_MAGIC wrapper's .join() exits 1.
@@ -674,43 +672,7 @@ export const sh2 = {
       this.fdTargets = saved;
     }
   },
-  pipelineSync(stages, capSpec) {
-    const saved = { ...this.fdTargets };
-    let prev = null;
-    const statuses = [];
-    const producerCap = (capSpec && stages.length === 2) ? capSpec : null;
-    try {
-      for (let i = 0; i < stages.length; i++) {
-        if (i > 0 && prev !== null && typeof stages[i] === 'function' && stages[i].length >= 1) {
-          const r = stages[i](prev);
-          const text = Array.isArray(r) ? String(r[0] ?? '') : String(r ?? '');
-          this.lastExit = Array.isArray(r) ? (Number(r[1]) || 0) : 0;
-          statuses.push(this.lastExit);
-          if (i === stages.length - 1) { this.fdTargets[1] = saved[1]; emit(this, text); }
-          else prev = text;
-          continue;
-        }
-        if (typeof stages[i] !== 'function') {
-          prev = String(stages[i] ?? '');
-          statuses.push(this.lastExit);
-          continue;
-        }
-        if (i > 0 && prev !== null) this.fdTargets[0] = { kind: 'string', content: prev };
-        else if (i === 0) this.fdTargets[0] = saved[0];
-        if (i < stages.length - 1) this.fdTargets[1] = { kind: 'capture', buf: '' };
-        else this.fdTargets[1] = saved[1];
-        if (i === 0 && producerCap) { if (this.fdTargets[1] && this.fdTargets[1].kind === 'capture') this.fdTargets[1].cap = producerCap; }
-        stages[i]();
-        statuses.push(this.lastExit);
-        const cap = this.fdTargets[1];
-        prev = (cap && cap.kind === 'capture') ? cap.buf : null;
-      }
-      this.pipeStatuses = statuses;
-      return this.lastExit === 0;
-    } finally {
-      this.fdTargets = saved;
-    }
-  },
+  pipelineSync: function (stages, capSpec) { return this.pipeline(stages, capSpec); },
   pipelineCaptureSync(stages, capSpec) {
     const savedTarget = this.fdTargets[1];
     const savedStart = this.captureStart;
