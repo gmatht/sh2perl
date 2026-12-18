@@ -155,6 +155,7 @@ function parseGlob(pattern) {
     }
     if (c === '?' || c === '*' || c === '+' || c === '@' || c === '!') {
       if (pattern[i + 1] === '(') {
+        // find the matching close paren (nested groups)
         let depth = 0;
         let j = i + 1;
         while (j < n) {
@@ -164,17 +165,7 @@ function parseGlob(pattern) {
         }
         if (j < n) {
           const inner = pattern.slice(i + 2, j);
-          const parts = [];
-          let depth = 0;
-          let cur = '';
-          for (const ch of inner) {
-            if (ch === '(') depth++;
-            else if (ch === ')') depth--;
-            if (ch === '|' && depth === 0) { parts.push(cur); cur = ''; continue; }
-            cur += ch;
-          }
-          parts.push(cur);
-          const alts = parts.map((a) => parseGlob(a));
+          const alts = splitTopLevel(inner).map(a => parseGlob(a));
           segs.push({ type: 'extglob', op: c, alts });
           i = j + 1;
           continue;
@@ -188,6 +179,7 @@ function parseGlob(pattern) {
 }
 
 function classMatch(seg, ch) {
+  // support ranges a-z, leading ] as literal, ! or ^ negation
   const cls = seg.cls;
   let hit = false;
   for (let i = 0; i < cls.length; i++) {
@@ -200,6 +192,20 @@ function classMatch(seg, ch) {
     if (cls[i] === ch) hit = true;
   }
   return seg.neg ? !hit : hit;
+}
+
+function splitTopLevel(s) {
+  const parts = [];
+  let depth = 0;
+  let cur = '';
+  for (const ch of s) {
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    if (ch === '|' && depth === 0) { parts.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
 }
 
 function matchEnds(segs, si, s, j) {
@@ -222,8 +228,10 @@ function matchEnds(segs, si, s, j) {
     if (j >= s.length) return [];
     return classMatch(seg, s[j]) ? matchEnds(segs, si + 1, s, j + 1) : [];
   }
+  // extglob group
+  const ge = extglobEnds(seg, s, j);
   const out = [];
-  for (const g of extglobEnds(seg, s, j)) out.push(...matchEnds(segs, si + 1, s, g));
+  for (const g of ge) out.push(...matchEnds(segs, si + 1, s, g));
   return out;
 }
 
@@ -234,18 +242,18 @@ function extglobEnds(seg, s, j) {
   if (seg.op === '@') {
     for (const a of alts) for (const k of matchEnds(a, 0, s, j)) add(k);
   } else if (seg.op === '?') {
-    add(j);
+    add(j); // empty match
     for (const a of alts) for (const k of matchEnds(a, 0, s, j)) add(k);
-  } else if (seg.op === '!') {
+  } else if (seg.op === '!' ) {
     for (let k = j; k <= s.length; k++) {
       let matched = false;
       for (const a of alts) if (matchEnds(a, 0, s, j).includes(k)) { matched = true; break; }
       if (!matched) add(k);
     }
-  } else {
+  } else { // '*' and '+' — one or more repetitions
     let frontier = [];
     for (const a of alts) for (const k of matchEnds(a, 0, s, j)) add(k);
-    if (seg.op === '*') add(j);
+    if (seg.op === '*') add(j); // zero repetitions
     frontier = [...seen];
     for (let round = 0; round < s.length + 2; round++) {
       let grew = false;
