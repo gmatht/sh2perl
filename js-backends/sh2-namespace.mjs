@@ -688,7 +688,6 @@ export const sh2 = {
       this.captureStart = savedStart;
     }
   },
-  pipelineInputLines() { return []; },
   functions: new Map(),
   positional: [],
   argv0: 'sh',

@@ -17,7 +17,6 @@ That module exports:
 - `pipelineSync`
 - `pipelineCapture`
 - `pipelineCaptureSync`
-- `pipelineInputLines`
 - `pipeStatuses`
 - `functions`
 - `positional`
