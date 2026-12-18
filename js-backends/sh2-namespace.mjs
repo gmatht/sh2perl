@@ -370,6 +370,15 @@ function builtin(name, args = [], env = undefined, specs = undefined) {
 // callee's value (fnValue). Everything else (flattening, magic markers,
 // positional save/restore, builtin fallback, command-not-found 127,
 // RETURN-signal handling) is identical between the two.
+function flattenArgList(args, perElem) {
+  const out = [];
+  for (const a of args) {
+    if (Array.isArray(a)) { for (const x of a) out.push(perElem(x)); }
+    else out.push(perElem(a));
+  }
+  return out;
+}
+
 function callScriptFunction(name, args = [], valueMode = false) {
   const flat = [];
   for (const a of args) {
@@ -456,15 +465,7 @@ async function exec(name, args = [], env = undefined) {
     name = parts[0];
     args = [...parts.slice(1), ...args];
   }
-  const flat = [];
-  const flattenOne = (v) => {
-    if (v !== null && typeof v === 'object') flat.push(v);
-    else flat.push(String(v));
-  };
-  for (const a of args) {
-    if (Array.isArray(a)) { for (const x of a) flattenOne(x); }
-    else flattenOne(a);
-  }
+  const flat = flattenArgList(args, (v) => (v !== null && typeof v === 'object') ? v : String(v));
   for (const a of flat) {
     if (typeof a === 'string' && (a === BADSUB_MAGIC || a === ARITH_BAD_MAGIC)) return false;
   }
