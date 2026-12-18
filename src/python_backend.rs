@@ -7442,22 +7442,37 @@ impl Render {
         if !spec.is_capture() {
             return None;
         }
-        // `$(cmd 2>err)`: the diagnostics go to a file, so the value rides
-        // `__sh_cap_fd` (the one capture helper with a stderr channel) rather
-        // than `__sh_cap`'s `2>&1`-style `__err`.
-        if let Some(StderrTarget::File(path)) = &spec.stderr {
-            if spec.stdin.is_some() {
-                return None;
+        // `$(cmd 2>err)` (no stdin): the diagnostics go to a file, so the
+        // value rides `__sh_cap_fd` (the one capture helper with a stderr
+        // channel) rather than `__sh_cap`'s `2>&1`-style `__err`.
+        // `$(cmd < file 2>err)` (M6c): the same, but the stdin is a file,
+        // so it rides `__sh_cap_file` with its `__err` channel.
+        if let Some(StderrTarget::File(errpath)) = &spec.stderr {
+            if let Some(StdinPayload::File(ref p)) = spec.stdin {
+                let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
+                let path = self.expr(p);
+                let err = self.expr(errpath);
+                self.need_cap_file = true;
+                self.need_subprocess = true;
+                let append_arg = if spec.stderr_append { ", __err_append=True" } else { "" };
+                return Some(format!(
+                    "__sh_cap_file([{}], {path}, __err={err}{append_arg})",
+                    argv.join(", ")
+                ));
             }
-            let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
-            let err = self.expr(path);
-            let env = self.bash_env();
-            self.need_cap_fd = true;
-            self.need_subprocess = true;
-            return Some(format!(
-                "__sh_cap_fd([{}], {env}, {err})",
-                argv.join(", ")
-            ));
+            if spec.stdin.is_none() {
+                let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
+                let err = self.expr(errpath);
+                let env = self.bash_env();
+                self.need_cap_fd = true;
+                self.need_subprocess = true;
+                let append_arg = if spec.stderr_append { ", __err_append=True" } else { "" };
+                return Some(format!(
+                    "__sh_cap_fd([{}], {env}, {err}{append_arg})",
+                    argv.join(", ")
+                ));
+            }
+            return None;
         }
         let err = if spec.stderr.is_some() { ", __err=True" } else { "" };
         let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
@@ -7469,7 +7484,14 @@ impl Render {
             Some(StdinPayload::File(ref p)) => {
                 self.need_cap_file = true;
                 let path = self.expr(p);
-                format!("__sh_cap_file([{argv_str}], {path})")
+                // M6c: a file stdin with a merged stderr (`2>&1`) folds
+                // stderr into the captured value (subprocess.STDOUT).
+                let err_arg = if spec.stderr.is_some() {
+                    ", __err=True"
+                } else {
+                    ""
+                };
+                format!("__sh_cap_file([{argv_str}], {path}{err_arg})")
             }
             Some(StdinPayload::HereString(ref d)) => {
                 let env = self.cap_env();
@@ -14545,12 +14567,12 @@ impl Render {
             self.emit("");
         }
         if self.need_cap_fd {
-            self.emit("def __sh_cap_fd(argv, env, __err=None):");
+            self.emit("def __sh_cap_fd(argv, env, __err=None, __err_append=False):");
             self.emit("    import subprocess");
             // same word-list flattening as __sh_exec (`"${cmd[@]}"`
             // arrives as ONE list element standing for several words)
             self.emit("    argv = [str(_x) for _a in argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
-            self.emit("    __e = open(__err, 'w') if __err else None");
+            self.emit("    __e = open(__err, 'a' if __err_append else 'w') if __err else None");
             self.emit("    try:");
             self.emit("        __r = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=__e)");
             self.emit("    finally:");
@@ -14695,15 +14717,27 @@ impl Render {
             // read can reach it (bash sets `$?` to the command, or to 1 when
             // the redirect itself fails).
             let cap_rc = self.cap_keeps_rc();
-            self.emit("def __sh_cap_file(argv, path):");
+            self.emit("def __sh_cap_file(argv, path, __err=None, __err_append=False):");
             self.emit("    import subprocess");
             if cap_rc {
                 self.emit("    global __sh_rc");
             }
             self.emit("    argv = [str(_x) for _a in argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
+            self.emit("    __e = None");
             self.emit("    try:");
             self.emit("        with open(path, \"rb\") as _f:");
-            self.emit("            __r = subprocess.run(argv, stdin=_f, stdout=subprocess.PIPE)");
+            self.emit("            if __err is True:");
+            self.emit("                __stderr = subprocess.STDOUT");
+            self.emit("            elif isinstance(__err, str):");
+            self.emit("                __e = open(__err, \"a\" if __err_append else \"w\")");
+            self.emit("                __stderr = __e");
+            self.emit("            else:");
+            self.emit("                __stderr = None");
+            self.emit("            try:");
+            self.emit("                __r = subprocess.run(argv, stdin=_f, stdout=subprocess.PIPE, stderr=__stderr)");
+            self.emit("            finally:");
+            self.emit("                if __e:");
+            self.emit("                    __e.close()");
             self.emit("    except OSError:");
             if cap_rc {
                 self.emit("        __sh_rc = 1");

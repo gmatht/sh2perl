@@ -49,6 +49,8 @@ pub struct RunSpec {
     /// join the captured value. Only representable because the run is a
     /// CAPTURE — a statement's `2>&1` would send stderr to the real stdout.
     pub stderr: Option<StderrTarget>,
+    /// Whether a stderr FILE target was opened in append mode (`2>>`).
+    pub stderr_append: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,11 +107,16 @@ impl RunSpec {
                 .argv
                 .iter()
                 .any(|w| matches!(w, IrExpr::Str(s, _) if s.is_empty()))
-            && !(self.stderr.is_some() && matches!(self.stdin, Some(StdinPayload::File(_))))
-            // a stderr FILE rides `__sh_cap_fd`, whose argv runs with no
-            // stdin channel: a herestring/file payload would be dropped.
+            // A stderr FILE beside a herestring/heredoc payload has no helper
+            // (`__sh_here` has no stderr channel and `__sh_cap`'s `__err` is a
+            // merge, not a file), so that shape keeps the shell text. A file
+            // stdin with a stderr file/merge is a capture: `__sh_cap_file`
+            // carries both (M6c).
             && !(matches!(self.stderr, Some(StderrTarget::File(_)))
-                && self.stdin.is_some())
+                && matches!(
+                    self.stdin,
+                    Some(StdinPayload::HereString(_)) | Some(StdinPayload::Heredoc(_))
+                ))
     }
 }
 
@@ -412,6 +419,7 @@ fn run_spec_parts_impl(
     let mut stdin = None;
     let mut stdout = None;
     let mut stderr = None;
+    let mut stderr_append = false;
     for r in redirects {
         // bash's default descriptor depends on the operator: an input
         // redirect (`<`, `<<<`) targets fd 0, an output one fd 1. A caller
@@ -443,10 +451,13 @@ fn run_spec_parts_impl(
                 }
                 stdin = Some(StdinPayload::File(r.target.clone()));
             }
-            // `2> file` — a real file target, order-independent beside a
-            // separate `>out`. A dup OTHER than `&1` (`2>&3`) is not a file.
-            (2, "w") if stderr.is_none() && !matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) => {
+            // `2> file` / `2>> file` — a real file target, order-independent
+            // beside a separate `>out`. A dup OTHER than `&1` (`2>&3`) is not
+            // a file. Append (`2>>`) is representable now: the capture helper
+            // opens with "a" when stderr_append is set (M6c).
+            (2, "w") | (2, "a") if stderr.is_none() && !matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) => {
                 stderr = Some(StderrTarget::File(r.target.clone()));
+                stderr_append = r.mode == "a";
             }
             (2, "w") if stderr.is_none() && matches!(&r.target, IrExpr::Str(t, _) if t == "&1") => {
                 // `2>&1`: merge fd 2 into the CURRENT fd 1. Exact only while
@@ -481,6 +492,7 @@ fn run_spec_parts_impl(
         stdin,
         stdout,
         stderr,
+        stderr_append,
     })
 }
 
@@ -633,18 +645,20 @@ mod tests {
             got.stderr,
             Some(StderrTarget::File(s("/dev/null")))
         );
-        // `2>&3` is a dup, not a file; `2>>` needs an append the capture
-        // helper does not open.
+        // `2>&3` is a dup, not a file.
         assert!(run_spec(&[IrStmt::Redirect {
             inner: vec![IrStmt::Expr(call(&["stat", "/nope"]))],
             redirects: vec![mk(2, "w", "&3")],
         }])
         .is_none());
-        assert!(run_spec(&[IrStmt::Redirect {
+        // `2>>` is now representable (M6c): the helper opens with "a".
+        let got = run_spec(&[IrStmt::Redirect {
             inner: vec![IrStmt::Expr(call(&["stat", "/nope"]))],
             redirects: vec![mk(2, "a", "log")],
         }])
-        .is_none());
+        .expect("2>> file");
+        assert_eq!(got.stderr, Some(StderrTarget::File(s("log"))));
+        assert!(got.stderr_append);
     }
 
     #[test]
@@ -777,8 +791,8 @@ mod tests {
         assert!(cap(vec![here(s("x")), mk(2, "w", "&1")]).is_capture());
         // the capture is the value: a stdout file is not a capture
         assert!(!cap(vec![out("/dev/null", "w")]).is_capture());
-        // `__sh_cap_file` has no stderr channel
-        assert!(!cap(vec![
+        // M6c: `__sh_cap_file` now carries a stderr merge too.
+        assert!(cap(vec![
             IrRedirect {
                 fd: Some(0),
                 mode: "r".to_string(),
