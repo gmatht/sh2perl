@@ -126,3 +126,7 @@ now exported.)
 ## Non-slice `!` forms are out of scope for this note
 
 `${!ref}`, `${!a[@]}`, `${!p*}` / `${!p@}` are not sliced forms and were not part of this exec run.
+
+## Unsupported in source and JS backends
+
+- Process-substitution redirects (mode `unsupported`) throw `redirect: process substitution not yet supported` in both the reference runtime and the JS backends. This is not a transpose gap.
