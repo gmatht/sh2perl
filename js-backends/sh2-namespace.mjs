@@ -101,9 +101,53 @@ function join(v) {
   return Array.isArray(v) ? v.join(' ') : String(v);
 }
 
+// Minimal sync builtin table matching the reference runtime's echo path.
+const builtins = {};
+builtins.echo = function (args) {
+  const nonscalar = args.filter((a) => a !== null && typeof a === 'object');
+  if (nonscalar.length === 1 && args.length === 1) {
+    this.lastExit = 0;
+    process.stdout.write(String(nonscalar[0]));
+    return true;
+  }
+  let text;
+  if (args[0] === '-n') text = args.slice(1).join(' ');
+  else if (args[0] === '-e') text = args.slice(1).join(' ').replace(/\\n/g, '\n').replace(/\\t/g, '\t');
+  else text = args.join(' ');
+  this.lastExit = 0;
+  process.stdout.write(text + (args[0] === '-n' ? '' : '\n'));
+  return true;
+};
+
+// sh2.builtin(name, args = [], env, specs) — minimal sync builtin dispatch.
+// Mirrors the reference runtime's argument flattening, marker skip and env
+// handling; redirect specs are out of scope for this JS backend slice.
+function builtin(name, args = [], env = undefined, specs = undefined) {
+  if (env && typeof env === 'object') {
+    for (const [k, v] of Object.entries(env)) process.env[k] = String(v);
+  }
+  const flat = [];
+  for (const a of args) {
+    if (Array.isArray(a)) flat.push(...a.map(String));
+    else flat.push(String(a));
+  }
+  for (const a of flat) {
+    if (typeof a === 'string' && (a === BADSUB_MAGIC || a === ARITH_BAD_MAGIC)) {
+      this.lastExit = 1;
+      return false;
+    }
+  }
+  const fn = builtins[name];
+  if (typeof fn !== 'function') {
+    throw new Error(`sh2.builtin: '${name}' is not a sync builtin`);
+  }
+  return fn.call(this, flat, env);
+}
+
 // sh2.exec(name, args = [], env) — minimal command route for the JS backend.
 // Mirrors the reference runtime's argument flattening and BADSUB/ARITH
-// string-marker skip; a spawn failure returns false instead of throwing.
+// string-marker skip; builtins dispatch sync, other names spawn and a spawn
+// failure returns false instead of throwing.
 async function exec(name, args = [], env = undefined) {
   if (env && typeof env === 'object') {
     for (const [k, v] of Object.entries(env)) process.env[k] = String(v);
@@ -134,6 +178,9 @@ async function exec(name, args = [], env = undefined) {
   for (const a of flat) {
     if (typeof a === 'string' && (a === BADSUB_MAGIC || a === ARITH_BAD_MAGIC)) return false;
   }
+  if (typeof builtins[name] === 'function') {
+    return builtins[name].call(this, flat, env);
+  }
   try {
     const r = spawnSync(name, flat, { stdio: 'inherit' });
     return r.status === 0;
@@ -163,6 +210,7 @@ export const sh2 = {
   param,
   getVar,
   join,
+  builtin,
   exec,
   _init,
   _setAllowlist,
