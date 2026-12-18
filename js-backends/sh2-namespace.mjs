@@ -345,11 +345,13 @@ function builtin(name, args = [], env = undefined, specs = undefined) {
   return fn.call(this, flat, env);
 }
 
-// sh2.fnCall(name, args = []) — minimal sync script-function dispatch.
-// Mirrors the reference runtime: fnArg flattening, magic-marker handling,
-// positional save/restore, RETURN-signal unwinding, builtin fallback and
-// command-not-found status 127.
-function fnCall(name, args = []) {
+// Shared sync script-function dispatch used by both sh2.fnCall (status
+// channel) and sh2.fnValue (value channel). `valueMode` selects which
+// channel the caller wants: false -> boolean status (fnCall), true -> the
+// callee's value (fnValue). Everything else (flattening, magic markers,
+// positional save/restore, builtin fallback, command-not-found 127,
+// RETURN-signal handling) is identical between the two.
+function callScriptFunction(name, args = [], valueMode = false) {
   const flat = [];
   for (const a of args) {
     if (Array.isArray(a) && !isValueArray(a)) flat.push(...a.map(fnArg));
@@ -364,7 +366,7 @@ function fnCall(name, args = []) {
     }
     if (flat[i] === BADSUB_MAGIC || flat[i] === ARITH_BAD_MAGIC) {
       this.lastExit = 1;
-      return false;
+      return valueMode ? '0' : false;
     }
     if (flat[i].startsWith(PS_MAGIC)) {
       flat[i] = materializePath(flat[i].slice(PS_MAGIC.length));
@@ -382,7 +384,7 @@ function fnCall(name, args = []) {
     }
     this._reportCommandNotFound(name);
     this.lastExit = 127;
-    return false;
+    return valueMode ? '0' : false;
   }
   const saved = this.positional;
   this.positional = flat;
@@ -390,69 +392,28 @@ function fnCall(name, args = []) {
   try {
     r = fn(...flat);
   } catch (e) {
-    if (isSignal(e, 'RETURN')) r = undefined;
-    else throw e;
+    if (isSignal(e, 'RETURN')) {
+      if (valueMode) r = this.returnSignalValue(e);
+      else r = undefined;
+    } else throw e;
   } finally {
     this.positional = saved;
   }
-  if (typeof r === 'string' && (r === '0' || r === '1')) this.lastExit = Number(r);
-  else if (typeof r === 'number') this.lastExit = r;
-  return this.lastExit === 0;
-}
-
-// sh2.fnValue(name, args = []) — minimal sync VALUE-returning script-function
-// dispatch. Mirrors the reference runtime: same flattening/magic handling as
-// fnCall, but returns the callee's value (or '0' on BADSUB/ARITH/command
-// not found) and unwinds RETURN signals via returnSignalValue.
-function fnValue(name, args = []) {
-  const flat = [];
-  for (const a of args) {
-    if (Array.isArray(a) && !isValueArray(a)) flat.push(...a.map(fnArg));
-    else flat.push(fnArg(a));
-  }
-  for (let i = 0; i < flat.length; i++) {
-    if (typeof flat[i] !== 'string' || flat[i].charCodeAt(0) !== 1) continue;
-    if (flat[i] === ARRAY_LIT_MAGIC) {
-      flat.splice(i, 1);
-      i--;
-      continue;
-    }
-    if (flat[i] === BADSUB_MAGIC || flat[i] === ARITH_BAD_MAGIC) {
-      this.lastExit = 1;
-      return '0';
-    }
-    if (flat[i].startsWith(PS_MAGIC)) {
-      flat[i] = materializePath(flat[i].slice(PS_MAGIC.length));
-    } else if (flat[i].startsWith(GLOB_MAGIC)) {
-      const pat = flat[i].slice(GLOB_MAGIC.length);
-      const hits = globExpand(pat);
-      if (hits.length > 0) flat.splice(i, 1, ...hits);
-      else flat[i] = pat;
-    }
-  }
-  const fn = this.functions.get(name);
-  if (typeof fn !== 'function') {
-    if (typeof builtins[name] === 'function') {
-      return builtins[name].call(this, flat);
-    }
-    this._reportCommandNotFound(name);
-    this.lastExit = 127;
-    return '0';
-  }
-  const saved = this.positional;
-  this.positional = flat;
-  let r;
-  try {
-    r = fn(...flat);
-  } catch (e) {
-    if (isSignal(e, 'RETURN')) r = this.returnSignalValue(e);
-    else throw e;
-  } finally {
-    this.positional = saved;
+  if (!valueMode) {
+    if (typeof r === 'string' && (r === '0' || r === '1')) this.lastExit = Number(r);
+    else if (typeof r === 'number') this.lastExit = r;
+    return this.lastExit === 0;
   }
   return r;
 }
 
+function fnCall(name, args = []) {
+  return callScriptFunction.call(this, name, args, false);
+}
+
+function fnValue(name, args = []) {
+  return callScriptFunction.call(this, name, args, true);
+}
 
 // sh2.exec(name, args = [], env) — minimal command route for the JS backend.
 // Mirrors the reference runtime's argument flattening and BADSUB/ARITH

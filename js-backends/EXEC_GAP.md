@@ -31,10 +31,10 @@ found in those sources resolves to an exported name (`param`, `getVar`, `join`, 
 `fnCall`, `exec`, `_init`, `_setAllowlist`, `_finish`, `BADSUB_MAGIC`, `ARITH_BAD_MAGIC`, `return`,
 `functions`, `positional`, `argv0`, `lastExit`).
 
-Separately, these reference-runtime names are not exported and are not used by any current
-`js-backends` source: `expandItem`, `templateCmd`. The only non-exported `sh2.*` token
-in the sources is `sh2._srcLines`, a lazily created state field used by `_reportCommandNotFound`
-and the fnCall probe; it is not an initial export or a call site.
+The only non-exported `sh2.*` token in the sources is `sh2._srcLines`, a lazily created
+state field used by `_reportCommandNotFound` and the fnCall probe; it is not an initial
+export or a call site. (`expandItem` and `templateCmd` are not `sh2` exports or call sites
+in either runtime; they are local helpers inside the reference runtime.)
 
 `sh2.exec` and `sh2.builtin` now exist. A generated program that calls `sh2.exec(...)` on the bad
 sliced `!` shapes reaches the exec flattener instead of throwing a `TypeError`. The JS backend
@@ -112,9 +112,8 @@ The earlier run above reached the bad-sub slice refusal (`param('slice', ...)` +
 but it did **not** reach an exec flattener because the JS backend namespace module wired by
 `js-runner.mjs` did not expose `exec` at that time. The JS backend now exports `sh2.exec` and
 `sh2.builtin` (and `sh2.fnCall`, `sh2.fnValue`), so those call sites are available from this entry point. No
-`sh2.*` call sites are missing from the current `js-backends` sources. `expandItem` and
-`templateCmd` are still unexported reference-runtime names, but no current `js-backends` source
-calls them. (`sh2.fnValue` is now exported.)
+`sh2.*` call sites are missing from the current `js-backends` sources. (`sh2.fnValue` is
+now exported.)
 
 ## Non-slice `!` forms are out of scope for this note
 
