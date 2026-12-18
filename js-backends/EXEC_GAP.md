@@ -9,6 +9,7 @@ That module exports:
 - `join`
 - `builtin`
 - `fnCall`
+- `fnValue`
 - `exec`
 - `functions`
 - `positional`
@@ -16,6 +17,7 @@ That module exports:
 - `lastExit`
 - `return`
 - `isReturnSignal`
+- `returnSignalValue`
 - `_reportCommandNotFound`
 - `_init`
 - `_setAllowlist`
@@ -30,14 +32,14 @@ found in those sources resolves to an exported name (`param`, `getVar`, `join`, 
 `functions`, `positional`, `argv0`, `lastExit`).
 
 Separately, these reference-runtime names are not exported and are not used by any current
-`js-backends` source: `fnValue`, `expandItem`, `templateCmd`. The only non-exported `sh2.*` token
+`js-backends` source: `expandItem`, `templateCmd`. The only non-exported `sh2.*` token
 in the sources is `sh2._srcLines`, a lazily created state field used by `_reportCommandNotFound`
 and the fnCall probe; it is not an initial export or a call site.
 
 `sh2.exec` and `sh2.builtin` now exist. A generated program that calls `sh2.exec(...)` on the bad
 sliced `!` shapes reaches the exec flattener instead of throwing a `TypeError`. The JS backend
 still runs the bad-sub refusal through `sh2.param('slice', ...)` and `sh2.join(marker)`, so refusal
-messages still appear on stderr. `sh2.fnCall` also exists.
+messages still appear on stderr. `sh2.fnCall` and `sh2.fnValue` also exist.
 
 ## Shapes tried
 
@@ -109,10 +111,10 @@ bash: !prefix*[@]: bad substitution
 The earlier run above reached the bad-sub slice refusal (`param('slice', ...)` + `join(...)`),
 but it did **not** reach an exec flattener because the JS backend namespace module wired by
 `js-runner.mjs` did not expose `exec` at that time. The JS backend now exports `sh2.exec` and
-`sh2.builtin` (and `sh2.fnCall`), so those call sites are available from this entry point. No
-`sh2.*` call sites are missing from the current `js-backends` sources. `fnValue`, `expandItem`,
-and `templateCmd` are still unexported reference-runtime names, but no current `js-backends` source
-calls them.
+`sh2.builtin` (and `sh2.fnCall`, `sh2.fnValue`), so those call sites are available from this entry point. No
+`sh2.*` call sites are missing from the current `js-backends` sources. `expandItem` and
+`templateCmd` are still unexported reference-runtime names, but no current `js-backends` source
+calls them. (`sh2.fnValue` is now exported.)
 
 ## Non-slice `!` forms are out of scope for this note
 

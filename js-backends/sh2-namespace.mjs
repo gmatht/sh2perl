@@ -400,6 +400,60 @@ function fnCall(name, args = []) {
   return this.lastExit === 0;
 }
 
+// sh2.fnValue(name, args = []) — minimal sync VALUE-returning script-function
+// dispatch. Mirrors the reference runtime: same flattening/magic handling as
+// fnCall, but returns the callee's value (or '0' on BADSUB/ARITH/command
+// not found) and unwinds RETURN signals via returnSignalValue.
+function fnValue(name, args = []) {
+  const flat = [];
+  for (const a of args) {
+    if (Array.isArray(a) && !isValueArray(a)) flat.push(...a.map(fnArg));
+    else flat.push(fnArg(a));
+  }
+  for (let i = 0; i < flat.length; i++) {
+    if (typeof flat[i] !== 'string' || flat[i].charCodeAt(0) !== 1) continue;
+    if (flat[i] === ARRAY_LIT_MAGIC) {
+      flat.splice(i, 1);
+      i--;
+      continue;
+    }
+    if (flat[i] === BADSUB_MAGIC || flat[i] === ARITH_BAD_MAGIC) {
+      this.lastExit = 1;
+      return '0';
+    }
+    if (flat[i].startsWith(PS_MAGIC)) {
+      flat[i] = materializePath(flat[i].slice(PS_MAGIC.length));
+    } else if (flat[i].startsWith(GLOB_MAGIC)) {
+      const pat = flat[i].slice(GLOB_MAGIC.length);
+      const hits = globExpand(pat);
+      if (hits.length > 0) flat.splice(i, 1, ...hits);
+      else flat[i] = pat;
+    }
+  }
+  const fn = this.functions.get(name);
+  if (typeof fn !== 'function') {
+    if (typeof builtins[name] === 'function') {
+      return builtins[name].call(this, flat);
+    }
+    this._reportCommandNotFound(name);
+    this.lastExit = 127;
+    return '0';
+  }
+  const saved = this.positional;
+  this.positional = flat;
+  let r;
+  try {
+    r = fn(...flat);
+  } catch (e) {
+    if (isSignal(e, 'RETURN')) r = this.returnSignalValue(e);
+    else throw e;
+  } finally {
+    this.positional = saved;
+  }
+  return r;
+}
+
+
 // sh2.exec(name, args = [], env) — minimal command route for the JS backend.
 // Mirrors the reference runtime's argument flattening and BADSUB/ARITH
 // string-marker skip; builtins dispatch sync, other names spawn and a spawn
@@ -469,6 +523,7 @@ export const sh2 = {
   join,
   builtin,
   fnCall,
+  fnValue,
   exec,
   functions: new Map(),
   positional: [],
@@ -480,6 +535,11 @@ export const sh2 = {
   },
   isReturnSignal(e) {
     return isSignal(e, 'RETURN');
+  },
+  returnSignalValue(e) {
+    if (e && e.raw !== undefined && e.raw !== null) return e.raw;
+    if (e && e.value !== undefined) return e.value;
+    return this.lastExit;
   },
   _reportCommandNotFound(cmd) {
     if (!this._srcLines) {
