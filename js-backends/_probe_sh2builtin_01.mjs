@@ -5,6 +5,9 @@
 import assert from 'node:assert/strict';
 import { sh2 } from './sh2-namespace.mjs';
 
+const BADSUB_MAGIC = '\u0001SH2BADSUB\u0001';
+const ARITH_BAD_MAGIC = '\u0001SH2ARITH\u0001';
+
 function captureStdout(fn) {
   let out = '';
   const orig = process.stdout.write;
@@ -52,17 +55,17 @@ assert.equal(process.env.SH2_PROBE_ENV, 'set');
 assert.equal(process.env.SH2_PROBE_NUM, '42');
 
 // Exact magic strings skip the command and return false with lastExit 1.
-r = captureStdout(() => sh2.builtin('echo', [sh2.BADSUB_MAGIC]));
+r = captureStdout(() => sh2.builtin('echo', [BADSUB_MAGIC]));
 assert.equal(r.out, '');
 assert.equal(r.ret, false);
 assert.equal(sh2.lastExit, 1);
-r = captureStdout(() => sh2.builtin('echo', [sh2.ARITH_BAD_MAGIC]));
+r = captureStdout(() => sh2.builtin('echo', [ARITH_BAD_MAGIC]));
 assert.equal(r.out, '');
 assert.equal(r.ret, false);
 assert.equal(sh2.lastExit, 1);
 
 // Markers inside a flattened array also skip the command.
-r = captureStdout(() => sh2.builtin('echo', [['x', sh2.BADSUB_MAGIC]]));
+r = captureStdout(() => sh2.builtin('echo', [['x', BADSUB_MAGIC]]));
 assert.equal(r.out, '');
 assert.equal(r.ret, false);
 assert.equal(sh2.lastExit, 1);

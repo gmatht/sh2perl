@@ -71,6 +71,7 @@ function getVar(name) {
 
 // sh2.param("slice", ...) — mirrors runtime param("slice", name, a, b, value).
 function param(op, name, a, b, value) {
+  if (op !== 'slice') throw new Error(`sh2.param: unknown op ${op}`);
   if (op === 'slice') {
     // #arr[@] length path
     if (name.startsWith('#')) {
