@@ -455,7 +455,6 @@ export const sh2 = {
   _applyRedirectSpecs(specs, saved, check) {
     for (const s of (specs || [])) {
       const fd = (s.fd !== undefined) ? s.fd : (s.mode === 'r' ? 0 : 1);
-      if (s.mode === 'unsupported') throw new Error('redirect: process substitution not yet supported');
       // fd duplication: &N
       if (/^&\d+$/.test(String(s.target ?? ''))) {
         const src = Number(String(s.target).slice(1));

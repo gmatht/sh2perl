@@ -2472,7 +2472,6 @@ captureSync(fn) {
   _applyRedirectSpecs(specs, saved, check) {
     for (const s of specs) {
       const fd = s.fd ?? (s.mode === 'r' ? 0 : 1);
-      if (s.mode === 'unsupported') throw new Error('redirect: process substitution not yet supported');
       // `2>&1` / `3<&0` — duplicate another fd (target is "&N"). Share
       // the SAME target object (bash fds share the underlying file
       // description): a shallow copy would lose capture-buffer writes
