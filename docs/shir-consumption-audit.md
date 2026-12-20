@@ -30,7 +30,7 @@ the set. Both halves are now pinned (`target_gate_is_the_central_one`,
 | analysis | accessor | reads outside its module |
 |---|---|---|
 | `function_purity` | `purity(name)` / `classify(stmts)` | direct_calls (via `classify`, order-independent) |
-| `background_decide` | `is_thread_body(body)` | **0** |
+| `background_decide` | `is_thread_body(body)` | **0** — UNREGISTERED 2026-12-20 until a consumer lands |
 | `escape_classes` | `verdict(var)` | c_backend only |
 | `f32_narrow` | `is_f32_var(name)` | c_backend only |
 | `i32_provable` | `exact_i32_bound(a)` | c_backend only |
@@ -40,8 +40,9 @@ the set. Both halves are now pinned (`target_gate_is_the_central_one`,
 A verdict nobody reads is compile-time work with no payoff. `function_purity`
 now feeds `direct_calls` (which calls `classify()` itself, so registry order
 and `SH2_TRANSFORMS` subsets cannot change the answer);
-`background_decide::is_thread_body` still has no reader: wire the estree
-thread-body decision or drop the registry entry until one lands.
+`background_decide::is_thread_body` still has no reader: it is UNREGISTERED
+as of 2026-12-20 (the analysis and its proofs stay; re-register it in the same
+change as its first consumer).
 
 ## Two-gate checklist for a new offer
 

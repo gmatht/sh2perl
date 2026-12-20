@@ -409,10 +409,14 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         // carries the op and the renderers erase/accept at entry.
         //
         // New transforms merged from the workspace (core-requests/transforms/done).
-        // Analyses (escape-classes, function-purity, background-decide, i32-provable)
-        // compute statics the renderer hooks read; direct-calls / for-recovery /
+        // Analyses (escape-classes, function-purity, i32-provable) compute
+        // statics the renderer hooks read; direct-calls / for-recovery /
         // bc-float-clean make structural rewrites.
-        ("background-decide", background_decide::transform),
+        //
+        // background-decide is UNREGISTERED (2026-12-20 audit): its verdict
+        // had no reader, so every compile paid for the classification and no
+        // renderer used it. Re-register it in the same change as its first
+        // consumer (see docs/shir-consumption-audit.md).
         ("bc-float-clean", bc_float_clean::transform),
         ("direct-calls", direct_calls::transform),
         ("escape-classes", escape_classes::transform),
