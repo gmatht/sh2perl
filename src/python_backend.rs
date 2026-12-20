@@ -3061,6 +3061,27 @@ impl Render {
                 }
             },
             IrExpr::Ext(n) => {
+                // str-splice-fold's node: `base[0..start] ++ repl ++ base[end..]`
+                // with bash's slice clamps. The pre-fold Interpolate wrapped
+                // every slice in the array-or-scalar test (`__sh_jv`); the
+                // node's base is a plain scalar read (the fold requires it),
+                // so the plain slices are the same values without the wrapper.
+                if n.tag() == "StrSplice" {
+                    let x = n
+                        .as_any()
+                        .downcast_ref::<crate::shir_nodes::StrSplice>()
+                        .expect("tag/type agree");
+                    let b = self.expr(&x.base);
+                    let st = self.expr_as_num(&x.start);
+                    let en = self.expr_as_num(&x.end);
+                    let r = self.expr(&x.repl);
+                    // The base is a scalar READ, not necessarily a str: a
+                    // numeric binding is an int in python, and bash slices
+                    // its text view ("12345" -> "1"), so str() first.
+                    return format!(
+                        "(str(({b}))[0:0+({st})] + str({r}) + str(({b}))[({en}):])"
+                    );
+                }
                 // Transform-declared semantic nodes (text_ops' cut/tr/sed/
                 // head/tail/wc/basename compositions, and the frontend
                 // nodes). The SHARED handler registry owns the semantics;
@@ -16086,6 +16107,51 @@ mod tests {
             "the trim must render natively through the glob matcher:\n{py}"
         );
         let dir = std::env::temp_dir().join("pyb_trim_patterns");
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let sh_path = dir.join("t.sh");
+        let py_path = dir.join("t.py");
+        std::fs::write(&sh_path, src).expect("write sh");
+        std::fs::write(&py_path, &py).expect("write py");
+        let sh = std::process::Command::new("bash")
+            .arg(&sh_path)
+            .output()
+            .expect("run bash");
+        let got = std::process::Command::new("python3")
+            .arg(&py_path)
+            .output()
+            .expect("run python3");
+        assert_eq!(
+            String::from_utf8_lossy(&got.stdout),
+            String::from_utf8_lossy(&sh.stdout),
+            "stdout differs; python stderr:\n{}\n--- py ---\n{py}",
+            String::from_utf8_lossy(&got.stderr)
+        );
+        assert_eq!(
+            got.status.code(),
+            sh.status.code(),
+            "exit status differs; python stderr:\n{}",
+            String::from_utf8_lossy(&got.stderr)
+        );
+    }
+
+    /// `str-splice-fold`'s StrSplice lowers to the plain three-part concat
+    /// (the node's scalar base makes the array-or-scalar wrapper the
+    /// pre-fold Interpolate carried redundant) and executes like bash.
+    #[test]
+    fn str_splice_executes_like_bash() {
+        let src = "b=abcdef\no=2\nk=4\nr=XY\nb=\"${b:0:$o}${r}${b:$k}\"\necho \"$b\"\n\
+                   c=12345\nb=\"${c:0:1}${r}${c:2}\"\necho \"$b\"\n";
+        crate::transforms::set_target(Some("python"));
+        let mut p = crate::Parser::new(src);
+        let cmds = p.parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&cmds);
+        crate::transforms::set_target(None);
+        let py = shir_to_python(&prog);
+        assert!(
+            py.contains("[0:0+(") && !py.contains("__sh_jv"),
+            "the splice must render as plain slices, not the array-or-scalar wrapper:\n{py}"
+        );
+        let dir = std::env::temp_dir().join("pyb_str_splice");
         std::fs::create_dir_all(&dir).expect("tmpdir");
         let sh_path = dir.join("t.sh");
         let py_path = dir.join("t.py");

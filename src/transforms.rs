@@ -76,9 +76,9 @@ pub fn transform_applies(name: &str) -> bool {
                 // offer by adding the render arms and its target here
                 // (§11 marketplace; split-in-place's Ext(Split) precedent).
                 "str-chop-cursor" => matches!(t.as_str(), "c" | "rs" | "rust"),
-                // str-splice-fold EMITS StrSplice — C's capacity-guarded
-                // store arm consumes it today (same §11 offer).
-                "str-splice-fold" => matches!(t.as_str(), "c"),
+                // str-splice-fold EMITS StrSplice — C's fused store and
+                // python's plain-slice concat consume it (same §11 offer).
+                "str-splice-fold" => matches!(t.as_str(), "c" | "python"),
                 // not-identity-flip: rust only (the Perl Eq/Ne
                 // asymmetry — not_identity's module doc).
                 "not-identity-flip" => matches!(t.as_str(), "rs" | "rust"),
@@ -135,22 +135,24 @@ pub fn transform_applies(name: &str) -> bool {
         "str-chop-cursor" => matches!(target().as_deref(), Some("c" | "rs" | "rust")),
         // str-splice-fold: the two-slice Interpolate → the shared
         // StrSplice node (the per-pixel row splice in MIMEcroft's
-        // rasterizer). Only the C renderer has the value + capacity-
-        // guarded store arms today (str-chop-cursor precedent — a backend
-        // accepts the §11 offer by adding its arms and its name here).
+        // rasterizer). C's fused store and python's plain-slice concat
+        // consume it (str-chop-cursor precedent — a backend accepts the
+        // §11 offer by adding its arms and its name here).
         //
         // §11 AUDIT (2026-12-20): of the C-only offers, only
         // str-chop-cursor had a cross-backend payoff, and rust accepted it
-        // (O(1) cursor vs repeated strips). The rest stay C-only by
-        // design, not by neglect:
-        //   str-splice-fold  the win is C's capacity-guarded FUSED STORE;
-        //                    rust's fallback is already ONE format! with
-        //                    no join temp (measured: `format!("{}{}{}",
-        //                    b.chars().take(2)…, "XY", b.chars().skip(4)…)`),
-        //                    so a rust arm would re-spell the same text;
+        // (O(1) cursor vs repeated strips). Of the rest:
+        //   str-splice-fold  python ACCEPTS: its fallback wraps every slice
+        //                    in an array-or-scalar test (`__sh_jv`), which
+        //                    the node's plain scalar base makes redundant;
+        //                    rust DECLINES: its fallback is already ONE
+        //                    format! with no join temp (measured:
+        //                    `format!("{}{}{}", b.chars().take(2)…, "XY",
+        //                    b.chars().skip(4)…)`), so an arm would only
+        //                    re-spell the same text;
         //   split-in-place   the flag only saves C's for-in tokenizer copy;
         //   fbdev-gpu-calls  the framebuffer device is C's.
-        "str-splice-fold" => matches!(target().as_deref(), Some("c")),
+        "str-splice-fold" => matches!(target().as_deref(), Some("c" | "python")),
         // not-identity-flip: the ¬(a OP b) → flipped-OP rewrite, only
         // where the renderer's operator pairs are EXACT complements.
         // Verified rust: `==`/`!=`, `<`/`>=`, and the `Ne(X,"")`
@@ -665,12 +667,16 @@ mod tests {
     }
 
     #[test]
-    fn str_splice_fold_gated_to_c_only() {
-        // The StrSplice value + capacity-guarded store arms exist only in
-        // c_backend; the unset target is the byte-pinned embed/A1-export
-        // path and must skip (str-chop-cursor precedent).
+    fn str_splice_fold_gated_to_c_and_python() {
+        // The StrSplice arms exist in c_backend and python_backend; the
+        // unset target is the byte-pinned embed/A1-export path and must
+        // skip (str-chop-cursor precedent).
         set_target(Some("c"));
         assert!(transform_applies("str-splice-fold"));
+        set_target(Some("python"));
+        assert!(transform_applies("str-splice-fold"));
+        set_target(Some("rs"));
+        assert!(!transform_applies("str-splice-fold"));
         set_target(Some("perl"));
         assert!(!transform_applies("str-splice-fold"));
         set_target(Some("estree"));
