@@ -26462,7 +26462,11 @@ fn print_cell_deref(base: &str) -> Option<String> {
                     len.parse::<i64>().ok()
                 };
                 match (off.parse::<i64>().ok(), len_lit) {
-                    (Some(o), Some(i64::MIN)) if o >= 0 => {
+                    // A zero offset is the identity: `skip(0)` is dead text
+                    // in every render that spells `${v:0:…}` (the common
+                    // form), so it is elided rather than emitted.
+                    (Some(0), Some(i64::MIN)) => format!("{v}.to_string()", v = var_expr),
+                    (Some(o), Some(i64::MIN)) if o > 0 => {
                         format!("{v}.chars().skip({o}).collect::<String>()", v = var_expr, o = o)
                     }
                     // `${v:-N}` with no length is the last N chars.
@@ -26480,12 +26484,14 @@ fn print_cell_deref(base: &str) -> Option<String> {
                         v = var_expr,
                         n = -o
                     ),
-                    (Some(o), Some(l)) if o >= 0 && l >= 0 => format!(
-                        "{v}.chars().skip({o}).take({l}).collect::<String>()",
-                        v = var_expr,
-                        o = o,
-                        l = l
-                    ),
+                    (Some(o), Some(l)) if o >= 0 && l >= 0 => {
+                        let skip = if o == 0 { String::new() } else { format!(".skip({o})") };
+                        format!(
+                            "{v}.chars(){skip}.take({l}).collect::<String>()",
+                            v = var_expr,
+                            l = l
+                        )
+                    }
                     _ => {
                         // The `i64::MIN` omitted-length sentinel must NOT
                         // reach `__sh_substr`: its body reads any negative
