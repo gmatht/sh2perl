@@ -54,3 +54,44 @@ change as its first consumer).
 4. A compile-and-run pin covers each node tag, and an end-to-end case proves
    the transform fires through the registry.
 5. The backend's corpus gate and determinism harness are re-run.
+
+## Per-backend consumption inventory (2026-12-21)
+
+Produced by a parallel read-only audit over disjoint backend sets, then
+spot-checked here. `source` means the backend reads the transform/analysis
+directly; `handler` means it renders a node through the shared
+`render_ext_expr` registry.
+
+| backend | shared inputs it consumes |
+|---|---|
+| c | `escape_classes`, `f32_narrow`, `i32_provable`, `string_accumulator` (all `transform_enabled`-gated), `list_profile`, `numeric_observed`, `numstr`, `lifetime`; own arms for `StrSplice`, `FieldGrab`, `FieldStrip`, `FieldStripEnd`, `CutAt`, `StrLen`, `WordCount`, `RegCount`, `ArrayLen`, `Split`, `GpuOp`, `ForEachLine` |
+| rs | `numeric_observed`, `analysis::needs_runtime`, `status_register`, `list_profile`, `echo_fold`; own arms for `TextFilter`, `CaseTransform`, `AffixStrip`, `CutAt`, `FieldGrab`, `FieldStrip(-End)`, `CharTranslate`, `SortLines`, `UniqLines` |
+| python | the widest set: `loop_int_lift`, `counted_while/arith_forinit`, `echo-return`, `cat-heredoc`, `type-query`, `loop_range`, `numstr`, `child_env`, `glob_match`, `list_profile`, `status_register`, `dead_predecl`, `py_globals`, `char_lit`, `arith_text`, `bad_substitution`, `fs_predicate`, `param_default`, `run_spec`, `status_reads`, `decl_defaults`, `status_site`; arms `StrSplice`, `ForEachLine` |
+| perl | `type_query`; Ext statement nodes `CountedFor`, `ForEachLine`, `GpuOp`; many handler arms |
+| estree/js | `strip-cfor`, `builtin-fallback`, `StoreToNative` + `analyze_store_only`, `sync-ok-loops`, `optimize`; handler arms `render_ext_estree` + `ext_to_native_estree` |
+| zig | `builtin-fallback`; handler arms `ReadLine`, `StrLen`, `CaseTransform`, `SubStrExtract`, `StringContains`, `RegSub`, `FieldExtract`, `TakeLines`, `PathName`, `StringTrim`; statement `ForEachLine`, `WalkDir`, `GpuOp` |
+| go | `builtin-fallback`; arms `StringContains`, `FieldExtract`, `StrLen`, `CaseTransform`, `ForEachLine`, `GpuOp` |
+| java | no transform/analysis source; renders Ext nodes only through the shared registry |
+| sh / zsh | `builtin-fallback`, `strip-cfor`; handler arms `SubStrExtract`, `StrLen`, `StringContains`, `StringAffix`, `CaseTransform`, `PathName` (zsh also `ForEachLine`, `GpuOp`) |
+| fish | `builtin-fallback`, `strip-cfor`, `ForEachLine` (statement only) |
+
+### Verified gaps / open questions
+
+- **Go panics on an unrendered Ext STATEMENT** (`go_backend.rs:2782`,
+  verified) and **Java errors on an unrendered Ext EXPR**
+  (`java_backend.rs:2169`, verified). `text-ops-planner` is enabled for both
+  (`transforms.rs:101`); reachability of a node outside their arms is the
+  open question, not the error path.
+- **`fbdev-gpu` has no target gate** (`transforms/fbdev_gpu.rs` has no
+  `target()` check, and the central gate does not exclude it), so it can emit
+  `GpuOp` to backends with no `GpuOp` arm (python's Ext fallback is a
+  `sh2_GpuOp` stub; sh/fish refuse). Whether the corpus reaches it is
+  unmeasured here.
+- **Go and Java read no `shir_passes` verdict at all**, while Python reads
+  twenty-plus; the shell-family backends read almost none.
+- Not a gap: `str-chop-cursor` is c/rs only (`transforms.rs:78`),
+  `str-splice-fold` c/python (`:81`), so Perl's missing `FieldGrab`/`StrSplice`
+  arms are latent, not reachable today.
+- A claimed estree `SortLines`/`UniqLines` contradiction did NOT hold: those
+  nodes are declared for `rs` (`planner.rs:336`), not estree, and estree's
+  `=> None` (`shir.rs:64481`) is therefore correct.
