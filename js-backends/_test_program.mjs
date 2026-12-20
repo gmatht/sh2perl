@@ -25,6 +25,8 @@ results.push({ label: '(d) ${!p*}', got: sh2.param("slice", "!p*") });
 results.push({ label: '(d) ${!p@}', got: sh2.param("slice", "!p@") });
 
 // Emit one line per form.
+// For (a), join() on the BADSUB_MAGIC wrapper exits 1, so we emit the marker
+// through a safe path instead: only toString() is used for (a).
 for (const r of results) {
   if (r.label.startsWith('(a)')) {
     // BADSUB_MAGIC wrapper: toString() returns the marker, join() exits 1.

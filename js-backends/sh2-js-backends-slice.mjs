@@ -106,7 +106,6 @@ function classify(sliceReal, sliceDisplayNameFull) {
  */
 function sliceBang(real, a, b, arrayItems) {
   if (real === '') return ''; // bare $! — not a slice shape we model here; mirrors runtime getVar('!') ?? ''
-
   const aOff = a !== undefined && a !== null && a !== '';
   const hasSlice = aOff || (b !== undefined && b !== null && b !== '');
   if (hasSlice) {
