@@ -29,7 +29,7 @@ the set. Both halves are now pinned (`target_gate_is_the_central_one`,
 
 | analysis | accessor | reads outside its module |
 |---|---|---|
-| `function_purity` | `purity(name)` | **0** |
+| `function_purity` | `purity(name)` / `classify(stmts)` | direct_calls (via `classify`, order-independent) |
 | `background_decide` | `is_thread_body(body)` | **0** |
 | `escape_classes` | `verdict(var)` | c_backend only |
 | `f32_narrow` | `is_f32_var(name)` | c_backend only |
@@ -38,10 +38,10 @@ the set. Both halves are now pinned (`target_gate_is_the_central_one`,
 | `sync_ok_loops` | `sync_ok` / `batch_ok` | shir.rs (shared) |
 
 A verdict nobody reads is compile-time work with no payoff. `function_purity`
-and `background_decide` are the two registered analyses with no reader at all:
-either wire the consumer (e.g. `direct_calls`, whose comment names
-`function_purity` as its prerequisite, or the estree thread-body decision) or
-drop the registry entry until one lands.
+now feeds `direct_calls` (which calls `classify()` itself, so registry order
+and `SH2_TRANSFORMS` subsets cannot change the answer);
+`background_decide::is_thread_body` still has no reader: wire the estree
+thread-body decision or drop the registry entry until one lands.
 
 ## Two-gate checklist for a new offer
 

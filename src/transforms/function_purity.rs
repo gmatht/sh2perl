@@ -74,8 +74,12 @@ pub fn purity(name: &str) -> Option<Purity> {
     VERDICTS.with(|c| c.borrow().as_ref().and_then(|m| m.get(name).copied()))
 }
 
-/// Apply the transform (analysis-only — computes + caches the verdicts).
-pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
+/// Classify every top-level function by the call-graph fixpoint.
+///
+/// Pure (no verdict install): `direct_calls` consumes the same map inside
+/// its own pass, so the answer does not depend on registry ORDER or on
+/// both transforms being enabled in a bisect.
+pub fn classify(stmts: &[IrStmt]) -> HashMap<String, Purity> {
     // bodies keyed by function name
     let mut bodies: HashMap<String, Vec<IrStmt>> = HashMap::new();
     for st in stmts.iter() {
@@ -100,6 +104,12 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
             break;
         }
     }
+    v
+}
+
+/// Apply the transform (analysis-only — computes + caches the verdicts).
+pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
+    let v = classify(stmts);
     VERDICTS.with(|c| *c.borrow_mut() = Some(v));
     false // analysis-only
 }
