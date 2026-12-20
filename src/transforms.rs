@@ -138,6 +138,18 @@ pub fn transform_applies(name: &str) -> bool {
         // rasterizer). Only the C renderer has the value + capacity-
         // guarded store arms today (str-chop-cursor precedent — a backend
         // accepts the §11 offer by adding its arms and its name here).
+        //
+        // §11 AUDIT (2026-12-20): of the C-only offers, only
+        // str-chop-cursor had a cross-backend payoff, and rust accepted it
+        // (O(1) cursor vs repeated strips). The rest stay C-only by
+        // design, not by neglect:
+        //   str-splice-fold  the win is C's capacity-guarded FUSED STORE;
+        //                    rust's fallback is already ONE format! with
+        //                    no join temp (measured: `format!("{}{}{}",
+        //                    b.chars().take(2)…, "XY", b.chars().skip(4)…)`),
+        //                    so a rust arm would re-spell the same text;
+        //   split-in-place   the flag only saves C's for-in tokenizer copy;
+        //   fbdev-gpu-calls  the framebuffer device is C's.
         "str-splice-fold" => matches!(target().as_deref(), Some("c")),
         // not-identity-flip: the ¬(a OP b) → flipped-OP rewrite, only
         // where the renderer's operator pairs are EXACT complements.
