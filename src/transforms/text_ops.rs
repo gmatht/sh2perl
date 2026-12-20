@@ -2972,6 +2972,44 @@ mod tests {
 
     // ── param-op boundaries ──────────────────────────────────────────
 
+    /// pin pin_substr_slice — the model's `str_slice(s, 1, 2)` is the
+    /// offset+length slice: a scalar `${v:1:2}` becomes SubStrExtract with
+    /// those bounds (the array form in the next test stays out).
+    #[test]
+    fn a_scalar_slice_with_offset_and_length_becomes_a_substr() {
+        let out = try_lower_param_op(
+            &[st("slice"), st("v"), st("1"), st("2")],
+            &std::collections::HashSet::new(),
+        )
+        .expect("a scalar offset+length slice did not lower");
+        match &out {
+            IrExpr::Ext(n) => assert_eq!(n.tag(), "SubStrExtract", "not a SubStrExtract: {out:?}"),
+            other => panic!("not an Ext node: {other:?}"),
+        }
+    }
+
+    /// pin pin_basename_interior_slashes / pin pin_basename_trailing_slash —
+    /// the model's `gnu_basename` is applied at render time, so the lift must
+    /// keep the RAW operand (interior and trailing slashes untouched); a
+    /// `#`-strip could not express either case.
+    #[test]
+    fn a_slashed_operand_stays_a_path_name() {
+        let base = |arg: &str| {
+            let mut s = IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st("basename"), IrExpr::Array(vec![st(arg)])],
+            });
+            lower_stmt(&mut s, true, &std::collections::HashSet::new());
+            s
+        };
+        for arg in ["a//b", "/a/b/"] {
+            let stmt = base(arg);
+            let dbg = format!("{stmt:?}");
+            assert!(dbg.contains("PathName"), "basename {arg:?} did not become a path name: {dbg}");
+            assert!(dbg.contains(arg), "the operand {arg:?} was rewritten: {dbg}");
+        }
+    }
+
     #[test]
     fn param_slice_not_reduced() {
         // ${s:N:M} (scalar) and ${arr[@]:N:M} (array) share the same

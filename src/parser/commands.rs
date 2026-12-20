@@ -2110,6 +2110,9 @@ impl Parser {
                     | Token::ParenOpen
                     | Token::BraceOpen
                     | Token::ArithmeticEval
+                    | Token::Dollar
+                    | Token::DollarParen
+                    | Token::DollarBrace
             )
         }
 

@@ -56098,7 +56098,7 @@ mod tests {
         // reads `$?` — the exit status is provably 0, so the register
         // folds away rather than being modeled (see strip_dead_rc's
         // exit-code case).
-        let mut prog = lic_while_text("i<n", vec![lic_incr("i")]);
+        let mut prog = lic_while_text("i<3", vec![lic_incr("i")]);
         prog.stmts.push(unsigned_assign("z", 42));
         let out = shir_to_c(&prog);
         assert!(
@@ -58003,4 +58003,283 @@ fn s3_push(s: &mut String, line: &str) { s.push_str(line); s.push(10 as char); }
 fn probe_parse_arith() {
     let r = crate::shir::parse_arith("j+(100/__SHCNT_arr)");
     println!("parse_arith j+(100/__SHCNT_arr): {:?}", r.map(|a| format!("{a:?}")));
+}
+
+/// Fidelity pins of `proofs/verus/c_decl_coverage.rs` (tranche 14): the
+/// declaration-coverage walkers on the shapes the model names. A pin is
+/// mapped only when a break in the walker reddens its own test.
+#[cfg(test)]
+mod declcov_pin_tests {
+    use super::*;
+    use crate::ir::StrStyle;
+
+    fn dq(s: &str) -> IrExpr {
+        IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted)
+    }
+
+    /// The core's spelling of `name=value`: `param ":=" name value`.
+    fn param(name: &str, val: &str) -> IrExpr {
+        IrExpr::Call {
+            func: "param".to_string(),
+            args: vec![dq(":="), dq(name), dq(val)],
+        }
+    }
+
+    fn hoist(stmts: &[IrStmt]) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        collect_assigned_vars(stmts, &mut out);
+        out
+    }
+
+    /// pin pin_elsif_cond — an assignment in an `elif` condition assigns.
+    #[test]
+    fn an_elsif_condition_assignment_is_seen() {
+        let stmts = vec![IrStmt::If {
+            cond: dq("x"),
+            then: vec![],
+            elsifs: vec![(param("y", "A"), vec![])],
+            else_: vec![],
+        }];
+        assert!(hoist(&stmts).contains("y"), "the elsif condition write was missed");
+    }
+
+    /// pin pin_printf_nested — `printf -v y` assigns `y`.
+    #[test]
+    fn a_nested_printf_v_target_is_seen() {
+        let stmts = vec![IrStmt::Expr(IrExpr::Call {
+            func: "exec".to_string(),
+            args: vec![
+                dq("printf"),
+                IrExpr::Array(vec![dq("-v"), dq("y")]),
+                dq("%s"),
+            ],
+        })];
+        assert!(hoist(&stmts).contains("y"), "the printf -v target was missed");
+    }
+
+    /// pin pin_raw_nested — `${z:=K}` in raw text assigns `z`.
+    #[test]
+    fn a_raw_default_assignment_is_seen() {
+        let stmts = vec![IrStmt::Expr(dq("${z:=K}"))];
+        assert!(hoist(&stmts).contains("z"), "the raw := assignment was missed");
+    }
+
+    /// pin pin_return_fn3 — a `return name=value` assigns.
+    #[test]
+    fn an_assignment_in_a_return_is_seen() {
+        let stmts = vec![IrStmt::Return(Some(param("y", "K")))];
+        assert!(hoist(&stmts).contains("y"), "the return write was missed");
+    }
+
+    /// pin pin_t04_param — an expression-position `name=value` assigns.
+    #[test]
+    fn an_expression_position_assignment_is_seen() {
+        let stmts = vec![IrStmt::Expr(param("y", "D"))];
+        assert!(hoist(&stmts).contains("y"), "the expression-position write was missed");
+    }
+
+    /// pin pin_while_cond — an assignment in a `while` condition assigns.
+    #[test]
+    fn a_while_condition_assignment_is_seen() {
+        let stmts = vec![IrStmt::While {
+            cond: param("y", "Z"),
+            body: vec![],
+        }];
+        assert!(hoist(&stmts).contains("y"), "the while-condition write was missed");
+    }
+
+    /// pin pin_select_ch — an assignment in a `select` channel expression
+    /// assigns (`select` works on the object it learns from the channel).
+    #[test]
+    fn a_select_channel_assignment_is_seen() {
+        let stmts = vec![IrStmt::Select {
+            clauses: vec![crate::ir::SelectClause {
+                comm: "recv".to_string(),
+                target: None,
+                ch: Some(param("y", "Z")),
+                value: None,
+                body: vec![],
+            }],
+        }];
+        assert!(hoist(&stmts).contains("y"), "the select channel write was missed");
+    }
+
+    /// pin pin_seq_no_residue (c_process_subst) — the procsub cleanup is
+    /// recognised only when every operand is the transform's own
+    /// `__ps_tmp` scratch path, so the seq form's `rm -f` unlinks it.
+    #[test]
+    fn the_tmp_cleanup_recognises_the_seq_temp() {
+        let words = vec![dq("-f"), IrExpr::Var("__ps_tmp0".to_string(), None)];
+        let refs: Vec<&IrExpr> = words.iter().collect();
+        assert_eq!(
+            super::Render::ps_cleanup_tmps(&refs),
+            Some(vec!["__ps_tmp0".to_string()]),
+            "the seq cleanup was not recognised"
+        );
+    }
+
+    /// pin pin_array_elem — `name[0]=v` is NOT a scalar write of `name`
+    /// (the array element is stored through the array, not a C variable).
+    #[test]
+    fn an_array_element_target_is_not_a_scalar_write() {
+        let stmts = vec![IrStmt::Expr(param("a[0]", "v"))];
+        let out = hoist(&stmts);
+        assert!(!out.contains("a"), "the array element hoisted its base: {out:?}");
+        assert!(!out.contains("a[0]"), "the indexed target was hoisted raw: {out:?}");
+    }
+}
+
+/// Fidelity pins of the C-renderer transcription models wired in tranche 15
+/// (`c_width_store`, `c_str_lit`, `c_unset_scalar`). Each test drives the
+/// real c_backend.rs function its pin names.
+#[cfg(test)]
+mod c_render_pin_tests {
+    use super::*;
+    use crate::ir::StrStyle;
+
+    /// pin c_width_store:pin_c_type_table — the width→C type table.
+    #[test]
+    fn the_c_type_table_names_the_standard_widths() {
+        assert_eq!(Width::U8.c_type(), "uint8_t");
+        assert_eq!(Width::I8.c_type(), "int8_t");
+        assert_eq!(Width::I64.c_type(), "long long");
+        assert_eq!(Width::U64.c_type(), "unsigned long long");
+    }
+
+    /// pin c_width_store:pin_trunc_shape_detected — the corpus truncation
+    /// shape: an own interval that fits U8 (`[1,5]`) with a use whose range is
+    /// NOT known is widened to I64 by `walk_widths_expr`, so a narrow store
+    /// cannot silently truncate; a use that proves U8 leaves it narrow.
+    #[test]
+    fn a_narrow_width_widens_to_i64() {
+        use crate::ir::ArithAst;
+        use std::collections::HashMap;
+        // the own interval [1,5] IS U8 — the ladder the model's `narrow` mirrors
+        let own = Width::from_range_name(crate::shir::range_width_name(1, 5));
+        assert_eq!(own, Width::U8, "[1,5] is the model's U8 shape");
+        // `n + 1` as the fold sees it
+        let e = IrExpr::Arith(
+            Box::new(ArithAst::Bin {
+                op: "+".to_string(),
+                lhs: Box::new(ArithAst::Var("n".to_string())),
+                rhs: Box::new(ArithAst::Num(1)),
+            }),
+            None,
+        );
+        // no range for `n`: the use contributes None, so the fold must not keep U8
+        let state: HashMap<String, Option<(i128, i128)>> = HashMap::new();
+        let mut widths = HashMap::from([("n".to_string(), own)]);
+        walk_widths_expr(&e, &state, &mut widths);
+        assert_eq!(
+            widths["n"],
+            Width::I64,
+            "an unknown use range must force I64 (the truncation hazard)"
+        );
+        // the same var with a proven [1,5] use range stays U8
+        let proven = HashMap::from([("n".to_string(), Some((1, 5)))]);
+        let mut widths = HashMap::from([("n".to_string(), own)]);
+        walk_widths_expr(&e, &proven, &mut widths);
+        assert_eq!(widths["n"], Width::U8, "a proven U8 use must not widen");
+        // the widen order itself is the model's `widen`
+        assert_eq!(Width::U8.widen(Width::I64), Width::I64);
+        assert_eq!(Width::U8.widen(Width::U8), Width::U8);
+    }
+
+    /// pin c_unset_scalar:pin_quot_identifies_unset_and_empty — the census
+    /// alone is not this law, so the test also drives the decision it feeds:
+    /// `unset gone` is censused and its Int decl is dropped (the state exists
+    /// in string storage), while `kept=""` is neither censused nor demoted.
+    ///
+    /// NOT covered: the model's `quot` equality (`quot(None) ==
+    /// quot(Some(""))`, that every text face sees one value) is model-only —
+    /// no shipped function computes `quot`.
+    #[test]
+    fn an_unset_name_is_censused() {
+        let dq = |s: &str| IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted);
+        let unset_gone = IrStmt::Expr(IrExpr::Call {
+            func: "builtin".to_string(),
+            args: vec![dq("unset"), IrExpr::Array(vec![dq("gone")])],
+        });
+        // `kept=""` — set to empty, which is NOT an unset
+        let kept_empty = IrStmt::Expr(IrExpr::Call {
+            func: "param".to_string(),
+            args: vec![dq(":="), dq("kept"), dq("")],
+        });
+        let stmts = vec![kept_empty, unset_gone];
+        let (unset, _num_mut, _printf_v) = unset_scalar_census(&stmts);
+        assert!(unset.contains("gone"), "the unset name was missed: {unset:?}");
+        assert!(
+            !unset.contains("kept"),
+            "`kept=\"\"` is set-to-empty, not unset: {unset:?}"
+        );
+        // the decision the census drives: drop the Int decl of the unset name
+        let mut prog = IrProgram {
+            imports: vec![],
+            requires: vec![],
+            stmts,
+            subs: vec![],
+            var_types: vec![
+                ("gone".to_string(), crate::ir::IrType::Int),
+                ("kept".to_string(), crate::ir::IrType::Int),
+            ],
+            stmt_lines: vec![],
+            var_lengths: vec![],
+            var_const: vec![],
+            var_lifetimes: vec![],
+            var_nospace: vec![],
+            var_storage: vec![],
+            var_bash_env: vec![],
+        };
+        demote_unset_scalars(&mut prog);
+        assert!(
+            !prog.var_types.iter().any(|(n, _)| n == "gone"),
+            "the unset name must leave Int storage: {:?}",
+            prog.var_types
+        );
+        assert!(
+            prog.var_types.iter().any(|(n, _)| n == "kept"),
+            "a name that is only set to empty keeps its Int decl: {:?}",
+            prog.var_types
+        );
+    }
+
+    /// The interval ladder the model's `narrow` pins is the shipped
+    /// `range_width_name` in `shir.rs`. Isolates `pin_shir_width_table`.
+    #[test]
+    fn the_width_ladder_names_the_pinned_widths() {
+        assert_eq!(crate::shir::range_width_name(1, 1), "u8");
+        assert_eq!(crate::shir::range_width_name(-5, -5), "i8");
+        assert_eq!(crate::shir::range_width_name(0, 4_000_000_000), "u32");
+        assert_eq!(crate::shir::range_width_name(0, 10_000_000_000), "i64");
+        assert_eq!(crate::shir::range_width_name(0, u64::MAX as i128), "u64");
+        assert_eq!(
+            crate::shir::range_width_name(i64::MAX as i128, i64::MAX as i128),
+            "i64"
+        );
+    }
+
+    /// A control byte followed by a digit must not be absorbed: the spelling is
+    /// a FIXED three-digit octal. Isolates `pin_octal_follower`.
+    #[test]
+    fn an_octal_follower_does_not_absorb_a_digit() {
+        assert_eq!(Render::cstr("\u{1}a"), "\"\\001a\"");
+        assert_eq!(Render::cstr("\u{1}9"), "\"\\0019\"");
+        assert_eq!(Render::cstr("\u{1}7"), "\"\\0017\"");
+    }
+
+    /// The named escapes are C's spellings. Isolates `pin_named`.
+    #[test]
+    fn named_escapes_are_the_c_spellings() {
+        assert_eq!(Render::cstr("\n"), "\"\\n\"");
+        assert_eq!(Render::cstr("\t\r"), "\"\\t\\r\"");
+        assert_eq!(Render::cstr("\\\""), "\"\\\\\\\"\"");
+    }
+
+    /// A raw-byte marker `U+F800+0xAB` is the one byte 0xAB, spelled `\253`.
+    /// Isolates `pin_marker`.
+    #[test]
+    fn a_marker_byte_is_three_octal_digits() {
+        assert_eq!(Render::cstr("\u{F8AB}"), "\"\\253\"");
+        assert_eq!(Render::cstr("\u{F801}"), "\"\\001\"");
+    }
 }

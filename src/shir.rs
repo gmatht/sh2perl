@@ -384,8 +384,34 @@ pub fn prog_observes_exit_status(prog: &IrProgram) -> bool {
 /// The register-elision verdict every backend can use: the source
 /// language has no `$?` AND the program never lowers a status read, so
 /// no emitted status variable can ever be observed.
+/// Does the program define any shell function? Function calls observe the
+/// callee's return status (via `if func`, `func && ...`, `func || ...`),
+/// so a program with functions cannot elide the status register.
+pub fn has_function_defs(prog: &IrProgram) -> bool {
+    fn stmts(v: &[IrStmt]) -> bool {
+        v.iter().any(stmt)
+    }
+    fn stmt(s: &IrStmt) -> bool {
+        match s {
+            IrStmt::Function { .. } => true,
+            IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => stmts(b),
+            IrStmt::If { then, elsifs, else_, .. } => {
+                stmts(then) || elsifs.iter().any(|(_, b)| stmts(b)) || stmts(else_)
+            }
+            IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } => stmts(body),
+            IrStmt::For { body, .. } => stmts(body),
+            IrStmt::Pipeline { stages, .. } => stages.iter().any(|s| stmts(s)),
+            _ => false,
+        }
+    }
+    stmts(&prog.stmts) || prog.subs.iter().any(|s| stmts(&s.body))
+}
+
 pub fn exit_status_is_unobservable(prog: &IrProgram) -> bool {
-    !source_has_exit_status() && !prog_observes_exit_status(prog)
+    // A program that defines shell functions may observe a function's
+    // return status (via `if func`, `func && ...`, etc.), so the
+    // register is not elidable just because no `$?` is spelled.
+    !source_has_exit_status() && !prog_observes_exit_status(prog) && !has_function_defs(prog)
 }
 
 /// Is `name` homed in a BigInt64Array slot (the `--true64` hot-accumulator

@@ -1116,6 +1116,65 @@ mod tests {
         IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted)
     }
 
+    fn assign(var: &str, e: IrExpr) -> IrStmt {
+        IrStmt::Assign {
+            targets: vec![AssignTarget {
+                var: var.to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr: e,
+            asm: None,
+        }
+    }
+
+    /// pin pin_lone_store_drops — one pure store, no readers: the model's
+    /// `purge` drops it.
+    #[test]
+    fn a_lone_pure_store_with_no_readers_drops() {
+        let mut prog = vec![assign("x", str_("5"))];
+        assert!(transform(&mut prog), "the lone store was kept");
+        assert!(prog.is_empty(), "the store survived: {prog:?}");
+    }
+
+    /// pin pin_impure_rhs_kept — an impure RHS is kept even with no readers
+    /// (the model's `!expr_pure` guard).
+    #[test]
+    fn an_impure_rhs_is_kept() {
+        let mut prog = vec![assign(
+            "x",
+            IrExpr::Call {
+                func: "date".to_string(),
+                args: vec![],
+            },
+        )];
+        assert!(!transform(&mut prog), "a store with an impure RHS was dropped");
+        assert_eq!(prog.len(), 1);
+    }
+
+    /// pin pin_multi_write_kept — a twice-written variable keeps both stores
+    /// (the model's Count==1 guard); the middle store is another pass's job.
+    #[test]
+    fn a_twice_written_variable_keeps_both_stores() {
+        let mut prog = vec![assign("x", str_("5")), assign("x", str_("6"))];
+        assert!(!transform(&mut prog), "a twice-written store was dropped");
+        assert_eq!(prog.len(), 2);
+    }
+
+    /// pin pin_dyn_freezes — a dynamic write (eval) freezes the whole
+    /// program: not even an unrelated lone store drops (the model's
+    /// `dyn_write` premise on `purge`).
+    #[test]
+    fn a_dynamic_write_freezes_the_whole_program() {
+        let eval = IrStmt::Expr(IrExpr::Call {
+            func: "eval".to_string(),
+            args: vec![str_("x=1")],
+        });
+        let mut prog = vec![assign("x", str_("5")), eval];
+        assert!(!transform(&mut prog), "a store dropped under eval");
+        assert_eq!(prog.len(), 2);
+    }
+
     /// Regression pin (core-request core-20261015-145805, rust backend):
     /// a var read ONLY inside a `case` PATTERN must keep its store.
     ///

@@ -310,4 +310,66 @@ mod tests {
         assert_eq!(stmts.len(), 1);
         assert!(matches!(stmts[0], IrStmt::If { .. }));
     }
+
+    fn output_text(st: &IrStmt) -> String {
+        match st {
+            IrStmt::Output {
+                value: IrExpr::Str(s, _),
+                ..
+            } => s.clone(),
+            other => panic!("expected an output, got {other:?}"),
+        }
+    }
+
+    fn echo(s: &str) -> IrStmt {
+        IrStmt::Output {
+            value: IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted),
+            newline: true,
+            target: None,
+        }
+    }
+
+    /// `pin_cce_true_branch`: a literal-true condition keeps the then branch
+    /// and drops the else branch.
+    #[test]
+    fn a_literal_true_condition_keeps_the_then_branch() {
+        let mut stmts = vec![if_stmt(IrExpr::Bool(true), "A", "B")];
+        assert!(transform(&mut stmts));
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(output_text(&stmts[0]), "A");
+    }
+
+    /// `pin_cce_false_branch`: a literal-false condition keeps the else branch.
+    #[test]
+    fn a_literal_false_condition_keeps_the_else_branch() {
+        let mut stmts = vec![if_stmt(IrExpr::Bool(false), "A", "B")];
+        assert!(transform(&mut stmts));
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(output_text(&stmts[0]), "B");
+    }
+
+    /// `pin_cce_while_false_drops`: `while false` never runs, so it is removed.
+    #[test]
+    fn a_false_while_is_dropped() {
+        let mut stmts = vec![IrStmt::While {
+            cond: IrExpr::Bool(false),
+            body: vec![echo("never")],
+        }];
+        assert!(transform(&mut stmts));
+        assert!(stmts.is_empty(), "the loop must be removed");
+    }
+
+    /// `pin_cce_dowhile_once`: `do body while false` runs the body exactly
+    /// once, so the loop becomes its body.
+    #[test]
+    fn a_false_dowhile_becomes_its_body() {
+        let mut stmts = vec![IrStmt::DoWhile {
+            body: vec![echo("C")],
+            cond: IrExpr::Bool(false),
+            until: false,
+        }];
+        assert!(transform(&mut stmts));
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(output_text(&stmts[0]), "C");
+    }
 }

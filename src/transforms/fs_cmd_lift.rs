@@ -279,6 +279,66 @@ mod tests {
             .any(|s| matches!(s, IrStmt::Expr(IrExpr::Ext(n)) if n.tag() == TAG))
     }
 
+    /// pin pin_plain_words_exclude_every_hazard — the model's `plain` set
+    /// admits alphanumerics and `/._-+:,@=~` only, and no empty word and no
+    /// lone `-`; a glob or an expansion is refused, so `rm file_*.txt`
+    /// cannot become one-path-per-operand.
+    #[test]
+    fn plain_words_exclude_every_hazard() {
+        for ok in ["a", "a/b", "dir/", ".hidden", "f_1.txt", "a=b"] {
+            assert!(plain_word(ok), "refused {ok:?}");
+        }
+        for bad in ["", "-", "f_*.txt", "$f", "a b", "\"q\""] {
+            assert!(!plain_word(bad), "accepted {bad:?}");
+        }
+    }
+
+    /// pin pin_idempotent — a second run changes nothing (the model's
+    /// `idempotent` law): the node is already an Ext and no Exec is left.
+    #[test]
+    fn the_lift_is_idempotent() {
+        crate::transforms::set_target(Some("rs"));
+        let mut stmts = vec![exec("rm", &["-f", "a"])];
+        assert!(transform(&mut stmts));
+        assert!(!transform(&mut stmts), "a second transform changed the tree");
+        assert!(has_node(&stmts));
+        crate::transforms::set_target(None);
+    }
+
+    /// pin pin_the_walk_reaches_every_position — a command nested in an If
+    /// arm lifts too (the model's walk over every statement position).
+    #[test]
+    fn the_walk_reaches_every_position() {
+        crate::transforms::set_target(Some("rs"));
+        let mut stmts = vec![IrStmt::If {
+            cond: IrExpr::Str("true".to_string(), StrStyle::DoubleQuoted),
+            then: vec![exec("mkdir", &["d"])],
+            elsifs: vec![],
+            else_: vec![exec("touch", &["f"])],
+        }];
+        assert!(transform(&mut stmts));
+        match &stmts[0] {
+            IrStmt::If { then, else_, .. } => {
+                assert!(has_node(then), "the then arm did not lift");
+                assert!(has_node(else_), "the else arm did not lift");
+            }
+            other => panic!("not an If: {other:?}"),
+        }
+        crate::transforms::set_target(None);
+    }
+
+    /// pin pin_the_separator_survives — rewriting one statement neither
+    /// merges nor drops its neighbours (the model keeps the separator).
+    #[test]
+    fn the_separator_between_statements_survives() {
+        crate::transforms::set_target(Some("rs"));
+        let mut stmts = vec![exec("rm", &["-f", "a"]), exec("touch", &["b"])];
+        assert!(transform(&mut stmts));
+        assert_eq!(stmts.len(), 2, "a statement was merged or dropped");
+        assert!(has_node(&stmts[..1]) && has_node(&stmts[1..]));
+        crate::transforms::set_target(None);
+    }
+
     #[test]
     fn lifts_static_rm_mkdir_touch() {
         crate::transforms::set_target(Some("rs"));

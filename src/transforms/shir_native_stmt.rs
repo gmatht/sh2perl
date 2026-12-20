@@ -3628,9 +3628,9 @@ fn native_sort_file_stmt(st: &mut IrStmt) -> bool {
     // never printed. `__sh_num` is the same 0-defaulting read the arithmetic
     // lowering uses.
     let cmp = if numeric {
-        "{ our ($a, $b); __sh_num($a) <=> __sh_num($b) }"
+        "{ use POSIX qw(setlocale LC_COLLATE); use locale; setlocale(LC_COLLATE, \"\"); our ($a, $b); __sh_num($a) <=> __sh_num($b) }"
     } else {
-        "{ our ($a, $b); $a cmp $b }"
+        "{ use POSIX qw(setlocale LC_COLLATE); use locale; setlocale(LC_COLLATE, \"\"); our ($a, $b); $a cmp $b }"
     };
     let reverse = if reverse { " @__sl = reverse @__sl;" } else { "" };
     let code = format!(

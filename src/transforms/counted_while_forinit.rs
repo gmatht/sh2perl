@@ -855,6 +855,34 @@ mod tests {
         assert!(is_forinit(&stmts), "Arith step should lift: {stmts:?}");
     }
 
+    /// `pin_trace_agrees`: the fold keeps the counter's walk. The header
+    /// carries the same start, the same condition and the same step, and the
+    /// counter update has left the body, so iteration k sees exactly the value
+    /// the `while` loop gave it.
+    #[test]
+    fn the_folded_header_walks_the_same_counter_values() {
+        let mut stmts = while_loop("i", arith_step("i", "+", 1));
+        let before_cond = match &stmts[1] {
+            IrStmt::While { cond, .. } => format!("{cond:?}"),
+            _ => unreachable!(),
+        };
+        assert!(transform(&mut stmts));
+        match &stmts[0] {
+            IrStmt::ForInit {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                assert_eq!(init.len(), 1, "the init moves into the header");
+                assert_eq!(format!("{cond:?}"), before_cond, "same condition");
+                assert_eq!(step.len(), 1, "the step moves into the header");
+                assert_eq!(body.len(), 1, "the counter update has left the body");
+            }
+            other => panic!("expected ForInit, got {other:?}"),
+        }
+    }
+
     /// The pre-existing BinOp arm keeps working.
     #[test]
     fn binop_step_still_folds() {
@@ -864,6 +892,8 @@ mod tests {
     }
 
     /// A zero step (`i=$((i+0))`) never advances — refuse, like the BinOp arm.
+    /// Isolates `pin_step_gate_load_bearing`: the nonzero gate is what rejects
+    /// this step (and the accepted half is `arith_wrapped_step_folds`).
     #[test]
     fn zero_arith_step_refuses() {
         let mut stmts = while_loop("i", arith_step("i", "+", 0));
@@ -1036,6 +1066,76 @@ mod tests {
             body: vec![IrStmt::Expr(IrExpr::Var("i".to_string(), None))],
         }];
         assert!(!transform(&mut stmts));
+    }
+
+    /// `pin_counter_cond_accepted`: a condition that reads the counter passes
+    /// the mentions guard, so the loop folds.
+    #[test]
+    fn a_condition_reading_the_counter_folds() {
+        assert!(
+            !induction_guard(&cond("i"), &init("i"), &arith_step("i", "+", 1)),
+            "a condition that reads the counter is not a tally"
+        );
+        let mut stmts = vec![
+            init("i"),
+            IrStmt::While {
+                cond: cond("i"),
+                body: vec![
+                    IrStmt::Expr(IrExpr::Var("n".to_string(), None)),
+                    arith_step("i", "+", 1),
+                ],
+            },
+        ];
+        assert!(transform(&mut stmts));
+        assert!(is_forinit(&stmts), "{stmts:?}");
+    }
+
+    /// A condition that never names the counter.
+    fn cond_on_n() -> IrExpr {
+        IrExpr::Call {
+            func: "test".to_string(),
+            args: vec![IrExpr::Str(
+                "$n -gt 0".to_string(),
+                crate::ir::StrStyle::DoubleQuoted,
+            )],
+        }
+    }
+
+    /// `pin_accumulator_refuses`: the init and the step name one variable, but
+    /// the condition never reads it — an accumulator, so the mentions guard
+    /// refuses. The guard is called directly: the `for`-minting gate further
+    /// down would mask a guard-only refusal.
+    #[test]
+    fn the_mentions_guard_refuses_a_condition_that_never_reads_the_counter() {
+        assert!(
+            induction_guard(&cond_on_n(), &init("i"), &arith_step("i", "+", 1)),
+            "a tally step must be refused"
+        );
+    }
+
+    /// `pin_guard_is_the_mentions_test`: the guard with a step on another
+    /// variable passes — the shape match, not the guard, rejects that loop — so
+    /// the guard cannot be a second copy of the same-variable check.
+    #[test]
+    fn differing_variables_never_trip_the_mentions_guard() {
+        assert!(
+            !induction_guard(&cond_on_n(), &init("i"), &arith_step("j", "+", 1)),
+            "the guard must not re-check that init and step agree"
+        );
+        let mut stmts = vec![
+            init("i"),
+            IrStmt::While {
+                cond: cond("i"),
+                body: vec![
+                    IrStmt::Expr(IrExpr::Var("j".to_string(), None)),
+                    arith_step("j", "+", 1),
+                ],
+            },
+        ];
+        assert!(
+            !transform(&mut stmts),
+            "a j-step cannot fold an i-loop: {stmts:?}"
+        );
     }
 
     /// `declare`d counters disqualify the same way (writes_or_escapes).

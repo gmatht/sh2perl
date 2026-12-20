@@ -297,6 +297,12 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
                         && !(sp.loop_body)(p)
                         && is_read(l)
                         && (sp.loads_on_line)(l) >= 1
+                        && !read_later[si + 1]
+                        // A line that does work before reading RC (e.g. calls a
+                        // function that sets RC, then reads it) must not be
+                        // fused to a prior store: refuse fusion when a statement
+                        // precedes the load on the same line.
+                        && !(l.contains("; ") && l.contains("__SH_RC.load("))
                         && (sp.solo_store)(lines[p])
                             .map(|v| is_literal_value(&v) || i == p + 1)
                             .unwrap_or(false);
@@ -517,6 +523,13 @@ pub fn plan_stores(lines: &[&str], sp: &Spelling) -> Vec<LineAction> {
                     }
                 }
                 if is_read(l) {
+                    // A line that does work before reading RC (e.g. calls a
+                    // function that sets RC, then reads it) must not be fused
+                    // to a prior store: the prior store does not dominate.
+                    if l.contains("; ") && l.contains("__SH_RC.load(") {
+                        ok = false;
+                        break;
+                    }
                     // every load on the line observes the SAME register value,
                     // so one stored value replaces them all — unless the line
                     // runs again in a later iteration, which would see whatever

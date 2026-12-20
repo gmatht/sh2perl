@@ -1202,6 +1202,36 @@ mod tests {
         }
     }
 
+    /// `pin_zero_trip_diverges`: the pass hoists an invariant out of a loop
+    /// that may run zero times, so the hoisted statement runs once where the
+    /// loop body would not have run at all. This test pins that the hoist is
+    /// REAL — the divergence the model proves is live, not hypothetical.
+    #[test]
+    fn a_zero_trip_loop_still_hoists_the_invariant() {
+        let prog = prog_of(vec![
+            assign("CELLS", int(16)),
+            assign("MAP_W", int(16)),
+            while_loop(vec![
+                assign(
+                    "rowprod",
+                    arith(ArithAst::Bin {
+                        op: "*".to_string(),
+                        lhs: Box::new(ArithAst::Var("CELLS".to_string())),
+                        rhs: Box::new(ArithAst::Var("MAP_W".to_string())),
+                    }),
+                ),
+                echo(),
+            ]),
+        ]);
+        let mut prog = prog;
+        assert!(hoist_loop_invariants(&mut prog), "the invariant hoists");
+        assert!(
+            matches!(&prog.stmts[2], IrStmt::Assign { targets, .. } if targets[0].var == "rowprod"),
+            "rowprod now runs before the loop: {prog:?}"
+        );
+        assert!(matches!(&prog.stmts[3], IrStmt::While { .. }));
+    }
+
     /// A mid-body clobber of a group target blocks the hoist (the
     /// hoisted value would be overwritten in the original order).
     #[test]

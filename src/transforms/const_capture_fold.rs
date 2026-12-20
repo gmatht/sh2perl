@@ -660,6 +660,38 @@ mod tests {
         );
     }
 
+    /// pin pin_printf_flag_refuses — the model's `printf_fold` refuses a
+    /// leading `-v`; the source refuses any flag word (it folds a format
+    /// only).
+    #[test]
+    fn a_printf_flag_is_refused() {
+        refuses(capture_of(exec(
+            "printf",
+            vec![s("-v"), s("%s"), s("x")],
+        )));
+    }
+
+    /// pin pin_printf_numeric_out_of_scope — the model's `one_pass("%d", no
+    /// args)` is None: a conversion with no argument does not fold.
+    #[test]
+    fn a_numeric_conversion_with_no_argument_is_refused() {
+        refuses(capture_of(exec("printf", vec![s("%d")])));
+    }
+
+    /// pin pin_printf_percent_escape — `%%` consumes no argument (the
+    /// model's `convs`), so the fold carries the literal `%` through.
+    #[test]
+    fn a_percent_escape_consumes_no_argument() {
+        assert_eq!(folded(capture_of(exec("printf", vec![s("100%%")]))), "100%");
+        assert_eq!(
+            folded(capture_of(exec(
+                "printf",
+                vec![s("a%%b %s"), s("x")]
+            ))),
+            "a%b x"
+        );
+    }
+
     #[test]
     fn printf_unsupported_shapes_refuse() {
         // width flag

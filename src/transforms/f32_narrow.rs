@@ -1338,6 +1338,8 @@ mod tests {
         assert!(!out.contains("x"), "31.4159 is not exact: {out:?}");
     }
 
+    /// Isolates `pin_general_mul_not_form`: a general `*` of two exact
+    /// floats is not an accepted form.
     #[test]
     fn dyadic_hazard_refuses() {
         // THE hazard: 4097² = 16785409 folds exactly in f64 but f32
@@ -1347,6 +1349,8 @@ mod tests {
         assert!(!out.contains("x"), "4097² is not f32-exact: {out:?}");
     }
 
+    /// Isolates `pin_lit_pair_contract`: an exact literal pair whose fold
+    /// round-trips is accepted.
     #[test]
     fn literal_fold_exact_narrows() {
         // 1.5 * 2 folds to 3.0 in f64 and survives f32: narrowable.
@@ -1422,6 +1426,61 @@ mod tests {
             !out.contains("y") && !out.contains("x"),
             "x+1 drops: {out:?}"
         );
+    }
+
+    /// `pin_mod_refused`: `%` is never an exactness-preserving form, so a
+    /// value computed with it cannot narrow (and the operand drops too).
+    #[test]
+    fn modulo_is_not_an_exact_form() {
+        let s = vec![
+            assign("x", arith_str("1.5")),
+            assign("y", arith_str("($x % 2.0)")),
+        ];
+        let out = run(&s);
+        assert!(!out.contains("y"), "`%` is not in the form table: {out:?}");
+    }
+
+    /// `pin_mul_one_form`: `*1.0` is the exactness-preserving unit arm, so
+    /// both the operand and the result narrow.
+    #[test]
+    fn multiply_by_one_keeps_both() {
+        let s = vec![
+            assign("x", arith_str("1.5")),
+            assign("y", arith_str("($x * 1.0)")),
+        ];
+        let out = run(&s);
+        assert!(
+            out.contains("x") && out.contains("y"),
+            "*1.0 keeps both: {out:?}"
+        );
+    }
+
+    /// `pin_var_lattice`: an int-defined variable is Int (never narrowed)
+    /// while an exact float variable is Float+exact (narrowed).
+    #[test]
+    fn the_narrow_set_separates_int_and_exact_float() {
+        let s = vec![
+            assign("x", IrExpr::Str("1".to_string(), StrStyle::DoubleQuoted)),
+            assign("y", arith_str("1.5")),
+        ];
+        let out = run(&s);
+        assert!(!out.contains("x"), "an int definition is not float: {out:?}");
+        assert!(out.contains("y"), "an exact float literal narrows: {out:?}");
+    }
+
+    /// `pin_unknown_not_exact`: an unknown-domain operand is never exact, so
+    /// an op touching one cannot be marked exact.
+    #[test]
+    fn an_unknown_operand_blocks_the_narrowing() {
+        // `*1.0` is an exactness-preserving form, so the only reason `y`
+        // cannot narrow is the unknown-domain operand `$n`.
+        let s = vec![
+            assign("x", arith_str("1.5")),
+            assign("y", arith_str("($n * 1.0)")),
+        ];
+        let out = run(&s);
+        assert!(!out.contains("y"), "an unknown operand is not exact: {out:?}");
+        assert!(!out.contains("n"), "an unknown var never narrows: {out:?}");
     }
 
     #[test]

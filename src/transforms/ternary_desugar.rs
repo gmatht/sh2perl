@@ -162,3 +162,100 @@ fn walk_expr(e: &mut IrExpr) -> bool {
     }
     changed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::StrStyle;
+
+    fn s(t: &str) -> IrExpr {
+        IrExpr::Str(t.to_string(), StrStyle::DoubleQuoted)
+    }
+
+    fn call(func: &str, args: Vec<IrExpr>) -> IrExpr {
+        IrExpr::Call {
+            func: func.to_string(),
+            args,
+        }
+    }
+
+    fn ternary(cond: IrExpr) -> IrExpr {
+        call("ternary", vec![cond, IrExpr::Int(1), IrExpr::Int(2)])
+    }
+
+    fn parts(e: IrExpr) -> (IrExpr, IrExpr, IrExpr) {
+        match e {
+            IrExpr::Ternary { cond, then, else_ } => (*cond, *then, *else_),
+            other => panic!("expected a Ternary, got {other:?}"),
+        }
+    }
+
+    /// `pin_teststr_becomes_test`: a test-string condition becomes the native
+    /// `test(s)` call.
+    #[test]
+    fn a_test_string_condition_becomes_a_test_call() {
+        let mut e = ternary(s("$a -eq 1"));
+        assert!(walk_expr(&mut e));
+        let (cond, then, else_) = parts(e);
+        assert_eq!(cond, call("test", vec![s("$a -eq 1")]));
+        assert_eq!((then, else_), (IrExpr::Int(1), IrExpr::Int(2)));
+    }
+
+    /// `pin_arithstr_becomes_arith`: a non-test-string condition becomes the
+    /// native `arith(s)` call.
+    #[test]
+    fn a_non_test_string_condition_becomes_an_arith_call() {
+        let mut e = ternary(s("1 + 1"));
+        assert!(walk_expr(&mut e));
+        let (cond, _, _) = parts(e);
+        assert_eq!(cond, call("arith", vec![s("1 + 1")]));
+    }
+
+    /// `pin_calls_pass_through`: a condition that is already a `test` or
+    /// `arith` call keeps its spelling.
+    #[test]
+    fn an_existing_test_or_arith_call_passes_through() {
+        for func in ["test", "arith"] {
+            let mut e = ternary(call(func, vec![s("x")]));
+            assert!(walk_expr(&mut e));
+            let (cond, _, _) = parts(e);
+            assert_eq!(cond, call(func, vec![s("x")]), "{func} was respelled");
+        }
+    }
+
+    /// `pin_testarith_normalizes`: `testArith(s)` becomes `arith(s)`, in a
+    /// ternary condition and standing alone.
+    #[test]
+    fn testarith_normalizes_to_the_arith_call() {
+        let mut e = ternary(call("testArith", vec![s("c")]));
+        assert!(walk_expr(&mut e));
+        let (cond, _, _) = parts(e);
+        assert_eq!(cond, call("arith", vec![s("c")]));
+
+        let mut lone = call("testArith", vec![s("c")]);
+        assert!(walk_expr(&mut lone));
+        assert_eq!(lone, call("arith", vec![s("c")]));
+    }
+
+    /// `pin_other_refuses`: anything else is left as the `ternary` call, and
+    /// the walk reports no change.
+    #[test]
+    fn an_unknown_condition_is_refused() {
+        let mut e = ternary(IrExpr::Int(1));
+        let before = format!("{e:?}");
+        assert!(!walk_expr(&mut e));
+        assert_eq!(format!("{e:?}"), before);
+    }
+
+    /// `pin_branch_preserved`: both branch values move into the node unchanged.
+    #[test]
+    fn the_two_branches_are_preserved() {
+        for cond in [s("$a -eq 1"), s("1 + 1")] {
+            let (then, else_) = (IrExpr::Int(11), IrExpr::Int(22));
+            let mut e = call("ternary", vec![cond, then.clone(), else_.clone()]);
+            assert!(walk_expr(&mut e));
+            let (_, t, f) = parts(e);
+            assert_eq!((t, f), (then, else_));
+        }
+    }
+}
