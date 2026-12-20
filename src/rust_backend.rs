@@ -20136,6 +20136,30 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
                         .expect("tag/type agree");
                     self.cut_at_str(x)
                 }
+                // str-chop-cursor's cursor pair: the head field at an
+                // absolute byte offset, and the advance past the next
+                // delimiter (or the unchanged offset on a miss; the
+                // guarded form drains to the end instead). `off` is a
+                // decimal string on the store channel, and the tail is
+                // one `get` of the same buffer the C arm reads with
+                // strchr-at-offset.
+                "FieldGrab" => {
+                    let x = n.as_any().downcast_ref::<crate::shir_nodes::FieldGrab>()
+                        .expect("tag/type agree");
+                    self.field_grab_str(x)
+                }
+                "FieldStrip" | "FieldStripEnd" => {
+                    let drain = n.tag() == "FieldStripEnd";
+                    if drain {
+                        let x = n.as_any().downcast_ref::<crate::shir_nodes::FieldStripEnd>()
+                            .expect("tag/type agree");
+                        self.field_strip_str(&x.text, &x.off, &x.delim, true)
+                    } else {
+                        let x = n.as_any().downcast_ref::<crate::shir_nodes::FieldStrip>()
+                            .expect("tag/type agree");
+                        self.field_strip_str(&x.text, &x.off, &x.delim, false)
+                    }
+                }
                 // A node this target's manifest DOES declare (a count used
                 // where a string is wanted, `x=$(… | wc -l)`) must render
                 // its value here; silently emptying it was the bug this arm
@@ -20268,6 +20292,41 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
         };
         format!(
             "{{ let __sh_str: String = {t}.to_string(); let __sh_delim: &str = {d}; match __sh_str.{finder}(__sh_delim) {{ Some(__sh_begin) => {slice}, None => __sh_str }} }}"
+        )
+    }
+
+    /// `FieldGrab(text, off, delim)` — the head field of the tail at the
+    /// absolute byte `off`, or the whole tail when `delim` does not occur
+    /// (bash's `${s%%D*}` leaves the value on a non-match). `get` guards
+    /// the offset: the transform's read law keeps `off <= len`, and a
+    /// non-boundary offset reads as the empty tail rather than panicking.
+    fn field_grab_str(&mut self, x: &crate::shir_nodes::FieldGrab) -> String {
+        let t = self.expr_str(&x.text);
+        let o = self.expr_num(&x.off);
+        let d = Self::rust_str(&x.delim);
+        format!(
+            "{{ let __sh_fg: String = {t}.to_string(); let __sh_off = ({o}).max(0) as usize; let __sh_tail = __sh_fg.get(__sh_off..).unwrap_or(\"\"); __sh_tail.split_once({d}).map_or(__sh_tail, |__sh_p| __sh_p.0).to_string() }}"
+        )
+    }
+
+    /// `FieldStrip(text, off, delim)` / `FieldStripEnd` — the absolute
+    /// offset just past the first `delim` at/after `off`. A miss leaves
+    /// `off` alone (the plain strip is a no-op, so the cursor must not
+    /// move) unless `drain`, the guarded pair's advance, which jumps to
+    /// the end of `text` exactly like its `s=""` fallback.
+    fn field_strip_str(
+        &mut self,
+        text: &IrExpr,
+        off: &IrExpr,
+        delim: &str,
+        drain: bool,
+    ) -> String {
+        let t = self.expr_str(text);
+        let o = self.expr_num(off);
+        let d = Self::rust_str(delim);
+        let miss = if drain { "__sh_tail.len()" } else { "0" };
+        format!(
+            "{{ let __sh_fs: String = {t}.to_string(); let __sh_off = ({o}).max(0) as usize; let __sh_tail = __sh_fs.get(__sh_off..).unwrap_or(\"\"); let __sh_d: &str = {d}; (__sh_off + __sh_tail.find(__sh_d).map_or({miss}, |__sh_i| __sh_i + __sh_d.len())).to_string() }}"
         )
     }
 
@@ -44681,7 +44740,7 @@ echo \"[${u//#a/Q}]\"\n";
     /// against the bash command it models — `head -n`/`tail -n`.
     #[test]
     fn constructed_text_nodes_execute_like_bash() {
-        use crate::shir_nodes::{CutAt, CutsetTrim, SortLines, StringAffix, TakeLines, UniqLines};
+        use crate::shir_nodes::{CutAt, CutsetTrim, FieldGrab, FieldStrip, FieldStripEnd, SortLines, StringAffix, TakeLines, UniqLines};
         let mut cases: Vec<(String, String, &str)> = Vec::new();
         for (from_end, bash_src) in [
             (false, "printf 'a\\nb\\nc\\n' | head -n 2\n"),
@@ -44865,6 +44924,59 @@ echo \"[${u//#a/Q}]\"\n";
             "CutAtEmptyText".to_string(),
             cut("", "/", true, false),
             "v=''; printf '%s\\n' \"${v%/*}\"\n",
+        ));
+        // str-chop-cursor's cursor pair: the transform only fires on a
+        // tokenizer LOOP, so the ARMS are pinned by constructing the three
+        // nodes with literal operands and comparing against bash's own
+        // parameter expansions (the same off/advance contract the C arm
+        // implements).
+        let grab = |text: &str, off: i64| {
+            shir_to_rust(&print_program(IrExpr::Ext(Box::new(FieldGrab {
+                text: s(text),
+                off: IrExpr::Int(off),
+                delim: " ".to_string(),
+            }))))
+        };
+        let strip = |text: &str, off: i64, drain: bool| {
+            let e = if drain {
+                IrExpr::Ext(Box::new(FieldStripEnd {
+                    text: s(text),
+                    off: IrExpr::Int(off),
+                    delim: " ".to_string(),
+                }))
+            } else {
+                IrExpr::Ext(Box::new(FieldStrip {
+                    text: s(text),
+                    off: IrExpr::Int(off),
+                    delim: " ".to_string(),
+                }))
+            };
+            shir_to_rust(&print_program(e))
+        };
+        cases.push((
+            "FieldGrab".to_string(),
+            grab("a b c", 0),
+            "v='a b c'; printf '%s\\n' \"${v%% *}\"\n",
+        ));
+        cases.push((
+            "FieldGrabMiss".to_string(),
+            grab("abc", 0),
+            "v=abc; printf '%s\\n' \"${v%% *}\"\n",
+        ));
+        cases.push((
+            "FieldStrip".to_string(),
+            strip("a b c", 0, false),
+            "v='a b c'; t=${v#* }; printf '%s\\n' \"$(( ${#v} - ${#t} ))\"\n",
+        ));
+        cases.push((
+            "FieldStripMissKeepsOffset".to_string(),
+            strip("abc", 1, false),
+            "v=abc; t=${v#?}; printf '%s\\n' \"$(( ${#v} - ${#t} ))\"\n",
+        ));
+        cases.push((
+            "FieldStripEndDrains".to_string(),
+            strip("abc", 1, true),
+            "v=abc; printf '%s\\n' \"${#v}\"\n",
         ));
         let mut bad: Vec<String> = Vec::new();
         for (case, prog, bash_src) in cases {

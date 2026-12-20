@@ -71,11 +71,11 @@ pub fn transform_applies(name: &str) -> bool {
                     "c" | "js" | "estree" | "perl" | "go" | "rs" | "rust" | "zig" | "java" | "python" | "sh" | "glsl" | "glslv"
                 ),
                 "text-ops" => crate::transforms::planner::emits_renderable_nodes(&t),
-                // str-chop-cursor EMITS FieldGrab/FieldStrip — C renders
-                // them today; a backend accepts the offer by adding the
-                // two render arms and its target here (§11 marketplace;
-                // split-in-place's Ext(Split) precedent).
-                "str-chop-cursor" => matches!(t.as_str(), "c"),
+                // str-chop-cursor EMITS FieldGrab/FieldStrip/FieldStripEnd
+                // — C and rust render them today; a backend accepts the
+                // offer by adding the render arms and its target here
+                // (§11 marketplace; split-in-place's Ext(Split) precedent).
+                "str-chop-cursor" => matches!(t.as_str(), "c" | "rs" | "rust"),
                 // str-splice-fold EMITS StrSplice — C's capacity-guarded
                 // store arm consumes it today (same §11 offer).
                 "str-splice-fold" => matches!(t.as_str(), "c"),
@@ -129,10 +129,10 @@ pub fn transform_applies(name: &str) -> bool {
         // precedent that resolves the regressing test).
         "split-in-place" => matches!(target().as_deref(), Some("c")),
         // str-chop-cursor: the front-chop pair → one O(1) cursor, emitting
-        // the shared FieldGrab/FieldStrip nodes. Only the C renderer has
-        // the two arms today (text-ops/split-in-place precedent — the
+        // the shared FieldGrab/FieldStrip/FieldStripEnd nodes. C and rust
+        // have the render arms (text-ops/split-in-place precedent — the
         // core declines to emit nodes the target cannot consume).
-        "str-chop-cursor" => matches!(target().as_deref(), Some("c")),
+        "str-chop-cursor" => matches!(target().as_deref(), Some("c" | "rs" | "rust")),
         // str-splice-fold: the two-slice Interpolate → the shared
         // StrSplice node (the per-pixel row splice in MIMEcroft's
         // rasterizer). Only the C renderer has the value + capacity-
@@ -634,10 +634,15 @@ mod tests {
     }
 
     #[test]
-    fn str_chop_cursor_gated_to_c_only() {
-        // The FieldGrab/FieldStrip render arms exist only in c_backend;
-        // every other backend accepts the offer by extending this gate.
+    fn str_chop_cursor_gated_to_c_and_rust() {
+        // The FieldGrab/FieldStrip/FieldStripEnd render arms exist in
+        // c_backend and rust_backend; every other backend accepts the
+        // offer by extending this gate.
         set_target(Some("c"));
+        assert!(transform_applies("str-chop-cursor"));
+        set_target(Some("rs"));
+        assert!(transform_applies("str-chop-cursor"));
+        set_target(Some("rust"));
         assert!(transform_applies("str-chop-cursor"));
         set_target(Some("perl"));
         assert!(!transform_applies("str-chop-cursor"));
