@@ -3173,7 +3173,7 @@ fn string_spawns_to_argv_gated(text: &str) -> String {
 /// literal is a plain quoted word sequence converts to a lean
 /// labelled block that runs the argv with inherited stdio and
 /// returns the status (1 on spawn failure, as `__sh_exec_child`
-/// does). The shape is `let Ok(mut ch)=c.spawn() else {break 's 1}`
+/// does). The shape is `let Ok(mut ch)=c.spawn()else{break 's 127}`
 /// (not a `match … .spawn()`): a census metric counts the match shape
 /// and pins it at 0, while the let-else shape does not match it and
 /// is shorter besides. Real-shell words refuse via
@@ -3230,9 +3230,9 @@ fn p3_spawn_literal_to_block(text: &str) -> Option<String> {
         if v.starts_with("'cat'") || v.starts_with("'test'") || v.starts_with("'['") || v.starts_with("'mkdir'") || v.starts_with("'touch'") || rm_refused { from = at + from_name.len(); continue; }
         // `argv` is `&["w", ..]`; bind it once when it pays, then split.
         let bind = if argv.len() > 16 { format!("let a={argv};") } else { String::new() };
-        let (a0, rest) = if argv.len() > 16 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{argv}[0]"), format!("&{argv}[1..]")) };
+        let (a0, rest) = if argv.len() > 16 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{argv}[0]"), format!("{argv}[1..]")) };
         let blk = match &feed {
-            None => format!("'s:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});let Ok(mut ch)=c.spawn()else{{break 's 1}};ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}"),
+            None => format!("'s:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});let Ok(mut ch)=c.spawn()else{{break 's 127}};ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}"),
             // Input-fed form: stdin is piped and fed, stdout stays
             // inherited exactly as through the sink's no-capture arm
             // (a site inside a live `$(..)` capture region keeps its
@@ -3255,7 +3255,7 @@ fn p3_spawn_literal_to_block(text: &str) -> Option<String> {
                 } else {
                     (format!("let __sh_in={body};"), "__sh_in.as_slice()".to_string())
                 };
-                format!("'s:{{{hoist}{bind}let mut c=std::process::Command::new({a0});c.args({rest});c.stdin(std::process::Stdio::piped());let Ok(mut ch)=c.spawn()else{{break 's 1}};{{use std::io::Write as _;let _=ch.stdin.take().map(|mut si|si.write_all({data}));}}ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}")
+                format!("'s:{{{hoist}{bind}let mut c=std::process::Command::new({a0});c.args({rest});c.stdin(std::process::Stdio::piped());let Ok(mut ch)=c.spawn()else{{break 's 127}};{{use std::io::Write as _;let _=ch.stdin.take().map(|mut si|si.write_all({data}));}}ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}")
             }
         };
         let blk = p3_multiline_block(&blk);
@@ -3320,7 +3320,7 @@ fn p3_spawn_argv_literal_to_block(text: &str) -> Option<String> {
         if v0 == "rm" && words.iter().any(|w| w == "-i" || w.contains('*') || w.contains('?') || w.contains('[')) { from = at + from_name.len(); continue; }
         let bind = if argv.len() > 16 { format!("let a={argv};") } else { String::new() };
         let (a0, rest) = if argv.len() > 16 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{argv}[0]"), format!("{argv}[1..]")) };
-        let blk = format!("'s:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});let Ok(mut ch)=c.spawn()else{{break 's 1}};ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}");
+        let blk = format!("'s:{{{bind}let mut c=std::process::Command::new({a0});c.args({rest});let Ok(mut ch)=c.spawn()else{{break 's 127}};ch.wait().map_or(1,|s|s.code().unwrap_or(1))}}");
         let blk = p3_multiline_block(&blk);
         out.replace_range(at..close, &blk);
         changed = true;
@@ -16393,7 +16393,38 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
             );
         }
     }
+    // The shv! macro and its allow/decl form are emitted when a TLS var was
+    // pending, but a later prune can remove every __SHV_ read. Drop the
+    // now-stray scaffold with it (nothing can still call the macro).
+    let text = if text.contains("__SHV_") || text.contains("shv!(") {
+        text
+    } else {
+        prune_shv_scaffold(text)
+    };
     terminate_render(text)
+}
+
+/// Drop the `shv!` macro and the `#[allow(non_upper_case_globals)]` it came
+/// with when a later prune removed every `__SHV_` read: the macro is then
+/// unused (an `unused_macros` warning) and the attribute suppresses nothing.
+fn prune_shv_scaffold(text: String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut drop_blank = false;
+    for line in text.lines() {
+        if line.trim() == "#[allow(non_upper_case_globals)]" || line.starts_with("macro_rules! shv ")
+        {
+            drop_blank = true;
+            continue;
+        }
+        if drop_blank && line.trim().is_empty() {
+            drop_blank = false;
+            continue;
+        }
+        drop_blank = false;
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// Every render ends with exactly one newline.
@@ -19035,6 +19066,13 @@ impl Render {
             "SubStrExtract" => {
                 let x = n.as_any().downcast_ref::<crate::shir_nodes::SubStrExtract>()?;
                 let t = self.expr_str(&x.text);
+                // `${!prefix*...:off:len}` — slicing the indirect key
+                // list is a bash BAD SUBSTITUTION: the whole command word
+                // fails (the echo prints nothing, rc 1)
+                if t.contains("\"!") {
+                    self.word_fail_guard = true;
+                    return Some("{ __SH_ARITH_WORD_FAIL.store(true, Ordering::Relaxed); String::new() }".to_string());
+                }
                 let off = self.expr_num(&x.offset);
                 Some(match &x.length {
                     Some(l) => {
@@ -30235,14 +30273,24 @@ fn print_cell_deref(base: &str) -> Option<String> {
         // sits in the same buffer line as the statement (the buffer is
         // joined with `\n` afterwards) — splice the opening brace into
         // that line so the braces stay balanced.
-        let seen_var = body_out.iter().any(|l| {
-            l.contains("__SHV_")
-                || l.contains("__SH_ASSIGN")
-                || (l.contains("fn main(") && !l.contains("fn main()"))
-        });
-        // W6 varAccess: shv! macro for generated output (only when a TLS
-        // var is present, so unused-helper pruning stays clean).
-        if seen_var {
+        // The macro is needed iff a `shv!(…)` CALL survives anywhere in the
+        // final program, and the allow/decl form iff a TLS var does. Both
+        // are asked of the whole text (main's body, everything already
+        // emitted, and the functions still pending): a call inside a
+        // function was invisible to the old body-only test, so the macro
+        // was never defined and the render did not compile (062_09 etc.).
+        let lines_have = |needle: &str| {
+            body_out.iter().any(|l| l.contains(needle))
+                || self.out.iter().any(|l| l.contains(needle))
+                || fn_out.iter().any(|l| l.contains(needle))
+        };
+        let uses_shv = lines_have("shv!(");
+        let seen_var = lines_have("__SHV_")
+            || lines_have("__SH_ASSIGN")
+            || body_out.iter().any(|l| l.contains("fn main(") && !l.contains("fn main()"));
+        // W6 varAccess: shv! macro for generated output (only when it is
+        // actually called, so unused-helper pruning stays clean).
+        if uses_shv {
             self.emit("macro_rules! shv { ($m:expr, $f:expr) => { $m.with($f) }; }");
             self.emit("");
         }
