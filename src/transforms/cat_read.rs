@@ -18,11 +18,29 @@
 //! bash's concatenate-in-order semantics. STATEMENT-position only:
 //! `v=$(cat -n F)` captures keep their exec (value-channel consumers).
 
-use crate::ir::{ArithAst, IrExpr, IrStmt};
+use crate::ir::{IrExpr, IrStmt};
 use crate::shir_nodes::ForEachLine;
-use std::sync::atomic::{AtomicUsize, Ordering};
+thread_local! {
+    /// PER-RENDER scratch numbering. A process-global counter made the same
+    /// script render `__cat_line1` the first time and `__cat_line2` the next,
+    /// and let two threads race for the number: a render's text must depend
+    /// only on its input.
+    static SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
+/// Reset the scratch numbering for a new render (both render entry points
+/// call this before any transform runs).
+pub fn reset_seq() {
+    SEQ.with(|c| c.set(0));
+}
+
+fn next_seq() -> usize {
+    SEQ.with(|c| {
+        let n = c.get() + 1;
+        c.set(n);
+        n
+    })
+}
 
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let mut changed = false;
@@ -88,10 +106,22 @@ fn build_cat_replacement(args: &[IrExpr]) -> Option<IrStmt> {
     if files.is_empty() {
         return None; // bare `cat` reads stdin: keep exec
     }
+    // A plain `cat FILE` is a BYTE copy, and the by-line loop below is exact
+    // only for a newline-terminated valid-UTF-8 file: `lines()` drops the
+    // final newline (which the loop's output puts back) and silently drops
+    // lines it cannot decode, so a file that does not end in `\n` gains one
+    // and a binary file loses bytes. The Rust target therefore refuses the
+    // PLAIN form and keeps the command — its backend's `cat` statement arm
+    // reads `std::fs::read` bytes straight into the byte sink, which is
+    // bash's output for every input. `cat -n` still lowers: the numbering IS
+    // the transformation, and it has its own witnesses.
+    if !numbered && matches!(crate::transforms::target().as_deref(), Some("rs" | "rust")) {
+        return None;
+    }
 
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let line_var = format!("__cl{seq}");
-    let num_var = format!("__cn{seq}");
+    let seq = next_seq();
+    let line_var = format!("__cat_line{seq}");
+    let num_var = format!("__cat_num{seq}");
     let mut blocks: Vec<IrStmt> = Vec::new();
     for file in &files {
         if numbered {

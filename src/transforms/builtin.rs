@@ -23,15 +23,25 @@
 
 use crate::ir::{ArithAst, IrExpr, IrStmt};
 
-/// The shared builtins namespace — harness/builtins.json (69 entries).
+/// The shared builtins namespace — harness/builtins.json (75 entries).
+///
+/// This list must cover EVERY harness/builtins.json name: the workspace
+/// checker (harness/check_qx_shir.py) reads that file and flags any
+/// surviving `exec` of a listed name as a transform gap — the drift is
+/// exactly what turned the core worker's A1 gate red on 2026-10-25
+/// (id/od/realpath were in the JSON + A4 sync list but never added here,
+/// so `realpath-cmdsub` kept 4 raw execs). The embedded table stays a
+/// verbatim copy: the submodule is self-contained; harness/builtins.json
+/// in the workspace is the same contract copy.
 pub const BUILTINS: &[&str] = &[
     ".", ":", "basename", "break", "cd", "cmp", "comm", "command", "continue", "cp", "cut",
     "date", "declare", "diff", "dirname", "echo", "egrep", "eval", "exit", "export", "false",
-    "find", "grep", "gunzip", "gzip", "head", "hostname", "let", "local", "ls", "mapfile",
-    "mkdir", "mv", "paste", "printf", "pwd", "read", "readarray", "readlink", "readonly",
-    "return", "rm", "rmdir", "sed", "seq", "set", "sha256sum", "sha512sum", "shift", "sleep",
-    "sort", "source", "stat", "tail", "tee", "touch", "tr", "trap", "true", "type", "typeset",
-    "uname", "uniq", "unset", "wait", "wc", "which", "whoami", "xargs",
+    "find", "grep", "gunzip", "gzip", "head", "hostname", "id", "let", "ln", "local", "ls",
+    "mapfile", "mkdir", "mv", "od", "panic", "paste", "printf", "pwd", "read", "readarray",
+    "readlink", "readonly", "realpath", "return", "rm", "rmdir", "sed", "seq", "set",
+    "sha256sum", "sha512sum", "shift", "sleep", "sort", "source", "stat", "tail", "tee",
+    "touch", "tr", "trap", "true", "tty", "type", "typeset", "uname", "uniq", "unset",
+    "wait", "wc", "which", "whoami", "xargs",
 ];
 
 /// Is `cmd` in the shared builtins namespace?
@@ -124,7 +134,7 @@ fn rewrite_expr(e: &mut IrExpr) -> bool {
             changed
         }
         IrExpr::Splice(inner) => rewrite_expr(inner),
-        IrExpr::Arith(ast) => rewrite_arith(ast),
+        IrExpr::Arith(ast, _) => rewrite_arith(ast),
         IrExpr::Ext(_) => false,
         IrExpr::BinOp { lhs, rhs, .. } => rewrite_expr(lhs) | rewrite_expr(rhs),
         IrExpr::Ternary { cond, then, else_ } => {
@@ -273,6 +283,7 @@ fn rewrite_stmt(st: &mut IrStmt) -> bool {
             }
             changed
         }
+        IrStmt::Shaderize { body, .. } => rewrite_stmts(body),
     }
 }
 
@@ -493,6 +504,7 @@ fn erase(st: &mut IrStmt) -> bool {
             }
             changed
         }
+        IrStmt::Shaderize { body, .. } => erase_stmts(body),
     }
 }
 
@@ -555,6 +567,7 @@ mod tests {
     #[test]
     fn fallback_erases_builtin() {
         let mut prog = crate::ir::IrProgram {
+            var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
             imports: vec![],
@@ -578,5 +591,31 @@ mod tests {
             IrStmt::Expr(IrExpr::Call { func, .. }) => assert_eq!(func, "exec"),
             _ => panic!(),
         }
+        let mut prog2 = crate::ir::IrProgram {
+            var_nospace: vec![],
+            var_storage: vec![],
+            var_bash_env: vec![],
+            imports: vec![],
+            requires: vec![],
+            stmts: vec![IrStmt::Expr(IrExpr::Call {
+                func: "builtin".to_string(),
+                args: vec![
+                    IrExpr::Str("echo".to_string(), StrStyle::DoubleQuoted),
+                    IrExpr::Array(vec![]),
+                ],
+            })],
+            subs: vec![],
+            var_types: vec![],
+            stmt_lines: vec![],
+            var_lengths: vec![],
+            var_const: vec![],
+            var_lifetimes: vec![],
+        };
+        fallback_builtin_to_exec(&mut prog);
+        match &prog.stmts[0] {
+            IrStmt::Expr(IrExpr::Call { func, .. }) => assert_eq!(func, "exec"),
+            _ => panic!(),
+        
+    }
     }
 }

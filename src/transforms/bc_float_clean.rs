@@ -21,7 +21,7 @@
 //! Anything else is left untouched — refuse > guess.
 //!
 //! ## Placement
-//! Registered in `transforms.rs` (DEBASHC_TRANSFORMS gated, like the
+//! Registered in `transforms.rs` (SH2_TRANSFORMS gated, like the
 //! rest of the registry). The sh2glsl CLI and the otranspiler wasm
 //! render shaders through `ast_to_ir_raw` — they must use `ast_to_ir`
 //! for the shared transform pipeline to run on shaders.
@@ -328,3 +328,10 @@ fn strip_trailing_add_zero(t: &str) -> Option<String> {
 //   `qx{echo … | bc}` captures are runtime, not IR, so the strip is a
 //   no-op for them).
 // updates: none (first offer; un-rejected from the pre-marketplace pile)
+
+// Tests generated from the Verus manifest's [pins] rows by
+// proofs/verus/gen_pin_tests.py -- DO NOT EDIT the generated file by hand.
+// There is one test per pin; a pin flips to MAPPED only after its test passes.
+#[cfg(test)]
+#[path = "bc_float_pin_tests.rs"]
+mod pin_tests_bc_float;

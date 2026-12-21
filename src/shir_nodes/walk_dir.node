@@ -16,3 +16,44 @@ field type_filter: optional_string
 # -name GLOB (basename glob match); renderers implement fnmatch-style
 field name_filter: optional_string
 field maxdepth: optional_expr
+# Unstated — the missing component is a DIRECTORY TREE with per-entry identity: a
+# name→child map, entry metadata, order freedom for the traversal, and a symlink/cycle
+# policy. The intended law (the visited multiset equals the subtree's entries exactly
+# once, every path root-prefixed, none escaping the root) requires that tree model plus a
+# well-foundedness argument for cycles, neither of which exists in this theory.
+# Recorded as a named missing model rather than the bare word "effect".
+# Spec: TextOps#walk_dir_sound (docs/fm/TextOps/ShIR_TextOps_Strings.thy, section
+# "WalkDir: the visited path set"). Model: a finite tree of name→child pairs, paths as
+# name lists from the root, an entry set defined by a set-level recursion, and a fold that
+# emits each child's own path and its descendants. Proved for any tree: the visited SET is
+# exactly the entry set; no empty path is visited (nothing at or above the root); every
+# entry declines into a real child (so none escapes the root); the emission COUNT equals
+# the entry count, which together with the set law pins "exactly once each" (a duplicate
+# would cost a dropped entry, which the set law forbids); and running the fold with the
+# child list REVERSED leaves the visited set unchanged, so order is free.
+#
+# OPEN REFINEMENT: the injective list form `distinct (walk t)` needs the per-child
+# disjointness lemma (paths from distinct child names cannot coincide) under the `wf_tree`
+# hypothesis that child names are distinct.
+#
+# NOT PROMISED: the traversal order itself and the order of opendir results; SYMLINKS AND
+# CYCLES (a finite tree cannot represent them, so a real walker needs a visited-inode set
+# and a cycle policy); entry metadata, permissions, name encoding; IO errors; and laziness
+# (this fold materialises the list).
+# Supporting machine-checked facts (same theory, same section, all proved): TextOps#walk_distinct
+# (the injective form: distinct (walk t) under wf_tree, via TextOps#walk_disjoint_children and
+# TextOps#distinct_walk_child), TextOps#walk_not_distinct_dup_names (the wf_tree hypothesis is
+# load-bearing: two children of the same name do repeat an entry) and TextOps#walk_dir_defects_bite
+# (each conjunct falsified by its own defect walker and witness lemma).
+# Order-freedom at VALUE level (all proved in the same theory and section): TextOps#walk_rev_length
+# (length (walk_rev t) = length (walk t)), TextOps#walk_rev_length_entries (the reversed fold
+# counts the tree's entries exactly), TextOps#walk_rev_child_length and TextOps#walk_rev_child_set
+# (the per-child recursion and the membership form the induction uses),
+# TextOps#sum_list_suc_map_cong (the pointwise step, a named lemma rather than an inlined chain of
+# simp facts), TextOps#walk_rev_distinct and TextOps#walk_rev_same_entries (same set, same count,
+# both repeat-free — i.e. the same paths with the same multiplicity), with instances
+# TextOps#walk_rev_instances on w_nested/w_emptydir/w_root, TextOps#dup_set_equal_length_differs
+# (set equality alone does not pin the traversal: same set, different count) and
+# TextOps#walk_rev_length_outside_wf (the length law is total, so wf_tree carries only the
+# repeat-freeness half).
+spec: TextOps#walk_dir_sound

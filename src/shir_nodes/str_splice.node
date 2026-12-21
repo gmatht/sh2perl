@@ -1,0 +1,58 @@
+# shir_nodes/str_splice.node — expression-level semantic IR node.
+# StrSplice(base, start, end, repl): the value of a
+# `${b:0:$start}${repl}${b:$end}` interpolation — b's prefix [0,start),
+# then repl, then b's suffix from `end` — with BOTH slice offsets clamped
+# exactly as bash clamps `${x:off:len}` (negative `end` counts back from
+# the end; a negative `start` drops that many trailing bytes). Folded from
+# that Interpolate shape by `str-splice-fold`
+# (transforms/str_splice_fold.rs), which only fires when both slices read
+# the SAME base and the suffix runs to the end of the string.
+#
+# Why a node instead of the concat it replaced: the concat form forces
+# every backend to build TWO substring temps plus a join temp, which the
+# store then copies a fourth time — ~4 passes over the whole string per
+# store (the per-pixel row rebuild in MIMEcroft's rasterizer: 2 substr +
+# snprintf + array copy over a 2560-byte row for EVERY pixel). A node
+# lets the destination's store write the result STRAIGHT INTO its own
+# buffer when it fits (capacity-guarded, one pass) while remaining
+# exactly the concat it replaced for every other consumer.
+#
+# Backends: C (capacity-guarded fused store — target-gated offer, PLAN
+# §11 marketplace: a backend accepts by adding the value/store arms and
+# its target in transforms::transform_applies). Targets that do not run
+# the fold never see the node: they keep the original Interpolate.
+# Fallback expansion: the exact Interpolate this was folded from
+# (renderers may always rebuild it — the C value-position arm does).
+#
+# `base` is an EXPR field holding the plain `Var` read of the base
+# string (not a bare name string): the analysis walkers recurse
+# `ExtExpr::children`, so the base read counts as an ordinary read
+# (dead_store_elim's census — a `string` field would have hidden it and
+# let DSE drop the base's only store).
+#
+node StrSplice
+tag "StrSplice"
+kind expr
+field base: expr
+field start: expr
+field end: expr
+field repl: expr
+# Spec: TextOps#str_splice_fold_sound (docs/fm/TextOps/ShIR_TextOps_Splice.thy,
+# now ROOT-included). Over byte lists, with int offsets clamped exactly as the
+# emission clamps them (`(_s < 0) ? bl + _s : _s`, then into [0,bl]), the
+# Interpolate this node is folded from — `${b:0:$start}${repl}${b:$end}` — denotes
+# exactly the node's meaning `take (pe b start) b @ repl @ drop (sb b end) b`.
+# The same theory pins the C fast path that consumes the node: the fused store
+# writes that meaning in place (fused_store_correct), the `strnlen(_slot,res)==res`
+# guard is exactly "the slot's allocation holds res+1 bytes" (guard_iff_fits,
+# guard_implies_in_bounds), a short slot is refused rather than overrun
+# (short_slot_refused), and dropping the disjointness invariant is refuted on a
+# concrete instance (aliasing_breaks_the_schedule), so neither hand check is a
+# comment any more.
+#
+# NOT modelled (stated, not assumed): the rest of the backend's eligibility
+# routing — array-kind checks, key shapes — whose every alternative is the
+# unchanged plain `_sh_arr_set` path, so it can only make the store NOT fire,
+# never fire wrongly; and the array's length bookkeeping, which that plain path
+# owns in both arms.
+spec: TextOps#str_splice_fold_sound

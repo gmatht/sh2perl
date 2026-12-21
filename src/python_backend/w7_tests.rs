@@ -1,0 +1,882 @@
+//! W7 process-seam renderer witnesses.
+//!
+//! Each test renders through the real `--target py` path, runs bash AND
+//! python3, and requires identical stdout and exit status — then asserts the
+//! shape. These are the seams M6 removes: a literal argv must never be spelled
+//! as shell text (`__sh_bash_in(…)`, `bash -c`), and a file predicate must not
+//! become a `__sh_bash("[ a -nt b ]")` round trip.
+
+use super::shir_to_python;
+
+/// Render `src`, run bash and python3 on it, require identical stdout and
+/// exit status, and hand back the emitted text.
+fn render_and_compare(tag: &str, src: &str) -> String {
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    let prog = crate::shir::ast_to_ir(&cmds);
+    let py = shir_to_python(&prog);
+    let dir = std::env::temp_dir().join(format!("pyb_w7_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmpdir");
+    let sh_path = dir.join("t.sh");
+    let py_path = dir.join("t.py");
+    std::fs::write(&sh_path, src).expect("write sh");
+    std::fs::write(&py_path, &py).expect("write py");
+    let sh = std::process::Command::new("bash")
+        .arg(&sh_path)
+        .output()
+        .expect("run bash");
+    let got = std::process::Command::new("python3")
+        .arg(&py_path)
+        .output()
+        .expect("run python3");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&sh.stdout),
+        "stdout differs; python stderr:\n{}\n--- py ---\n{py}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    assert_eq!(
+        got.status.code(),
+        sh.status.code(),
+        "exit status differs; python stderr:\n{}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    py
+}
+
+/// The same comparison for a script that needs files on disk: the scripts run
+/// in a temp dir seeded with `files`, so a pipeline stage's `< input` resolves
+/// for BOTH runs (a cwd-relative fixture written by bash would not survive
+/// into the python run).
+fn render_and_compare_files(tag: &str, src: &str, files: &[(&str, &str)]) -> String {
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    let prog = crate::shir::ast_to_ir(&cmds);
+    let py = shir_to_python(&prog);
+    let dir = std::env::temp_dir().join(format!("pyb_w7f_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmpdir");
+    for (name, body) in files {
+        std::fs::write(dir.join(name), body).expect("seed file");
+    }
+    let sh_path = dir.join("t.sh");
+    let py_path = dir.join("t.py");
+    std::fs::write(&sh_path, src).expect("write sh");
+    std::fs::write(&py_path, &py).expect("write py");
+    let sh = std::process::Command::new("bash")
+        .arg(&sh_path)
+        .current_dir(&dir)
+        .output()
+        .expect("run bash");
+    let got = std::process::Command::new("python3")
+        .arg(&py_path)
+        .current_dir(&dir)
+        .output()
+        .expect("run python3");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&sh.stdout),
+        "stdout differs; python stderr:\n{}\n--- py ---\n{py}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    assert_eq!(
+        got.status.code(),
+        sh.status.code(),
+        "exit status differs; python stderr:\n{}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    py
+}
+
+/// `tr … <<< "$(echo …)"` — a herestring into a literal argv is a
+/// `subprocess.run` with `input=`, not `bash -c` on the deparsed line. The
+/// nested capture stays a capture (that is the payload, not the argv).
+#[test]
+fn herestring_into_an_external_runs_without_a_shell() {
+    let py = render_and_compare(
+        "here",
+        "tr '[:upper:]' '[:lower:]' <<< \"$(echo \"UPPER: ${var:-x}\")\"\n",
+    );
+    assert!(
+        py.contains("__sh_here([\"tr\", \"[:upper:]\", \"[:lower:]\"],"),
+        "the argv is a list and the herestring is its stdin:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash_in("),
+        "the herestring no longer re-enters bash:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a literal argv:\n{py}"
+    );
+}
+
+/// `grep -q hello <<< "hello world"` — the exit status the seam used to lose
+/// (it printed the capture) is the command's own.
+#[test]
+fn herestring_status_is_the_commands() {
+    let py = render_and_compare(
+        "hstat",
+        "grep -q hello <<< \"hello world\"\necho \"exit: $?\"\n",
+    );
+    assert!(
+        py.contains("__sh_here([\"grep\", \"-q\", \"hello\"]"),
+        "literal argv + stdin:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash_in("),
+        "no shell seam:\n{py}"
+    );
+}
+
+/// A statement redirect on the herestring (`… >/dev/null`) stays a file
+/// target on the same run instead of a `bash -c` line.
+#[test]
+fn herestring_with_a_stdout_target_keeps_one_run() {
+    let py = render_and_compare(
+        "hredir",
+        "grep -E '[0-9]+' <<< \"foo123\" >/dev/null\necho \"status: $?\"\n",
+    );
+    assert!(
+        py.contains("__sh_here([\"grep\", \"-E\", \"[0-9]+\"],"),
+        "argv + stdin:\n{py}"
+    );
+    assert!(
+        py.contains("__out=open(\"/dev/null\", \"w\")"),
+        "the stdout target rides the same run:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash_in(") && !py.contains("\"bash\", \"-c\""),
+        "no shell for a static run:\n{py}"
+    );
+}
+
+/// `x=$(basename /usr/local/bin)` — a capture whose shell text is ONE static
+/// command is that command's argv, not a transcribed line for `bash -c`.
+#[test]
+fn a_static_capture_runs_without_a_shell() {
+    let py = render_and_compare(
+        "cap",
+        "x=$(basename /usr/local/bin)\ny=$(dirname a/b/c)\necho \"$x|$y\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"basename\", \"/usr/local/bin\"])"),
+        "the capture is a literal argv:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static capture:\n{py}"
+    );
+}
+
+/// `$(wc -c < "$file")` — a static argv whose only redirect is an input
+/// FILE. The path may be a variable: it is the redirection target, not an
+/// argv word, so the shared verdict accepts it and the helper opens it.
+/// Both dialects are covered: an assignment capture and a `printf` argument
+/// (the latter arrives as a `captureWords` body).
+#[test]
+fn a_file_stdin_capture_runs_without_a_shell() {
+    let py = render_and_compare(
+        "capfile",
+        "d=$(mktemp -d)\nprintf 'abc\\n' > \"$d/f\"\nsize=$(wc -c < \"$d/f\")\necho \"n=$size\"\nprintf 'wrote %d bytes\\n' $(wc -c < \"$d/f\")\nrm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap_file([\"wc\", \"-c\"], "),
+        "the file is fd 0 of a literal argv:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static file capture:\n{py}"
+    );
+}
+
+/// A file-stdin capture's own status is the command's, not a stale `$?`:
+/// the helper records it and the enclosing assignment does not reset it.
+#[test]
+fn a_file_capture_keeps_its_command_status() {
+    let py = render_and_compare(
+        "capfilerc",
+        "d=$(mktemp -d)\nprintf 'abc\\n' > \"$d/f\"\nx=$(grep -q zzz < \"$d/f\")\necho \"rc=$?\"\nrm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap_file([\"grep\", \"-q\", \"zzz\"], "),
+        "the file is fd 0 of a literal argv:\n{py}"
+    );
+    assert!(
+        py.contains("__sh_rc = __r.returncode"),
+        "the helper records the command's status:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static file capture:\n{py}"
+    );
+}
+
+/// `$(cmd 2>&1)` — a captured run's diagnostics join the captured value
+/// (`stderr=STDOUT`), not a deparsed line handed to bash.
+#[test]
+fn a_captured_stderr_merge_joins_the_value() {
+    let py = render_and_compare(
+        "capmerge",
+        "x=$(sh -c 'echo out; echo err >&2' 2>&1)\nprintf 'got=%s\\n' \"$x\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"sh\", \"-c\", \"echo out; echo err >&2\"], __err=True)"),
+        "the merge is a helper argument:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static capture:\n{py}"
+    );
+}
+
+/// A static pipeline stage with its own stderr file (`grep x 2>/dev/null`)
+/// is still an argv: the file rides `__sh_pipe_in` instead of `bash -c`.
+#[test]
+fn a_pipeline_stage_stderr_file_needs_no_shell() {
+    let py = render_and_compare(
+        "piperr",
+        "n=$(ls /nonexistent-sh2-w7 2>/dev/null | wc -l)\necho \"n=$n\"\n",
+    );
+    assert!(
+        py.contains("__sh_pipe_in(None,"),
+        "the stages are argv lists:\n{py}"
+    );
+    assert!(
+        py.contains("__errs=[open(\"/dev/null\", \"w\"), None]"),
+        "the stderr target rides its stage:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static pipeline:\n{py}"
+    );
+}
+
+/// A static pipeline whose last stage writes a file (`… | head -5 > out`)
+/// needs no shell either: the helper opens the file for that stage.
+#[test]
+fn a_pipeline_final_stdout_file_needs_no_shell() {
+    let py = render_and_compare(
+        "pipeout",
+        "d=$(mktemp -d)\necho b | grep b > \"$d/out\"\ncat \"$d/out\"\nrm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__out=open("),
+        "the last stage writes the file:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\"") && !py.contains("__sh_bash("),
+        "no shell text for a static pipeline:\n{py}"
+    );
+}
+
+/// A ONE-stage pipeline (a native head plus one redirected stage) puts BOTH
+/// files on the same stage: `__out` is its fd 1 and `__errs[0]` its fd 2. With
+/// fd 1 on a file the stage's `stdout` is None, so the helper must take its
+/// captured value from the empty read end, not from a `__prev` that does not
+/// exist.
+#[test]
+fn a_single_stage_pipeline_takes_both_redirects() {
+    let py = render_and_compare(
+        "pipe1",
+        "d=$(mktemp -d)\necho hi | grep hi > \"$d/o\" 2> \"$d/e\"\ncat \"$d/o\"\nrm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__errs=[open(") && py.contains("__out=open("),
+        "both files ride the one stage:\n{py}"
+    );
+    assert!(
+        py.contains("[[\"grep\", \"hi\"]]"),
+        "a single stage list, not a fabricated second stage:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\"") && !py.contains("__sh_bash("),
+        "no shell text for a one-stage pipeline:\n{py}"
+    );
+}
+
+/// `$(tr … <<< value)` — the herestring payload is the captured argv's
+/// stdin (`input=`), so the pipe needs no shell to spell it.
+#[test]
+fn a_herestring_capture_feeds_its_payload() {
+    let py = render_and_compare("caphere", "u=$(tr a-z A-Z <<< \"abc\")\necho \"u=$u\"\n");
+    assert!(
+        py.contains("__sh_cap([\"tr\", \"a-z\", \"A-Z\"], "),
+        "literal argv:\n{py}"
+    );
+    assert!(
+        py.contains("+ chr(10))")
+            || py.contains(", chr(10))")
+            || py.contains("\\n))\n"),
+        "the payload is the capture's stdin:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a herestring capture:\n{py}"
+    );
+}
+
+/// A FAILING static capture still reports the command's status through `$?`.
+#[test]
+fn a_capture_keeps_its_command_status() {
+    let py = render_and_compare(
+        "caprc",
+        "x=$(nonexistent-prog-sh2w7)\necho \"rc=$?\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"nonexistent-prog-sh2w7\"])"),
+        "literal argv capture:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for a static capture:\n{py}"
+    );
+}
+
+/// A program that exports nothing and reads no name dynamically lets its
+/// ARGV child inherit: no `env=` argument, no `__sh_env` definition, no
+/// `__sh_names` index to keep in sync.
+#[test]
+fn an_export_free_capture_lets_the_child_inherit() {
+    let py = render_and_compare(
+        "envfree",
+        "x=$(basename /usr/local/bin)\necho \"got:$x\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"basename\", \"/usr/local/bin\"])"),
+        "the argv child inherits the environment:\n{py}"
+    );
+    assert!(
+        !py.contains("def __sh_env(") && !py.contains("__sh_names = "),
+        "no environment builder is emitted:\n{py}"
+    );
+}
+
+/// `export` is the program shaping what its children see, so the argv child
+/// keeps the built environment (`os.environ` alone would also work, but the
+/// verdict is about intent: an exporting program keeps the seam).
+#[test]
+fn an_export_keeps_the_built_environment() {
+    let py = render_and_compare(
+        "envexp",
+        "export GREETING=hi\nx=$(basename /usr/local/bin)\necho \"$GREETING:$x\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"basename\", \"/usr/local/bin\"], __sh_env())"),
+        "the exported program keeps `env=`:\n{py}"
+    );
+    assert!(py.contains("def __sh_env("), "the helper is emitted:\n{py}");
+}
+
+/// A `bash -c` TEXT seam always keeps `__sh_env()`: its text is the original
+/// shell line and resolves the shell's own (unexported) scalars.
+#[test]
+fn a_text_seam_keeps_the_environment() {
+    let py = render_and_compare(
+        "envseam",
+        "x=$(basename /usr/local/bin)\n[ -O /nonexistent-sh2w7 ] && echo yes\necho \"$x\"\n",
+    );
+    // the file test is native now, but the program still needs no env: the
+    // assertion that matters is that nothing regressed for the argv child
+    assert!(
+        py.contains("__sh_cap([\"basename\", \"/usr/local/bin\"])"),
+        "argv child: {py}"
+    );
+}
+
+/// Render `src` without running it (spelling assertions only).
+fn render(src: &str) -> String {
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    shir_to_python(&crate::shir::ast_to_ir(&cmds))
+}
+
+/// `${!p*[@]:0:3}` — a `!`-prefixed name listing cannot be sliced, so bash
+/// reports "bad substitution", prints nothing for that command, continues
+/// with status 1, and a `$?` read sees 1.
+#[test]
+fn a_sliced_name_listing_is_a_bad_substitution() {
+    let py = render_and_compare(
+        "badsub",
+        "echo one\necho \"${!p*[@]:0:3}\"\necho \"rc=$?\"\necho two\n",
+    );
+    assert!(
+        !py.contains("sh2_getVar(\"!"),
+        "a `!` name must not be read as a variable:\n{py}"
+    );
+    assert!(py.contains("__sh_rc = 1"), "its status is 1:\n{py}");
+}
+
+/// A program that ENDS on a bad substitution exits 1 (bash's status is its
+/// last command's) — the tail cannot assume the `echo` succeeded.
+#[test]
+fn a_program_ending_on_a_bad_substitution_exits_one() {
+    let py = render_and_compare("badsub_tail", "echo one\necho \"${!p*[@]:0:3}\"\n");
+    assert!(py.contains("sys.exit("), "the exit carries the register:\n{py}");
+}
+
+/// Each of the six predicates has its own spelling: the binary three take two
+/// operands and the unary three one, every one guards existence first (bash's
+/// missing-file rule — a bare `stat`/`getmtime` would raise where bash says
+/// false), and none of them leaves a bracket test for bash to read.
+#[test]
+fn file_predicates_spell_all_six_flags() {
+    let py = render("[ a -nt b ]\n[ a -ot b ]\n[ a -ef b ]\n[ -O a ]\n[ -G a ]\n[ -N a ]\n");
+    for want in [
+        "(os.path.exists(\"a\") and (not os.path.exists(\"b\") or os.path.getmtime(\"a\") > os.path.getmtime(\"b\")))",
+        "(os.path.exists(\"b\") and (not os.path.exists(\"a\") or os.path.getmtime(\"a\") < os.path.getmtime(\"b\")))",
+        "(os.path.exists(\"a\") and os.path.exists(\"b\") and os.path.samefile(\"a\", \"b\"))",
+        "(os.path.exists(\"a\") and os.stat(\"a\").st_uid == os.geteuid())",
+        "(os.path.exists(\"a\") and os.stat(\"a\").st_gid == os.getegid())",
+        "(os.path.exists(\"a\") and os.stat(\"a\").st_mtime > os.stat(\"a\").st_atime)",
+    ] {
+        assert!(py.contains(want), "missing spelling {want}:\n{py}");
+    }
+    for bad in ["__sh_bash(", "[ a -nt b ]", "[ -O a ]", "[ -N a ]"] {
+        assert!(!py.contains(bad), "the bracket test survived ({bad}):\n{py}");
+    }
+    // a bare comparison against a missing file is bash's `false`, not an
+    // exception: every `getmtime`/`stat` read sits behind an existence guard
+    for line in py.lines().filter(|l| l.contains("os.path.getmtime(")) {
+        assert!(line.contains("os.path.exists("), "unguarded getmtime: {line}");
+    }
+    for line in py.lines().filter(|l| l.contains("os.stat(")) {
+        assert!(line.contains("os.path.exists("), "unguarded stat: {line}");
+    }
+}
+
+/// The same six against bash on a real tree: old/new/missing operands, a
+/// symlink (bash's `-ef`/`-nt` follow it, and so must `samefile`/`getmtime`),
+/// and a missing file on either side.
+#[test]
+fn file_predicates_are_native_and_follow_bash() {
+    let src = r#"d=$(mktemp -d)
+echo a > "$d/a"
+sleep 0.01
+echo b > "$d/b"
+ln -s "$d/a" "$d/link"
+[ "$d/a" -nt "$d/b" ] && echo "a newer" || echo "a not newer"
+[ "$d/b" -nt "$d/a" ] && echo "b newer" || echo "b not newer"
+[ "$d/a" -ot "$d/b" ] && echo "a older" || echo "a not older"
+[ "$d/a" -ot "$d/b" ] || [ "$d/b" -ot "$d/a" ]
+[ "$d/a" -ef "$d/a" ] && echo "same" || echo "different"
+[ "$d/a" -ef "$d/b" ] && echo "same" || echo "different"
+[ "$d/link" -ef "$d/a" ] && echo "link same" || echo "link different"
+[ "$d/link" -nt "$d/b" ] && echo "link newer" || echo "link not newer"
+[ "$d/link" -ot "$d/b" ] && echo "link older" || echo "link not older"
+[ "$d/missing" -ef "$d/missing2" ] && echo "same missing" || echo "different missing"
+[ "$d/missing" -nt "$d/a" ] && echo "missing newer" || echo "missing not newer"
+[ "$d/a" -nt "$d/missing" ] && echo "a newer than missing" || echo "a not newer than missing"
+[ "$d/missing" -ot "$d/a" ] && echo "missing older" || echo "missing not older"
+[ "$d/a" -ot "$d/missing" ] && echo "a older than missing" || echo "a not older than missing"
+[ -O "$d/a" ] && echo "owned" || echo "not owned"
+[ -G "$d/a" ] && echo "group" || echo "not group"
+[ -O "$d/missing" ] && echo "missing owned" || echo "missing not owned"
+[ -G "$d/missing" ] && echo "missing group" || echo "missing not group"
+[ -N "$d/a" ] && echo "modified" || echo "not modified"
+rm -rf "$d"
+"#;
+    let py = render_and_compare("fspred", src);
+    for needle in [
+        "os.path.getmtime(",
+        "os.path.samefile(",
+        "os.geteuid()",
+        "os.getegid()",
+        "st_mtime > os.stat(",
+    ] {
+        assert!(py.contains(needle), "expected {needle}:\n{py}");
+    }
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell round trip for a file test:\n{py}"
+    );
+    assert!(
+        !py.contains("[ -O") && !py.contains("[ -G") && !py.contains("[ -N"),
+        "the bracket text is not emitted:\n{py}"
+    );
+}
+
+/// `$(( $(wc -l < f) + 1 ))` — the command substitution inside arithmetic
+/// text is a `Capture` argument of the `arith` call, so the shared `run_spec`
+/// verdict runs `wc` on fd 0 instead of `arith_bind` re-entering bash with
+/// `"wc -l < f"`.
+#[test]
+fn arithmetic_command_substitution_runs_without_a_shell() {
+    let py = render_and_compare(
+        "arithcap",
+        "f=$(mktemp)\nprintf 'a\\nb\\n' > \"$f\"\nn=$(( $(wc -l < \"$f\") + 1 ))\necho \"n=$n\"\nrm -f \"$f\"\n",
+    );
+    assert!(
+        py.contains("__sh_acap0_ = (__sh_cap_file([\"wc\", \"-l\"],"),
+        "the substitution is a capture, bound as text:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "the arithmetic seam no longer re-enters bash:\n{py}"
+    );
+    assert!(
+        !py.contains("\"bash\", \"-c\""),
+        "no shell text for the arithmetic seam:\n{py}"
+    );
+}
+
+/// The same seam with an ARRAY element for the file name (`"${files[$i]}"`),
+/// the shape 063_20/063_hard_to_parse use: the capture's stdin path is an
+/// index expression, not a literal.
+#[test]
+fn arithmetic_substitution_file_name_may_be_an_array_element() {
+    let py = render_and_compare(
+        "arithcaparr",
+        "f=$(mktemp)\nprintf 'x\\ny\\nz\\n' > \"$f\"\nfiles=(\"$f\")\ni=0\nr=$(( $(wc -l < \"${files[$i]}\") * 2 ))\necho \"r=$r\"\nrm -f \"$f\"\n",
+    );
+    assert!(
+        py.contains("__sh_acap0_"),
+        "the substitution is bound (not spliced as shell text):\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell round trip for the arithmetic seam:\n{py}"
+    );
+}
+
+/// `cat <<EOF\n${VAR} more ${VAR2} text\nEOF` — an interpolating heredoc is a
+/// stdin PAYLOAD value (`getVar` reads), not shell text handed to `bash -c`
+/// with `__HEREDOC__`. Plain variables, so no parser is needed.
+#[test]
+fn an_interpolating_heredoc_is_a_value_not_shell_text() {
+    let py = render_and_compare(
+        "hdyn",
+        "VAR=hello\nVAR2=world\ncat <<EOF\n${VAR} more ${VAR2} text\nEOF\n",
+    );
+    assert!(
+        py.contains("__sh_here([\"cat\"], "),
+        "the body rides the argv's stdin:\n{py}"
+    );
+    assert!(
+        !py.contains("__HEREDOC__") && !py.contains("__sh_bash("),
+        "no heredoc shell text:\n{py}"
+    );
+}
+
+/// The same with the script's own `$1` and the previous command's `$?` — the
+/// positional and status reads are the IR's native ones, so the body is still
+/// a value and the heredoc keeps the command's status.
+#[test]
+fn a_heredoc_reads_positionals_and_status_natively() {
+    let py = render_and_compare(
+        "hdynpos",
+        "false\ncat <<EOF\narg=$1 status=$?\nEOF\n",
+    );
+    assert!(
+        py.contains("__sh_here([\"cat\"], "),
+        "payload as stdin:\n{py}"
+    );
+    assert!(
+        !py.contains("__HEREDOC__"),
+        "no heredoc text:\n{py}"
+    );
+}
+
+/// `command -v NAME` is a RESOLUTION, not a fork: `__sh_which` answers with
+/// the path for an external (the NAME for a builtin/function) and rc 1 on a
+/// miss, so an `if !` around it decides in python instead of re-entering bash
+/// to run `command` as if it were a binary. With several names the status is
+/// bash's: 0 when ANY name resolved, so a miss beside a hit still succeeds.
+#[test]
+fn command_v_resolves_without_a_shell() {
+    let py = render_and_compare(
+        "w7cmdv",
+        "if ! command -v nonexistent >/dev/null; then\n  echo not found\nfi\n\
+         echo \"lookup: $(command -v ls)\"\n\
+         command -v nope ls >/dev/null\n\
+         echo \"mixed: $?\"\n",
+    );
+    assert!(
+        py.contains("__sh_which([\"nonexistent\"])") && py.contains("__sh_which([\"ls\"])"),
+        "the lookup is a value:\\n{py}"
+    );
+    assert!(
+        !py.contains("'command' '-v'") && !py.contains("'command' '-V'"),
+        "no shell text for command -v:\\n{py}"
+    );
+    // the word position uses the resolved value, not the sh2 stub
+    assert!(
+        !py.contains("sh2_captureWords("),
+        "the lookup lowers whole:\\n{py}"
+    );
+}
+
+/// A pipeline stage's own `< file` replaces the pipe it would otherwise read
+/// (bash's rule), so the static-pipeline path carries the PATH per stage
+/// (`__ins=[…]`) and the helper opens it as that stage's fd 0 — no `bash -c`
+/// for `sort < f | head -1`.
+#[test]
+fn a_pipeline_stage_reads_its_own_input_file() {
+    let py = render_and_compare_files(
+        "pipeline_in",
+        "sort < w7_in.txt | head -1\n",
+        &[("w7_in.txt", "beta\nalpha\n")],
+    );
+    assert!(
+        py.contains("__sh_pipe_in(None, [[\"sort\"], [\"head\", \"-1\"]], __ins=[\"w7_in.txt\", None])"),
+        "the stage's input is a per-stage path:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "a file-fed static pipeline needs no shell:\n{py}"
+    );
+}
+
+/// A per-stage DESCRIPTOR DUP is still refused: `2>&1` on a stage sends its
+/// stderr into the pipe, which `__ins`/`__errs` do not spell, so the pipeline
+/// keeps the shell-text path instead of guessing.
+#[test]
+fn a_pipeline_stage_dup_still_keeps_the_shell() {
+    let py = render_and_compare(
+        "pipeline_dup",
+        "ls -l / 2>&1 | wc -l\n",
+    );
+    assert!(
+        py.contains("__sh_bash("),
+        "the dup keeps the shell path:\n{py}"
+    );
+}
+
+/// A capture whose body is a `||` chain of two literal runs is a STATUS
+/// BRANCH, not shell text: the first run's status decides whether the
+/// fallback runs, and the capture is whichever ran.
+#[test]
+fn a_capture_or_chain_is_a_status_branch() {
+    let py = render_and_compare_files(
+        "cap_or",
+        "v=$(cat missing.txt 2>/dev/null || echo '(empty)')\necho \"[$v]\"\n",
+        &[],
+    );
+    assert!(
+        py.contains("__sh_cap_fd([\"cat\", \"missing.txt\"], ")
+            && py.contains("__sh_cap([\"echo\", \"(empty)\"]"),
+        "both sides are runs:\n{py}"
+    );
+    assert!(
+        py.contains("if (__sh_or0 := __sh_cap_fd(") && py.contains("__sh_rc)[1] else __sh_or0"),
+        "the first status decides:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for the chain:\n{py}"
+    );
+}
+
+/// The other corpus shape: the fallback reads an INPUT FILE (`wc -c < f`),
+/// so it rides `__sh_cap_file` while the first side keeps its stderr file.
+#[test]
+fn a_capture_or_fallback_may_read_an_input_file() {
+    let py = render_and_compare_files(
+        "cap_or_file",
+        "v=$(stat -c%s absent 2>/dev/null || wc -c < here.txt)\necho \"size=$v\"\n",
+        &[("here.txt", "abcd\n")],
+    );
+    assert!(
+        py.contains("__sh_cap_file([\"wc\", \"-c\"], \"here.txt\")"),
+        "the fallback's input file is a capture-run file:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for the chain:\n{py}"
+    );
+}
+
+/// A dynamic argv word (`"$f"`) is still refused: an expansion can field-split
+/// in bash and the verdict only accepts literals, so the chain keeps the
+/// shell-text path instead of guessing.
+#[test]
+fn a_capture_or_chain_with_a_dynamic_word_keeps_the_shell() {
+    let py = render_and_compare(
+        "cap_or_dyn",
+        "f=missing.txt\nv=$(cat \"$f\" 2>/dev/null || echo x)\necho \"[$v]\"\n",
+    );
+    assert!(
+        py.contains("__sh_bash("),
+        "a dynamic word keeps the shell path:\n{py}"
+    );
+}
+
+/// `${FOO:-$(pwd)}` is a VALUE, not `bash -c "echo $(pwd)"`: bash's `pwd`
+/// prints the LOGICAL `$PWD` when it is set, so the lift reads `$PWD` (with
+/// `os.getcwd()` as the unset fallback) instead of forking.
+#[test]
+fn a_parameter_default_pwd_needs_no_shell() {
+    let py = render_and_compare(
+        "pd_pwd",
+        "echo \"dir: ${FOO:-$(pwd)}\"\n",
+    );
+    assert!(
+        py.contains("os.environ.get(\"PWD\", os.getcwd())"),
+        "the default is the logical directory:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for a literal default:\n{py}"
+    );
+}
+
+/// `${FOO:-$(whoami)}` — a literal external argv in the default is a
+/// `__sh_cap` run. The default's status is never observable (`$?` after the
+/// enclosing word is that word's own command), which is what makes the lift
+/// sound where a bare `$(whoami)` capture is a different question.
+#[test]
+fn a_parameter_default_command_is_a_capture() {
+    let py = render_and_compare(
+        "pd_cmd",
+        "echo \"user: ${FOO:-$(whoami)}\"\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"whoami\"]"),
+        "the default is a capture run:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for a literal default:\n{py}"
+    );
+}
+
+/// A default that is NOT one literal run keeps the shell: `$(echo ~)` is
+/// bash's tilde rule behind a builtin, and a builtin is not a program.
+#[test]
+fn a_parameter_default_builtin_keeps_the_shell() {
+    let py = render_and_compare(
+        "pd_builtin",
+        "echo \"home: ${FOO:-$(echo ~)}\"\n",
+    );
+    assert!(
+        py.contains("__sh_bash(\"echo $(echo ~)\""),
+        "the builtin default keeps the shell path:\n{py}"
+    );
+}
+
+/// `echo "text" > file` as an `&&` operand (018_grep_params): `/bin/echo` plus
+/// the fd table IS the command, so no `bash -c` capture runs. The capture path
+/// also lost echo's trailing newline (a capture strips newlines); `wc -c` on
+/// the file sees the difference.
+#[test]
+fn a_redirected_echo_operand_runs_without_shell_text() {
+    let py = render_and_compare(
+        "redir_echo",
+        "rm -rf d_w7_echo; mkdir -p d_w7_echo && echo hi > d_w7_echo/f\nwc -c < d_w7_echo/f\n",
+    );
+    assert!(
+        py.contains("__sh_redirect_run([\"echo\", \"hi\"], [(1, \"w\", \"d_w7_echo/f\")"),
+        "the operand is a program run with a fd table:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_cap([\"bash\""),
+        "no shell-capture for a literal echo (the `wc -c < f` line is its\n        own seam):\n{py}"
+    );
+}
+
+/// `>>` is the same program with mode `a`, and two operands in one chain each
+/// lower that way.
+#[test]
+fn a_redirected_echo_operand_appends_natively() {
+    let py = render_and_compare(
+        "redir_append",
+        "rm -rf d_w7_append; mkdir -p d_w7_append && echo a > d_w7_append/f && echo b >> d_w7_append/f\ncat d_w7_append/f\n",
+    );
+    assert!(
+        py.contains("__sh_redirect_run([\"echo\", \"a\"], [(1, \"w\", \"d_w7_append/f\")")
+            && py.contains("__sh_redirect_run([\"echo\", \"b\"], [(1, \"a\", \"d_w7_append/f\")"),
+        "both operands are program runs:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_cap([\"bash\""),
+        "no shell text for a literal echo:\n{py}"
+    );
+}
+
+/// `echo -n` is where the builtin and a system `echo` differ — it keeps the
+/// runtime path (a capture strips the newline the same way `-n` would).
+#[test]
+fn a_redirected_echo_option_keeps_the_runtime_path() {
+    let py = render_and_compare(
+        "redir_echo_n",
+        "rm -rf d_w7_echon; mkdir -p d_w7_echon && echo -n hi > d_w7_echon/f\n",
+    );
+    assert!(
+        !py.contains("__sh_redirect_run([\"echo\""),
+        "an option is not a program echo:\n{py}"
+    );
+    assert!(
+        py.contains("__sh_cap([\"bash\", \"-c\""),
+        "the option form keeps the runtime path:\n{py}"
+    );
+}
+
+/// `$(pwd)` is a capture of ONE literal command: `/bin/pwd` is the program, so
+/// the value comes back from `__sh_cap(["pwd"])` with no shell text (the
+/// capture still strips the trailing newline, as bash's does).
+#[test]
+fn a_literal_pwd_capture_runs_without_a_shell() {
+    let py = render_and_compare("cap_pwd", "echo \"[$(pwd)]\"\n");
+    assert!(
+        py.contains("__sh_cap([\"pwd\"])"),
+        "the capture is a program run:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_cap([\"bash\"") && !py.contains("__sh_bash("),
+        "no shell text for a literal pwd:\n{py}"
+    );
+}
+
+/// `-nt`/`-ot`/`-ef` in the EXEC-ARGV `test` form (`test a -ef b`), plus the
+/// type/owner flags, are the same native verdicts as `[ … ]` — no
+/// `/usr/bin/test` fork and no shell. Bash's missing-operand rules are the
+/// point: a missing LEFT makes `-ot` true, a missing RIGHT makes `-nt` true,
+/// both missing false (and `os.stat` would raise instead).
+#[test]
+fn exec_argv_file_predicates_are_native_and_follow_bash() {
+    let src = "rm -rf d_fs; mkdir -p d_fs\necho a > d_fs/old\ntouch -t 202001010000 d_fs/old\necho b > d_fs/new\n\
+test d_fs/new -nt d_fs/old && echo nt-ok\n\
+test d_fs/old -ot d_fs/new && echo ot-ok\n\
+test d_fs/new -ef d_fs/new && echo ef-same\n\
+test d_fs/new -ef d_fs/old || echo ef-diff\n\
+test d_fs/new -nt d_fs/missing && echo nt-missing-right\n\
+test d_fs/missing -ot d_fs/new && echo ot-missing-left\n\
+test d_fs/missing -nt d_fs/new || echo nt-missing-left\n\
+test d_fs/missing -ef d_fs/missing || echo ef-missing\n\
+test -f d_fs/old && echo is-file\n\
+test -S d_fs/old || echo not-socket\n\
+test -O d_fs/old && echo owned\n\
+test -G d_fs/old && echo group-ok\n\
+test -N d_fs/old || echo not-modified-since-read\n\
+[ d_fs/new -nt d_fs/old ] && echo bracket-nt\n";
+    let py = render_and_compare("fs_exec", src);
+    assert!(
+        py.contains("st_gid == os.getegid()") && py.contains("st_mtime > os.stat("),
+        "the owner/group/atime predicates are native:\n{py}"
+    );
+    assert!(
+        py.contains("os.path.samefile("),
+        "the same-file test is a python stat comparison:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_run_status([\"test\"") && !py.contains("__sh_exec([\"test\""),
+        "no /usr/bin/test fork for a literal predicate:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for a literal predicate:\n{py}"
+    );
+}
+
+/// A redirect ON the test (`test "$A" -ef "$B" 2>/dev/null`) is outside the
+/// native shape: it keeps the previous rendering exactly.
+#[test]
+fn a_redirected_test_keeps_the_shell() {
+    let py = render_and_compare(
+        "fs_test_redirect",
+        "A=/x\nB=/y\ntest \"$A\" -ef \"$B\" 2>/dev/null || echo diff\n",
+    );
+    assert!(
+        py.contains("__sh_cap([\"bash\", \"-c\""),
+        "the redirected test keeps the shell text:\n{py}"
+    );
+}

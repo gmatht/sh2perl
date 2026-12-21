@@ -1,0 +1,52 @@
+# shir_nodes/field_strip_end.node — expression-level semantic IR node.
+# The cursor advance behind a CASE-GUARDED front-chop:
+#
+#   case $s in
+#     *"D"*) x=${s%%D*}; s=${s#*D} ;;   # hit  → head field + advance
+#     *)     x=$s;        s=""      ;;   # miss → tail, then DRAIN
+#   esac
+#
+# `FieldStrip` deliberately does NOT move the cursor on a miss (bash's
+# `${s#*D}` is a no-op when the pattern does not match), but the guarded
+# pair's fallback arm does something stronger: it EMPTIES `s`, so every
+# later read of the field yields "". FieldStripEnd encodes exactly that:
+# the ABSOLUTE byte offset just past the first `delim` at/after `off`,
+# or the END of `text` when no `delim` follows it (drain). Draining is
+# what makes dropping the guard sound — a grab from the end reads ""
+# exactly like a grab of the emptied string, so the whole `case`
+# collapses to the two cursor statements with no per-chop fnmatch over
+# the row.
+#
+# The result is a decimal STRING (the same channel every shell scalar
+# number travels), consumed by the companion FieldGrab reads of the same
+# cursor var. Emitted by `str-chop-cursor` only for a recognized guard.
+#
+# Proved: docs/fm/TextOps/ShIR_TextOps_Field.thy.
+#   spec: field_strip_end_drains_on_miss — a non-match advances to `length s`.
+#   With it: field_strip_end_agrees_on_hit (on a hit it is exactly FieldStrip)
+#   and field_strip_end_differs_on_miss (they differ exactly on a miss, so
+#   neither advance is derivable from the other — that is why the family has
+#   three nodes), field_strip_le_strip_end and field_strip_end_le_length, and
+#   field_grab_after_drain: a grab at the drained offset reads "" — the
+#   property that lets the guard be dropped, stated as a theorem rather than
+#   as a remark.
+#   Same read-law caveat as FieldStrip: `off <= strlen(text)` is assumed.
+#
+# Backends: C (strchr-at-offset + strlen-on-miss; target-gated offer —
+#   other backends accept by adding a render arm and their target to
+#   the gate, the FieldStrip offer pattern).
+# Fallback: sh2.fieldStripEnd(text, off, delim)
+
+node FieldStripEnd
+tag "FieldStripEnd"
+kind expr
+field text: expr
+field off: expr
+field delim: string
+# GLOB BOUNDARY: the shell spelling of this node is a `${s#*D}`-style strip with a
+# literal delimiter, whose SHORTEST-match form is proved in ShIR_TextOps_Glob
+# (TextOps#strip_pre_lit_star) and whose replacement reading is refuted when it is
+# not the identity on a miss (TextOps#miss_is_not_the_node). The byte-level laws above
+# are what the node promises; classes, ranges, negation, extglob, brace alternation
+# and quoting are outside the fragment (TextOps#fragment_is_three_constructors).
+spec: TextOps#field_strip_end_drains_on_miss

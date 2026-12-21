@@ -298,6 +298,11 @@ fn walk_stmt(stmt: &IrStmt, counts: &mut HashMap<String, usize>) {
         IrStmt::Require(_) => {
             // `require` is a bare string; no IrExpr children.
         }
+        IrStmt::Shaderize { body, .. } => {
+            for s in body {
+                walk_stmt(s, counts);
+            }
+        }
     }
 }
 
@@ -378,7 +383,7 @@ fn walk_expr(expr: &IrExpr, counts: &mut HashMap<String, usize>) {
         IrExpr::Capture { expr, .. } => walk_expr(expr, counts),
         IrExpr::Ext(_) => (), // Ext nodes: conservative no-op
         IrExpr::Range { .. } => {}
-        IrExpr::Arith(a) => walk_arith(a, counts),
+        IrExpr::Arith(a, _) => walk_arith(a, counts),
     }
 }
 
@@ -411,6 +416,7 @@ mod tests {
 
     fn make_prog(stmts: Vec<IrStmt>) -> IrProgram {
         IrProgram {
+            var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
             imports: vec![],

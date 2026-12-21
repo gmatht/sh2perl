@@ -1,0 +1,115 @@
+# verus-sync-coverage manifest: status_reads_traversal
+# source sha: status_reads=d65cc9103c39  proof sha: ad95c02d8d5a
+#   RE-AUDITED 2026-11-28 (the recorded value names 3d0b3256d "python: drop
+#   status stores no reader can observe"): 3d0b3256d and HEAD are
+#   byte-identical for src/shir_passes/status_reads.rs. The only changes since
+#   are two `#[cfg(test)] #[path = ...] mod ...;` registrations appended at
+#   EOF -- `pin_tests` (status_reads_pin_tests.rs, this proof's family) and
+#   `pin_tests_liveness` (status_reads_liveness_pin_tests.rs, the Stage-0
+#   family) -- six lines each, after the existing test module and outside
+#   every function this proof models. The analysis functions, and the source
+#   unit tests these pins used to name, are untouched; re-run the generator to
+#   re-derive the verdicts below.
+
+#   RE-PINNED 2026-11-29 (source moved by fd9e0015 "Carry arithmetic source
+#   spelling so the division-by-zero diagnostic is bash's"). Audited, not
+#   bumped: `git diff 3e2b5c76 fd9e0015 -- src/shir_passes/status_reads.rs` is
+#   ONE hunk, one line each way — `IrExpr::Arith(_) => true` became
+#   `IrExpr::Arith(_, _) => true` in `expr_definitely_stores_status`, the enum
+#   having gained a field. Same arm, same verdict: an arithmetic
+#   statement-position expression still stores a boolean rc, so the model this
+#   proof carries (`Arith` => stores) still describes the shipped function.
+#   `expr_reads_status`, `stmts_read_status_in`, `stmt_definitely_stores_status`,
+#   `expr_has_capture`, `list_reads_before_store` and
+#   `stmt_nested_reads_before_store` are byte-identical between the two commits.
+
+[pins]
+pin pin_test_operand_is_a_read -> test pin_test_operand_is_a_read: MAPPED
+pin pin_getvar_status_is_a_read -> test pin_getvar_status_is_a_read: MAPPED
+pin pin_echo_is_status_free -> test pin_echo_is_status_free: MAPPED
+pin pin_bare_exit_reads_the_status -> test pin_bare_exit_reads_the_status: MAPPED
+pin pin_bodies_are_localised -> test pin_bodies_are_localised: MAPPED
+pin pin_capture_body_read_is_a_read -> test pin_capture_body_read_is_a_read: MAPPED
+pin pin_control_flow_stores -> test pin_control_flow_stores: MAPPED
+pin pin_capture_assign_does_not_store -> test pin_capture_assign_does_not_store: MAPPED
+pin pin_asm_and_multi_target_do_not_store -> test pin_asm_and_multi_target_do_not_store: MAPPED
+pin pin_pure_print_calls_do_not_store -> test pin_pure_print_calls_do_not_store: MAPPED
+pin pin_nested_redirect_reads_before_store -> test pin_nested_redirect_reads_before_store: MAPPED
+pin pin_read_after_a_store_is_not_nested -> test pin_read_after_a_store_is_not_nested: MAPPED
+pin pin_case_clause_is_scanned_and_body_is_not -> test pin_case_clause_is_scanned_and_body_is_not: MAPPED
+pin pin_facts_on_a_capture_assign -> test pin_facts_on_a_capture_assign: MAPPED
+
+[guards]
+guard law reads (exact equality; reads_is_may_approx == reads_complete_s): PRESENT
+guard law stores (stores_is_must: an_stores implies the renderer's own register write): PRESENT
+guard law nested (nested_is_may_approx == nested_complete: nested_sem implies an_nested): PRESENT
+guard facts_sound (all three for the liveness consumer): PRESENT
+guard fns flag (bodies localised when false): PRESENT
+guard has_cap through Arrow bodies (expr_has_capture is textual): PRESENT
+guard emit_s read off the renderer, not the analysis: PRESENT
+guard bridge starts_read(evs_l) == rbs_l: PRESENT
+guard els_bridge (rbs_els implies an_els_nested): PRESENT
+guard X children carried as Seq (layout / structural order): PRESENT
+
+[counts]
+70 verified, 0 errors (verus --triggers-mode silent --rlimit 40 status_reads_traversal.rs)
+EXECUTABLE 2026-11-29: the rows below are declared in proofs/verus/mutate.py
+(`trav/*`), re-measured against the CURRENT proof bytes, so
+`python3 proofs/verus/mutate.py --only trav` re-runs them
+instead of trusting this prose. Where a count here differs from the one in
+the gate, the gate's is the measurement on today's file (the proof may have
+grown since this table was written).
+mutants, re-measured 2026-11-28 against the proof sha above and each restored
+  byte-identically (sha256 re-checked after every run: ad95c02d8d5a):
+  (a) Cap/backtick arm dropped (X::Cap(_) => false)
+        -> 69v/1e, assertion in reads_exact_x
+  (b) test operand never a read (X::Var(_) => false)
+        -> 69v/1e, assertion in reads_exact_x
+  (b') literal text never a read (Part::LitQ(_) => false)
+        -> 69v/1e, assertion in reads_exact_x
+  (c) If a must-store while emit_s stops writing its IRc fragment
+        -> rejected at simplification by pin_control_flow_stores (0v/1e);
+           it never reaches the theorem, so this spelling is NOT evidence
+  (c') the same defect on an arm no pin covers (DeclArr must-store while
+       emit_s writes nothing)
+        -> 69v/1e, stores_is_must's DeclArr arm
+  (d) nested walk ignores Redirect
+        -> rejected at simplification by pin_nested_redirect_reads_before_store
+  (d') nested walk drops an unpinned arm (Subshell)
+        -> 69v/1e, nested_complete exhausts the rlimit
+  Independent re-run of the law-level spellings with different sibling arms
+  (Wh for (c'), Bg for (d'), Interp for (b)): each 69v/1e, naming
+  stores_is_must, nested_complete and reads_exact_x respectively. So every
+  named mutant a pin refutes early has a law-level twin that fails at
+  verification with a real count: the laws are load-bearing on their own.
+[exec]
+# Every MAPPED row above was EXECUTED against the source in this tree by the
+# generator that owns the tests:
+#   python3 proofs/verus/gen_pin_tests.py \
+#       proofs/verus/pin_specs/status_reads_traversal.json --run
+# Re-run 2026-11-28 against proof sha ad95c02d8d5a / source sha 7319a9ef6136:
+# 14 tests written, 14 PASS, and the generated module came out unchanged.
+# Re-run 2026-11-29 on the re-pinned source (d65cc9103c39, proof unchanged
+# ad95c02d8d5a): 14 tests written, 14 PASS. The generated module changed in
+# its header only -- the generator now renders one merged header naming every
+# spec that shares the file, so the checked-in copy had drifted from its
+# generator; the 14 test bodies are identical.
+# That writes src/shir_passes/status_reads_pin_tests.rs, runs each generated
+# test through `cargo test --lib pin_tests::`, and records the verdict below
+# ONLY for a test whose own `<module>::<name> ... ok` line it observed. A row
+# whose test later fails or vanishes is demoted back to UNMIRRORED by the next
+# run, so a MAPPED row here cannot outlive the test it names.
+exec pin_test_operand_is_a_read (pin_test_operand_is_a_read): PASS
+exec pin_getvar_status_is_a_read (pin_getvar_status_is_a_read): PASS
+exec pin_echo_is_status_free (pin_echo_is_status_free): PASS
+exec pin_bare_exit_reads_the_status (pin_bare_exit_reads_the_status): PASS
+exec pin_bodies_are_localised (pin_bodies_are_localised): PASS
+exec pin_capture_body_read_is_a_read (pin_capture_body_read_is_a_read): PASS
+exec pin_control_flow_stores (pin_control_flow_stores): PASS
+exec pin_capture_assign_does_not_store (pin_capture_assign_does_not_store): PASS
+exec pin_asm_and_multi_target_do_not_store (pin_asm_and_multi_target_do_not_store): PASS
+exec pin_pure_print_calls_do_not_store (pin_pure_print_calls_do_not_store): PASS
+exec pin_nested_redirect_reads_before_store (pin_nested_redirect_reads_before_store): PASS
+exec pin_read_after_a_store_is_not_nested (pin_read_after_a_store_is_not_nested): PASS
+exec pin_case_clause_is_scanned_and_body_is_not (pin_case_clause_is_scanned_and_body_is_not): PASS
+exec pin_facts_on_a_capture_assign (pin_facts_on_a_capture_assign): PASS

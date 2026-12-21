@@ -1,0 +1,17 @@
+session TextOps = HOL +
+  options [quick_and_dirty = false]
+  theories
+    ShIR_TextOps_Base
+    ShIR_TextOps_Strip
+    ShIR_TextOps_SortUniq
+    ShIR_TextOps_Compose
+    ShIR_TextOps_Space
+    ShIR_TextOps_Strings
+    ShIR_TextOps_Cut
+    ShIR_TextOps_Field
+    ShIR_TextOps_Cutset
+    ShIR_TextOps_Substitute
+    ShIR_TextOps_Splice
+    ShIR_TextOps_Device
+    ShIR_TextOps_Glob
+    ShIR_TextOps_Param

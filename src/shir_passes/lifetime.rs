@@ -383,6 +383,9 @@ fn walk_stmt(
             walk_stmts(finally_body, pos, first, last, escapes, in_closure, copied);
         }
         IrStmt::Expr(e) => walk_expr(e, p, first, last, escapes, in_closure),
+        IrStmt::Shaderize { body, .. } => {
+            walk_stmts(body, pos, first, last, escapes, in_closure, copied);
+        }
     }
 }
 
@@ -531,9 +534,9 @@ fn walk_expr(
                 walk_expr(i, pos, first, last, escapes, in_closure);
             }
         }
-        IrExpr::Arith(a) => walk_arith(a, pos, first, last, escapes, in_closure),
+        IrExpr::Arith(a, _) => walk_arith(a, pos, first, last, escapes, in_closure),
                 IrExpr::Ext(n) => {
-            for c in n.children() {
+            for _c in n.children() {
                 // Walk child expressions for lifetime analysis
             }
         }
@@ -665,7 +668,7 @@ fn mark_vars_escape(e: &IrExpr, first: &mut HashMap<String, usize>, escapes: &mu
                 mark_vars_escape(i, first, escapes);
             }
         }
-        IrExpr::Arith(a) => mark_arith_vars_escape(a, first, escapes),
+        IrExpr::Arith(a, _) => mark_arith_vars_escape(a, first, escapes),
         IrExpr::Object(props) => {
             for (_, v) in props {
                 mark_vars_escape(v, first, escapes);
@@ -855,6 +858,7 @@ fn mark_stmt_vars_escape(
             mark_stmts_vars_escape(finally_body, first, escapes);
         }
         IrStmt::Expr(e) => mark_vars_escape(e, first, escapes),
+        IrStmt::Shaderize { body, .. } => mark_stmts_vars_escape(body, first, escapes),
     }
 }
 
@@ -917,6 +921,7 @@ mod tests {
 
     fn empty_prog() -> IrProgram {
         IrProgram {
+            var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
             imports: vec![],
@@ -1173,7 +1178,7 @@ mod tests {
                 var: "x".to_string(),
                 op: "+=".to_string(),
                 rhs: Box::new(ArithAst::Num(1)),
-            })))],
+            }), None))],
             ..empty_prog()
         };
         let verdicts = analyze_var_lifetimes(&prog);

@@ -32,13 +32,28 @@ impl std::fmt::Display for ParameterExpansion {
                 write!(f, "${{{0}//{1}/{2}}}", self.variable, pattern, replacement)
             }
             ParameterExpansionOperator::DefaultValue(default) => {
+                write!(f, "${{{0}-{1}}}", self.variable, default)
+            }
+            ParameterExpansionOperator::DefaultValueNonEmpty(default) => {
                 write!(f, "${{{0}:-{1}}}", self.variable, default)
             }
             ParameterExpansionOperator::AssignDefault(default) => {
+                write!(f, "${{{0}={1}}}", self.variable, default)
+            }
+            ParameterExpansionOperator::AssignDefaultNonEmpty(default) => {
                 write!(f, "${{{0}:={1}}}", self.variable, default)
             }
             ParameterExpansionOperator::ErrorIfUnset(error) => {
                 write!(f, "${{{0}:?{1}}}", self.variable, error)
+            }
+            ParameterExpansionOperator::UseAlternative(word, need_nonempty) => {
+                write!(
+                    f,
+                    "${{{0}{1}{2}}}",
+                    self.variable,
+                    if *need_nonempty { ":+" } else { "+" },
+                    word
+                )
             }
             ParameterExpansionOperator::BadSubstitution => {
                 write!(f, "${{{0}}}", self.variable)
@@ -46,10 +61,14 @@ impl std::fmt::Display for ParameterExpansion {
             ParameterExpansionOperator::Basename => write!(f, "${{{0}##*/}}", self.variable),
             ParameterExpansionOperator::Dirname => write!(f, "${{{0}%/*}}", self.variable),
             ParameterExpansionOperator::ArraySlice(offset, length) => {
-                if let Some(length_str) = length {
-                    write!(f, "${{{}}}:{}:{}", self.variable, offset, length_str)
+                // `${arr[@]}` is parsed as ArraySlice("@", None); slices with a
+                // real offset render as `${arr[@]:off}` / `${arr[@]:off:len}`.
+                if offset == "@" || offset == "*" {
+                    write!(f, "${{{}[{}]}}", self.variable, offset)
+                } else if let Some(length_str) = length {
+                    write!(f, "${{{}[@]:{}:{}}}", self.variable, offset, length_str)
                 } else {
-                    write!(f, "${{{}}}:{}", self.variable, offset)
+                    write!(f, "${{{}[@]:{}}}", self.variable, offset)
                 }
             }
             ParameterExpansionOperator::ZshFlags(flags, sep) => match sep {
@@ -80,10 +99,29 @@ pub enum ParameterExpansionOperator {
     SubstituteFirst(String, String), // /pattern/replacement (first match)
     SubstituteAll(String, String),  // //pattern/replacement
 
-    // Default values
-    DefaultValue(String),  // :-default
-    AssignDefault(String), // :=default
-    ErrorIfUnset(String),  // :?error / ?error
+    // Default values. The bare and colon forms are DISTINCT: `${v-d}`
+    // substitutes d only when v is UNSET, `${v:-d}` also when v is set to
+    // the empty string. The parser used to map both to `DefaultValue`, so
+    // a set-but-empty v took the default in every backend.
+    DefaultValue(String),         // -default
+    DefaultValueNonEmpty(String), // :-default
+    AssignDefault(String),         // =default
+    AssignDefaultNonEmpty(String), // :=default
+    ErrorIfUnset(String),          // :?error / ?error
+
+    // The "is it set" test, whose result is a WORD rather than the
+    // variable's value: `${v+w}` substitutes `w` when `v` is SET, and
+    // `${v:+w}` substitutes `w` when `v` is set AND NON-EMPTY. Both
+    // substitute the EMPTY string otherwise. Distinct from
+    // `DefaultValue`, which substitutes the VARIABLE when set-and-
+    // non-empty — `${v:-w}` yields `v`, never `w`, so reusing that arm
+    // (as the renderer did before this variant existed) printed `w` for
+    // an unset `v` and inverted the test.
+    //
+    // The bool is the non-empty requirement: `false` for `${v+w}` (any
+    // set value, including the empty string, passes), `true` for
+    // `${v:+w}`.
+    UseAlternative(String, bool), // +word / :+word
 
     // Invalid ${...} content (e.g. `${arr[1]>2}`) — bash prints "bad
     // substitution", skips the whole command (status 1), keeps going.
@@ -214,10 +252,17 @@ impl std::fmt::Display for Word {
             Word::MapKeys(map_name, _) => write!(f, "!{}[@]", map_name),
             Word::MapLength(map_name, _) => write!(f, "#{}[@]", map_name),
             Word::ArraySlice(array_name, offset, length, _) => {
-                if let Some(length_str) = length {
-                    write!(f, "${{{}}}[@]:{}:{}", array_name, offset, length_str)
+                // A face-carrying name (`a[*]` — see the StringPart arm)
+                // must not get a second subscript.
+                let face = if array_name.ends_with("[@]") || array_name.ends_with("[*]") {
+                    ""
                 } else {
-                    write!(f, "${{{}}}[@]:{}", array_name, offset)
+                    "[@]"
+                };
+                if let Some(length_str) = length {
+                    write!(f, "${{{array_name}}}{face}:{offset}:{length_str}")
+                } else {
+                    write!(f, "${{{array_name}}}{face}:{offset}")
                 }
             }
             Word::Arithmetic(expr, _) => write!(f, "{}", expr.expression),
@@ -307,13 +352,27 @@ impl std::fmt::Display for Word {
                                 ))
                             }
                             ParameterExpansionOperator::DefaultValue(default) => {
+                                result.push_str(&format!("${{{}}}-{}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::DefaultValueNonEmpty(default) => {
                                 result.push_str(&format!("${{{}}}:-{}", pe.variable, default))
                             }
                             ParameterExpansionOperator::AssignDefault(default) => {
+                                result.push_str(&format!("${{{}}}={}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::AssignDefaultNonEmpty(default) => {
                                 result.push_str(&format!("${{{}}}:={}", pe.variable, default))
                             }
                             ParameterExpansionOperator::ErrorIfUnset(error) => {
                                 result.push_str(&format!("${{{}}}:?{}", pe.variable, error))
+                            }
+                            ParameterExpansionOperator::UseAlternative(word, need_nonempty) => {
+                                result.push_str(&format!(
+                                    "${{{}}}{}{}",
+                                    pe.variable,
+                                    if *need_nonempty { ":+" } else { "+" },
+                                    word
+                                ))
                             }
                             ParameterExpansionOperator::BadSubstitution => {
                                 result.push_str(&format!("${{{}}}", pe.variable))
@@ -325,13 +384,15 @@ impl std::fmt::Display for Word {
                                 result.push_str(&format!("${{{}}}%/*", pe.variable))
                             }
                             ParameterExpansionOperator::ArraySlice(offset, length) => {
-                                if let Some(length_str) = length {
+                                if offset == "@" || offset == "*" {
+                                    result.push_str(&format!("${{{}[{}]}}", pe.variable, offset))
+                                } else if let Some(length_str) = length {
                                     result.push_str(&format!(
-                                        "${{{}}}:{1}:{2}",
+                                        "${{{}[@]:{}:{}}}",
                                         pe.variable, offset, length_str
                                     ))
                                 } else {
-                                    result.push_str(&format!("${{{}}}:{1}", pe.variable, offset))
+                                    result.push_str(&format!("${{{}[@]:{}}}", pe.variable, offset))
                                 }
                             }
                             ParameterExpansionOperator::ZshFlags(flags, sep) => match sep {
@@ -352,13 +413,24 @@ impl std::fmt::Display for Word {
                             result.push_str(&format!("#{}[@]", map_name))
                         }
                         StringPart::ArraySlice(array_name, offset, length) => {
+                            // A name that already carries the FACE (the star
+                            // slice parses as `a[*]` so the renderer can join
+                            // on IFS[0]) must not be subscripted again —
+                            // `${a[*][*]:1:2}`.  A bare name keeps `[@]`,
+                            // which is what it has always meant.
+                            let face = if array_name.ends_with("[@]")
+                                || array_name.ends_with("[*]")
+                            {
+                                array_name.clone()
+                            } else {
+                                format!("{array_name}[@]")
+                            };
                             if let Some(length_str) = length {
                                 result.push_str(&format!(
-                                    "${{{}[@]}}:{}:{}",
-                                    array_name, offset, length_str
+                                    "${{{face}:{offset}:{length_str}}}"
                                 ));
                             } else {
-                                result.push_str(&format!("${{{}[@]}}:{}", array_name, offset));
+                                result.push_str(&format!("${{{face}:{offset}}}"));
                             }
                         }
                         StringPart::Arithmetic(expr) => result.push_str(&expr.expression),
@@ -497,22 +569,36 @@ impl Word {
                     format!("${{{}}}//{}/{}", pe.variable, pattern, replacement)
                 }
                 ParameterExpansionOperator::DefaultValue(default) => {
+                    format!("${{{}}}-{}", pe.variable, default)
+                }
+                ParameterExpansionOperator::DefaultValueNonEmpty(default) => {
                     format!("${{{}}}:-{}", pe.variable, default)
                 }
                 ParameterExpansionOperator::AssignDefault(default) => {
+                    format!("${{{}}}={}", pe.variable, default)
+                }
+                ParameterExpansionOperator::AssignDefaultNonEmpty(default) => {
                     format!("${{{}}}:={}", pe.variable, default)
                 }
                 ParameterExpansionOperator::ErrorIfUnset(error) => {
                     format!("${{{}}}:?{}", pe.variable, error)
                 }
+                ParameterExpansionOperator::UseAlternative(word, need_nonempty) => format!(
+                    "${{{}}}{}{}",
+                    pe.variable,
+                    if *need_nonempty { ":+" } else { "+" },
+                    word
+                ),
                 ParameterExpansionOperator::BadSubstitution => format!("${{{}}}", pe.variable),
                 ParameterExpansionOperator::Basename => format!("${{{}}}##*/", pe.variable),
                 ParameterExpansionOperator::Dirname => format!("${{{}}}%/*", pe.variable),
                 ParameterExpansionOperator::ArraySlice(offset, length) => {
-                    if let Some(length_str) = length {
-                        format!("${{{}}}:{1}:{2}", pe.variable, offset, length_str)
+                    if offset == "@" || offset == "*" {
+                        format!("${{{}[{}]}}", pe.variable, offset)
+                    } else if let Some(length_str) = length {
+                        format!("${{{}[@]:{}:{}}}", pe.variable, offset, length_str)
                     } else {
-                        format!("${{{}}}:{1}", pe.variable, offset)
+                        format!("${{{}[@]:{}}}", pe.variable, offset)
                     }
                 }
                 ParameterExpansionOperator::ZshFlags(flags, sep) => match sep {
@@ -525,10 +611,16 @@ impl Word {
             Word::MapKeys(map_name, _) => format!("!{}[@]", map_name),
             Word::MapLength(map_name, _) => format!("#{}[@]", map_name),
             Word::ArraySlice(array_name, offset, length, _) => {
-                if let Some(length_str) = length {
-                    format!("${{{}}}[@]:{}:{}", array_name, offset, length_str)
+                // A face-carrying name (`a[*]`) must not get a second subscript.
+                let face = if array_name.ends_with("[@]") || array_name.ends_with("[*]") {
+                    ""
                 } else {
-                    format!("${{{}}}[@]:{}", array_name, offset)
+                    "[@]"
+                };
+                if let Some(length_str) = length {
+                    format!("${{{array_name}}}{face}:{offset}:{length_str}")
+                } else {
+                    format!("${{{array_name}}}{face}:{offset}")
                 }
             }
             Word::Arithmetic(expr, _) => expr.expression.to_string(),
@@ -618,13 +710,27 @@ impl Word {
                                 ))
                             }
                             ParameterExpansionOperator::DefaultValue(default) => {
+                                result.push_str(&format!("${{{}}}-{}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::DefaultValueNonEmpty(default) => {
                                 result.push_str(&format!("${{{}}}:-{}", pe.variable, default))
                             }
                             ParameterExpansionOperator::AssignDefault(default) => {
+                                result.push_str(&format!("${{{}}}={}", pe.variable, default))
+                            }
+                            ParameterExpansionOperator::AssignDefaultNonEmpty(default) => {
                                 result.push_str(&format!("${{{}}}:={}", pe.variable, default))
                             }
                             ParameterExpansionOperator::ErrorIfUnset(error) => {
                                 result.push_str(&format!("${{{}}}:?{}", pe.variable, error))
+                            }
+                            ParameterExpansionOperator::UseAlternative(word, need_nonempty) => {
+                                result.push_str(&format!(
+                                    "${{{}}}{}{}",
+                                    pe.variable,
+                                    if *need_nonempty { ":+" } else { "+" },
+                                    word
+                                ))
                             }
                             ParameterExpansionOperator::BadSubstitution => {
                                 result.push_str(&format!("${{{}}}", pe.variable))
@@ -636,13 +742,15 @@ impl Word {
                                 result.push_str(&format!("${{{}}}%/*", pe.variable))
                             }
                             ParameterExpansionOperator::ArraySlice(offset, length) => {
-                                if let Some(length_str) = length {
+                                if offset == "@" || offset == "*" {
+                                    result.push_str(&format!("${{{}[{}]}}", pe.variable, offset))
+                                } else if let Some(length_str) = length {
                                     result.push_str(&format!(
-                                        "${{{}}}:{1}:{2}",
+                                        "${{{}[@]:{}:{}}}",
                                         pe.variable, offset, length_str
                                     ))
                                 } else {
-                                    result.push_str(&format!("${{{}}}:{1}", pe.variable, offset))
+                                    result.push_str(&format!("${{{}[@]:{}}}", pe.variable, offset))
                                 }
                             }
                             ParameterExpansionOperator::ZshFlags(flags, sep) => match sep {
@@ -663,13 +771,24 @@ impl Word {
                             result.push_str(&format!("${{#{}}}[@]", map_name))
                         }
                         StringPart::ArraySlice(array_name, offset, length) => {
+                            // A name that already carries the FACE (the star
+                            // slice parses as `a[*]` so the renderer can join
+                            // on IFS[0]) must not be subscripted again —
+                            // `${a[*][*]:1:2}`.  A bare name keeps `[@]`,
+                            // which is what it has always meant.
+                            let face = if array_name.ends_with("[@]")
+                                || array_name.ends_with("[*]")
+                            {
+                                array_name.clone()
+                            } else {
+                                format!("{array_name}[@]")
+                            };
                             if let Some(length_str) = length {
                                 result.push_str(&format!(
-                                    "${{{}[@]}}:{}:{}",
-                                    array_name, offset, length_str
+                                    "${{{face}:{offset}:{length_str}}}"
                                 ));
                             } else {
-                                result.push_str(&format!("${{{}[@]}}:{}", array_name, offset));
+                                result.push_str(&format!("${{{face}:{offset}}}"));
                             }
                         }
                         StringPart::Arithmetic(expr) => result.push_str(&expr.expression),

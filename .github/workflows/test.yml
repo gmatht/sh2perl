@@ -41,6 +41,30 @@ jobs:
           set -o pipefail
           cargo test 2>&1 | tee cargo_test_output.txt || true
 
+      - name: Check the Verus proof manifests
+        # proofs/verus/*_sync.txt is EVIDENCE: each manifest claims its proof
+        # models a given source, that its pins exist, and that its `exec` rows
+        # were really executed. This step recomputes every recorded sha, checks
+        # each `pin` names a real proof fn, and runs the test behind every
+        # `exec …: PASS` row, so a stale or unrun manifest fails the job
+        # instead of reading as proof.
+        run: |
+          set -o pipefail
+          python3 proofs/verus/check_sync.py 2>&1 | tee verus_manifest_check.txt
+
+      - name: Check the Verus manifest checker's own detectors
+        # check_sync.py is the gate that keeps *_sync.txt honest, so ITS
+        # detectors must be tested too — otherwise a detector could stop
+        # firing and every manifest would read green regardless. The selftest
+        # mutates one manifest per failure class (phantom pin, stale sha with
+        # and without a STALE note, wrong proof-fns, a MAPPED row with no
+        # exec, a test that does not exist, a test that FAILED), asserts each
+        # yields exit 1 with that kind, and restores every file byte-
+        # identically (sha256-checked), so it cannot leave a tree modified.
+        run: |
+          set -o pipefail
+          python3 proofs/verus/check_sync_selftest.py 2>&1 | tee verus_manifest_selftest.txt
+
       - name: Run purify tests
         run: |
           perl test_purify.pl --all 2>&1 | tee purify_output.txt || true
@@ -51,6 +75,9 @@ jobs:
           ./target/debug/debashc fail --perl-critic 2>&1 | tee perlcritic_output.txt
 
       - name: Generate badge JSON
+        # Run even when a test step failed — a red run must still refresh
+        # the badges (that is exactly when they need to change).
+        if: ${{ !cancelled() }}
         run: |
           set -eu
 
@@ -148,33 +175,70 @@ jobs:
             printf '%s\n' "{\"schemaVersion\": 1, \"label\": \"purify tests\", \"message\": \"${purify_passed}/${purify_tested} passed\", \"color\": \"${color_purify}\"}" > .github/badges/purify.json
           fi
 
-      - name: Commit badges to gh-pages
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Move generated badges out of the way so checkout won't fail due to
-          # untracked files that would be overwritten by switching branches.
-          TMPDIR=$(mktemp -d)
-          mv .github/badges/*.json "$TMPDIR/" || true
-
-          # Fetch remote gh-pages if it exists and create/update local branch
-          git fetch origin gh-pages || true
-          if git rev-parse --verify origin/gh-pages >/dev/null 2>&1; then
-            git checkout -B gh-pages origin/gh-pages
+          # Parse the corpus runner's final summary line
+          # ("TESTS COMPLETED: X passed, Y failed out of Z")
+          corpus_passed=0
+          corpus_failed=0
+          corpus_total=0
+          if [ -f perlcritic_output.txt ]; then
+            corpus_line=$(grep -E '^TESTS COMPLETED:' perlcritic_output.txt | tail -n1 || true)
+            if [ -n "$corpus_line" ]; then
+              corpus_passed=$(echo "$corpus_line" | perl -nle 'print $1 if /TESTS COMPLETED: (\d+) passed/') || true
+              corpus_failed=$(echo "$corpus_line" | perl -nle 'print $1 if /, (\d+) failed/') || true
+              corpus_total=$(echo "$corpus_line" | perl -nle 'print $1 if /out of (\d+)/') || true
+            fi
+          fi
+          corpus_passed=${corpus_passed:-0}
+          corpus_failed=${corpus_failed:-0}
+          corpus_total=${corpus_total:-0}
+          if [ "$corpus_total" -eq 0 ]; then
+            color_corpus=lightgrey
+          elif [ "$corpus_failed" -ne 0 ]; then
+            color_corpus=orange
           else
-            git checkout -B gh-pages
+            color_corpus=brightgreen
+          fi
+          if [ "$corpus_total" -eq 0 ]; then
+            printf '%s\n' "{\"schemaVersion\": 1, \"label\": \"corpus\", \"message\": \"no tests run\", \"color\": \"${color_corpus}\"}" > .github/badges/corpus.json
+          else
+            printf '%s\n' "{\"schemaVersion\": 1, \"label\": \"corpus\", \"message\": \"${corpus_passed}/${corpus_total} passed\", \"color\": \"${color_corpus}\"}" > .github/badges/corpus.json
           fi
 
-          # Restore badges and commit if they changed
-          mkdir -p .github/badges
-          mv "$TMPDIR"/*.json .github/badges/ || true
-          rm -rf "$TMPDIR" || true
+      - name: Commit badges to gh-pages
+        # !cancelled(): badges must land on gh-pages even when a test step
+        # failed — otherwise a red run leaves the badges frozen at the last
+        # green run's numbers.
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          # The test steps dirty the main checkout (regenerated
+          # examples.out/*.pl, debug_perl_code.pl, …) and gh-pages carries
+          # some of those same paths, so switching branches in this tree
+          # aborts with "local changes would be overwritten". Commit from a
+          # separate WORKTREE instead — the dirty checkout is never touched.
+          git fetch origin gh-pages || true
+          WT=$(mktemp -d)
+          if git rev-parse --verify origin/gh-pages >/dev/null 2>&1; then
+            git worktree add --force "$WT" -B gh-pages origin/gh-pages
+          else
+            git worktree add --force --detach "$WT"
+            git -C "$WT" checkout --orphan gh-pages
+            git -C "$WT" rm -rf --quiet . || true
+          fi
+
+          mkdir -p "$WT/.github/badges"
+          cp .github/badges/*.json "$WT/.github/badges/"
+
+          cd "$WT"
           git add .github/badges/*.json
           if git diff --cached --quiet; then
             echo "No changes to badges, nothing to commit"
           else
             git commit -m "Update test badges"
-            git push --set-upstream origin gh-pages
+            git push origin gh-pages
           fi
+          cd - >/dev/null
+          git worktree remove --force "$WT" || true

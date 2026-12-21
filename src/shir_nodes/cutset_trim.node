@@ -15,6 +15,33 @@
 node CutsetTrim
 tag "CutsetTrim"
 kind expr
+# storage_class str_bounded
 field text: expr
 field cutset: expr
 field side: optional_string
+# The MODEL is a byte set (this session's bytes = nat list), which is what the
+# shell and Perl mean. The Go and Rust arms read sets of CODE POINTS instead
+# (strings.Trim over a cutset string; trim_matches over chars), so the readings
+# part on a byte that is half of a multi-byte character. ShIR_TextOps_Cutset
+# proves each of these rather than asserting them:
+#   cutset_trim_is_trim_by       node = trim_by (cutset_mem cs) (lead_of side)
+#                                (trail_of side), so run-only removal and
+#                                idempotence are inherited from Strings
+#   cutset_trim_sound            the same with the side field unfolded, all three
+#   cutset_side_three_valued     both/lead/trail, and (False, False) unreachable
+#   perl_cutset_needs_quotemeta  s/^[\Q..\E]+// is right ONLY because of \Q..\E:
+#                                unquoted, ']' closes the class, '^' negates and
+#                                '\' escapes, each changing the trimmed text
+#   go_trim_cutset_is_codepoints byte vs code point, witnessed on the UTF-8 pair
+#                                for U+00A0 (the byte model splits it)
+#   rust_trim_matches_is_chars   the same at the trailing end, via chars
+# GLOB BOUNDARY, exact: the shell spelling of this node is `${s###[cutset]}` — a pattern
+# whose `[cutset]` is a CHARACTER CLASS. ShIR_TextOps_Glob has exactly three pattern
+# constructors (PLit/PAny/PStar) and proves the fragment's one-byte tests are either
+# "this byte" or "every byte" (TextOps#fragment_is_three_constructors,
+# #literal_test_cannot_be_a_class, #any_test_is_every_byte, #star_test_is_every_string),
+# so a class is NOT expressible in the modelled fragment. The node is therefore stated
+# over the cutset SET (which is what Go's strings.Trim and the Perl \Q..\E arms mean),
+# not over a pattern, and no theorem here assumes class matching.
+spec: TextOps#cutset_trim_is_trim_by
+spec: TextOps#cutset_trim_sound

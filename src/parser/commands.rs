@@ -4,13 +4,13 @@ use crate::parser::assignments::parse_array_elements;
 use crate::parser::control_flow::{
     parse_block, parse_break_statement, parse_case_statement, parse_continue_statement,
     parse_for_loop, parse_function, parse_if_statement, parse_posix_function,
-    parse_return_statement, parse_until_loop, parse_while_loop,
+    parse_return_statement, parse_select_loop, parse_until_loop, parse_while_loop,
 };
 use crate::parser::errors::ParserError;
 use crate::parser::redirects::parse_redirect;
 use crate::parser::utilities::ParserUtilities;
 use crate::parser::words::{parse_word, parse_word_no_newline_skip};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// Convert a Word into a Vec of StringParts for use in StringInterpolation.
 fn word_to_parts(word: Word) -> Vec<StringPart> {
@@ -25,6 +25,47 @@ fn word_to_parts(word: Word) -> Vec<StringPart> {
     }
 }
 
+/// The `select NAME in …` lookahead, for the dispatcher guard.
+///
+/// `peek_n` counts WHITESPACE tokens (the lexer pre-tokenizes and keeps
+/// Space/Tab/Comment in the stream), so the offsets are WALKED: the first
+/// non-space token after `select` must be the loop variable's identifier,
+/// and the next non-space one the `in` keyword. Without this the guard
+/// read a Space at +1, never matched, and `select x in aa; do …` kept
+/// parsing as four commands named select/do/…/done.
+fn select_in_form_ahead(parser: &Parser) -> bool {
+    let mut i = 1usize;
+    loop {
+        match parser.lexer.peek_n(i) {
+            Some(Token::Space | Token::Tab | Token::Comment | Token::CarriageReturn) => i += 1,
+            _ => break,
+        }
+    }
+    if !matches!(parser.lexer.peek_n(i), Some(Token::Identifier)) {
+        return false;
+    }
+    i += 1;
+    loop {
+        match parser.lexer.peek_n(i) {
+            Some(Token::Space | Token::Tab | Token::Comment | Token::CarriageReturn) => i += 1,
+            _ => break,
+        }
+    }
+    matches!(parser.lexer.peek_n(i), Some(Token::In))
+}
+
+/// `!` binds tighter than `&&`/`||` but applies to a whole pipeline: after
+/// parsing the chain, push the negation down its left spine. Without this the
+/// frontend produced `Not(And(A, B))`, which the shell-text rebuild then
+/// dropped entirely (`! false && echo ran` printed nothing).
+fn negate_leftmost(c: Command) -> Command {
+    match c {
+        Command::And(l, r) => Command::And(Box::new(negate_leftmost(*l)), r),
+        Command::Or(l, r) => Command::Or(Box::new(negate_leftmost(*l)), r),
+        other => Command::Not(Box::new(other)),
+    }
+}
+
 pub struct Parser {
     pub lexer: Lexer,
     shopt_state: TestModifiers,
@@ -32,13 +73,16 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(input: &str) -> Self {
+        let mut lexer = Lexer::new(input);
+        crate::parser::words::splice_adjacent_brace_words(&mut lexer);
         Self {
-            lexer: Lexer::new(input),
+            lexer,
             shopt_state: TestModifiers::default(),
         }
     }
 
-    pub fn new_with_lexer(lexer: Lexer) -> Self {
+    pub fn new_with_lexer(mut lexer: Lexer) -> Self {
+        crate::parser::words::splice_adjacent_brace_words(&mut lexer);
         Self {
             lexer,
             shopt_state: TestModifiers::default(),
@@ -215,6 +259,7 @@ impl Parser {
                 commands.push(Command::BlankLine);
             }
         }
+        let _ = &line_start;
 
         Ok((commands, lines))
     }
@@ -344,6 +389,12 @@ impl Parser {
                     Some(Token::While) => parse_while_loop(self)?,
                     Some(Token::Until) => parse_until_loop(self)?,
                     Some(Token::For) => parse_for_loop(self)?,
+                    // `select NAME in …` — desugared at parse time into
+                    // core nodes (control_flow.rs). The no-in form
+                    // (`select NAME; do`, items = the positional params)
+                    // is NOT desugared — its item count is dynamic — and
+                    // keeps the pre-existing command-name parse.
+                    Some(Token::Select) if select_in_form_ahead(self) => parse_select_loop(self)?,
                     Some(Token::Function) => parse_function(self)?,
                     Some(Token::Break) => parse_break_statement(self)?,
                     Some(Token::Continue) => parse_continue_statement(self)?,
@@ -437,11 +488,38 @@ impl Parser {
                         }
                     }
                     Some(Token::Bang) => {
-                        // ! at the start of a command is the negation operator
-                        // Consume it and parse the rest of the command as a negated pipeline
+                        // `!` negates ONE command: it binds tighter than `&&` and
+                        // `||`, so `! A && B` is `(! A) && B` (the caller's
+                        // pipeline/and-or loop continues after this returns).
+                        // Parsing it as a whole pipeline made `Not(And(A, B))`,
+                        // which the shell-text rebuild then dropped.
+                        //
+                        // `parse_pipeline_segment` is the compound-aware unit
+                        // parser: it also keeps `! ( … )` a SUBSHELL — routing
+                        // through the simple-command path flattened the group
+                        // into one exec word (`exec("exit 1")`), which ran
+                        // `bash -c '"exit 1"'` and printed
+                        // `exit 1: command not found` to stderr.
                         self.lexer.next(); // consume !
-                        let cmd = self.parse_pipeline()?;
-                        Command::Not(Box::new(cmd))
+                        // bash allows `!  cmd`: skip the space so the dispatch
+                        // below sees the command, not a word fragment.
+                        self.lexer.skip_inline_whitespace_and_comments();
+                        // `! ( … )`: the simple-command path flattened the
+                        // paren group into ONE exec word, so the renderer ran
+                        // `bash -c '"exit 1"'` and stderr gained
+                        // `exit 1: command not found`.
+                        if matches!(self.lexer.peek(), Some(Token::ParenOpen)) {
+                            let cmd = self.parse_subshell()?;
+                            Command::Not(Box::new(cmd))
+                        } else {
+                            // `!` negates ONE pipeline (pipes included) but
+                            // binds tighter than && and ||: parse the chain,
+                            // then negate its leftmost pipeline, so
+                            // `! A && B` is `(! A) && B` and `! A | B`
+                            // negates the whole pipe status.
+                            let cmd = self.parse_pipeline()?;
+                            negate_leftmost(cmd)
+                        }
                     }
                     Some(Token::ParenClose) => {
                         // A stray `)` outside any subshell (the subshell body
@@ -791,6 +869,8 @@ impl Parser {
             Some(Token::While) => parse_while_loop(self),
             Some(Token::Until) => parse_until_loop(self),
             Some(Token::For) => parse_for_loop(self),
+            // Same `select` guard as the statement dispatcher above.
+            Some(Token::Select) if select_in_form_ahead(self) => parse_select_loop(self),
             Some(Token::Function) => parse_function(self),
             Some(Token::Break) => parse_break_statement(self),
             Some(Token::Continue) => parse_continue_statement(self),
@@ -808,6 +888,7 @@ impl Parser {
             Some(Token::TestBracket) => self.parse_test_expression(),
             Some(Token::Bang) => {
                 self.lexer.next(); // consume !
+                self.lexer.skip_inline_whitespace_and_comments();
                 let cmd = self.parse_pipeline_segment()?;
                 Ok(Command::Not(Box::new(cmd)))
             }
@@ -888,8 +969,8 @@ impl Parser {
         // Helper: flush a pipe-commands vec into a Pipeline or a single Command.
         fn flush_pipe_sequence(
             commands: Vec<Command>,
-            start_byte_pos: usize,
-            parser: &Parser,
+            _start_byte_pos: usize,
+            _parser: &Parser,
         ) -> Command {
             if commands.len() == 1 {
                 commands.into_iter().next().unwrap()
@@ -2163,7 +2244,7 @@ impl Parser {
                 // with the env on a separate `true` leaves cmd without
                 // the env — the IFS=, read failing case).
                 Command::Redirect(redir) if matches!(&*redir.command, Command::Simple(_)) => {
-                    let mut inner = match *redir.command {
+                    let inner = match *redir.command {
                         Command::Simple(mut sc) => {
                             for (key, value) in env_vars {
                                 sc.env_vars.insert(key, value);
@@ -2403,9 +2484,24 @@ impl Parser {
             } else {
                 // For non-assignment expressions like ((i++)),
                 // create a simple command that evaluates the expression
+                //
+                // The arg is marked QUOTED (`Some`) on purpose: `(( ))` and
+                // `let` args are arithmetic, never glob or field-split
+                // context. Synthesizing it as unquoted (`None`) sent it
+                // through arg_word_ir's glob-tagging path, so `((x *= 2))`
+                // emitted `exec let \x01SH2GLOB\x01x *= 2`. The GLOB_MAGIC
+                // prefix then made `let_arg_text`/parse_arith fail, so the
+                // arith_forms transform refused the node and the whole
+                // `(( ))` stayed an opaque exec — every backend but estree
+                // (whose JS runtime implements `let` in evalArith) then
+                // rendered a `let` binary call that does not exist, or
+                // dropped the store write entirely. Marking it quoted keeps
+                // the arith text literal AND lets arith_forms lower it to
+                // the structured Assign{Arith} shape. REFUSE > GUESS holds
+                // for `let`: the argument is a formula, not a filename.
                 return Ok(Command::Simple(SimpleCommand {
                     name: Word::Literal("let".to_string(), None),
-                    args: vec![Word::Literal(expr.to_string(), None)],
+                    args: vec![Word::Literal(expr.to_string(), Some(()))],
                     redirects: vec![],
                     env_vars: BTreeMap::new(),
                     stdout_used: true,
@@ -2434,9 +2530,12 @@ impl Parser {
                     operator: AssignmentOperator::Assign,
                 }));
             } else {
+                // Same arithmetic-context rule as the single-expression
+                // branch above: quoted marker, so the arith text never
+                // picks up GLOB_MAGIC and arith_forms can lower it.
                 commands.push(Command::Simple(SimpleCommand {
                     name: Word::Literal("let".to_string(), None),
-                    args: vec![Word::Literal(expr.to_string(), None)],
+                    args: vec![Word::Literal(expr.to_string(), Some(()))],
                     redirects: vec![],
                     env_vars: BTreeMap::new(),
                     stdout_used: true,
@@ -3531,7 +3630,7 @@ fn parse_arithmetic_assignment<'a>(expr: &'a str) -> Option<(&'a str, &'a str)> 
 pub fn parse_pipeline_from_text_with_rest(text: &str) -> Result<(Command, bool), ParserError> {
     use crate::lexer::{Lexer, Token};
 
-    let mut lexer = Lexer::new(text);
+    let lexer = Lexer::new(text);
     let mut parser = Parser::new_with_lexer(lexer);
     let cmd = parser.parse_pipeline()?;
     // Skip trailing separators/whitespace, then report what remains.
@@ -3552,10 +3651,10 @@ pub fn parse_pipeline_from_text_with_rest(text: &str) -> Result<(Command, bool),
 }
 
 pub fn parse_pipeline_from_text(text: &str) -> Result<Command, ParserError> {
-    use crate::lexer::{Lexer, Token};
+    use crate::lexer::Lexer;
 
     // Create a lexer for the command text
-    let mut lexer = Lexer::new(text);
+    let lexer = Lexer::new(text);
 
     // Create a parser with the lexer
     let mut parser = Parser::new_with_lexer(lexer);

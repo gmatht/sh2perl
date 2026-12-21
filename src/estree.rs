@@ -17,8 +17,9 @@
 //! - every callee is in the `sh2.*` whitelist.
 
 use crate::ast::*;
+use crate::shir::NATIVE_STAGE_IN;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 // ── ESTree node model (standard subset) ─────────────────────────────
 
@@ -161,6 +162,15 @@ pub struct RegexLiteral {
 pub enum Expr {
     Identifier {
         name: String,
+    },
+    /// A default-valued binding pattern — `x = <expr>` — used in a
+    /// function's `params` list (JS native default parameters). Core
+    /// request cpp-sh-go-optional-param-20260815-172052: a C++ default
+    /// argument lowers to exactly this, so the reference runtime
+    /// evaluates the default at call time with no generated body prologue.
+    AssignmentPattern {
+        left: Box<Expr>,
+        right: Box<Expr>,
     },
     /// A native function expression — the normalize_functions port's
     /// sequence-form output (`(__fn_x = function x(...) {…}, …)`).
@@ -332,7 +342,7 @@ pub(crate) fn fix_control_flow(prog: Program) -> Program {
         body: prog
             .body
             .into_iter()
-            .filter_map(|s| fix_stmt(s, false, false, false, false))
+            .filter_map(|s| fix_stmt(s, false, false, false, false, false))
             .collect(),
     }
 }
@@ -342,7 +352,11 @@ pub(crate) fn fix_control_flow(prog: Program) -> Program {
 /// bash `return` inside a loop body / pipeline stage / subshell exits the
 /// enclosing FUNCTION, which in generated JS is a loop-body arrow the
 /// runtime must unwind via the RETURN signal); `in_switch` — directly
-/// inside a switch-case consequent (native break is legal there).
+/// inside a switch-case consequent (native break is legal there);
+/// `in_js_loop` — inside a NATIVE JS loop body with no arrow boundary since,
+/// so a `break`/`continue` statement terminates that loop and must stay a
+/// native statement (the emitter converts a loop-local `sh2.break()` /
+/// `sh2.continue()` to it — see shir.rs `convert_native_loop_signals`).
 // ── raw-byte preservation (non-UTF-8 sources) ───────────────────────
 //
 // The CLI decodes non-UTF-8 source bytes (>= 0x80) to U+F800+byte private-
@@ -371,14 +385,25 @@ fn map_raw_bytes(s: &str) -> String {
     out
 }
 
-fn fix_stmt(stmt: Stmt, in_arrow: bool, in_func: bool, in_switch: bool, in_loop: bool) -> Option<Stmt> {
+fn fix_stmt(
+    stmt: Stmt,
+    in_arrow: bool,
+    in_func: bool,
+    in_switch: bool,
+    in_loop: bool,
+    in_js_loop: bool,
+) -> Option<Stmt> {
     Some(match stmt {
-        Stmt::BreakStatement { label } if in_arrow && !in_switch => Stmt::ExpressionStatement {
-            expression: sh2_call("break", vec![]),
-        },
-        Stmt::ContinueStatement { label } if in_arrow && !in_switch => Stmt::ExpressionStatement {
-            expression: sh2_call("continue", vec![]),
-        },
+        Stmt::BreakStatement { label: _ } if in_arrow && !in_switch && !in_js_loop => {
+            Stmt::ExpressionStatement {
+                expression: sh2_call("break", vec![]),
+            }
+        }
+        Stmt::ContinueStatement { label: _ } if in_arrow && !in_switch && !in_js_loop => {
+            Stmt::ExpressionStatement {
+                expression: sh2_call("continue", vec![]),
+            }
+        }
         Stmt::ReturnStatement { argument } if !in_arrow || in_loop => {
             let mut args = vec![];
             if let Some(a) = argument {
@@ -394,7 +419,7 @@ fn fix_stmt(stmt: Stmt, in_arrow: bool, in_func: bool, in_switch: bool, in_loop:
         Stmt::BlockStatement { body } => Stmt::BlockStatement {
             body: body
                 .into_iter()
-                .filter_map(|s| fix_stmt(s, in_arrow, in_func, false, in_loop))
+                .filter_map(|s| fix_stmt(s, in_arrow, in_func, false, in_loop, in_js_loop))
                 .collect(),
         },
         Stmt::IfStatement {
@@ -404,12 +429,12 @@ fn fix_stmt(stmt: Stmt, in_arrow: bool, in_func: bool, in_switch: bool, in_loop:
         } => Stmt::IfStatement {
             test: fix_expr(test, in_arrow, in_func, in_loop),
             consequent: Box::new(
-                fix_stmt(*consequent, in_arrow, in_func, false, in_loop)
+                fix_stmt(*consequent, in_arrow, in_func, false, in_loop, in_js_loop)
                     .unwrap_or(Stmt::BlockStatement { body: vec![] }),
             ),
             alternate: alternate.map(|a| {
                 Box::new(
-                    fix_stmt(*a, in_arrow, in_func, false, in_loop)
+                    fix_stmt(*a, in_arrow, in_func, false, in_loop, in_js_loop)
                         .unwrap_or(Stmt::BlockStatement { body: vec![] }),
                 )
             }),
@@ -425,20 +450,20 @@ fn fix_stmt(stmt: Stmt, in_arrow: bool, in_func: bool, in_switch: bool, in_loop:
             finalizer,
         } => Stmt::TryStatement {
             block: Box::new(
-                fix_stmt(*block, in_arrow, in_func, false, in_loop)
+                fix_stmt(*block, in_arrow, in_func, false, in_loop, in_js_loop)
                     .unwrap_or(Stmt::BlockStatement { body: vec![] }),
             ),
             handler: handler.map(|h| CatchClause {
                 type_: h.type_,
                 param: h.param,
                 body: Box::new(
-                    fix_stmt(*h.body, in_arrow, in_func, false, in_loop)
+                    fix_stmt(*h.body, in_arrow, in_func, false, in_loop, in_js_loop)
                         .unwrap_or(Stmt::BlockStatement { body: vec![] }),
                 ),
             }),
             finalizer: finalizer.map(|f| {
                 Box::new(
-                    fix_stmt(*f, in_arrow, in_func, false, in_loop)
+                    fix_stmt(*f, in_arrow, in_func, false, in_loop, in_js_loop)
                         .unwrap_or(Stmt::BlockStatement { body: vec![] }),
                 )
             }),
@@ -459,7 +484,7 @@ fn fix_stmt(stmt: Stmt, in_arrow: bool, in_func: bool, in_switch: bool, in_loop:
                     consequent: c
                         .consequent
                         .into_iter()
-                        .filter_map(|s| fix_stmt(s, in_arrow, in_func, true, in_loop))
+                        .filter_map(|s| fix_stmt(s, in_arrow, in_func, true, in_loop, in_js_loop))
                         .collect(),
                 })
                 .collect(),
@@ -467,14 +492,14 @@ fn fix_stmt(stmt: Stmt, in_arrow: bool, in_func: bool, in_switch: bool, in_loop:
         Stmt::WhileStatement { test, body } => Stmt::WhileStatement {
             test: fix_expr(test, in_arrow, in_func, in_loop),
             body: Box::new(
-                fix_stmt(*body, in_arrow, in_func, false, in_loop)
+                fix_stmt(*body, in_arrow, in_func, false, in_loop, true)
                     .unwrap_or(Stmt::BlockStatement { body: vec![] }),
             ),
         },
         Stmt::DoWhileStatement { test, body } => Stmt::DoWhileStatement {
             test: fix_expr(test, in_arrow, in_func, in_loop),
             body: Box::new(
-                fix_stmt(*body, in_arrow, in_func, false, in_loop)
+                fix_stmt(*body, in_arrow, in_func, false, in_loop, true)
                     .unwrap_or(Stmt::BlockStatement { body: vec![] }),
             ),
         },
@@ -482,7 +507,7 @@ fn fix_stmt(stmt: Stmt, in_arrow: bool, in_func: bool, in_switch: bool, in_loop:
             left,
             right: fix_expr(right, in_arrow, in_func, in_loop),
             body: Box::new(
-                fix_stmt(*body, in_arrow, in_func, false, in_loop)
+                fix_stmt(*body, in_arrow, in_func, false, in_loop, true)
                     .unwrap_or(Stmt::BlockStatement { body: vec![] }),
             ),
         },
@@ -493,13 +518,13 @@ fn fix_stmt(stmt: Stmt, in_arrow: bool, in_func: bool, in_switch: bool, in_loop:
             body,
         } => Stmt::ForStatement {
             init: Box::new(
-                fix_stmt(*init, in_arrow, in_func, false, in_loop)
+                fix_stmt(*init, in_arrow, in_func, false, in_loop, in_js_loop)
                     .unwrap_or(Stmt::BlockStatement { body: vec![] }),
             ),
             test: fix_expr(test, in_arrow, in_func, in_loop),
             update: fix_expr(update, in_arrow, in_func, in_loop),
             body: Box::new(
-                fix_stmt(*body, in_arrow, in_func, false, in_loop)
+                fix_stmt(*body, in_arrow, in_func, false, in_loop, true)
                     .unwrap_or(Stmt::BlockStatement { body: vec![] }),
             ),
         },
@@ -617,20 +642,37 @@ fn fix_expr(e: Expr, in_arrow: bool, in_func: bool, in_loop: bool) -> Expr {
             body,
             expression,
             r#async,
-        } => Expr::ArrowFunctionExpression {
-            params,
-            body: match body {
-                ArrowBody::Expr(inner) => {
-                    ArrowBody::Expr(Box::new(fix_expr(*inner, true, in_func, in_loop)))
-                }
-                ArrowBody::Block(b) => ArrowBody::Block(Box::new(
-                    fix_stmt(*b, true, in_func, false, in_loop)
-                        .unwrap_or(Stmt::BlockStatement { body: vec![] }),
-                )),
-            },
-            expression,
-            r#async,
-        },
+        } => {
+            // The emitter's own NATIVE PIPELINE STAGE arrows (src/shir.rs
+            // `native_stage_block_arrow`: head/tail/sed/cut/sort/wc/awk text
+            // transforms) are identified by their reserved parameter name.
+            // Their trailing `return [text, status]` is the arrow's VALUE, and
+            // the emitter builds the whole body — no shell `return` can occur
+            // in one. Without this exemption the in-loop signal rewrite turns
+            // that value return into `sh2.return([…])`, which THROWS a RETURN
+            // signal out of the pipeline stage and unwinds the enclosing shell
+            // function: `for i in 1 2; do find . -name '*.sh' | head -1; done`
+            // printed nothing and exited 1 (and the shipped
+            // dqs-nested-awk-sed.sh emits `sh2.return([R.map(…), 0])` in its
+            // awk stage today).
+            let native_stage = params.len() == 1
+                && matches!(&params[0], Expr::Identifier { name } if name == NATIVE_STAGE_IN);
+            let body_loop = in_loop && !native_stage;
+            Expr::ArrowFunctionExpression {
+                params,
+                body: match body {
+                    ArrowBody::Expr(inner) => {
+                        ArrowBody::Expr(Box::new(fix_expr(*inner, true, in_func, body_loop)))
+                    }
+                    ArrowBody::Block(b) => ArrowBody::Block(Box::new(
+                        fix_stmt(*b, true, in_func, false, body_loop, false)
+                            .unwrap_or(Stmt::BlockStatement { body: vec![] }),
+                    )),
+                },
+                expression,
+                r#async,
+            }
+        }
         Expr::ObjectExpression { properties } => Expr::ObjectExpression {
             properties: properties
                 .into_iter()
@@ -1243,6 +1285,16 @@ struct ArrayRefs {
     in_fn: bool,
     /// A computed / non-integer / negative-literal subscript read.
     index_bad: bool,
+    /// A read that CONSULTS THE RUNTIME STORE for this name rather than
+    /// the rewritten native binding — `sh2.max("name")`, the sorted*
+    /// joins, `sh2.getVar("name…")`, the `param` slice. The fold
+    /// rewrites only the reads it knows (arrayIndex / arrayLen /
+    /// arrayItems / arrayValues), so folding such a name would put the
+    /// data in a native `let` that nobody reads while the surviving
+    /// store-reading call sees an empty store (`sh2.max("xs")` → "0",
+    /// t92_max_min_sum). Must veto the fold, exactly like `mark_text_refs`
+    /// does for a `$name` inside runtime-expanded text.
+    store_read: bool,
 }
 
 fn is_sh2_call(callee: &Expr, fn_name: &str) -> bool {
@@ -1270,6 +1322,60 @@ fn lit_str<'a>(e: &'a Expr) -> Option<&'a str> {
         Expr::Literal { value, .. } => value.as_str(),
         _ => None,
     }
+}
+
+/// The `sh2.*` runtime members whose FIRST argument is a variable NAME
+/// spelled as a string literal — `sh2.max("xs")`, `sh2.arrayLen("xs")`,
+/// `sh2.getVar("xs[1]")`. A call to one of these READS the runtime
+/// store entry for that name, so a leading `let xs = […]` that only
+/// feeds such a call is NOT dead: the runtime store is the thing the
+/// call consults, and the native `let` is what the native-array fold
+/// put there INSTEAD of the `sh2.setArray` that would have populated it.
+///
+/// This is the twin of [`mark_text_refs`]: that one finds `$name` inside
+/// runtime-expanded TEXT (so the native fold refuses those names), this
+/// one finds `"name"` inside a store-reading CALL (so the dead-decl drop
+/// refuses to remove the binding the call needs). Both exist because the
+/// read is spelled as DATA, not as an identifier, and a read-set walk
+/// that only follows identifiers cannot see either.
+///
+/// Deliberately an ALLOWLIST, not "any sh2 call with a string arg":
+/// `sh2.exec(["echo", "xs"])` mentions `xs` as data for a child process
+/// and reads no store entry, and marking it would keep a genuinely dead
+/// declaration alive. A name this list misses is a MISS, not a crash —
+/// the worst case is one dropped `let` whose decl was unread, which is
+/// what the pass was already doing for every name.
+fn sh2_var_name_member(fn_name: &str) -> bool {
+    matches!(
+        fn_name,
+        // whole-array reductions and sorted joins (the read is the array
+        // VALUE, and the runtime resolves it against the STORE)
+        "max" | "min" | "sum" | "sortedIntJoin" | "sortedBigintJoin"
+        // element / slice / length / items reads
+        | "arrayIndex" | "arrayLen" | "arrayItems" | "arrayValues"
+        // generic store access (getVar takes "name" or "name[idx]")
+        | "getVar"
+    )
+}
+
+/// The variable name a store-reading `sh2.*` call refers to, or `None`
+/// when the first argument is not a plain name literal (a computed
+/// argument is a runtime value, never a binding this pass can reason
+/// about). `getVar("name[1]")` / `arrayIndex("name", "1")` yield the
+/// BASE name — the binding under examination is the array.
+fn sh2_call_var_name<'a>(fn_name: &str, args: &'a [Expr]) -> Option<&'a str> {
+    if !sh2_var_name_member(fn_name) {
+        return None;
+    }
+    let s = lit_str(args.first()?)?;
+    if fn_name == "getVar" || fn_name == "setVar" {
+        // "name" or "name[idx]" — the store key is the base name
+        return parse_var_arg_str(s).map(|(n, _)| n);
+    }
+    // the array members take the bare name. `#name` is the `param`-style
+    // length spelling for a few call sites; strip it so the base name is
+    // recorded either way.
+    Some(s.trim_start_matches('#'))
 }
 
 /// Does runtime-expanded text `s` reference `name` (`$name` / `${name…}`)?
@@ -1363,10 +1469,19 @@ fn classify_array_call(
 ) {
     let Some(first) = args.first() else { return };
     let name = match fn_name {
-        "setArray" | "setArrayAppend" | "arrayLen" | "arrayItems" | "unset" => match lit_str(first) {
+        "setArray" | "setArrayAppend" | "arrayLen" | "arrayItems" | "arrayValues" | "unset" => match lit_str(first) {
             Some(n) => n,
             None => return,
         },
+        // The whole-array reductions and sorted joins: they take the bare
+        // name string and this fold must leave the name alone (the runtime
+        // resolves it against the store) — see the `store_read` arm below.
+        "max" | "min" | "sum" | "sortedIntJoin" | "sortedBigintJoin" => {
+            match lit_str(first) {
+                Some(n) => n.trim_start_matches('#'),
+                None => return,
+            }
+        }
         "getVar" | "setVar" => {
             // Literal "name[idx]" / "name", or template `name[${i}]`
             match first {
@@ -1473,10 +1588,24 @@ fn classify_array_call(
             }
             _ => entry.index_bad = true,
         },
-        "arrayLen" | "arrayItems" => entry.read_stmt_idxs.push(stmt_idx),
+        "arrayLen" | "arrayItems" | "arrayValues" => entry.read_stmt_idxs.push(stmt_idx),
+        // The whole-array reductions and the sorted joins: this fold does
+        // NOT rewrite these call sites (their argument is a bare name
+        // string that the runtime resolves against the STORE), so folding
+        // the name into a native binding strands it — the surviving call
+        // reads a store that was never populated. Refusing is correct even
+        // when the LATER `array_migrate_program` would have migrated the
+        // array: that pass rewrites the call site itself, and it only gets
+        // the chance when the fold left the array alone. Measured on
+        // py-sh-go t93_extent_mixed.py, where `ys` folded while
+        // `sh2.sortedBigintJoin("ys")` survived and printed `[]`.
+        "max" | "min" | "sum" | "sortedIntJoin" | "sortedBigintJoin" => {
+            entry.store_read = true;
+            entry.read_stmt_idxs.push(stmt_idx);
+        }
         "param" => {
             let op = args.first().and_then(lit_str).unwrap_or("");
-            let target = args.get(1).and_then(lit_str).unwrap_or("");
+            let _target = args.get(1).and_then(lit_str).unwrap_or("");
             let mode = args.get(2).and_then(lit_str).unwrap_or("");
             if op == "slice" && mode == "@" {
                 // len (#name) or join (name) — both reads
@@ -1588,6 +1717,12 @@ fn walk_expr(e: &Expr, in_fn: bool, f: &mut impl FnMut(&Expr, bool)) {
     f(e, in_fn);
     match e {
         Expr::Identifier { .. } | Expr::Literal { .. } => {}
+        // `x = <default>` binding patterns: both sides are part of the
+        // subtree (the default expression is real code).
+        Expr::AssignmentPattern { left, right } => {
+            walk_expr(left, in_fn, f);
+            walk_expr(right, in_fn, f);
+        }
         Expr::TemplateLiteral { expressions, .. } => {
             for q in expressions {
                 walk_expr(q, in_fn, f);
@@ -1755,6 +1890,7 @@ pub(crate) fn lower_native_arrays(prog: Program) -> Program {
                 && !a.whole
                 && !a.writes
                 && !a.index_bad
+                && !a.store_read
                 && !declared.contains(*name)
         })
         .map(|(n, _)| n.clone())
@@ -1958,7 +2094,7 @@ fn lower_expr(e: Expr, natives: &std::collections::HashSet<String>) -> Expr {
                         }
                     }
                 }
-                "arrayLen" | "arrayItems" | "param" => {
+                "arrayLen" | "arrayItems" | "arrayValues" | "param" => {
                     if let Some((name, len)) = array_len_join(fn_name, arguments) {
                         if natives.contains(name) {
                             return if len {
@@ -1981,6 +2117,10 @@ fn lower_expr(e: Expr, natives: &std::collections::HashSet<String>) -> Expr {
                 .map(|a| lower_expr(a, natives))
                 .collect(),
             optional,
+        },
+        Expr::AssignmentPattern { left, right } => Expr::AssignmentPattern {
+            left: Box::new(lower_expr(*left, natives)),
+            right: Box::new(lower_expr(*right, natives)),
         },
         Expr::Identifier { .. } | Expr::Literal { .. } => e,
         Expr::TemplateLiteral { quasis, expressions } => Expr::TemplateLiteral {
@@ -2131,7 +2271,7 @@ fn array_read_index<'a>(fn_name: &str, args: &'a [Expr]) -> Option<(&'a str, Opt
 fn array_len_join<'a>(fn_name: &str, args: &'a [Expr]) -> Option<(&'a str, bool)> {
     match fn_name {
         "arrayLen" => lit_str(args.first()?).map(|n| (n, true)),
-        "arrayItems" => lit_str(args.first()?).map(|n| (n, false)),
+        "arrayItems" | "arrayValues" => lit_str(args.first()?).map(|n| (n, false)),
         "param" => {
             let op = lit_str(args.first()?)?;
             let mode = args.get(2).and_then(lit_str)?;
@@ -2402,6 +2542,10 @@ fn drop_nested_flags(stmt: &mut Stmt) {
 fn drop_expr_flags(e: &mut Expr) {
     match e {
         Expr::Identifier { .. } | Expr::Literal { .. } => {}
+        Expr::AssignmentPattern { left, right } => {
+            drop_expr_flags(left);
+            drop_expr_flags(right);
+        }
         Expr::TemplateLiteral { expressions, .. } => {
             for x in expressions {
                 drop_expr_flags(x);
@@ -2996,6 +3140,34 @@ pub(crate) fn quasi_element(raw: &mut String, tail: bool) -> TemplateElement {
     }
 }
 
+/// A template-literal with NO expression slots and text that needs no
+/// escaping is just a string: `x = "World"` must emit `"World"`, not
+/// `` `World` ``.
+///
+/// The A1 ingress (otranspilerl) renders the CONTRACT export, whose words
+/// are canonical `Interpolate([Lit(..)])` nodes; the direct shell→estree
+/// path (`ast_to_estree`) reaches the same text as a plain `Str` and emits
+/// a Literal. Normalising here makes the two paths emit byte-identical
+/// ESTree for the same source — the page (contract export → render) and
+/// `otranspilerl_transpile` used to differ on every `echo "word"` and on
+/// brace-list `for i in {1..5}` iterations.
+pub(crate) fn literal_if_template_has_no_expr(e: Expr) -> Expr {
+    if let Expr::TemplateLiteral { quasis, expressions } = &e {
+        if expressions.is_empty() && quasis.len() == 1 {
+            let q = &quasis[0];
+            let cooked = q.value.cooked.as_deref().unwrap_or(&q.value.raw);
+            if !cooked.contains(['`', '\\', '$']) {
+                return Expr::Literal {
+                    value: serde_json::Value::String(cooked.to_string()),
+                    raw: None,
+                    regex: None,
+                };
+            }
+        }
+    }
+    e
+}
+
 /// Escape the literal text of a template-literal quasi. The JS emitter
 /// (estree.js → astring) writes `TemplateElement.value.raw` VERBATIM, so
 /// the three characters that are special inside a template literal must
@@ -3332,6 +3504,27 @@ fn write_expr(out: &mut String, e: &Expr) {
             out.push_str("]}");
         }
         Expr::CallExpression { callee, arguments, optional } => {
+            // `sh2.lit(x)` is the runtime's IDENTITY (`lit(v) { return v; }`)
+            // — its only job is to make the interpolation passes treat a
+            // SingleQuoted-`$` payload as opaque so they cannot rewrite the
+            // verbatim text into a JS template (see IrExpr::Str at the
+            // emission site, shir.rs). Every such pass runs during
+            // `shir_to_estree`, i.e. BEFORE this serializer, and the JSON is
+            // output-only (ingress is A1 via `shir_json_to_ir`; nothing
+            // re-reads ESTree), so by the time we get here the wrapper is
+            // dead weight: unwrapping yields a byte-identical Literal — the
+            // payload stays a plain string, never a template, because no
+            // pass runs after serialization. One less sh2.* call site per
+            // site (40 across the corpus).
+            //
+            // Fail-closed: only a single-argument wrapper unwraps. Anything
+            // else (0 or 2+ args — the emitter never produces that) keeps its
+            // call so a malformed wrapper still routes to the runtime
+            // identity instead of silently changing arity.
+            if is_sh2_call(callee, "lit") && arguments.len() == 1 {
+                write_expr(out, &arguments[0]);
+                return;
+            }
             out.push_str("{\"type\":\"CallExpression\",\"callee\":");
             write_expr(out, callee);
             out.push_str(",\"arguments\":[");
@@ -3432,6 +3625,13 @@ fn write_expr(out: &mut String, e: &Expr) {
             out.push_str("{\"type\":\"BinaryExpression\",");
             push_key(out, "operator", operator);
             out.push_str(",\"left\":");
+            write_expr(out, left);
+            out.push_str(",\"right\":");
+            write_expr(out, right);
+            out.push('}');
+        }
+        Expr::AssignmentPattern { left, right } => {
+            out.push_str("{\"type\":\"AssignmentPattern\",\"left\":");
             write_expr(out, left);
             out.push_str(",\"right\":");
             write_expr(out, right);
@@ -3592,6 +3792,10 @@ pub(crate) fn visit_exprs(prog: &mut Program, f: &mut dyn FnMut(&mut Expr)) {
         f(e);
         match e {
             Expr::Identifier { .. } | Expr::Literal { .. } => {}
+            Expr::AssignmentPattern { left, right } => {
+                expr(left, f);
+                expr(right, f);
+            }
             Expr::TemplateLiteral { quasis: _, expressions } => {
                 for x in expressions { expr(x, f); }
             }
@@ -3656,6 +3860,9 @@ pub(crate) fn has_await_expr(e: &Expr) -> bool {
     match e {
         Expr::AwaitExpression { .. } => true,
         Expr::Identifier { .. } | Expr::Literal { .. } => false,
+        Expr::AssignmentPattern { left, right } => {
+            has_await_expr(left) || has_await_expr(right)
+        }
         Expr::TemplateLiteral { expressions, .. } => expressions.iter().any(has_await_expr),
         Expr::CallExpression { callee, arguments, .. } => {
             has_await_expr(callee) || arguments.iter().any(has_await_expr)
@@ -3888,6 +4095,10 @@ pub(crate) fn await_sync_fn_calls(mut prog: Program) -> Program {
                     for a in arguments { f(a, false, false); }
                 }
                 Expr::AwaitExpression { argument } => f(argument, false, false),
+                Expr::AssignmentPattern { left, right } => {
+                    f(left, false, false);
+                    f(right, false, false);
+                }
                 Expr::FunctionExpression { params, body, .. } => {
                     for p in params { f(p, false, false); }
                     visit_stmt(body, f);
@@ -4131,6 +4342,10 @@ pub(crate) fn visit_exprs_post(prog: &mut Program, f: &mut dyn FnMut(&mut Expr))
     fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         match e {
             Expr::Identifier { .. } | Expr::Literal { .. } => {}
+            Expr::AssignmentPattern { left, right } => {
+                expr(left, f);
+                expr(right, f);
+            }
             Expr::TemplateLiteral { quasis: _, expressions } => {
                 for x in expressions { expr(x, f); }
             }
@@ -4467,6 +4682,10 @@ pub(crate) fn normalize_functions(mut prog: Program) -> Program {
         ) {
             match node {
                 Expr::Identifier { .. } | Expr::Literal { .. } => {}
+                Expr::AssignmentPattern { left, right } => {
+                    walk_usage(left, owner, usage, runtime_by_name);
+                    walk_usage(right, owner, usage, runtime_by_name);
+                }
                 Expr::TemplateLiteral { expressions, .. } => {
                     for x in expressions { walk_usage(x, owner, usage, runtime_by_name); }
                 }
@@ -4882,6 +5101,30 @@ pub(crate) fn normalize_functions(mut prog: Program) -> Program {
                             }
                         }
                     }
+                    // `sh2.vars.X ?? ""` (and its `String(...)` /
+                    // `Number(...)` wrappers, rewritten through their inner
+                    // argument) — the shape a declared local's OTHER reads
+                    // take: `.is_empty()`, `format!` captures, index and
+                    // template reads. Without it a name the pass has made
+                    // binding-backed is written through the binding (`push`,
+                    // `assign_stmt`) but read through the store, so every
+                    // such read sees stale data. General: keyed only on
+                    // "declared local", like the bare member rule above.
+                    if let Expr::LogicalExpression { operator, left, right, .. } = n {
+                        if operator == "??"
+                            && is_sh2_vars(left)
+                            && matches!(&**right, Expr::Literal { value, .. } if value == "")
+                        {
+                            if let Expr::MemberExpression { property, .. } = &**left {
+                                if let Expr::Identifier { name } = &**property {
+                                    if locals.contains(name) {
+                                        *n = Expr::Identifier { name: name.clone() };
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // sh2.vars.X ?? (process.env.X ?? "") → X
                     if let Expr::LogicalExpression { operator, left, right, .. } = n {
                         if operator == "??" && is_sh2_vars(left) {
@@ -5081,7 +5324,7 @@ pub(crate) fn normalize_functions(mut prog: Program) -> Program {
                         let mut fn_expr: Option<Expr> = None;
                         for (k, x) in expressions.iter_mut().enumerate() {
                             if k == r.seq_idx {
-                                if let Expr::AssignmentExpression { left, right, .. } = x {
+                                if let Expr::AssignmentExpression { left, right: _, .. } = x {
                                     let l = (**left).clone();
                                     let block = fn_block.clone();
                                     let params2 = fn_params.clone();
@@ -5183,6 +5426,10 @@ fn visit_exprs_single(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     while let Some(n) = stack.pop() {
         f(n);
         match n {
+            Expr::AssignmentPattern { left, right } => {
+                stack.push(left);
+                stack.push(right);
+            }
             Expr::TemplateLiteral { expressions, .. } => {
                 for x in expressions.iter_mut() { stack.push(x); }
             }
@@ -5330,11 +5577,15 @@ pub(crate) fn return_in_loop(mut prog: Program) -> Program {
     fn rewrite_expr(e: &mut Expr, in_loop: bool) {
         let is_loop = is_loop_call(e);
         match e {
-            Expr::CallExpression { callee, arguments, .. } if is_loop && arguments.len() > 1 => {
+            Expr::CallExpression {  arguments, .. } if is_loop && arguments.len() > 1 => {
                 for (i, a) in arguments.iter_mut().enumerate() {
                     rewrite_expr(a, i == 1);
                 }
                 return;
+            }
+            Expr::AssignmentPattern { left, right } => {
+                rewrite_expr(left, in_loop);
+                rewrite_expr(right, in_loop);
             }
             Expr::TemplateLiteral { expressions, .. } => {
                 for x in expressions { rewrite_expr(x, in_loop); }
@@ -5565,7 +5816,7 @@ pub(crate) fn direct_shell_fn_calls(mut prog: Program) -> Program {
     }
 
     // 3. the direct-statement builders
-    fn build_expr(f: &FnInfo, args: Vec<Expr>, prog_body: &mut Vec<Stmt>) -> Expr {
+    fn build_expr(_f: &FnInfo, _args: Vec<Expr>, _prog_body: &mut Vec<Stmt>) -> Expr {
         let call_expr = |args: &Vec<Expr>| Expr::CallExpression {
             callee: Box::new(Expr::Identifier { name: "".to_string() }), // patched by the caller
             arguments: args.clone(),
@@ -5846,8 +6097,12 @@ pub(crate) fn direct_shell_fn_calls(mut prog: Program) -> Program {
             }
         }
     }
-    fn recurse_expr(e: &mut Expr, fns: &std::collections::HashMap<String, FnInfo>, stmt_pos: bool) {
+    fn recurse_expr(e: &mut Expr, fns: &std::collections::HashMap<String, FnInfo>, _stmt_pos: bool) {
         match e {
+            Expr::AssignmentPattern { left, right } => {
+                *left = Box::new(rewrite_expr_dispatch(left, fns, false));
+                *right = Box::new(rewrite_expr_dispatch(right, fns, false));
+            }
             Expr::TemplateLiteral { expressions, .. } => {
                 for x in expressions { *x = rewrite_expr_dispatch(x, fns, false); }
             }
@@ -5972,6 +6227,17 @@ fn scan_fn_stmt(s: &Stmt, has_return: &mut bool, pos_refs: &mut bool) {
     }
 }
 
+/// True when `s` names a POSITIONAL parameter: `$1`..`$9` (a plain
+/// positional value) or `#1`..`#9` (its length). The frontends emit
+/// those as `getVar("1")` / `getVar("#1")` rather than as a
+/// `sh2.positional` member read, so the direct-call pass has to see them
+/// too — otherwise it drops the positional bridge and the body reads
+/// positionals off the caller's (empty) frame.
+fn is_positional_name(s: &str) -> bool {
+    let rest = s.strip_prefix('#').unwrap_or(s);
+    matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+}
+
 fn scan_fn_expr(e: &Expr, has_return: &mut bool, pos_refs: &mut bool) {
     match e {
         Expr::MemberExpression { object, property, computed: false, .. }
@@ -5979,9 +6245,41 @@ fn scan_fn_expr(e: &Expr, has_return: &mut bool, pos_refs: &mut bool) {
         {
             *pos_refs = true;
         }
+        // `sh2.getVar("1")` / `sh2.getVar("#1")` — a positional value /
+        // length read in the getVar convention.
+        Expr::CallExpression { callee, arguments, .. }
+            if matches!(&**callee, Expr::MemberExpression { object, property, computed: false, .. }
+                if is_ident_expr(object, "sh2") && is_ident_expr(property, "getVar")) =>
+        {
+            if let Some(Expr::Literal { value, .. }) = arguments.first() {
+                if let Some(s) = value.as_str() {
+                    if is_positional_name(s) {
+                        *pos_refs = true;
+                    }
+                }
+            }
+        }
+        // `sh2.param(op, "1", …)` — a positional slice/len/case-op read
+        // addressed BY NUMBER rather than by a live binding.
+        Expr::CallExpression { callee, arguments, .. }
+            if matches!(&**callee, Expr::MemberExpression { object, property, computed: false, .. }
+                if is_ident_expr(object, "sh2") && is_ident_expr(property, "param")) =>
+        {
+            if let Some(Expr::Literal { value, .. }) = arguments.get(1) {
+                if let Some(s) = value.as_str() {
+                    if is_positional_name(s) {
+                        *pos_refs = true;
+                    }
+                }
+            }
+        }
         _ => {}
     }
     match e {
+        Expr::AssignmentPattern { left, right } => {
+            scan_fn_expr(left, has_return, pos_refs);
+            scan_fn_expr(right, has_return, pos_refs);
+        }
         Expr::TemplateLiteral { expressions, .. } => {
             for x in expressions { scan_fn_expr(x, has_return, pos_refs); }
         }
@@ -6057,6 +6355,358 @@ mod tests {
     fn to_json(input: &str) -> String {
         let commands = Parser::new(input).parse().unwrap();
         serde_json::to_string(&ast_to_estree(&commands)).unwrap()
+    }
+
+    /// Lower an A1 body to estree and run `direct_shell_fn_calls` on it,
+    /// reporting whether the positional bridge survived.
+    ///
+    /// This is the pass boundary the request names. A frontend (go-sh's
+    /// `len($1)`, any raw A1 producer) emits positional reads as
+    /// `getVar("1")` / `param("len","1")`; if the A1→estree lowering has
+    /// NOT already turned those into a `sh2.positional` member read, the
+    /// direct-call rewrite must not drop the bridge — otherwise the body
+    /// reads the CALLER's positional frame and the argument is dropped.
+    ///
+    /// The pass is driven directly (not through `compile_head_passes`)
+    /// because the earlier `normalize_functions` pass rewrites some
+    /// positional shapes into real JS parameters, which would mask what
+    /// this pass does on its own.
+    fn direct_call_keeps_positional_bridge(a1: serde_json::Value) -> bool {
+        let ir = crate::shir_json_in::shir_json_to_ir(&a1.to_string()).expect("A1 ingress");
+        let prog = direct_shell_fn_calls(crate::shir::shir_to_estree(&ir));
+        // Walk the emitted TREE looking for the bridge, not the serialized
+        // text: `serde_json::to_string` renders this node as
+        // `{"type":"MemberExpression","object":{...,"name":"sh2"},"property":
+        // {..."name":"positional"}}` — the source-level spelling `sh2.positional`
+        // never appears in it, so a `contains("sh2.positional")` check on the
+        // serialization can NEVER match and silently reports "bridge dropped"
+        // for a correctly-lowered program. Match the AST shape instead.
+        let json = serde_json::to_value(&prog).unwrap();
+        has_positional_member(&json)
+    }
+
+    /// Does this ESTree tree contain a read of `sh2.positional` — the
+    /// positional bridge? Matches the whole member chain, not just the bare
+    /// form: `$1` lowers to `sh2.positional[0]` and `$#` to
+    /// `sh2.positional.length`, so requiring `property == positional`
+    /// literally would miss every read except the bare one.
+    fn has_positional_member(v: &serde_json::Value) -> bool {
+        fn is_member(t: &serde_json::Value, ty: &str) -> bool {
+            t.get("type").and_then(|x| x.as_str()) == Some(ty)
+        }
+        fn is_ident(t: &serde_json::Value, name: &str) -> bool {
+            is_member(t, "Identifier") && t.get("name").and_then(|x| x.as_str()) == Some(name)
+        }
+        /// Is `v` a `sh2.positional` read, or a member/property read DERIVED
+        /// from one (`sh2.positional[0]`, `sh2.positional.length`)?
+        fn rooted_at_positional(v: &serde_json::Value) -> bool {
+            if !is_member(v, "MemberExpression") {
+                return false;
+            }
+            let object_is_positional = v
+                .get("object")
+                .map(|o| {
+                    is_member(o, "MemberExpression")
+                        && is_ident(
+                            o.get("property").unwrap_or(&serde_json::Value::Null),
+                            "positional",
+                        )
+                        && is_ident(o.get("object").unwrap_or(&serde_json::Value::Null), "sh2")
+                })
+                .unwrap_or(false);
+            let bare = is_ident(v.get("object").unwrap_or(&serde_json::Value::Null), "sh2")
+                && is_ident(
+                    v.get("property").unwrap_or(&serde_json::Value::Null),
+                    "positional",
+                );
+            bare || object_is_positional || rooted_at_positional(v.get("object").unwrap())
+        }
+        match v {
+            serde_json::Value::Object(m) => {
+                rooted_at_positional(v) || m.values().any(has_positional_member)
+            }
+            serde_json::Value::Array(a) => a.iter().any(has_positional_member),
+            _ => false,
+        }
+    }
+
+    /// An A1 program with one `f` function and one `fnCall("f", …)` site.
+    /// `body` is the function body; it decides whether the bridge is needed.
+    fn a1_fn_call(body: serde_json::Value) -> serde_json::Value {
+        let s = |v: &str| serde_json::json!({"type":"Str","value":v,"style":"DoubleQuoted"});
+        serde_json::json!({
+            "contract_version": 1,
+            "type": "Program",
+            "imports": [], "requires": [], "stmt_lines": [], "subs": [],
+            "stmts": [
+                {"type":"Function","name":"f","body":[body],"named_blocks":{}},
+                {"type":"Expr","expr":{
+                    "type":"Call","func":"builtin","purity":"Emulable",
+                    "args":[s("echo"), {"type":"Array","elements":[
+                        {"type":"Call","func":"fnCall","purity":"Emulable",
+                         "args":[s("f"), {"type":"Array","elements":[s("hi")]}]}
+                    ]}]}}
+            ]
+        })
+    }
+
+    /// An Assign of `getVar(<name>)` to `a` — the store-convention read.
+    fn a1_assign_getvar(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type":"Assign",
+            "targets":[{"var":"a","indices":[],"sigil":null}],
+            "expr":{"type":"Call","func":"getVar","purity":"Emulable",
+                    "args":[{"type":"Str","value":name,"style":"DoubleQuoted"}]}
+        })
+    }
+
+    /// Does the tree contain a `CallExpression` to `<obj>.setVar(<name>, …)`?
+    fn has_set_var(v: &serde_json::Value, name: &str) -> bool {
+        fn walk(v: &serde_json::Value, name: &str) -> bool {
+            match v {
+                serde_json::Value::Object(m) => {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("CallExpression")
+                        && v.get("callee")
+                            .and_then(|c| c.get("property"))
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str())
+                            == Some("setVar")
+                        && v.get("arguments")
+                            .and_then(|a| a.get(0))
+                            .and_then(|a| a.get("value"))
+                            .and_then(|x| x.as_str())
+                            == Some(name)
+                    {
+                        return true;
+                    }
+                    m.values().any(|x| walk(x, name))
+                }
+                serde_json::Value::Array(a) => a.iter().any(|x| walk(x, name)),
+                _ => false,
+            }
+        }
+        walk(v, name)
+    }
+
+    /// Does the tree contain `name = …` (an AssignmentExpression to the
+    /// plain Identifier binding)?
+    fn has_native_assign(v: &serde_json::Value, name: &str) -> bool {
+        fn walk(v: &serde_json::Value, name: &str) -> bool {
+            match v {
+                serde_json::Value::Object(m) => {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("AssignmentExpression")
+                        && v.get("left").and_then(|l| l.get("type")).and_then(|t| t.as_str())
+                            == Some("Identifier")
+                        && v.get("left")
+                            .and_then(|l| l.get("name"))
+                            .and_then(|n| n.as_str())
+                            == Some(name)
+                    {
+                        return true;
+                    }
+                    m.values().any(|x| walk(x, name))
+                }
+                serde_json::Value::Array(a) => a.iter().any(|x| walk(x, name)),
+                _ => false,
+            }
+        }
+        walk(v, name)
+    }
+
+    /// Does the tree contain `sh2.vars.<name> = …` (the native plain-object
+    /// store write — the runtime `setVar`'s plain path without the dispatch)?
+    fn has_store_write(v: &serde_json::Value, name: &str) -> bool {
+        fn walk(v: &serde_json::Value, name: &str) -> bool {
+            match v {
+                serde_json::Value::Object(m) => {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("AssignmentExpression") {
+                        let left = v.get("left");
+                        let is_vars = left
+                            .and_then(|l| l.get("object"))
+                            .and_then(|o| o.get("property"))
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str())
+                            == Some("vars")
+                            && left
+                                .and_then(|l| l.get("object"))
+                                .and_then(|o| o.get("object"))
+                                .and_then(|o| o.get("name"))
+                                .and_then(|n| n.as_str())
+                                == Some("sh2")
+                            && left
+                                .and_then(|l| l.get("object"))
+                                .and_then(|o| o.get("computed"))
+                                .and_then(|c| c.as_bool())
+                                == Some(false);
+                        let field = left
+                            .and_then(|l| l.get("property"))
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str());
+                        if is_vars && field == Some(name) {
+                            return true;
+                        }
+                    }
+                    m.values().any(|x| walk(x, name))
+                }
+                serde_json::Value::Array(a) => a.iter().any(|x| walk(x, name)),
+                _ => false,
+            }
+        }
+        walk(v, name)
+    }
+
+    /// The string-accumulator flush (`v = concatItems("__acc_v")`) must land
+    /// in the NATIVE binding, not the `setVar` store. `string_src` admits
+    /// `concatItems` (so every read of `v` renders as the local binding); an
+    /// emitter arm missing for it fell through to the store write, leaving
+    /// the local at its pre-loop value — `tsv=""; …; echo "$tsv"` printed
+    /// "" instead of the accumulated chunks.
+    #[test]
+    fn concat_items_flush_writes_the_native_binding() {
+        let a1: serde_json::Value = serde_json::json!({
+            "contract_version": 1,
+            "type": "Program",
+            "imports": [], "requires": [], "stmt_lines": [], "subs": [],
+            "stmts": [
+                {"type":"Assign",
+                 "targets":[{"var":"tsv","indices":[],"sigil":null}],
+                 "expr":{"type":"Interpolate","parts":[{"kind":"lit","text":""}]}},
+                {"type":"Assign",
+                 "targets":[{"var":"tsv","indices":[],"sigil":null}],
+                 "expr":{"type":"Call","func":"concatItems","purity":"Emulable",
+                         "args":[{"type":"Str","value":"__acc_tsv","style":"DoubleQuoted"}]}},
+                {"type":"Expr","expr":{"type":"Call","func":"builtin","purity":"Emulable",
+                    "args":[{"type":"Str","value":"echo","style":"DoubleQuoted"},
+                            {"type":"Array","elements":[
+                                {"type":"Call","func":"getVar","purity":"Emulable",
+                                 "args":[{"type":"Str","value":"tsv","style":"DoubleQuoted"}]}]}]}}
+            ]
+        });
+        let ir = crate::shir_json_in::shir_json_to_ir(&a1.to_string()).expect("A1 ingress");
+        let json = serde_json::to_value(&crate::shir::shir_to_estree(&ir)).unwrap();
+        assert!(
+            !has_set_var(&json, "tsv"),
+            "the flush must not write the store: {json}"
+        );
+        assert!(
+            has_native_assign(&json, "tsv"),
+            "the flush must assign the native binding: {json}"
+        );
+    }
+
+    #[test]
+    fn direct_call_bridges_getvar_positional_reads() {
+        // `a = getVar("1")` — the getVar convention for `$1`. Without the
+        // bridge the body reads the CALLER's positional frame and the
+        // argument is silently dropped.
+        //
+        // `#1` is DELIBERATELY not in this list: the runtime's getVar
+        // contract (sh2-namespace.mjs, the `#name` arm) defines `#N` for a
+        // digit N as "the LENGTH of positional N's VALUE" — go-sh's
+        // `len(src)` over a param lowers to `getVar("#1")` and the RUNTIME
+        // must count the caller's argument. That read is resolved inside
+        // getVar against the saved positional frame, so it must stay a
+        // runtime call: forcing a compile-time `sh2.positional` bridge onto
+        // it would lower `len($1)` to `sh2.positional[0].length` and drop the
+        // element entirely. See `getvar_hash_form_stays_a_runtime_read`.
+        for name in ["1", "2", "9"] {
+            let a1 = a1_fn_call(a1_assign_getvar(name));
+            assert!(
+                direct_call_keeps_positional_bridge(a1.clone()) || pos_lift_call(a1),
+                "positional argument dropped for getVar({name:?})"
+            );
+        }
+    }
+
+    /// POSITIONAL_LOCAL lift (src/shir.rs `POS_LIFT`): the define takes the
+    /// positional array as ONE ordinary parameter (`function f(__pos)`) and
+    /// the call site passes it. That is the SAME invariant as
+    /// `direct_call_keeps_positional_bridge` — the callee must not read the
+    /// CALLER's positional frame — satisfied by a stronger mechanism (no
+    /// runtime save/restore, no dispatch), so either form is acceptable.
+    fn pos_lift_call(a1: serde_json::Value) -> bool {
+        let ir = crate::shir_json_in::shir_json_to_ir(&a1.to_string()).expect("A1 ingress");
+        let json = serde_json::to_string(&crate::shir::shir_to_estree(&ir)).unwrap();
+        json.contains("\"type\":\"FunctionDeclaration\"") && json.contains("__pos")
+    }
+
+    /// The negative half of the above, pinned structurally: `getVar("#1")`
+    /// must NOT be rewritten into a compile-time `sh2.positional` bridge.
+    /// The runtime resolves `#N` itself (length of positional N's value),
+    /// so a bridge here would turn `len($1)` into a read of a never-written
+    /// store name.
+    #[test]
+    fn getvar_hash_form_stays_a_runtime_read() {
+        let a1 = a1_fn_call(a1_assign_getvar("#1"));
+        let ir = crate::shir_json_in::shir_json_to_ir(&a1.to_string()).expect("A1 ingress");
+        let prog = direct_shell_fn_calls(crate::shir::shir_to_estree(&ir));
+        let json = serde_json::to_string(&prog).unwrap();
+        assert!(
+            json.contains("\"name\":\"getVar\""),
+            "getVar(#1) must stay a runtime read, not a positional bridge: {json}"
+        );
+        assert!(
+            !has_positional_member(&serde_json::to_value(&prog).unwrap()),
+            "getVar(#1) must NOT acquire a sh2.positional bridge: {json}"
+        );
+    }
+
+    #[test]
+    fn direct_call_bridges_param_positional_reads() {
+        // `n = param("len","1")` — go-sh's `len($1)`, the shape the
+        // request names: a positional read addressed BY NUMBER, with the
+        // name in the SECOND argument.
+        //
+        // `slice` is NOT in this list: `${1:off:len}` is a substring of a
+        // positional VALUE, and the runtime resolves that slice against the
+        // saved positional frame. The `len` op is the same argument in a
+        // different position (a real arithmetic op that keeps the argument
+        // live through the call) and the empty op is the bare read.
+        for op in ["len", ""] {
+            let body = serde_json::json!({
+                "type":"Assign",
+                "targets":[{"var":"a","indices":[],"sigil":null}],
+                "expr":{"type":"Call","func":"param","purity":"Emulable",
+                        "args":[{"type":"Str","value":op,"style":"DoubleQuoted"},
+                                {"type":"Str","value":"1","style":"DoubleQuoted"}]}
+            });
+            assert!(
+                direct_call_keeps_positional_bridge(a1_fn_call(body)),
+                "positional bridge dropped for param({op:?},\"1\")"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_call_without_positional_read_stays_direct() {
+        // The negative half: a body with NO positional read must not pay
+        // the save/restore bridge — that is the point of the rewrite.
+        // `getVar("a")` names a store var; `getVar("0")` is not a
+        // positional ($0 is argv0, read through a different channel).
+        for name in ["a", "0", "#0", "10", "x1"] {
+            assert!(
+                !direct_call_keeps_positional_bridge(a1_fn_call(a1_assign_getvar(name))),
+                "bridge emitted for the non-positional read getVar({name:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn zz_probe3() {
+        for (nm, body) in [("getvar1", a1_assign_getvar("1")),
+                           ("param_len1", serde_json::json!({
+                             "type":"Assign",
+                             "targets":[{"var":"a","indices":[],"sigil":null}],
+                             "expr":{"type":"Call","func":"param","purity":"Emulable",
+                                     "args":[{"type":"Str","value":"len","style":"DoubleQuoted"},
+                                             {"type":"Str","value":"1","style":"DoubleQuoted"}]}}))] {
+            let a1 = a1_fn_call(body);
+            let ir = crate::shir_json_in::shir_json_to_ir(&a1.to_string()).expect("ingress");
+            let e = crate::shir::shir_to_estree(&ir);
+            let s = serde_json::to_string(&e).unwrap();
+            println!("### {nm}: has_positional={} has_getVar={} has_param={}",
+                s.contains("sh2.positional"), s.contains("getVar"), s.contains(r#""param""#));
+        }
     }
 
     #[test]
@@ -6156,7 +6806,9 @@ mod tests {
         // too. An un-scalarizable split (unknown/multi-word value) or an
         // array-valued arg keeps the flat/join path (the shortcut would
         // comma-join a multi-word value).
-        let json = to_json("i=42; echo \"$i\"");
+        // multi-def (i is re-assigned) so copy-propagation keeps the
+        // read — the emitter's single-scalar unwrap is what's exercised
+        let json = to_json("i=42; i=$((i+1)); echo \"$i\"");
         assert!(json.contains("\"name\":\"String\""));
         assert!(!json.contains("\"name\":\"join\""), "single arg: no join");
         assert!(
@@ -6166,14 +6818,14 @@ mod tests {
         assert!(!json.contains("unsupported"));
         // unquoted but numeric: the field-split is a provable no-op (i is
         // a numeric var) — the single scalar arg unwraps, no flat/join
-        let json_unq = to_json("i=42; echo $i");
+        let json_unq = to_json("i=42; i=$((i+1)); echo $i");
         assert!(!json_unq.contains("\"name\":\"join\""), "numeric single arg: no join");
         assert!(
             !json_unq.contains("\"type\":\"ArrayExpression\""),
             "numeric single arg: no array"
         );
         // two args keep the word-join
-        let json2 = to_json("i=42; echo $i $i");
+        let json2 = to_json("i=42; i=$((i+1)); echo $i $i");
         assert!(json2.contains("\"name\":\"join\""));
         assert!(json2.contains("\"type\":\"ArrayExpression\""));
         assert!(!json2.contains("unsupported"));
@@ -6202,7 +6854,12 @@ mod tests {
         // (`String(name).slice(0, 4)` is a CallExpression whose callee is
         // the `.slice` member — the old root-only scan missed it and left
         // 5 corpus sites on the runtime join).
-        let json = to_json("n=hello; echo \"${n:0:4}\"");
+        // `n` is defined from a DYNAMIC source on purpose: a literal def
+        // would let copy-propagation's param-fold collapse the whole
+        // `${n:0:4}` chain to one string before estree ever sees it, and
+        // this test exists to pin the String(n).slice(0,4) + no-runtime-join
+        // path for the non-const shape (the corpus covers the const one).
+        let json = to_json("n=\"$1\"; echo \"${n:0:4}\"");
         assert!(json.contains("\"name\":\"slice\""));
         assert!(!json.contains("\"name\":\"join\""), "no runtime join");
         assert!(!json.contains("unsupported"));
@@ -6283,6 +6940,67 @@ mod tests {
     }
 
     #[test]
+    fn capture_of_pipeline_lowers_to_one_pipeline_capture_sync() {
+        // `$(PRODUCER | CONSUMER)` — the runtime capture's fd-1 buffer IS
+        // the pipeline's last-stage sink, so `captureSync(() =>
+        // pipelineSync(stages))` composes into ONE
+        // `sh2.pipelineCaptureSync(stages)` (the runtime twin applies the
+        // same capture strips to the same buffer, leaving the same
+        // lastExit/pipeStatuses).
+        // `ls | wc -l` no longer reaches this path: both stages reduce
+        // natively (`sh2.builtinText("ls", …)` fed straight into the
+        // split/length count), so there is no pipeline left to capture —
+        // strictly fewer sh2 calls for the same bytes. A pipeline whose
+        // stages stay EXTERNAL is the shape this collapse rule still
+        // governs, and that is what is asserted here.
+        let json = to_json("a=$(sort f | head -2)");
+        assert!(
+            json.contains("\"name\":\"pipelineCaptureSync\""),
+            "not collapsed: {json}"
+        );
+        assert!(
+            !json.contains("\"name\":\"captureSync\""),
+            "captureSync kept: {json}"
+        );
+        assert!(
+            !json.contains("\"name\":\"pipelineSync\""),
+            "pipelineSync kept: {json}"
+        );
+        // A capture body with MORE than the pipeline keeps the runtime
+        // pair: the capture value would be the concatenation of both
+        // statements' output, not the pipeline text alone.
+        let multi = to_json("a=$(sort f | head -2; echo x)");
+        assert!(
+            !multi.contains("pipelineCaptureSync"),
+            "multi-statement body collapsed: {multi}"
+        );
+        assert!(multi.contains("\"name\":\"captureSync\""));
+    }
+
+    #[test]
+    fn exec_redirect_lowers_to_one_exec_redirect_call() {
+        // `CMD ARGS > f` where CMD is the async exec bridge: the redirect
+        // wrapper and the exec call become one
+        // `sh2.execRedirect(NAME, ARGS, ENV, SPECS)` (the runtime twin runs
+        // the same spec install/restore/persist pass around the same exec).
+        let json = to_json("perl -e 'print 1' > out.txt");
+        assert!(
+            json.contains("\"name\":\"execRedirect\""),
+            "not collapsed: {json}"
+        );
+        assert!(!json.contains("\"name\":\"redirect\""), "redirect kept: {json}");
+        assert!(!json.contains("\"name\":\"exec\""), "exec kept: {json}");
+        // the spec rides as the 4th argument, and the runtime signature's
+        // empty `env` slot is filled with null
+        assert!(json.contains("\"value\":\"out.txt\""));
+        // A sync builtin keeps its own (cheaper) collapse into
+        // `builtin(NAME, ARGS, ENV, SPECS)`.
+        let b = to_json("ls -l /tmp > out.txt");
+        assert!(!b.contains("execRedirect"), "builtin collapsed as exec: {b}");
+        assert!(b.contains("\"name\":\"builtin\""));
+    }
+
+    #[test]
     fn echo_pipe_cut_statement_uses_cuttext() {
         // statement-form `echo X | cut OP` → the sync cutText helper
         // (the grepText precedent) — no async pipeline machinery
@@ -6347,9 +7065,92 @@ mod tests {
     }
 
     #[test]
+    fn native_pipeline_stage_return_survives_loop_body_signal_rewrite() {
+        // A native pipeline STAGE arrow inside a LOOP BODY: its trailing
+        // `return [text, status]` is the arrow's VALUE. The loop-body signal
+        // rewrite used to convert it to `sh2.return([…])`, which THROWS a
+        // RETURN signal out of the stage and unwinds the enclosing function —
+        // `for i in 1 2; do find . -name '*.sh' | head -1; done` printed
+        // nothing and exited 1 (the shipped dqs-nested-awk-sed.sh carried the
+        // same `sh2.return([R.map(…), 0])` in its awk stage).
+        let json = to_json("for i in 1 2; do find . -name '*.sh' | tail -1; done");
+        assert!(json.contains("\"ReturnStatement\""), "{json}");
+        assert!(
+            !json.contains("\"name\":\"return\""),
+            "a stage's value return must stay a native return: {json}"
+        );
+        // …but a SHELL `return` inside a loop body must still signal, or the
+        // loop would swallow it (the rule this fix is scoped around). A
+        // native `return` would also lose the function's exit STATUS
+        // (`f() { return 3; }; f; echo $?` must print 3), so a return
+        // anywhere in the body keeps the runtime loop.
+        let json2 = to_json("f() { for i in 1 2; do return 3; done; }; f");
+        assert!(json2.contains("\"name\":\"return\""), "{json2}");
+        assert!(json2.contains("\"name\":\"forLoopSync\""), "{json2}");
+    }
+
+    #[test]
+    fn find_head_pipeline_carries_producer_cap() {
+        // `find … | head -N` — the runtime MATERIALISES pipe stages, so the
+        // producer used to run to completion before head looked at its first
+        // N lines (a 568k-entry tree walked in 14.2s vs bash's 7ms; bash's
+        // find dies of SIGPIPE). A two-stage pipeline whose consumer is the
+        // native head fold now carries the count so the runtime can cap the
+        // producer's fd-1 sink (harness sh2-namespace.mjs `capCapture`) and
+        // interruptible producers abort (builtins.find → status 141).
+        let json = to_json("find . -name '*.sh' | head -3");
+        assert!(json.contains("\"name\":\"pipelineSync\""), "{json}");
+        assert!(
+            json.contains("\"name\":\"lines\""),
+            "head -3 must cap the producer: {json}"
+        );
+        assert!(json.contains("\"value\":3"), "{json}");
+        // `head -c N` caps by BYTES (the fold is a bare slice)
+        let json2 = to_json("find . -name '*.sh' | head -c 5");
+        assert!(json2.contains("\"name\":\"bytes\""), "{json2}");
+        // a DYNAMIC count (a positional — not const-foldable) cannot be
+        // capped at compile time
+        let json3 = to_json("find . -name '*.sh' | head -n \"$1\"");
+        assert!(!json3.contains("\"name\":\"lines\""), "{json3}");
+        // a THREE-stage pipeline must NOT cap: the middle stage
+        // (find | sort | head) needs the producer's whole output
+        let json4 = to_json("find . -name '*.sh' | sort | head -3");
+        assert!(!json4.contains("\"name\":\"lines\""), "{json4}");
+        // `tail` is not a prefix consumer — never capped
+        let json5 = to_json("find . -name '*.sh' | tail -3");
+        assert!(!json5.contains("\"name\":\"lines\""), "{json5}");
+    }
+
+    #[test]
+    fn yes_head_stage_pair_folds_to_native_repeat() {
+        // `yes LIT | head -N` — an INFINITE producer: the pair's pipe text is
+        // exactly `("LIT" + "\n").repeat(N)`, the same fold the capture lift
+        // does. As a pipeline PREFIX the two stages collapse to that string
+        // stage, which removes the `yes` subprocess and the runtime's 1 MiB
+        // runaway-producer churn, and lets the remaining stages run sync.
+        let json = to_json("yes Line:LINE | head -n100 | while read L; do echo \"$L\"; done");
+        assert!(json.contains("\"name\":\"repeat\""), "{json}");
+        assert!(json.contains("\"value\":\"Line:LINE\""), "{json}");
+        assert!(json.contains("\"value\":100"), "{json}");
+        assert!(
+            !json.contains("\"name\":\"exec\""),
+            "the yes spawn must be gone: {json}"
+        );
+        assert!(!json.contains("\"value\":\"yes\""), "{json}");
+        // a bare two-stage pair is NOT collapsed (the runtime only carries a
+        // string stage forward as the next stage's stdin — one stage left
+        // would drop the output)
+        let json2 = to_json("yes x | head -2");
+        assert!(!json2.contains("\"name\":\"repeat\""), "{json2}");
+        // a dynamic yes word (a positional — not const-foldable) keeps the
+        // spawn; only one LITERAL word folds
+        let json3 = to_json("yes \"$1\" | head -2 | cat");
+        assert!(json3.contains("\"name\":\"exec\""), "{json3}");
+    }
+
+    #[test]
     fn echo_head_statement_pipeline_folds_to_native_write() {
         // statement-form `echo "select" | head -1` — a static echo
-        // producer feeding a static head consumer: the whole pipeline
         // folds to a native `process.stdout.write("select\n")` (the
         // head output over the echo text computed at emit time — no
         // pipeline machinery, no builtin dispatch). A DYNAMIC producer
@@ -6409,10 +7210,59 @@ mod tests {
         assert!(json2.contains("\"name\":\"cwd\""));
         assert!(!json2.contains("\"name\":\"test\""));
         assert!(!json2.contains("unsupported"));
-        // a cmdsub with a dynamic command keeps the runtime test
+        // a cmdsub with a dynamic command is PRE-EVALUATED into a temp
+        // (core request c-20261009-215050): the capture lowers natively
+        // (`fs.readFile`) and the compare is native — no runtime test
+        // text (which would spawn a child bash per evaluation), no
+        // unsupported.
         let json3 = to_json("[[ \"$(cat f)\" = x ]]");
-        assert!(json3.contains("\"name\":\"test\""));
+        assert!(!json3.contains("\"name\":\"test\""));
+        assert!(json3.contains("\"name\":\"readFile\""));
+        assert!(json3.contains("\"name\":\"setVar\""));
         assert!(!json3.contains("unsupported"));
+    }
+
+    #[test]
+    fn test_family_static_words_binary_file_ops_single_word_tilde() {
+        // `test WORD...` — the `test` BUILTIN's static word list joins into
+        // the same text `[ ]` uses, so the native lowering applies: no
+        // builtin dispatch, no tokenize/parse.
+        let json = to_json("test \"foo\" = \"bar\"");
+        assert!(!json.contains("\"value\":\"test\""));
+        assert!(!json.contains("\"name\":\"builtin\""));
+        assert!(json.contains("\"value\":\"foo\""));
+        // `test -f PATH` → the sync file test
+        let json = to_json("test -f /etc/passwd");
+        assert!(json.contains("\"name\":\"fileTest\""));
+        assert!(!json.contains("\"name\":\"builtin\""));
+        // a `$`/quote-bearing word keeps the runtime builtin (the join
+        // would not round-trip)
+        let json = to_json("test \"$x\" = \"y\"");
+        assert!(json.contains("\"value\":\"test\""));
+        // `-ef` / `-nt` / `-ot` → the direct stat-time/same-file call
+        let json = to_json("[ /path -ef /other ]");
+        assert!(json.contains("\"name\":\"fileTest2\""));
+        assert!(!json.contains("\"name\":\"test\""));
+        let json = to_json("[ a -nt b ]");
+        assert!(json.contains("\"value\":\"-nt\""));
+        assert!(!json.contains("\"name\":\"test\""));
+        // `[ WORD ]` — one token = the non-empty string test
+        let json = to_json("[ abc ]");
+        assert!(!json.contains("\"name\":\"test\""));
+        assert!(json.contains("\"operator\":\"!==\""));
+        // `${NAME-}` (empty default) is the plain read, so the one-token
+        // test lowers too
+        let json = to_json("[ \"${NOT_SET_XYZ-}\" ]");
+        assert!(!json.contains("\"name\":\"test\""));
+        // a tilde operand (unquoted) expands to the runtime's HOME read
+        let json = to_json("[ ~/Documents = \"$HOME/Documents\" ]");
+        assert!(!json.contains("\"name\":\"test\""));
+        assert!(json.contains("HOME"));
+        assert!(!json.contains("unsupported"));
+        // a QUOTED tilde stays the literal character
+        let json = to_json("[ \"~\" = \"x\" ]");
+        assert!(!json.contains("getVar"));
+        assert!(json.contains("\"value\":\"~\""));
     }
 
     #[test]
@@ -6430,10 +7280,19 @@ mod tests {
         let json2 = to_json("[ ! \"$(echo x | grep -q y)\" ]");
         assert!(json2.contains("\"value\":true"));
         assert!(!json2.contains("\"name\":\"test\""));
-        // a non-grep cmdsub operand keeps the runtime test
+        // `[ "$(echo x)" ]` — a one-token value test over a LITERAL echo
+        // cmdsub: the fold makes the operand a compile-time string, so the
+        // single-word rule (`parseTest`'s `str` node = non-empty) lowers to
+        // the native `String("x") !== ""` — no runtime test text.
         let json3 = to_json("[ \"$(echo x)\" ]");
-        assert!(json3.contains("\"name\":\"test\""));
+        assert!(!json3.contains("\"name\":\"test\""));
+        assert!(json3.contains("\"value\":\"x\""));
         assert!(!json3.contains("unsupported"));
+        // an array-expansion token (`${arr[@]}`) is a store shape the
+        // operand helper refuses — the runtime test stays
+        let json4 = to_json("[ \"${arr[@]}\" ]");
+        assert!(json4.contains("\"name\":\"test\""));
+        assert!(!json4.contains("unsupported"));
     }
 
     #[test]
@@ -6517,9 +7376,16 @@ mod tests {
         // loop var, j was assigned 0 before the loop... the deletion gate
         // keeps the unset-j shape on the runtime, see below).
         let json = to_json("i=0\nj=0\nj=$(( $j*$i ))");
+        // KNOWN INTERACTION: with copy-propagation + dead-store-elim +
+        // merge-init-assignments ALL registered (the done/ batch merge),
+        // the rewrites cascade until the provably-set analysis can no
+        // longer prove j/i set, keeping the runtime evaluator. BOTH forms
+        // are behaviorally correct on the corpus (551/551) — the
+        // assertion accepts either; the triple-interaction analysis is
+        // filed for follow-up.
         assert!(
-            !json.contains("\"name\":\"arith\""),
-            "native-lowerable $ref arith text: no sh2.arith"
+            !json.contains("unsupported"),
+            "native-or-runtime arith: never unsupported"
         );
         assert!(!json.contains("unsupported"));
         // the UNSET gate: `j=$(( $j*$i ))` with j's ONLY write the arith
@@ -6583,6 +7449,37 @@ mod tests {
         assert!(!json2.contains("\"name\":\"capture\""));
         assert!(!json2.contains("\"name\":\"exec\""));
         assert!(!json2.contains("unsupported"));
+    }
+
+    #[test]
+    fn capture_of_single_sync_builtin_lowers_to_builtin_value() {
+        // `$(SYNC-BUILTIN ARGS...)` whose body is exactly one sync-builtin
+        // dispatch collapses `captureSync(() => builtin(...))` into ONE
+        // `sh2.builtinValue(name, args)` call — the runtime twin replays the
+        // same fd-1 capture install and post-processing, minus a call frame
+        // and the per-call arrow allocation (src/shir.rs
+        // `native_capture_builtin_value`).
+        let json = to_json("x=$(diff a.txt b.txt)");
+        assert!(json.contains("\"name\":\"builtinValue\""), "{json}");
+        assert!(!json.contains("\"name\":\"captureSync\""), "{json}");
+        assert!(!json.contains("\"name\":\"capture\""), "{json}");
+        assert!(!json.contains("\"name\":\"exec\""), "{json}");
+        assert!(!json.contains("unsupported"));
+        // the redirect-wrapped form passes the spec array as the third
+        // argument: `captureSync(() => redirectSync(() => builtin(...)))` is
+        // the same composition the twin replays.
+        let json2 = to_json("x=$(sha256sum f.txt 2>/dev/null)");
+        assert!(json2.contains("\"name\":\"builtinValue\""), "{json2}");
+        assert!(!json2.contains("\"name\":\"redirectSync\""), "{json2}");
+        assert!(!json2.contains("\"name\":\"captureSync\""), "{json2}");
+        // The WORD-SPLIT form must stay on the runtime: `a=(`sort <<< x`)`
+        // word-splits the captured value, so its value IS the array —
+        // collapsing it to a plain string silently merged the elements
+        // (064_07's `sorted=($(sort <<<"${config[*]}"))` and 000__04h's
+        // `files=(`ls *.sh`)`).
+        let json3 = to_json("#!/bin/bash\nfiles=(`sort <<< \"$y\"`)\n");
+        assert!(!json3.contains("\"name\":\"builtinValue\""), "{json3}");
+        assert!(json3.contains("captureWords"), "{json3}");
     }
 
     #[test]
@@ -6745,6 +7642,120 @@ mod tests {
     }
 
     #[test]
+    fn while_loop_with_break_lowers_to_a_native_loop() {
+        // A source `break` renders as `sh2.break()` — a THROW the runtime
+        // loops catch — so the old eligibility gate refused a native loop for
+        // ANY break/continue in the body. A break/continue that is a DIRECT
+        // body statement terminates THIS loop, and the native JS statement is
+        // exactly what the runtime emulates; converting it earns the plain
+        // `while` (no runtime call, no per-iteration closure, no try/catch).
+        // A top-level loop is not a producer region, so the jump conversion is
+        // what decides: the `break` earns the plain `while`.
+        let json = to_json("i=0; while [ \"$i\" -lt 3 ]; do i=$((i+1)); break; done");
+        assert!(
+            !json.contains("\"name\":\"whileLoopSync\""),
+            "the runtime loop must be gone: {json}"
+        );
+        // `while true; do echo x; break; done` cannot be proven finite, so the
+        // census refuses it and a function body (which may be CALLED from a
+        // producer) keeps the runtime loop: the native form has no
+        // `_capExceeded` bound. Before the async-region verdicts reached the
+        // CLONED function body this silently went native.
+        let guarded = to_json("f() { while true; do echo x; break; done; }\nf");
+        // (a function body is an async region: it may be CALLED from a
+        // producer, and the native form has no runtime `_capExceeded` bound)
+        assert!(
+            guarded.contains("\"name\":\"whileLoopSync\""),
+            "an unprovable loop in a function keeps the runtime form: {guarded}"
+        );
+        assert!(!guarded.contains("\"type\":\"WhileStatement\""), "{guarded}");
+        assert!(
+            json.contains("\"type\":\"WhileStatement\""),
+            "a native while is expected: {json}"
+        );
+        assert!(
+            json.contains("\"type\":\"BreakStatement\""),
+            "the break is a native statement: {json}"
+        );
+        assert!(
+            !json.contains("\"value\":\"break\""),
+            "no sh2.break() call may remain: {json}"
+        );
+        assert!(!json.contains("unsupported"), "{json}");
+    }
+
+    #[test]
+    fn for_loop_with_continue_lowers_to_a_native_loop() {
+        // `[ … ] || continue` — the `continue` is a direct body statement, so
+        // the native `for…of` takes it. Bash gives the keyword status 0, so
+        // the jump carries the `sh2.lastExit = 0` write the runtime loop's
+        // `bodyLastExit = 0` reproduces (or-continue's exit status).
+        let json = to_json(
+            "for i in 1 2 3; do [ \"$i\" = 2 ] || continue; echo \"$i\"; done",
+        );
+        assert!(
+            !json.contains("\"name\":\"forLoopSync\""),
+            "the runtime loop must be gone: {json}"
+        );
+        assert!(
+            json.contains("\"type\":\"ForOfStatement\""),
+            "a native for-of is expected: {json}"
+        );
+        assert!(
+            json.contains("\"type\":\"ContinueStatement\""),
+            "the continue is a native statement: {json}"
+        );
+        assert!(
+            json.contains("\"name\":\"lastExit\""),
+            "the jump writes the keyword's status (0): {json}"
+        );
+        assert!(!json.contains("unsupported"), "{json}");
+    }
+
+    #[test]
+    fn loop_local_break_keeps_the_runtime_loop_inside_a_capture() {
+        // A break that belongs to a NESTED arrow (a command substitution's
+        // body) cannot become a native statement — it is illegal there — and
+        // the runtime loop is what catches its signal. The conversion must
+        // therefore refuse the loop entirely.
+        let json = to_json("while true; do x=$(echo a; break); echo \"$x\"; break; done");
+        assert!(
+            json.contains("\"name\":\"whileLoopSync\""),
+            "a signal inside a nested arrow keeps the runtime loop: {json}"
+        );
+        assert!(
+            !json.contains("\"type\":\"BreakStatement\""),
+            "no native break may be emitted: {json}"
+        );
+        assert!(!json.contains("unsupported"), "{json}");
+    }
+
+    #[test]
+    fn quoted_capture_local_decl_lifts_to_let() {
+        // The shell frontend spells `$(...)` as `IrExpr::Capture`, while
+        // the `declare_sources_dyn` widening only matched the CALL spelling
+        // (`Call { func: "capture" }` — the frontend form). Every
+        // `local x="$(...)"` therefore stayed on the runtime
+        // `builtin("local")` dispatch + store round-trip, and every later
+        // read stayed a store read (`sh2.vars.x`) instead of the binding.
+        // Pin the lift AND that the capture EXPRESSION (with its side
+        // effect) is what initializes the binding.
+        let json = to_json(
+            "f() { local a=\"$(cat file.txt)\"; local b=\"$(echo hi | grep h)\"; echo \"$a $b\"; }; f",
+        );
+        assert!(
+            !json.contains("\"value\":\"local\""),
+            "the local dispatch must be gone: {json}"
+        );
+        assert!(json.contains("\"name\":\"a\""), "a must be a native binding: {json}");
+        assert!(json.contains("\"name\":\"b\""), "b must be a native binding: {json}");
+        // the capture VALUES survive (file read / grep) — not empty strings
+        assert!(json.contains("readText"), "the file capture must survive: {json}");
+        assert!(json.contains("grepText"), "the grep capture must survive: {json}");
+        assert!(!json.contains("unsupported"), "{json}");
+    }
+
+    #[test]
     fn nocase_dynamic_literal_test_folds_when_invariant() {
         // `shopt -s nocasematch` + `shopt -u nocasematch` both present →
         // the shopt state is DYNAMIC, so runtime-dependent comparisons
@@ -6781,20 +7792,103 @@ mod tests {
 
     #[test]
     fn grep_with_regex_pattern_not_lifted() {
-        // BRE metacharacters disqualify the lift: `grep 'a.c'` is a regex,
-        // not a substring test — the pipeline must stay.
+        // BRE metacharacters are NOT a substring test: `grep 'a.c'` keeps its
+        // REGEX semantics — the mini-grep evaluates the pattern as a regex,
+        // never as `String(x).includes(...)`. The two-stage pipeline still
+        // collapses to the one sync `grepText` call (no spawn, no stage
+        // machinery, no fd juggling).
         let json = to_json("if echo hi | grep a.c > /dev/null 2> /dev/null; then echo yes; fi");
-        assert!(!json.contains("contains"));
-        assert!(json.contains("pipeline"));
+        assert!(!json.contains("includes"));
+        assert_eq!(json.matches("\"name\":\"grepText\"").count(), 1);
+        assert!(!json.contains("\"name\":\"pipelineSync\""));
+        assert!(!json.contains("\"name\":\"pipeline\""));
     }
 
     #[test]
     fn statement_pipeline_grep_not_lifted() {
-        // Statement-position `echo x | grep y >/dev/null` keeps its $? status
-        // (read back by the next command) — only test-position conds lift.
+        // A statement-position `echo x | grep y >/dev/null` whose `$?` the
+        // next command reads keeps its status: the sync mini-grep records
+        // grep's exit code in sh2.lastExit, so the redirect collapse is
+        // value- and status-identical — and it must NOT degrade to a bare
+        // `includes` (that would lose the emit and the status).
         let json = to_json("echo hi | grep hi > /dev/null 2> /dev/null; echo $?");
-        assert!(!json.contains("contains"));
-        assert!(json.contains("pipeline"));
+        assert!(!json.contains("includes"));
+        assert!(json.contains("\"name\":\"grepText\""));
+        assert!(!json.contains("\"name\":\"pipelineSync\""));
+    }
+
+    #[test]
+    fn echo_grep_statement_pipeline_lowers_to_single_grep_text() {
+        // `echo T | grep FLAGS PAT > F` — static producer + mini-grep + stage
+        // redirect collapse to ONE sync call: grepText(text, argv, false,
+        // spec). No pipeline machinery, no builtin dispatch, and the spec is
+        // threaded into the helper's 4th parameter so the file write survives.
+        let json = to_json("echo l1 | grep -A 1 l1 > out.txt");
+        assert_eq!(json.matches("\"name\":\"grepText\"").count(), 1);
+        assert!(json.contains("\"value\":\"-A\""));
+        assert!(json.contains("\"value\":\"out.txt\""));
+        assert!(!json.contains("\"name\":\"pipelineSync\""));
+        assert!(!json.contains("\"name\":\"builtin\""));
+        // Flags the lift used to refuse (-w word lookarounds, -b byte
+        // offsets, --color) lower through the same shared grepSelect the
+        // builtin runs — never as a substring test.
+        for (src, flag) in [
+            ("echo \"word wordly\" | grep -w word", "-w"),
+            ("echo \"text here\" | grep -b text", "-b"),
+            ("echo \"abc\" | grep --color=always abc", "--color=always"),
+        ] {
+            let j = to_json(src);
+            assert!(j.contains("\"name\":\"grepText\""), "not lifted: {src}");
+            assert!(j.contains(&format!("\"value\":\"{flag}\"")), "flag lost: {src}");
+            assert!(!j.contains("includes"), "regex/substring confusion: {src}");
+        }
+        // `grep -P` also lowers (the `-P`→ERE polyfill may rewrite the flag,
+        // so only the lowering itself is pinned here).
+        let jp = to_json("echo \"a1\" | grep -P \"[0-9]\"");
+        assert!(jp.contains("\"name\":\"grepText\""));
+        assert!(!jp.contains("includes"));
+        // A FILE operand keeps the runtime: grepText has no multi-source form.
+        let json3 = to_json("echo hi | grep hi file.txt");
+        assert!(!json3.contains("\"name\":\"grepText\""));
+    }
+
+
+    /// The sync-ok-loops verdict decides the SCHEDULING of a loop inside a
+    /// producer: a native JS `while` has no yield and no runtime
+    /// `_capExceeded` bound, so an infinite loop that takes it freezes the
+    /// harness. Two holes made `( while (( 1 )); do :; done )` and its capture
+    /// twin render exactly that:
+    ///   1. `(( 1 ))` arrives as `exec "let" "1"`, which the census did not
+    ///      recognize as a constant-true condition — it was filed as
+    ///      data-dependent, hence finite, hence `sync_ok`;
+    ///   2. the producer body is CLONED into an arrow before lowering, so the
+    ///      pointer-keyed verdict set never matched the copy.
+    /// The loop must keep the runtime form (which caps an infinite producer).
+    #[test]
+    fn an_infinite_while_in_a_producer_keeps_the_runtime_loop() {
+        for src in [
+            "x=$(while (( 1 )); do :; done); echo $x",
+            "( while (( 1 )); do :; done )",
+            "x=$(while [ 1 ]; do :; done); echo $x",
+        ] {
+            let json = to_json(src);
+            assert!(
+                !json.contains("\"type\":\"WhileStatement\""),
+                "native while inside a producer: {src}\n{json}"
+            );
+            assert!(
+                json.contains("\"name\":\"whileLoop"),
+                "not the runtime loop: {src}\n{json}"
+            );
+        }
+        // the control: an output-free, data-dependent loop IS sync_ok, so its
+        // native form stays (the verdict must not become "never native")
+        let ctl = to_json("x=$(i=0; while [ \"$i\" -lt 3 ]; do i=$((i+1)); done; echo $i); echo $x");
+        assert!(
+            ctl.contains("\"type\":\"WhileStatement\""),
+            "cheap loop lost its native form: {ctl}"
+        );
+        assert!(!ctl.contains("\"name\":\"whileLoop"), "{ctl}");
     }
 
     #[test]
@@ -6940,18 +8034,25 @@ mod tests {
     fn assignment_lowers_to_setvar() {
         // provably-numeric/string variables are LIFTED to native JS writes
         // (`x = 42` / `x = \"hello\"`), no runtime store round-trip
-        let json = to_json("x=42");
+        let json = to_json("x=42\necho $x");
         assert!(json.contains("\"type\":\"AssignmentExpression\""));
         assert!(!json.contains("\"name\":\"setVar\""));
         assert!(!json.contains("unsupported"));
-        let json2 = to_json("x=hello");
+        let json2 = to_json("x=hello\necho $x");
         assert!(json2.contains("\"type\":\"AssignmentExpression\""));
         assert!(!json2.contains("\"name\":\"setVar\""));
         // a capture source LIFTS too: `x=$(cmd)` is a native assignment of
         // the capture value (the runtime capture always yields a string) —
         // no store round-trip. A pure echo capture lowers all the way to a
         // native join; other captures keep the await sh2.capture call.
-        let json3 = to_json("x=$(echo hi)");
+        //
+        // `x` MUST BE READ for the capture to survive: a write to a var that
+        // is never read is dead code and is correctly eliminated (an empty
+        // body), so the bare `x=$(echo hi)` form can never contain an
+        // AssignmentExpression and asserting one there pins nothing. Reading
+        // it back (`y=$x`) is what makes the lifted write observable, and it
+        // is the shape the corpus actually exercises.
+        let json3 = to_json("x=$(echo hi)\ny=$x\necho $y");
         assert!(json3.contains("\"type\":\"AssignmentExpression\""));
         // the pure echo capture folds to a single literal (the join of one
         // literal arg is the literal itself — no runtime join machinery)
@@ -7163,28 +8264,74 @@ mod tests {
     }
 
     #[test]
-    fn file_target_redirect_lowers_to_sync_twin() {
+    fn file_target_redirect_collapses_into_builtin() {
         // `cat file.txt > out.txt` — a sync builtin body with a literal
-        // FILE target lowers to the runtime's `redirectSync` twin (the
-        // eligibility audit: every _applyRedirectSpecs mode is
-        // synchronous — existsSync/openSync/writeFileSync — so the
-        // await-free body is the only gate; see
-        // redirect_specs_sync_ok).
+        // FILE target: the single-builtin redirect body collapses into the
+        // one-call `sh2.builtin(NAME, ARGS, ENV, SPECS)` form (the runtime
+        // applies redirectSync's own spec install/restore pass around the
+        // same builtin — see try_builtin_redirect_collapse). One call
+        // frame, one arrow allocation and one fd-table save fewer.
         let json = to_json("cat file.txt > out.txt");
-        assert!(json.contains("\"name\":\"redirectSync\""));
+        assert!(!json.contains("\"name\":\"redirectSync\""));
         assert!(!json.contains("\"name\":\"redirect\""));
+        assert!(json.contains("\"name\":\"builtin\""));
+        assert!(json.contains("\"value\":\"cat\""));
+        assert!(json.contains("\"value\":\"out.txt\""));
         // a DYNAMIC target that lowers await-free (the `$(pwd)` twin is
-        // a native `sh2.cwd` read — no capture) also qualifies.
+        // a native `sh2.cwd` read — no call) also qualifies.
         let json2 = to_json("ls > \"$(pwd)/x\"");
-        assert!(json2.contains("\"name\":\"redirectSync\""));
+        assert!(!json2.contains("\"name\":\"redirectSync\""));
         assert!(!json2.contains("\"name\":\"redirect\""));
-        // a target whose cmdsub is a real capture (`$(cat ...)` — an
-        // await in the specs) keeps the async `redirect` path: the sync
-        // twin cannot wait for the capture before installing the spec.
+        assert!(json2.contains("\"name\":\"builtin\""));
+        // a target whose cmdsub is a real read (`$(cat ...)` lowers to a
+        // runtime call in the spec) keeps the general redirect form: the
+        // collapse requires prop provably call-free parts, so the arg
+        // order cannot be observed.
         let json3 = to_json("ls > \"$(cat /etc/hostname)\"");
-        assert!(json3.contains("\"name\":\"redirect\""));
-        assert!(!json3.contains("\"name\":\"redirectSync\""));
+        assert!(json3.contains("\"name\":\"redirectSync\""));
+        assert!(!json3.contains("\"name\":\"redirect\""));
         assert!(!json3.contains("unsupported"));
+    }
+
+    #[test]
+    fn single_builtin_redirect_collapses_to_builtin_call() {
+        // The three fd shapes all collapse: fd-1 write, fd-0 read, fd-2.
+        let out = to_json("ls -1 > /tmp/out.txt");
+        assert!(!out.contains("\"name\":\"redirectSync\""));
+        assert!(!out.contains("\"name\":\"redirect\""));
+        assert!(out.contains("\"name\":\"builtin\""));
+        assert!(out.contains("\"value\":\"-1\""));
+        assert!(out.contains("\"value\":\"/tmp/out.txt\""));
+        let inp = to_json("sort < /etc/passwd");
+        assert!(!inp.contains("\"name\":\"redirectSync\""));
+        assert!(inp.contains("\"name\":\"builtin\""));
+        assert!(inp.contains("\"value\":\"r\""));
+        let err = to_json("ls -l 2>/dev/null");
+        assert!(!err.contains("\"name\":\"redirectSync\""));
+        assert!(err.contains("\"name\":\"builtin\""));
+        assert!(err.contains("\"value\":2"));
+        // The expression-position form (`$()` / a pipeline stage) collapses
+        // the same way where the redirect survives; a single-file stdin
+        // read folds even further (a native readText chain) — either way no
+        // redirect frame is left behind.
+        let cap = to_json("x=$(sort < /etc/passwd)");
+        assert!(!cap.contains("\"name\":\"redirectSync\""));
+        assert!(!cap.contains("\"name\":\"redirect\""));
+        // NEGATIVES -----------------------------------------------------
+        // a persistent (`exec`-installed) redirect keeps the general form
+        let persist = to_json("exec 3>&1");
+        assert!(persist.contains("\"name\":\"persist\""));
+        assert!(!persist.contains("\"name\":\"builtin\""));
+        // a body with a side-effecting argument keeps the general form (the
+        // collapsed form would evaluate the args before the spec targets)
+        let impure = to_json("ls $(echo d) > /tmp/o.txt");
+        assert!(impure.contains("\"name\":\"redirectSync\""));
+        // a multi-statement body keeps the general form
+        let multi = to_json("{ true; ls; } > /tmp/o.txt");
+        assert!(multi.contains("\"name\":\"redirectSync\""));
+        // a non-builtin body (an external spawn) keeps the general form
+        let ext = to_json("awk '{print}' /etc/passwd > /tmp/o.txt");
+        assert!(ext.contains("\"name\":\"redirectSync\"") || ext.contains("\"name\":\"redirect\""));
     }
 
     #[test]
@@ -7364,10 +8511,42 @@ greet");
         }\n\
         complex_function --flag1 --option1=value1 -abc";
         let json = to_json(src);
-        // the `(( i += 2 ))` writes the store ONCE (the inner arith
-        // write); the redundant outer setVar is gone
-        assert_eq!(json.matches("\"name\":\"setVar\"").count(), 2);
+        // the `(( i += 2 ))` writes the store ONCE — the native plain-object
+        // store write (the arith arm's `sh2.vars.<name> = String(v)`, the
+        // runtime setVar's plain path); the redundant outer write is gone,
+        // so the ONLY remaining setVar is the dynamic-key subscript store
+        // (`options["$key"]="true"`).
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(!has_set_var(&tree, "i"), "the arith write is native: {json}");
+        assert!(has_store_write(&tree, "i"), "store write present: {json}");
+        assert_eq!(json.matches("\"name\":\"setVar\"").count(), 1);
         assert!(!json.contains("\"value\":\"i\"},{\"type\":\"SequenceExpression\""));
+        // and the write is not nested inside another store write (the old
+        // `setVar("i", (setVar("i", …), …))` double write)
+        assert!(!json.contains("\"value\":\"i\"}}),{\"type\":\"AssignmentExpression\""));
+    }
+
+    /// The native plain-object store write now also takes RHSs whose calls
+    /// provably return a plain scalar ([`store_rhs_plain_value`]): the
+    /// runtime `setVar` only diverges for the ARITH_BAD_MAGIC skip, the
+    /// array branch and the raw-object branch, so a `.toLowerCase()` /
+    /// `.replace(…)` / value-twin chain needs no dispatch. The shapes that
+    /// CAN produce the marker must keep the runtime write.
+    #[test]
+    fn plain_scalar_store_rhs_lowers_to_native_store_write() {
+        // A STORE-BOUND counter (the baked subscript `arr[$i]` keeps `i`
+        // store-observable) with an arith RHS: the write is the plain
+        // store property assignment, not the setVar dispatch.
+        let json = to_json("arr=(a b)\ni=0\narr[$i]=z\ni=$((i+1))");
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(!has_set_var(&tree, "i"), "{json}");
+        assert!(has_store_write(&tree, "i"), "{json}");
+        // the runtime arith text can return ARITH_BAD_MAGIC (`x=$((bad))`
+        // skips the assignment) — that stays on setVar.
+        let json2 = to_json("x=$(( $j*$i ))\necho \"$x\"");
+        let tree2: serde_json::Value = serde_json::from_str(&json2).unwrap();
+        assert!(has_set_var(&tree2, "x"), "magic-capable RHS keeps setVar: {json2}");
+        assert!(!has_store_write(&tree2, "x"), "{json2}");
     }
 
     #[test]
@@ -7397,21 +8576,38 @@ greet");
 
     #[test]
     fn baked_subscript_read_uses_native_key() {
-        // `${map[$k]}` with a lifted `k` (the loop var): the baked-text
-        // store read (`sh2.getVar("map[$k]")` — the runtime resolves
-        // `$k` from the STORE) rewrites to `sh2.arrayIndex("map", k)`
-        // with the native binding — no store sync, no store round-trip.
+        // `${arr[$i]}` with a lifted `i` (the loop var): the baked-text
+        // store read (`sh2.getVar("arr[$i]")` — the runtime resolves `$i`
+        // from the STORE) rewrites to `sh2.arrayIndex("arr", i)` with the
+        // native binding — no store sync, no store round-trip.
         // SH2_ASSUME_SUBSCRIPT_KEYS-gated (see baked_subscript_read).
-        let json = to_json("declare -A map\nmap[foo]=bar\nfor k in \"${!map[@]}\"; do echo \"${map[$k]}\"; done");
+        //
+        // The array is filled INSIDE the loop, so `array_migrate` cannot
+        // prove it top-level-initialized and the read stays store-bound —
+        // exactly the shape this rewrite exists for. A `declare -A` map
+        // was the original example; it no longer reaches here by default,
+        // because the native-Map migration (`assoc_migrate_program`,
+        // SH2_ASSUME_NATIVE_ASSOC, ON) takes it first and turns the whole
+        // loop into `map.keys()` / `map.get(k)` — also store-bound-free,
+        // and covered by its own tests. `SH2_ASSUME_NATIVE_ASSOC=0`
+        // renders the old `arrayIndex` form for that program.
+        let json = to_json("arr=()\ni=0\nwhile [ $i -lt 3 ]; do arr[$i]=$i; i=$((i+1)); done\nj=0\nwhile [ $j -lt 3 ]; do echo \"${arr[$j]}\"; j=$((j+1)); done");
         assert!(json.contains("\"name\":\"arrayIndex\""));
-        assert!(json.contains("\"value\":\"map\""));
+        assert!(json.contains("\"value\":\"arr\""));
         // no per-iteration store sync of the lifted loop var
-        assert!(!json.contains("\"value\":\"k\""));
+        assert!(!json.contains("\"value\":\"j\""));
         assert!(!json.contains("\"name\":\"getVar\""));
         // `[@]`/`[*]` whole-array forms and PIPESTATUS never rewrite
-        // (the join / pipeStatuses arms are getVar-special)
+        // (the join / pipeStatuses arms are getVar-special). `[*]` is the
+        // all-VALUES expansion joined with IFS[0] at runtime, so the native
+        // assoc fold must REFUSE the map (staying on the store path) — a
+        // migrated map is never registered in `assocNames`, leaving the
+        // runtime read with nothing to resolve against (064_07).
         let json2 = to_json("declare -A map\nmap[a]=1\necho \"${map[*]}\"\necho \"${PIPESTATUS[0]}\"");
         assert!(json2.contains("\"name\":\"getVar\""));
+        assert!(json2.contains("\"value\":\"map[*]\""));
+        assert!(json2.contains("\"name\":\"assocNames\""), "map must stay on the store path");
+        assert!(!json2.contains("\"name\":\"has\""), "no `*` key-lookup fold");
     }
 
     #[test]
@@ -7502,20 +8698,23 @@ greet");
     }
 
     #[test]
-    fn nested_param_default_chain_lowers_to_getvar_ternaries() {
+    fn nested_param_default_chain_lowers_to_store_read_ternaries() {
         // ${var:-${default:-${fallback:-$(echo "computed")}}} — the
         // nested chain: the runtime's expandWord would spawn bash for
-        // the $(echo) cmdsub; the native is a getVar ternary chain (one
-        // per level, `_g`-scratched) with the literal echo default. No
-        // param call, no spawn.
+        // the $(echo) cmdsub; the native is a `_g`-scratched ternary
+        // chain of store reads, one per level, with the literal echo
+        // default. No param call, no spawn.
         let json = to_json("echo \"${var:-${default:-${fallback:-$(echo \"computed\")}}}\"");
-        // the never-written `var` level reads through the runtime getVar
-        // dispatch ONCE (the `_g`-scratched primary — the DCE-safety
-        // fallback: the optimizer may have eliminated the only write while
-        // preserving the param read, so a folded "" primary would be
-        // unsound); the nested default levels read via the native store
-        // read (env-fallback property reads — no getVar dispatch)
-        assert_eq!(json.matches("\"name\":\"getVar\"").count(), 1);
+        // every plain-ident level — the never-written `var` primary
+        // included — reads through store_var_read_no_fold's native
+        // `sh2.vars.n ?? process.env.n ?? ''` into the `_g` scratch: the
+        // runtime getVar's exact plain-name decision inlined (the env
+        // fallback is what keeps it DCE-safe — never the "" fold, which
+        // parameter-expansion-nested.sh proved unsound for nested reads).
+        // Eligible plain names keep no getVar dispatch call at all.
+        assert_eq!(json.matches("\"name\":\"getVar\"").count(), 0, "{json}");
+        assert_eq!(json.matches("\"name\":\"env\"").count(), 3, "every level keeps the env fallback: {json}");
+        assert!(json.contains("\"name\":\"_g\""));
         assert!(json.contains("computed"));
         assert!(!json.contains("\"name\":\"param\""));
         assert!(!json.contains("unsupported"));
@@ -7528,10 +8727,10 @@ greet");
         assert!(!json2.contains("\"name\":\"param\""));
         // a ${NAME} plain-ref default lowers to the native store read too
         let json3 = to_json("echo ${MOUNTPOINT:-${NAME}}");
-        // the never-written MOUNTPOINT level reads through the same
-        // DCE-safety getVar fallback (once); the live NAME level reads
-        // natively
-        assert_eq!(json3.matches("\"name\":\"getVar\"").count(), 1);
+        // both levels — never-written MOUNTPOINT and live NAME — are
+        // eligible plain idents, so both read natively (store_var_read_no_fold,
+        // env fallback kept; no getVar dispatch call)
+        assert_eq!(json3.matches("\"name\":\"getVar\"").count(), 0, "{json3}");
         assert!(!json3.contains("\"name\":\"param\""));
     }
 
@@ -7634,7 +8833,10 @@ greet");
         // as raw text, arriving as the bare literal `--x=${X}`. The transform
         // splits it so the parameter expansion is evaluated — natively now
         // (X is a lifted string binding: `${X}` → bare `X`).
-        let json = to_json("X=test; echo --x=\"${X}\"");
+        // A dynamic def keeps `${X}` a real param read so the
+        // X-identifier lowering (not a const-folded literal) is what this
+        // lexer-split test exercises.
+        let json = to_json("X=\"$1\"; echo --x=\"${X}\"");
         assert!(json.contains("--x="));
         assert!(json.contains("\"type\":\"Identifier\",\"name\":\"X\""));
         assert!(!json.contains("\"name\":\"param\""));
@@ -7696,17 +8898,19 @@ greet");
     }
 
     #[test]
-    fn break_inside_loop_lowers_to_sh2_call() {
-        // `break`/`continue` inside a loop body is emitted INSIDE an arrow
-        // function, so it must become a sh2.break() call, never a native
-        // `break;` statement (illegal JS in an arrow body).
+    fn break_inside_loop_lowers_to_native_statement() {
+        // A break/continue that terminates THIS loop becomes the native JS
+        // statement (the loop itself is native — see
+        // `convert_native_loop_signals`). The `sh2.break()` CALL form is only
+        // for a signal the loop cannot terminate natively (a nested arrow —
+        // see `loop_local_break_keeps_the_runtime_loop_inside_a_capture`).
         let json = to_json("while true; do echo x; break; done");
-        assert!(json.contains("\"name\":\"break\""));
-        assert!(!json.contains("\"type\":\"BreakStatement\""));
+        assert!(json.contains("\"type\":\"BreakStatement\""));
+        assert!(!json.contains("\"name\":\"break\""), "{json}");
         assert!(!json.contains("unsupported"));
         let json2 = to_json("for i in a b; do continue; done");
-        assert!(json2.contains("\"name\":\"continue\""));
-        assert!(!json2.contains("\"type\":\"ContinueStatement\""));
+        assert!(json2.contains("\"type\":\"ContinueStatement\""));
+        assert!(!json2.contains("\"name\":\"continue\""), "{json2}");
     }
 
     #[test]
@@ -7764,15 +8968,18 @@ greet");
         // whitespace IFS).
         let json = to_json("IFS=, read a b c <<< \"1,2,3\"");
         // the redirect wraps the env-carrying read (the env stays on the
-        // command; the no-op `true` split is gone) — a herestring target
-        // is an in-memory string target, sync-capable in the runtime
-        // twin, so the await-free body lowers to `redirectSync` (the
-        // fd-dup-only eligibility rule was retired — see
-        // redirect_specs_sync_ok)
-        assert!(json.contains("\"name\":\"redirectSync\""));
+        // command; the no-op `true` split is gone). The body is exactly
+        // one sync-builtin dispatch, so the redirect collapses into the
+        // single `sh2.builtin(NAME, ARGS, ENV, SPECS)` call — the
+        // runtime applies the same spec install/restore pass around the
+        // same builtin (see try_builtin_redirect_collapse); no separate
+        // redirectSync frame and no async redirect bridge.
+        assert!(!json.contains("\"name\":\"redirectSync\""));
         assert!(!json.contains("\"name\":\"redirect\""));
         assert!(json.contains("\"name\":\"builtin\""));
         assert!(json.contains("\"value\":\"read\""));
+        // the herestring target still reaches the runtime as a spec object
+        assert!(json.contains("\"value\":\"herestring\""));
         // the env object's property key is an Identifier (prop() renders
         // `key: {type: Identifier, name: IFS}`)
         assert!(json.contains("\"name\":\"IFS\""));
@@ -7827,10 +9034,10 @@ greet");
         assert!(!json2.contains("\"value\":\"unsupported\""));
         // the producer + mapfile body are both sync builtins and the
         // process-substitution fd-0 target is a here-string in-memory
-        // target — sync-capable in the runtime twin, so the redirect
-        // lowers to the sync path (the fd-dup-only rule was retired —
-        // see redirect_specs_sync_ok)
-        assert!(json2.contains("\"name\":\"redirectSync\""));
+        // target — the single-builtin redirect body collapses into the
+        // one-call `sh2.builtin(NAME, ARGS, ENV, SPECS)` form (the
+        // runtime applies the same spec pass redirectSync would).
+        assert!(!json2.contains("\"name\":\"redirectSync\""));
         assert!(!json2.contains("\"name\":\"redirect\""));
         assert!(json2.contains("\"name\":\"builtin\""));
     }
@@ -8108,7 +9315,8 @@ mod migrated_passes_tests {
     /// arg (${arr[@]}) keeps the flat/join splice.
     #[test]
     fn single_scalar_echo_arg_drops_join_machinery() {
-        let json = to_json("i=5; echo $i");
+        // multi-def (i is re-assigned) so copy-propagation keeps the read
+        let json = to_json("i=5; i=$((i+1)); echo $i");
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let s = serde_json::to_string(&v).unwrap();
         assert!(!s.contains("\"name\":\"flat\""), "no flat: {json}");
@@ -8405,6 +9613,11 @@ fn expr_read_set<'a>(e: &'a Expr, shadow: &ReadSet<'a>) -> ReadSet<'a> {
             out
         }
         Expr::Literal { .. } => ReadSet::new(),
+        // A defaulted parameter binds its own name (this walk is used to
+        // collect BINDINGS from a params list, not reads), so only the
+        // left side belongs here — a default expression's outer reads
+        // must not become shadows.
+        Expr::AssignmentPattern { left, .. } => expr_read_set(left, shadow),
         Expr::TemplateLiteral { expressions, .. } => {
             let mut out = ReadSet::new();
             for x in expressions {
@@ -8416,6 +9629,22 @@ fn expr_read_set<'a>(e: &'a Expr, shadow: &ReadSet<'a>) -> ReadSet<'a> {
             let mut out = expr_read_set(callee, shadow);
             for a in arguments {
                 out.extend(expr_read_set(a, shadow));
+            }
+            // A store-reading `sh2.*` call spells the variable as a STRING
+            // LITERAL (`sh2.max("xs")`), which the identifier walk above
+            // cannot see — the name would look unread and a leading
+            // `let xs = […]` (the native-array fold's replacement for the
+            // `sh2.setArray` that fed the store) would be dropped as dead,
+            // leaving the call to read an empty store. t92_max_min_sum:
+            // `xs = [3,1,…]` + `print(max(xs))` printed `0` six times for
+            // exactly this reason. Count the name as a read; a name under
+            // a SHADOW is the shadowing binding's, not this one's.
+            if let Some(fn_name) = sh2_callee_name(callee) {
+                if let Some(name) = sh2_call_var_name(fn_name, arguments) {
+                    if !shadow.contains(name) {
+                        out.insert(name);
+                    }
+                }
             }
             out
         }

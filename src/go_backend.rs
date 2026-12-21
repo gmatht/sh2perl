@@ -43,6 +43,7 @@ pub struct Render {
     out: Vec<String>,
     depth: usize,
     /// var name -> type verdict (A2); missing = Any (runtime store)
+    var_storage: std::collections::HashMap<String, crate::ir::StorageClass>,
     var_types: HashMap<String, IrType>,
     /// vars used as arrays (declare as []any)
     arrays: BTreeSet<String>,
@@ -323,7 +324,7 @@ impl Render {
             IrExpr::Int(_) => true,
             IrExpr::Str(s, _) => s.trim().parse::<i64>().is_ok(),
             IrExpr::Var(name, _) => self.is_num(name),
-            IrExpr::Arith(_) => true,
+            IrExpr::Arith(_, _) => true,
             IrExpr::BinOp { op, .. } => !matches!(op, crate::ir::BinOpKind::Concat),
             IrExpr::Call { func, args } if func == "getVar" => {
                 matches!(args.first(), Some(IrExpr::Str(name, _)) if self.is_num(name))
@@ -360,7 +361,7 @@ impl Render {
                 }
                 self.ident_of(name)
             }
-            IrExpr::Arith(a) => self.arith(a),
+            IrExpr::Arith(a, _) => self.arith(a),
             IrExpr::BinOp { op, .. }
                 if matches!(
                     op,
@@ -482,7 +483,7 @@ impl Render {
                 self.ident_of(name)
             }
             IrExpr::Interpolate(parts) => self.interpolate(parts),
-            IrExpr::Arith(a) => format!("s2s({})", self.arith(a)),
+            IrExpr::Arith(a, _) => format!("s2s({})", self.arith(a)),
             IrExpr::Bool(b) => {
                 if *b {
                     "s2s(1)".into()
@@ -555,7 +556,7 @@ impl Render {
                 }
                 _ => format!("({} != 0)", self.expr_num(e)),
             },
-            IrExpr::Arith(a) => format!("({} != 0)", self.arith(a)),
+            IrExpr::Arith(a, _) => format!("({} != 0)", self.arith(a)),
             IrExpr::Call { func, args } if func == "test" => {
                 if let Some(IrExpr::Str(s, _)) = args.first() {
                     if let Some(c) = self.test_render(s) {
@@ -734,7 +735,7 @@ impl Render {
                     format!("({l} {go_op} {r})")
                 }
             }
-            IrExpr::Arith(a) => self.arith(a),
+            IrExpr::Arith(a, _) => self.arith(a),
             IrExpr::Interpolate(parts) => self.interpolate(parts),
             IrExpr::Ternary { cond, then, else_ } => {
                 format!(
@@ -1293,35 +1294,39 @@ impl Render {
     /// Expand a `brace` Call into its string list (None → stub).
     /// args: [Str(pre), Json(groups), Json(?), Str(post)]
     fn brace_expand(&mut self, args: &[IrExpr]) -> Option<Vec<String>> {
-        let mut pre = String::new();
-        let mut groups: Option<Vec<Vec<String>>> = None;
-        let mut post = String::new();
-        for a in args {
-            match a {
-                IrExpr::Str(s, _) => {
-                    if pre.is_empty() {
-                        pre = s.clone();
-                    } else {
-                        post = s.clone();
-                    }
-                }
-                IrExpr::Json(v) => {
-                    // the first Json holds the expansion groups; later Jsons
-                    // (e.g. a trailing empty list) are padding
-                    if groups.is_none() {
-                        groups = Some(brace_groups(v)?);
-                    }
-                }
-                _ => return None,
-            }
-        }
-        let groups = groups?;
+        // prefix/suffix are the FIRST and LAST Str args positionally —
+        // an empty prefix must not be mistaken for "not yet seen" (the
+        // old is_empty() test made `{a,{b,c}}d` put "d" in the prefix).
+        let pre = args.first().and_then(|a| match a {
+            IrExpr::Str(s, _) => Some(s.clone()),
+            _ => None,
+        })?;
+        let post = args.get(3).and_then(|a| match a {
+            IrExpr::Str(s, _) => Some(s.clone()),
+            _ => None,
+        })?;
+        let groups = brace_groups(args.get(1).and_then(|a| match a {
+            IrExpr::Json(v) => Some(v),
+            _ => None,
+        })?)?;
+        let middles: Vec<String> = match args.get(2) {
+            Some(IrExpr::Json(serde_json::Value::Array(xs))) => xs
+                .iter()
+                .map(|x| x.as_str().unwrap_or("").to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut out = vec![pre.clone()];
-        for group in groups {
+        for (gi, group) in groups.iter().enumerate() {
+            let mid = middles.get(gi).cloned().unwrap_or_default();
             let mut next = Vec::new();
             for prefix in &out {
-                for s in &group {
-                    next.push(format!("{prefix}{s}"));
+                for s in group {
+                    let mut v = format!("{prefix}{s}");
+                    if gi + 1 < groups.len() {
+                        v.push_str(&mid);
+                    }
+                    next.push(v);
                 }
             }
             out = next;
@@ -2210,6 +2215,7 @@ impl Render {
             }
             IrStmt::Exec { .. } | IrStmt::Require(_) | IrStmt::RawText(_) => None,
             IrStmt::Label(_) | IrStmt::Goto(_) => None,
+            IrStmt::Shaderize { .. } => None,
         }
     }
 
@@ -2279,7 +2285,7 @@ impl Render {
             }
             IrExpr::Var(name, _) => Some(format!("${name}")),
             IrExpr::Ident(name) => Some(format!("${name}")),
-            IrExpr::Arith(a) => self
+            IrExpr::Arith(a, _) => self
                 .cmd_text_arith(a)
                 .map(|t| format!("$(({t}))")),
             IrExpr::BinOp { lhs, op, rhs } => {
@@ -2310,10 +2316,14 @@ impl Render {
                 }
             }
             IrExpr::Call { func, args } if func == "exec" => {
-                let (cmd, argv) = self.exec_text(args)?;
-                let mut parts = vec![quote_sh(&cmd)];
-                for a in argv {
-                    parts.push(quote_sh(&a));
+                let cmd_expr = args.first()?;
+                let cmd = self.cmd_text_expr(cmd_expr)?;
+                let mut parts = vec![cmd_quote(cmd_expr, &cmd)];
+                if let Some(IrExpr::Array(items)) = args.get(1) {
+                    for it in items {
+                        let text = self.cmd_text_expr(it)?;
+                        parts.push(cmd_quote(it, &text));
+                    }
                 }
                 Some(parts.join(" "))
             }
@@ -2410,8 +2420,8 @@ impl Render {
                     Some("return".to_string())
                 }
             }
-            IrExpr::Call { func, args } if func == "break" => Some("break".to_string()),
-            IrExpr::Call { func, args } if func == "continue" => Some("continue".to_string()),
+            IrExpr::Call { func, args: _ } if func == "break" => Some("break".to_string()),
+            IrExpr::Call { func, args: _ } if func == "continue" => Some("continue".to_string()),
             IrExpr::Call { func, args } if func == "let" => {
                 let s = match args.first() {
                     Some(IrExpr::Str(s, _)) => s.clone(),
@@ -2555,7 +2565,7 @@ impl Render {
     fn test_binop(
         &mut self,
         op: &str,
-        lraw: &str,
+        _lraw: &str,
         l: String,
         lk: bool,
         rraw: &str,
@@ -2695,7 +2705,7 @@ impl Render {
                     let m = self.ident_of(inner);
                     Some((m, self.is_num(inner)))
                 } else if let Ok(n) = inner.parse::<i64>() {
-                    (Some((n.to_string(), true)))
+                    Some((n.to_string(), true))
                 } else if has_dollar {
                     Some((format!("os.Getenv({})", Self::go_str(inner)), false))
                 } else {
@@ -2744,6 +2754,30 @@ impl Render {
                     self.depth -= 1;
                     self.emit("}");
                     self.need_st = true;
+                } else if node.tag() == "GpuOp" {
+                    // Ext(GpuOp) — the DEVICE WRITE the fbdev-gpu lift
+                    // replaced (`echo … > /dev/webgl/…`). Go has no GPU leg,
+                    // so §4.4's correctness firewall applies: render the
+                    // ORIGINAL write (`os` is imported by scan_imports).
+                    let path = {
+                    let g = node.as_any().downcast_ref::<crate::shir_nodes::GpuOp>()
+                        .expect("tag/type agree");
+                    if g.slot.is_empty() {
+                        format!("{}/{}", g.device.trim_end_matches('/'), g.verb)
+                    } else {
+                        format!("{}/{}/{}", g.device.trim_end_matches('/'), g.slot, g.verb)
+                    }
+                };
+                let payload = {
+                    let g = node.as_any().downcast_ref::<crate::shir_nodes::GpuOp>()
+                        .expect("tag/type agree");
+                    let p = g.payload.clone();
+                    self.expr_any(&p)
+                };
+                    // The device line is `payload ++ "\n"` (echo's terminator);
+                    // writing the payload alone drops the last byte of every
+                    // lifted line — the same firewall defect the C fallback had.
+                    self.emit(&format!("_ = os.WriteFile({}, []byte({} + \"\\n\"), 0644)", Self::go_str(&path), payload));
                 } else {
                     panic!("go backend: Ext node {} unsupported", node.tag());
                 }
@@ -3023,7 +3057,7 @@ impl Render {
                     self.stmt(s);
                 }
                 for v in &saved {
-                    let m = self.go_ident(v);
+                    let _m = self.go_ident(v);
                     let t = self.tmp;
                     let _ = t;
                 }
@@ -3168,6 +3202,9 @@ impl Render {
                     self.mark_todo("break outside a loop");
                 }
             }
+            IrStmt::Shaderize { .. } => {
+                self.mark_todo("shaderize (autoshaderization) not supported by the Go backend");
+            }
         }
     }
 
@@ -3279,7 +3316,7 @@ impl Render {
             }
         }
         // structured arith with assignment/incdec side effects
-        if let IrExpr::Arith(a) = expr {
+        if let IrExpr::Arith(a, _) = expr {
             match a.as_ref() {
                 ArithAst::Assign { var, op, rhs } => {
                     let target = if var == &t.var {
@@ -3429,7 +3466,7 @@ impl Render {
                 }
                 None
             }
-            IrExpr::Call { func, args } if func == "test" => {
+            IrExpr::Call { func, args: _ } if func == "test" => {
                 let c = self.expr_bool(e);
                 // bash status: 0 when the test is TRUE
                 Some((Vec::new(), format!("b2i(!({c}))")))
@@ -3591,7 +3628,7 @@ impl Render {
                 }
                 self.mark_todo("setVar");
             }
-            IrExpr::Call { func, args } if func == "fnCall" || func == "fnValue" => {
+            IrExpr::Call { func, args: _ } if func == "fnCall" || func == "fnValue" => {
                 // user-function call in statement position
                 let v = self.expr_any(e);
                 self.flush_sides();
@@ -3628,7 +3665,7 @@ impl Render {
                 self.emit(&format!("st = {v};"));
                 self.need_st = true;
             }
-            IrExpr::Call { func, args } if func == "test" => {
+            IrExpr::Call { func, args: _ } if func == "test" => {
                 let c = self.expr_bool(e);
                 self.flush_sides();
                 // bash status: 0 when the test is TRUE
@@ -3945,7 +3982,7 @@ impl Render {
                             let env = self.env_lit();
                             self.emit(&format!(
                                 "st = redirRun(\"source {}\", {env});",
-                                quote_sh(&t)
+                                cmd_quote(p, &t)
                             ));
                             self.need_st = true;
                         }
@@ -3964,7 +4001,7 @@ impl Render {
                 let mut ok = true;
                 for a in argv {
                     match self.cmd_text_expr(a) {
-                        Some(t) => parts.push(quote_sh(&t)),
+                        Some(t) => parts.push(cmd_quote(a, &t)),
                         None => {
                             ok = false;
                             break;
@@ -4136,7 +4173,7 @@ impl Render {
                 }
                 if let Some(eq) = arg.find('=') {
                     let name = &arg[..eq];
-                    let mut value = arg[eq + 1..].to_string();
+                    let value = arg[eq + 1..].to_string();
                     // `local x=$y` arrives as [Str("x="), getVar("y")…]
                     let mut tail: Vec<String> = Vec::new();
                     let mut j = i + 1;
@@ -4467,7 +4504,7 @@ impl Render {
                 }
                 out
             }
-            IrExpr::Arith(a) => vec![Part::Arg(self.arith(a))],
+            IrExpr::Arith(a, _) => vec![Part::Arg(self.arith(a))],
             IrExpr::Bool(b) => {
                 if *b {
                     vec![Part::Arg("true".into())]
@@ -4477,7 +4514,7 @@ impl Render {
             }
             IrExpr::BinOp { .. } => vec![Part::Arg(self.expr_any(e))],
             IrExpr::Call { .. } => vec![Part::Arg(self.expr_any(e))],
-            IrExpr::Ext(n) => vec![Part::Arg(self.expr_any(e))],
+            IrExpr::Ext(_n) => vec![Part::Arg(self.expr_any(e))],
             other => {
                 self.mark_todo(&format!("echo arg {:?}", other));
                 vec![Part::Arg("0".into())]
@@ -4533,7 +4570,7 @@ impl Render {
         {
             use IrStmt::*;
             fn note_arith(e: &IrExpr, out: &mut BTreeSet<String>) {
-                if let IrExpr::Arith(a) = e {
+                if let IrExpr::Arith(a, _) = e {
                     match &**a {
                         ArithAst::Assign { var, .. } | ArithAst::IncDec { var, .. } => {
                             out.insert(var.clone());
@@ -4578,7 +4615,7 @@ impl Render {
                             let _ = targets;
                         }
                     }
-                    Expr(IrExpr::Arith(a)) => {
+                    Expr(IrExpr::Arith(a, _)) => {
                         if let ArithAst::Assign { var, .. } | ArithAst::IncDec { var, .. } =
                             &**a
                         {
@@ -5243,7 +5280,7 @@ fn test_tokens(s: &str) -> Option<Vec<String>> {
             continue;
         }
         // regular token
-        let start = i;
+        let _start = i;
         let mut tok = String::new();
         while i < b.len()
             && !b[i].is_whitespace()
@@ -5410,7 +5447,7 @@ impl TestParser {
     }
 }
 
-fn numify(e: String, is_num: bool, r: &mut Render) -> String {
+fn numify(e: String, is_num: bool, _r: &mut Render) -> String {
     if is_num {
         e
     } else {
@@ -5443,6 +5480,34 @@ fn extglob_not(s: &str) -> Option<(String, String)> {
 
 fn quote_sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Double-quote a shell word, preserving `${...}`, `$name`, `$((…))` and
+/// `$(...)` for bash expansion inside a `bash -c` fallback.
+fn quote_sh_dq(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '`' => out.push_str("\\`"),
+            '$' => out.push('$'),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Pick the right quoting for a cmd_text argument: single-quote plain
+/// literal strings, double-quote everything else (variable refs, arithmetic,
+/// interpolations) so bash expands them inside `redirRun`/`capRun`.
+fn cmd_quote(expr: &IrExpr, text: &str) -> String {
+    if matches!(expr, IrExpr::Str(_, _)) {
+        quote_sh(text)
+    } else {
+        quote_sh_dq(text)
+    }
 }
 
 /// Pre-scan for runtime flags that must be known before the body renders.
@@ -5520,7 +5585,7 @@ fn scan_flags_expr(e: &IrExpr, r: &mut Render) {
             scan_flags_expr(lhs, r);
             scan_flags_expr(rhs, r);
         }
-        IrExpr::Arith(a) => scan_flags_arith(a, r),
+        IrExpr::Arith(a, _) => scan_flags_arith(a, r),
         IrExpr::Interpolate(parts) => {
             for p in parts {
                 if let InterpPart::Expr(x) = p {
@@ -5638,29 +5703,16 @@ fn brace_groups(v: &serde_json::Value) -> Option<Vec<Vec<String>>> {
 }
 
 fn brace_group_items(items: &[serde_json::Value]) -> Option<Vec<String>> {
-    let has_nested = items
-        .iter()
-        .any(|it| it.as_object().map_or(false, |o| o.contains_key("nested")));
-    if has_nested {
-        let mut seq = vec![String::new()];
-        for item in items {
-            let exps = brace_item(item)?;
-            let mut next = Vec::new();
-            for pre in &seq {
-                for s in &exps {
-                    next.push(format!("{pre}{s}"));
-                }
-            }
-            seq = next;
-        }
-        Some(seq)
-    } else {
-        let mut alts = Vec::new();
-        for item in items {
-            alts.extend(brace_item(item)?);
-        }
-        Some(alts)
+    // A group's items are ALTERNATIVES: a literal, a lone range, a nested
+    // brace (the union of its alternatives), or a `product` compound (a
+    // cartesian concatenation). Concatenation across items only ever
+    // happens inside a `product` — the parser wraps a multi-part
+    // alternative as one, so item order here is alternative order.
+    let mut alts = Vec::new();
+    for item in items {
+        alts.extend(brace_item(item)?);
     }
+    Some(alts)
 }
 
 fn brace_item(v: &serde_json::Value) -> Option<Vec<String>> {
@@ -5682,6 +5734,22 @@ fn brace_item(v: &serde_json::Value) -> Option<Vec<String>> {
     }
     if let Some(nested) = obj.get("nested") {
         return brace_group_items(nested.as_array()?);
+    }
+    if let Some(product) = obj.get("product") {
+        // a Compound alternative: cartesian concatenation of sub-groups
+        let subs = product.as_array()?;
+        let mut combos = vec![String::new()];
+        for g in subs {
+            let alts = brace_group_items(g.as_array()?)?;
+            let mut next = Vec::new();
+            for c in &combos {
+                for a in &alts {
+                    next.push(format!("{c}{a}"));
+                }
+            }
+            combos = next;
+        }
+        return Some(combos);
     }
     None
 }
@@ -5939,7 +6007,7 @@ fn collect_written_expr(e: &IrExpr, out: &mut BTreeSet<String>, arrays: &mut BTr
             collect_written_expr(lhs, out, arrays);
             collect_written_expr(rhs, out, arrays);
         }
-        IrExpr::Arith(a) => collect_written_arith(a, out, arrays),
+        IrExpr::Arith(a, _) => collect_written_arith(a, out, arrays),
         IrExpr::Interpolate(parts) => {
             for p in parts {
                 if let InterpPart::Expr(x) = p {
@@ -6611,6 +6679,7 @@ const RUNTIME_HELPERS: &[&str] = &[
     "            j++",
     "            for j < len(f) && f[j] >= '0' && f[j] <= '9' { j++ }",
     "        }",
+    "        for j < len(f) && strings.ContainsRune(\"lhLzjt\", rune(f[j])) { j++ }",
     "        if j >= len(f) { out.WriteByte('%'); break }",
     "        v := f[j]",
     "        spec := f[i : j+1]",
@@ -6717,7 +6786,7 @@ mod tests {
 
     #[test]
     fn assigns_and_echo() {
-        let out = render("x=5\necho \"x is $x\"\n");
+        let out = render("x=5\necho \"$x\"\nx=6\necho \"x is $x\"\n");
         assert!(out.contains("package main"), "{out}");
         assert!(out.contains("var x int64"), "{out}");
         assert!(out.contains("x = 5"), "{out}");
@@ -6746,7 +6815,7 @@ mod tests {
 
     #[test]
     fn go_keyword_mangled() {
-        let out = render("type=1\necho \"$type\"\n");
+        let out = render("type=1\ntype=2\necho \"$type\"\n");
         assert!(out.contains("var type_ int64"), "{out}");
         assert!(!out.contains("var type int64"), "{out}");
     }

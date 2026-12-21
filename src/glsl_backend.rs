@@ -39,7 +39,7 @@
 //! - `printf` is supported only for literal `%s`/`%d`/`%i`/`%%` formats.
 
 use crate::ir::{
-    ArithAst, BinOpKind, Decl, IrCaseClause, IrExpr, IrProgram, IrRedirect, IrStmt, IrSub,
+    ArithAst, BinOpKind, Decl, IrCaseClause, IrExpr, IrProgram, IrStmt,
     IrType, InterpPart,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -287,7 +287,7 @@ fn tex_reads_in_expr(e: &IrExpr, blk: *const [IrStmt], out: &mut Vec<(TexGroup, 
                 tex_reads_in_expr(c, blk, out);
             }
         }
-        IrExpr::Arith(a) => tex_reads_in_arith(a, blk, out),
+        IrExpr::Arith(a, _) => tex_reads_in_arith(a, blk, out),
         _ => {}
     }
 }
@@ -1389,7 +1389,7 @@ impl Render {
                 // whose assignment source is a $((...)) arith is numeric
                 // here even though the shared numeric-lift analysis keeps
                 // `/` `%` sources string-typed (a JS runtime concern).
-                if let IrExpr::Arith(_) = expr {
+                if let IrExpr::Arith(_, _) = expr {
                     for t in targets {
                         if t.indices.is_empty() {
                             self.arith_assigned.insert(t.var.clone());
@@ -1671,7 +1671,7 @@ impl Render {
                     self.collect_expr(i);
                 }
             }
-            IrExpr::Arith(a) => self.collect_arith(a),
+            IrExpr::Arith(a, _) => self.collect_arith(a),
             IrExpr::Object(pairs) => {
                 for (_, v) in pairs {
                     self.collect_expr(v);
@@ -1808,7 +1808,7 @@ impl Render {
                     Ty::Str
                 }
             }
-            IrExpr::Arith(_) | IrExpr::Range { .. } | IrExpr::RawExpr(_) => Ty::Num,
+            IrExpr::Arith(_, _) | IrExpr::Range { .. } | IrExpr::RawExpr(_) => Ty::Num,
             _ => Ty::Str,
         }
     }
@@ -1899,7 +1899,7 @@ impl Render {
                     format!("/* TODO(call {}) */ 0", sanitize(func))
                 }
             },
-            IrExpr::Arith(a) => self.arith(a),
+            IrExpr::Arith(a, _) => self.arith(a),
             IrExpr::Range { start, end } => {
                 let _ = end;
                 format!("({start})")
@@ -1910,15 +1910,6 @@ impl Render {
                 // zsh-sh-go-20260814-230503) — unwrap the Arrow like the
                 // Call-capture arm below before the bc fold.
                 if let Some(pipe) = self.capture_pipeline(std::slice::from_ref(expr.as_ref())) {
-                    if let Some(s) = self.bc_capture(pipe) {
-                        return format!("s2i({s})");
-                    }
-                }
-                self.todo += 1;
-                "/* TODO(cmdsub num) */ 0".to_string()
-            }
-            IrExpr::Call { func, args } if func == "capture" || func == "captureWords" => {
-                if let Some(pipe) = self.capture_pipeline(args) {
                     if let Some(s) = self.bc_capture(pipe) {
                         return format!("s2i({s})");
                     }
@@ -2119,15 +2110,6 @@ impl Render {
                 // zsh-sh-go-20260814-230503) — unwrap the Arrow like the
                 // Call-capture arm below before the bc fold.
                 if let Some(pipe) = self.capture_pipeline(std::slice::from_ref(expr.as_ref())) {
-                    if let Some(s) = self.bc_capture(pipe) {
-                        return s;
-                    }
-                }
-                self.todo += 1;
-                "/* TODO(command substitution) */ ivec2(0, 0)".to_string()
-            }
-            IrExpr::Call { func, args } if func == "capture" || func == "captureWords" => {
-                if let Some(pipe) = self.capture_pipeline(args) {
                     if let Some(s) = self.bc_capture(pipe) {
                         return s;
                     }
@@ -2888,9 +2870,6 @@ impl Render {
                 };
                 p
             }
-            IrExpr::Call { func, args } if func == "capture" || func == "captureWords" => {
-                self.capture_pipeline(args)?
-            }
             other => other,
         };
         let echo_args = self.pipeline_echo_bc(pipe)?;
@@ -3553,6 +3532,7 @@ impl Render {
             IrStmt::SetChildError(_) => self.mark_todo("set-child-error"),
             IrStmt::Label(_) | IrStmt::Goto(_) => self.mark_todo("goto"),
             IrStmt::RawText(_) => self.mark_todo("raw-text"),
+            IrStmt::Shaderize { .. } => self.mark_todo("shaderize (autoshaderization) not supported by the GLSL backend"),
         }
     }
 
@@ -3797,7 +3777,7 @@ impl Render {
             self.mark_todo("printf non-literal format");
             return;
         };
-        let mut vals = self.exec_items(&args[1..]);
+        let vals = self.exec_items(&args[1..]);
         let mut vi = 0;
         let mut chars = fmt.chars().peekable();
         let mut out: Vec<String> = Vec::new();
@@ -4361,7 +4341,7 @@ fn expr_range(e: &IrExpr, vars: &std::collections::HashMap<String, Option<Range>
         IrExpr::Int(n) => Range::point(*n),
         IrExpr::Str(s, _) => s.trim().parse::<i64>().ok().and_then(Range::point),
         IrExpr::Var(n, _) | IrExpr::Ident(n) => vars.get(n).copied().flatten(),
-        IrExpr::Arith(a) => arith_range(a, vars),
+        IrExpr::Arith(a, _) => arith_range(a, vars),
         IrExpr::BinOp { lhs, op, rhs } => match op {
             BinOpKind::Add => Range::add(expr_range(lhs, vars), expr_range(rhs, vars)),
             BinOpKind::Sub => Range::sub(expr_range(lhs, vars), expr_range(rhs, vars)),
@@ -4762,7 +4742,7 @@ fn walk_stmt(s: &IrStmt, vars: &mut std::collections::HashMap<String, Option<Ran
                     _ => false,
                 }
             }
-            IrExpr::Call { func, args } if func == "test" => test_ok(e, vars),
+            IrExpr::Call { func, args: _ } if func == "test" => test_ok(e, vars),
             IrExpr::Call { func, .. } if func == "arith" => expr_range(e, vars).is_some(),
             _ => false,
         },
@@ -4795,7 +4775,8 @@ fn walk_stmt(s: &IrStmt, vars: &mut std::collections::HashMap<String, Option<Ran
         | IrStmt::RawText(_)
         | IrStmt::DeclareArray { .. }
         | IrStmt::Continue
-        | IrStmt::Break => false,
+        | IrStmt::Break
+        | IrStmt::Shaderize { .. } => false,
     }
 }
 

@@ -19,7 +19,7 @@
 //! indirect — keeps the function (refuse > guess).
 //!
 //! ## Placement
-//! Registered in `transforms.rs` (DEBASHC_TRANSFORMS gated), so it runs in
+//! Registered in `transforms.rs` (SH2_TRANSFORMS gated), so it runs in
 //! `ast_to_ir` for every backend.
 
 use crate::ir::{InterpPart, IrExpr, IrStmt};
@@ -86,7 +86,7 @@ fn is_dead_function(st: &IrStmt, dead: &HashSet<&str>) -> bool {
 fn collect_function_names(stmts: &[IrStmt], out: &mut HashSet<String>) {
     for st in stmts {
         match st {
-            IrStmt::Function { name, body, named_blocks } => {
+            IrStmt::Function { name, body, named_blocks, .. } => {
                 out.insert(name.clone());
                 collect_function_names(body, out);
                 for (_, nb) in named_blocks {
@@ -160,6 +160,18 @@ fn stmts_bodies(st: &IrStmt) -> Vec<&Vec<IrStmt>> {
         }
         IrStmt::For { body, .. } | IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } => {
             v.push(body)
+        }
+        IrStmt::ForInit { init, step, body, .. } => {
+            v.push(init);
+            v.push(step);
+            v.push(body);
+        }
+        IrStmt::ForInit { init, cond: _, step, body } => {
+            // the c-style-for lowering's rich node — walk init/step as
+            // statements and the body; cond is an expr
+            v.push(init);
+            v.push(step);
+            v.push(body);
         }
         IrStmt::Case { clauses, .. } => {
             for c in clauses {
@@ -243,7 +255,22 @@ fn collect_stmt_strs(st: &IrStmt, out: &mut HashSet<String>) {
         IrStmt::If { cond, .. } => collect_expr_strs(cond, out),
         IrStmt::For { iter, .. } => collect_expr_strs(iter, out),
         IrStmt::While { cond, .. } | IrStmt::DoWhile { cond, .. } => collect_expr_strs(cond, out),
-        IrStmt::Case { discriminant, .. } => collect_expr_strs(discriminant, out),
+        IrStmt::ForInit { cond, .. } => collect_expr_strs(cond, out),
+        IrStmt::Case { discriminant, clauses } => {
+            collect_expr_strs(discriminant, out);
+            // Clause patterns are RAW TEXT: a `$(f)` pattern (a command
+            // substitution of a shell function) hides its call, so `f`
+            // looked unreferenced and was removed — the call then shelled
+            // out to a child that cannot see it (the
+            // parse-redirect-in-case-pattern mis-lowering). Harvest the
+            // identifier runs so a pattern-referenced function is kept
+            // (coarse on purpose: keeping a function is the safe side).
+            for c in clauses {
+                for p in &c.patterns {
+                    collect_identifiers(p, out);
+                }
+            }
+        }
         IrStmt::WriteFile { content, path, .. } => {
             collect_expr_strs(content, out);
             collect_expr_strs(path, out);
@@ -330,13 +357,39 @@ fn collect_str_from_str(s: &str, out: &mut HashSet<String>) {
     out.insert(s.to_string());
 }
 
+/// Insert every identifier-like run (`[A-Za-z_][A-Za-z0-9_]*`) in a raw
+/// `case` pattern string. A pattern such as `$(_docker_to_extglob "$x")`
+/// carries the callee's name only as text; harvesting the runs makes a
+/// function referenced SOLELY from a pattern count as referenced.
+fn collect_identifiers(s: &str, out: &mut HashSet<String>) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < b.len() {
+                let d = b[i] as char;
+                if d.is_ascii_alphanumeric() || d == '_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            out.insert(s[start..i].to_string());
+        } else {
+            i += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::{IrExpr, IrStmt, StrStyle};
 
     fn fn_def(name: &str, body: Vec<IrStmt>) -> IrStmt {
-        IrStmt::Function { name: name.to_string(), body, named_blocks: vec![] }
+        IrStmt::Function { name: name.to_string(), params: vec![], body, named_blocks: vec![] }
     }
     fn exec_call(name: &str) -> IrStmt {
         IrStmt::Expr(IrExpr::Call {
@@ -351,6 +404,36 @@ mod tests {
             expr: IrExpr::Str(name.to_string(), StrStyle::DoubleQuoted),
             asm: None,
         }
+    }
+
+    #[test]
+    fn keeps_fn_called_inside_cstyle_for() {
+        // a function called ONLY inside a `for ((...))` body (the rich
+        // ForInit node) must be kept — the walkers previously missed
+        // ForInit bodies, so the callee was removed and its call became
+        // an external exec.
+        let forinit = IrStmt::ForInit {
+            init: vec![],
+            cond: IrExpr::Str("0".to_string(), StrStyle::DoubleQuoted),
+            step: vec![],
+            body: vec![exec_call("g")],
+        };
+        let mut stmts = vec![
+            fn_def("g", vec![exec_call("echo")]),
+            IrStmt::For {
+                var: "i".to_string(),
+                iter: IrExpr::Array(vec![]),
+                body: vec![forinit],
+            },
+        ];
+        // g is called in the ForInit body — the transform must NOT remove
+        // it (removing would return true); the keep is the assertion.
+        transform(&mut stmts);
+        let names: Vec<&str> = stmts
+            .iter()
+            .filter_map(|s| if let IrStmt::Function { name, .. } = s { Some(name.as_str()) } else { None })
+            .collect();
+        assert!(names.contains(&"g"), "fn called in ForInit body kept");
     }
 
     #[test]

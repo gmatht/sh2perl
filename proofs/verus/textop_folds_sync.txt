@@ -1,0 +1,53 @@
+# verus-sync-coverage manifest: textop_folds
+# source sha: text_ops=1cab9480ab40  proof sha: 4f885f265c26
+#   RE-AUDITED 2026-11-28 at the current file (the recorded value names
+#   1b05361a0 "feat(rust): lift standalone uniq FILE ..."): the whole 56/40
+#   drift is the lift counter moving from a process-static AtomicUsize to a
+#   per-render thread_local Cell (reset_seq / next_seq, and the ~30
+#   LIFT_COUNT.fetch_add call sites). No node construction changed: the four
+#   modelled arms were extracted and diffed -- try_lower_param_len and
+#   try_lower_param_op (StrLen/SubStr) byte-identical, and the whole-file diff
+#   touches no CaseTransform/PathName site. Only the scratch numbering moved.
+# re-pinned 2026-11-26: the recorded 68bfaa6813fb names no revision of
+# src/transforms/text_ops.rs (all 78 versions checked, sha256 and git blob).
+# Re-derived from the current file after auditing the four nodes the pins
+# name: StrLen (`${#v}`, `wc -c`/`-m` on a literal, `param("length", …)`),
+# CaseTransform (`${v^^}`/`${v,,}` only — `tr` stays a BYTE map and is
+# deliberately not one), SubStr (`${v:2:3}`, array slices excluded) and
+# PathName (built only from real basename/dirname, never from `${p##*/}`,
+# whose trailing-slash semantics differ). The model's ascii case map, slice
+# containment and GNU basename still match those arms; the mapped tests pass.
+
+[pins]
+pin pin_basename_interior_slashes -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_basename_trailing_slash -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_case_lower -> test param_case_lower: MAPPED
+pin pin_case_upper -> test param_case_upper: MAPPED
+pin pin_strlen_literal -> test wc_c_is_strlen: MAPPED
+pin pin_substr_slice -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+
+[guards]
+guard text-op node StrLen: PRESENT
+guard text-op node CaseTransform: PRESENT
+guard text-op node SubStr: PRESENT
+guard text-op node PathName: PRESENT
+
+[counts]
+proof-fns: 11
+pins: 6
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_basename_interior_slashes: UNMIRRORED (not executed)
+exec pin_basename_trailing_slash: UNMIRRORED (not executed)
+exec pin_case_lower (param_case_lower): PASS
+exec pin_case_upper (param_case_upper): PASS
+exec pin_strlen_literal (wc_c_is_strlen): PASS
+exec pin_substr_slice: UNMIRRORED (not executed)

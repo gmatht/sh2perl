@@ -1,4 +1,4 @@
-# sh2perl (debashc) — Agent Guide
+# sh2perl — Agent Guide
 
 Shell-to-Perl transpiler in Rust. Parses bash to an AST and generates Perl.
 An ESTree/JSON backend is planned (see below). This repo is standalone: it
@@ -7,15 +7,18 @@ self-contained).
 
 ## Build & test
 
-- Build: `cargo build -p debashcl --bin otranspiler` (the DEFAULT
-  user-facing binary — `cargo run` runs it too; parse shell → A1 → any
-  backend, `otranspiler <input> [output] [--target L]`). `debashc`
-  remains the flag-level CLI the gates and scripts invoke.
-- Unit tests: `cargo test`
-- Corpus gate: the full 517-example suite runs from the workspace harness
+- The user-facing CLI is `otranspilerl-cli` (the workspace crate
+  `../otranspilerl`, which statically links THIS core + every renderer):
+  `cd ../otranspilerl && cargo build --bin otranspilerl-cli`, then
+  `otranspilerl-cli <input> [<output>] [--source-lang L] [--target L]`
+  (parse shell → A1 → any backend). This repo builds as a library only:
+  `cargo build` / `cargo test --lib`.
+- Unit tests: `cargo test --lib`
+- Corpus gate: the full 552-example suite runs from the workspace harness
   (a `fail` script outside this repo); this repo only guarantees `cargo
   build`/`cargo test` pass standalone.
 - WASM demo: `bash build-wasm.sh` (wasm-pack → `www/pkg`).
+- WASI: `bash build-wasi.sh` (WASI command + library modules).
 
 ## Architecture (current)
 
@@ -24,13 +27,14 @@ self-contained).
   `docs/ir-design.md`); being generalized into a language-neutral ShIR.
   **`RawText` is a deliberate migration bridge, not a defect — keep it until
   the migration is proven.**
-- `src/generator/` — AST → IrProgram → Perl text. Style decisions live in the
-  IR backend, not the generators.
+- `src/ir.rs` also hosts the perl renderer (`shir_to_perl`); style
+  decisions live in the IR backend, not the generators.
 - `src/mir*.rs` — analysis passes (`pub mod mir` currently disabled).
 
 ## Planned: ESTree backend (not yet implemented)
 
-- Target: `debashc --estree file.sh` emits **standard ESTree JSON** with shell
+- Target: `otranspilerl-cli --target estree file.sh` emits **standard ESTree JSON**
+  with shell
   semantics lowered to calls in a documented `sh2.*` runtime namespace
   (`sh2.fs.*`, `sh2.exec`, `sh2.pipeline`, `sh2.capture`, ...). The consumer
   owns the spec (see PLAN.md in the workspace).
@@ -53,6 +57,26 @@ self-contained).
 - Commit messages follow the corpus convention: "Test results: N passed, M
   failed (fixed K)" when running the suite; describe the fix otherwise.
 - `.cursorrules` holds additional conventions for other harnesses.
+
+## Commit & push policy (freebuff agents)
+
+- **Every change is committed and pushed**, as soon as it is complete and its
+  checks pass — do not leave verified work sitting uncommitted at the end of a
+  turn. One logical change per commit; don't bundle unrelated edits.
+- Commit only after the relevant check passes (`cargo build` + `cargo test
+  --lib` for library code, or the narrower check a typo/docs-only change
+  needs). If a check fails, fix it first; never commit known-broken output or
+  weaken a test to make the commit possible.
+- Stage explicit paths (`git add <path> …`). The `git add .` ban above still
+  applies — scratch files and quoted-name artifacts live at the repo root.
+- Push to the current branch's upstream right after committing. Never
+  force-push, never push to a different remote/branch than the checked-out
+  one, and don't rewrite history that is already pushed.
+- Do not commit the per-run state files (`.last_trusted_count`,
+  `.max_tests_passed`) or build artifacts; if a `backends/sh` submodule file
+  was rewritten by `build.rs` codegen, revert it rather than committing it.
+- If the push fails (no upstream, auth, non-fast-forward), report the failure
+  with the command output instead of silently leaving the work local.
 
 ## Backend worktree discipline (2026-08-25 policy — binding)
 

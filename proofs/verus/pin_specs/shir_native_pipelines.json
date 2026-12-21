@@ -1,0 +1,1450 @@
+{
+  "manifest": "shir_native_pipelines",
+  "manifest_dir": "proofs/verus",
+  "rust_file": "src/transforms/native_pin_tests.rs",
+  "register_in": "src/transforms/shir_native_stmt.rs",
+  "register_block": "\n// Tests generated from the Verus manifests' [pins] rows by\n// proofs/verus/gen_pin_tests.py -- DO NOT EDIT the generated file by hand.\n// There is one test per pin; a pin flips to MAPPED only after its test passes.\n#[cfg(test)]\n#[path = \"native_pin_tests.rs\"]\nmod pin_tests;\n",
+  "family": "pipelines",
+  "header": [
+    "shir_native_pipelines: one test per [pins] row.",
+    "The pipeline sort/xargs/comm/diff/ls folds are driven through the REAL",
+    "functions in shir_native_stmt.rs; where a fold emits Perl for the runtime",
+    "(comm, diff, xargs, sort FILE, ls) the test RUNS that Perl on real witness",
+    "files, so the pin is checked against what the program actually prints."
+  ],
+  "pins": [
+    {
+      "pin": "pin_xargs_appends_one_word",
+      "kind": "pipe",
+      "fold": "native_echo_xargs_stmt",
+      "stages": [
+        [
+          "echo",
+          [
+            "CONTENT"
+          ]
+        ],
+        [
+          "xargs",
+          [
+            "echo",
+            "A",
+            "B"
+          ]
+        ]
+      ],
+      "expect": "A B CONTENT\n\n",
+      "bash": "echo CONTENT | xargs echo A B",
+      "note": "the join is A, B, CONTENT; the fold then writes the slurped word's own newline AND one more, so the emitted Perl prints a trailing blank line bash does not (found by this test)",
+      "produced": true,
+      "bash_differs": true
+    },
+    {
+      "pin": "pin_one_word_echo_is_the_word_plus_newline",
+      "kind": "pipe",
+      "fold": "native_echo_xargs_stmt",
+      "stages": [
+        [
+          "echo",
+          [
+            "A"
+          ]
+        ],
+        [
+          "xargs",
+          [
+            "echo"
+          ]
+        ]
+      ],
+      "expect": " A\n\n",
+      "bash": "echo A | xargs echo",
+      "note": "the fold writes a leading space and a trailing blank line where bash prints just the word (found by this test)",
+      "produced": true,
+      "bash_differs": true
+    },
+    {
+      "pin": "pin_comm_one_line_each",
+      "kind": "run",
+      "fold": "native_comm_stmt",
+      "files": {
+        "a": "A\n",
+        "b": "A\n"
+      },
+      "call": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "expect": "A\n",
+      "bash_argv": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "note": "a common single line prints once"
+    },
+    {
+      "pin": "pin_comm_duplicate_prints_once",
+      "kind": "run",
+      "fold": "native_comm_stmt",
+      "files": {
+        "a": "A\nA\n",
+        "b": "A\n"
+      },
+      "call": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "expect": "A\n",
+      "bash_argv": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "note": "a duplicated common line prints once (the double advance)"
+    },
+    {
+      "pin": "pin_comm_shared_middle_lines",
+      "kind": "run",
+      "fold": "native_comm_stmt",
+      "files": {
+        "a": "A\nC\n",
+        "b": "B\nC\nD\n"
+      },
+      "call": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "expect": "C\n",
+      "bash_argv": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "note": "A,C vs B,C,D prints the shared middle line"
+    },
+    {
+      "pin": "pin_comm_disjoint_files_are_silent",
+      "kind": "run",
+      "fold": "native_comm_stmt",
+      "files": {
+        "a": "A\n",
+        "b": "B\n"
+      },
+      "call": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "expect": "",
+      "bash_argv": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "note": "disjoint sorted files print nothing"
+    },
+    {
+      "pin": "pin_comm_common_prefix_line",
+      "kind": "run",
+      "fold": "native_comm_stmt",
+      "files": {
+        "a": "A\n",
+        "b": "A\nB\n"
+      },
+      "call": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "expect": "A\n",
+      "bash_argv": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "note": "A vs A,B prints the common prefix"
+    },
+    {
+      "pin": "pin_comm_exhausted_cursor_stops",
+      "kind": "run",
+      "fold": "native_comm_stmt",
+      "files": {
+        "a": "A\nB\n",
+        "b": "A\n"
+      },
+      "call": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "expect": "A\n",
+      "bash_argv": [
+        "comm",
+        "-12",
+        "@a",
+        "@b"
+      ],
+      "note": "an exhausted cursor ends the walk"
+    },
+    {
+      "pin": "pin_diff_of_differing_files_prints",
+      "kind": "run",
+      "fold": "native_diff_files_stmt",
+      "files": {
+        "a": "a\n",
+        "b": "b\n"
+      },
+      "call": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "expect": "1c1\n< a\n---\n> b\n",
+      "expect_status": 1,
+      "bash_argv": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "note": "a rewritten single line prints as 1c1"
+    },
+    {
+      "pin": "pin_diff_changed_line_prints",
+      "kind": "run",
+      "fold": "native_diff_files_stmt",
+      "files": {
+        "a": "a\nb\nc\n",
+        "b": "a\nB\nc\n"
+      },
+      "call": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "expect": "2c2\n< b\n---\n> B\n",
+      "expect_status": 1,
+      "bash_argv": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "note": "a changed line prints with its line number"
+    },
+    {
+      "pin": "pin_diff_appended_line_prints",
+      "kind": "run",
+      "fold": "native_diff_files_stmt",
+      "files": {
+        "a": "a\n",
+        "b": "a\nb\n"
+      },
+      "call": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "expect": "1a2\n> b\n",
+      "expect_status": 1,
+      "bash_argv": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "note": "an appended line prints as an add"
+    },
+    {
+      "pin": "pin_diff_truncated_file_prints",
+      "kind": "run",
+      "fold": "native_diff_files_stmt",
+      "files": {
+        "a": "a\nb\n",
+        "b": "a\n"
+      },
+      "call": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "expect": "2d1\n< b\n",
+      "expect_status": 1,
+      "bash_argv": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "note": "a missing line prints as a delete"
+    },
+    {
+      "pin": "pin_diff_equal_files_are_silent",
+      "kind": "run",
+      "fold": "native_diff_files_stmt",
+      "files": {
+        "a": "a\nb\n",
+        "b": "a\nb\n"
+      },
+      "call": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "expect": "",
+      "expect_status": 0,
+      "bash_argv": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "note": "equal files are silent and exit 0"
+    },
+    {
+      "pin": "pin_diff_reordered_lines_print",
+      "kind": "run",
+      "fold": "native_diff_files_stmt",
+      "files": {
+        "a": "a\nb\n",
+        "b": "b\na\n"
+      },
+      "call": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "expect": "0a1\n> b\n2d2\n< b\n",
+      "expect_status": 1,
+      "bash_argv": [
+        "diff",
+        "@a",
+        "@b"
+      ],
+      "note": "a reordering prints a valid edit script, but not GNU diff's: the fold emits 0a1 >b / 2d2 <b where diff prints 1,2c1,2 (found by this test)",
+      "bash_differs": true
+    },
+    {
+      "pin": "pin_sort_sorted_permutation",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "b\\na"
+          ]
+        ],
+        [
+          "sort",
+          []
+        ]
+      ],
+      "expect": "a\nb\n",
+      "bash": "printf 'b\\na\\n' | sort",
+      "note": "a two-line file sorts to [A,B] and keeps both lines"
+    },
+    {
+      "pin": "pin_sort_keeps_duplicates",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "a\\nb\\na"
+          ]
+        ],
+        [
+          "sort",
+          []
+        ]
+      ],
+      "expect": "a\na\nb\n",
+      "bash": "printf 'a\\nb\\na\\n' | sort",
+      "note": "the multiset half: a duplicated line keeps its multiplicity"
+    },
+    {
+      "pin": "pin_numeric_key_is_the_line_value",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "10\\n9\\n-3"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "-3\n9\n10\n",
+      "bash": "printf '10\\n9\\n-3\\n' | sort -n",
+      "note": "`-n` orders by the line's value: -3, 9, 10"
+    },
+    {
+      "pin": "pin_numeric_key_disagrees_with_byte_order",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "10\\n9"
+          ]
+        ],
+        [
+          "sort",
+          []
+        ]
+      ],
+      "expect": "10\n9\n",
+      "bash": "printf '10\\n9\\n' | sort",
+      "contrast": {
+        "stages": [
+          [
+            "printf",
+            [
+              "10\\n9"
+            ]
+          ],
+          [
+            "sort",
+            [
+              "-n"
+            ]
+          ]
+        ],
+        "expect": "9\n10\n"
+      },
+      "note": "byte order puts 10 first, the numeric key puts 9 first"
+    },
+    {
+      "pin": "pin_non_number_reads_as_zero",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "abc\\n-3"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "-3\nabc\n",
+      "bash": "printf 'abc\\n-3\\n' | sort -n",
+      "note": "a non-number reads as key 0, so -3 sorts before it"
+    },
+    {
+      "pin": "pin_sort_n_puts_9_before_10",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "10\\n9"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "9\n10\n",
+      "bash": "printf '10\\n9\\n' | sort -n",
+      "note": "the pair byte order leaves alone: `-n` swaps it"
+    },
+    {
+      "pin": "pin_sort_n_keeps_equal_keys_in_input_order",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "01\\n1"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "01\n1\n",
+      "note": "1 and 01 tie; the emitted sort_by is stable, so input order is kept"
+    },
+    {
+      "pin": "pin_sort_r_reverses_the_two_line_file",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1\\n01"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-r"
+          ]
+        ]
+      ],
+      "expect": "1\n01\n",
+      "bash": "printf '1\\n01\\n' | sort -r",
+      "note": "`-r` on 1,01 gives byte order back"
+    },
+    {
+      "pin": "pin_sort_nr_descends",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "10\\n9"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-nr"
+          ]
+        ]
+      ],
+      "expect": "10\n9\n",
+      "bash": "printf '10\\n9\\n' | sort -nr",
+      "note": "`-nr` descends by the numeric key"
+    },
+    {
+      "pin": "pin_flag_spelling_nr_matches_n_then_r",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "10\\n9"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-nr"
+          ]
+        ]
+      ],
+      "expect": "10\n9\n",
+      "contrast": {
+        "stages": [
+          [
+            "printf",
+            [
+              "10\\n9"
+            ]
+          ],
+          [
+            "sort",
+            [
+              "-n",
+              "-r"
+            ]
+          ]
+        ]
+      },
+      "note": "the glued -nr and the two-word -n -r select the same comparator"
+    },
+    {
+      "pin": "pin_unknown_flag_is_refused",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "fire": false,
+      "stages": [
+        [
+          "printf",
+          [
+            "b\\na"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-u"
+          ]
+        ]
+      ],
+      "note": "an unknown flag is refused, so the shell-out stays"
+    },
+    {
+      "pin": "pin_sort_gate_accepts_the_modelled_spellings",
+      "kind": "cases",
+      "fold": "native_sort_stmt",
+      "cases": [
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-n"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-r"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-nr"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-rn"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-h"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-hr"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-n",
+                "-r"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-r",
+                "-r"
+              ]
+            ]
+          ],
+          "fire": true
+        }
+      ],
+      "note": "the gate law's concrete side: -n/-r/-nr/-rn/-h/-hr/-n -r/-r -r all decode"
+    },
+    {
+      "pin": "pin_sort_gate_refuses_the_unmodelled_flags",
+      "kind": "cases",
+      "fold": "native_sort_stmt",
+      "cases": [
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-u"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-k"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-t"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-n",
+                "-u"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "f"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "printf",
+              [
+                "10\\n9"
+              ]
+            ],
+            [
+              "sort",
+              [
+                "-nu"
+              ]
+            ]
+          ],
+          "fire": false
+        }
+      ],
+      "note": "-u/-k/-t refused, refused in the MIDDLE of a list; a lone `-` and an operand too"
+    },
+    {
+      "pin": "pin_sort_gate_human_is_covered_by_the_key_model",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1K\\n1000\\n500"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-h"
+          ]
+        ]
+      ],
+      "expect": "500\n1K\n1000\n",
+      "contrast": {
+        "stages": [
+          [
+            "printf",
+            [
+              "1K\\n1000\\n500"
+            ]
+          ],
+          [
+            "sort",
+            [
+              "-hr"
+            ]
+          ]
+        ],
+        "expect": "1000\n1K\n500\n"
+      },
+      "note": "-h/-hr land on the human key (sort_branch 1) and its ordering law"
+    },
+    {
+      "pin": "pin_sort_gate_and_law_compose",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "10\\n9"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "9\n10\n",
+      "bash": "printf '10\\n9\\n' | sort -n",
+      "note": "the gate accepts -n, so the -n law is what applies to the two-line file"
+    },
+    {
+      "pin": "pin_float_spelling_is_outside_the_numeric_key",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1.5\\nabc"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "abc\n1.5\n",
+      "note": "\u00a77's num_key is the integer fragment; the REAL fold parses the float, so 1.5 outranks the 0 of `abc` \u2014 \u00a79's dec_key is the model for that"
+    },
+    {
+      "pin": "pin_dec_key_reads_decimals_and_exponents",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1e3\\n10\\n2\\n1.50\\n1.5"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "1.50\n1.5\n2\n10\n1e3\n",
+      "bash": "printf '1e3\\n10\\n2\\n1.50\\n1.5\\n' | sort -n",
+      "bash_differs": true,
+      "note": "1.5, 1.50 (a tie, input order kept), 2, 10, 1e3=1000; bash reads 1e3 as 1"
+    },
+    {
+      "pin": "pin_dec_key_falls_back_to_zero",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "abc\\n-3"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "-3\nabc\n",
+      "note": "a line outside the grammar reads as key 0 (`unwrap_or(0.0)`)"
+    },
+    {
+      "pin": "pin_human_key_reads_the_suffix",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "2M\\n1500\\n1K"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-h"
+          ]
+        ]
+      ],
+      "expect": "1K\n1500\n2M\n",
+      "bash": "printf '2M\\n1500\\n1K\\n' | sort -h",
+      "note": "1K=10^3, 1500, 2M=2*10^6 \u2014 the suffix selects the multiplier",
+      "bash_differs": true
+    },
+    {
+      "pin": "pin_key_order_on_the_spellings",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "10\\n2\\n1.50\\n1.5\\n-3"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "-3\n1.50\n1.5\n2\n10\n",
+      "note": "1.5 < 2 < 10, -3 first, and 1.5 ties 1.50 (input order kept)"
+    },
+    {
+      "pin": "pin_sort_s_numeric_orders_floats",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "2\\n1.5\\n10"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "1.5\n2\n10\n",
+      "bash": "printf '2\\n1.5\\n10\\n' | sort -n",
+      "note": "`-n` on floats prints 1.5, 2, 10"
+    },
+    {
+      "pin": "pin_sort_s_human_orders_sizes",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1K\\n1000\\n500"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-h"
+          ]
+        ]
+      ],
+      "expect": "500\n1K\n1000\n",
+      "bash": "printf '1K\\n1000\\n500\\n' | sort -h",
+      "bash_differs": true,
+      "note": "`-h` prints 500, 1K, 1000 (bash puts 1000 before 1K: binary units)"
+    },
+    {
+      "pin": "pin_sort_s_reversed_descends",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1K\\n1000\\n500"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-hr"
+          ]
+        ]
+      ],
+      "expect": "1000\n1K\n500\n",
+      "bash": "printf '1K\\n1000\\n500\\n' | sort -hr",
+      "bash_differs": true,
+      "note": "the -hr half on the same file: descending, multiset kept"
+    },
+    {
+      "pin": "pin_file_sort_gate_refuses_what_the_pipeline_accepts",
+      "kind": "run",
+      "fold": "native_sort_file_stmt",
+      "files": {
+        "a": "b\n"
+      },
+      "call": [
+        "sort",
+        "-h",
+        "@a"
+      ],
+      "redirect": "out",
+      "fire": false,
+      "note": "the two sort folds have different grammars: -h refused here, accepted there"
+    },
+    {
+      "pin": "pin_file_sort_gate_takes_flags_around_the_operand",
+      "kind": "run",
+      "fold": "native_sort_file_stmt",
+      "files": {
+        "a": "10\n9\n"
+      },
+      "call": [
+        "sort",
+        "-n",
+        "@a",
+        "-r"
+      ],
+      "redirect": "out",
+      "expect": "10\n9\n",
+      "bash_argv": [
+        "sort",
+        "-n",
+        "-r",
+        "@a"
+      ],
+      "note": "`sort -n f -r` decodes; the operand may sit between the flags"
+    },
+    {
+      "pin": "pin_file_sort_gate_needs_exactly_one_operand",
+      "kind": "run",
+      "fold": "native_sort_file_stmt",
+      "call": [
+        "sort"
+      ],
+      "redirect": "out",
+      "fire": false,
+      "note": "no operand refuses"
+    },
+    {
+      "pin": "pin_diff_gate_takes_a_flag_as_a_path",
+      "kind": "fire_only",
+      "fold": "native_diff_files_stmt",
+      "call": [
+        "diff",
+        "-u",
+        "@a"
+      ],
+      "tmp": [
+        "a"
+      ],
+      "files": {
+        "a": "x\n"
+      },
+      "contains": [
+        "'-u'"
+      ],
+      "note": "`diff -u F` FIRES with -u taken as a path: the gate is a word count"
+    },
+    {
+      "pin": "pin_comm_gate_refuses_every_other_spelling",
+      "kind": "cases",
+      "fold": "native_comm_stmt",
+      "cases": [
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "-21",
+                "@a",
+                "@b"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "-1",
+                "@a",
+                "@b"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "-2",
+                "@a",
+                "@b"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "-3",
+                "@a",
+                "@b"
+              ]
+            ]
+          ],
+          "fire": false
+        },
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "-12",
+                "-12",
+                "@a",
+                "@b"
+              ]
+            ]
+          ],
+          "fire": true
+        }
+      ],
+      "tmp": [
+        "a",
+        "b"
+      ],
+      "files": {
+        "a": "A\n",
+        "b": "A\n"
+      },
+      "note": "-21/-1/-2/-3 refused; two -12s accepted",
+      "call_form": true
+    },
+    {
+      "pin": "pin_comm_gate_is_order_free",
+      "kind": "cases",
+      "fold": "native_comm_stmt",
+      "cases": [
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "-12",
+                "@a",
+                "@b"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "@a",
+                "-12",
+                "@b"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "@a",
+                "@b",
+                "-12"
+              ]
+            ]
+          ],
+          "fire": true
+        },
+        {
+          "stages": [
+            [
+              "comm",
+              [
+                "@a",
+                "@b"
+              ]
+            ]
+          ],
+          "fire": false
+        }
+      ],
+      "tmp": [
+        "a",
+        "b"
+      ],
+      "files": {
+        "a": "A\n",
+        "b": "A\n"
+      },
+      "note": "-12 before, between or after the paths all decode; no -12 refuses",
+      "call_form": true
+    },
+    {
+      "pin": "pin_human_key_disagrees_with_the_shell_on_mixed_units",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1K\\n1000"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-h"
+          ]
+        ]
+      ],
+      "expect": "1K\n1000\n",
+      "bash": "printf '1K\\n1000\\n' | sort -h",
+      "bash_differs": true,
+      "note": "FINDING: the fold ties 1K with 1000 (decimal 1e3); sort -h orders 1024 > 1000"
+    },
+    {
+      "pin": "pin_numeric_key_accepts_exponents_where_the_shell_does_not",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1e3\\n999"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n"
+          ]
+        ]
+      ],
+      "expect": "999\n1e3\n",
+      "bash": "printf '1e3\\n999\\n' | sort -n",
+      "bash_differs": true,
+      "note": "FINDING: the fold reads 1e3 as 1000 (parse::<f64>); sort -n reads 1"
+    },
+    {
+      "pin": "pin_both_numeric_flags_are_accepted_where_the_shell_refuses",
+      "kind": "pipe",
+      "fold": "native_sort_stmt",
+      "stages": [
+        [
+          "printf",
+          [
+            "1e3\\n999"
+          ]
+        ],
+        [
+          "sort",
+          [
+            "-n",
+            "-h"
+          ]
+        ]
+      ],
+      "expect": "999\n1e3\n",
+      "bash": "printf '1e3\\n999\\n' | sort -nh",
+      "bash_differs": true,
+      "bash_status": false,
+      "note": "FINDING: -n -h decodes and the NUMERIC branch wins; the shell refuses the pair"
+    },
+    {
+      "pin": "pin_ls_missing_operand_prints",
+      "kind": "ls_or",
+      "fold": "native_ls_stmt",
+      "tmp": [
+        "p"
+      ],
+      "ls_words": [
+        "@p"
+      ],
+      "echo_arg": "missing",
+      "expect": "missing\n",
+      "expect_status": 2,
+      "bash_argv": [
+        "bash",
+        "-c",
+        "ls $1 2>/dev/null || echo missing",
+        "sh",
+        "@p"
+      ],
+      "note": "a missing operand makes the guard print; the fold also reports status 2 where bash's `|| echo` reports 0 (found by this test)",
+      "bash_status": false
+    },
+    {
+      "pin": "pin_ls_all_present_silent",
+      "kind": "ls_or",
+      "fold": "native_ls_stmt",
+      "tmp": [
+        "p"
+      ],
+      "files": {
+        "p": "x\n"
+      },
+      "ls_words": [
+        "@p"
+      ],
+      "echo_arg": "missing",
+      "expect": "",
+      "expect_status": 0,
+      "note": "an all-present list prints the path and the guard stays silent",
+      "expect_path": "p"
+    }
+  ]
+}

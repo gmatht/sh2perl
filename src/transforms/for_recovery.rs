@@ -31,7 +31,7 @@
 //! Anything else is left untouched — refuse > guess.
 //!
 //! ## Placement
-//! Registered in `transforms.rs` (DEBASHC_TRANSFORMS gated, like the
+//! Registered in `transforms.rs` (SH2_TRANSFORMS gated, like the
 //! rest of the registry). Runs inside `ast_to_ir` (NOT `ast_to_ir_raw`
 //! — raw = unoptimized). The estree worker mediates the contract bit:
 //! `IrExpr::Range` is already INCLUSIVE (`start..end`), so the bound is
@@ -150,7 +150,7 @@ fn parse_test_str(s: &str) -> Option<(String, BinOpKind, i64)> {
         let tail = rest[var_end..].trim();
         let mut it = tail.splitn(2, ' ');
         let op = it.next()?;
-        let num: i64 = it.next()?.trim().parse().ok()?;
+        let num = it.next()?.trim().parse().ok()?;
         let kind = match op {
             "-lt" => BinOpKind::Lt,
             "-le" => BinOpKind::Le,
@@ -162,7 +162,7 @@ fn parse_test_str(s: &str) -> Option<(String, BinOpKind, i64)> {
     }
     // "10 -lt $i" — bound first: 10 < i ≡ i > 10, etc.
     let mut it = s.splitn(3, ' ');
-    let num: i64 = it.next()?.parse().ok()?;
+    let num = it.next()?.parse().ok()?;
     let op = it.next()?;
     let var = it.next()?.strip_prefix('$')?.to_string();
     let kind = match op {
@@ -195,7 +195,7 @@ fn increment_of(st: &IrStmt, counter: &str) -> Option<i64> {
         _ => return None,
     };
     match expr {
-        IrExpr::Arith(a) => match a.as_ref() {
+        IrExpr::Arith(a, _) => match a.as_ref() {
             ArithAst::Bin { op, lhs, rhs } => {
                 let is_counter = |e: &ArithAst| matches!(e, ArithAst::Var(n) if n == counter);
                 let lit = |e: &ArithAst| match e {
@@ -259,7 +259,7 @@ fn expr_mentions(e: &IrExpr, name: &str) -> bool {
         IrExpr::Index { var, key } => var == name || expr_mentions(key, name),
         IrExpr::BinOp { lhs, rhs, .. } => expr_mentions(lhs, name) || expr_mentions(rhs, name),
         IrExpr::Call { args, .. } => args.iter().any(|a| expr_mentions(a, name)),
-        IrExpr::Arith(a) => arith_mentions(a, name),
+        IrExpr::Arith(a, _) => arith_mentions(a, name),
         IrExpr::Capture { expr, .. } => expr_mentions(expr, name),
         IrExpr::Arrow(body) => body.iter().any(|s| stmt_mentions(s, name)),
         IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {

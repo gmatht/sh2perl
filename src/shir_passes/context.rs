@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{IrStmt, VarKind};
+use crate::shir_passes::used_before_decl::UseBeforeDeclFinding;
 
 /// All analysis verdicts, populated by the analysis passes, read by the
 /// renderer (`shir_to_estree`, `shir_to_perl`, future `shir_to_<lang>`).
@@ -74,9 +75,31 @@ pub struct PassContext {
     /// the native-echo lowering.
     pub persist_fd1: bool,
 
+    /// The program needs the shell runtime (redirects, captures,
+    /// pipelines, subshells, functions, globs, background jobs, traps,
+    /// shell-outs, … — see [`crate::shir_passes::analysis::needs_runtime`]).
+    /// `false` licences a renderer to emit plain host code with no
+    /// `sh2.*`/runtime shims; it is a conservative over-approximation, so
+    /// `false` is trustworthy and `true` merely means "keep the runtime".
+    pub needs_runtime: bool,
+
     // ── Function analysis (M6 + M8) ──────────────────────────────
     /// Every function name defined in the program.
     pub program_functions: HashSet<String>,
+
+    /// Strongly-connected components of the function call graph — the
+    /// mutually-recursive clusters (e.g. the glob matchers
+    /// `globMatch` ↔ `ext_alt_match` ↔ `ext_match`, or the
+    /// `test`/`tokenizeTest` parser cluster). Each SCC is a sorted set
+    /// of function names; the list is in condensation order. Populated
+    /// by [`crate::shir_passes::analysis::FunctionScc`]. A transform
+    /// that must reason about a recursive cluster as a whole (coinductive
+    /// eligibility, pattern lifts) queries this instead of being
+    /// defeated by a single-function fixpoint.
+    pub function_sccs: Vec<std::collections::BTreeSet<String>>,
+
+    /// Function name → index into [`PassContext::function_sccs`].
+    pub function_scc_index: HashMap<String, usize>,
 
     /// Function names whose calls lower to the sync fnCall path. Loops
     /// over sync-only call sites go *Sync (the M8 sync-loop speedup:
@@ -102,6 +125,24 @@ pub struct PassContext {
     /// pipeline consumer — cannot be lowered to *Sync because the
     /// producer/consumer binding would be lost).
     pub async_region_loops: HashSet<*const IrStmt>,
+
+    // ── Generic interval ranges (bash + Python) ──────────────────────
+    /// Provable integer intervals per variable (generic `IntervalConfig`
+    /// lattice — `shir::analyze_var_ranges` for bash, floor-mod for
+    /// Python). Populated by `shir_passes::interval::{Interval,PyInterval}`.
+    pub var_ranges: std::collections::HashMap<String, (i128, i128)>,
+
+    // ── Use-before-declaration (the use-before-decl lint) ─────────
+    /// Variables read at a statement position on a control-flow path that
+    /// has no prior definition (the static check behind PowerShell's
+    /// `Set-StrictMode` undeclared-variable error, and a useful lint for
+    /// every backend — shell `$x` reads on unset vars are silently empty).
+    /// Populated by
+    /// [`crate::shir_passes::used_before_decl::UseBeforeDecl`]; consumed by
+    /// linters / the `--shir` JSON contract / future backends that treat
+    /// undeclared reads as errors. Sorted by (var, stmt_pos) for
+    /// determinism; deduplicated to one earliest-position finding per var.
+    pub use_before_decl: Vec<UseBeforeDeclFinding>,
 }
 
 impl PassContext {
