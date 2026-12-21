@@ -36,16 +36,18 @@
 //! statics keyed by statement pointer, read by the renderers. No
 //! structural mutation.
 //!
-//! **Status (2026-11-08): OFFERED, still not consumed.** The analysis was
-//! fixed before anything consumes it: `proofs/verus/background_decide.rs`
-//! refutes the pre-2026-11-08 set-based check, and the ordered walk below
-//! replaces it. The first wiring attempt (`rust_backend` skipping the
-//! `__sh_cap` parent snapshot for a THREAD body) found a defect in this
-//! module's own convention and was then withdrawn unverified: the verdicts
-//! were keyed by statement POINTER, and `shir_to_rust` renders `prog.clone()`,
-//! so the addresses could never match and the hook was inert for every body.
-//! Verdicts are now keyed by the BODY TEXT (`is_thread_body`) — exact, and
-//! stable across the clone — so a consumer can be added without this trap.
+//! **Status (2026-12-20): UNREGISTERED until a consumer lands.** The
+//! analysis is complete and proved, but no renderer ever read it, so every
+//! compile paid for it with no payoff; the audit disposition is to
+//! re-register it together with its first consumer
+//! (docs/shir-consumption-audit.md). Earlier history: the first wiring
+//! attempt (`rust_backend` skipping the `__sh_cap` parent snapshot for a
+//! THREAD body) found a defect in this module's own convention and was then
+//! withdrawn unverified: the verdicts were keyed by statement POINTER, and
+//! `shir_to_rust` renders `prog.clone()`, so the addresses could never match
+//! and the hook was inert for every body. Verdicts are now keyed by the BODY
+//! TEXT (`is_thread_body`) — exact, and stable across the clone — so a
+//! consumer can be added without this trap.
 //!
 //! ## Placement
 //! Registered in `transforms.rs` (SH2_TRANSFORMS gated). The estree

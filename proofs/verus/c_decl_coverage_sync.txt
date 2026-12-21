@@ -1,16 +1,5 @@
 # verus-sync-coverage manifest: c_decl_coverage
-# source sha: c_backend-walkers=1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb  proof sha: 70d63fefe961
-# re-pinned 2026-12-01: c_backend-walkers cohort source re-baselined to live src/c_backend.rs
-# (clean worktree == committed HEAD blob today); same shared source as the c_backend
-# cohort; region key c_backend-walkers resolves to src/c_backend.rs.
-# re-pinned 2026-11-26: the recorded 840274f9b61b is a region key whose value
-# names no revision of src/c_backend.rs (all 366 versions checked, sha256 and
-# git blob) and is not a digest of the walker region either; the row now pins
-# the whole file the key resolves to. Region audited arm by arm against
-# `collect_vars_full` as recorded in [guards]: Assign/Declare/Expr/Output/
-# Redirect/If/Exit/For/While|DoWhile/Block|Subshell|Background/ForInit/Ext/Try
-# plus the `_` catch-all — unchanged, and the proof's `Stmt` enum still
-# enumerates exactly those shapes (Scope = Block|Subshell|Background).
+# source sha: c_backend-walkers=8e2e1bc551f4  proof sha: 70d63fefe961
 
 [pins]
 pin pin_array_elem -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
@@ -43,7 +32,7 @@ fn collect_vars_expr
   arm IrExpr::Str(text, style) | calls: scan_raw_assigns_str
   arm IrExpr::Var(name, _) | calls: -
   arm IrExpr::BinOp { lhs, rhs, .. } | calls: collect_vars_exprx2
-  arm IrExpr::Arith(a) | calls: -
+  arm IrExpr::Arith(a, _) | calls: -
   arm IrExpr::Interpolate(parts) | calls: collect_vars_expr
   arm IrExpr::Array(items) | calls: collect_vars_expr
   arm IrExpr::Call { func, args } if func == "exec" || func == "builtin" | calls: collect_vars_expr,let_var_name
@@ -79,7 +68,7 @@ fn collect_assigned_vars
   arm _ | calls: -
 fn collect_assigned_expr
   arm IrExpr::Str(text, style) | calls: scan_raw_assigns_str
-  arm IrExpr::Arith(a) | calls: -
+  arm IrExpr::Arith(a, _) | calls: -
   arm IrExpr::Call { func, args } if (func == "exec" || func == "builtin") && matches!( args.first(), Some(IrExpr::Str(c, _)) if matches!( c.as_str(), "local" | "declare" | "typeset" | "export" | "readonly" ) ) | calls: -
   arm IrExpr::Array(items) | calls: -
   arm IrExpr::Call { func, args } if (func == "exec" || func == "builtin") && matches!(args.first(), Some(IrExpr::Str(c, _)) if c == "unset") | calls: -

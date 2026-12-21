@@ -136,8 +136,30 @@ fn access(
     escapes: &mut HashSet<String>,
     in_closure: bool,
 ) {
-    first.entry(name.to_string()).or_insert(pos);
-    last.insert(name.to_string(), pos);
+    // Positions are not visited in increasing order (a nested body's
+    // statements advance `pos` while the enclosing statement's later
+    // expressions are still walked at its own `p`), so the span is the
+    // min/max of every touch, never the insertion order.
+    match first.get_mut(name) {
+        Some(f) => {
+            if pos < *f {
+                *f = pos;
+            }
+        }
+        None => {
+            first.insert(name.to_string(), pos);
+        }
+    }
+    match last.get_mut(name) {
+        Some(l) => {
+            if pos > *l {
+                *l = pos;
+            }
+        }
+        None => {
+            last.insert(name.to_string(), pos);
+        }
+    }
     if in_closure {
         // a closure may outlive the scope where the var's buffer lives
         escapes.insert(name.to_string());
@@ -601,77 +623,75 @@ fn walk_arith(
 /// Mark every variable appearing in an expression as escaping (used for
 /// array-element stores and function returns: the storage may be
 /// retained past the current scope).
-fn mark_vars_escape(e: &IrExpr, first: &mut HashMap<String, usize>, escapes: &mut HashSet<String>) {
+fn mark_vars_escape(e: &IrExpr, _first: &mut HashMap<String, usize>, escapes: &mut HashSet<String>) {
     match e {
         IrExpr::Var(name, _) | IrExpr::Ident(name) => {
-            first.entry(name.to_string()).or_insert(0);
             escapes.insert(name.to_string());
         }
         IrExpr::Index { var, key } => {
-            first.entry(var.clone()).or_insert(0);
             escapes.insert(var.clone());
-            mark_vars_escape(key, first, escapes);
+            mark_vars_escape(key, _first, escapes);
         }
         IrExpr::BinOp { lhs, rhs, .. } => {
-            mark_vars_escape(lhs, first, escapes);
-            mark_vars_escape(rhs, first, escapes);
+            mark_vars_escape(lhs, _first, escapes);
+            mark_vars_escape(rhs, _first, escapes);
         }
         IrExpr::Call { args, .. } => {
             for a in args {
-                mark_vars_escape(a, first, escapes);
+                mark_vars_escape(a, _first, escapes);
             }
         }
         IrExpr::MethodCall { obj, args, .. } => {
-            mark_vars_escape(obj, first, escapes);
+            mark_vars_escape(obj, _first, escapes);
             for a in args {
-                mark_vars_escape(a, first, escapes);
+                mark_vars_escape(a, _first, escapes);
             }
         }
         IrExpr::Ternary { cond, then, else_ } => {
-            mark_vars_escape(cond, first, escapes);
-            mark_vars_escape(then, first, escapes);
-            mark_vars_escape(else_, first, escapes);
+            mark_vars_escape(cond, _first, escapes);
+            mark_vars_escape(then, _first, escapes);
+            mark_vars_escape(else_, _first, escapes);
         }
         IrExpr::DefinedOr { expr, default } => {
-            mark_vars_escape(expr, first, escapes);
-            mark_vars_escape(default, first, escapes);
+            mark_vars_escape(expr, _first, escapes);
+            mark_vars_escape(default, _first, escapes);
         }
         IrExpr::Interpolate(parts) => {
             for part in parts {
                 if let crate::ir::InterpPart::Expr(x) = part {
-                    mark_vars_escape(x, first, escapes);
+                    mark_vars_escape(x, _first, escapes);
                 }
             }
         }
-        IrExpr::Capture { expr, .. } => mark_vars_escape(expr, first, escapes),
+        IrExpr::Capture { expr, .. } => mark_vars_escape(expr, _first, escapes),
         IrExpr::Arrow(body) => {
             // a closure stores its whole environment — everything it
             // accesses is retained
             for st in body {
-                mark_stmt_vars_escape(st, first, escapes);
+                mark_stmt_vars_escape(st, _first, escapes);
             }
         }
         IrExpr::ArrayComp { iter, elem, cond, .. } => {
-            mark_vars_escape(iter, first, escapes);
-            mark_vars_escape(elem, first, escapes);
+            mark_vars_escape(iter, _first, escapes);
+            mark_vars_escape(elem, _first, escapes);
             if let Some(c) = cond {
-                mark_vars_escape(c, first, escapes);
+                mark_vars_escape(c, _first, escapes);
             }
         }
         IrExpr::Lambda { body, .. } => {
             for st in body {
-                mark_stmt_vars_escape(st, first, escapes);
+                mark_stmt_vars_escape(st, _first, escapes);
             }
         }
         IrExpr::Array(items) => {
             for i in items {
-                mark_vars_escape(i, first, escapes);
+                mark_vars_escape(i, _first, escapes);
             }
         }
-        IrExpr::Arith(a, _) => mark_arith_vars_escape(a, first, escapes),
+        IrExpr::Arith(a, _) => mark_arith_vars_escape(a, _first, escapes),
         IrExpr::Object(props) => {
             for (_, v) in props {
-                mark_vars_escape(v, first, escapes);
+                mark_vars_escape(v, _first, escapes);
             }
         }
         _ => {}
@@ -689,7 +709,6 @@ fn mark_stmt_vars_escape(
 
         IrStmt::Ext(n) => { for c in crate::shir_nodes::ExtNode::children(&**n) { mark_stmt_vars_escape(c, first, escapes); } }        IrStmt::Assign { targets, expr, asm, .. } => {
             for t in targets {
-                first.entry(t.var.clone()).or_insert(0);
                 escapes.insert(t.var.clone());
             }
             mark_vars_escape(expr, first, escapes);
@@ -699,7 +718,6 @@ fn mark_stmt_vars_escape(
             if let Some(spec) = asm {
                 for (_, t) in &spec.outputs {
                     if let IrExpr::Var(name, _) = t {
-                        first.entry(name.clone()).or_insert(0);
                         escapes.insert(name.clone());
                     }
                     mark_vars_escape(t, first, escapes);
@@ -711,7 +729,6 @@ fn mark_stmt_vars_escape(
         }
         IrStmt::Declare { vars, init, .. } => {
             for d in vars {
-                first.entry(d.name.clone()).or_insert(0);
                 escapes.insert(d.name.clone());
             }
             if let Some(e) = init {
@@ -719,7 +736,6 @@ fn mark_stmt_vars_escape(
             }
         }
         IrStmt::DeclareArray { var, elements, .. } => {
-            first.entry(var.clone()).or_insert(0);
             escapes.insert(var.clone());
             for e in elements {
                 mark_vars_escape(e, first, escapes);
@@ -745,7 +761,6 @@ fn mark_stmt_vars_escape(
             mark_stmts_vars_escape(else_, first, escapes);
         }
         IrStmt::For { var, iter, body } => {
-            first.entry(var.clone()).or_insert(0);
             escapes.insert(var.clone());
             mark_vars_escape(iter, first, escapes);
             mark_stmts_vars_escape(body, first, escapes);
@@ -809,7 +824,6 @@ fn mark_stmt_vars_escape(
             }
         }
         IrStmt::Function { name, body, .. } => {
-            first.entry(name.clone()).or_insert(0);
             escapes.insert(name.clone());
             mark_stmts_vars_escape(body, first, escapes);
         }
@@ -832,8 +846,7 @@ fn mark_stmt_vars_escape(
         IrStmt::Asm { outputs, inputs, .. } => {
             for (_, t) in outputs {
                 if let IrExpr::Var(name, _) = t {
-                    first.entry(name.clone()).or_insert(0);
-                    escapes.insert(name.clone());
+                            escapes.insert(name.clone());
                 }
                 mark_vars_escape(t, first, escapes);
             }
@@ -879,11 +892,9 @@ fn mark_arith_vars_escape(
 ) {
     match a {
         ArithAst::Var(name) | ArithAst::Ident(name) => {
-            first.entry(name.clone()).or_insert(0);
             escapes.insert(name.clone());
         }
         ArithAst::Index { var, key } => {
-            first.entry(var.clone()).or_insert(0);
             escapes.insert(var.clone());
             mark_arith_vars_escape(key, first, escapes);
         }
@@ -900,12 +911,10 @@ fn mark_arith_vars_escape(
             mark_arith_vars_escape(else_, first, escapes);
         }
         ArithAst::Assign { var, rhs, .. } => {
-            first.entry(var.clone()).or_insert(0);
             escapes.insert(var.clone());
             mark_arith_vars_escape(rhs, first, escapes);
         }
         ArithAst::IncDec { var, .. } => {
-            first.entry(var.clone()).or_insert(0);
             escapes.insert(var.clone());
         }
         ArithAst::Num(_) => {}
@@ -1186,5 +1195,71 @@ mod tests {
         assert_eq!(l.first, 1);
         assert_eq!(l.last, 1);
         assert!(!l.escapes);
+    }
+
+    #[test]
+    fn if_elsif_span_is_not_shrunk() {
+        // v=1; if $v; then echo $v; elif $v; then echo y; fi
+        // Positions: Assign=1, If=2, then-body Output=3. The elsif
+        // condition is walked at the If's own position 2 AFTER the body,
+        // so an overwrite-on-touch span would shrink v's last to 2 and
+        // miss the read at position 3 (a real soundness hole, fixed by
+        // min/max spans).
+        let prog = IrProgram {
+            stmts: vec![
+                assign("v", IrExpr::Int(1)),
+                IrStmt::If {
+                    cond: read("v"),
+                    then: vec![IrStmt::Output {
+                        value: read("v"),
+                        newline: true,
+                        target: None,
+                    }],
+                    elsifs: vec![(
+                        read("v"),
+                        vec![IrStmt::Output {
+                            value: IrExpr::Str("y".to_string(), StrStyle::DoubleQuoted),
+                            newline: true,
+                            target: None,
+                        }],
+                    )],
+                    else_: vec![],
+                },
+            ],
+            ..empty_prog()
+        };
+        let verdicts = analyze_var_lifetimes(&prog);
+        let l = &verdicts.iter().find(|(n, _)| n == "v").unwrap().1;
+        assert_eq!(l.first, 1);
+        assert_eq!(l.last, 3);
+        assert!(!l.escapes);
+    }
+
+    #[test]
+    fn arrow_body_after_expr_span() {
+        // One statement whose expression is `BinOp(Arrow(echo $v), $v)`:
+        // the Arrow body's Output is at position 2 (p+1) and the right
+        // operand is touched at position 1 (p) afterwards, so overwrite
+        // spans reported first=2, last=1 (inverted, missing both reads).
+        use crate::ir::BinOpKind;
+        let arrow = IrExpr::Arrow(vec![IrStmt::Output {
+            value: read("v"),
+            newline: true,
+            target: None,
+        }]);
+        let prog = IrProgram {
+            stmts: vec![IrStmt::Expr(IrExpr::BinOp {
+                lhs: Box::new(arrow),
+                op: BinOpKind::Add,
+                rhs: Box::new(read("v")),
+            })],
+            ..empty_prog()
+        };
+        let verdicts = analyze_var_lifetimes(&prog);
+        let l = &verdicts.iter().find(|(n, _)| n == "v").unwrap().1;
+        assert_eq!(l.first, 1);
+        assert_eq!(l.last, 2);
+        // The closure body also escapes v.
+        assert!(l.escapes);
     }
 }

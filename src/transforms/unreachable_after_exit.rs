@@ -56,6 +56,7 @@ mod tests {
     use super::*;
     use crate::ir::{IrExpr, StrStyle};
 
+
     fn str_(s: &str) -> IrExpr {
         IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted)
     }
@@ -164,6 +165,25 @@ mod tests {
             }
             other => panic!("expected the function, got {other:?}"),
         }
+    }
+
+    /// `pin_uae_truncates`: statements after an `Exit` can never run, so the
+    /// list ends at the exit.
+    #[test]
+    fn the_tail_after_an_exit_is_dropped() {
+        let mut stmts = vec![IrStmt::Exit(None), echo("dead")];
+        assert!(transform(&mut stmts));
+        assert_eq!(stmts.len(), 1);
+        assert!(matches!(stmts[0], IrStmt::Exit(_)));
+    }
+
+    /// `pin_uae_keeps_clean`: a list with no terminator is unchanged.
+    #[test]
+    fn a_list_without_a_terminator_is_kept() {
+        let mut stmts = vec![echo("a"), echo("b")];
+        let before = format!("{stmts:?}");
+        assert!(!transform(&mut stmts));
+        assert_eq!(format!("{stmts:?}"), before);
     }
 }
 

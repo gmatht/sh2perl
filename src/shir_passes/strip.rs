@@ -304,4 +304,55 @@ mod tests {
             other => panic!("not a Block: {other:?}"),
         }
     }
+
+    /// pin pin_continue_verdict — the verdict separates the first-class
+    /// Continue from Break (the model's `is_continue`).
+    #[test]
+    fn the_continue_verdict_separates_continue_from_break() {
+        assert!(is_continue(&IrStmt::Continue));
+        assert!(!is_continue(&IrStmt::Break));
+    }
+
+    /// pin pin_if_arm_continue_spliced — a continue inside an If arm gets
+    /// the step before it (the model's `splice` recurses into If).
+    #[test]
+    fn a_continue_inside_an_if_arm_gets_the_step() {
+        let step = vec![IrStmt::Break]; // any statement stands for the step
+        let if_ = IrStmt::If {
+            cond: IrExpr::Str("$c".into(), StrStyle::DoubleQuoted),
+            then: vec![IrStmt::Continue],
+            elsifs: vec![],
+            else_: vec![],
+        };
+        match splice_continue(if_, step) {
+            IrStmt::If { then, .. } => match &then[0] {
+                IrStmt::Block(b) => {
+                    assert_eq!(b.len(), 2, "step + continue");
+                    assert!(matches!(b[0], IrStmt::Break), "the step is first");
+                    assert!(matches!(b[1], IrStmt::Continue), "the continue is last");
+                }
+                other => panic!("no splice: {other:?}"),
+            },
+            other => panic!("not an If: {other:?}"),
+        }
+    }
+
+    /// pin pin_nested_opaque — a continue inside a nested loop stays put:
+    /// it binds to that loop, so this for must not splice the step (the
+    /// model's `splice` leaves `Stmt::Nested` unchanged).
+    #[test]
+    fn a_continue_inside_a_nested_loop_keeps_no_step() {
+        let step = vec![IrStmt::Break];
+        let nested = IrStmt::While {
+            cond: IrExpr::Str("$c".into(), StrStyle::DoubleQuoted),
+            body: vec![IrStmt::Continue],
+        };
+        match splice_continue(nested, step) {
+            IrStmt::While { body, .. } => assert!(
+                matches!(body.as_slice(), [IrStmt::Continue]),
+                "a nested continue was spliced"
+            ),
+            other => panic!("not a While: {other:?}"),
+        }
+    }
 }

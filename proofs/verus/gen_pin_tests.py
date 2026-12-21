@@ -303,6 +303,17 @@ fn while_true(body: Vec<IrStmt>) -> IrStmt {
     }
 }
 
+/// `for ((;;))`: the C-style loop with a constant-true condition — the
+/// source's SECOND loop arm (`IrStmt::ForInit`, `stmt_terminates`).
+fn forinit_true(body: Vec<IrStmt>) -> IrStmt {
+    IrStmt::ForInit {
+        init: vec![],
+        cond: IrExpr::Bool(true),
+        step: vec![],
+        body,
+    }
+}
+
 fn case_break() -> IrStmt {
     IrStmt::Case {
         discriminant: str_("x"),
@@ -373,6 +384,8 @@ BUILDERS = {
     "loop_with_nested_loop": 'vec![while_true(vec![while_true(vec![IrStmt::Break])]), echo("dead")]',
     "loop_with_break_call": 'vec![while_true(vec![break_or()]), echo("live")]',
     "loop_body_break": 'vec![while_true(vec![IrStmt::Break, echo("dead")])]',
+    "loop_forinit_tail": 'vec![forinit_true(vec![echo("tick")]), echo("dead")]',
+    "loop_forinit_break": 'vec![forinit_true(vec![echo("tick"), IrStmt::Break]), echo("live")]',
     "block_continue": 'vec![IrStmt::Block(vec![echo("a"), IrStmt::Continue, echo("dead")])]',
     "if_exit_then_tail": 'vec![if_false_exit(), echo("live")]',
     "case_exit_then_tail": 'vec![case_exit(), echo("live")]',
@@ -555,6 +568,14 @@ def emit_uae_pin(pin: dict) -> list[str]:
                 '        IrStmt::While { body, .. } => assert_eq!(body.len(), %d, "loop body on %s"),'
                 % (case["body_len"], b),
                 '        other => panic!("expected the loop, got {other:?}"),',
+                "    }",
+            ]
+        if "forinit_body_len" in case:
+            out += [
+                "    match &stmts[0] {",
+                '        IrStmt::ForInit { body, .. } => assert_eq!(body.len(), %d, "for-init body on %s"),'
+                % (case["forinit_body_len"], b),
+                '        other => panic!("expected the for-init loop, got {other:?}"),',
                 "    }",
             ]
         if "block_len" in case:
@@ -2359,6 +2380,341 @@ def emit_sf_pin(pin: dict) -> list[str]:
 
 
 
+EMIT_HELPERS = r'''use super::*;
+
+// Helpers for the hand-written-cluster specs (echo / perl_emit / files_invariant).
+
+/// One `echo`/`printf` exec call as a statement.
+fn re_exec(cmd: &str, words: &[&str]) -> IrStmt {
+    IrStmt::Expr(IrExpr::Call {
+        func: "exec".to_string(),
+        args: vec![
+            IrExpr::Str(cmd.to_string(), StrStyle::DoubleQuoted),
+            IrExpr::Array(
+                words.iter().map(|w| IrExpr::Str(w.to_string(), StrStyle::DoubleQuoted)).collect(),
+            ),
+        ],
+    })
+}
+
+/// One redirect spec around `inner`.
+fn re_redirect(inner: IrStmt, path: &str, mode: &str, fd: Option<i32>) -> IrStmt {
+    IrStmt::Redirect {
+        // record_file_write reads the inner as a Block wrapping the exec,
+        // so the witness wraps it the way the source's own tests do.
+        inner: vec![IrStmt::Block(vec![inner])],
+        redirects: vec![crate::ir::IrRedirect {
+            fd,
+            mode: mode.to_string(),
+            target: IrExpr::Str(path.to_string(), StrStyle::DoubleQuoted),
+            interpolate: false,
+        }],
+    }
+}
+
+/// The real fold under test: the file-record half.
+fn re_record(st: &mut IrStmt, files: &mut std::collections::HashMap<String, String>) -> bool {
+    record_file_write(st, files)
+}
+
+/// A unique witness path.
+fn re_tmp(tag: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir()
+        .join(format!("sh2re_{}_{}_{}", tag, std::process::id(), n))
+        .to_string_lossy()
+        .to_string()
+}
+
+/// What bash writes to `path` for `cmd words` under `>`, as the oracle.
+/// Every word is double-quoted so an embedded space or newline survives.
+fn re_bash_file(cmd: &str, words: &[&str], path: &str, mode: &str) -> String {
+    let _ = mode;
+    let quoted: Vec<String> = words.iter().map(|w| format!("\"{}\"", w.replace('\\', "\\\\"))).collect();
+    let script = format!("{} {} > {}", cmd, quoted.join(" "), path);
+    let _ = std::fs::remove_file(path);
+    let _ = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .status()
+        .expect("bash");
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The map entry the fold leaves for a path, as a string.
+fn re_map_get<'a>(files: &'a std::collections::HashMap<String, String>, path: &str) -> Option<&'a str> {
+    files.get(path).map(String::as_str)
+}
+
+/// Build `echo/printf words > path` (one fd-1 w spec) as a Redirect, the
+/// shape the write fold reads.
+fn rw_write(cmd: &str, words: &[&str], path: &str, mode: &str, fd: Option<i32>) -> IrStmt {
+    let inner = IrStmt::Expr(IrExpr::Call {
+        func: "exec".to_string(),
+        args: vec![
+            IrExpr::Str(cmd.to_string(), StrStyle::DoubleQuoted),
+            IrExpr::Array(
+                words.iter().map(|w| IrExpr::Str(w.to_string(), StrStyle::DoubleQuoted)).collect(),
+            ),
+        ],
+    });
+    IrStmt::Redirect {
+        inner: vec![inner],
+        redirects: vec![crate::ir::IrRedirect {
+            fd,
+            mode: mode.to_string(),
+            target: IrExpr::Str(path.to_string(), StrStyle::DoubleQuoted),
+            interpolate: false,
+        }],
+    }
+}
+
+/// Run the real write fold and return the Perl it emitted (or None if it
+/// refused). The fold replaces the statement with a RawText snippet.
+fn rw_fold(st: &mut IrStmt) -> Option<String> {
+    let fired = native_echo_write_file_stmt(st);
+    if !fired {
+        return None;
+    }
+    match st {
+        IrStmt::RawText(code) => Some(code.clone()),
+        _ => None,
+    }
+}
+'''
+
+def emit_echo_pin(pin: dict) -> list[str]:
+    """One echo/printf pin: run the REAL fold on a literal witness and
+    check what it emits (fires / refuses, and the bytes when it fires)."""
+    name = pin["pin"]
+    # flat words: [cmd, arg1, arg2, ...]
+    words = pin.get("words") or ["echo", "x"]
+    cmd = words[0]
+    args = words[1:]
+    arg_rs = ", ".join(lit(a) for a in args)
+    out = [
+        "",
+        "/// Manifest row: `pin %s` in shir_native_echo_sync.txt." % name,
+        "/// " + pin["note"],
+        "#[test]",
+        "fn %s() {" % name,
+        '    let mut stmt = re_exec("%s", &[%s]);' % (cmd, arg_rs),
+        "    let fired = native_echo_stmt(&mut stmt) || native_printf_stmt(&mut stmt);",
+    ]
+    if pin.get("expect") is None:
+        out += [
+            '    assert!(!fired, "this shape must keep the shell-out");',
+        ]
+    else:
+        out += [
+            '    assert!(fired, "the fold must fire");',
+            "    let text = match &stmt {",
+            "        IrStmt::Block(items) => match items.first() {",
+            "            Some(IrStmt::Output { value: IrExpr::Str(s, _), newline, .. }) => Some((s.clone(), *newline)),",
+            "            _ => None,",
+            "        },",
+            "        _ => None,",
+            "    };",
+            '    let (text, newline) = text.expect("the fold must emit an Output");',
+            '    let text = if newline { format!("{}\n", text) } else { text };',
+            '    assert_eq!(text, %s, "the emitted bytes");' % lit(pin["expect"]),
+        ]
+    out.append("}")
+    return out
+
+
+def emit_record_pin(pin: dict) -> list[str]:
+    """One files_invariant pin: the real record_file_write on a real witness,
+    then bash's own bytes for the same write as the oracle."""
+    name = pin["pin"]
+    # flat words: [cmd, arg1, arg2, ...]
+    words = pin.get("words") or ["echo"]
+    cmd = words[0]
+    args = words[1:]
+    mode = pin.get("mode", "w")
+    fd = pin.get("fd")
+    arg_rs = ", ".join(lit(a) for a in args)
+    out = [
+        "",
+        "/// Manifest row: `pin %s` in shir_native_files_invariant_sync.txt." % name,
+        "/// " + pin["note"],
+        "#[test]",
+        "fn %s() {" % name,
+        "    let mut files: std::collections::HashMap<String, String> = std::collections::HashMap::new();",
+        '    let dir = re_tmp("dir");',
+        '    std::fs::create_dir_all(&dir).expect("witness dir");',
+        '    let path = format!("{}/f", dir);',
+        '    let inner = re_exec("%s", &[%s]);' % (cmd, arg_rs),
+        '    let mut stmt = re_redirect(inner, &path, "%s", %s);'
+        % (mode, ("Some(%d)" % fd) if fd is not None else "None"),
+        "    let fired = re_record(&mut stmt, &mut files);",
+    ]
+    if pin.get("expect") is None:
+        out += [
+            '    assert!(!fired, "the fold must refuse this shape");',
+            '    assert!(!files.contains_key(&path), "a refused write records nothing");',
+        ]
+    else:
+        out += [
+            '    assert!(fired, "the fold must fire");',
+            '    let want = re_bash_file("%s", &[%s], &path, "%s");' % (cmd, arg_rs, mode),
+            '    let got = re_map_get(&files, &path).expect("the map holds the write");',
+            '    assert_eq!(got, want.as_str(), "the map holds bash\'s bytes");',
+        ]
+    out.append("    let _ = &stmt;")
+    out.append("    let _ = &dir;")
+    out.append("}")
+    return out
+
+
+def emit_perl_emit_pin(pin: dict) -> list[str]:
+    """Dispatch a perl_emit pin to the emitter its kind names: `perl_e` for
+    the native_perl_e_stmt fold, `perl_prefix` for perl_print_prefix."""
+    kind = pin.get("kind")
+    if kind == "perl_prefix":
+        return emit_perl_prefix_pin(pin)
+    return emit_perl_e_pin(pin)
+
+
+def emit_perl_e_pin(pin: dict) -> list[str]:
+    """One perl_emit pin: run the REAL native_perl_e_stmt fold and read the
+    emitted @ARGV prelude out of the emitted source, so the test checks the
+    fold's actual output text, not just that it fires."""
+    name = pin["pin"]
+    words = pin.get("words") or ["-e", "print scalar(@ARGV)", "a$b", "c"]
+    arg_rs = ", ".join(lit(w) for w in words)
+    out = [
+        "",
+        "/// Manifest row: `pin %s` in shir_native_perl_emit_sync.txt." % name,
+        "/// " + pin["note"],
+        "#[test]",
+        "fn %s() {" % name,
+        '    let mut stmt = re_exec("perl", &[%s]);' % arg_rs,
+    ]
+    if pin.get("expect") is not None:
+        out += [
+            '    assert!(native_perl_e_stmt(&mut stmt), "the perl -e fold must fire");',
+            "    let src = match &stmt {",
+            "        IrStmt::Block(items) => {",
+            "            let mut out = String::new();",
+            "            for s in items {",
+            '                if let IrStmt::Expr(IrExpr::RawExpr(code)) = s { out.push_str(code); }',
+            "            }",
+            "            out",
+            "        }",
+            "        _ => String::new(),",
+            "    };",
+            '    assert!(src.contains(%s), "the @ARGV prelude must carry the words in order: {src}");'
+            % lit(pin["expect"]),
+        ]
+    else:
+        out += [
+            '    assert!(!native_perl_e_stmt(&mut st), "this shape must keep the shell-out");',
+        ]
+    out.append("    let _ = &stmt;")
+    out.append("}")
+    return out
+
+
+def emit_redirect_write_pin(pin: dict) -> list[str]:
+    """One redirect pin: run the REAL native_echo_write_file_stmt fold on a
+    real witness and assert on the Perl it emitted (or its refusal)."""
+    name = pin["pin"]
+    # The generated fn name: the pin's own, unless the manifest names a
+    # different test (a pin name shared with another spec in the same module).
+    test = pin.get("test", name)
+    words = pin.get("words") or ["echo"]
+    cmd = words[0]
+    args = words[1:]
+    arg_rs = ", ".join(lit(a) for a in args)
+    mode = pin.get("mode", "w")
+    fd = pin.get("fd")
+    path = pin.get("path", "f")
+    computed = pin.get("computed_target", False)
+    two_specs = pin.get("two_specs", False)
+    out = [
+        "",
+        "/// Manifest row: `pin %s` in shir_native_redirect_sync.txt." % name,
+        "/// " + pin["note"],
+        "#[test]",
+        "fn %s() {" % test,
+    ]
+    if computed:
+        out += [
+            "    let inner = IrStmt::Expr(IrExpr::Call {",
+            '        func: "exec".to_string(),',
+            "        args: vec![",
+            '            IrExpr::Str(%s.to_string(), StrStyle::DoubleQuoted),' % lit(cmd),
+            "            IrExpr::Array(vec![" + ", ".join("IrExpr::Str(%s.to_string(), StrStyle::DoubleQuoted)" % lit(a) for a in args) + "]),",
+            "        ],",
+            "    });",
+            "    let mut stmt = IrStmt::Redirect {",
+            "        inner: vec![inner],",
+            "        redirects: vec![crate::ir::IrRedirect {",
+            "            fd: %s," % ("Some(%d)" % fd if fd is not None else "None"),
+            '            mode: %s.to_string(),' % lit(mode),
+            "            target: IrExpr::Call { func: \"getVar\".to_string(), args: vec![IrExpr::Str(%s.to_string(), StrStyle::DoubleQuoted)] }," % lit(path),
+            "            interpolate: false,",
+            "        }],",
+            "    };",
+        ]
+    elif two_specs:
+        # Two redirect specs: the fold must refuse (it knows one output).
+        out += [
+            "    let mut stmt = rw_write(%s, &[%s], %s, %s, %s);"
+            % (lit(cmd), arg_rs, lit(path), lit(mode), ("Some(%d)" % fd) if fd is not None else "None"),
+            "    if let IrStmt::Redirect { redirects, .. } = &mut stmt {",
+            "        redirects.push(crate::ir::IrRedirect {",
+            "            fd: None,",
+            '            mode: "w".to_string(),',
+            "            target: IrExpr::Str(%s.to_string(), StrStyle::DoubleQuoted)," % lit("g"),
+            "            interpolate: false,",
+            "        });",
+            "    }",
+        ]
+    else:
+        out += [
+            "    let mut stmt = rw_write(%s, &[%s], %s, %s, %s);"
+            % (lit(cmd), arg_rs, lit(path), lit(mode), ("Some(%d)" % fd) if fd is not None else "None"),
+        ]
+    has_content = bool(pin.get("expect_contains") or pin.get("expect_absent"))
+    if pin.get("expect") is None and not has_content:
+        out += [
+            '    assert!(rw_fold(&mut stmt).is_none(), "this shape must keep the shell-out");',
+        ]
+    else:
+        out += [
+            '    let code = rw_fold(&mut stmt).expect("the fold must fire");',
+        ]
+        for frag in pin.get("expect_contains", []):
+            out.append('    assert!(code.contains(%s), "the emitted Perl must contain it: {code}");' % lit(frag))
+        for frag in pin.get("expect_absent", []):
+            out.append('    assert!(!code.contains(%s), "the emitted Perl must not contain it: {code}");' % lit(frag))
+    out.append("}")
+    return out
+
+
+def emit_perl_prefix_pin(pin: dict) -> list[str]:
+    """One perl_emit pin for perl_print_prefix: the fold decodes the known
+    escapes and refuses the undefined one, keeping the shell-out."""
+    name = pin["pin"]
+    out = [
+        "",
+        "/// Manifest row: `pin %s` in shir_native_perl_emit_sync.txt." % name,
+        "/// " + pin["note"],
+        "#[test]",
+        "fn %s() {" % name,
+        '    assert_eq!(perl_print_prefix(%s), Some(%s.to_string()), "the fold decodes the known escapes");'
+        % (lit(pin["input"]), lit(pin["expect"])),
+        '    assert_eq!(perl_print_prefix(%s), None, "an undefined escape must refuse");'
+        % lit(pin["refuse_input"]),
+        "}",
+    ]
+    return out
+
+
 FAMILIES = {
     "f1": (RUST_HELPERS, emit_pin),
     "status_reads": (STATUS_HELPERS, emit_status_pin),
@@ -2372,6 +2728,11 @@ FAMILIES = {
     "bc_float": (BCF_HELPERS, emit_bcf_pin),
     "pipelines": (PIPELINES_HELPERS, emit_pipelines_pin),
     "status_folds": (STATUS_FOLDS_HELPERS, emit_sf_pin),
+    "shir_native_echo": (EMIT_HELPERS, emit_echo_pin),
+    "shir_native_perl_emit": (EMIT_HELPERS, emit_perl_emit_pin),
+    "shir_native_files_invariant": (EMIT_HELPERS, emit_record_pin),
+    "perl_prefix": (EMIT_HELPERS, emit_perl_prefix_pin),
+    "shir_native_redirect": (EMIT_HELPERS, emit_redirect_write_pin),
 }
 
 
@@ -2480,7 +2841,14 @@ def flip(spec: dict, text: str, passed: set[str]) -> tuple[str, list[str]]:
     eleven), so a flipped pin with no exec row would be `MAPPED but unrun` to
     check_sync — the exact contradiction this script exists to prevent. Missing
     PASS rows are therefore appended at the end of the [exec] section.
+
+    A pin can share its NAME with another spec's pin (the redirect proof has a
+    `pin_n_clears_the_newline` that is a different test from echo's), so the
+    manifest must name the ACTUAL generated test, not always the pin name.
+    `pin_to_test` carries each pin's emitted test name (the spec's `test`
+    override when it has one).
     """
+    pin_to_test = {p["pin"]: p.get("test", p["pin"]) for p in spec["pins"]}
     changed = []
     lines = text.splitlines()
     have_exec: set[str] = set()
@@ -2489,7 +2857,8 @@ def flip(spec: dict, text: str, passed: set[str]) -> tuple[str, list[str]]:
         # `pin X: UNMIRRORED (...)` (the status_reads manifests).
         m = re.match(r"^pin\s+(\w+)\s*:?\s*(?:->\s*)?UNMIRRORED", line)
         if m and m.group(1) in passed:
-            lines[i] = f"pin {m.group(1)} -> test {m.group(1)}: MAPPED"
+            t = pin_to_test.get(m.group(1), m.group(1))
+            lines[i] = f"pin {m.group(1)} -> test {t}: MAPPED"
             changed.append(m.group(1))
             continue
         # The other direction: a MAPPED row whose test no longer passes must
@@ -2506,7 +2875,8 @@ def flip(spec: dict, text: str, passed: set[str]) -> tuple[str, list[str]]:
         # A MAPPED row that names a hand-written test is re-pointed at the
         # generated one: the evidence must be the test this script ran.
         if m and m.group(1) in passed:
-            want = f"pin {m.group(1)} -> test {m.group(1)}: MAPPED"
+            t = pin_to_test.get(m.group(1), m.group(1))
+            want = f"pin {m.group(1)} -> test {t}: MAPPED"
             if line != want:
                 lines[i] = want
                 changed.append(m.group(1))
@@ -2517,7 +2887,7 @@ def flip(spec: dict, text: str, passed: set[str]) -> tuple[str, list[str]]:
         pin = m.group(1)
         have_exec.add(pin)
         if pin in passed:
-            lines[i] = f"exec {pin} ({pin}): PASS"
+            lines[i] = f"exec {pin} ({pin_to_test.get(pin, pin)}): PASS"
         elif "MAPPED" in line or "PASS" in line:
             lines[i] = f"exec {pin}: UNMIRRORED (its generated test is red)"
     missing = [p for p in passed if p not in have_exec]

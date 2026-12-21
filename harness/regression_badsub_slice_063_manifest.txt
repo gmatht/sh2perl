@@ -1,0 +1,19 @@
+# Bad-substitution slice regression manifest
+# Tracked corpus source: sh2perl/examples/063_04_complex_parameter_expansion.sh line 6
+# Shape under test: echo "${!prefix*[@]:0:3}"
+#
+# This manifest lists the emitted-program refusal control for the bad sliced `!`
+# shape. It is an emitted-program regression, not a JS backend exec smoke test.
+# The JS exec gap is tracked separately in sh2perl/js-backends/EXEC_GAP.md.
+#
+# Current emitted behavior under test:
+#   - emitted program exit: 0
+#   - emitted program stdout marker: RESULT=\u0001SH2BADSUB\u0001
+#
+# Driver:
+#   bash sh2perl/js-backends/run_regression_manifest.sh regression_badsub_slice_063_manifest.txt
+#
+# Control:
+#   sh2perl/harness/regression_badsub_slice_063_test.sh
+#
+harness/regression_badsub_slice_063_test.sh

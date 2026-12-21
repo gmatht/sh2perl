@@ -1,0 +1,46 @@
+# verus-sync-coverage manifest: const_status_cond
+# source sha: const_status_cond=ec942cf9f059  proof sha: ecab96809fcb
+
+[pins]
+pin pin_elsifs_refused -> test if_with_elsif_arms_is_refused: MAPPED
+pin pin_if_false_else -> test if_false_prefixes_the_else_branch: MAPPED
+pin pin_if_negated_true_zero -> test if_negated_true_collapses_to_status_zero: MAPPED
+pin pin_if_true_then -> test if_true_prefixes_the_then_branch: MAPPED
+pin pin_other_cond_untouched -> test a_real_command_condition_is_left_alone: MAPPED
+pin pin_until_false_infinite_with_status_inside -> test until_false_becomes_an_infinite_loop_with_the_status_write_inside: MAPPED
+pin pin_until_false_runs_twice -> test until_false_becomes_an_infinite_loop_with_the_status_write_inside: MAPPED
+pin pin_while_false_zero -> test while_false_collapses_to_a_status_zero_statement: MAPPED
+pin pin_while_true_shape -> test while_true_keeps_the_write_and_drops_the_call: MAPPED
+pin pin_words_refused -> test a_condition_command_with_words_is_refused: MAPPED
+
+[guards]
+guard status_const: PRESENT
+guard status_zero: PRESENT
+guard status_stmt: PRESENT
+guard transform: PRESENT
+guard law rewrite_list: PRESENT
+guard law rewrite_cons: PRESENT
+
+[counts]
+proof-fns: 27
+pins: 10
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_elsifs_refused (if_with_elsif_arms_is_refused): PASS
+exec pin_if_false_else (if_false_prefixes_the_else_branch): PASS
+exec pin_if_negated_true_zero (if_negated_true_collapses_to_status_zero): PASS
+exec pin_if_true_then (if_true_prefixes_the_then_branch): PASS
+exec pin_other_cond_untouched (a_real_command_condition_is_left_alone): PASS
+exec pin_until_false_infinite_with_status_inside (until_false_becomes_an_infinite_loop_with_the_status_write_inside): PASS
+exec pin_until_false_runs_twice (until_false_becomes_an_infinite_loop_with_the_status_write_inside): PASS
+exec pin_while_false_zero (while_false_collapses_to_a_status_zero_statement): PASS
+exec pin_while_true_shape (while_true_keeps_the_write_and_drops_the_call): PASS
+exec pin_words_refused (a_condition_command_with_words_is_refused): PASS

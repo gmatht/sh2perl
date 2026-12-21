@@ -4818,10 +4818,17 @@ pub fn needs_pos_slice_helper(perl_src: &str) -> bool {
 // as the literal word (`ls *.nope` errors on `*.nope`); a bare perl
 // `glob()` would return an EMPTY list and run `ls` with no arguments —
 // listing the directory instead of failing. Matches are returned as the
-// list, sorted, no dotfiles (same as bash's default collation).
+// list, sorted, no dotfiles. Bash sorts pathname expansions with the
+// current locale's collation (strcoll), while Perl's glob() uses byte
+// order — in en_NZ.UTF-8 `ref.txt` sorts before `r.txt` for bash and
+// after it for byte-order glob, which fails 064_hard_to_generate.sh's
+// `*.{txt,log,dat}` loop when run from the repo root. `use locale` is
+// scoped to this sub, so the sort matches bash without changing the
+// collation of the rest of the generated program.
 pub const GLOB_PREAMBLE: &str = r#"sub __sh_glob {
+    use locale;
     my @__g = glob($_[0]);
-    return @__g ? @__g : ($_[0]);
+    return @__g ? sort @__g : ($_[0]);
 }
 "#;
 

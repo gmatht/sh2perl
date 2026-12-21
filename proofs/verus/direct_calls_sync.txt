@@ -1,0 +1,36 @@
+# verus-sync-coverage manifest: direct_calls
+# source sha: direct_calls=bacd8f3db9d2  proof sha: c15172e2cd30
+
+[pins]
+pin pin_bare_call_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_folded_capture_value -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_impure_body_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_other_arrow_shape_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_pure_defined_capture_folds -> test rewrites_capture_of_a_single_definition: MAPPED
+pin pin_redefined_kept -> test refuses_capture_of_a_redefined_function: MAPPED
+pin pin_undefined_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+
+[guards]
+guard call extraction: PRESENT
+guard pure-function gate: PRESENT
+
+[counts]
+proof-fns: 15
+pins: 7
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_bare_call_kept: UNMIRRORED (not executed)
+exec pin_folded_capture_value: UNMIRRORED (not executed)
+exec pin_impure_body_kept: UNMIRRORED (not executed)
+exec pin_other_arrow_shape_kept: UNMIRRORED (not executed)
+exec pin_pure_defined_capture_folds (rewrites_capture_of_a_single_definition): PASS
+exec pin_redefined_kept (refuses_capture_of_a_redefined_function): PASS
+exec pin_undefined_kept: UNMIRRORED (not executed)

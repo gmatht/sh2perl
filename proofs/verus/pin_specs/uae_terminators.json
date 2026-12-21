@@ -70,6 +70,22 @@
       "cases": [{"build": "case_exit_then_tail", "changed": false, "len": 2}]
     },
     {
+      "pin": "pin_escapable_forinit_keeps_the_tail",
+      "kind": "program",
+      "note": "Proof: the MIRROR of `pin_trunc_forinit` — the same const-true `for ((;;))` whose body has a `break` IS escapable, so it is not a terminator and the tail survives (`!terminates`, `trunc` keeps the list). Source: `for ((;;)) do echo tick; break; done; echo live` keeps the live echo and the whole loop body.",
+      "cases": [
+        {"build": "loop_forinit_break", "changed": false, "len": 2, "forinit_body_len": 2}
+      ]
+    },
+    {
+      "pin": "pin_trunc_forinit",
+      "kind": "program",
+      "note": "Proof: a C-style `for` with a constant-true condition (`for ((;;))`) is the source's SECOND loop arm (`stmt_terminates`' ForInit case). With no escaping break it never falls through, so the pass drops the tail after it and keeps the loop with its body. Source: `for ((;;)) do echo tick; done; echo dead` loses the echo.",
+      "cases": [
+        {"build": "loop_forinit_tail", "changed": true, "len": 1, "forinit_body_len": 1}
+      ]
+    },
+    {
       "pin": "pin_top_level_return_keeps_the_tail",
       "kind": "program",
       "note": "Proof: a top-level return does not stop the list (bash errors and continues), but inside a function body it does. Source: the same split, which is the `in_fn` flag the pass threads; an `IrProgram` is the transform's input, so the top-level case is the pre-dispatch statement vector.",

@@ -1,0 +1,36 @@
+# verus-sync-coverage manifest: typeset_attrs
+# source sha: typeset_attrs=801dffa0008f  proof sha: a1eab219c3a1
+
+[pins]
+pin pin_canonical_decimal_folds -> test a_canonical_decimal_integer_folds_to_the_literal: MAPPED
+pin pin_expanded_rhs_refuses -> test an_expanded_rhs_refuses_rather_than_guessing: MAPPED
+pin pin_integer_attribute_is_arithmetic -> test integer_attribute_makes_later_assignments_arithmetic: MAPPED
+pin pin_non_attribute_typeset -> test a_non_attribute_typeset_records_nothing: MAPPED
+pin pin_octal_refuses -> test an_octal_looking_integer_refuses_the_fold: MAPPED
+pin pin_other_variables_left_alone -> test other_variables_are_left_alone: MAPPED
+
+[guards]
+guard apply_attributes: PRESENT
+guard strict_int: PRESENT
+guard is_plain_name: PRESENT
+guard law rewrite_matches_bash: PRESENT
+
+[counts]
+proof-fns: 17
+pins: 6
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_canonical_decimal_folds (a_canonical_decimal_integer_folds_to_the_literal): PASS
+exec pin_expanded_rhs_refuses (an_expanded_rhs_refuses_rather_than_guessing): PASS
+exec pin_integer_attribute_is_arithmetic (integer_attribute_makes_later_assignments_arithmetic): PASS
+exec pin_non_attribute_typeset (a_non_attribute_typeset_records_nothing): PASS
+exec pin_octal_refuses (an_octal_looking_integer_refuses_the_fold): PASS
+exec pin_other_variables_left_alone (other_variables_are_left_alone): PASS

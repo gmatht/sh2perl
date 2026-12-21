@@ -104,3 +104,49 @@ fn self_compare(s: &str) -> Option<bool> {
     };
     Some(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{IrExpr, IrStmt, StrStyle};
+
+    fn test_cond(s: &str) -> IrExpr {
+        IrExpr::Call {
+            func: "test".to_string(),
+            args: vec![IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted)],
+        }
+    }
+
+    /// The condition of an If after the pass.
+    fn fold(s: &str) -> IrExpr {
+        let mut stmts = vec![IrStmt::If {
+            cond: test_cond(s),
+            then: vec![],
+            elsifs: vec![],
+            else_: vec![],
+        }];
+        assert!(transform(&mut stmts), "nothing folded for {s:?}");
+        match &stmts[0] {
+            IrStmt::If { cond, .. } => cond.clone(),
+            other => panic!("not an If: {other:?}"),
+        }
+    }
+
+    /// pin pin_true_ops — a self-comparison with an always-true op folds
+    /// to `true` (`-eq`, `-le`, `-ge`, `=`, `==`).
+    #[test]
+    fn self_comparisons_of_true_ops_fold_true() {
+        for s in ["$a -eq $a", "$a -le $a", "$a -ge $a", "$a = $a"] {
+            assert!(matches!(fold(s), IrExpr::Bool(true)), "did not fold true: {s}");
+        }
+    }
+
+    /// pin pin_false_ops — a self-comparison with an always-false op folds
+    /// to `false` (`-ne`, `-lt`, `-gt`, `!=`).
+    #[test]
+    fn self_comparisons_of_false_ops_fold_false() {
+        for s in ["$a -ne $a", "$a -lt $a", "$a -gt $a", "$a != $a"] {
+            assert!(matches!(fold(s), IrExpr::Bool(false)), "did not fold false: {s}");
+        }
+    }
+}

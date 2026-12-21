@@ -29,7 +29,13 @@ if (!jsPath) {
   console.error('usage: node js-runner.mjs <program.js> [--source file.sh] [--ns sh2-namespace.mjs]');
   process.exit(2);
 }
-if (!nsPath) nsPath = path.join(import.meta.dirname, 'sh2-namespace.mjs');
+if (!nsPath) {
+  // Default namespace lives beside the JS backend target, not beside this
+  // harness runner. Resolve relative to the JS backend tree so the default
+  // points at the real sh2-namespace.mjs the smoke program imports.
+  const runnerFile = import.meta.filename ?? path.join(import.meta.dirname, 'js-runner.mjs');
+  nsPath = path.join(path.dirname(runnerFile), '..', 'js-backends', 'sh2-namespace.mjs');
+}
 if (!name && sourceFile) name = sourceFile;
 if (!name) name = path.basename(jsPath);
 
@@ -41,7 +47,21 @@ try {
   process.exit(2);
 }
 
-const ns = await import(pathToFileURL(nsPath).href);
+const nsSpec = (() => {
+  // Normalize --ns into a resolvable specifier, whether it is already a
+  // file URL, a plain relative path, or an absolute path.
+  try {
+    const asFileUrl = new URL(nsPath, 'file://');
+    if (asFileUrl.protocol === 'file:') {
+      return pathToFileURL(asFileUrl.pathname).href;
+    }
+  } catch {
+    // Not a URL-like input; keep it as-is.
+  }
+  return nsPath;
+})();
+
+const ns = await import(nsSpec);
 const BUILTIN_NAMES = ns.BUILTIN_NAMES || [];
 
 // Security allowlist (same as estree-runner): every WORD token in the source
@@ -60,7 +80,7 @@ if (sourceFile) {
 if (!allowlist) allowlist = [];
 
 const moduleSrc =
-  `import { sh2 } from ${JSON.stringify(nsPath)};\n` +
+  `import { sh2 } from ${JSON.stringify(nsSpec)};\n` +
   `sh2._init(${JSON.stringify(name)}, ${JSON.stringify(positional)});\n` +
   `sh2._setAllowlist(${JSON.stringify([...new Set(allowlist)])});\n` +
   js +

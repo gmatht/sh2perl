@@ -638,7 +638,10 @@ mod tests {
             "python" => &["sh2_strip("],
             "go" => &["pExp("],
             "java" => &["shStrip"],
-            "rs" | "rust" => &["__sh_strip"],
+            // `__sh_strip` is the general affix helper; a `*` at one end is
+            // the cheaper one-slice form (`split_once`/`rsplit_once`), which
+            // is equally native.
+            "rs" | "rust" => &["__sh_strip", "split_once(", "rsplit_once("],
             // Two native forms: a literal-delimiter trim renders inline as
             // `String.prototype.indexOf/lastIndexOf` + `slice`, and a GLOB
             // pattern goes to `sh2.param` (the runtime op this target calls;
@@ -735,9 +738,15 @@ mod tests {
                 // must arrive whole and not truncated at a bracket or a
                 // colon. (perl converts it to a regex; estree lowers a
                 // literal pattern to a delimiter — `#*:` becomes an
-                // `indexOf(":")` slice, so the `*` is consumed by design.)
+                // `indexOf(":")` slice, so the `*` is consumed by design;
+                // rust's `*`-at-one-end forms are one split_once/
+                // rsplit_once slice for the same reason, while every other
+                // pattern still has to arrive verbatim.)
+                let star_consumed = matches!(target, "rs" | "rust")
+                    && matches!(*pat, "*:" | ":*");
                 if !NO_NATIVE_TRIM.contains(&target)
                     && !matches!(target, "perl" | "estree" | "js")
+                    && !star_consumed
                 {
                     assert!(
                         out.contains(pat),

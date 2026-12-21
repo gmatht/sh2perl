@@ -1,0 +1,18 @@
+name: JS backend probes
+
+on: [push, pull_request]
+
+jobs:
+  probes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run primary JS backend probes
+        run: sh2perl/js-backends/run-probes-temp.sh
+      - name: Run go JS backend probes
+        run: sh2perl/backends/go/js-backends/run-probes-temp.sh

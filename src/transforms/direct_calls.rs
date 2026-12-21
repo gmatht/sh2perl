@@ -15,9 +15,8 @@
 //! for JS, and only on the estree.
 //!
 //! This transform makes the resolution at the IR level: when the capture
-//! wraps a DIRECT call of a defined `IrStmt::Function` whose body is a
-//! PURE-OUTPUT function (only `Output` statements and pure arithmetic —
-//! no exec, no writes, no side effects), it rewrites the capture's inner
+//! wraps a DIRECT call of a defined `IrStmt::Function` whose effects are
+//! capturable in-process, it rewrites the capture's inner
 //! `Arrow([Expr(Call …)])` to a bare `Call { func, args }`. The
 //! `Capture { expr: Call }` shape (as opposed to `Capture { expr: Arrow }`)
 //! is the established "capture a SUBPROCESS" vs "capture a FUNCTION" split:
@@ -28,9 +27,9 @@
 //! Only captures whose arrow is EXACTLY one `Expr(Call{func, args})`
 //! where:
 //!   - `func` names a defined `IrStmt::Function` in the same program,
-//!   - that function's body is pure-output (Output + Assign/Declare
-//!     with pure exprs only — no Exec/Pipeline/WriteFile/Capture/
-//!     Background/Subshell/Return/Exit),
+//!   - the shared `function_purity::classify` verdict for that function is
+//!     `Pure` or `Emulable` (output computable in-process, no subprocess),
+//!     never `Impure`,
 //!   - the function is never redefined after this capture site (a
 //!     second `Function { name }` definition later = refuse).
 //! Anything else is left untouched — refuse > guess.
@@ -41,7 +40,10 @@
 //! C/Go/Perl generators each add a `Capture { expr: Call }` arm (run the
 //! function with a fresh output buffer, return the concatenated lines).
 
+use std::collections::HashMap;
+
 use crate::ir::{IrExpr, IrStmt};
+use crate::transforms::function_purity::{classify, Purity};
 
 /// Apply the transform. Returns whether anything changed.
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
@@ -63,76 +65,82 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
         .filter(|(n, _)| defs.iter().filter(|(m, _)| m == n).count() == 1)
         .cloned()
         .collect();
+    // The shared verdict (function_purity::classify) decides whether a
+    // function's effects are capturable in-process. Computed HERE rather
+    // than read from the analysis's static: a bisect may enable
+    // direct-calls without function-purity, and registry order must not
+    // be part of the answer.
+    let pur = classify(stmts);
     let mut c = false;
     for st in stmts.iter_mut() {
-        c |= transform_stmt(st, &fns);
+        c |= transform_stmt(st, &fns, &pur);
     }
     c
 }
 
-fn transform_stmt(st: &mut IrStmt, fns: &[(String, Vec<IrStmt>)]) -> bool {
+fn transform_stmt(st: &mut IrStmt, fns: &[(String, Vec<IrStmt>)], pur: &HashMap<String, Purity>) -> bool {
     let mut c = false;
     match st {
-        IrStmt::Assign { expr, .. } => c |= transform_expr(expr, fns),
+        IrStmt::Assign { expr, .. } => c |= transform_expr(expr, fns, pur),
         IrStmt::If {
             cond,
             then,
             elsifs,
             else_,
         } => {
-            c |= transform_expr(cond, fns);
+            c |= transform_expr(cond, fns, pur);
             for s in then.iter_mut() {
-                c |= transform_stmt(s, fns);
+                c |= transform_stmt(s, fns, pur);
             }
             for (ec, eb) in elsifs.iter_mut() {
-                c |= transform_expr(ec, fns);
+                c |= transform_expr(ec, fns, pur);
                 for s in eb.iter_mut() {
-                    c |= transform_stmt(s, fns);
+                    c |= transform_stmt(s, fns, pur);
                 }
             }
             for s in else_.iter_mut() {
-                c |= transform_stmt(s, fns);
+                c |= transform_stmt(s, fns, pur);
             }
         }
         IrStmt::For { iter, body, .. } => {
-            c |= transform_expr(iter, fns);
+            c |= transform_expr(iter, fns, pur);
             for s in body.iter_mut() {
-                c |= transform_stmt(s, fns);
+                c |= transform_stmt(s, fns, pur);
             }
         }
         IrStmt::While { cond, body } => {
-            c |= transform_expr(cond, fns);
+            c |= transform_expr(cond, fns, pur);
             for s in body.iter_mut() {
-                c |= transform_stmt(s, fns);
+                c |= transform_stmt(s, fns, pur);
             }
         }
         IrStmt::DoWhile { body, cond, .. } => {
             for s in body.iter_mut() {
-                c |= transform_stmt(s, fns);
+                c |= transform_stmt(s, fns, pur);
             }
-            c |= transform_expr(cond, fns);
+            c |= transform_expr(cond, fns, pur);
         }
-        IrStmt::Return(Some(e)) => c |= transform_expr(e, fns),
-        IrStmt::Exit(Some(e)) => c |= transform_expr(e, fns),
+        IrStmt::Return(Some(e)) => c |= transform_expr(e, fns, pur),
+        IrStmt::Exit(Some(e)) => c |= transform_expr(e, fns, pur),
         IrStmt::Function { body, .. } => {
             // a defined function's body may itself contain captures of
             // OTHER pure functions — recurse (its own name stays out)
             for s in body.iter_mut() {
-                c |= transform_stmt(s, fns);
+                c |= transform_stmt(s, fns, pur);
             }
         }
         IrStmt::Subshell(v) | IrStmt::Background(v) | IrStmt::Block(v) | IrStmt::Redirect { inner: v, .. } => {
             for s in v.iter_mut() {
-                c |= transform_stmt(s, fns);
+                c |= transform_stmt(s, fns, pur);
             }
         }
-        IrStmt::Expr(e) => c |= transform_expr(e, fns),
+        IrStmt::Expr(e) => c |= transform_expr(e, fns, pur),
         _ => {}
     }
     c
 }
 
-fn transform_expr(e: &mut IrExpr, fns: &[(String, Vec<IrStmt>)]) -> bool {
+fn transform_expr(e: &mut IrExpr, fns: &[(String, Vec<IrStmt>)], pur: &HashMap<String, Purity>) -> bool {
     let mut c = false;
     match e {
         // the target shape: v=$(sq 3)
@@ -140,41 +148,41 @@ fn transform_expr(e: &mut IrExpr, fns: &[(String, Vec<IrStmt>)]) -> bool {
             // clone the call OUT first — assigning `*expr` below would
             // invalidate a borrow of the old tree
             let direct = match extract_call(&**expr).cloned() {
-                Some(call) if is_defined_pure_function(&call, fns) => Some(call),
+                Some(call) if is_defined_pure_function(&call, fns, pur) => Some(call),
                 _ => None,
             };
             if let Some(call) = direct {
                 *expr = Box::new(call);
                 c = true;
             } else {
-                c |= transform_expr(expr, fns);
+                c |= transform_expr(expr, fns, pur);
             }
         }
         IrExpr::BinOp { lhs, rhs, .. } => {
-            c |= transform_expr(lhs, fns);
-            c |= transform_expr(rhs, fns);
+            c |= transform_expr(lhs, fns, pur);
+            c |= transform_expr(rhs, fns, pur);
         }
         IrExpr::Call { args, .. } => {
             for a in args.iter_mut() {
-                c |= transform_expr(a, fns);
+                c |= transform_expr(a, fns, pur);
             }
         }
-        IrExpr::Index { key, .. } => c |= transform_expr(key, fns),
+        IrExpr::Index { key, .. } => c |= transform_expr(key, fns, pur),
         IrExpr::Ternary { cond, then, else_ } => {
-            c |= transform_expr(cond, fns);
-            c |= transform_expr(then, fns);
-            c |= transform_expr(else_, fns);
+            c |= transform_expr(cond, fns, pur);
+            c |= transform_expr(then, fns, pur);
+            c |= transform_expr(else_, fns, pur);
         }
         IrExpr::Interpolate(parts) => {
             for p in parts.iter_mut() {
                 if let crate::ir::InterpPart::Expr(x) = p {
-                    c |= transform_expr(x, fns);
+                    c |= transform_expr(x, fns, pur);
                 }
             }
         }
         IrExpr::Arrow(body) => {
             for s in body.iter_mut() {
-                c |= transform_stmt(s, fns);
+                c |= transform_stmt(s, fns, pur);
             }
         }
         _ => {}
@@ -182,18 +190,26 @@ fn transform_expr(e: &mut IrExpr, fns: &[(String, Vec<IrStmt>)]) -> bool {
     c
 }
 
-/// Is `call` a `Call { func }` of a DEFINED pure-output function?
-fn is_defined_pure_function(call: &IrExpr, fns: &[(String, Vec<IrStmt>)]) -> bool {
+/// Is `call` a `Call { func }` of a DEFINED function whose shared purity
+/// verdict says its effects are capturable in-process?
+fn is_defined_pure_function(
+    call: &IrExpr,
+    fns: &[(String, Vec<IrStmt>)],
+    pur: &HashMap<String, Purity>,
+) -> bool {
     let func = match call {
         IrExpr::Call { func, .. } => func,
         _ => return false,
     };
-    // a defined function with that name, pure-output body
-    let body = match fns.iter().find(|(n, _)| n == func) {
-        Some((_, b)) => b,
-        None => return false,
-    };
-    body.iter().all(pure_output_stmt)
+    // the redefinition filter already removed ambiguous names
+    if !fns.iter().any(|(n, _)| n == func) {
+        return false;
+    }
+    // Pure (no output at all) and Emulable (output computable in-process)
+    // are both capturable; Impure is not. This is WIDER than the old
+    // structural test in exactly the sound direction: control flow over
+    // pure conditions is still capturable, an Exec never is.
+    matches!(pur.get(func), Some(Purity::Pure) | Some(Purity::Emulable))
 }
 
 /// `Arrow([Expr(Call { func, args })])` → the Call, if that is exactly
@@ -208,51 +224,6 @@ fn extract_call(expr: &IrExpr) -> Option<&IrExpr> {
     }
 }
 
-/// A pure-output statement: Output of a pure expr, or an Assign/Declare
-/// whose value is pure arithmetic/strings (no exec/spawn/capture).
-fn pure_output_stmt(st: &IrStmt) -> bool {
-    match st {
-        IrStmt::Output { value, .. } => pure_expr(value),
-        IrStmt::Assign { expr, .. } => pure_expr(expr),
-        IrStmt::Declare { init: Some(i), .. } => pure_expr(i),
-        IrStmt::Declare { init: None, .. } => true,
-        IrStmt::Expr(e) => pure_expr(e),
-        _ => false,
-    }
-}
-
-fn pure_expr(e: &IrExpr) -> bool {
-    match e {
-        IrExpr::Int(_) | IrExpr::Str(_, _) | IrExpr::Var(_, _) | IrExpr::Range { .. } => true,
-        IrExpr::BinOp { lhs, rhs, .. } => pure_expr(lhs) && pure_expr(rhs),
-        IrExpr::Arith(a, _) => {
-            // arithmetic is pure unless it hides an index read of an
-            // external array — conservative: accept plain var/num trees
-            arith_pure(a)
-        }
-        IrExpr::Interpolate(parts) => parts.iter().all(|p| match p {
-            crate::ir::InterpPart::Lit(_) => true,
-            crate::ir::InterpPart::Expr(x) => pure_expr(x),
-        }),
-        _ => false,
-    }
-}
-
-fn arith_pure(a: &ArithAstRef) -> bool {
-    match a {
-        ArithAstRef::Num(_) | ArithAstRef::Var(_) => true,
-        ArithAstRef::Bin { lhs, rhs, .. } => arith_pure(lhs) && arith_pure(rhs),
-        ArithAstRef::Un { arg, .. } => arith_pure(arg),
-        ArithAstRef::Cond { test, then, else_ } => {
-            arith_pure(test) && arith_pure(then) && arith_pure(else_)
-        }
-        ArithAstRef::Index { .. } => false, // an array read could be a store read
-        _ => false,
-    }
-}
-
-// small alias so the arith walker above reads cleanly
-type ArithAstRef = crate::ir::ArithAst;
 
 #[cfg(test)]
 mod tests {
@@ -320,11 +291,63 @@ mod tests {
         assert!(!transform(&mut stmts));
         assert_eq!(captured_func(&stmts[2]), None, "capture left as an Arrow");
     }
+
+    fn if_echo_fn(name: &str) -> IrStmt {
+        IrStmt::Function {
+            name: name.to_string(),
+            params: vec![],
+            body: vec![IrStmt::If {
+                cond: IrExpr::Int(1),
+                then: vec![IrStmt::Output {
+                    value: IrExpr::Str("y".to_string(), StrStyle::DoubleQuoted),
+                    newline: true,
+                    target: None,
+                }],
+                elsifs: vec![],
+                else_: vec![],
+            }],
+            named_blocks: vec![],
+        }
+    }
+
+    fn exec_fn(name: &str) -> IrStmt {
+        IrStmt::Function {
+            name: name.to_string(),
+            params: vec![],
+            body: vec![IrStmt::Exec {
+                cmd: IrExpr::Str("rm".to_string(), StrStyle::DoubleQuoted),
+                args: vec![],
+                capture: None,
+                redirects: vec![],
+                env: vec![],
+            }],
+            named_blocks: vec![],
+        }
+    }
+
+    /// The shared verdict is WIDER than the old structural test exactly
+    /// where it is still sound: control flow over pure conditions is
+    /// Emulable, so the capture can run in-process.
+    #[test]
+    fn control_flow_pure_output_is_direct_called() {
+        let mut stmts = vec![if_echo_fn("f"), capture_of("f")];
+        assert!(transform(&mut stmts));
+        assert_eq!(captured_func(&stmts[1]), Some("f"));
+    }
+
+    /// …and a body with a real side effect is Impure, so it stays a subprocess.
+    #[test]
+    fn exec_body_is_not_direct_called() {
+        let mut stmts = vec![exec_fn("f"), capture_of("f")];
+        assert!(!transform(&mut stmts));
+        assert_eq!(captured_func(&stmts[1]), None, "impure capture rewritten");
+    }
 }
 
 // name: direct-calls
-// prereqs: [function_purity — the pure-output body test is the weak
-//   form of that analysis; full purity lands when function_purity does]
+// prereqs: [function_purity — CONSUMED: classify() is called in this pass
+//   (not read from a static), so a bisect that enables only direct-calls
+//   still gets the verdict]
 // invariant: `Capture { expr: Arrow([Expr(Call…)]) }` of a DEFINED
 //   pure-output function becomes `Capture { expr: Call }`; every other
 //   capture and every other statement is untouched.

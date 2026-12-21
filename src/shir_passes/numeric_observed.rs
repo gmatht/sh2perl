@@ -86,7 +86,7 @@ enum Use {
 /// value-flow chain of an array ([`NumericObserved::array_chain`]).
 #[derive(Default)]
 pub struct NumericObserved {
-    scalars: HashSet<String>,
+    pub scalars: HashSet<String>,
     params: HashSet<(String, usize)>,
     arrays: HashSet<String>,
     scalar_uses: HashMap<String, Vec<Use>>,

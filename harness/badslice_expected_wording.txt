@@ -1,0 +1,14 @@
+# Bad-slice stderr wording reference (ground truth used by the shared runner)
+# Mirrors the classifier in harness/sh2-namespace.mjs and js-backends/sh2-js-backends-slice.mjs.
+# Two classes:
+#   - name-listing * forms: "bad substitution"
+#   - indirect read without *: "invalid indirect expansion"
+
+# Indirect-read (no *) shapes -> invalid indirect expansion
+bash: ref: invalid indirect expansion          # !ref:0:2, !ref:off, !ref:-off, !ref:off:len
+bash: a[@]: invalid indirect expansion         # !a[@]:0:2
+bash: a[@]: invalid indirect expansion         # !a[@] (no slice) is a good form, out of scope here
+
+# Name-listing (*) shapes -> bad substitution
+bash: !a[*]: bad substitution                  # !a[*]:0:2
+bash: !p*: bad substitution                    # !p*:0:2

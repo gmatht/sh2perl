@@ -1446,7 +1446,7 @@ pub(crate) fn text_filter_rust(src: &str, ops: &str) -> String {
              std::io::ErrorKind::NotFound => \"No such file or directory\".to_string(), \
              std::io::ErrorKind::PermissionDenied => \"Permission denied\".to_string(), \
              std::io::ErrorKind::IsADirectory => \"Is a directory\".to_string(), \
-             _ => format!(\"{}\", __e) } };\n",
+             _ => __e.to_string() } };\n",
         );
     }
     for op in ops.split(';') {
@@ -1505,23 +1505,30 @@ pub(crate) fn text_filter_rust(src: &str, ops: &str) -> String {
                 Some(c) => c,
                 None => return String::new(),
             };
-            let nums: Vec<String> = fields
+            // Zero-based selection, in input order, each once — the
+            // same spelling as FieldExtract (slice 13), over the
+            // multi-line text here. Rendered in place with
+            // `[SEL].contains(i)`; no field vec, no parts vec, no
+            // first-flag dance. W3 slice 14.
+            // The lift admits only a comma list of positive field
+            // numbers (no ranges); fields are 1-based, the rendered
+            // `[SEL]` is 0-based, so subtract one here.
+            let sel: Vec<String> = fields
                 .split(',')
                 .filter(|f| !f.is_empty())
-                .map(|f| format!("{f}usize"))
+                .map(|f| (f.parse::<usize>().unwrap_or(1) - 1).to_string())
                 .collect();
-            let vec_lit = format!("vec![{}]", nums.join(", "));
+            let sel_lit = format!("[{}]", sel.join(", "));
             b.push_str(&format!(
                 "__sh_cur = {{ let __src = __sh_cur.clone(); \
-                 let __fields: Vec<usize> = {vec_lit}; \
                  let __d: char = {dl:?}; let mut __o = String::new(); \
                  if !__src.is_empty() {{ let __body = __src.strip_suffix('\\n') \
                  .unwrap_or(&__src).to_string(); for __l in __body.split('\\n') {{ \
                  if !__l.contains(__d) {{ __o.push_str(__l); }} else {{ \
-                 let __parts: Vec<&str> = __l.split(__d).collect(); let mut __first = true; \
-                 for __f in &__fields {{ if !__first {{ __o.push(__d); }} __first = false; \
-                 __o.push_str(if *__f >= 1 && *__f <= __parts.len() {{ __parts[*__f - 1] }} \
-                 else {{ \"\" }}); }} }} __o.push('\\n'); }} }} __o }};\n",
+                 __o.push_str(&__l.split(__d).enumerate() \
+                 .filter(|(i, _)| {sel_lit}.contains(i)) \
+                 .map(|(_, f)| f).collect::<Vec<&str>>().join(&__d.to_string())); }} \
+                 __o.push('\\n'); }} }} __o }};\n",
                 dl = dl,
             ));
         } else {

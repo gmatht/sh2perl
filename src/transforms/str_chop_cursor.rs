@@ -74,11 +74,16 @@ use crate::ir::{ArithAst, AssignTarget, IrCaseClause, IrExpr, IrStmt, StrStyle};
 use crate::shir_nodes::{FieldGrab, FieldStrip, FieldStripEnd};
 
 /// Env-var kill switch (A/B gates pin it both ways).
+///
+/// The target set is NOT repeated here: `transform_applies` in the central
+/// registry is the one gate that decides which backends accept this offer
+/// (it was `Some("c")` here too, so extending the registry alone left the
+/// transform silently refusing rust).
 fn enabled() -> bool {
     if std::env::var_os("SH2_NO_STR_CHOP_CURSOR").is_some() {
         return false;
     }
-    matches!(crate::transforms::target().as_deref(), Some("c"))
+    crate::transforms::transform_applies("str-chop-cursor")
 }
 
 /// SH2_DBG_CHOP=1: log candidate/refusal reasons (the empirical loop
@@ -2065,6 +2070,38 @@ mod tests {
         // idempotent: nothing left to convert
         assert!(!transform(&mut p));
         crate::transforms::set_target(None);
+    }
+
+    /// The transform's own target check must BE the registry's, not a
+    /// copy: accepting rust is one entry in `transforms::transform_applies`,
+    /// and a private `Some("c")` here silently vetoed it (the audit found
+    /// exactly that).
+    #[test]
+    fn target_gate_is_the_central_one() {
+        crate::transforms::set_target(Some("rs"));
+        assert!(enabled(), "the registry accepts rust");
+        crate::transforms::set_target(Some("perl"));
+        assert!(!enabled(), "the registry refuses perl");
+        crate::transforms::set_target(None);
+        assert!(!enabled(), "the unset target is the byte-pinned path");
+    }
+
+    /// The end-to-end twin of `target_gate_is_the_central_one`: through the
+    /// FULL registry (not a direct `transform` call), a rust target really
+    /// converts. This is the regression pin for the private gate that used
+    /// to veto the offer the registry had just accepted.
+    #[test]
+    fn fires_through_the_registry_on_rust() {
+        crate::transforms::set_target(Some("rs"));
+        let mut p = fire_prog();
+        crate::transforms::apply(&mut p);
+        crate::transforms::set_target(None);
+        let (grabs, strips, params, _) = census(&p);
+        assert_eq!(
+            (grabs, strips, params),
+            (3, 3, 0),
+            "the registry accepts rust but the transform did not convert"
+        );
     }
 
     fn array_append(arr: &str, val: IrExpr) -> IrStmt {

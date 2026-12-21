@@ -750,6 +750,20 @@ mod tests {
         ))])));
     }
 
+    /// `pin_exit_zero_stores_its_own_status`: `exit 0` does NOT read `$?`,
+    /// so it stores its own status and a store before it is dead.
+    #[test]
+    fn an_exit_with_a_status_stores_and_breaks_the_barrier() {
+        assert!(stmt_definitely_stores_status(&IrStmt::Exit(Some(IrExpr::Int(0)))));
+        // a=1; exit 0   →  the assign's store is dead, the exit store is live
+        let live = status_store_liveness(&program(vec![
+            assign("a"),
+            IrStmt::Exit(Some(IrExpr::Int(0))),
+        ]))
+        .expect("localises");
+        assert_eq!(live, vec![false, true]);
+    }
+
     #[test]
     fn stores_before_the_nearest_read_are_dropped() {
         // a=1; echo hi; read   →  only the store the read observes survives
@@ -819,6 +833,60 @@ mod tests {
         let lv = status_liveness(&prog);
         assert_eq!(lv.bodies, vec![("f".to_string(), Some(vec![true, true]))]);
         assert_eq!(lv.main, Some(vec![false, true]));
+    }
+
+    /// `pin_dead_store_is_unobservable`: with no reader, the store that a
+    /// later store overwrites is dead.
+    #[test]
+    fn a_store_overwritten_before_any_read_is_dead() {
+        let live = status_store_liveness(&program(vec![assign("a"), assign("b")]))
+            .expect("localises");
+        assert_eq!(live, vec![false, true]);
+    }
+
+    /// `pin_exit_observes_the_kept_store`: the store the exit code observes
+    /// is kept, so `sys.exit(__sh_rc)` is exact.
+    #[test]
+    fn the_exit_observes_the_kept_store() {
+        let live = status_store_liveness(&program(vec![assign("a"), assign("b")]))
+            .expect("localises");
+        assert_eq!(live.last(), Some(&true), "the exit code's store is live");
+    }
+
+    /// `pin_init_read_needs_the_initialiser`: a read with no live store
+    /// before it observes the register's initial value, so the last store
+    /// here is only the exit code's.
+    #[test]
+    fn a_read_with_no_store_before_it_uses_the_initialiser() {
+        let live = status_store_liveness(&program(vec![read_stmt(), assign("a")]))
+            .expect("localises");
+        assert_eq!(live, vec![false, true]);
+    }
+
+    /// `pin_empty_list`: an empty list has no stores, so there is nothing to
+    /// report — the source returns `None` before scanning.
+    #[test]
+    fn an_empty_list_has_no_liveness_entries() {
+        assert_eq!(list_liveness(&[]), None);
+    }
+
+    /// `pin_single_read_is_live`: a single reading statement's store is the
+    /// exit code, so it is live.
+    #[test]
+    fn a_single_read_is_live() {
+        assert_eq!(list_liveness(&[read_stmt()]), Some(vec![true]));
+    }
+
+    /// `pin_nested_after_write_keeps_the_store`: a statement that does not
+    /// definitely store, whose nested list reads `$?`, keeps the store before
+    /// it — the read inside observes it.
+    #[test]
+    fn a_nested_read_keeps_the_store_before_it() {
+        let nested = IrStmt::Block(vec![read_stmt()]);
+        let live = list_liveness(&[echo_hi(), nested, echo_hi()]).expect("localises");
+        assert_eq!(live[0], true, "the nested read observes the first store: {live:?}");
+        assert_eq!(live[1], true, "the nested statement's own store is observed: {live:?}");
+        assert_eq!(live[2], true, "the last store is the exit code: {live:?}");
     }
 
     #[test]

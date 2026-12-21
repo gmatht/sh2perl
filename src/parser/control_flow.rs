@@ -478,6 +478,12 @@ pub fn parse_case_statement(parser: &mut Parser) -> Result<Command, ParserError>
                                         parser.lexer.tokens.insert(insert_at + j, t.clone());
                                     }
                                 }
+                            } else if !matches!(parser.lexer.peek(), Some(Token::Comment)) && parser.lexer.peek().is_some() {
+                                // Generic escaped character (e.g. `\(`, `\)`): push the
+                                // following token's text and consume it.
+                                if let Some(txt) = parser.lexer.get_raw_token_text().ok() {
+                                    current_pattern.push_str(&txt);
+                                }
                             } else if matches!(parser.lexer.peek(), Some(Token::Comment)) {
                                 // `\#` in a case pattern — eat the '#' as a literal
                                 // and re-inject the rest of the comment line.
@@ -980,9 +986,10 @@ pub fn parse_for_loop(parser: &mut Parser) -> Result<Command, ParserError> {
         }));
     }
 
-    // Variable name
+    // Variable name (allow keywords like `case` to be used as variable names)
     let variable = match parser.lexer.peek() {
         Some(Token::Identifier) => parser.lexer.get_identifier_text()?,
+        Some(Token::Case) => { parser.lexer.next(); "case".to_string() }
         Some(t) => {
             return Err(ParserError::UnexpectedToken {
                 token: t.clone(),

@@ -300,6 +300,27 @@ if (-d '/tmp') {
 }
 ```
 
+## JS backends (shared source)
+
+The JavaScript backends live under `backends/<lang>/`. All of them share one
+copy of the JS backend source at `js-backends/` (the shared source). Each
+backend worktree exposes it as a symlink:
+
+```
+backends/<lang>/js-backends -> ../../js-backends
+```
+
+`backends/go/` is the exception: it keeps a real copy and is the template.
+
+Rules:
+- Do not replace the symlink with a private copy; the shared source is the
+  single copy.
+- A change wanted by all backends goes into `js-backends/`, not into one
+  backend's private copy.
+- A backend that needs a different file uses an overlay (declared in its
+  `BACKEND.md`); overlays are reviewed manually.
+- Verify a backend with `js-backends/run-probes-temp.sh` inside it.
+
 ## Project Structure
 
 ```

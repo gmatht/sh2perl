@@ -1,0 +1,33 @@
+# verus-sync-coverage manifest: frontend_capture_fold
+# source sha: frontend_capture_fold=6c79807c6733  proof sha: 462d75ca352c
+
+[pins]
+pin pin_constant_echo_folds -> test a_constant_echo_capture_folds_to_its_output: MAPPED
+pin pin_flagged_echo_keeps_capture -> test an_echo_with_a_flag_keeps_the_capture: MAPPED
+pin pin_folds_nested_capture -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_real_command_keeps_capture -> test a_real_command_keeps_the_capture: MAPPED
+pin pin_variable_word_keeps_capture -> test a_variable_word_keeps_the_capture: MAPPED
+
+[guards]
+guard fold_expr: PRESENT
+guard fold_stmts: PRESENT
+guard law fold_preserves_value: PRESENT
+
+[counts]
+proof-fns: 12
+pins: 5
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_constant_echo_folds (a_constant_echo_capture_folds_to_its_output): PASS
+exec pin_flagged_echo_keeps_capture (an_echo_with_a_flag_keeps_the_capture): PASS
+exec pin_folds_nested_capture: UNMIRRORED (not executed)
+exec pin_real_command_keeps_capture (a_real_command_keeps_the_capture): PASS
+exec pin_variable_word_keeps_capture (a_variable_word_keeps_the_capture): PASS

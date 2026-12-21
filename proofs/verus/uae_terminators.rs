@@ -18,14 +18,15 @@
 //
 //  The laws:
 //
-//    trunc_list_sound   truncating a list at its first verdict-terminator
+//    trunc_sound        truncating a list at its first verdict-terminator
 //                       preserves the observed trace AND the control signal,
 //                       for every starting state and every list
-//    trunc_stmt_sound   the same under the per-statement recursion the pass
+//    step_trunc         the same under the per-statement recursion the pass
 //                       performs (so a nested body is truncated too)
 //    loop_without_escape_never_falls_through
 //                       a break-free constant-true loop contributes nothing
-//                       after it: the tail's prints never appear
+//                       after it: the tail's prints never appear. Stated for
+//                       BOTH source arms — `While` and `ForInit`
 //    return_truncates_only_a_function_body
 //                       `Return` is a terminator exactly when `in_fn`
 //    break_truncates_its_own_list / continue_… / exit_…
@@ -46,6 +47,8 @@
 //   * `cond_const`/`cond` are the source's `is_true_cond` (`IrExpr::Bool(true)`),
 //     so a `while (( 1 ))` is OUT of this model — its verdict is the
 //     separate `const_true_like` question in the ESTree pass.
+//   * `ForS` stands for the source's `IrStmt::ForInit` arm: only its
+//     `cond_const`/`cond` verdict matters here, so the init/step are dropped.
 //   * `Case { fires, body }`: `fires` is whether the clause matches on this
 //     run. That is the whole point of the refusal: a `case`-nested `exit`
 //     only aborts when a clause matches, so the enclosing statement is not a
@@ -104,12 +107,46 @@
 //        nested in a `Block` ending the list (`blk_ends` added to `trunc`'s
 //        stop condition) -> 30 verified, 1 error, `trunc_sound`'s assertion
 //
+//  ── re-measured 2026-12-13, after the loop law was extended to the
+//     source's SECOND loop arm (`ForInit`, modelled as `ForS`), each mutant
+//     applied alone and the file restored byte-identically (`cmp`) ──
+//
+//    c1  the `ForInit` arm loses its escape test
+//        (`Stmt::ForS { .. } => cond_const && cond`)
+//        -> 30 verified, 1 error, `terminates_stops`' `ForInit` assert
+//    c2  `Return` a terminator at top level (`Stmt::Return => true`)
+//        -> 29 verified, 2 errors, `trunc_sound` and
+//           `return_truncates_only_a_function_body`
+//    restored: 31 verified, 0 errors
+//
 //  The cruder verdict-side spellings (`Stmt::If { .. } => true`,
 //  `Stmt::Case { .. } => true`) are rejected one stage earlier, at
 //  simplification, by `pin_conditional_exit_does_not_deaden` and
 //  `pin_case_exit_may_not_fire`; the two spellings above survive the pins
 //  (which assert only the UNTAKEN shapes, `cond: false` / `fires: false`),
 //  so it is the law, not the pins, that catches them.
+//
+//  -- (see also the mirror witness below, `pin_escapable_forinit_keeps_the_tail`)
+//
+//  ── 2026-12-13, same day: the `ForInit` arm gained an EXECUTED witness.
+//     `pin_trunc_forinit` states the arm on the model's `Stmt::ForS` (a
+//     const-true `for ((;;))`: it terminates, `trunc` keeps exactly the loop
+//     with its body, and the run's trace is the body's print, never the
+//     tail's), and its generated test in
+//     `src/transforms/uae_terminators_pin_tests.rs` drives the REAL
+//     transform on `IrStmt::ForInit { cond: Bool(true), body: [echo tick] }`
+//     followed by `echo dead`. Baseline moved 31 -> 32 verified, so the
+//     counted mutants above shift by one with it: 31/1, 30/2, 31/1 (the
+//     simplification-rejected ones are unchanged). Re-measured by
+//     `mutate.py --only uae`: 7/7 as declared, all files restored.
+//
+//  ── 2026-12-13, same day: the MIRROR witness for that arm.
+//     `pin_escapable_forinit_keeps_the_tail` is the same const-true
+//     `for ((;;))` with a `break` in its body: it IS escapable, so it is NOT
+//     a terminator and `trunc` keeps the loop AND the tail. Its generated
+//     test drives `for ((;;)) do echo tick; break; done; echo live` through
+//     the real transform (unchanged, length 2). Baseline 32 -> 33 verified;
+//     gate entry `33:40`; the manifest reads 12 pins.
 //
 //  ─────────────────────────────────────────────────────────────────────────
 
@@ -587,24 +624,32 @@ pub proof fn return_truncates_only_a_function_body(l: Seq<Stmt>)
 }
 
 /// The loop arm: with no escaping break a constant-true loop contributes
-/// nothing after it.
+/// nothing after it. The source's `stmt_terminates` has a case for `While`
+/// AND one for `ForInit`, so the law is stated for both arms.
 pub proof fn loop_without_escape_never_falls_through(body: Seq<Stmt>, tail: Seq<Stmt>, in_fn: bool)
     requires !escapes(body),
     ensures ({
-        let loop_stmt = Stmt::While { cond_const: true, cond: true, body };
-        terminates(loop_stmt, in_fn)
-            && run(seq![loop_stmt].add(tail), in_fn) == run(seq![loop_stmt], in_fn)
-            && run(seq![loop_stmt].add(tail), in_fn).0 == run(seq![loop_stmt], in_fn).0
+        let while_stmt = Stmt::While { cond_const: true, cond: true, body };
+        let for_stmt = Stmt::ForS { cond_const: true, cond: true, body };
+        terminates(while_stmt, in_fn) && terminates(for_stmt, in_fn)
+            && run(seq![while_stmt].add(tail), in_fn) == run(seq![while_stmt], in_fn)
+            && run(seq![for_stmt].add(tail), in_fn) == run(seq![for_stmt], in_fn)
     }),
 {
     trunc_sound(seq![Stmt::While { cond_const: true, cond: true, body }].add(tail), in_fn);
     terminates_stops(Stmt::While { cond_const: true, cond: true, body }, in_fn);
+    trunc_sound(seq![Stmt::ForS { cond_const: true, cond: true, body }].add(tail), in_fn);
+    terminates_stops(Stmt::ForS { cond_const: true, cond: true, body }, in_fn);
     reveal_with_fuel(step, 2);
     reveal_with_fuel(run, 2);
     assert(run(
         seq![Stmt::While { cond_const: true, cond: true, body }].add(tail),
         in_fn,
     ) == run(seq![Stmt::While { cond_const: true, cond: true, body }], in_fn));
+    assert(run(
+        seq![Stmt::ForS { cond_const: true, cond: true, body }].add(tail),
+        in_fn,
+    ) == run(seq![Stmt::ForS { cond_const: true, cond: true, body }], in_fn));
 }
 
 // ───────────────────────────────────────────────────────────────────── pins ──
@@ -733,6 +778,105 @@ pub proof fn pin_trunc_shapes()
         == seq![forever(seq![Stmt::Print(1)])]) by (compute);
     assert(trunc(seq![Stmt::Print(1), Stmt::Break, Stmt::Print(5)], false)
         == seq![Stmt::Print(1), Stmt::Break]) by (compute);
+}
+
+/// The `ForInit` arm: a C-style `for` with a constant-true condition
+/// (`for ((;;))`) is the source's SECOND loop arm. With no escaping break it
+/// never falls through, so the pass keeps it whole and drops the tail after
+/// it. Witness: `for ((;;)) do echo tick; done; echo dead` — the dead echo
+/// goes, the loop keeps its body, and the loop's own print still happens.
+pub proof fn pin_trunc_forinit()
+    ensures
+        terminates(
+            Stmt::ForS { cond_const: true, cond: true, body: seq![Stmt::Print(1)] },
+            false,
+        ),
+        trunc(seq![
+            Stmt::ForS { cond_const: true, cond: true, body: seq![Stmt::Print(1)] },
+            Stmt::Print(9),
+        ], false) == seq![Stmt::ForS {
+            cond_const: true,
+            cond: true,
+            body: seq![Stmt::Print(1)],
+        }],
+        run(seq![
+            Stmt::ForS { cond_const: true, cond: true, body: seq![Stmt::Print(1)] },
+            Stmt::Print(9),
+        ], false).0 == seq![1],
+{
+    assert(terminates(
+        Stmt::ForS { cond_const: true, cond: true, body: seq![Stmt::Print(1)] },
+        false,
+    )) by (compute);
+    assert(trunc(seq![
+        Stmt::ForS { cond_const: true, cond: true, body: seq![Stmt::Print(1)] },
+        Stmt::Print(9),
+    ], false) == seq![Stmt::ForS {
+        cond_const: true,
+        cond: true,
+        body: seq![Stmt::Print(1)],
+    }]) by (compute);
+    assert(run(seq![
+        Stmt::ForS { cond_const: true, cond: true, body: seq![Stmt::Print(1)] },
+        Stmt::Print(9),
+    ], false).0 == seq![1]) by (compute);
+}
+
+/// The MIRROR of `pin_trunc_forinit`: the same const-true `for ((;;))` whose
+/// body has a `break` IS escapable, so it is not a terminator and the tail
+/// after it survives. Witness: `for ((;;)) do echo tick; break; done; echo
+/// live` — the live echo stays.
+pub proof fn pin_escapable_forinit_keeps_the_tail()
+    ensures
+        escapes(seq![Stmt::Print(1), Stmt::Break]),
+        !terminates(
+            Stmt::ForS {
+                cond_const: true,
+                cond: true,
+                body: seq![Stmt::Print(1), Stmt::Break],
+            },
+            false,
+        ),
+        trunc(seq![
+            Stmt::ForS {
+                cond_const: true,
+                cond: true,
+                body: seq![Stmt::Print(1), Stmt::Break],
+            },
+            Stmt::Print(9),
+        ], false) == seq![
+            Stmt::ForS {
+                cond_const: true,
+                cond: true,
+                body: seq![Stmt::Print(1), Stmt::Break],
+            },
+            Stmt::Print(9),
+        ],
+{
+    assert(escapes(seq![Stmt::Print(1), Stmt::Break])) by (compute);
+    assert(!terminates(
+        Stmt::ForS {
+            cond_const: true,
+            cond: true,
+            body: seq![Stmt::Print(1), Stmt::Break],
+        },
+        false,
+    )) by (compute);
+    assert(trunc(seq![
+        Stmt::ForS {
+            cond_const: true,
+            cond: true,
+            body: seq![Stmt::Print(1), Stmt::Break],
+        },
+        Stmt::Print(9),
+    ], false) == seq![
+        Stmt::ForS {
+            cond_const: true,
+            cond: true,
+            body: seq![Stmt::Print(1), Stmt::Break],
+        },
+        Stmt::Print(9),
+    ]) by (compute);
 }
 
 fn main() {}

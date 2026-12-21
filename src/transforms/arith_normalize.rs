@@ -184,3 +184,80 @@ fn arith(a: &mut ArithAst) -> bool {
     }
     c
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{ArithAst, IrExpr, IrStmt};
+
+    fn var(n: &str) -> ArithAst {
+        ArithAst::Var(n.to_string())
+    }
+    fn num(n: i64) -> ArithAst {
+        ArithAst::Num(n)
+    }
+    fn bin(op: &str, l: ArithAst, r: ArithAst) -> ArithAst {
+        ArithAst::Bin {
+            op: op.to_string(),
+            lhs: Box::new(l),
+            rhs: Box::new(r),
+        }
+    }
+    /// The normalised debug text of one arith tree after the pass.
+    fn norm(a: ArithAst) -> String {
+        let mut stmts = vec![IrStmt::Expr(IrExpr::Arith(Box::new(a), None))];
+        transform(&mut stmts);
+        match &stmts[0] {
+            IrStmt::Expr(IrExpr::Arith(a, _)) => format!("{a:?}"),
+            other => panic!("not arith: {other:?}"),
+        }
+    }
+
+    /// pin pin_zero_add_identity — `0 + x` and `x + 0` are `x`.
+    #[test]
+    fn zero_add_is_the_identity() {
+        let x = format!("{:?}", var("x"));
+        assert_eq!(norm(bin("+", num(0), var("x"))), x);
+        assert_eq!(norm(bin("+", var("x"), num(0))), x);
+    }
+
+    /// pin pin_one_mul_identity — `1 * x` and `x * 1` are `x`.
+    #[test]
+    fn one_mul_is_the_identity() {
+        let x = format!("{:?}", var("x"));
+        assert_eq!(norm(bin("*", num(1), var("x"))), x);
+        assert_eq!(norm(bin("*", var("x"), num(1))), x);
+    }
+
+    /// pin pin_zero_minus_negates — `0 - x` becomes a unary negation.
+    #[test]
+    fn zero_minus_negates() {
+        let out = norm(bin("-", num(0), var("x")));
+        assert_ne!(out, format!("{:?}", bin("-", num(0), var("x"))), "not rewritten");
+        assert!(out.contains("Un"), "not a unary form: {out}");
+    }
+
+    /// pin pin_zero_mul_div_refuse — `0 * x` and `0 / x` are NOT folded
+    /// (0/x would turn a division error into 0).
+    #[test]
+    fn zero_mul_and_zero_div_are_not_folded() {
+        assert_eq!(
+            norm(bin("*", num(0), var("x"))),
+            format!("{:?}", bin("*", num(0), var("x")))
+        );
+        assert_eq!(
+            norm(bin("/", num(0), var("x"))),
+            format!("{:?}", bin("/", num(0), var("x")))
+        );
+    }
+
+    /// pin pin_nonzero_no_fold — `5 - x` is left alone (only the 0 forms
+    /// are identities).
+    #[test]
+    fn a_nonzero_subtraction_is_not_folded() {
+        assert_eq!(
+            norm(bin("-", num(5), var("x"))),
+            format!("{:?}", bin("-", num(5), var("x")))
+        );
+    }
+}

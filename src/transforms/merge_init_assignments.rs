@@ -243,3 +243,513 @@ fn recurse_expr(e: &mut IrExpr) -> bool {
         IrExpr::Ext(_) => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::StrStyle;
+
+    fn declare(name: &str, init: IrExpr) -> IrStmt {
+        IrStmt::Declare {
+            vars: vec![crate::ir::Decl {
+                name: name.to_string(),
+                sigil: None,
+            }],
+            init: Some(init),
+            local: false,
+        }
+    }
+
+    fn assign(name: &str, e: IrExpr) -> IrStmt {
+        IrStmt::Assign {
+            targets: vec![crate::ir::AssignTarget {
+                var: name.to_string(),
+                sigil: None,
+                indices: Vec::new(),
+            }],
+            expr: e,
+            asm: None,
+        }
+    }
+
+    fn output(name: &str) -> IrStmt {
+        IrStmt::Output {
+            value: IrExpr::Var(name.to_string(), None),
+            newline: true,
+            target: None,
+        }
+    }
+
+    fn init_of(st: &IrStmt) -> &Option<IrExpr> {
+        match st {
+            IrStmt::Declare { init, .. } => init,
+            other => panic!("expected a declaration, got {other:?}"),
+        }
+    }
+
+    /// `x=0; x=6` merges to `x=6`: the assignment statement is gone, the
+    /// declaration carries the real first value, and the tail survives.
+    #[test]
+    fn the_declaration_default_merges_into_the_first_assignment() {
+        let mut p = vec![declare("x", IrExpr::Int(0)), assign("x", IrExpr::Int(6)), output("x")];
+        assert!(transform(&mut p));
+        assert_eq!(p.len(), 2, "the assignment statement must be removed");
+        assert_eq!(init_of(&p[0]), &Some(IrExpr::Int(6)));
+        assert_eq!(p[1], output("x"));
+    }
+
+    /// A different name is not a pair: the declaration and the assignment are
+    /// both kept, unchanged.
+    #[test]
+    fn an_assignment_to_another_name_is_refused() {
+        let mut p = vec![declare("x", IrExpr::Int(0)), assign("y", IrExpr::Int(6))];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p));
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// The self-read guard: `x=0; x=x` would change meaning if merged (the
+    /// first value is read), so the pair stays.
+    #[test]
+    fn an_rhs_that_reads_the_name_is_refused() {
+        let mut p = vec![
+            declare("x", IrExpr::Int(0)),
+            assign("x", IrExpr::Var("x".to_string(), None)),
+        ];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p));
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// The purity guard: an RHS that can observe status or throw (here a
+    /// call) keeps the pair intact.
+    #[test]
+    fn an_impure_rhs_is_refused() {
+        let mut p = vec![
+            declare("x", IrExpr::Int(0)),
+            assign(
+                "x",
+                IrExpr::Call {
+                    func: "exec".to_string(),
+                    args: vec![IrExpr::Str("true".to_string(), StrStyle::DoubleQuoted)],
+                },
+            ),
+        ];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p));
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// After a merge the same index is re-checked, so a second adjacent
+    /// assignment folds too: `x=0; x=6; x=7` becomes `x=7`.
+    #[test]
+    fn a_second_adjacent_assignment_folds_too() {
+        let mut p = vec![
+            declare("x", IrExpr::Int(0)),
+            assign("x", IrExpr::Int(6)),
+            assign("x", IrExpr::Int(7)),
+        ];
+        assert!(transform(&mut p));
+        assert_eq!(p.len(), 1);
+        assert_eq!(init_of(&p[0]), &Some(IrExpr::Int(7)));
+    }
+
+    fn declare_uninit(name: &str) -> IrStmt {
+        IrStmt::Declare {
+            vars: vec![crate::ir::Decl {
+                name: name.to_string(),
+                sigil: None,
+            }],
+            init: None,
+            local: false,
+        }
+    }
+
+    fn target(name: &str) -> crate::ir::AssignTarget {
+        crate::ir::AssignTarget {
+            var: name.to_string(),
+            sigil: None,
+            indices: Vec::new(),
+        }
+    }
+
+    fn decl_of(name: &str) -> crate::ir::Decl {
+        crate::ir::Decl {
+            name: name.to_string(),
+            sigil: None,
+        }
+    }
+
+    /// The single-variable guard: one literal init serves two names, so it is
+    /// not the first value of either one. The pair stays.
+    #[test]
+    fn a_multi_variable_declaration_is_refused() {
+        let mut p = vec![
+            IrStmt::Declare {
+                vars: vec![decl_of("x"), decl_of("y")],
+                init: Some(IrExpr::Int(0)),
+                local: false,
+            },
+            assign("x", IrExpr::Int(6)),
+        ];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p), "a two-name declaration must not fold");
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// The literal-default guard: only the emitter's literal default is a
+    /// throwaway initialiser. A computed default may have an effect, so the
+    /// pair stays.
+    #[test]
+    fn a_non_literal_default_is_refused() {
+        let mut p = vec![
+            declare("x", IrExpr::Var("y".to_string(), None)),
+            assign("x", IrExpr::Int(6)),
+        ];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p), "a computed default must not be replaced");
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// No init at all is not a pair: there is no default to replace.
+    #[test]
+    fn a_declaration_without_init_is_refused() {
+        let mut p = vec![declare_uninit("x"), assign("x", IrExpr::Int(6))];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p), "an uninitialised declaration must not fold");
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// The single-target guard: `x=y=6` assigns two names at once, so it is
+    /// not the first value of `x` alone.
+    #[test]
+    fn a_multi_target_assignment_is_refused() {
+        let mut p = vec![
+            declare("x", IrExpr::Int(0)),
+            IrStmt::Assign {
+                targets: vec![target("x"), target("y")],
+                expr: IrExpr::Int(6),
+                asm: None,
+            },
+        ];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p), "a two-target assignment must not fold");
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// The index guard: `x[1]=6` writes one ELEMENT, not the whole variable.
+    /// Folding it into the declaration would drop the element write.
+    #[test]
+    fn an_indexed_target_is_refused() {
+        let mut indexed = target("x");
+        indexed.indices = vec![IrExpr::Int(1)];
+        let mut p = vec![
+            declare("x", IrExpr::Int(0)),
+            IrStmt::Assign {
+                targets: vec![indexed],
+                expr: IrExpr::Int(6),
+                asm: None,
+            },
+        ];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p), "an element write must not fold");
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// The asm guard: an asm-label assignment carries symbol metadata that a
+    /// declaration cannot express.
+    #[test]
+    fn an_assignment_with_asm_is_refused() {
+        let mut p = vec![
+            declare("x", IrExpr::Int(0)),
+            IrStmt::Assign {
+                targets: vec![target("x")],
+                expr: IrExpr::Int(6),
+                asm: Some(crate::ir::AsmSpec {
+                    template: "mov".to_string(),
+                    volatile: false,
+                    outputs: Vec::new(),
+                    inputs: Vec::new(),
+                    clobbers: Vec::new(),
+                }),
+            },
+        ];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p), "an asm assignment must not fold");
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// Accept path for the purity guard: variable reads, arithmetic, ternary,
+    /// defined-or, interpolation and array shapes are pure, so they fold.
+    #[test]
+    fn pure_rhs_shapes_merge() {
+        let v = || IrExpr::Var("y".to_string(), None);
+        let shapes: Vec<(&str, IrExpr)> = vec![
+            ("variable", v()),
+            (
+                "arithmetic",
+                IrExpr::BinOp {
+                    lhs: Box::new(v()),
+                    op: crate::ir::BinOpKind::Add,
+                    rhs: Box::new(IrExpr::Int(1)),
+                },
+            ),
+            (
+                "ternary",
+                IrExpr::Ternary {
+                    cond: Box::new(v()),
+                    then: Box::new(IrExpr::Int(1)),
+                    else_: Box::new(IrExpr::Int(2)),
+                },
+            ),
+            (
+                "defined-or",
+                IrExpr::DefinedOr {
+                    expr: Box::new(v()),
+                    default: Box::new(IrExpr::Int(3)),
+                },
+            ),
+            (
+                "interpolation",
+                IrExpr::Interpolate(vec![
+                    crate::ir::InterpPart::Lit("a".to_string()),
+                    crate::ir::InterpPart::Expr(Box::new(v())),
+                ]),
+            ),
+            ("array", IrExpr::Array(vec![v(), IrExpr::Int(4)])),
+        ];
+        for (label, rhs) in shapes {
+            let mut p = vec![declare("x", IrExpr::Int(0)), assign("x", rhs.clone())];
+            assert!(transform(&mut p), "{label}: a pure rhs must fold");
+            assert_eq!(init_of(&p[0]), &Some(rhs), "{label}: the rhs must land in the init");
+        }
+    }
+
+    /// Refuse path for the self-read guard, nested: the read of `x` hides in
+    /// a ternary, so `x=0; x=(x?1:2)` must stay two statements.
+    #[test]
+    fn a_nested_read_of_the_name_is_refused() {
+        let mut p = vec![
+            declare("x", IrExpr::Int(0)),
+            assign(
+                "x",
+                IrExpr::Ternary {
+                    cond: Box::new(IrExpr::Var("x".to_string(), None)),
+                    then: Box::new(IrExpr::Int(1)),
+                    else_: Box::new(IrExpr::Int(2)),
+                },
+            ),
+        ];
+        let before = format!("{p:?}");
+        assert!(!transform(&mut p), "a nested self-read must not fold");
+        assert_eq!(format!("{p:?}"), before);
+    }
+
+    /// Every container body is visited: a declaration/assignment pair inside
+    /// each statement form folds, so no recursion arm is a no-op.
+    #[test]
+    fn every_container_body_is_recursed() {
+        let cond = || IrExpr::Var("c".to_string(), None);
+        let pair = || vec![declare("x", IrExpr::Int(0)), assign("x", IrExpr::Int(6))];
+        let cases: Vec<(&str, Vec<IrStmt>)> = vec![
+            (
+                "if-then",
+                vec![IrStmt::If {
+                    cond: cond(),
+                    then: pair(),
+                    elsifs: Vec::new(),
+                    else_: Vec::new(),
+                }],
+            ),
+            (
+                "if-elsif",
+                vec![IrStmt::If {
+                    cond: cond(),
+                    then: Vec::new(),
+                    elsifs: vec![(cond(), pair())],
+                    else_: Vec::new(),
+                }],
+            ),
+            (
+                "if-else",
+                vec![IrStmt::If {
+                    cond: cond(),
+                    then: Vec::new(),
+                    elsifs: Vec::new(),
+                    else_: pair(),
+                }],
+            ),
+            (
+                "try-body",
+                vec![IrStmt::Try {
+                    body: pair(),
+                    excepts: Vec::new(),
+                    else_body: Vec::new(),
+                    finally_body: Vec::new(),
+                }],
+            ),
+            (
+                "try-except",
+                vec![IrStmt::Try {
+                    body: Vec::new(),
+                    excepts: vec![crate::ir::TryExcept {
+                        match_expr: None,
+                        as_name: None,
+                        body: pair(),
+                    }],
+                    else_body: Vec::new(),
+                    finally_body: Vec::new(),
+                }],
+            ),
+            (
+                "try-else",
+                vec![IrStmt::Try {
+                    body: Vec::new(),
+                    excepts: Vec::new(),
+                    else_body: pair(),
+                    finally_body: Vec::new(),
+                }],
+            ),
+            (
+                "try-finally",
+                vec![IrStmt::Try {
+                    body: Vec::new(),
+                    excepts: Vec::new(),
+                    else_body: Vec::new(),
+                    finally_body: pair(),
+                }],
+            ),
+            (
+                "for-body",
+                vec![IrStmt::For {
+                    var: "i".to_string(),
+                    iter: IrExpr::Array(Vec::new()),
+                    body: pair(),
+                }],
+            ),
+            (
+                "forinit-init",
+                vec![IrStmt::ForInit {
+                    init: pair(),
+                    cond: cond(),
+                    step: Vec::new(),
+                    body: Vec::new(),
+                }],
+            ),
+            (
+                "forinit-step",
+                vec![IrStmt::ForInit {
+                    init: Vec::new(),
+                    cond: cond(),
+                    step: pair(),
+                    body: Vec::new(),
+                }],
+            ),
+            (
+                "forinit-body",
+                vec![IrStmt::ForInit {
+                    init: Vec::new(),
+                    cond: cond(),
+                    step: Vec::new(),
+                    body: pair(),
+                }],
+            ),
+            (
+                "while-body",
+                vec![IrStmt::While {
+                    cond: cond(),
+                    body: pair(),
+                }],
+            ),
+            (
+                "dowhile-body",
+                vec![IrStmt::DoWhile {
+                    body: pair(),
+                    cond: cond(),
+                    until: false,
+                }],
+            ),
+            (
+                "case-body",
+                vec![IrStmt::Case {
+                    discriminant: cond(),
+                    clauses: vec![crate::ir::IrCaseClause {
+                        patterns: vec!["*".to_string()],
+                        body: pair(),
+                    }],
+                }],
+            ),
+            (
+                "redirect-inner",
+                vec![IrStmt::Redirect {
+                    inner: pair(),
+                    redirects: Vec::new(),
+                }],
+            ),
+            (
+                "function-body",
+                vec![IrStmt::Function {
+                    name: "f".to_string(),
+                    params: Vec::new(),
+                    body: pair(),
+                    named_blocks: Vec::new(),
+                }],
+            ),
+            (
+                "function-named-block",
+                vec![IrStmt::Function {
+                    name: "f".to_string(),
+                    params: Vec::new(),
+                    body: Vec::new(),
+                    named_blocks: vec![("begin".to_string(), pair())],
+                }],
+            ),
+            ("subshell", vec![IrStmt::Subshell(pair())]),
+            ("background", vec![IrStmt::Background(pair())]),
+            ("block", vec![IrStmt::Block(pair())]),
+            (
+                "select-body",
+                vec![IrStmt::Select {
+                    clauses: vec![crate::ir::SelectClause {
+                        comm: "default".to_string(),
+                        target: None,
+                        ch: None,
+                        value: None,
+                        body: pair(),
+                    }],
+                }],
+            ),
+            (
+                "arrow-in-condition",
+                vec![IrStmt::While {
+                    cond: IrExpr::Arrow(pair()),
+                    body: Vec::new(),
+                }],
+            ),
+            (
+                "lambda-in-condition",
+                vec![IrStmt::While {
+                    cond: IrExpr::Lambda {
+                        params: Vec::new(),
+                        body: pair(),
+                    },
+                    body: Vec::new(),
+                }],
+            ),
+        ];
+        for (label, mut p) in cases {
+            assert!(transform(&mut p), "{label}: the nested pair must fold");
+        }
+    }
+
+    /// `pin_mia_pair_agrees`: the merged program is the direct first-value
+    /// program — the same declaration with the same value.
+    #[test]
+    fn the_merged_pair_agrees_with_the_direct_first_value() {
+        let mut merged = vec![declare("x", IrExpr::Int(0)), assign("x", IrExpr::Int(6))];
+        assert!(transform(&mut merged));
+        let mut direct = vec![declare("x", IrExpr::Int(6))];
+        assert!(!transform(&mut direct));
+        assert_eq!(merged, direct, "the pair must fold to the direct declaration");
+    }
+}

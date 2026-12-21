@@ -74,8 +74,12 @@ pub fn purity(name: &str) -> Option<Purity> {
     VERDICTS.with(|c| c.borrow().as_ref().and_then(|m| m.get(name).copied()))
 }
 
-/// Apply the transform (analysis-only — computes + caches the verdicts).
-pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
+/// Classify every top-level function by the call-graph fixpoint.
+///
+/// Pure (no verdict install): `direct_calls` consumes the same map inside
+/// its own pass, so the answer does not depend on registry ORDER or on
+/// both transforms being enabled in a bisect.
+pub fn classify(stmts: &[IrStmt]) -> HashMap<String, Purity> {
     // bodies keyed by function name
     let mut bodies: HashMap<String, Vec<IrStmt>> = HashMap::new();
     for st in stmts.iter() {
@@ -100,6 +104,12 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
             break;
         }
     }
+    v
+}
+
+/// Apply the transform (analysis-only — computes + caches the verdicts).
+pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
+    let v = classify(stmts);
     VERDICTS.with(|c| *c.borrow_mut() = Some(v));
     false // analysis-only
 }
@@ -185,9 +195,135 @@ fn expr_purity(e: &IrExpr, callees: &HashMap<String, Purity>) -> Purity {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AssignTarget, StrStyle};
+
+    fn assign(name: &str) -> IrStmt {
+        IrStmt::Assign {
+            targets: vec![AssignTarget {
+                var: name.to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr: IrExpr::Int(1),
+            asm: None,
+        }
+    }
+
+    fn echo() -> IrStmt {
+        IrStmt::Output {
+            value: IrExpr::Str("hi".to_string(), StrStyle::DoubleQuoted),
+            newline: true,
+            target: None,
+        }
+    }
+
+    fn exec() -> IrStmt {
+        IrStmt::Exec {
+            cmd: IrExpr::Str("rm".to_string(), StrStyle::DoubleQuoted),
+            args: vec![],
+            capture: None,
+            redirects: vec![],
+            env: vec![],
+        }
+    }
+
+    fn fn_def(name: &str, body: Vec<IrStmt>) -> IrStmt {
+        IrStmt::Function {
+            name: name.to_string(),
+            params: vec![],
+            body,
+            named_blocks: vec![],
+        }
+    }
+
+    /// Run the analysis over `stmts` and report the verdict for `name`.
+    fn verdict(stmts: &mut Vec<IrStmt>, name: &str) -> Option<Purity> {
+        clear_verdicts();
+        transform(stmts);
+        purity(name)
+    }
+
+    /// `pin_pure_assign_body`: a body of plain assignments is Pure.
+    #[test]
+    fn an_assignment_body_is_pure() {
+        let mut stmts = vec![fn_def("f", vec![assign("x")])];
+        assert_eq!(verdict(&mut stmts, "f"), Some(Purity::Pure));
+    }
+
+    /// `pin_output_body_emulable`: a body that only echoes is Emulable (the
+    /// value can be computed in-process) but not Pure (it emits bytes).
+    #[test]
+    fn an_echo_body_is_emulable() {
+        let mut stmts = vec![fn_def("f", vec![echo()])];
+        assert_eq!(verdict(&mut stmts, "f"), Some(Purity::Emulable));
+    }
+
+    /// `pin_other_body_impure`: any other statement kind (a shell-out here)
+    /// makes the body Impure.
+    #[test]
+    fn a_shell_out_body_is_impure() {
+        let mut stmts = vec![fn_def("f", vec![assign("x"), exec()])];
+        assert_eq!(verdict(&mut stmts, "f"), Some(Purity::Impure));
+    }
+
+    /// `pin_pure_call_pure`: a call to a Pure callee with pure args is Pure.
+    #[test]
+    fn a_call_to_a_pure_function_is_pure() {
+        let g = fn_def("g", vec![assign("x")]);
+        let f = fn_def(
+            "f",
+            vec![IrStmt::Expr(IrExpr::Call {
+                func: "g".to_string(),
+                args: vec![IrExpr::Int(1)],
+            })],
+        );
+        let mut stmts = vec![g, f];
+        assert_eq!(verdict(&mut stmts, "g"), Some(Purity::Pure));
+        assert_eq!(verdict(&mut stmts, "f"), Some(Purity::Pure));
+    }
+
+    /// `pin_unknown_callee_impure`: a call to a function the program never
+    /// defines is Impure (the conservative direction).
+    #[test]
+    fn a_call_to_an_unknown_function_is_impure() {
+        let f = fn_def(
+            "f",
+            vec![IrStmt::Expr(IrExpr::Call {
+                func: "nowhere".to_string(),
+                args: vec![],
+            })],
+        );
+        let mut stmts = vec![f];
+        assert_eq!(verdict(&mut stmts, "f"), Some(Purity::Impure));
+    }
+
+    /// `pin_impure_arg_taints`: an impure argument taints the call, even to a
+    /// Pure callee.
+    #[test]
+    fn a_capture_argument_taints_a_pure_call() {
+        let g = fn_def("g", vec![assign("x")]);
+        let f = fn_def(
+            "f",
+            vec![IrStmt::Expr(IrExpr::Call {
+                func: "g".to_string(),
+                args: vec![IrExpr::Capture {
+                    expr: Box::new(IrExpr::Arrow(vec![])),
+                    native: false,
+                }],
+            })],
+        );
+        let mut stmts = vec![g, f];
+        assert_eq!(verdict(&mut stmts, "f"), Some(Purity::Impure));
+    }
+}
+
 // name: function-purity
-// prereqs: [none — the call-graph fixpoint is self-contained; feeds
-//   direct-calls (the Emulable verdict gates the capture lowering)]
+// prereqs: [none — the call-graph fixpoint is self-contained; CONSUMED by
+//   direct-calls through classify() (the Pure/Emulable verdict gates the
+//   capture lowering)]
 // invariant: analysis-only; no structural mutation. A function is
 //   Impure unless every statement/expr in its body meets the class —
 //   the meet is the MIN (conservative). The renderers must re-run (or

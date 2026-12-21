@@ -683,4 +683,137 @@ mod tests {
         assert_eq!(ctx.const_vars.get("y"), Some(&crate::ir::VarKind::Var));
         assert_eq!(ctx.const_vars.get("z"), Some(&crate::ir::VarKind::Var));
     }
+
+    // ── the RuntimeFootprint walk (needs_runtime) ─────────────
+
+    use crate::ir::{IrExpr, IrStmt, StrStyle};
+
+    fn footprint(stmts: Vec<IrStmt>) -> bool {
+        let prog = IrProgram {
+            var_storage: vec![],
+            var_nospace: vec![],
+            var_bash_env: vec![],
+            imports: vec![],
+            requires: vec![],
+            stmts,
+            subs: vec![],
+            var_types: vec![],
+            stmt_lines: vec![],
+            var_lengths: vec![],
+            var_const: vec![],
+            var_lifetimes: vec![],
+        };
+        needs_runtime(&prog)
+    }
+
+    fn assign_one(name: &str) -> IrStmt {
+        IrStmt::Assign {
+            targets: vec![crate::ir::AssignTarget {
+                var: name.to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr: IrExpr::Int(1),
+            asm: None,
+        }
+    }
+
+    fn print_hi() -> IrStmt {
+        IrStmt::Output {
+            value: IrExpr::Str("hi".to_string(), StrStyle::DoubleQuoted),
+            newline: true,
+            target: None,
+        }
+    }
+
+    /// `pin_pure_program_free`: assignments are pure data, so the program
+    /// needs no runtime.
+    #[test]
+    fn pure_assignments_need_no_runtime() {
+        assert!(!footprint(vec![assign_one("a"), assign_one("b")]));
+    }
+
+    /// `pin_redirect_marks`: a redirect is a runtime construct, so one
+    /// anywhere in the program marks it runtime-full.
+    #[test]
+    fn a_redirect_marks_the_runtime() {
+        let redirect = IrStmt::Redirect {
+            inner: vec![print_hi()],
+            redirects: vec![],
+        };
+        assert!(footprint(vec![assign_one("a"), redirect]));
+    }
+
+    /// `pin_capture_marks`: a command substitution is a runtime construct.
+    #[test]
+    fn a_capture_marks_the_runtime() {
+        let capture = IrStmt::Assign {
+            targets: vec![crate::ir::AssignTarget {
+                var: "v".to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr: IrExpr::Capture {
+                expr: Box::new(IrExpr::Arrow(vec![])),
+                native: false,
+            },
+            asm: None,
+        };
+        assert!(footprint(vec![assign_one("a"), capture]));
+    }
+
+    /// `pin_pipeline_marks`: a pipeline is a runtime construct.
+    #[test]
+    fn a_pipeline_marks_the_runtime() {
+        let pipeline = IrStmt::Pipeline {
+            stages: vec![vec![print_hi()]],
+            last_output: None,
+            capture: None,
+            cmd_str: None,
+        };
+        assert!(footprint(vec![pipeline]));
+    }
+
+    /// `pin_pure_calls_free`: a pure call and a stdout write are in the
+    /// runtime-free fragment.
+    #[test]
+    fn pure_calls_and_output_need_no_runtime() {
+        let call = IrStmt::Expr(IrExpr::Call {
+            func: "test".to_string(),
+            args: vec![IrExpr::Str("-n x".to_string(), StrStyle::DoubleQuoted)],
+        });
+        assert!(!footprint(vec![call, print_hi()]));
+    }
+
+    /// `pin_impure_call_marks`: a shell-out is a runtime construct.
+    #[test]
+    fn a_shell_out_marks_the_runtime() {
+        let exec = IrStmt::Exec {
+            cmd: IrExpr::Str("rm".to_string(), StrStyle::DoubleQuoted),
+            args: vec![],
+            capture: None,
+            redirects: vec![],
+            env: vec![],
+        };
+        assert!(footprint(vec![exec]));
+    }
+
+    /// `pin_true_claims_nothing`: a statement the walk models as claiming
+    /// nothing — bare control flow — adds no runtime construct, so the only
+    /// verdict it can force is "no claim" (the `{}` arm of `stmt_needs`).
+    #[test]
+    fn a_control_flow_statement_claims_nothing() {
+        assert!(!footprint(vec![IrStmt::Break, IrStmt::Continue]));
+    }
+
+    /// `pin_false_is_all_pure`: on the witness program the false verdict is
+    /// the all-pure licence (data, pure call, stdout write, in that order).
+    #[test]
+    fn a_runtime_free_verdict_covers_the_whole_program() {
+        let call = IrStmt::Expr(IrExpr::Call {
+            func: "arith".to_string(),
+            args: vec![IrExpr::Str("1+2".to_string(), StrStyle::DoubleQuoted)],
+        });
+        assert!(!footprint(vec![assign_one("a"), call, print_hi()]));
+    }
 }

@@ -71,14 +71,14 @@ pub fn transform_applies(name: &str) -> bool {
                     "c" | "js" | "estree" | "perl" | "go" | "rs" | "rust" | "zig" | "java" | "python" | "sh" | "glsl" | "glslv"
                 ),
                 "text-ops" => crate::transforms::planner::emits_renderable_nodes(&t),
-                // str-chop-cursor EMITS FieldGrab/FieldStrip — C renders
-                // them today; a backend accepts the offer by adding the
-                // two render arms and its target here (§11 marketplace;
-                // split-in-place's Ext(Split) precedent).
-                "str-chop-cursor" => matches!(t.as_str(), "c"),
-                // str-splice-fold EMITS StrSplice — C's capacity-guarded
-                // store arm consumes it today (same §11 offer).
-                "str-splice-fold" => matches!(t.as_str(), "c"),
+                // str-chop-cursor EMITS FieldGrab/FieldStrip/FieldStripEnd
+                // — C and rust render them today; a backend accepts the
+                // offer by adding the render arms and its target here
+                // (§11 marketplace; split-in-place's Ext(Split) precedent).
+                "str-chop-cursor" => matches!(t.as_str(), "c" | "rs" | "rust"),
+                // str-splice-fold EMITS StrSplice — C's fused store and
+                // python's plain-slice concat consume it (same §11 offer).
+                "str-splice-fold" => matches!(t.as_str(), "c" | "python"),
                 // not-identity-flip: rust only (the Perl Eq/Ne
                 // asymmetry — not_identity's module doc).
                 "not-identity-flip" => matches!(t.as_str(), "rs" | "rust"),
@@ -129,16 +129,30 @@ pub fn transform_applies(name: &str) -> bool {
         // precedent that resolves the regressing test).
         "split-in-place" => matches!(target().as_deref(), Some("c")),
         // str-chop-cursor: the front-chop pair → one O(1) cursor, emitting
-        // the shared FieldGrab/FieldStrip nodes. Only the C renderer has
-        // the two arms today (text-ops/split-in-place precedent — the
+        // the shared FieldGrab/FieldStrip/FieldStripEnd nodes. C and rust
+        // have the render arms (text-ops/split-in-place precedent — the
         // core declines to emit nodes the target cannot consume).
-        "str-chop-cursor" => matches!(target().as_deref(), Some("c")),
+        "str-chop-cursor" => matches!(target().as_deref(), Some("c" | "rs" | "rust")),
         // str-splice-fold: the two-slice Interpolate → the shared
         // StrSplice node (the per-pixel row splice in MIMEcroft's
-        // rasterizer). Only the C renderer has the value + capacity-
-        // guarded store arms today (str-chop-cursor precedent — a backend
-        // accepts the §11 offer by adding its arms and its name here).
-        "str-splice-fold" => matches!(target().as_deref(), Some("c")),
+        // rasterizer). C's fused store and python's plain-slice concat
+        // consume it (str-chop-cursor precedent — a backend accepts the
+        // §11 offer by adding its arms and its name here).
+        //
+        // §11 AUDIT (2026-12-20): of the C-only offers, only
+        // str-chop-cursor had a cross-backend payoff, and rust accepted it
+        // (O(1) cursor vs repeated strips). Of the rest:
+        //   str-splice-fold  python ACCEPTS: its fallback wraps every slice
+        //                    in an array-or-scalar test (`__sh_jv`), which
+        //                    the node's plain scalar base makes redundant;
+        //                    rust DECLINES: its fallback is already ONE
+        //                    format! with no join temp (measured:
+        //                    `format!("{}{}{}", b.chars().take(2)…, "XY",
+        //                    b.chars().skip(4)…)`), so an arm would only
+        //                    re-spell the same text;
+        //   split-in-place   the flag only saves C's for-in tokenizer copy;
+        //   fbdev-gpu-calls  the framebuffer device is C's.
+        "str-splice-fold" => matches!(target().as_deref(), Some("c" | "python")),
         // not-identity-flip: the ¬(a OP b) → flipped-OP rewrite, only
         // where the renderer's operator pairs are EXACT complements.
         // Verified rust: `==`/`!=`, `<`/`>=`, and the `Ne(X,"")`
@@ -198,6 +212,7 @@ pub mod cat_read; // `cat [-n] FILE` → ForEachLine streaming loop (native in e
 pub mod cat_heredoc; // `cat <<'EOF'` (literal body) → a native Output print (retires the `bash -c` spawn; output-line-fold then makes it a line print)
 pub mod process_subst;
 pub mod ternary_desugar; // C frontend's `ternary(cond,a,b)` call → backend-neutral Ternary + test-call (non-estree backends)
+pub mod method_lowerings; // OFFER: `getVar(N).abs()` → ternary; statement `getVar(N).reverse()` → setVar(N, arrayItems(N).reverse())
 pub mod seq_range_for; // worker-submitted: `for i in $(seq A B)` → native numeric range loop
 /// Registered transforms. The estree worker APPENDS entries here (and a
 /// `pub mod <name>;` above) when a worker-submitted transform is accepted
@@ -394,10 +409,14 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         // carries the op and the renderers erase/accept at entry.
         //
         // New transforms merged from the workspace (core-requests/transforms/done).
-        // Analyses (escape-classes, function-purity, background-decide, i32-provable)
-        // compute statics the renderer hooks read; direct-calls / for-recovery /
+        // Analyses (escape-classes, function-purity, i32-provable) compute
+        // statics the renderer hooks read; direct-calls / for-recovery /
         // bc-float-clean make structural rewrites.
-        ("background-decide", background_decide::transform),
+        //
+        // background-decide is UNREGISTERED (2026-12-20 audit): its verdict
+        // had no reader, so every compile paid for the classification and no
+        // renderer used it. Re-register it in the same change as its first
+        // consumer (see docs/shir-consumption-audit.md).
         ("bc-float-clean", bc_float_clean::transform),
         ("direct-calls", direct_calls::transform),
         ("escape-classes", escape_classes::transform),
@@ -511,6 +530,13 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         // gate; the census in split_inplace was hardened for activation:
         // full read+write coverage, eval/unknown refusal.)
         ("split-in-place", crate::shir_passes::split_inplace::transform),
+        // method-lowerings: backend-neutral method calls a frontend emits
+        // as MethodCall nodes — `abs` on an int receiver and `reverse` on
+        // an array receiver. The A1 ingress runs it for every frontend;
+        // the shell pipeline never emits these nodes, so it is a no-op
+        // there. `unwrap_or_default` stays in the frontend (its default
+        // depends on the frontend's type inference).
+        ("method-lowerings", method_lowerings::transform),
     ]
 }
 
@@ -626,10 +652,15 @@ mod tests {
     }
 
     #[test]
-    fn str_chop_cursor_gated_to_c_only() {
-        // The FieldGrab/FieldStrip render arms exist only in c_backend;
-        // every other backend accepts the offer by extending this gate.
+    fn str_chop_cursor_gated_to_c_and_rust() {
+        // The FieldGrab/FieldStrip/FieldStripEnd render arms exist in
+        // c_backend and rust_backend; every other backend accepts the
+        // offer by extending this gate.
         set_target(Some("c"));
+        assert!(transform_applies("str-chop-cursor"));
+        set_target(Some("rs"));
+        assert!(transform_applies("str-chop-cursor"));
+        set_target(Some("rust"));
         assert!(transform_applies("str-chop-cursor"));
         set_target(Some("perl"));
         assert!(!transform_applies("str-chop-cursor"));
@@ -640,12 +671,16 @@ mod tests {
     }
 
     #[test]
-    fn str_splice_fold_gated_to_c_only() {
-        // The StrSplice value + capacity-guarded store arms exist only in
-        // c_backend; the unset target is the byte-pinned embed/A1-export
-        // path and must skip (str-chop-cursor precedent).
+    fn str_splice_fold_gated_to_c_and_python() {
+        // The StrSplice arms exist in c_backend and python_backend; the
+        // unset target is the byte-pinned embed/A1-export path and must
+        // skip (str-chop-cursor precedent).
         set_target(Some("c"));
         assert!(transform_applies("str-splice-fold"));
+        set_target(Some("python"));
+        assert!(transform_applies("str-splice-fold"));
+        set_target(Some("rs"));
+        assert!(!transform_applies("str-splice-fold"));
         set_target(Some("perl"));
         assert!(!transform_applies("str-splice-fold"));
         set_target(Some("estree"));

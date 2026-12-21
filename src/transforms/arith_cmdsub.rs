@@ -50,6 +50,16 @@ pub fn placeholder(i: usize) -> String {
 /// Split one arithmetic text into (rewritten text, capture expressions), or
 /// `None` when any substitution is not a single capture-able command.
 fn lift_text(text: &str) -> Option<(String, Vec<IrExpr>)> {
+    // Placeholder hygiene: the renderer binds `__sh_acap{i}` to capture `i`,
+    // so a variable of that name in the USER's arithmetic text would be
+    // silently overwritten (bash reads the variable, the lowered form reads
+    // the capture). Refuse the lift when the text mentions that prefix — a
+    // superset of the names this call could generate, because
+    // `__sh_acap99` is also `placeholder(99)` for a call with 100 captures.
+    // A refusal leaves the shell-text path in place, which is correct.
+    if text.contains("__sh_acap") {
+        return None;
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut caps: Vec<IrExpr> = Vec::new();
@@ -363,6 +373,26 @@ mod tests {
         let before = format!("{:?}", p.stmts);
         assert_eq!(transform_program(&mut p), 0);
         assert_eq!(format!("{:?}", p.stmts), before);
+    }
+
+    #[test]
+    fn a_text_that_names_a_placeholder_is_not_lifted() {
+        // The placeholder hygiene gate: the pass must not lift a text that
+        // reads a name it would bind, because the binding would clobber the
+        // user's variable (`n=$(( __sh_acap0 + 1 ))` with `__sh_acap0=100`
+        // would change value). Refusing keeps the shell-text path.
+        let mut p = program("n=$(( __sh_acap0 + $(wc -l < /etc/passwd) ))\n");
+        let before = format!("{:?}", p.stmts);
+        assert_eq!(transform_program(&mut p), 0);
+        assert_eq!(format!("{:?}", p.stmts), before);
+    }
+
+    #[test]
+    fn a_placeholder_named_far_beyond_the_capture_count_is_refused() {
+        // The guard is the `__sh_acap` prefix, not the exact names this call
+        // generates, so `__sh_acap99` refuses too (conservative by design).
+        let mut p = program("n=$(( __sh_acap99 + $(wc -l < /etc/passwd) ))\n");
+        assert_eq!(transform_program(&mut p), 0);
     }
 
     #[test]

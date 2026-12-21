@@ -1122,6 +1122,33 @@ mod tests {
         IrStmt::While { cond, body }
     }
 
+    /// `pin_shapes_agree`: both restructured shapes keep the program's tail
+    /// statement where it was — a backward-goto `while` and a forward-goto
+    /// `if` both append the tail verbatim.
+    #[test]
+    fn both_shaped_tails_are_kept() {
+        let backward = run(vec![
+            assign_stmt("i", IrExpr::Int(0)),
+            label("loop"),
+            if_cond(vec![goto("loop")]),
+            output("tail"),
+        ]);
+        assert!(
+            matches!(backward.last(), Some(IrStmt::Output { .. })),
+            "backward shape dropped the tail: {backward:?}"
+        );
+        let forward = run(vec![
+            if_cond(vec![goto("end")]),
+            output("skipped"),
+            label("end"),
+            output("tail"),
+        ]);
+        assert!(
+            matches!(forward.last(), Some(IrStmt::Output { .. })),
+            "forward shape dropped the tail: {forward:?}"
+        );
+    }
+
     /// t27: backward guarded goto -> while-true loop with inverted exit
     #[test]
     fn backward_goto_becomes_while() {

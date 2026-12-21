@@ -327,3 +327,89 @@ fn literal_key_arith(k: &ArithAst) -> bool {
 // scope: offered to estree (owner — supersedes liftLocalVars/
 //   nativeArrays), c, go, perl, sh
 // updates: none (first offer)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AssignTarget, StrStyle};
+
+    fn lit(s: &str) -> IrExpr {
+        IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted)
+    }
+
+    fn assign(var: &str, indices: Vec<IrExpr>, e: IrExpr) -> IrStmt {
+        IrStmt::Assign {
+            targets: vec![AssignTarget {
+                var: var.to_string(),
+                sigil: None,
+                indices,
+            }],
+            expr: e,
+            asm: None,
+        }
+    }
+
+    fn class(stmts: &mut Vec<IrStmt>, name: &str) -> Option<EscapeClass> {
+        clear_verdicts();
+        transform(stmts);
+        verdict(name)
+    }
+
+    /// pin pin_plain_scalar_local — a scalar used by name in one scope is
+    /// Local (class 0): the model's `is_local` case.
+    #[test]
+    fn a_plain_scalar_in_one_scope_is_local() {
+        let mut p = vec![
+            assign("x", vec![], lit("1")),
+            assign("y", vec![], IrExpr::Var("x".to_string(), None)),
+        ];
+        assert_eq!(class(&mut p, "x"), Some(EscapeClass::Local));
+    }
+
+    /// pin pin_native_array — an array written at literal keys only is
+    /// NativeArray (class 2).
+    #[test]
+    fn a_literal_keyed_array_is_a_native_array() {
+        let mut p = vec![
+            IrStmt::DeclareArray {
+                var: "arr".to_string(),
+                sigil: None,
+                elements: vec![],
+            },
+            assign("arr", vec![IrExpr::Int(0)], lit("a")),
+            assign("arr", vec![IrExpr::Int(1)], lit("b")),
+        ];
+        assert_eq!(class(&mut p, "arr"), Some(EscapeClass::NativeArray));
+    }
+
+    /// pin pin_dynamic_key_store_array — an array indexed with a non-literal
+    /// key is StoreArray (class 3): the key defeats the native layout.
+    #[test]
+    fn a_dynamic_key_array_stays_in_the_store() {
+        let mut p = vec![
+            IrStmt::DeclareArray {
+                var: "arr".to_string(),
+                sigil: None,
+                elements: vec![],
+            },
+            assign("arr", vec![lit("$k")], lit("a")),
+        ];
+        assert_eq!(class(&mut p, "arr"), Some(EscapeClass::StoreArray));
+    }
+
+    /// pin pin_two_scopes_store — a name touched at top level and inside a
+    /// function is Store (class 1): it cannot be one native binding.
+    #[test]
+    fn a_name_used_in_two_scopes_is_a_store() {
+        let mut p = vec![
+            assign("g", vec![], lit("1")),
+            IrStmt::Function {
+                name: "f".to_string(),
+                params: vec![],
+                body: vec![assign("g", vec![], lit("2"))],
+                named_blocks: vec![],
+            },
+        ];
+        assert_eq!(class(&mut p, "g"), Some(EscapeClass::Store));
+    }
+}

@@ -1,0 +1,40 @@
+# verus-sync-coverage manifest: c_process_subst
+# source sha: c_backend=1efaf9332817  proof sha: d372f563ecba
+
+[pins]
+pin pin_c_render_agrees -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_call_preserves_output -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_out_preserves_input -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_seq_no_residue -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_seq_preserves_output -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_status_is_rm_zero -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+
+[guards]
+guard ps_cleanup_tmps: PRESENT
+guard emit_ps_cleanup: PRESENT
+guard emit_ps_cleanup_native: PRESENT
+guard __ps_tmp temp naming: PRESENT
+guard tmpfile() temp creation: PRESENT
+guard procsub cleanup rm: PRESENT
+guard law render_agrees_with_lower: PRESENT
+guard law render_in_preserves_output: PRESENT
+
+[counts]
+proof-fns: 13
+pins: 6
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_c_render_agrees: UNMIRRORED (not executed)
+exec pin_call_preserves_output: UNMIRRORED (not executed)
+exec pin_out_preserves_input: UNMIRRORED (not executed)
+exec pin_seq_no_residue: UNMIRRORED (not executed)
+exec pin_seq_preserves_output: UNMIRRORED (not executed)
+exec pin_status_is_rm_zero: UNMIRRORED (not executed)
