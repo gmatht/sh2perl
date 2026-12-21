@@ -222,11 +222,7 @@ function builtin(name, args = [], env = undefined, specs = undefined) {
   if (env && typeof env === 'object') {
     for (const [k, v] of Object.entries(env)) process.env[k] = String(v);
   }
-  const flat = [];
-  for (const a of args) {
-    if (Array.isArray(a)) flat.push(...a.map(String));
-    else flat.push(String(a));
-  }
+  const flat = flattenArgList(args, String);
   for (const a of flat) {
     if (typeof a === 'string' && (a === BADSUB_MAGIC || a === ARITH_BAD_MAGIC)) {
       this.lastExit = 1;
@@ -238,17 +234,7 @@ function builtin(name, args = [], env = undefined, specs = undefined) {
     throw new Error(`sh2.builtin: '${name}' is not a sync builtin`);
   }
   if (Array.isArray(specs) && specs.length > 0) {
-    const saved = { ...this.fdTargets };
-    const persistent = specs.filter((x) => x && x.persist);
-    try {
-      if (!this._applyRedirectSpecs(specs, saved, true)) return false;
-      const r = fn.call(this, flat, env);
-      this._ensureRedirectFiles(specs);
-      return r;
-    } finally {
-      this.fdTargets = saved;
-      this._applyRedirectSpecs(persistent, saved, false);
-    }
+    return this._withRedirects(specs, () => fn.call(this, flat, env));
   }
   return fn.call(this, flat, env);
 }
@@ -378,56 +364,51 @@ async function _finish() {
   // no-op for the smoke scope — no pending capture work to join
 }
 
+// writeTarget(sh, t, text) — the fd-table arms emit and emitErr share.
+// Returns true when the target consumed the write; false leaves it to the
+// caller's stream (stdout for fd 1, stderr for fd 2).
+function writeTarget(sh, t, text) {
+  const s = String(text);
+  if (t.kind === 'capture') {
+    t.buf = (typeof t.buf === 'string' ? t.buf : '') + s;
+    return true;
+  }
+  if (t.kind === 'discard') return true; // >/dev/null (and friends) — drop
+  if (t.kind === 'file') {
+    // fd-table files are append-only sinks; 'w' truncates at install time.
+    fs.appendFileSync(t.target, s, 'utf8');
+    return true;
+  }
+  if (t.kind === 'closed') {
+    sh.lastExit = 1;
+    return true;
+  }
+  return false;
+}
+
 function emit(sh, text) {
   const t = sh.fdTargets[1];
   if (!t) { process.stdout.write(String(text)); return; }
-  if (t.kind === 'capture') {
-    if (t.closed) return;
-    t.buf = (typeof t.buf === 'string' ? t.buf : '') + String(text);
-  } else if (t.kind === 'discard') {
-    // nothing
-  } else if (t.kind === 'file') {
-    fs.appendFileSync(t.target, String(text), t.mode === 'a' ? 'utf8' : 'utf8');
-    // truncate on first write for w mode? bash truncates at open time; we already touch. Simpler: w mode writeFileSync with flag w on first? 
-  } else if (t.kind === 'string') {
-    // fd 1 string (heredoc) is read-side; writes go to stdout
-    process.stdout.write(String(text));
-  } else if (t.kind === 'closed') {
-    sh.lastExit = 1;
-  } else {
-    process.stdout.write(String(text));
-  }
+  // a capped capture is done consuming: fd 1 drops the write. fd 2 captures
+  // are never capped, so emitErr has no such check.
+  if (t.kind === 'capture' && t.closed) return;
+  if (writeTarget(sh, t, text)) return;
+  // 'string' (a heredoc target is read-side) and the default arm both write
+  // to the stream fd 1 names.
+  process.stdout.write(String(text));
 }
 
 function emitErr(sh, text) {
   const t = sh.fdTargets[2];
   if (!t) { process.stderr.write(String(text)); return; }
-  if (t.kind === 'capture') t.buf = (typeof t.buf === 'string' ? t.buf : '') + String(text);
-  else if (t.kind === 'discard') { /* nothing */ }
-  else if (t.kind === 'stdout') process.stdout.write(String(text));
-  else if (t.kind === 'file') {
-    fs.appendFileSync(t.target, String(text), t.mode === 'a' ? 'utf8' : 'utf8');
-  } else if (t.kind === 'closed') {
-    sh.lastExit = 1;
-  } else {
-    process.stderr.write(String(text));
-  }
+  if (writeTarget(sh, t, text)) return;
+  // an explicit fd-2 dup of fd 1, else the stream fd 2 names.
+  if (t.kind === 'stdout') process.stdout.write(String(text));
+  else process.stderr.write(String(text));
 }
 
 function captureSync(fn) {
-  const saved = this.fdTargets[1];
-  const savedStart = this.captureStart;
-  this.fdTargets[1] = { kind: 'capture', buf: '' };
-  this.captureStart = Date.now();
-  try {
-    fn();
-    const raw = this.fdTargets[1].buf;
-    const out = String(raw).replace(/\u0000/g, '').replace(/\n+$/, '');
-    return out;
-  } finally {
-    this.fdTargets[1] = saved;
-    this.captureStart = savedStart;
-  }
+  return this._captureInto(fn);
 }
 
 export const sh2 = {
@@ -440,13 +421,23 @@ export const sh2 = {
   exec,
   captureSync,
   redirectSync(fn, specs = []) {
+    return this._withRedirects(specs, () => {
+      fn();
+      return this.lastExit === 0;
+    });
+  },
+  // _withRedirects(specs, body) — one install/restore/persist pass for every
+  // site that runs a body under redirect specs (builtin's specs arm and
+  // redirectSync). A failed install skips the body and returns false; a
+  // `persist` spec is re-applied after the fd table is restored.
+  _withRedirects(specs, body) {
     const saved = { ...this.fdTargets };
-    const persistent = (specs || []).filter((s) => s.persist);
+    const persistent = (specs || []).filter((s) => s && s.persist);
     try {
       if (!this._applyRedirectSpecs(specs, saved, true)) return false;
-      fn();
+      const r = body();
       this._ensureRedirectFiles(specs);
-      return this.lastExit === 0;
+      return r;
     } finally {
       this.fdTargets = saved;
       this._applyRedirectSpecs(persistent, saved, false);
@@ -556,12 +547,19 @@ export const sh2 = {
   pipelineSync: function (stages, capSpec) { return this.pipeline(stages, capSpec); },
   pipelineCaptureSync(stages, capSpec) { return this.pipelineCapture(stages, capSpec); },
   async pipelineCapture(stages, capSpec) {
+    return this._captureInto(() => this.pipeline(stages, capSpec));
+  },
+  // _captureInto(body) — install an fd-1 capture, run body, return the
+  // captured text with the capture post-processing (NUL strip, trailing
+  // newline strip), restore fd 1 and the capture clock. Shared by
+  // captureSync and pipelineCapture.
+  _captureInto(body) {
     const savedTarget = this.fdTargets[1];
     const savedStart = this.captureStart;
     this.fdTargets[1] = { kind: 'capture', buf: '' };
     this.captureStart = Date.now();
     try {
-      this.pipeline(stages, capSpec);
+      body();
       const raw = this.fdTargets[1].buf;
       return String(raw).replace(/\u0000/g, '').replace(/\n+$/, '');
     } finally {
@@ -620,8 +618,8 @@ Object.defineProperty(sh2, 'fdTargets', {
 });
 Object.defineProperty(sh2, 'captureStart', { value: 0, writable: true, enumerable: false });
 
-// Internal redirect helpers: keep them out of the public export list.
-for (const k of ['_applyRedirectSpecs', '_ensureRedirectFiles']) {
+// Internal redirect/capture helpers: keep them out of the public export list.
+for (const k of ['_applyRedirectSpecs', '_ensureRedirectFiles', '_withRedirects', '_captureInto']) {
   if (Object.prototype.hasOwnProperty.call(sh2, k)) {
     const v = sh2[k];
     delete sh2[k];
