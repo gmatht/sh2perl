@@ -1,0 +1,84 @@
+# verus-sync-coverage manifest: run_spec
+# source sha: run_spec=2fc5a9870e24  proof sha: ef9cdeb7059b
+
+[pins]
+pin pin_bare_command_run -> test a_bare_literal_command_is_a_run_without_stdin: MAPPED
+pin pin_branch_execable_builtins -> test a_branch_may_exec_the_builtins_that_are_programs: MAPPED
+pin pin_builtin_head_refused -> test a_bash_builtin_head_is_refused: MAPPED
+pin pin_capture_merge_stderr -> test a_captured_2_to_1_merges_stderr: MAPPED
+pin pin_capture_pwd -> test a_capture_may_exec_the_builtin_pwd: MAPPED
+pin pin_capture_refuses_file_stdin_stderr -> test a_capture_refuses_a_stdout_file_and_a_file_stdin_with_stderr: MAPPED
+pin pin_compound_refused -> test a_compound_or_search_below_top_level_is_refused: MAPPED
+pin pin_dup_redirects_refused -> test stderr_and_dup_redirects_are_refused: MAPPED
+pin pin_dynamic_word_one_word -> test a_dynamic_argv_word_is_one_word: MAPPED
+pin pin_echo_literal_argv -> test echo_with_literal_words_has_a_program_spelling: MAPPED
+pin pin_file_stdin_dynamic -> test a_file_stdin_is_a_run_with_a_dynamic_path: MAPPED
+pin pin_glob_splice_tilde_shell -> test a_glob_word_is_a_splice_and_a_tilde_word_keeps_the_shell: MAPPED
+pin pin_group_unwrapped -> test a_group_around_one_command_is_unwrapped: MAPPED
+pin pin_heredoc_escapes -> test heredoc_escapes_and_literals_keep_their_meaning: MAPPED
+pin pin_heredoc_parser_refused -> test a_heredoc_needing_a_parser_keeps_the_shell: MAPPED
+pin pin_heredoc_run_payload -> test a_heredoc_run_carries_its_payload_and_target: MAPPED
+pin pin_herestring_external_run -> test herestring_into_an_external_is_a_run: MAPPED
+pin pin_interpolating_heredoc -> test an_interpolating_heredoc_becomes_reads: MAPPED
+pin pin_quoted_heredoc_verbatim -> test a_quoted_heredoc_is_verbatim_text: MAPPED
+pin pin_redirect_inside_group -> test a_redirect_inside_the_group_belongs_to_the_run: MAPPED
+pin pin_stderr_file_target -> test a_stderr_file_target_is_a_spec: MAPPED
+pin pin_stdout_mode -> test stdout_target_carries_its_mode: MAPPED
+
+[guards]
+guard run_spec_parts entry: PRESENT
+guard run_spec_branch entry: PRESENT
+guard run_spec_capture entry: PRESENT
+guard run_spec entry: PRESENT
+guard run_spec_parts_impl decision: PRESENT
+guard is_rewritten_word predicate: PRESENT
+guard tilde rewrite test: PRESENT
+guard execable_builtin table: PRESENT
+guard execable_echo_argv helper: PRESENT
+guard heredoc_payload parser: PRESENT
+guard heredoc_param parser: PRESENT
+guard is_capture method: PRESENT
+guard stdout/stderr mutual-exclusion guard: PRESENT
+guard builtin-head gate: PRESENT
+guard input-redirect default-fd gate: PRESENT
+guard law accepted_is_representable: PRESENT
+guard law capture_iff_representable: PRESENT
+guard law builtin_head_requires_exec_verdict: PRESENT
+guard law build_redirects_safe: PRESENT
+guard law mutant_drop_stdout_refusal_diverges: PRESENT
+
+[counts]
+proof-fns: 28
+pins: 22
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_bare_command_run (a_bare_literal_command_is_a_run_without_stdin): PASS
+exec pin_branch_execable_builtins (a_branch_may_exec_the_builtins_that_are_programs): PASS
+exec pin_builtin_head_refused (a_bash_builtin_head_is_refused): PASS
+exec pin_capture_merge_stderr (a_captured_2_to_1_merges_stderr): PASS
+exec pin_capture_pwd (a_capture_may_exec_the_builtin_pwd): PASS
+exec pin_capture_refuses_file_stdin_stderr (a_capture_refuses_a_stdout_file_and_a_file_stdin_with_stderr): PASS
+exec pin_compound_refused (a_compound_or_search_below_top_level_is_refused): PASS
+exec pin_dup_redirects_refused (stderr_and_dup_redirects_are_refused): PASS
+exec pin_dynamic_word_one_word (a_dynamic_argv_word_is_one_word): PASS
+exec pin_echo_literal_argv (echo_with_literal_words_has_a_program_spelling): PASS
+exec pin_file_stdin_dynamic (a_file_stdin_is_a_run_with_a_dynamic_path): PASS
+exec pin_glob_splice_tilde_shell (a_glob_word_is_a_splice_and_a_tilde_word_keeps_the_shell): PASS
+exec pin_group_unwrapped (a_group_around_one_command_is_unwrapped): PASS
+exec pin_heredoc_escapes (heredoc_escapes_and_literals_keep_their_meaning): PASS
+exec pin_heredoc_parser_refused (a_heredoc_needing_a_parser_keeps_the_shell): PASS
+exec pin_heredoc_run_payload (a_heredoc_run_carries_its_payload_and_target): PASS
+exec pin_herestring_external_run (herestring_into_an_external_is_a_run): PASS
+exec pin_interpolating_heredoc (an_interpolating_heredoc_becomes_reads): PASS
+exec pin_quoted_heredoc_verbatim (a_quoted_heredoc_is_verbatim_text): PASS
+exec pin_redirect_inside_group (a_redirect_inside_the_group_belongs_to_the_run): PASS
+exec pin_stderr_file_target (a_stderr_file_target_is_a_spec): PASS
+exec pin_stdout_mode (stdout_target_carries_its_mode): PASS
