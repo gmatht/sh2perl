@@ -830,6 +830,55 @@ byte-identical. The consumer/gap effect shapes are the ones the repair above
 fixed, and they still REFUSE (the array stays).
 
 
+## expand_tr_set_spec.rs — `tr` set expansion and its refusals (24)
+
+```
+    verus --triggers-mode silent --rlimit 40 expand_tr_set_spec.rs
+    -> verification results:: 24 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::expand_tr_set`, which turns a `tr` set
+into the literal member string the `CharTranslate` node's `from`/`to` fields
+promise. Ranges and classes are the lowering's job, not the node's.
+
+Accepted shapes, with the closed form of one range:
+
+- `a-z` is the 26 lowercase letters, ascending.
+- `z-a` is the same 26 letters **descending** (GNU accepts it). The two are
+  reverses of each other.
+- a three-member range (`a-c`) is exactly three members.
+- `[:lower:]` is the 26 lowercase letters, `[:upper:]` the 26 uppercase,
+  `[:digit:]` the ten digits.
+
+Each refusal keeps the original command (the source returns `None`):
+
+- a class **mixed** into a larger set (`a[:digit:]`) — only a whole-set
+  class is modelled;
+- an **unknown class** (`[:space:]`, `[:alpha:]`, …) — the lowering carries
+  only three;
+- an **unknown escape** (`\012` octal, `\xHH`) — the escape table owns only
+  `\n \t \r \a \b \f \v \\`;
+- a **trailing backslash** (an incomplete escape);
+- an **owned escape next to a dash** (`a-\n`) — which side the escape
+  denotes is the runtime's call, so it refuses rather than guess;
+- a **non-ASCII range endpoint** (`é-z`).
+
+The decision predicate `accepted_set` is stated as the source's own three
+conditions, and `decide_agrees_on_witnesses`-style proofs witness each case
+by exhibiting the offending index (the quantifier needs the witness to
+discharge it).
+
+**Drift.** `gen_expand_tr_set_spec.py` re-extracts `expand_tr_set` (and the
+sibling `decode_tr_escapes` table) from the live source and fails if the
+class branch, the dash/escape refusal, the non-ASCII check or the escape
+table moves or changes order. The gate runs it as a registered guard before
+the model list.
+
+**Not modelled.** The runtime's own `tr_expand_set` in shir.rs, which also
+accepts octal/`\x` and more classes (`[:alpha:]`, `[:space:]`, …). This
+spec covers the compiled lowering's decision, which is what builds the node.
+
 ## try_lower_sed_spec.rs — `sed` accepts only `g` and `i` (10)
 
 ```
