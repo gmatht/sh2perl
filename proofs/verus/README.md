@@ -1,5 +1,12 @@
 # Verus proof of the interval estimator (`i32_provable`)
 
+**Looking for one claim, quickly? Start at `TRACE.md`.** It is a generated
+one-page table — law model, shipped function, source test, mutation row, gate
+entry — with one row per registered model. This README is the argument; the
+table is the index. `TRACE.md` is derived from the tree by
+`harness/verus-trace-gen.sh` and the gate diffs it, so a stale row fails the
+gate.
+
 STATUS: **checked.** Verus `0.2026.10.18.7d82994`, rust toolchain
 1.99.1:
 
@@ -32,6 +39,110 @@ Why keep the names: they are provenance for measurements actually made, and
 deleting them would hide where the evidence came from. Why not link them:
 this repo's CI must stay self-contained.
 
+## The anti-vacuity ledger — a MAPPED pin may not lose its row
+
+773 manifest rows say `MAPPED`: a real test isolates that law. Only 29 of them
+are backed by a row in `harness/pin-mutations.tsv`, which breaks the guard and
+demands that the test go red. A test that passes while checking nothing is
+invisible to every other check, so the gap is now a gate line:
+
+- `harness/pin-mutation-ledger.sh --check` counts MAPPED rows, counts those
+  whose test name ends a mutation row's filter, and compares the difference to
+  `harness/pin-mutation-gap.txt` (744 today). The gate runs it and fails when
+  the gap grows. The cap goes down with `--update`; a raise needs
+  `--update --force`, so growth is a visible edit.
+- `--list` prints every uncovered `model :: pin :: test` row; `--report` prints
+the summary and the last ten.
+- Negative control: with a cap one below the live gap the script exits 1 and
+  names the rows; with a cap above it, it prints how many rows are now covered.
+
+## The audit and the CI script are gate rows (2026-12-13)
+
+`harness/verus-audit.pl` is the only check that `VERUS.md`'s coverage table
+matches the tree. Until 2026-12-13 no gate row ran it, so a green gate could
+sit beside a red audit. It did: the audit exited 1 with one contradiction —
+`transforms/shir_native_stmt` was classified non-transform, while the
+`shir_native_perl_emit.rs` row names it as that model's target.
+
+- **The class is fixed, not the row.** The row is correct: the model proves
+  laws about `shir_native_stmt`'s emitters. The file is still absent from
+  `transforms::all()` and still called only from `shir_to_perl`, so the audit
+  gained a `renderer-local` class: the fact is re-measured with the same
+  evidence check, and the coverage comes from the `%COVER` map.
+- **Two new gate rows.** `verus-audit.pl` must exit 0, and
+  `ci_verify.sh <dirname of VERUS_BIN>` must verify its fixed subset (no base
+  commit ⇒ fixed subset only). A red audit or a red CI script now fails the
+  gate.
+- **Control.** A copy of the audit with the old class restored exits 1 and
+  prints the same line (`transforms/shir_native_stmt is classified
+  'nontransform' but VERUS.md names it`); the tree's audit exits 0.
+- Re-measured: 129 files (87 transforms + 42 shIR), modelled 97,
+  non-transform 31, non-law 1, gap 0, contradictions 0.
+
+## Silent re-pins — `verus-gate.sh --check-sha`
+
+The normal gate strips `# source sha:` before it diffs, because that line is
+provenance, not a pin/guard fact. The re-pin notes also left the manifests, so
+a manifest regenerated from a moved source passed with no record anywhere.
+`./harness/verus-gate.sh --check-sha` runs the whole gate and then also fails a
+row whose facts reproduce while its recorded sha names another source or
+proof:
+
+```
+FAIL  verus-sync-coverage.sh:lane_private — silent re-pin: facts reproduce but
+      the recorded sha names another source/proof
+      recorded: lane_private=f1a9397e4761  proof sha: <old>
+      live:     lane_private=f1a9397e4761  proof sha: <new>
+```
+
+The legacy `// GENERATED from … @ <sha>` line is compared the same way. When
+this mode is red, the manifest is stale: regenerate it (the diff is only the
+sha line), so the next silent re-pin is visible again. Negative control:
+a copy of a clean baseline with one character added to its sha line passes the
+normal gate and fails `--check-sha`.
+
+19 baselines were re-pinned on 2026-12-12 to make this mode green; the list is
+in `re-pins.txt` and each one differs from its committed version only in the
+`# source sha:` line. Six of them also carry another lane's uncommitted
+UNMIRRORED → MAPPED rows, which the regeneration left untouched.
+
+## What a green gate run proves — the source snapshot
+
+`harness/verus-gate.sh` ran red five times in the 2026-12 week for a cause
+that was not a proof: another agent saved `sh2perl/src/python_backend.rs`
+during the run, and the shared `sh2perl/target` was rebuilt under the gate.
+A red run is noise; a green run over a moving tree is worthless. The gate now
+makes the tree part of the claim:
+
+- **Snapshot.** Before any check it records sha256 + mtime for every
+  `sh2perl/src/**/*.rs` plus `Cargo.toml` / `Cargo.lock` (292 files today).
+  At the end it prints   `0 crate files changed content during this run` (files rewritten with the
+  same bytes are counted separately as `touched`), or a
+  `WARNING: N of 292 crate files CHANGED` line with the names. A run that
+  straddles an edit describes no single tree state.
+- **Private target dir.** `CARGO_TARGET_DIR` is
+  `${VERUS_GATE_TARGET_DIR:-$TMPDIR/sh2-verus-gate-target}`, so the gate never
+  writes `sh2perl/target` and another agent's cargo run cannot disturb it.
+- **One build up front, into that dir.** If it fails, the gate waits 5 s and
+  builds once more; a second failure exits **2** with the file and the error,
+  because nothing below could be measured. Exit 2 is never green.
+- **One retry per blocked generator.** A `could not compile` from
+  `verus-sync-coverage.sh` is retried once after 5 s. A transient save gives
+  `RETRY …` then a normal verdict; a real break fails twice and prints
+  `  --> <file>:<line>` and the `error[E…]` line, so a foreign file is named
+  instead of being read as that model's drift.
+
+## Where a re-pin note goes — `re-pins.txt`
+
+A sync manifest (`<model>_sync.txt`) is DERIVED OUTPUT: the generator rewrites
+it from the source, the proof file and the pin map. A hand-added
+`# RE-PINNED …` note in that file therefore disappears at the next
+regeneration — it happened to the six `c_*` manifests. That history now lives
+in `re-pins.txt`: one `[model]` section per model, the note lines verbatim.
+Nothing reads it at gate time; it is the audit trail. `harness/verus-gate.sh`
+fails a gated baseline that still carries such a note, so one cannot quietly
+come back and be erased again.
+
 ## Manifest checker — `check_sync.py`
 
     python3 proofs/verus/check_sync.py            # everything, and runs the tests
@@ -44,7 +155,7 @@ CI actually runs Verus (`.github/workflows/verus.yml`): the pinned release
 `0.2026.10.18.7d82994` on rustup toolchain `1.99.1`, cached between runs, is
 invoked by `proofs/verus/ci_verify.sh` on every `*.rs` a pull request touches
 plus a fixed subset (`status_reads`, `status_reads_traversal`,
-`uae_terminators`, `affix_strip_fold`, `text_capture_fold`, `bc_float_clean`,
+`uae_terminators`, `pipeline_compose`, `affix_strip_fold`, `text_capture_fold`, `bc_float_clean`,
 `shir_native_herestring`, `shir_native_status_folds`,
 `shir_native_files_invariant`, `shir_native_find_ls`,
 `shir_native_pipelines`). Any summary other than `N verified, 0 errors`
@@ -719,6 +830,44 @@ byte-identical. The consumer/gap effect shapes are the ones the repair above
 fixed, and they still REFUSE (the array stays).
 
 
+## try_lower_sed_spec.rs — `sed` accepts only `g` and `i` (10)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_sed_spec.rs
+    -> verification results:: 10 verified, 0 errors
+```
+
+**What is proved.** The flag decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_sed`. The lowering builds the
+`Substitute` node only for `s/pattern/replacement/flags`; it accepts a flag
+tail exactly when it is non-empty and every character is `g` or `i`. The
+proof re-pastes that decision as the pure predicate `accepted` and shows
+each refusal keeps the original command (the caller rewrites only on
+`Some`, so a `None` leaves the text untouched):
+
+- `p` — print, a value-changing flag: it makes the command print the
+  match, so its output differs from the input line set. Refused.
+- `w` — write to a FILE; the node has no file output. Refused.
+- `N` — read the next line, changing the input stream. Refused.
+- a leading digit (`s/x/y/2`) — selects the Nth match, a different
+  function. Refused.
+- any digit in the tail (`g2`, `gi3`) — refused: the tail is the whole
+  flag set, so one digit disqualifies the whole command.
+
+The accepted side is pinned by `accepted_only_g_i` and
+`accepted_reads_both_flags` (`g` sets global, `i` sets ignore_case).
+`refused_by_one_char` is the general law: any tail with a character that
+is not `g` or `i` is refused, witnessed by that index.
+
+**Drift.** `gen_try_lower_sed_spec.py` re-extracts the two refusal lines
+from the live source and fails if the proof's predicate no longer matches.
+The gate runs every registered guard before the model list, so a drifted
+spec fails even if the count still matches.
+
+**Not modelled.** The `s///` address forms (`2,4s///`), `d`, `y///`,
+multiple `-e` scripts, and the regex dialect — the node's own spec states
+those are refused or abstract, and this spec claims only the flag set.
+
 ## text_ops_planner.rs — `wc -l` counts the newline echo appends (11)
 
 ```
@@ -739,8 +888,12 @@ equals bash's `newlines(TEXT) + 1`. The recognizer's verdict is an input to
 value, three stages) takes the unchanged-pipeline branch — the law is the same
 statement on both sides, not a shape antecedent.
 
-**One obligation per composition.** `regex_candidate_counts_the_line` — the
-regex backend must ADD the terminator, because the argument is unterminated.
+**Nine proofs, eleven obligations.** The file has nine `proof fn`s and
+Verus reports `11 verified` — the two spec-level laws (`the_rewrite_preserves_the_count`
+and `every_candidate_agrees`) are each discharged twice, once per
+composition, so the count is not the number of proofs. The load-bearing
+composition proofs are `regex_candidate_counts_the_line` — the regex backend
+must ADD the terminator, because the argument is unterminated — and
 `split_candidate_counts_the_line` — the split backend must NOT add one: the
 fields of the argument already include the terminator's line (`fields =
 newlines + 1`). The pre-fix counts are pinned separately
@@ -1637,7 +1790,8 @@ STATUS: **checked.** Verus `0.2026.10.18.7d82994`, rust toolchain
 1.99.1:
 
     verus --triggers-mode silent --rlimit 40 copy_propagation.rs
-    -> verification results:: 27 verified, 0 errors
+    -> verification results:: 63 verified, 0 errors
+    (28 before §C, the census section added 2026-12-14)
 
 ## What is proved
 
@@ -1660,14 +1814,25 @@ the run is single-store (both sides from the same store — full
 equality threads through, since pointwise `agree` cannot prove `Map`
 `==`). Six fidelity pins mirror the transform's own tests
 (fold-after-def, refuse-before-def, multi-def count, copy-def
-unfolded, opaque-statement refusal, both-reads fold).
+unfolded, opaque-statement refusal, both-reads fold). The seventh,
+`pin_fold_chain_keeps_run`, applies the whole law to
+`x=5; y=$x; echo $x`; its generated test in
+`src/transforms/copy_propagation_pin_tests.rs` drives the real
+`transform` and checks that the copy RHS and the later read both fold.
 
 ## It can fail (checked)
 
 Dropping the def-before-read gate (folding any sound-table read
 regardless of position) makes the same command report **25 verified,
-2 errors** — the obligation is not vacuous. The file was restored and
-re-checked at **27 verified, 0 errors**.
+2 errors** — the obligation is not vacuous.
+
+The census laws are measured the same way (2026-12-14, each on a `/tmp`
+copy, file byte-identical after): the `Builtin` arm forgetting its names
+(the `unset`/`read` drop) gives **60 verified, 3 errors** at
+`census_counts_every_write`, `unset_makes_it_multi_def` and
+`read_makes_it_multi_def`; the `Assign` arm losing its arith count gives
+**60/3** at the arith and condition corollaries; the `Cond` arm forgetting
+the body gives **61/2**.
 
 ## Scope (read this before quoting it)
 
@@ -1675,10 +1840,22 @@ re-checked at **27 verified, 0 errors**.
   transform's substitution core by hand. Nothing ties the model to the
   Rust source, so the two can drift — the same caveat as the files
   above.
-- The real `collect_defs`/`count_assigns` machinery (builtin writes,
-  arith writes, loop headers, eval-disqualifies-all) is out of scope;
-  the model takes "exactly one literal write" as the sufficient
-  condition, exactly as the sibling dead-store-elim proof does.
+- The census IS modelled as of 2026-12-14 (§C). `collect_defs` /
+  `count_assigns` / `count_stmt_assigns` / `classify_builtin_writes` are
+  reproduced over a small grammar (plain and array-element assigns,
+  `Declare`, the writer builtins incl. `unset`/`read`, arith writes,
+  condition and loop-header writes, `ForInit` levels, nested bodies,
+  `eval`/`source`/`.`), and `census_counts_every_write` ties the counter to
+  a semantic write log. `copy_sound_from_census` derives the table from that
+  census, so "exactly one literal write" is a PROVED premise. The two
+  historical bugs are theorems: `unset_makes_it_multi_def`,
+  `read_makes_it_multi_def` (with arith/cond/header/index corollaries).
+  Still outside the census model, stated: `count_expr_assigns`'
+  setVar/Arrow-body scan, `${v=word}`/`${v:=word}` assigns, `let` string
+  parsing, quoted-`Interpolate` literal defs, a `Declare v=…` def SITE, and
+  nesting deeper than fuel 4. Those are fidelity gaps: a write shape the
+  model does not count would leave its count at 1, so the laws are
+  conditional on programs whose writes all fall in the modelled shapes.
 - Copy defs (`x=y`), string-digit arith gates, `param-const-fold`,
   `AffixStrip` folds, quoted-`Interpolate` defs: all out of scope (the
   same single-def/literal core; the extensions reuse this gate).
@@ -4443,8 +4620,10 @@ obligation is not vacuous. The file was restored and re-checked at
   — same dead-path class as `for_recovery`. The per-node rule is
   still proved (a true theorem about the rule the pass implements);
   the gate-visible half is the coverage-sync guard set.
-- Pins UNMIRRORED (no per-rule unit tests in the three sources —
-  recorded, not claimed).
+- Pins: all eight are mapped to named tests in the three sources' own
+  modules (four `const_condition_elim` pruning cases, two
+  `unreachable_after_exit` cases, two `merge_init_assignments` cases) and
+  executed PASS by `verus-sync-coverage.sh`.
 - Coverage sync registered (`elim_trio`).
 
 ## typeset_attrs.rs — live attributes and the value bash stores (29)
@@ -6671,7 +6850,8 @@ leaf-subject refusals are pinned by predicate/test, not re-derived per node.
 
 ## inline_pure_fns.rs — substitution, and the check it does not do (15)
 
-`transforms/inline_pure_fns.rs` (parked offer: not in `transforms::all()`).
+`transforms/inline_pure_fns.rs` (registered in `transforms::all()` as
+`inline-pure-fns`).
 A call to a single-expression pure leaf is replaced by the body with
 `getVar("N")` swapped for argument N. Proved (`inline_preserves`): value and
 effect count match the call under the pass's purity check PLUS a hypothesis
@@ -7083,7 +7263,8 @@ leaf-subject refusals are pinned by predicate/test, not re-derived per node.
 
 ## inline_pure_fns.rs — substitution, and the check it does not do (15)
 
-`transforms/inline_pure_fns.rs` (parked offer: not in `transforms::all()`).
+`transforms/inline_pure_fns.rs` (registered in `transforms::all()` as
+`inline-pure-fns`).
 A call to a single-expression pure leaf is replaced by the body with
 `getVar("N")` swapped for argument N. Proved (`inline_preserves`): value and
 effect count match the call under the pass's purity check PLUS a hypothesis
@@ -7482,7 +7663,8 @@ leaf-subject refusals are pinned by predicate/test, not re-derived per node.
 
 ## inline_pure_fns.rs — substitution, and the check it does not do (15)
 
-`transforms/inline_pure_fns.rs` (parked offer: not in `transforms::all()`).
+`transforms/inline_pure_fns.rs` (registered in `transforms::all()` as
+`inline-pure-fns`).
 A call to a single-expression pure leaf is replaced by the body with
 `getVar("N")` swapped for argument N. Proved (`inline_preserves`): value and
 effect count match the call under the pass's purity check PLUS a hypothesis
@@ -8787,6 +8969,16 @@ The third term the source adds to `live[i]` — a statement that does not
 — is load-bearing, not decoration: without it the analysis drops a store its
 own nested read can observe (`pin_nested_after_write_keeps_the_store`).
 
+All 11 pins are now mapped and executed PASS. Tranche 12 added the six that
+were UNMIRRORED, each a test on `status_store_liveness`/`list_liveness`:
+`a_store_overwritten_before_any_read_is_dead`, `the_exit_observes_the_kept_store`,
+`a_read_with_no_store_before_it_uses_the_initialiser`,
+`an_empty_list_has_no_liveness_entries` (the source returns `None` before
+scanning), `a_single_read_is_live` and `a_nested_read_keeps_the_store_before_it`
+(the nested statement's own store is live too). Each one reddens under a
+guard break — dropping the `need` carry, starting `need` false, or removing
+the nested-read disjunct.
+
 ### Mutants, measured
 
 The four mutants the header names are all red. (a) and (d) compile and fail
@@ -8972,10 +9164,158 @@ not the pins, are what make these recursions load-bearing.
   `a_body_read_of_the_callers_status_keeps_everything` are the body-machine
   tests and are not this file's.
 
-## uae_terminators.rs — `unreachable_after_exit`'s other four terminators (31)
+## isolate_accumulate.rs — the temp-isolation law (29)
+
+    verus --triggers-mode silent --rlimit 40 proofs/verus/isolate_accumulate.rs
+    -> verification results:: 29 verified, 0 errors
+
+`transforms/isolate_accumulate.rs` rewrites a straight-line body of scalar,
+single-assignment stores into ONE self-referential accumulator store by
+inlining each single-use pure temp into its unique later use. The proof models
+the same rewrite over `Expr`/`Stmt`/`Store`, with the source's refusal arms
+stated as separate obligations.
+
+### What is proved
+
+- **`subst_agrees`**: evaluating `subst(e, n, rhs)` in a store `s` equals
+evaluating `e` in `s[n := rhs]`. That is the step which makes an inlined read
+the same value. `pin_subst_agrees` is its runtime witness (`eval == 18`).
+- The refusal arms are their own pins: `pin_hash_isolates` (the hash body
+isolates), `pin_multi_use_blocks` (the single-use gate),
+`pin_carried_blocks` (no forward reference — a read before the def sees the
+previous iteration), `pin_counter_write_blocks`, `pin_nonacc_tail_blocks`
+(the tail must read the accumulator), `pin_status_blocks` (a `$?` read is not
+movable), `pin_chain_collapses` (t1 → t2 → acc in one pass) and
+`pin_control_flow_blocks`.
+
+### Pins and negative control (2026-12-10)
+
+Eight of the nine rows are MAPPED and PASS; `pin_subst_agrees` is UNMIRRORED
+by design (see the proof-campaign plan §(b).4).
+
+The manifest is generated (`harness/verus-sync-coverage.sh
+isolate_accumulate`, byte-identical on two runs) with 1 UNMIRRORED, and the
+gate diffs it. Three mutation rows in `harness/pin-mutations.tsv` break the law
+at the source side; each turns its named test red and restores byte-for-byte:
+
+- `tail_commit` — `if true` in place of the tail's self-reference test, so
+  `nonacc_tail_blocks` fails.
+- `substitution` — the inliner compares the wrong name, so the temp is removed
+  but never substituted, and `an_inlined_tail_carries_the_temps_expression`
+  fails.
+
+### Negative control (measured 2026-12-12)
+
+The defended property is substitution commutation (`subst_agrees`). Mutating the
+model's `subst` so it replaces the OTHER variable (`if m != n { rhs }`) gives
+`verification results:: 26 verified, 3 errors`: `subst_agrees`' postcondition
+`eval(subst(e, n, rhs), s) == eval(e, s)` fails at the end of the function body
+on the `Expr::Var` arm. The file was restored and `cmp` reports it
+byte-identical; with it restored: `29 verified, 0 errors`. The
+`harness/model-mutants.tsv` row (`inline_ok` guard `&&` -> `||`) gives
+`25 verified, 4 errors`.
+
+### Mutation rows (2026-12-12)
+
+Four rows were added, one per source gate, so the model has **7** rows and 6 of
+its 9 pins now name a test that a mutation reddens:
+
+| row | source gate broken | test that goes red |
+|---|---|---|
+| `isolate_accumulate.purity_off` | `!movable_rhs(&expr)` → `false` | `status_temp_blocks` |
+| `isolate_accumulate.purity_always_refuses` | `!movable_rhs(&expr)` → `true` | `temp_chain_collapses` |
+| `isolate_accumulate.single_use` | `uses != 1` → `uses != 2` | `hash_isolates` |
+| `isolate_accumulate.ordered_defs` | the free-variable/def-before test → `false` | `counter_write_blocks` |
+
+Each row was run with `pin-mutation-sweep.sh --only`: `1 red, 0 vacuous, 0
+broken`. The ledger cap moved down 739 → **736** (43 covered rows).
+
+**Still uncovered, and why.** `carried_temp_blocks`, `multi_use_temp_blocks`
+and `control_flow_blocks` assert a REFUSAL whose outcome is fixed by a second
+guard (a read-before-def, a second use of the tail, a non-assignment statement),
+so breaking one guard alone leaves the body refused. They stay uncovered in the
+ledger rather than getting a row that proves nothing.
+- `movable_rhs` — every arithmetic RHS counts as movable, so a `$?` temp is
+  inlined and `status_temp_blocks` fails.
+
+### Scope
+
+- Straight-line scalar bodies only, as the pass requires: one static
+  assignment per name, no control flow, and the commit needs one
+  self-referential store.
+- Out of model: the renderer's bytes and loop semantics beyond the single
+  static assignment. The pass fires 0/563 on the corpus (VERUS.md §(c)), so
+  this is a proof of the transform, not of corpus coverage.
+
+## bridge_trunc_strip.rs — one law per fact (161 verified, 14 bridge laws)
+
+    verus --crate-type=lib --triggers-mode silent --rlimit 40 \
+        bridge_trunc_strip.rs
+    -> verification results:: 161 verified, 0 errors
+
+The suite stated two facts more than once: the truncation fact in
+`uae_terminators.rs` (every terminator kind), `pipeline_compose.rs` (the
+signal arms) and `elim_trio.rs` (the direct `exit` only); and the strip
+lowering in `strip.rs` and `pipeline_compose.rs`. Each statement was counted
+as coverage, so the totals counted one fact two or three times.
+
+This file is the crate ROOT that makes them one. Verus verifies exactly one
+crate root — `verus a.rs b.rs` is rejected with "multiple input filenames"
+(measured) — so line 1 is `// verus-gate: crate-root`, and the gate verifies
+it with `--crate-type=lib`. The `mod` declarations bring the five models into
+one crate, so the bridge CALLS the general law (`uae_terminators::trunc_sound`
+among them) instead of restating it.
+
+## What is proved
+
+- `verdicts_agree` — on the statement shapes all three grammars share
+  (Print/Exit/Return/Break/Continue/If/Block, `core`/`core_l`), the uae verdict
+  and the compose verdict are the same decision: `terminates_u(st) ==
+  terminates_c(view_c(st))`. The passes cut the list at the same statement.
+- `truncs_agree` — on that core the two truncations emit the same sequence,
+  statement for statement: `view_l(trunc_u(l)) == trunc_c(view_l(l))`.
+- `elim_decision_is_the_exit_instance` — `elim_trio`'s exit-only cut is the
+  `Exit` instance of the same decision (`view_e(uae_trunc(l)) ==
+  trunc_u(view_e_l(l), false)`).
+- `strip_shape_is_the_lowered_recipe` — compose's `strip_stmt` on `ForC`
+  emits exactly strip.rs's recipe: the init once, then a loop whose body is
+  `splice(body, step) ++ step`. One rewrite, two statements of it.
+- `the_general_laws_cover_the_instance` — calls `uae_terminators::trunc_sound`
+  on the elim image, so the dependency is a proof obligation.
+
+## It can fail (checked)
+
+Each on a `/tmp` copy, the file restored byte-identically and re-run green:
+`view_c(Exit) = Return` -> 160/1 at `verdicts_agree`; `view_e(Exit) =
+Print(0)` -> 160/1 at the exit-instance law; the strip recipe losing
+`++ step` -> 160/1 at the strip-shape law. Dropping the `If` branches from
+`view_c` stays GREEN and that is named as a VACUOUS control: the verdict never
+looks inside an `If`, so the equality survives. The certificate is about the
+decision and the shape; statement meaning lives in the run models.
+
+## Scope (read this before quoting it)
+
+- It adds no pass coverage, and the gate does not count it as pass coverage.
+  `BRIDGE_MODELS` in `harness/verus-gate.sh` (entry
+  `bridge_trunc_strip.rs:161:40:147`) verifies it every run and prints that 147
+  of its 161 obligations belong to the subsumed models; the gate FAILs if the
+  count is not above that figure.
+- The three run models are NOT identified with each other: `(trace, signal)`,
+  `(trace, signal, store)`, and `(store, events)` under an abort flag. A joint
+  run-preservation theorem would need a refinement proof between the three
+  state spaces. Not claimed here; each per-model run law stays in its file.
+- `elim_trio::uae_sound` is private, so the bridge relates its decision, not a
+  call to it.
+- `strip.rs` models the lowering as combinators over a `Block`, not as a
+  `Stmt` value, so the strip half is the shape theorem in the compose model
+  plus the store-level law's citation, not a derivation of one from the other.
+- `Case` and `BreakCall` are uae-only arms and `Write`/`ForC` are compose-only;
+  the agreement is claimed on the shared core only.
+
+## uae_terminators.rs — `unreachable_after_exit`'s other four terminators (33)
 
     verus --triggers-mode silent --rlimit 40 proofs/verus/uae_terminators.rs
-    -> verification results:: 31 verified, 0 errors
+    -> verification results:: 33 verified, 0 errors
 
 `elim_trio.rs`'s `uae_sound` covers the *direct `Exit`* arm only. The
 transform prunes after every statement `shir::stmt_terminates` calls a
@@ -8989,11 +9329,12 @@ truncation sound in general.
 
 - **`trunc_sound`**: truncating a list at its first verdict-terminator
   preserves the run — its trace AND its control signal — for every list.
-  `trunc_stmt_sound` lifts that through the per-statement recursion the pass
+  `step_trunc` lifts that through the per-statement recursion the pass
   performs, so a nested body is truncated too.
 - **`loop_without_escape_never_falls_through`**: a break-free constant-true
   loop contributes nothing after it; `terminates_stops` supplies the step
-  that says so, via `no_escape_no_brk`.
+  that says so, via `no_escape_no_brk`. The law states BOTH source arms:
+  `While` and `ForInit` (`Stmt::ForS` in the model).
 - **`return_truncates_only_a_function_body`**, and the three signal
   instances `break_truncates_its_own_list` /
   `continue_truncates_its_own_list` / `exit_truncates_its_own_list`.
@@ -9082,6 +9423,14 @@ prefix (`pin_trunc_shapes`), letting a `case` break fall through instead of
 ending the loop (`pin_case_break_escapes`), and running past a non-None
 signal (`pin_break_stops_the_list`). Restored byte-identically after each
 run (sha256 in `uae_terminators_sync.txt`).
+
+Re-measured 2026-12-13, after the loop law was extended to the `ForInit`
+arm (each mutant applied alone, file restored byte-identically with `cmp`):
+the `ForInit` verdict without its escape test (`Stmt::ForS { .. } =>
+cond_const && cond`) gives **30 verified, 1 error** at `terminates_stops`'
+`ForInit` assert; a top-level `Return` as a terminator (`Stmt::Return =>
+true`) gives **29 verified, 2 errors** (`trunc_sound` and
+`return_truncates_only_a_function_body`). Restored: 31 verified, 0 errors.
 
 Re-measured 2026-11-29 on HEAD `b543dee6a`, proof sha `47ffab46efc4`, after
 `src/shir.rs` was re-pinned to HEAD's blob `70b767ad54b2` (the audit and the
@@ -9670,6 +10019,16 @@ through a function neither side implements by calling the other.
   call (`x |= native_trap_stmt(st);`) on a `/tmp` copy makes it report
   `DEFINED-BUT-UNDISPATCHED native_trap_stmt` and exit 1. This is the failure a
   per-fold law cannot see.
+- **Registration (tranche 34).** This model now has a SYNCS line in
+  `harness/verus-gate.sh` and a generated manifest. Gate entry
+  `shir_native_status_folds.rs:71:40`. The 23 pins are MAPPED to the generated
+  tests of the same name in `src/transforms/native_pin_tests.rs` (found through
+  the `#[path]` module the source declares), and the gate RUNS them: 23 `[exec]`
+  rows, all PASS. One guard per fold ties the model to the live source: the
+  `let` arity gate, the refused-attributes list (`i n f F p`), the trap EXIT/0
+  arm, the `rm` recursive requirement, the subshell `/dev/null` discard, and the
+  sort flag table. Manifest byte-identical on a second run; the ledger stays at
+  37 covered / 742 uncovered (these rows were already in the ledger).
 - **Mutants** (sha `aca094fcdc97`, each on a `/tmp` copy, source untouched,
   proof sha re-checked): `++` emitting `-` 70v/1e; an over-broad `typeset` join
   70v/1e; the `rm` one-path guard dropped 70v/1e; and eight mutants refuted at
@@ -9696,9 +10055,9 @@ through a function neither side implements by calling the other.
   `sort`/`perl -ne` folds emit `StrStyle::Raw` output whose quoting is the legacy
   generator's (the pin runs the same bytes through the renderer's quoting arm).
 
-### Cluster G* — the Perl-emission quoting law (16 obligations, 2 model-level pins)
+### Cluster G* — the Perl-emission quoting law (23 obligations, 3 model-level pins)
 
-    proofs/verus/shir_native_perl_emit.rs      (16 verified, 0 errors)
+    proofs/verus/shir_native_perl_emit.rs      (23 verified, 0 errors)
     proofs/verus/shir_native_perl_emit_sync.txt
 
 `native_perl_e_stmt` lowers `perl -e CODE ARGS…` by emitting
@@ -9723,14 +10082,102 @@ shell's order and count), `decode_table_preserves_perl` (every escape the fold
 accepts, Perl reads the same way), `refusal_is_conservative` (every escape the
 fold refuses, Perl reads as the character itself — so the refusal costs a fold,
 never correctness: this is why `perl_print_prefix` may refuse `\q`), and
-`code_is_emitted_verbatim`. Pins `pin_first_argument_is_first` and
-`pin_unknown_escape_is_refused`.
+`code_is_emitted_verbatim`, and `dollar_question_crosses_literally` (below).
+Pins `pin_first_argument_is_first` and `pin_unknown_escape_is_refused`.
+
+**The `$?`-crossing law (added 2026-12-12).** `dollar_question_crosses_literally`
+states the case the plan named: a shell word carrying the two literal characters
+`$` `?` crosses into `@ARGV`, and the emitted Perl must see those two bytes, not
+Perl's own last-child status. It proves three facts: `pq_char('$')` is the
+ESCAPED pair `\ $` (so a bare `$?` can never reach the Perl literal), `pq_char('?')`
+is just `?`, and the emitted body for any word ending in those two characters
+parses back to exactly that word. The generator now also checks the shipped arm
+(`'$' => out.push_str` in `perl_quote`) and records
+`guard law dollar_question_crosses_literally (the $ is escaped, so Perl's $? is not
+interpolated): PRESENT` in the manifest.
+
+**The `$?` pin, run on the real fold (added 2026-12-12).** `dollar_question_before_a_suffix`
+lifts the law to a `$?` pair followed by more characters (an `$?` in the MIDDLE
+of a word, which is the common case), and the new pin
+`pin_dollar_question_word_stays_literal` states it on the fold's own word
+`a$?b`. The pin is MAPPED to the new source test
+`the_dollar_question_word_is_escaped_in_the_argv_prelude`, which runs the REAL
+`native_perl_e_stmt` fold on that word and asserts the emitted prelude is
+`@ARGV = ("a\$?b");` — the `$` escaped, so Perl cannot interpolate its own
+last-child status. The manifest now has 3 pins, all MAPPED, 0 UNMIRRORED, and
+all three execute PASS. Its mutation row
+(`shir_native_perl_emit.dollar_question_escape`: drop the `$` escape) goes red.
+
+**The escaping direction, for EVERY word (added 2026-12-13).** The laws above
+say the emitted text parses back to the word. The new section says something
+stronger and independent of the parser: the text the fold emits contains **no
+`$` that Perl would interpolate**. `live_dollar_at(t, i)` is a `$` with no
+escape backslash before it; `no_live_dollar(t)` says none exists. Two lemmas
+carry it: `no_live_dollar_escaped` (an escape pair is never live, whatever
+follows the backslash — used for all seven escaped characters) and
+`no_live_dollar_append` (escaping is local, so a concatenation of clean texts is
+clean). One encoder step (`pq_char_no_live_dollar`) plus the induction in the
+law itself gives `perl_quote_leaves_no_live_dollar`: **no word's body has a
+live `$`**, for every word. That covers the `$?` word `a$?b` as one instance, so
+the law states no special case for it. So an operand that arrived as literal
+text cannot be read as live status — exactly the `$?` reading the shell stage
+relies on, now universal rather than one pair.
+
+The file goes 19 → **23 verified, 0 errors** (`verus --triggers-mode silent
+--rlimit 40 shir_native_perl_emit.rs`). Gate entry `shir_native_perl_emit.rs:23:40`.
+The regenerated manifest is byte-identical on a second run (19 proof-fns, 3
+pins, all MAPPED, 0 UNMIRRORED).
+
+**Negative control (measured 2026-12-13, re-measured after the refactor).**
+Dropping the `$` escape (`pq_char('$')` → `seq!['$']`) gives
+`verification results:: 19 verified, 4 errors`: the inline per-character assert
+in `pq_char_no_live_dollar` fails, the postcondition of
+`perl_quote_leaves_no_live_dollar` fails, and both the `$?` law's assert and the
+pin's own assert fail. Restored byte-identically (`cmp`); with it restored:
+`23 verified, 0 errors`. A new mutation row
+`shir_native_perl_emit.escaping_law` (the same source arm, filtered to
+`the_dollar_question_word_is_escaped_in_the_argv_prelude`) reports
+`1 red, 0 vacuous, 0 broken`.
+
+**Earlier negative control (measured 2026-12-12).** Dropping the escape —
+`pq_char('$')` returning `seq!['$']` — then gave
+`verification results:: 16 verified, 3 errors`, with the pin failing on its own
+assert (`assert(pq_char('$') == seq!['\\', '$'])`). Restored byte-identically;
+`19 verified, 0 errors`.
 
 Five mutants, each a verification failure on the arm that carries the law and
 each restored byte-identically: dropping the `$` escape (assert),
 `perl_unesc('n') := 'N'` (assert), reversing the prelude (assert),
 `fold_dec('t') := ' '` (postcondition), accepting an undefined escape
 (postcondition).
+
+**Registration (2026-12-10).** The two pins were model-level claims with no
+source test; they are now MAPPED to tests that drive the real fold, and
+`shir_native_perl_emit_sync.txt` is a generated manifest
+(`harness/verus-sync-coverage.sh shir_native_perl_emit`, byte-identical on a
+re-run):
+
+- `the_argv_prelude_keeps_the_word_order` — `native_perl_e_stmt` on
+  `perl -e 'print scalar(@ARGV)' 'a$b' c` emits
+  `@ARGV = ("a\$b", "c");` (order kept, `$` escaped) and then the CODE
+  verbatim.
+- `an_undefined_prefix_escape_is_refused` — `perl_print_prefix` decodes `\n`
+  and `\t` and answers `None` for `\q`.
+
+Two mutation rows make the claim checkable (`harness/pin-mutations.tsv`):
+`quote_dollar` (drop the `$` escape) and `prefix_unknown_escape` (accept the
+undefined escape). Each turns its test red and is restored byte-for-byte; the
+sweep reports 9/9 red.
+
+Generating it needed one harness repair: `model_srcs` mapped this model (and
+`shir_native_chain`/`echo`/`cond`) to `append_to_store`, so no manifest for it
+could be produced at all — `shir_native_perl_emit` now names its real source
+`shir_native_stmt`. The manifest keeps only the sha header, so the 2026-11-28
+source-move audit is recorded here: the move changed four chunks of
+`shir_native_stmt.rs` (`native_sort_file_stmt`, `native_grep_file_pipeline`,
+`emit_file_op`, the tests module) and this row's surface —
+`native_perl_e_stmt`, `perl_quote`, `native_perl_ne_stmt`,
+`perl_print_prefix` — was byte-identical across it.
 
 **Recorded, not proved, not fixed.** `native_perl_ne_stmt` is not a quoting
 fold — it emits computed output — and its line loop skips EVERY empty line when
@@ -9740,6 +10187,64 @@ producer such as `printf '\n\n'` would therefore fold to one line too few.
 Its law is a line model and this stage does not claim it; the defect is left as
 recorded. `native_bash_script` computes an argument-demo script's output from
 literal args and emits no quoted Perl text, so it is out of this file too.
+
+### The refusal half — `refusal_identity.rs` (15 verified, 1 model-level pin)
+
+    proofs/verus/refusal_identity.rs      (15 verified, 0 errors)
+    proofs/verus/refusal_identity_sync.txt
+
+**The theorem.** Every other model here proves what happens when a fold FIRES.
+Bash safety has a second half: a fold that declines must leave the program
+exactly as it was. This file states that law ONCE, over the protocol every fold
+in the tree uses — a fold answers `Option<Node>`, and the caller writes the
+node back only on `Some` (`src/transforms/grep_o.rs`, `text_filter_lift.rs`),
+while the driver `src/transforms.rs::apply` adds the fold's boolean to
+`changed`. Laws:
+
+- `refusal_is_identity` — any fold that answers `None` leaves the node alone.
+  This is the reusable theorem the family models can cite.
+- `accept_is_the_fold` — a fold that answers `Some` is its own result, so the
+  identity law is not the constant function.
+- `refusal_composes` — a whole run of folds that all refuse changes nothing
+  (`all_refuse` is the induction's hypothesis; a refusal leaves the node, so
+the same hypothesis holds for the next fold).
+- Four family instantiations, each with its refusal theorem and its FIRE
+theorem so the refusal predicate cannot be "always refuses":
+  - `pipeline_refusal_keeps_the_program` / `pipeline_fires_when_all_literal` —
+    `native_constant_pipeline` fires only when every stage is `exec|builtin` of
+    `true`/`false` with no words.
+  - `guarded_refusal_keeps_the_program` / `guarded_fires_when_the_guard_holds`
+    — the `rm`/`sort` file statement fires only on its guarded shape
+    (`2>/dev/null` or `|| true`).
+  - `let_refusal_keeps_the_program` / `let_fires_on_arith_text` — the C `let`
+    arithmetic arm fires only on an arithmetic word; a `$` (`$x1` lookahead) or
+    a space (`let "foo bar"`) refuses.
+  - `test_refusal_keeps_the_program` / `test_fires_when_nothing_reads_status` —
+    test lowering refuses a condition that reads `$?`.
+
+**Negative control (measured).** Dropping the rm/sort guard —
+`(Fold::RmSort, Node::Guarded(g)) => Some(Node::Native)` — gives
+`verification results:: 14 verified, 1 errors`, with
+`guarded_refusal_keeps_the_program` failing its postcondition. Restored
+byte-identically (`cmp` empty) and re-verified: `15 verified, 0 errors`.
+
+**Registration.** Gate entry `refusal_identity.rs:15:40`; the one pin
+`pin_a_non_arith_word_is_unchanged` is MAPPED to the live test
+`let_with_non_arith_arg_is_left_alone` (it runs the real `arith_forms`
+transform on `let "foo bar"`, compares the IR JSON before and after, and
+asserts the changed flag is false) and executes PASS in the manifest, which
+regenerates byte-identically. The generator guards the driver
+(`apply`, `changed |= tf(stmts)`) and the pin's test. The pin also has a
+mutation row (`harness/pin-mutations.tsv`,
+`refusal_identity.let_changed_flag`: make the `let` transform report
+`changed = true` on a refusal) — the sweep reports
+`OK … went red`, `1 red, 0 vacuous, 0 broken`, so the test can fail. With
+that row the anti-vacuity gap drops 744 → **743** (`harness/pin-mutation-gap.txt`).
+
+**Scope.** The node payload semantics, the traversal that finds the node, the
+renderer, and the argument that a refused node means the same in bash are NOT
+modelled here — those are the accepted-case laws of the family models. This
+file is only the refused case, which is why it can be stated once.
 
 ### Item A.1 — the `files` invariant (28 obligations, 9 model-level pins)
 
@@ -9762,9 +10267,11 @@ entry is not a lost rewrite but wrong output, so this is a soundness law.
   holding the first write while bash holds both:
   `truncate_then_append_diverges`, with `append_is_refused_by_the_pass` and
   `append_appends_to_what_is_there` as the two halves. So refusing an append is
-  load-bearing, not conservative — and once a fold-refused or non-folded write
-  touches a path, the entry is stale (d-A2, recorded not fixed: the map is a
-  syntactic cache, not a filesystem model).
+  load-bearing, not conservative. d-A2 is CLOSED (2026-12-14): a write the
+  fold does not record DROPS that key (`invalidate_written_paths` /
+  `invalidate_literal_write` / `invalidate_command_writes`), so the fold
+  declines and the shell runs; `files_sound_with_invalidation` proves the
+  surviving invariant "every entry the map holds equals the disk".
 - **Monotonicity and content.** `record_keeps_every_other_key` /
   `record_stores_the_payload` / `refused_write_changes_nothing` are
   `files_monotone`; `echo_bytes_are_what_bash_writes` proves the recorded
@@ -10270,7 +10777,7 @@ open.
 
 ### Cluster D2, proved: the chain folds
 
-    proofs/verus/shir_native_chain.rs             (18 verified, 0 errors)
+    proofs/verus/shir_native_chain.rs             (21 verified, 0 errors)
     verus --triggers-mode silent --rlimit 40 proofs/verus/shir_native_chain.rs
 
 The three chain rewrites turn `test … && …`, `(test … && …) || …` and pure
@@ -10303,6 +10810,36 @@ accepting a pure-boolean lead, and dropping the else branch are counted
 failures (17 verified, 1 error each); the mixed-op gate mutant is rejected
 before verification because the pin's fuel reveal no longer applies. Each
 restored byte-identically (`shir_native_chain_sync.txt`).
+
+**The refusal half, and registration (added 2026-12-12).** Three laws were
+added so the fold's two outcomes are both proved: `chain_ok` (the two gates
+`cmd_and_chain_to_if` tests, as one predicate), `chain_fold` (nested-If form on
+`Some`, refused on `None`), and `chain_refusal_keeps_the_statement` — when
+either gate fails, the statement is exactly the one the pass started with.
+`the_chain_fold_fires` shows the guards are not "always refuses" (a concrete
+all-`&&` chain fires and applies to `build_chain`), and `chain_fires_and_runs`
+shows the law is not vacuous: the emitted form runs both ids in order and ends
+with status 0. The model is now **21 verified, 0 errors**.
+
+Registration: gate entry `shir_native_chain.rs:21:40` (was 18) and a `SYNCS`
+row — the model had a manifest the generator could not produce, because
+`model_srcs` mapped it to `append_to_store`; it now names its real source
+`shir_native_stmt`. The regenerated manifest is byte-identical on a second run,
+records `source sha: shir_native_stmt`, and carries three MAPPED pins executed
+against the live suite (`pin_cd_is_not_chain_native` →
+`cd_chains_keep_their_dedicated_renderers`, `pin_pure_bool_lead_refused` and
+`pin_mixed_and_or_refused` → `non_statement_elements_refuse_the_chain_rewrite`,
+all PASS) plus two UNMIRRORED with their reason. The generator guards the three
+folds, the `cd` refusal in `chain_stmt_expr`, and the two laws.
+
+**Negative control (measured).** Making `chain_native` accept `cd`
+(`kind == 0 || kind == 1 || kind == 3`) gives
+`verification results:: 20 verified, 1 errors`, failing
+`assert(!chain_native(1))` in `pin_cd_is_not_chain_native`. The file was
+restored and `cmp` reports it byte-identical; it re-verifies at 21/0. The pin's
+test also has a mutation row (`shir_native_chain.cd_lead`, dropping the `cd`
+refusal in `chain_stmt_expr`); the sweep reports it red, and the anti-vacuity
+cap drops 743 → **742**.
 
 Exclusions, stated: `redirect_call_to_stmt` and
 `flatten_redirect_status_block` are structural identities here; the static
@@ -10353,6 +10890,27 @@ work; D1's atomic round trip and D2's chain laws are reused, not re-claimed;
 `render_flag_substitution_test` is out of model; the backend status registers
 and byte renderer are out of model. The module's 8 tests do not cover these
 rewrites, so every pin row is UNMIRRORED. Clusters A, F and G remain open.
+
+**Registration (tranche 34).** This model now has a SYNCS line in
+`harness/verus-gate.sh` and a generated manifest, so the gate checks it on every
+run. Gate entry `shir_native_cond.rs:10:40`. The pin_map records **all five**
+pin rows as UNMIRRORED on purpose, and this section is the documentation the
+plan asked for:
+
+- `pin_body_failure_wins` — no source test for the double status write.
+- `pin_missing_reset_diverges` — no source test for the trailing reset.
+- `pin_wrong_negation_diverges` — no source test for the unless guard.
+- `pin_while_reads_the_variable` — no source test for a while-test variable
+  read.
+- `pin_unknown_operator_refused` — no source test for an unknown test operator.
+
+The plan named 11 such rows; the tree holds 5 (the model has 5 pins in total,
+8 proof fns). The honest count is 5. The guards tie every law to a live source
+predicate — `native_if_test_cond`, the exact double status write
+`$main_exit_code = $CHILD_ERROR = ({}) ? 0 : 1;`, `native_test_exit_stmt`, the
+exact `unless`/exit form with its trailing reset, `native_while_test_cond` and
+`extract_test_words` — and the manifest is byte-identical on a second run. The
+mutation ledger does not move (UNMIRRORED rows are not MAPPED pins).
 
 ### Cluster D3, completed: the multi-condition `while`
 
@@ -10537,7 +11095,18 @@ guarantee is weakened, and what the model does NOT cover.
   `while` is untouched, a zero/dynamic/increment-by-two step refuses, a body
   write, a `declare`, or a `$?` read vetoes the rewrite. The source's own tests
   are the executed [exec] rows, so a widened step gate fails a test, not just
-  the proof.
+  the proof. Tranche 11 added the four guard-specific rows:
+  `a_condition_reading_the_counter_folds` (the mentions guard's accept half),
+  `a_condition_that_never_reads_the_counter_refuses` (an accumulator tally,
+  refused by that guard alone), `differing_variables_never_trip_the_mentions_guard`
+  (the shape match, not the guard, rejects a step on another variable) and
+  `zero_arith_step_refuses` (the nonzero gate, `pin_step_gate_load_bearing`).
+  `pin_trace_agrees` is now MAPPED (2026-12-12):
+  `the_folded_header_walks_the_same_counter_values` runs the real fold and
+  checks that the header carries the same start, condition and step and that
+  the counter update has left the body — the structural fact the model's
+  `run_counted` trace depends on. The crate still has no IR interpreter, so the
+  numeric trace itself stays in the model.
 - **Scope.** The counter must be a top-level scalar with a canonical integer
   step; `for ((…))` bodies with `continue`/`break`, nested scopes, and the
   arithmetic recovery (`counted_arith_forinit`) are separate models.
@@ -10556,20 +11125,31 @@ guarantee is weakened, and what the model does NOT cover.
 - **Scope.** Only the `+1` spelling; a two-step or dynamic delta refuses and
   is left to the while model's refusal side.
 
-### `echo_return.rs` (25 verified, gate `echo_return.rs:25:40`)
+### `echo_return.rs` (65 verified, gate `echo_return.rs:65:40`)
 
-- **Theorem.** `stmt_sound` / `capture_sound` / `last_stage_sound`: an
-  `echo "$v"; return` body lifts to a value-returning function (and the
-  pipeline's last stage echoes the same value) only when
-  `walk_accepts_no_status` holds — nothing in the body writes or reads `$?`.
-- **Negative control.** `walk_status_ret_refused` and
-  `arm_with_status_refused` are the red half: a status write anywhere in the
-  body, a `return $?`, or a partial return (one arm returns, another does not)
-  refuses, and `refused_body_is_unchanged` shows the refusal really leaves the
-  program alone.
+- **Theorem.** Whole-pass echo-return soundness (`echo_return_sound`, with
+  `outcome_sound`, `walk_out_sound`, `arms_outcomes_sound`): for every
+  accepted statement sequence and every outcome the source produces, the
+  rewritten sequence produces the same outcome (bytes and status), including
+  nested if-arms and loops. The classifier accepts a body only when every
+  path emits exactly one single-arg echo and no path writes or reads `$?`;
+  the rewrite maps that echo to `Return(v)` and wraps each call site in
+  `echo(fnValue)` at statement position, keeping the pipeline-last-stage
+  echo. Both refinements (`echo_image` Need→Done, `val_image` Need→Dead) are
+  proved over outcome lists (`phi_pairs` image lemmas), with termination by
+  explicit structural size measures (`size_seq`, `size_arms`, `size`).
+- **Negative control.** `pin_whole_pass_statement_position` and
+  `pin_nested_if_whole_pass` are the whole-pass pins (mapped to the source
+  tests `simple_value_function_lifts` and `if_arms_lift`);
+  `pin_walk_reaches_nested_chain` covers nested chains. The refusal pins
+  (`walk_status_ret_refused`, `arm_with_status_refused`,
+  `refused_body_is_unchanged`) show a status write anywhere, a `return $?`,
+  or a partial return refuses and leaves the program unchanged.
 - **Scope.** Bare `return` and status-carrying returns are excluded by design
-  (pins `pin_bare_*`, `pin_status_*`); the multi-echo and impure-body refusals
-  are pinned with their own source tests.
+  (pins `pin_bare_*`, `pin_status_*`, UNMIRRORED); loops are modelled silent
+  (the classifier's loop rule), pass 1 (SCC fixpoint) and pass 4 (case-pattern
+  capture hoisting) remain parameters. 14 pins total: 8 mapped, 6 UNMIRRORED
+  with recorded reasons.
 
 ### `ternary_desugar.rs` (9 verified, gate `ternary_desugar.rs:9:40`)
 
@@ -10578,9 +11158,80 @@ guarantee is weakened, and what the model does NOT cover.
   ternary selects, for every operand value (calls pass through untouched).
 - **Negative control.** The refusal pins: an unknown operator, a non-test
   `TestArith` shape, and a call-valued ternary each refuse; a branch-swapped
-  mutant would break `ternary_sound` at the selected-branch witness.
+  mutant would break `ternary_sound` at the selected-branch witness. The source
+  had no unit module; tranche 11 added one that builds `ternary(cond, a, b)` by
+  hand and calls `walk_expr` directly, one test per row of the mapping table:
+  `a_test_string_condition_becomes_a_test_call`,
+  `a_non_test_string_condition_becomes_an_arith_call`,
+  `an_existing_test_or_arith_call_passes_through`,
+  `testarith_normalizes_to_the_arith_call`, `an_unknown_condition_is_refused`,
+  `the_two_branches_are_preserved`. All six execute PASS; no row is UNMIRRORED.
 - **Scope.** Condition normalisation only — evaluation of the branch
   expressions is the surrounding semantics, not this pass.
+
+## pipeline_compose.rs — the first pipeline law (54)
+
+**Gate `pipeline_compose.rs:54:40`.** Every other file here proves one pass,
+and each has its own run model, so two green passes say nothing about the
+program the second pass receives. This file is the first one that talks about
+a PIPELINE: three shipped passes, in shipped order, plus the traversal law a
+per-site fold needs before it can be composed.
+
+- **One shared model.** A statement list over a `Store`, where running it
+  returns `(trace, signal, store)` — what the program prints, how it ends, and
+  the final store. Loops unroll once (`Spin` = another iteration would start),
+  as in `uae_terminators.rs`; the budgeted version is `strip.rs`'s.
+- **The law.** `compose_at`: if pass p preserves the observation from a to b
+  and q does so from b to c, then q∘p preserves it from a to c. `pipe_law`
+  lifts that to a whole pass list by induction — a sequence of sound passes
+  preserves the observation end to end.
+- **The traversal law (what a per-site proof cannot give you).** A fold law
+  says "this site". `cce_head` folds one `If`/`WhileL`; `cce_stmt` applies
+  that rule at a statement and recurses into its children; `step_cce_stmt`
+  and `cce_l_sound` prove it sound at one statement and for EVERY statement
+  list. The shape half — `cce_stmt_free`, `cce_l_free`, with the list lemma
+  `cce_free_l_add` — proves the output has no constant `If` left, for EVERY
+  input. A per-site law cannot state that, and control (b) below is what goes
+  red when the descent is removed.
+- **The fold pass, restated.** `const-condition-elim`
+  (`src/transforms/const_condition_elim.rs`): a constant `If` becomes its
+  taken arm; a constant-false `WhileL` is removed. The constant is an input
+  of the model (`cond: bool`), so no expression evaluator is claimed, and the
+  elsif chain is not modelled — both are named in the header.
+- **The pipeline.** `demo_pipeline` is `Pipe[Strip, Cce, Uae]` in the shipped
+  order, confirmed in the tree: `strip_cfor` at `src/ir.rs:1244` (lowering,
+  before `transforms::apply` at `src/transforms.rs:533`), then
+  `const-condition-elim` = `all()` entry 43 (`src/transforms.rs:442`), then
+  `unreachable-after-exit` = entry 63 (line 483). It runs on one
+  constant-true `for` whose body holds a constant-true `if`, with a
+  `continue`-free body and a straight-line step. The pass laws are
+  `strip_sound`, `cce_l_sound` and `trunc_sound`, each proved for EVERY list;
+  `demo_pipeline_preserves` is the end-to-end instance.
+- **The fragments, named.** `trunc_sound` covers the signal arms of
+  `stmt_terminates` (Exit/Break/Continue/Return-in-fn) and stops at a `for`;
+  the loop arms live in `uae_terminators.rs`. `strip_sound` runs under
+  `strippable` (`no_cont_l(body)`, `straight_l(step)`); the spliced-continue
+  class is `strip.rs`'s. `cce_l_sound` runs on an `If`/`WhileL` whose
+  condition is already a model-level `bool`.
+- **Controls (measured 2026-12-13, each applied alone, file restored
+  byte-identically and re-hashed).** Baseline 54/0. The fold taking the WRONG
+  arm → 50 verified, 4 errors (`step_cce_stmt` ×3, `pin_cce_shape`). The
+  traversal not descending (children left unfolded) → 53 verified, 1 error
+  (`cce_l_sound`). The lowering forgetting the trailing step → 52 verified,
+  2 errors (`step_strip`, `pin_strip_shape`). Trunc dropping the terminator
+  itself → 51 verified, 3 errors (`trunc_sound`, `pin_trunc_at_exit`,
+  `pin_pipeline_shape`). Dropping the step in `splice_head`'s `Continue` arm
+  is **vacuous and is reported as such**: 54/0, because every law here runs
+  under `no_cont_l` and no proof reaches that arm. That is the measured edge
+  of the fragment, not a control.
+- **What blocks the rest** (the file header lists all four): a pass must be
+  restated in this model before composition can use it — though per-site
+  folds now cost one arm in `cce_stmt` plus their own head law; the model has
+  no expression evaluator (the fold's `cond` is a hypothesis), no renderer and
+  no `$?`, so the quoting law cannot be composed with it yet; loops are
+  single-unroll, so a fold's iteration law needs a budget; and `apply_step` is
+  a match over named passes, because no Verus spec can quantify over the
+  function-pointer vector in `transforms::all()`.
 
 ### `strip.rs` (38 verified, gate `strip.rs:38:40`)
 
@@ -10681,11 +11332,802 @@ guarantee is weakened, and what the model does NOT cover.
   redirect, unparsable text) are in scope. The model's guard is the exact
   collision condition (`Var(i)` with `i < splices`); the source's literal
   prefix test refuses a superset, so it can only refuse more, never lift a
-  colliding text. `capturable` takes the shared `run_spec` verdict as given:
-  the static-capturability law is not proved yet, and `run_spec.rs` has no
-  sync manifest (the audit classifies it as a decision helper, not as
-  covered). `$(( … ))` nested arithmetic is not a substitution (it is
-  `arith_bind`'s job), and the renderer's binding text at
-  `python_backend.rs:5677` is modelled as the `subs` list, not as text. Pins:
-  all nine are the pass's own unit tests, each executed by
+  colliding text. `capturable` takes the shared `run_spec` verdict as given;
+  that verdict's static-capturability law is proved in `run_spec.rs` and tied
+  to its source tests by `run_spec_sync.txt`. `$(( … ))` nested arithmetic is
+  not a substitution (it is `arith_bind`'s job), and the renderer's binding
+  text at `python_backend.rs:5677` is modelled as the `subs` list, not as
+  text. Pins: all nine are the pass's own unit tests, each executed by
   `verus-sync-coverage.sh`.
+
+### `run_spec.rs` (35 verified, gate `run_spec.rs:35:40`)
+
+- **Theorem.** `accepted_is_representable`: every statement `run_spec`
+  accepts is one literal-head command whose argv is non-empty, whose channel
+  codes are in range, and which never carries a stdout target beside a
+  stderr target. `build_redirects_safe` proves that contract survives every
+  recursive redirect arm. `capture_iff_representable` proves
+  `is_capture` is exactly the source's four conjuncts: no stdout file, no
+  empty argv word, no stderr target with a file stdin, and no stderr file
+  with any stdin. `builtin_head_requires_exec_verdict` proves a builtin head
+  is accepted only when the caller passed `execable = true`, the whole argv
+  is literal, and the builtin's program agrees with it (`true`, `false`,
+  `pwd` with no operands; `echo` with no option or backslash words).
+- **Negative control.** `mutant_drop_stdout_refusal_diverges` removes the
+  `stdout.is_none()` conjunct from the capture test and shows the spec with a
+  stdout target becomes a false capture. The source test
+  `a_capture_refuses_a_stdout_file_and_a_file_stdin_with_stderr` and the
+  harness's `if stderr.is_some() && stdout.is_some()` guard pin the same
+  boundary.
+- **Scope.** The model abstracts the IR to `Inner` (single command, nested
+  redirect, one-command group, other), words to their rewrite/literal classes,
+  and heredoc bodies to `BodyKind` (`NeedsParser` refuses). It models the
+  shared decision and its redirect/capture/builtin-head guards; it does not
+  re-prove the parser, the 61-entry builtin table, or the renderer that prints
+  the spec. All 22 pins are the module's own unit tests, mapped and executed
+  by `verus-sync-coverage.sh`.
+
+### `sync_ok_loops.rs` (39 verified, gate `sync_ok_loops.rs:39:40`)
+
+- **Theorem.** `chunked_emission_preserves_order`: for every body, start
+  index, iteration count and checkpoint factor `k >= 1`, the chunked run emits
+  exactly the eager per-iteration bytes (`batch(b, i, n, k) == eager(b, i, n)`).
+  `k = 1` is the per-iteration form, `k = BATCH` the checkpointed form and
+  `k >= n` one chunk, so the one equation covers all three schedules. The
+  census claims sit beside it as separate obligations: `sync_ok_implies_finite`,
+  `cheap_is_within_budget` / `sync_ok_implies_budget`,
+  `batch_ok_implies_sync_executable` and `batch_factor_is_a_power_of_two`.
+- **Negative control.** Fifteen `proof fn pin_*` bodies restate the laws at
+  concrete shapes. Thirteen are mapped and executed by
+  `verus-sync-coverage.sh`. The first six are the census-helper tests:
+  `a_while_let_true_is_not_finite`, `a_while_let_zero_is_finite`,
+  `a_data_dependent_while_is_finite`, `a_huge_trip_trivial_body_is_not_cheap`,
+  `a_small_trip_trivial_body_is_cheap` and `a_blocking_body_is_not_cheap`. A
+  census that accepts a const-true loop, prices only the body, or admits a
+  blocking body fails a test, not just the proof. Tranche 11 added seven
+  verdict-level tests, which call `apply_to` on a parsed program and then read
+  `sync_ok`/`batch_ok`: `the_budget_accepts_exactly_two_hundred_thousand_iterations`
+  (the exact 200 000 µs edge, accepted, and one iteration more, refused),
+  `an_accepted_emitting_loop_is_inside_the_budget` (the verdict and
+  `cheap_total` on the same loop), `a_long_emitting_loop_is_checkpointed`,
+  `the_checkpoint_cadence_is_a_power_of_two`, `a_cheap_loop_is_marked_sync`,
+  `an_infinite_loop_is_never_marked_sync` (both constant-true spellings) and
+  `the_verdict_answers_both_ways` (all four answers at once).
+- **Scope.** The body is a priced census summary (statements, emissions,
+  blocking ops, unknown-cost ops), not a statement list; the laws are about
+  what the summary claims. The one hypothesis is stated, not assumed: a
+  data-dependent `while` terminates. Two pins stay UNMIRRORED after tranche 11,
+  and no test can isolate them from this crate: `pin_chunked_emission_preserves_order`
+  compares the emitted byte streams of `batch` and `eager`, which the JS
+  renderer produces, and `pin_batch_run_really_chunks` counts checkpoints from
+  `yields`, which has no Rust counterpart. A test that only read the verdict
+  would not isolate either claim, so they are recorded, not claimed. The
+  ESTree consumer is anchored structurally, not executed (no JS engine on this
+  host).
+
+### `bigint_range.rs` (82 verified, gate `bigint_range.rs:82:400`)
+
+- **Theorem.** `range_sound`: if the environment `env` bounds every name (`sound(env, st)`), then the interval `range_of(a, env)` reports bounds every value `ev(a, st)` the analysis's own tree can take. It is built from `fchar_pos*` (on a positive divisor, the code's tdiv/tmod adjustment is floor division and the Euclidean residue), `fmod_neg_bounds`, `fdiv_nonpos_form` and the two monotonicity laws, `mul_sound`, the `%` sign rules, the `//` corner table under its `r0 > 0` guard, and the `bhull` join.
+- **Negative control.** Thirty-four `proof fn pin_*` bodies restate the laws, the refusal arms and the four recorded divergences at concrete values. All thirty-four are mapped to the module's tests that isolate them and are executed PASS: the first five at registration (`huge_literal_is_exact_not_unknown`, `huge_intermediates_stay_exact`, `floor_mod_negative_dividend`, `floor_mod_positive_range_is_sign_bounded`, `floor_div_straddling_divisor_refused`), the other twenty-nine in tranche 10. The refusal theorems keep the refusals honest: dropping the `r0 > 0` guard makes `pin_a_non_positive_floordiv_divisor_is_refused` unprovable, and the D1/D2 counterexamples record the table shapes that must not be used.
+- **Scope.** The corpus-level fixpoint (`analyze_var_ranges_big`: statement walk, loop widening, whole-life joins) is not modelled: the law is the consumer contract against a *sound* incoming environment. The `**` digit-length caps and the `Index`/`sizeof`/float-cast node refusals only refuse more, so they cannot falsify soundness and are not modelled. Every pin is mapped to a test and executed PASS: the floor-pair lemmas call the source's `floor_div`/`floor_mod`, the interval ladder, the join and the general `range_sound` bound call `big_arith_range`/`bhull` with an interval environment, and each refusal asserts the exact table output. `pin_float_division_is_refused` has its own `Bin{"/"}` test, because the suite's float-cast test reaches a `Cast` node this model does not cover. The Isabelle theory `proofs/BigIntRange/BigIntRange.thy` is an unbuildable cross-check, not part of the bar.
+
+### `cat_read.rs` (18 verified, gate `cat_read.rs:18:40`)
+
+- **Theorem.** `cat_read_sound`: for any file content, the lines the lifted loop prints equal the lines the `cat` / `cat -n` exec printed from that content — the numbering, the GNU `%6d\t` format and `cat`'s "no newline added at a file boundary" rule included. The argv parse is modelled arm by arm (`parse_at`), so a refusal is a case of the same function the law is stated over.
+- **Negative control.** Five `proof fn pin_*` bodies state the parse verdicts: a static path is accepted, `-n` sets the flag and continues, a second `-n` is refused, `-n a b` is numbered with two files, and `-n` after a file operand is refused. Each is mapped to the unit test added to `src/transforms/cat_read.rs` in the same registration — `a_static_path_becomes_a_streaming_loop`, `a_numbered_path_gets_the_printf_body`, `a_second_number_flag_is_refused`, `numbered_files_chain_in_order`, `a_flag_after_a_file_is_refused` — and all five execute PASS.
+- **Scope.** File content and the printf lowering are oracles, not modelled: the tests assert the transform's IR shape (the ForEachLine node and the numbered counter-plus-printf body), not the emitted bytes; the byte law is `cat_read_sound`. Only statement-position `cat` is in scope; `v=$(cat -n F)` keeps its exec by design. The `rs` target's plain-`cat` refusal is a target rule the model does not state, so the tests clear the target first.
+
+### `grep_o.rs` (19 verified, gate `grep_o.rs:19:40`)
+
+- **Theorem.** `grep_o_sound`: at a site the argv/shape guards accept, the lines the lifted `grepMatches` op produces equal the lines the original pipeline produced, for every input text, pattern and accepted flag set. The lift is a renaming of the match enumeration; the regex engine is an oracle called with the same `(text, pattern, flags)` on both sides.
+- **Negative control.** Eight `proof fn pin_*` bodies state the parse verdicts: the flag fold accepts `-o` and carries `-i`, an unknown flag is refused, two patterns are refused, a dynamic pattern is refused, `--` ends the flags, a bare pattern (no `-o`) is refused, `-o PAT` is accepted, and a three-stage pipeline is out of shape. Each maps to a unit test added to `src/transforms/grep_o.rs` in the same registration (`the_flag_fold_accepts_o_and_carries_i`, `an_unknown_flag_keeps_the_exec`, `two_patterns_keep_the_exec`, `a_dynamic_pattern_keeps_the_exec`, `a_double_dash_ends_the_flags`, `a_bare_pattern_keeps_the_exec`, `a_static_o_pattern_lifts`, `a_three_stage_pipeline_keeps_the_exec`), and all eight execute PASS.
+- **Scope.** The input text is an abstract id; the tests assert the transform's IR shape (a `grepMatches(text, PAT, flags)` call with the echo operand and the folded flags), not the emitted bytes. Only the two-stage `echo … | grep -o` shape and the `<<<` here-string shape are in scope; every other shape keeps the exec by design.
+
+### `inline_pure_fns.rs` (15 verified, gate `inline_pure_fns.rs:15:40`)
+
+- **Theorem.** `inline_preserves`: inlining a single-expression pure leaf at a `fnCall` site preserves the value and the effect count under the pass's purity check PLUS the read-disjointness the pass does not check. `subst_agrees` carries the positional substitution, and `pure_arg_stable` the argument gate.
+- **Negative control.** `capture_witness` records the hazard as an obligation: a body that writes a name the argument reads returns the new value where bash's call returns the old, and the pass's purity check alone lets it through (`pure(c.a0) && !ok_arg(body, c.a0)`); `capture_hypothesis_suffices` shows the same body agrees once the argument does not read the written name. `double_effect_witness` keeps the impure-argument double run. The three pins — `pin_leaf_is_pure`, `pin_substitution_is_positional`, `pin_constant_body` — map to `a_pure_leaf_inlines_and_an_impure_one_does_not`, `positional_reads_substitute_the_matching_argument` and `a_body_without_positional_reads_keeps_its_constant` in the pass's new suite, and all three execute PASS. The suite pins every other guard from both sides too (single-statement leaf, `fnCall` tag, argument purity, leaf lookup, position 0 and a non-numeric read, nested substitution, `If` branches and call arguments); each guard broken alone reddens a named test, except the `leaves.is_empty()` early return, which changes nothing observable.
+- **Scope.** The model abstracts the argument as one expression and the body as a single leaf; multi-statement functions, recursion, `If` bodies and subprocess leaves are out of scope, and `rewrite_stmt` leaves `Function` bodies untouched by design. The suite asserts the transform's IR contract (the inlined tree, the positional mapping, the refusals) rather than emitted bytes. The pass is registered in `transforms::all()` as `inline-pure-fns`.
+
+### `merge_init_assignments.rs` (15 verified, gate `merge_init_assignments.rs:15:40`)
+
+- **Theorem.** `lower_sound`: every program, every store — the guards are the STRUCTURE of `lower` (a single literal default, the same name, an unindexed target, a pure RHS that does not read the name, adjacency) rather than parameters. Dropping `!reads` is 14v/1e and dropping the name check 13v/2e, so the shipped guards are load-bearing.
+- **Negative control.** The two pins — `pin_merged_to_the_first_value` and `pin_other_name_is_refused` — map to `the_declaration_default_merges_into_the_first_assignment` and `an_assignment_to_another_name_is_refused` in the pass's new suite, and both execute PASS. The suite pins every other guard from both sides too (`vars.len() == 1`, `is_literal`, `init: Some`, `targets.len() == 1`, the empty-index guard, `asm: None`, the same name, `pure` on six accept shapes plus the call refusal, `!reads_var` top-level and nested), plus the same-index re-check and one case per recursion arm; each guard broken alone reddens a named test.
+- **Scope.** The pair shape only: indexed targets, `asm` assignments, non-adjacent pairs and anything that would move an expression across a statement are out of scope and refused, as the model records. The `elim_trio` manifest still covers its own (c) entry for the same source; this manifest covers the standalone pass.
+
+## The 2026-12-10 tranche-12 registrations — verdict, purity and refusal pins
+
+Thirty UNMIRRORED rows in five models now name a test. Three rows stay
+UNMIRRORED, each with a stated reason. Every mapped test was shown
+non-vacuous by breaking its guard once (red), then restoring the source.
+
+### `lane_private.rs` (13 verified, gate `lane_private.rs:13:40`) — the lane-nest verdict
+
+- **Theorem.** `classify_sound`: a `Some(SeqChain)` verdict implies the facts
+  the device consumer needs — every chain-written name is defined by the init
+  prefix (`writes_covered`, so a lane starts from this iteration's value, not
+  the previous one), the tail accumulates a private var, and the acc is clean.
+  `classify_nonempty` adds that a covered write set still writes something.
+  Tranche 22 added `acc_is_never_chain_written`: writes ⊆ inits and acc ∉ inits
+  together imply the acc is never chain-written.
+- **Negative control.** Model side: dropping `writes_covered` from
+  `classifiable` gives 11 verified, 2 errors (`classify_sound` and
+  `pin_uninit_write_vetoes` fail); the file was restored byte-identically
+  (sha256 `ee2143d8…`) and re-checked at 13 verified, 0 errors. Source side:
+  the row `lane_private.dominating_defs` in `harness/pin-mutations.tsv` turns
+  `chain_writes_uninit_vetoes` red, and the sweep restores the file.
+- **Scope.** The body is a straight-line init prefix with ordered dominance as
+  a premise, one While node (writes as a name set, purity as an input), and
+  the tail (`acc = acc + P`). `pure_chain_arith`, `test_pure`,
+  `is_plain_scalar` and the cast peel are boolean/AST oracles, not modelled;
+  the traversal is per site. The nine pins map to the pass's own nine tests
+  and all nine execute PASS.
+- **Not covered.** A chain write of the acc cannot reach the shipped
+  `writes.contains(&acc)` test: the dominating-defs gate and the tail's
+  `acc ∉ inits` check veto it first, which is the lemma. So
+  `acc_written_in_chain_vetoes` isolates the dominating-defs gate, not a
+  separate acc law; no sweep row is kept for the acc clause, because deleting
+  it leaves that test GREEN (measured). The model's `acc_clean` field is
+  therefore an input the shipped checker can only agree with, never a law it
+  must enforce.
+
+### `analysis.rs` (21 verified) — the runtime-footprint walk
+
+- **Theorem.** `footprint_sound`: a `false` `needs_runtime` verdict implies
+  every statement is in the runtime-free fragment, so a renderer may emit
+  plain host code. A `true` verdict claims nothing (the walk is a
+  conservative over-approximation).
+- **Negative control.** The module's three tests never ran the walk, so
+  tranche 12 added seven, one per arm of `needs_runtime`: two assignments
+  (free), a redirect (marks), a capture (marks), a pipeline (marks), a pure
+  `test` call plus a stdout write (free), a shell-out (marks) and the
+  all-pure licence program. Breaking an arm (recurse into a redirect, make a
+  capture pure, widen the pure-call table) reddens the matching test.
+- **Scope.** `pin_true_claims_nothing` is now MAPPED (2026-12-12):
+  `a_control_flow_statement_claims_nothing` shows the `{}` arm it names — bare
+  `break`/`continue` add no runtime construct, so the only verdict they can
+  force is "no claim". The theorem itself is the tautology `p || !p`; the test
+  isolates the walk arm, not the tautology.
+
+### `f32_narrow.rs` (10 verified) — the form table, mapped
+
+- Six of the seven pins now have tests. `modulo_is_not_an_exact_form` (the
+  `%` arm), `multiply_by_one_keeps_both` (the `*±1` arm),
+  `the_narrow_set_separates_int_and_exact_float` (the lattice) and
+  `an_unknown_operand_blocks_the_narrowing` (`operand_exact` on Unknown) are
+  new; `dyadic_hazard_refuses`, `literal_fold_exact_narrows` and
+  `big_int_literal_operand_refuses` already existed and now name the pins
+  they isolate.
+- **Scope.** `pin_int_operand_uses_roundtrip` stays UNMIRRORED: an int
+  operand large enough to fail the f32 round-trip also fails the form gate
+  (`*` and `/` need a 0 or ±1 operand), so no program's verdict depends on
+  that arm alone.
+
+### `function_purity.rs` (41 verified) — the verdicts, mapped
+
+- The source is analysis-only, so the six new tests read the verdicts through
+  `transform` + `purity`: an assignment body is Pure, an echo body is
+  Emulable, a background/shell-out body is Impure, a call to a Pure callee is
+  Pure, a call to an unknown callee is Impure, and a capture argument taints
+  an otherwise pure call. Breaking the body meet, the Output arm, the
+  catch-all, the callee lookup or the argument rule reddens the matching test.
+- **Scope.** `pin_pure_runs_silent` stays UNMIRRORED: it is a claim about the
+  model's own `run_events` executor, and the source has no interpreter.
+
+### `direct_calls.rs` (19 verified) — the refusal shapes, mapped
+
+- Five new tests cover the pins that had none: the folded capture value is
+  the bare call, a bare call statement is not a capture, an impure function
+  body is refused, a multi-statement arrow is kept, and a call to an
+  undefined function is kept. Each reddens under its own guard break.
+
+## The 2026-12-10 tranche-13 registrations — store, fold, lift and splice pins
+
+Twenty-five UNMIRRORED rows in seven models now name a test. Three rows in
+`escape_classes` stay UNMIRRORED with a stated reason. Every mapped test was
+shown non-vacuous by breaking its guard (red), then restoring the source.
+
+### `dead_store_elim.rs` (45 verified) — the drop and keep cases
+
+- A lone pure store with no readers is dropped; a store with an impure RHS
+  (`x=$(date)`) is kept by `purge`'s `expr_pure` guard; a twice-written
+  variable keeps both stores; and a program containing `eval` is untouched
+  (`has_dynamic_write` freezes it). Each test names the model pin it isolates.
+- **Scope.** The dead-set filter and `purge` are separate: breaking only the
+  `consts` filter leaves the impure test green, because `purge` decides it.
+  The model states both terms, so the red mutation breaks `purge`.
+
+### `capture_folds.rs` (26 verified) — the printf rows
+
+- A flag word (`-v`) refuses, a conversion with no argument refuses, `%%`
+  consumes no argument (the literal `%` survives), and a surplus argument
+  refuses instead of cycling the format — the model's `passes` bound.
+- **Scope.** The no-argument case is checked twice (missing argument, then a
+  surplus-argument count), so one break alone stays green; the red mutation
+  breaks both, which is the pair the model states.
+
+### `textop_folds.rs` (15 verified) — slice and path names
+
+- A scalar `${v:1:2}` lowers to `SubStrExtract` with offset 1 and length 2.
+  A `basename` operand keeps its interior and trailing slashes: the model's
+  `gnu_basename` runs at render time, so the lift must pass the raw text
+  (`a//b` → `b`, `/a/b/` → `b`), which a `#`-strip cannot express.
+
+### `escape_classes.rs` (14 verified) — the class verdict
+
+- Four tests read `verdict(name)` after `transform`: a plain scalar in one
+  scope is Local, a literal-key array is NativeArray, a dynamic-key array is
+  StoreArray, and a name touched at top level and inside a function is Store.
+- **Scope.** Three rows stay UNMIRRORED. `pin_dynamic_key_store` is
+  unreachable: every dynamic-key mark also inserts the name into `arrays`, so
+  the real pass only reaches StoreArray. `pin_local_accepted_without_store_ok`
+  and `pin_acc_ok_matches_consumer` state the consumer's acceptance table
+  (`acc_ok`), which this pass does not contain — a test sees the class, never
+  its acceptance.
+
+### `fs_cmd_lift.rs` (31 verified) — words, walk and neighbours
+
+- The plain-word allowlist admits the model's character set and refuses the
+  empty word, a lone `-`, a glob, `$f`, a space and a quote. A second run
+  returns false and leaves the node. A command in an If arm and in its else
+  arm both lift. A rewritten statement neither merges with nor drops its
+  neighbours.
+
+### `loop_int_lift.rs` (23 verified) — the canonical text
+
+- `canonical_int` refuses `""`, refuses a non-ASCII-digit character (`1:`),
+  and accepts `0`. The empty and non-digit cases are guarded twice (a length
+  check, then the parse), so the red mutation breaks the length/digit guard
+  together with the parse.
+- **The law.** `lift_sound`: for every canonical element `s`, every `k` with
+  `k == canonical_value(s)`, and every body with no text read of the loop
+  variable, `eval(body, var := Text(s)) == eval(body, var := Int(k))`. The
+  model keeps both views of a value (`num`, `txt`), so the body guard is
+  load-bearing: where the body reads the variable as text the two views
+  differ and no rewrite is sound. `lift_iter_sound` lifts the law to a whole
+  literal list.
+- **Negative control (measured 2026-12-12).** `no_leading_zero` weakened to
+  `true` (`"007"` accepted): `verification results:: 19 verified, 3 errors`,
+  failing `lift_elem(.. [0,7]) == None`, `pin_leading_zero_refused` and
+  `pin_lift_fires`. Restored byte-identically; `22 verified, 0 errors`.
+- **Mutation rows (2026-12-12).** Two source guards now have a row in
+  `harness/pin-mutations.tsv`, and each turns its own test red on a real
+  build:
+  - `loop_int_lift.leading_zero` — the leading-zero refusal
+    (`digits.starts_with('0')` → `'9'`) reddens
+    `refuses_leading_zero_and_non_decimal`.
+  - `loop_int_lift.text_read_guard` — the body guard dropped
+    (`&& !stmts_read_as_text(body, var)`) reddens
+    `refuses_when_the_body_uses_the_var_as_text`.
+  Both rows were run with `pin-mutation-sweep.sh --only`, which reports
+  `1 red, 0 vacuous, 0 broken`. The ledger cap moved down with them: 742 →
+  739.
+- **Executed witness (2026-12-13).** `pin_lift_keeps_value_live` is the
+  twelfth pin and the first GENERATED one: `pin_specs/loop_int_lift.json`
+  names the witness, a `loop_int_lift` family in `gen_pin_tests.py` builds
+  `for i in 1 2 3; do : $(( i + 1 )); done` as `IrStmt`s, and the generated
+  `src/transforms/loop_int_lift_pin_tests.rs` calls the REAL
+  `transform_with_types` with the INT verdict. It asserts `changed`, the
+  elements `Int(1) Int(2) Int(3)`, the body kept, and the lifted int still
+  LIVE in `i + 1`. The manifest row is generated (`MAPPED`) and its `exec`
+  row is `PASS`; 12/12 pins pass. Anti-vacuity: sweep row
+  `loop_int_lift.lifted_value_off_by_one` (the lift emits `v + 1`) reddens
+  this test and restores the source byte-identically. Baseline 22 → 23
+  verified (`loop_int_lift.rs:23:40`).
+
+### `strip.rs` (38 verified) — the continue splice
+
+- `is_continue` separates `Continue` from `Break`; a continue inside an If arm
+  gets the step spliced before it; a continue inside a nested loop gets no
+  step (it binds to that loop, and `splice_continue` leaves a `While` alone).
+
+## The 2026-12-10 tranche-14 registrations — the declaration census and the fold tables
+
+Sixteen UNMIRRORED rows in five models now name a test; thirteen rows stay
+UNMIRRORED with a stated reason. Every mapped test was shown non-vacuous by
+breaking its guard (red), then restoring the source.
+
+### `c_decl_coverage.rs` (9 pins, all mapped)
+
+- The model transcribes three declaration walkers (`collect_vars_full`,
+  `collect_assigned_vars`, `collect_param_write_targets`). The eight shapes
+  that had no test now call `collect_assigned_vars` directly: an `elif`
+  condition, `printf -v name`, raw `${z:=K}` text, `return name=value`, a
+  `select` channel expression, an expression-position `name=value`, a `while`
+  condition, and the array-element carve-out (`a[0]=v` must not hoist the
+  scalar `a`).
+- **Scope.** The mechanical tie is `declcov-extract.py`, which pulls the arm
+  chains out of the live source. These tests check the same walkers at the
+  shape level; a dropped arm moves a manifest line and a dropped `out.insert`
+  reddens its test.
+
+### `arith_folds.rs` (5 of 7)
+
+- `arith_normalize.rs` had no unit suite. The new module pins the three
+  identities (`0+x`/`x+0`, `1*x`/`x*1`, `0-x` → unary minus), the refusals
+  (`0*x` and `0/x` are not folded — `0/x` would turn a division error into
+  zero) and a non-identity control (`5-x` is untouched).
+- **Scope.** `pin_norm_invisible_at_runtime` is a claim about the model's own
+  `ieval`; `pin_bc_strip_identity` is an IEEE float identity the bc-clean
+  pass never computes. Neither has a source counterpart.
+
+### `test_folds.rs` (2 of 4)
+
+- `test_simplification.rs` had no unit suite. The new module folds one
+  self-comparison per operator and asserts the `Bool` that replaces it:
+  `-eq`, `-le`, `-ge`, `=` → `true`; `-ne`, `-lt`, `-gt`, `!=` → `false`.
+- **Scope.** `pin_streq_true_at_runtime` / `pin_lt_false_at_runtime` state the
+  model's runtime evaluation (`eval_selfcmp_*`). The crate has no interpreter,
+  so only the fold table is observable.
+
+### `c_process_subst.rs` (1 of 6)
+
+- `pin_seq_no_residue` maps to `ps_cleanup_tmps`: an `rm` is recognised as the
+  procsub cleanup only when every non-flag operand is the transform's own
+  `__ps_tmp` scratch path. A user path, or a word with other content, is
+  refused.
+- **Scope.** The other five rows compare the model's `crun` executor with the
+  shared `prun` executor (`c_render_agrees`) or with a starting state. The
+  source renders text; it does not run a modelled store, so no break can
+  redden those rows alone.
+
+### `process_subst.rs` (3 of 7)
+
+- The three materialize/output rows were mapped before this tranche.
+- **Scope.** The four remaining rows (`pin_seq_preserves_other`,
+  `pin_call_preserves_output_on_failure`, `pin_call_no_residue_on_success`,
+  `pin_call_residue_on_failure`) are `prun`/`lower_pin_*` executor states.
+  The source has no interpreter, so they are recorded, not claimed.
+
+## The 2026-12-10 tranche-15 registrations — the C-renderer family enters the suite
+
+Six models that the gate verified but the sync suite did not count are now
+wired end to end: `model_srcs`, a source guard block, a `SYNCS` entry, a gate
+expectation and a manifest. All six mirror `src/c_backend.rs`. Three of their
+27 pins are mapped; the other 24 are documented as unisolatable.
+
+### `c_width_store.rs` (20 verified) — 2 of 3
+
+- `Width::c_type` names the standard widths (`uint8_t`, `int8_t`, `long long`,
+  `unsigned long long`) and `Width::U8.widen(Width::I64)` is `I64`. Breaking
+  either table reddens its own test.
+- `pin_trunc_shape_detected` (tranche 21) is driven through the real fold,
+  `walk_widths_expr`: the test seeds the own width from the live
+  `range_width_name(1, 5)` (U8), calls the fold with NO range for the use and
+  asserts I64 (the `None` contributor that widens), then with a proven `[1,5]`
+  use and asserts U8. The `widen` break still reddens it.
+- **Scope.** `pin_shir_width_table` describes the `[lo, hi]` interval ladder
+  the core computes before it hands a range name to the renderer; no Rust
+  function narrows a range here. `narrow`'s own interval arithmetic is not
+  covered, and the store itself is not checked by the backend.
+
+### `c_unset_scalar.rs` (27 verified) — 1 of 3
+
+- The census records the name an `unset NAME` removes, and `demote_unset_scalars`
+  drops that name's Int decl, which is how the renderer tells unset from empty.
+  Removing the `unset_names.insert` makes the named test red.
+- `pin_quot_identifies_unset_and_empty` (tranche 21) now drives BOTH halves:
+  `unset gone` is censused AND loses its Int decl, while `kept=""` is neither
+  censused nor demoted. The census break still reddens it.
+- **Scope.** `pin_q_plain` / `pin_q_len` describe quote TEXT; the census
+  returns names, not quoted text. `quot` itself is model-only: no shipped
+  function computes it, so `quot(None) == quot(Some(""))` stays a model fact.
+  The three pins were renamed with the `pin_` prefix so the generator can list
+  them (count unchanged).
+
+### `c_str_lit.rs` (19 verified) — 0 of 6
+
+- The escaper `cstr` is a nested function inside the renderer, so a test
+  cannot call it. The three `*_divergence_*` rows also record the RETIRED
+  `\x` spelling; the source emits octal only now.
+
+### `c_write_arm.rs` (17), `c_vbuf.rs` (39), `c_str_helpers.rs` (103) — 0 mapped
+
+- These models state the write-arm state machine over a Store of Cells, the
+  growth law of the emitted `vgrow` buffer, and the steps of the `_sh_*`
+  helper text. The crate emits text; it holds no such Rust functions, so no
+  break in the source can redden a test for these rows.
+
+### Every UNMIRRORED row, with its evidence — `c-pin-evidence.tsv`
+
+A bare `UNMIRRORED (by design)` says why a pin has no test, not what could
+catch the model being wrong. `proofs/verus/c-pin-evidence.tsv` records that per
+row, in one of three forms, so the block is a statement rather than a count:
+
+- **EXERCISED** — a generated `harness/c-emit-oracle.sh` case runs the emitted
+  C and compares stdout and exit status with bash.
+- **FUNCTION** — a shipped Rust function computes or emits the thing the pin
+  names (`param_call`, `supplement_raw_assigns`, `dollar_brace_name_op`,
+  `emit_runtime` in `src/c_backend.rs`).
+- **NOTE** — not a law about the transform: model-only text, a retired `\x`
+  spelling, or a 2^63 wrap that needs an exabyte string. The reason is the
+  evidence.
+
+Today, measured: **20 UNMIRRORED pins — 6 exercised, 5 function-backed,
+9 note-only** (the six manifests hold 7 MAPPED rows: `c_unset_scalar` 1/2,
+`c_write_arm` 0/6, `c_vbuf` 0/5, `c_str_lit` 3/3, `c_str_helpers` 0/4,
+`c_width_store` 3/0). `harness/c-pin-evidence.sh` checks the ledger against the
+live manifests: every UNMIRRORED pin needs a row, no row may be stale, every
+EXERCISED name must exist in `c-emit-oracle.sh --list`, every FUNCTION name
+must be a real `fn` in the named file, and a NOTE must carry a reason. It is
+*not* gated: it is the record, not a proof.
+
+Known gaps it states instead of hiding: `pin_call_sites` is only partly
+exercised (`substring` and `strip_prefix` run; the replace, argv-slice and
+IFS-join arms have no case), and `pin_nwords_walk` has no measured case at all
+because the family does not split on IFS.
+
+### The value-level check for all six: `harness/c-emit-oracle.sh`
+
+These models prove the SHAPE of the emitted C. A wrong VALUE still compiles
+and still matches the model — that is how `${x:-}` came to print `0` while
+every shape check passed. The oracle closes that gap: it generates a family of
+shell programs grouped by model (`c_unset_scalar`, `c_write_arm`, `c_vbuf`,
+`c_str_lit`, `c_str_helpers`, `c_width_store`), runs each one through
+bash vs `sh → shir → C → cc → run`, and compares **stdout bytes and the exit
+status**. A difference is a red case and stays in the family.
+
+- **Gated.** `harness/verus-gate.sh` runs it as its own row after the
+  anti-vacuity ledger, counting one pass or one fail like every other check, so
+  a mismatch reddens a full gate run. It needs no manifest: the family is
+  generated, so there is no derived file to diff, and no pin-test wiring — the
+  cases run the shipped CLI, not a copy of it.
+- `harness/c-emit-oracle.sh` — 74 generated cases, 74 agree with bash today.
+- **Proved able to fail on a real emitter defect** (2026-12-12). With the
+  `":-"` arm in `sh2perl/src/c_backend.rs` changed to emit `("0")` as the
+  default (the historical `${x:-}` shape), the oracle reported
+  `FAIL default_colon_unset (c_unset_scalar) :: stdout differs`, `1c1 < D --- > 0`,
+  and exited 1; the full gate went red on the `c-emit-oracle.sh` row. The arm
+  was restored and both went green again.
+- `--only <model>`, `--list`, `--keep` (keep the run dir), and `--selftest`.
+- `--selftest` is the negative control with the real comparison code: one
+  correct case must PASS, the same case with one byte appended to its
+  reference must FAIL. Both were seen.
+- The family includes the exact historical shape (`unset x; echo "[${x:-}]"`
+  plus `${#s}` on the result), arithmetic on an unset name, and the width
+  ladder up to the i64 edges.
+
+### Wiring record
+
+Each of the six models gained a `model_srcs` entry (`c_backend`), a
+`model_dir` of root, a source guard block, a `SYNCS` entry, a gate
+expectation and a manifest. The guard strings are `enum Width` + `fn c_type`
+(c_width_store), `fn cstr` + the octal `\{:03o}` spelling (c_str_lit),
+`_sh_replace` (c_str_helpers, c_write_arm, c_vbuf) and
+`fn unset_scalar_census` (c_unset_scalar). Gate: **220 passed, 0 failed,
+0 skipped**, rc=0; audit clean; every manifest byte-identical to a
+regeneration apart from `# source sha:`.
+
+## split_fold.rs — registration (tranche 16)
+
+`shir_passes/split_fold.rs`, model `split_fold.rs` (41 verified, 0 errors).
+The eleven pins were `UNMIRRORED` for a weak reason only: the sync script did
+not know the pass's file, so no source test could be named. It knows now.
+
+### The map, read off the source
+
+Every source test's doc comment already says which pin it isolates, so the map
+is transcribed, not guessed:
+
+| pin | source test |
+|---|---|
+| `pin_int_var_read_folds` | `folds_int_typed_var_read` |
+| `pin_unknown_var_kept` | `keeps_unknown_var` |
+| `pin_whitespace_literal_kept` | `keeps_whitespace_literal` |
+| `pin_spaceless_literal_folds` | `folds_spaceless_literal` |
+| `pin_nospace_var_kept` | `nospace_is_not_nonempty` |
+| `pin_empty_literal_kept` | `keeps_split_of_empty_literal` |
+| `pin_nonempty_part_folds` | `folds_split_with_a_nonempty_part` |
+| `pin_custom_ifs_gate` | `custom_ifs_blocks_the_fold` |
+| `pin_nested_and_bodies` | `nested_split_and_subs` |
+| `pin_element_carveout_keeps` | `keeps_element_split_of_non_int_array` |
+| `pin_funnel_shapes` | `ast_to_ir_folds_trivial_splits_at_the_shared_funnel` |
+
+`folds_element_split_of_int_array` has no pin (it is the positive half of the
+carve-out); the model does not claim it, so it is not in the table.
+
+### Guard block
+
+The guard strings are the fold entry (`pub fn fold_trivial_splits`), the two
+licence halves (`fn expr_nonempty`, `fn expr_nospace`), `fn whitespace_free`,
+the custom-IFS veto (`crate::shir::program_may_custom_ifs(prog)`) and the four
+laws `fold_preserves_fields`, `fold_preserves_txt`, `fold_leaves_nothing`,
+`fold_is_idempotent`. If the pass renames or drops one, the sync row fails
+before the manifest can drift.
+
+### Negative controls
+
+Three rows in `harness/pin-mutations.tsv`, one per distinct fact:
+
+- `split_fold.empty_literal` — `!s.is_empty()` → `true` on the `Str` arm:
+  `keeps_split_of_empty_literal` goes red (the 2026-11-05 zero-words bug).
+- `split_fold.nonempty_gate` — the whole non-empty half of the licence is
+  forced to `false` (`&& expr_nonempty(…) && false`):
+  `folds_split_with_a_nonempty_part` goes red. The test's value has no IFS
+  whitespace, so only the non-empty half can licence the fold: this row shows
+  that half is load-bearing.
+- `split_fold.custom_ifs` — the custom-IFS early return neutered:
+  `custom_ifs_blocks_the_fold` goes red.
+
+Each restores byte-for-byte; `--dry-run` reports the patterns clean.
+
+### Wiring record
+
+`model_srcs` entry `split_fold`, `model_dir` `shir_passes`, eleven `pin_map`
+rows, a source guard block, a `SYNCS` entry in `harness/verus-gate.sh`, and a
+generated manifest (`split_fold_sync.txt`, byte-identical across two runs,
+0 `UNMIRRORED`, 0 stale).
+
+## shir_native_files_invariant.rs — registration (tranche 17)
+
+`transforms/shir_native_stmt.rs` (item A.1), model
+`shir_native_files_invariant.rs` (28 verified, 0 errors). `files` is a
+syntactic cache of what a literal `echo/printf > P` left in P, and
+`native_cat_file_pipeline` substitutes `cat P` with it. A wrong entry is wrong
+output, so the proof is a soundness law: over literal TRUNCATING writes, the
+map equals the disk at every path (`files_sound_on_truncating_programs`, by
+induction through `files_sound_step`), and `cat_reads_current_disk` is the use
+site.
+
+### The map, read off the new source tests
+
+No source test existed for `record_file_write` before this tranche, which is
+why all nine pins were `UNMIRRORED`. The tests below were added in
+`src/transforms/shir_native_stmt.rs` (module `files_inv_tests`) and each doc
+comment names its pin, so the sync script reads the map from the source:
+
+| pin | source test |
+|---|---|
+| `pin_one_write_is_sound` | `a_single_truncating_write_is_sound` |
+| `pin_other_paths_survive` | `other_paths_survive_a_record` |
+| `pin_append_is_not_recorded` | `an_append_is_not_recorded` |
+| `pin_one_redirect_fd1_only` | `one_redirect_on_fd_one_only` |
+| `pin_echo_two_words` | `an_echo_joins_two_words_with_one_space` |
+| `pin_two_word_content` | `printf_keeps_the_two_word_content` |
+| `pin_one_word_content` | `printf_keeps_the_one_word_content` |
+| `pin_empty_echo_content` | `an_empty_echo_records_one_newline` |
+| `pin_refused_record_is_a_noop` | `a_refused_record_is_a_no_op` |
+
+The tests call the real functions, not copies: `record_file_write`,
+`pipeline_producer_literal`. Bash's bytes are the expected values: echo joins
+its words with one space and adds a newline; `echo > f` is one newline; printf
+keeps its word byte for byte.
+
+### A source gap the tests found
+
+`record_file_write` accepted `printf '%s\n' > f` and stored the three bytes
+`%s\n`. Bash writes ONE newline there (the format has no argument). The printf
+arm now refuses a word that contains `%`, which is the rule
+`pipeline_producer_literal` already applied. This is a source fix, not a test
+weakening: the map no longer holds bytes bash would not write.
+
+### Guard block
+
+`fn record_file_write(`, the append/fd gate
+`if r.mode != "w" || r.fd.unwrap_or(1) != 1 { return false; }`, the
+format-string refusal `if w.contains('%') { return false; }`, the substitution
+site `fn native_cat_file_pipeline(` and its map read `files.get(file).cloned()`,
+plus the laws `files_sound_on_truncating_programs`,
+`record_keeps_every_other_key`, `truncate_then_append_diverges` and
+`echo_bytes_are_what_bash_writes`.
+
+### Negative controls
+
+- `files_inv.append_gate` — drop the `mode != "w"` half: `an_append_is_not_recorded`
+  goes red (an append would store the first write's bytes).
+- `files_inv.payload` — store an empty string as the payload:
+  `other_paths_survive_a_record` goes red.
+- `files_inv.printf_format` — neuter the format-string refusal:
+  `a_refused_record_is_a_no_op` goes red.
+
+Each restores byte-for-byte; `--dry-run` reports the patterns clean.
+
+### Scope and limits (moved here from the old hand-written manifest)
+
+- d-A2 is CLOSED (2026-12-14). A write the fold refuses, a `WriteFile`, and
+  the named command writers (`cp`, `mv`, `rm`, `tee`, `ln`, `install`,
+  `truncate`, `sed -i`, `dd of=`) now DROP the path (or clear the map when the
+  path is not a literal), so the fold refuses instead of printing stale bytes.
+  Still out of the table: a writer not listed there (`perl -pi`, an arbitrary
+  program) and a subshell write, which the map cannot see — the model says so.
+  The map stays a syntactic cache; the law is "present ⇒ current".
+- The payload is opaque bytes in the model; `printf`'s byte side is cluster E's
+  law (`shir_native_echo.rs`), not re-proved here. A `%` format is now refused
+  by the source, so it is never recorded.
+- Out of model: the renderer, the parser, path resolution, symlinks and the
+  CWD.
+- A.2 dispatch completeness is a previous stage
+  (`proofs/verus/check_dispatch.py` + `shir_native_stmt_dispatch.txt`).
+
+### Wiring record
+
+`model_srcs` entry `shir_native_files_invariant` → `shir_native_stmt`
+(`model_dir` already had the cluster), nine `pin_map` rows, a source guard
+block, a `SYNCS` entry in `harness/verus-gate.sh`, and a generated manifest
+(`shir_native_files_invariant_sync.txt`, byte-identical across two runs,
+0 `UNMIRRORED`, 0 stale).
+
+## shir_native_redirect.rs — registration (tranche 18)
+
+`transforms/shir_native_stmt.rs` (cluster B), model
+`shir_native_redirect.rs` (21 verified, 0 errors). The fold turns
+`echo … > FILE` / `printf FMT > FILE` into one Perl `open … print … close`
+block. The law is `redirect_writes_the_same_bytes`: the fold's bytes and path
+are bash's file effect. `append_mode_appends` is the other half: `w`/`wc`
+replace, `a` appends, so an append is not this fold.
+
+### The map, read off the new source tests
+
+No source test existed for this fold before this tranche, which is why all
+eight pins were `UNMIRRORED`. The tests below were added in
+`src/transforms/shir_native_stmt.rs` (module `redirect_fold_tests`) and each
+doc comment names its pin:
+
+| pin | source test |
+|---|---|
+| `pin_dynamic_target_refused` | `a_dynamic_target_is_refused` |
+| `pin_fd_other_than_one_refused` | `a_write_on_another_fd_is_refused` |
+| `pin_two_specs_refused` | `two_redirect_specs_are_refused` |
+| `pin_append_not_a_write_fold` | `an_append_is_not_a_write_fold` |
+| `pin_non_write_command_refused` | `a_non_write_command_is_refused` |
+| `pin_n_clears_the_newline` | `echo_n_clears_the_newline` |
+| `pin_e_decodes_escapes` | `echo_e_decodes_escapes` |
+| `pin_printf_has_no_newline` | `printf_has_no_newline` |
+
+The tests call the real fold (`native_echo_write_file_stmt`) and read the
+emitted Perl. Two facts are worth naming: a bare `$f` target IS accepted (it
+is a runtime value), so the dynamic-target test refuses a COMPUTED target; and
+the emitted quoting carries a real tab or newline inside `'…'`/`q{…}`, so the
+escape tests compare those bytes, not an escape spelling.
+
+### Guard block
+
+`fn native_echo_write_file_stmt(`, the fd gate
+`if r.fd.unwrap_or(1) != 1 {`, the mode gate
+`if !matches!(r.mode.as_str(), "w" | "wc") {`, the `-n` decision
+`IrExpr::Str(sv, _) if sv == "-n" => newline = false,`, printf's two decisions
+(`escapes = true; // printf always interprets backslash escapes`,
+`newline = false; // printf does not append a newline`), the format-string
+refusal `if t.contains('%') {`, and the laws
+`redirect_writes_the_same_bytes`, `append_mode_appends`,
+`parse_echo_agrees` / `parse_echo_with_content`.
+
+### Negative controls
+
+- `redirect.e_flag` — never decode escapes (`let decoded = if false`):
+  `echo_e_decodes_escapes` goes red.
+- `redirect.printf_arm` — make the printf arm unreachable: `printf_has_no_newline`
+  goes red.
+- `redirect.printf_percent` — accept a `%` format: `a_non_write_command_is_refused`
+  goes red.
+
+Each restores byte-for-byte; `--dry-run` reports the patterns clean.
+
+### Scope and limits (moved here from the old hand-written manifest)
+
+- `record_file_write` (the multi-word echo join and the `files` map update) is
+  cluster A's law, not this one.
+- `native_sort_file_stmt`, `emit_file_op` and the heredoc folds are different
+  command models: NOT THIS PROOF.
+- Glob words are out of domain, and the source has no glob gate here.
+- fd 0/2, `2>&1`, heredocs/herestrings and the renderer's output are out of
+  model. `file_redirect_block`'s Block wrap is modelled as identity.
+
+### Wiring record
+
+`model_srcs` entry `shir_native_redirect` → `shir_native_stmt` (`model_dir`
+already had the cluster), eight `pin_map` rows, a source guard block, a `SYNCS`
+entry in `harness/verus-gate.sh`, and a generated manifest
+(`shir_native_redirect_sync.txt`, byte-identical across two runs,
+0 `UNMIRRORED`, 0 stale).
+
+Live-tree check: the eight tests pass under
+`cargo test --lib redirect_fold_tests`; the manifest regenerates
+byte-identically; the gate reports `227 passed, 0 failed, 0 skipped`, rc=0,
+with both tranche-18 rows exercised (the Verus entry at 21 verified, and the
+SYNCS entry reproducing the manifest). The test target compiles again after a
+mechanical repair of one foreign `python_backend` defect: `w7_tests.rs`
+imported a module that was never added, so the local `render` helper it had
+replaced is back.
+
+## shir_native_echo.rs — registration (tranche 19)
+
+`transforms/shir_native_stmt.rs` (cluster E), model `shir_native_echo.rs`
+(26 verified, 0 errors). Two folds share the byte law: `native_echo_stmt`
+(the printed text and the newline flag) and `native_printf_stmt` (the format
+language's bytes, no implicit newline). The laws are
+`echo_emits_the_same_bytes` and `printf_emits_the_same_bytes`, with
+`printf_index_is_slice` bridging the source's index loop and the model's slice
+recursion.
+
+### The map, read off the new source tests
+
+No source test existed for either fold before this tranche, which is why all
+eight pins were `UNMIRRORED`. The tests below were added in
+`src/transforms/shir_native_stmt.rs` (module `echo_fold_tests`) and each doc
+comment names its pin:
+
+| pin | source test |
+|---|---|
+| `pin_n_clears_the_newline` | `echo_n_clears_the_newline` |
+| `pin_e_decodes_escapes` | `echo_e_decodes_escapes` |
+| `pin_upper_e_keeps_escapes_literal` | `echo_upper_e_keeps_escapes_literal` |
+| `pin_unknown_flag_refused` | `echo_unknown_flag_is_refused` |
+| `pin_glob_word_refused` | `echo_glob_word_is_refused` |
+| `pin_printf_has_no_implicit_newline` | `printf_has_no_implicit_newline` |
+| `pin_printf_arg_count_exact` | `printf_arg_count_must_match` |
+| `pin_printf_unknown_conversion_refused` | `printf_unknown_conversion_is_refused` |
+
+The tests drive the real functions, not copies: `native_echo_stmt` and
+`native_printf_stmt`. One shape is worth naming: a multi-word echo folds to a
+`BinOp` concat, not a single `Str`, so only the single-word cases read a text
+directly; the multi-word case is asserted by the fold's success, not its
+spelling.
+
+### Guard block
+
+`fn native_echo_stmt(st: &mut IrStmt) -> bool {`, the glob gate
+`if lws.iter().any(|w| {`, the unknown-flag refusal
+`value if value.starts_with('-') => return false,`, the `-n` decision, the
+decoder `fn decode_echo_escapes(input: &str) -> Option<String> {`,
+`fn native_printf_stmt(st: &mut IrStmt) -> bool {`, the argument-count gate
+`if used != values.len() {`, printf's `newline: false,`, and the laws
+`echo_emits_the_same_bytes`, `printf_emits_the_same_bytes`,
+`printf_index_is_slice`.
+
+### Negative controls
+
+- `echo.glob_gate` — drop the glob-word refusal: `echo_glob_word_is_refused`
+  goes red.
+- `echo.n_flag` — keep the newline for `-n`: `echo_n_clears_the_newline` goes
+  red.
+- `echo.printf_values` — slice the arguments to one element:
+  `printf_arg_count_must_match` goes red (the count check can no longer see
+  the extra argument).
+
+Each restores byte-for-byte; `--dry-run` reports the patterns clean.
+
+### Scope and limits (moved here from the old hand-written manifest)
+
+- The echo domain: no glob words, no option-looking word after the first.
+- The printf domain: `%s`, `%%` and the `\n \t \r \\` escapes only, and the
+  argument count must equal the number of conversions.
+- `native_printf_v_stmt` (`printf -v`) is a separate fold: NOT THIS PROOF.
+- `decode_echo_escapes`' escape table is cluster H's proved syntax, reused
+  here, not re-claimed.
+- The renderer turning `Output{newline}` into backend bytes, bash stderr and
+  locales are out of model.
+
+### Wiring record
+
+`model_srcs` entry `shir_native_echo` → `shir_native_stmt` (`model_dir`
+already had the cluster), eight `pin_map` rows, a source guard block, a `SYNCS`
+entry in `harness/verus-gate.sh`, and a generated manifest
+(`shir_native_echo_sync.txt`, byte-identical across two runs, 0 `UNMIRRORED`,
+0 stale).
+
+## The four c_* pins that could be mapped (tranche 20)
+
+The six C models wired earlier carried 24 `UNMIRRORED` rows. Four of them
+describe a real Rust function, and now have tests in `c_backend.rs`'s
+`c_unmirrored_pins` module:
+
+| pin | source test | what it calls |
+|---|---|---|
+| `pin_shir_width_table` | `the_width_ladder_names_the_pinned_widths` | `crate::shir::range_width_name` (pub) |
+| `pin_octal_follower` | `an_octal_follower_does_not_absorb_a_digit` | `Render::cstr` |
+| `pin_named` | `named_escapes_are_the_c_spellings` | `Render::cstr` |
+| `pin_marker` | `a_marker_byte_is_three_octal_digits` | `Render::cstr` |
+
+`Render::cstr` is the escaper the renderer itself calls (186 call sites), not a
+copy; the old manifest note called it "nested in the renderer and not
+callable", which was wrong: it is a private associated fn on `impl Render`, and
+the module's test module can reach it. The tests assert the pinned bytes: a
+control byte plus a following digit stays a fixed three-digit octal (`\001a`),
+the named escapes are C's spellings, and a raw marker `U+F800+0xAB` is `\253`.
+
+Not done, by decision: the `quote_face` seam for `pin_q_plain`/`pin_q_len`; a
+C-side probe instrument for the 15 rows whose subject is emitted C text
+(`c_vbuf`, `c_str_helpers`, `c_write_arm`); and the three
+`pin_hex_divergence_*` rows, which pin the retired `\x` spelling and have no
+live code to test.
