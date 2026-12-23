@@ -1,0 +1,39 @@
+# c_* pin evidence — one row for every UNMIRRORED pin of the six wired C models.
+#
+# The manifests say `UNMIRRORED (by design — see the proof-campaign plan §(b).4)`,
+# which is a reason but not evidence: it does not say what, if anything, could
+# catch the model being wrong. This file says that, per row, in one of three
+# forms:
+#
+#   EXERCISED  a generated oracle case runs the emitted C and compares stdout
+#              and exit status with bash (harness/c-emit-oracle.sh --list)
+#   FUNCTION   a shipped Rust function computes or emits the thing the pin
+#              names; the function must exist in the named file
+#   NOTE       not a law about the transform: no shipped function computes it
+#              and no program can observe it (retired spelling, exabyte domain
+#              proviso, model-only text). The reason is the evidence.
+#
+# Columns: model <TAB> pin <TAB> verdict <TAB> evidence
+# `harness/c-pin-evidence.sh` checks every row mechanically and fails when a
+# manifest gains an UNMIRRORED pin with no row here.
+#
+c_unset_scalar	pin_q_plain	NOTE	quot is model-only: the census returns names, not quoted text, so no shipped function computes c_plain(quot(v))
+c_unset_scalar	pin_q_len	NOTE	quot is model-only: the census returns names, not quoted text, so no shipped function computes c_len(quot(v))
+c_write_arm	pin_unset_colon_assign	EXERCISED	assign_default_unset
+c_write_arm	pin_set_nonempty_no_write	EXERCISED	assign_default_set
+c_write_arm	pin_setempty_colon_buf	EXERCISED	assign_default_empty
+c_write_arm	pin_double_eval_instances	FUNCTION	param_call sh2perl/src/c_backend.rs
+c_write_arm	pin_bounds_wam5	FUNCTION	supplement_raw_assigns sh2perl/src/c_backend.rs
+c_write_arm	pin_path_word_value	FUNCTION	dollar_brace_name_op sh2perl/src/c_backend.rs
+c_vbuf	pin_add_fresh	EXERCISED	append_five
+c_vbuf	pin_snpr_init	EXERCISED	printf_accumulate
+c_vbuf	pin_grow_wrap_threshold	NOTE	2^63 wrap needs an exabyte string before it can happen; a domain proviso about the emitted loop, not a law a program can reach
+c_vbuf	pin_raw_wrap_to_zero	NOTE	raw doubling wraps only past 2^63; unreachable in a run, kept so the loop's domain is stated
+c_vbuf	pin_vgrow_stall	NOTE	the stall is at 2^63; unreachable in a run, a domain proviso about the emitted loop
+c_str_lit	pin_hex_divergence_t1	NOTE	records the RETIRED greedy backslash-x spelling; the source emits octal only now, so nothing shipped can produce it
+c_str_lit	pin_hex_divergence_t5	NOTE	records the RETIRED greedy backslash-x spelling; the source emits octal only now
+c_str_lit	pin_hex_divergence_t7	NOTE	records the RETIRED greedy backslash-x spelling; the source emits octal only now
+c_str_helpers	pin_call_sites	EXERCISED	substring
+c_str_helpers	pin_nwords_walk	NOTE	IFS word walk of "a b  c": no case in the oracle family splits on IFS, so nothing measures this walk
+c_str_helpers	pin_replace_aa_step1	FUNCTION	emit_runtime sh2perl/src/c_backend.rs
+c_str_helpers	pin_replace_aa_step2	FUNCTION	emit_runtime sh2perl/src/c_backend.rs
