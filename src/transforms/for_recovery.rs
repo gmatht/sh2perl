@@ -16,14 +16,20 @@
 //!
 //! ## Scope
 //! Only `IrStmt::While` loops where ALL of:
-//!   - the cond is a comparison of ONE counter variable against an
-//!     integer bound (`test "$i -lt 10"` string form, or the lowered
-//!     `BinOp { Lt/Le/Gt/Ge, Var(counter), Int(bound) }` form),
+//!   - the cond is an ASCENDING comparison of ONE counter variable
+//!     against an integer bound (`test "$i -lt 10"` string form, or the
+//!     lowered `BinOp { Lt/Le, Var(counter), Int(bound) }` form; a
+//!     descending `Gt`/`Ge` loop is refused because `Range` runs
+//!     ascending only),
 //!   - the body's LAST statement is the counter increment
 //!     (`i=$((i+1))` — `Assign` whose expr is `Arith(Bin{+, Var(i),
 //!     Num(1)})`, or the `BinOp{Add/Sub, Var(i), Int(±1)}` form),
 //!   - the counter is not read or written ANYWHERE ELSE in the body
 //!     (a second writer, or a read in a capture/subshell = refuse),
+//!   - the body contains no `continue` (in the `while` it would skip
+//!     the trailing increment; the `For` always advances),
+//!   - the inclusive bound is representable in i64 (the `Lt` arm uses
+//!     `checked_sub(1)`; an `i64::MIN` bound is refused, never wrapped),
 //!   - the counter's value is not read after the loop in the enclosing
 //!     statement list (shell's post-loop value = the bound; the IR
 //!     `For` leaves it at the last iteration value — the difference is
@@ -35,7 +41,8 @@
 //! rest of the registry). Runs inside `ast_to_ir` (NOT `ast_to_ir_raw`
 //! — raw = unoptimized). The estree worker mediates the contract bit:
 //! `IrExpr::Range` is already INCLUSIVE (`start..end`), so the bound is
-//! adjusted (`i < 10` step +1 → `Range { start, end: bound - 1 }`) and
+//! adjusted (`i < 10` step +1 → `Range { start, end: bound - 1 }`, with
+//! `checked_sub` on the bound) and
 //! the renderers' For arms (estree.rs, cfront.rs, the C/Go/Perl
 //! generators) emit the native loop from `For { var, iter: Range }`.
 
@@ -66,9 +73,10 @@ fn try_convert_at(stmts: &[IrStmt], i: usize) -> Option<IrStmt> {
     let (inc, rest) = body.split_last()?;
     let step = increment_of(inc, &counter)?;
 
-    // counter must not appear anywhere else in the body
+    // counter must not appear anywhere else in the body, and a
+    // `continue` must not be able to skip the trailing increment
     for st in rest {
-        if stmt_mentions(st, &counter) {
+        if stmt_mentions(st, &counter) || stmt_has_continue(st) {
             return None;
         }
     }
@@ -86,23 +94,21 @@ fn try_convert_at(stmts: &[IrStmt], i: usize) -> Option<IrStmt> {
         None => return None,
     };
 
-    // inclusive Range bounds for step ±1 (the only steps accepted —
-    // matching the native for's step)
+    // inclusive Range bounds for the accepted ascending shapes only
+    // (the native for's step is +1; descending loops are refused). The
+    // bound is i64, so `bound - 1` is checked.
     let end = match (cmp, step) {
-        (BinOpKind::Lt, 1) => bound - 1,
+        (BinOpKind::Lt, 1) => bound.checked_sub(1)?,
         (BinOpKind::Le, 1) => bound,
-        (BinOpKind::Gt, -1) => bound + 1,
-        (BinOpKind::Ge, -1) => bound,
         _ => return None,
     };
-    let (lo, hi) = if step > 0 { (start, end) } else { (end, start) };
-    if lo > hi {
+    if start > end {
         return None; // empty loop — leave the while as-is
     }
 
     Some(IrStmt::For {
         var: counter,
-        iter: IrExpr::Range { start: lo, end: hi },
+        iter: IrExpr::Range { start, end },
         body: rest.to_vec(),
     })
 }
@@ -280,6 +286,65 @@ fn arith_mentions(a: &ArithAst, name: &str) -> bool {
             arith_mentions(test, name) || arith_mentions(then, name) || arith_mentions(else_, name)
         }
         ArithAst::Assign { var, rhs, .. } => var == name || arith_mentions(rhs, name),
+        _ => false,
+    }
+}
+
+/// True when `st`, or any statement nested in it, is `IrStmt::Continue`.
+/// The expression-only `stmt_mentions` scan cannot see `Continue`, so the
+/// recovery checks it separately (a `continue` skips the trailing
+/// increment in the `while` but not in the `For`).
+fn stmt_has_continue(st: &IrStmt) -> bool {
+    match st {
+        IrStmt::Continue => true,
+        IrStmt::If {
+            then, elsifs, else_, ..
+        } => {
+            then.iter().any(stmt_has_continue)
+                || elsifs.iter().any(|(_, b)| b.iter().any(stmt_has_continue))
+                || else_.iter().any(stmt_has_continue)
+        }
+        IrStmt::Try {
+            body,
+            excepts,
+            else_body,
+            finally_body,
+        } => {
+            body.iter().any(stmt_has_continue)
+                || excepts.iter().any(|e| e.body.iter().any(stmt_has_continue))
+                || else_body.iter().any(stmt_has_continue)
+                || finally_body.iter().any(stmt_has_continue)
+        }
+        IrStmt::For { body, .. }
+        | IrStmt::While { body, .. }
+        | IrStmt::DoWhile { body, .. }
+        | IrStmt::Shaderize { body, .. } => body.iter().any(stmt_has_continue),
+        IrStmt::ForInit {
+            init, step, body, ..
+        } => {
+            init.iter().any(stmt_has_continue)
+                || step.iter().any(stmt_has_continue)
+                || body.iter().any(stmt_has_continue)
+        }
+        IrStmt::Pipeline { stages, .. } => {
+            stages.iter().any(|s| s.iter().any(stmt_has_continue))
+        }
+        IrStmt::Case { clauses, .. } => {
+            clauses.iter().any(|c| c.body.iter().any(stmt_has_continue))
+        }
+        IrStmt::Redirect { inner, .. } => inner.iter().any(stmt_has_continue),
+        IrStmt::Function {
+            body, named_blocks, ..
+        } => {
+            body.iter().any(stmt_has_continue)
+                || named_blocks.iter().any(|(_, b)| b.iter().any(stmt_has_continue))
+        }
+        IrStmt::Select { clauses } => clauses
+            .iter()
+            .any(|c| c.body.iter().any(stmt_has_continue)),
+        IrStmt::Subshell(v) | IrStmt::Background(v) | IrStmt::Block(v) => {
+            v.iter().any(stmt_has_continue)
+        }
         _ => false,
     }
 }

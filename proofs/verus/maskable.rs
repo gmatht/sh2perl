@@ -44,27 +44,25 @@
 //     untouched by design: these are the reasons the caller-side pow2 and
 //     i64-range gates exist.
 //
-// OPEN, NAMED OBLIGATION (not weakened, not assumed, simply not proved
-// here): the general consumer law over an ARBITRARY dividend tree
+// CLOSED OBLIGATION — the general consumer law over an ARBITRARY dividend
+// tree:
 //
 //   skel_bounds:  !is_mod_node(e) && skel(e, lt) == Some(t)
 //                 && bound_ok(t, lt, maxi) && 0 <= i <= maxi <= i64max()
 //                 && no_overflow(e) && lits_fit(e)
 //                 ==>  0 <= ev(e, i) <= i64max()
 //
-// and its nested composition `threshold_bounds` (extract `mask_threshold`
-// from `nested_min`'s `jmin`, recurse on the nested dividend).  The
-// per-shape steps it decomposes into are all proved (`lin_step`,
-// `sq_step`, `jmin_left`, `jmin_right`, `const_ev`, `fold_ev`); what is
-// missing is the case analysis over `e`'s constructor, because Verus will
-// not unfold `fold(e)` (nor `skel(e, lt)`) from a datatype equality
-// hypothesis — the shape facts a case split yields are `e == Add(l, r)`
-// style equalities, which do not rewrite inside the recursive spec
-// functions.  Proving it needs the shape hypotheses stated as closed
-// constructor expressions (`skel(e_add(e_mul(E::Var, E::Num(c)),
-// E::Num(k)), lt) == Some(t)`), which is a re-statement of the same law
-// over a shape family, not a weakening of this one; it is left for the
-// next pass rather than narrowing the law above.
+// and its nested composition `threshold_bounds`: if
+// `mask_threshold(e, d, lo_ok, lt) == Some(t)` and the same bound/range/
+// no_overflow/literals hypotheses hold, the dividend evaluates in
+// `[0, i64max]`.  The case analysis is the `counter_shape_bounds` helper
+// (every accepted shape maps to `lin_step`/`sq_step`, `Var` is `inf` and
+// bounded by the `maxi <= i64max` premise), `skel_bounds` supplies the
+// `const_value`/`counter_shape` cases through `fold_ev`/`const_ev`, and
+// `threshold_bounds` recurses into the nested mod dividend using the
+// `jmin` extraction (`jmin_some`).  The datatype equalities from the
+// match arms are stated explicitly before each recursive `ev` unfolding;
+// no shape is assumed.
 //
 // Fidelity pins (the source's 6 unit tests, unchanged):
 //   bare_is_inf -> pin_bare_inf, square_threshold_brackets_i64 ->
@@ -959,6 +957,231 @@ pub proof fn the_fold_manufactures_an_out_of_range_literal()
         == e_add(E::Num(5int), E::Num(9223372036854775807int))) by (compute_only);
     assert(const_value(e_add(E::Num(5int), E::Num(9223372036854775807int)))
         == Some(9223372036854775812int)) by (compute_only);
+}
+
+// ── the arbitrary-tree consumer laws ─────────────────────────────────
+proof fn jmin_some(a: Option<int>, b: Option<int>, t: int)
+    requires jmin(a, b) == Some(t),
+    ensures
+        exists|ta: int| a == Some(ta) && t <= ta,
+        exists|tb: int| b == Some(tb) && t <= tb,
+{
+    jmin_left(a, b, t);
+    jmin_right(a, b, t);
+}
+
+proof fn counter_shape_bounds(d: E, lt: bool, t: int, i: int, maxi: int)
+    requires
+        counter_shape(d, lt) == Some(t),
+        bound_ok(t, lt, maxi),
+        0 <= i <= maxi <= i64max(),
+    ensures 0 <= ev(d, i) <= i64max(),
+{
+    match d {
+        E::Var => {
+            assert(d == E::Var);
+            assert(t == inf());
+            assert(0 <= i <= i64max());
+        }
+        E::Num(_) => { assert(false); }
+        E::Add(l, r) => {
+            assert(d == E::Add(l, r));
+            assert(ev(d, i) == ev(*l, i) + ev(*r, i));
+            match (*l, *r) {
+                (E::Mul(a, b), E::Num(k)) => {
+                    assert(*l == E::Mul(a, b) && *r == E::Num(k));
+                    match (*a, *b) {
+                        (E::Var, E::Num(c)) => {
+                            assert(*a == E::Var && *b == E::Num(c));
+                            assert(lin_t(c, k, lt) == Some(t));
+                            assert(ev(*a, i) == i && ev(*b, i) == c);
+                            assert(ev(*l, i) == ev(*a, i) * ev(*b, i));
+                            assert(ev(*l, i) == i * c && ev(*r, i) == k);
+                            assert(ev(d, i) == i * c + k);
+                            lin_step(d, c, k, lt, t, i, maxi);
+                        }
+                        (E::Num(c), E::Var) => {
+                            assert(*a == E::Num(c) && *b == E::Var);
+                            assert(lin_t(c, k, lt) == Some(t));
+                            assert(ev(*a, i) == c && ev(*b, i) == i);
+                            assert(ev(*l, i) == ev(*a, i) * ev(*b, i));
+                            assert(ev(*l, i) == i * c && ev(*r, i) == k);
+                            assert(ev(d, i) == i * c + k);
+                            lin_step(d, c, k, lt, t, i, maxi);
+                        }
+                        _ => { assert(false); }
+                    }
+                }
+                (E::Num(k), E::Mul(a, b)) => {
+                    assert(*l == E::Num(k) && *r == E::Mul(a, b));
+                    match (*a, *b) {
+                        (E::Var, E::Num(c)) => {
+                            assert(*a == E::Var && *b == E::Num(c));
+                            assert(lin_t(c, k, lt) == Some(t));
+                            assert(ev(*a, i) == i && ev(*b, i) == c);
+                            assert(ev(*r, i) == ev(*a, i) * ev(*b, i));
+                            assert(ev(*l, i) == k && ev(*r, i) == i * c);
+                            assert(ev(d, i) == k + i * c);
+                            assert(k + i * c == i * c + k) by (nonlinear_arith);
+                            lin_step(d, c, k, lt, t, i, maxi);
+                        }
+                        (E::Num(c), E::Var) => {
+                            assert(*a == E::Num(c) && *b == E::Var);
+                            assert(lin_t(c, k, lt) == Some(t));
+                            assert(ev(*a, i) == c && ev(*b, i) == i);
+                            assert(ev(*r, i) == ev(*a, i) * ev(*b, i));
+                            assert(ev(*l, i) == k && ev(*r, i) == c * i);
+                            assert(ev(d, i) == k + c * i);
+                            assert(k + c * i == i * c + k) by (nonlinear_arith);
+                            lin_step(d, c, k, lt, t, i, maxi);
+                        }
+                        _ => { assert(false); }
+                    }
+                }
+                (E::Var, E::Num(k)) => {
+                    assert(*l == E::Var && *r == E::Num(k));
+                    assert(lin_t(1, k, lt) == Some(t));
+                    assert(ev(*l, i) == i && ev(*r, i) == k);
+                    assert(ev(d, i) == i * 1 + k);
+                    lin_step(d, 1, k, lt, t, i, maxi);
+                }
+                (E::Num(k), E::Var) => {
+                    assert(*l == E::Num(k) && *r == E::Var);
+                    assert(lin_t(1, k, lt) == Some(t));
+                    assert(ev(*l, i) == k && ev(*r, i) == i);
+                    assert(ev(d, i) == i * 1 + k);
+                    lin_step(d, 1, k, lt, t, i, maxi);
+                }
+                _ => { assert(false); }
+            }
+        }
+        E::Mul(l, r) => {
+            assert(d == E::Mul(l, r));
+            assert(ev(d, i) == ev(*l, i) * ev(*r, i));
+            match (*l, *r) {
+                (E::Var, E::Num(c)) => {
+                    assert(*l == E::Var && *r == E::Num(c));
+                    assert(lin_t(c, 0, lt) == Some(t));
+                    assert(ev(*l, i) == i && ev(*r, i) == c);
+                    assert(ev(d, i) == ev(*l, i) * ev(*r, i));
+                    assert(ev(d, i) == i * c + 0);
+                    lin_step(d, c, 0, lt, t, i, maxi);
+                }
+                (E::Num(c), E::Var) => {
+                    assert(*l == E::Num(c) && *r == E::Var);
+                    assert(lin_t(c, 0, lt) == Some(t));
+                    assert(ev(*l, i) == c && ev(*r, i) == i);
+                    assert(ev(d, i) == ev(*l, i) * ev(*r, i));
+                    assert(c * i == i * c) by (nonlinear_arith);
+                    assert(ev(d, i) == i * c + 0);
+                    lin_step(d, c, 0, lt, t, i, maxi);
+                }
+                (E::Var, E::Var) => {
+                    assert(*l == E::Var && *r == E::Var);
+                    assert(t == (if lt { isqrt_m() + 1 } else { isqrt_m() }));
+                    assert(ev(*l, i) == i && ev(*r, i) == i);
+                    assert(ev(d, i) == i * i);
+                    sq_step(d, lt, t, i, maxi);
+                }
+                _ => { assert(false); }
+            }
+        }
+        _ => { assert(false); }
+    }
+}
+
+proof fn skel_bounds(e: E, lt: bool, t: int, i: int, maxi: int)
+    requires
+        !is_mod_node(e),
+        skel(e, lt) == Some(t),
+        bound_ok(t, lt, maxi),
+        0 <= i <= maxi <= i64max(),
+        no_overflow(e),
+        lits_fit(e),
+    ensures 0 <= ev(e, i) <= i64max(),
+    decreases e,
+{
+    let d = fold(e);
+    match const_value(d) {
+        Some(v) => {
+            assert(t == inf());
+            fold_ev(e, i);
+            const_ev(d, v, i);
+            assert(ev(e, i) == v);
+            assert(fits_i64(v));
+            assert(0 <= v <= i64max());
+        }
+        None => {
+            counter_shape_bounds(d, lt, t, i, maxi);
+            fold_ev(e, i);
+            assert(ev(e, i) == ev(d, i));
+        }
+    }
+}
+
+pub proof fn threshold_bounds(e: E, dv: int, lo_ok: bool, lt: bool, t: int, i: int, maxi: int)
+    requires
+        mask_threshold(e, dv, lo_ok, lt) == Some(t),
+        bound_ok(t, lt, maxi),
+        0 <= i <= maxi <= i64max(),
+        no_overflow(e),
+        lits_fit(e),
+    ensures 0 <= ev(e, i) <= i64max(),
+    decreases e,
+{
+    assert(dv > 0 && lo_ok);
+    match e {
+        E::Mod(l, r) => {
+            assert(e == E::Mod(l, r));
+            assert(ev(e, i) == trunc_mod(ev(*l, i), ev(*r, i)));
+            assert(lits_fit(*l) && lits_fit(*r));
+            match *r {
+                E::Num(d) => {
+                    assert(*r == E::Num(d));
+                    if d > 0 {
+                        let a = mask_threshold(*l, d, true, lt);
+                        let lo = jmin(nested_min(*l, lt), nested_min(*r, lt));
+                        let ts = skel(e, lt);
+                        assert(nested_min(e, lt) == jmin(jmin(a, lo), nested_min(*r, lt)));
+                        jmin_some(nested_min(e, lt), ts, t);
+                        let x = choose|tx: int| nested_min(e, lt) == Some(tx) && t <= tx;
+                        let y = choose|ty: int| ts == Some(ty) && t <= ty;
+                        jmin_some(a, lo, x);
+                        let t1 = choose|tt: int| a == Some(tt) && x <= tt;
+                        assert(bound_ok(t1, lt, maxi));
+                        threshold_bounds(*l, d, true, lt, t1, i, maxi);
+                        assert(0 <= ev(*l, i) <= i64max());
+                        assert(ev(*l, i) == ev(*l, i) && ev(*r, i) == d);
+                        assert(ev(e, i) == trunc_mod(ev(*l, i), d));
+                        trunc_mod_nonneg(ev(*l, i), d);
+                        assert(fits_i64(d) && d > 0);
+                        assert(d <= i64max());
+                        assert(0 <= trunc_mod(ev(*l, i), d) <= i64max());
+                    } else {
+                        let ts = skel(e, lt);
+                        jmin_some(nested_min(e, lt), ts, t);
+                        let ty = choose|tt: int| ts == Some(tt) && t <= tt;
+                        assert(bound_ok(ty, lt, maxi));
+                        skel_bounds(e, lt, ty, i, maxi);
+                    }
+                }
+                _ => {
+                    let ts = skel(e, lt);
+                    let y = jmin_some(nested_min(e, lt), ts, t);
+                    let ty = choose|tt: int| ts == Some(tt) && t <= tt;
+                    assert(bound_ok(ty, lt, maxi));
+                    skel_bounds(e, lt, ty, i, maxi);
+                }
+            }
+        }
+        _ => {
+            let ts = skel(e, lt);
+            let y = jmin_some(nested_min(e, lt), ts, t);
+            let ty = choose|tt: int| ts == Some(tt) && t <= tt;
+            assert(bound_ok(ty, lt, maxi));
+            skel_bounds(e, lt, ty, i, maxi);
+        }
+    }
 }
 
 fn main() {}

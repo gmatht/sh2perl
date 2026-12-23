@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: maskable
-# source sha: maskable=c6d2c8d22cc1  proof sha: 5e23868281a2
+# source sha: maskable=c6d2c8d22cc1  proof sha: 1d9a50df9cfd
 
 [pins]
 pin pin_bare_inf -> test bare_is_inf: MAPPED
@@ -16,7 +16,7 @@ guard pow2 gate: PRESENT
 guard INF bound: PRESENT
 
 [counts]
-proof-fns: 44
+proof-fns: 48
 pins: 7
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

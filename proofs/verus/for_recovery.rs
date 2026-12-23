@@ -2,14 +2,14 @@
 //
 // The pass rewrites a COUNTER WHILE into an inclusive `Range` For:
 //
-//     i = a;  while (i <op> b) { B; i = i ± 1 };  rest
-//         =>  For { var: i, iter: Range { start: lo, end: hi }, body: B };  rest
+//     i = a;  while (i <op> b) { B; i = i + 1 };  rest
+//         =>  For { var: i, iter: Range { start: a, end: hi }, body: B };  rest
 //
-// with the `end` table of `try_convert_at`:
-//     (Lt, +1) => b - 1     (Le, +1) => b     (Gt, -1) => b + 1
-//     (Ge, -1) => b
-// then `(lo, hi) = (a, end)` for step +1 and `(end, a)` for step -1, and a
-// refusal (`None`) when `lo > hi` (empty loop).
+// with the ascending-only `end` table of `try_convert_at`:
+//     (Lt, +1) => checked_sub(b, 1)    (Le, +1) => b
+// and a refusal (`None`) for every other shape: descending `(Gt, -1)` /
+// `(Ge, -1)`, a step other than +1, a body containing `continue`, a
+// bound whose `b - 1` underflows i64, or an empty range (`start > end`).
 //
 // What this model states and discharges:
 //
@@ -22,43 +22,41 @@
 //       The same two laws stated through `fires`, the guard predicate that
 //       mirrors `try_convert_at`'s order: tail-is-increment, body scan
 //       (`stmt_mentions` over everything but the trailing increment),
-//       post-loop scan, immediately-preceding `i = literal`, `end` table.
+//       the separate `continue` scan, post-loop scan, immediately-preceding
+//       `i = literal`, `end` table.
 //   the_structural_guards_refuse
 //       Each of those guards is pinned by refutation (no init, tail not an
-//       increment, a second counter mention, an escaping read), with the
-//       accepted control beside it.
+//       increment, a second counter mention, a `continue` in the body, an
+//       escaping read), with the accepted control beside it.
 //   while_final_lt / the_escape_guard_is_load_bearing
 //       The `while` leaves the counter AT the bound, the `For` at its last
 //       iterated value — the divergence that makes the post-loop scan
 //       necessary, proved in general (not just as an instance).
 //   the_table_refuses_what_it_cannot_express
-//       `step = 2`, `(Lt, -1)`, `(Gt, +1)`, and both empty shapes are
-//       refused; the accepted shapes return the exact pairs.
+//       `step = 2`, both descending shapes, an empty ascending shape and
+//       the unchecked-bound corner are refused; the accepted shapes return
+//       the exact pairs.
 //
-// Real divergences, recorded as explicit counterexample theorems (NOT
-// closed, NOT weakened, NOT patched — the transform code is untouched):
+// The three defects found in the earlier pass are CLOSED in the transform
+// and pinned as refusals here:
 //
-//   descending_recovery_reverses_the_order
-//       The table accepts `(Gt, -1)` / `(Ge, -1)` and then NORMALISES the
-//       bounds to `lo <= hi`, so the `For` it builds runs ASCENDING while
-//       the `while` ran descending. For a body whose effect is
-//       order-sensitive (any output), the recovery changes the program.
-//       `i = 3; while [ $i -gt 0 ]; do echo $i; i=$((i-1)); done` prints
-//       3 2 1; the recovered `For 1..=3` prints 1 2 3. This is a defect in
-//       the rewrite, reported rather than modelled away.
-//   a_continue_body_breaks_the_law
-//       The body scan is expression-only, so `IrStmt::Continue` is
-//       invisible to it: a `continue` in the body makes the `while` skip
-//       the trailing increment (the counter stalls) while the `For` always
-//       advances. `fires` returns Some for that shape (the guard does not
-//       look), and the traces differ for every fuel above the For's trip
-//       count. Also a defect, reported.
-//   the_gt_corner_wraps_and_invents_a_loop /
-//   the_lt_corner_wraps_and_invents_a_loop
-//       The `end` table computes `b ± 1` in i64 without a checked op. At
-//       `i64_max` the `Gt` arm wraps to `i64_min`, so `while [ $i -gt
-//       i64_max ]` (empty) becomes `Range { i64_min, i64_max }` (2^64
-//       iterations); symmetrically `Lt` at `i64_min`.
+//   descending_is_refused
+//       `(Gt, -1)` / `(Ge, -1)` were accepted and their bounds normalised
+//       to `lo <= hi`, so the `For` ran ascending while the `while` ran
+//       descending. `try_convert_at` now refuses every descending
+//       comparison (`end_of` returns `None` for `Gt`/`Ge` for every step).
+//   the_continue_guard_refuses_the_stalling_body
+//       The body scan is expression-only and `IrStmt::Continue` has no
+//       expression, so a body containing `continue` was accepted. The
+//       transform now scans statements for `Continue`
+//       (`stmt_has_continue`) and refuses the loop; `fires` consults
+//       `continue_in_body` and returns `None`. The stalling while trace is
+//       kept here to show what the guard prevents.
+//   the_gt_corner_is_refused / the_lt_corner_is_refused
+//       The `end` table computed `b ± 1` in i64 without a checked op, so
+//       `i64_max`/`i64_min` wrapped and invented a loop. The transform now
+//       computes `Lt` with `checked_sub(1)` and refuses a `Gt`/`Ge` shape;
+//       `end_of` returns `None` at both corners.
 //
 // Out of scope, named and not proved:
 // - the RENDERERS. The `For`/`Range` node is printed by backends (C, Go,
@@ -86,22 +84,24 @@ verus! {
 
 pub enum Cmp { Lt, Le, Gt, Ge }
 
+pub open spec fn i64_min() -> int { -9223372036854775808 }
+pub open spec fn i64_max() -> int { 9223372036854775807 }
+
+// the transform's `end` table after the fix: ascending shapes only, and
+// `Lt` uses checked subtraction (refuses at i64::MIN)
 pub open spec fn end_of(cmp: Cmp, step: int, bound: int) -> Option<int> {
     match cmp {
-        Cmp::Lt => if step == 1 { Some(bound - 1) } else { None },
+        Cmp::Lt => if step == 1 && bound > i64_min() { Some(bound - 1) } else { None },
         Cmp::Le => if step == 1 { Some(bound) } else { None },
-        Cmp::Gt => if step == -1 { Some(bound + 1) } else { None },
-        Cmp::Ge => if step == -1 { Some(bound) } else { None },
+        Cmp::Gt => None,
+        Cmp::Ge => None,
     }
 }
 
 pub open spec fn decide(cmp: Cmp, step: int, start: int, bound: int) -> Option<(int, int)> {
     match end_of(cmp, step, bound) {
         None => None,
-        Some(e) => {
-            let (lo, hi) = if step > 0 { (start, e) } else { (e, start) };
-            if lo > hi { None } else { Some((lo, hi)) }
-        }
+        Some(e) => if start > e { None } else { Some((start, e)) },
     }
 }
 
@@ -170,7 +170,7 @@ proof fn le_trace(a: int, b: int, fuel: nat)
 
 // the accepted ascending shapes, as the table spells them
 proof fn lt_recovery_preserves_the_trace(start: int, bound: int, fuel: nat)
-    requires start <= bound - 1, fuel >= (bound - start) as nat,
+    requires start <= bound - 1, bound > i64_min(), fuel >= (bound - start) as nat,
     ensures decide(Cmp::Lt, 1, start, bound) == Some((start, bound - 1)),
             while_run(Cmp::Lt, 1, start, bound, fuel) == for_run(start, bound - 1),
             while_run(Cmp::Lt, 1, start, bound, fuel).len() == (bound - start) as nat,
@@ -189,20 +189,16 @@ proof fn le_recovery_preserves_the_trace(start: int, bound: int, fuel: nat)
     for_run_len(start, bound);
 }
 
-// the descending shape the table also accepts; the For it builds runs ASCENDING
-proof fn descending_recovery_reverses_the_order(a: int, b: int, fuel: nat)
-    requires a >= b + 2, fuel >= (a - b) as nat,
-    ensures decide(Cmp::Gt, -1, a, b) == Some((b + 1, a)),
-            while_run(Cmp::Gt, -1, a, b, fuel)[0] == a,
-            for_run(b + 1, a)[0] == b + 1,
-            while_run(Cmp::Gt, -1, a, b, fuel) != for_run(b + 1, a),
+// the descending shapes are refused: neither `Gt` nor `Ge` fires, at any
+// bound and for any step
+proof fn descending_is_refused(a: int, b: int)
+    ensures decide(Cmp::Gt, -1, a, b) == None::<(int, int)>,
+            decide(Cmp::Ge, -1, a, b) == None::<(int, int)>,
+            fires(Cmp::Gt, -1, Some(a), b, true, false, false, false)
+                == None::<(int, int)>,
+            fires(Cmp::Ge, -1, Some(a), b, true, false, false, false)
+                == None::<(int, int)>,
 {
-    assert(a > b);
-    assert(fuel > 0);
-    assert(b + 1 <= a);
-    if while_run(Cmp::Gt, -1, a, b, fuel) == for_run(b + 1, a) {
-        assert(while_run(Cmp::Gt, -1, a, b, fuel)[0] == for_run(b + 1, a)[0]);
-    }
 }
 
 // the refused shapes
@@ -215,8 +211,8 @@ proof fn the_table_refuses_what_it_cannot_express()
     assert(decide(Cmp::Gt, -1, 3, 3) == None::<(int, int)>) by (compute_only);
     assert(decide(Cmp::Lt, 1, 0, 1) == Some((0, 0))) by (compute_only);
     assert(decide(Cmp::Le, 1, 0, 3) == Some((0, 3))) by (compute_only);
-    assert(decide(Cmp::Gt, -1, 3, 0) == Some((1, 3))) by (compute_only);
-    assert(decide(Cmp::Ge, -1, 3, 0) == Some((0, 3))) by (compute_only);
+    assert(decide(Cmp::Gt, -1, 3, 0) == None::<(int, int)>) by (compute_only);
+    assert(decide(Cmp::Ge, -1, 3, 0) == None::<(int, int)>) by (compute_only);
 }
 
 // the counter AFTER the loop: the escape guard is what makes this irrelevant
@@ -277,9 +273,8 @@ proof fn post_loop_counter_differs(fuel: nat)
 // `start` is the initial value the immediately-preceding Assign supplies
 // (None = no `i = literal` there); `rest_mentions` is the body scan
 // (`stmt_mentions` over everything but the trailing increment);
-// `after_mentions` the post-loop scan. `continue_in_body` is NOT consulted
-// by the Rust — the scan walks expressions only, and `IrStmt::Continue`
-// carries none — so it is a parameter here to make that visible.
+// `after_mentions` the post-loop scan; `continue_in_body` is the separate
+// statement scan (`stmt_has_continue`) the transform now runs.
 pub open spec fn fires(
     cmp: Cmp,
     step: int,
@@ -293,7 +288,7 @@ pub open spec fn fires(
     match start {
         None => None,
         Some(a) => {
-            if !tail_is_increment || rest_mentions || after_mentions {
+            if !tail_is_increment || rest_mentions || after_mentions || continue_in_body {
                 None
             } else {
                 decide(cmp, step, a, bound)
@@ -303,7 +298,7 @@ pub open spec fn fires(
 }
 
 proof fn the_ascending_recovery_matches_the_while(start: int, bound: int, fuel: nat)
-    requires start <= bound - 1, fuel >= (bound - start) as nat,
+    requires start <= bound - 1, bound > i64_min(), fuel >= (bound - start) as nat,
     ensures fires(Cmp::Lt, 1, Some(start), bound, true, false, false, false)
                 == Some((start, bound - 1)),
             fires(Cmp::Lt, 1, Some(start), bound, true, false, false, false)
@@ -337,15 +332,19 @@ proof fn the_structural_guards_refuse()
     // the counter escapes: read after the loop
     assert(fires(Cmp::Lt, 1, Some(0), 3, true, false, true, false)
         == None::<(int, int)>) by (compute_only);
+    // the body contains a `continue`: the trailing increment can be skipped
+    assert(fires(Cmp::Lt, 1, Some(0), 3, true, false, false, true)
+        == None::<(int, int)>) by (compute_only);
     // the accepted control
     assert(fires(Cmp::Lt, 1, Some(0), 3, true, false, false, false)
         == Some((0, 2))) by (compute_only);
 }
 
-// ── the divergence the guard does NOT cover: `continue` ────────────────
+// ── `continue`: the defect the expression-only scan could not see ──────
 // In the `while`, `continue` skips the trailing increment, so the counter
-// never advances; the `For` always advances. The scan cannot see it:
-// `stmt_mentions` visits expressions, and `IrStmt::Continue` has none.
+// never advances; the `For` always advances. The fix refuses the loop
+// (`fires` consults `continue_in_body`); these traces show what that
+// guard prevents.
 pub open spec fn while_continue_run(i: int, bound: int, fuel: nat) -> Seq<int>
     decreases fuel,
 {
@@ -367,9 +366,10 @@ proof fn continue_run_len(i: int, bound: int, fuel: nat)
     }
 }
 
-proof fn a_continue_body_breaks_the_law(fuel: nat)
+proof fn the_continue_guard_refuses_the_stalling_body(fuel: nat)
     requires fuel >= 3,
-    ensures fires(Cmp::Lt, 1, Some(0), 2, true, false, false, true) != None::<(int, int)>,
+    ensures fires(Cmp::Lt, 1, Some(0), 2, true, false, false, true)
+                == None::<(int, int)>,
             while_continue_run(0, 2, fuel).len() == fuel,
             for_run(0, 1).len() == 2,
             while_continue_run(0, 2, fuel) != for_run(0, 1),
@@ -378,39 +378,21 @@ proof fn a_continue_body_breaks_the_law(fuel: nat)
     for_run_len(0, 1);
 }
 
-// ── the unguarded i64 corners in the `end` table ───────────────────────
-pub open spec fn i64_min() -> int { -9223372036854775808 }
-pub open spec fn i64_max() -> int { 9223372036854775807 }
-pub open spec fn wrap64(x: int) -> int { ((x + 9223372036854775808) % 18446744073709551616) - 9223372036854775808 }
-
-// the machine's `end` computation: same table, wrapping i64 arithmetic
-pub open spec fn end_of_machine(cmp: Cmp, step: int, bound: int) -> Option<int> {
-    match cmp {
-        Cmp::Lt => if step == 1 { Some(wrap64(bound - 1)) } else { None },
-        Cmp::Le => if step == 1 { Some(bound) } else { None },
-        Cmp::Gt => if step == -1 { Some(wrap64(bound + 1)) } else { None },
-        Cmp::Ge => if step == -1 { Some(bound) } else { None },
-    }
-}
-
-proof fn the_gt_corner_wraps_and_invents_a_loop(fuel: nat)
-    ensures end_of_machine(Cmp::Gt, -1, i64_max()) == Some(i64_min()),
+// ── the i64 corners are refused, not wrapped ───────────────────────────
+proof fn the_gt_corner_is_refused(fuel: nat)
+    ensures end_of(Cmp::Gt, -1, i64_max()) == None,
+            decide(Cmp::Gt, -1, i64_max(), i64_max()) == None,
             while_run(Cmp::Gt, -1, i64_max(), i64_max(), fuel) == Seq::<int>::empty(),
-            for_run(i64_min(), i64_max()).len() > 0,
 {
-    assert(wrap64(i64_max() + 1) == i64_min()) by (compute_only);
     assert(!test(Cmp::Gt, i64_max(), i64_max()));
-    for_run_len(i64_min(), i64_max());
 }
 
-proof fn the_lt_corner_wraps_and_invents_a_loop(fuel: nat)
-    ensures end_of_machine(Cmp::Lt, 1, i64_min()) == Some(i64_max()),
+proof fn the_lt_corner_is_refused(fuel: nat)
+    ensures end_of(Cmp::Lt, 1, i64_min()) == None,
+            decide(Cmp::Lt, 1, i64_min(), i64_min()) == None,
             while_run(Cmp::Lt, 1, i64_min(), i64_min(), fuel) == Seq::<int>::empty(),
-            for_run(i64_min(), i64_max()).len() > 0,
 {
-    assert(wrap64(i64_min() - 1) == i64_max()) by (compute_only);
     assert(!test(Cmp::Lt, i64_min(), i64_min()));
-    for_run_len(i64_min(), i64_max());
 }
 
 fn main() {}
