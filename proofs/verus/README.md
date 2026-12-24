@@ -830,6 +830,42 @@ byte-identical. The consumer/gap effect shapes are the ones the repair above
 fixed, and they still REFUSE (the array stays).
 
 
+## text_ops_field_spec.rs — `parse_field_spec` (`cut -f LIST`) (24)
+
+```
+    verus --triggers-mode silent --rlimit 40 text_ops_field_spec.rs
+    -> verification results:: 24 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::parse_field_spec`, which turns the
+`cut -f LIST` argument into the sorted, deduplicated list of one-based fields
+the `FieldExtract` node selects. The spec unfolds the source primitives
+(`str::split(',')`, `split_once('-')`, `u32::parse`) into explicit `Seq<char>`
+decisions, so there is no unstated parser assumption.
+
+Legal shapes, each computed:
+
+- `1-3` expands to `[1, 2, 3]`; `range_seq_is_sorted_unique` is the general
+  length / index / ascending law (proved from `range_from_props`).
+- `3,1` sorts to `[1, 3]`; `2,2-3` deduplicates to `[2, 3]`.
+- `2-` with count 4 is `[2, 3, 4]`; an unknown count refuses.
+- `1-5` over a two-field line clamps to `[1, 2]`; `4` over three fields and
+  `5-` over three fields both select nothing (the open range is skipped).
+
+Refusals (the source returns `None`, so the original command stays exact):
+reversed `4-2`, field `0`, a non-numeric part (`1,x`), an open range without a
+known count, and an empty part (`""`, trailing `1,,`).
+
+**Not modelled.** The `FieldRange` wrapper (the caller maps each index to a
+`Single` range), Rust allocation order, and `cut`'s per-line execution.
+
+**Drift.** `gen_text_ops_field_spec.py` re-extracts `parse_field_spec` from the
+source and fails if the comma split, empty-part refusal, dash split, open-end
+count branch, skipped reversed open range, zero/reversed refusal, dedup push,
+sort or retain clamp moves or changes order. The gate runs it via the GUARDS
+loop before the model list.
+
 ## expand_tr_set_spec.rs — `tr` set expansion and its refusals (24)
 
 ```
