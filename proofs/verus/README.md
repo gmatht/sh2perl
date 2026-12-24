@@ -866,6 +866,48 @@ count branch, skipped reversed open range, zero/reversed refusal, dedup push,
 sort or retain clamp moves or changes order. The gate runs it via the GUARDS
 loop before the model list.
 
+## text_ops_decisions_spec.rs — `decode_tr_escapes`, `tr_class_members`, `decode_echo_escapes`, `seq_text`, `head_count` (17)
+
+```
+    verus --triggers-mode silent --rlimit 40 text_ops_decisions_spec.rs
+    -> verification results:: 17 verified, 0 errors
+```
+
+**What is proved.** The five remaining real helper decisions in
+`sh2perl/src/transforms/text_ops.rs`:
+
+- `decode_tr_escapes` decodes the owned POSIX escapes (`\n \t \r \a \b \f
+  \v \\`) and refuses any other escape or a trailing backslash.
+- `tr_class_members` carries only the whole-set classes `[:lower:]`,
+  `[:upper:]`, `[:digit:]` with their exact ASCII member runs; other or
+  mixed classes refuse.
+- `decode_echo_escapes` handles bash `echo -e`: fixed escapes, octal with up
+  to three digits total (zero-valued NUL refuses), `\x` with up to two hex
+  digits (no digit keeps literal `\x`; hex NUL refuses), unknown escapes as
+  backslash + char, and `\c`/`\u`/`\U` refusals.
+- `seq_text` selects the 1/2/3-operand positional shape, refuses step 0 and
+  arity > 3, walks the active range with a 4096-line budget and checked_add,
+  and makes an empty/reversed range write no lines (`trailing_newline ==
+  false`).
+- `head_count` filters the string args, returns the next arg's `i64` parse
+  immediately for `-n`/`-c` (even when it fails), parses an `i64` from a
+  `-K` arg only when the rest has at least one ASCII digit (malformed `-K` is
+  skipped), and scans forward.
+
+Rust's `parse::<i64>` is unfolded into a `Seq<char>` sign/digit decision
+followed by the exact i64 bounds (`parse_i64_from`). Concrete pins cover every
+table arm and refusal; `seq_loop_step1_over_budget` proves the 4096-line
+refusal for any active step-1 range.
+
+**Not modelled.** IR shape extraction, `str::trim` before `seq_text`'s parse,
+and rendering (`to_string` / `join("\n")` text bytes). `seq_text_spec` returns
+the line values; the trailing newline is `!lines.is_empty()`.
+
+**Drift.** `gen_text_ops_decisions_spec.py` re-extracts each real function
+and checks its anchor shapes and order (escape tables, class arms, octal/hex
+loops, seq shapes/budget/checked_add, head scan branches). The gate runs it
+via the GUARDS loop before the model list.
+
 ## expand_tr_set_spec.rs — `tr` set expansion and its refusals (24)
 
 ```
