@@ -193,3 +193,61 @@ Raw heap pointer (current behavior)
 The fat pointer occupies the sweet spot: more safety than raw char*
 without requiring compile-time proofs, less overhead than full
 capability tracking.
+
+## Fil-C mode (`--fil-c`)
+
+The C backend has a Fil-C-compatible output mode for `--target c`:
+
+```sh
+otranspiler script.sh out.c --target c --fil-c
+# or: SH2_FIL_C=1 otranspiler script.sh out.c --target c
+```
+
+Fil-C traps when an integer is converted to a pointer and dereferenced.
+The mode removes those patterns from the emitted C. Inline assembly is
+left in the output for Fil-C to handle: Fil-C handles integer-only asm,
+and rejects asm that carries pointers. The integer-only `mulq` helpers
+for division and decimal conversion stay enabled under `--fil-c`, with
+the portable C fallbacks still available:
+
+- `SH2_NO_DIVMULHU=1` uses portable C for the full 64×64 multiply-high
+  and odd-divisor helpers.
+- `SH2_DIVMULHU_NOASM=1` keeps the fast division helpers but replaces
+  `_sh_mulhu` with portable C.
+- `SH2_NO_ITOA_FASTDIV=1` replaces the decimal-conversion `mulq` helper
+  with division by 10.
+
+Other Fil-C mode changes:
+
+- `sh2.*` stubs are declared `static const char *sh2_name(void)` and
+  return `""` after the TODO `exit(2)` (instead of `long long`). Call
+  sites never cast a stub's integer return to `char *` and dereference
+  it (`atoll((char*)(sh2_x()))`, `printf("%s", (char*)(sh2_x()))`,
+  `_sh_word(sh2_memLoad())`, ...); redundant `(char*)(sh2_x())` casts
+  are stripped in the final text pass.
+- Recursive-function save/restore temps for numeric variables keep
+  type `long long` instead of `char *` (no int→pointer→int round trip
+  through a pointer temp).
+- String comparisons against numeric specials (`$?`, `$#`, `$$`, `$!`)
+  stringify the number before `_sh_sc`, so no integer is passed as
+  `const char *`.
+
+The flag is C-target only; `SH2_FIL_C=1` also works for callers that
+drive `debashl::c_backend::shir_to_c` directly.
+
+### C-source pointers and integer/pointer casts
+
+C-source pointer programs lower to the `sh2.mem*` runtime in the C
+backend. Handles are strings: named-variable handles from `addrOf`
+(`\x01mem:<name>:0`) and heap-arena handles (`\x01mem:<id>:<off>`).
+`memAlloc`, `memElemSize`, `memLoad`, `memStore`, `memAdvance`,
+`memFree` and `memTest` have C implementations in the generated program.
+`addrOf` registers a variable's storage in that runtime, so pointer
+parameters and user function calls work through the same handles.
+
+`c-sh-go` handles C-source integer/pointer casts by keeping pointer and
+integer-represented address values as handles. It resolves casts such as
+`(int *)(long)&x`, `malloc` → `long` → `int *`, `uintptr_t`/`intptr_t`,
+array pointers and byte-offset integer addresses. The generated C uses
+string handles and `void *` storage; it does not cast an integer to a
+dereferenced C pointer.

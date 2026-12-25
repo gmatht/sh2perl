@@ -32,6 +32,31 @@ use crate::ir::{ArithAst, IrExpr, IrProgram, IrStmt, IrType, InterpPart, VarKind
 use crate::shir_passes::list_profile::Structure;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+thread_local! {
+    /// Fil-C compatibility mode (`--fil-c` / SH2_FIL_C=1), per render
+    /// thread (like rust_backend's regex-engine switch) so concurrent
+    /// in-process renders never see each other's setting.
+    static FIL_C_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turn Fil-C compatibility mode on/off for renders on this thread.
+/// `shir_to_c` also honours `SH2_FIL_C=1` for callers that do not link
+/// the CLI flag plumbing.
+pub fn set_fil_c(on: bool) {
+    FIL_C_MODE.with(|c| c.set(on));
+}
+
+/// True when the C backend renders Fil-C-safe output: sh2.* stubs return
+/// `const char *` (never a `long long` cast to `char *` and dereferenced),
+/// and numeric save/restore temps keep their integer type. Inline asm is
+/// passed through for Fil-C to handle.
+pub fn fil_c_mode() -> bool {
+    FIL_C_MODE.with(|c| c.get())
+        || std::env::var("SH2_FIL_C")
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+}
+
 enum Part {
     Lit(String),
     /// Arg(cexpr, spec) — the printf specifier for the operand,
@@ -166,6 +191,32 @@ impl Width {
 
     fn is_signed(self) -> bool {
         matches!(self, Width::I8 | Width::I16 | Width::I32 | Width::I64)
+    }
+}
+
+fn mem_kind_of_width(w: Width) -> i32 {
+    match w {
+        Width::I8 => 10,
+        Width::U8 => 11,
+        Width::I16 => 12,
+        Width::U16 => 13,
+        Width::I32 => 14,
+        Width::U32 => 15,
+        Width::I64 => 16,
+        Width::U64 => 17,
+    }
+}
+
+fn mem_array_kind_of_width(w: Width) -> i32 {
+    match w {
+        Width::I8 => 50,
+        Width::U8 => 51,
+        Width::I16 => 52,
+        Width::U16 => 53,
+        Width::I32 => 54,
+        Width::U32 => 55,
+        Width::I64 => 56,
+        Width::U64 => 57,
     }
 }
 
@@ -509,6 +560,10 @@ pub struct Render {
     /// `_sh_isint31` (bc-arith fast path): integer-shaped and
     /// |v| ≤ 2^31, so atoll is safe and bounded +-* can't overflow i64.
     need_isint31: bool,
+    /// sh2.mem arena runtime (C-source heap pointer lowering)
+    need_mem: bool,
+    /// sh2.line helper (nth line of a captured multi-value return)
+    need_line: bool,
     /// exact __int128-to-decimal helper (small-int sum past i64)
     need_i128: bool,
     /// Python-repr float formatting helper emitted.
@@ -11416,8 +11471,8 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
                 .map(|i| i + 1)
                 .unwrap_or(0);
             let slow = std::env::var("SH2_NO_DIVMULHU")
-                .map(|v| v == "1" || v == "true" || v == "yes")
-                .unwrap_or(false);
+                    .map(|v| v == "1" || v == "true" || v == "yes")
+                    .unwrap_or(false);
             let mut block: Vec<String> = vec!["#include <stdint.h>".to_string()];
             if slow {
                 block.extend([
@@ -11452,8 +11507,8 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
                 // UNMODIFIED source through a different link line changes it
                 // too, so that path is layout-sensitive.)
                 let asm = !std::env::var("SH2_DIVMULHU_NOASM")
-                    .map(|v| v == "1" || v == "true" || v == "yes")
-                    .unwrap_or(false);
+                        .map(|v| v == "1" || v == "true" || v == "yes")
+                        .unwrap_or(false);
                 let mut fast: Vec<String> = vec![
                     "/* 64x64 -> high 64: the four 32-bit partial products (tcc has no".to_string(),
                     " * __int128).  MACROS, not functions: tcc never inlines, and every".to_string(),
@@ -11518,8 +11573,8 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
                 pos..pos,
                 {
                     let fastdiv = !std::env::var("SH2_NO_ITOA_FASTDIV")
-                        .map(|v| v == "1" || v == "true" || v == "yes")
-                        .unwrap_or(false);
+                            .map(|v| v == "1" || v == "true" || v == "yes")
+                            .unwrap_or(false);
                     let mut b: Vec<String> = vec![
                         "/* fast long long -> decimal: byte-for-byte what snprintf(\"%lld\")".to_string(),
                         " * writes for every long long (incl. LLONG_MIN) — no format parse,".to_string(),
@@ -11750,7 +11805,18 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
             true
         }
     });
-    r.out.join("\n")
+    let mut out = r.out.join("\n");
+    if fil_c_mode() {
+        // Fil-C mode runs after all the text passes: stubs now have type
+        // `const char *`, so `(char*)(sh2_x())` is a redundant cast around a
+        // pointer (drop it), and the header records the mode for readers.
+        out = fil_c_strip_stub_casts(&out);
+        out.insert_str(
+            0,
+            "/* Fil-C-safe C output (--fil-c): string-typed sh2.* stubs (no integer-to-pointer casts). */\n",
+        );
+    }
+    out
 }
 
 impl Render {
@@ -14410,6 +14476,10 @@ impl Render {
             self.emit("    if (_xn >= 64) { setenv(name, v, 1); return; }");
             self.emit("    k = _xn++; _xe[k].n = _sh_xstrdup(name); _xe[k].blk = 0; _xe[k].cap = 0;");
             self.emit("  }");
+            // unsetenv BEFORE realloc: environ may still hold _xe[k].blk
+            // from the previous putenv, and realloc frees it (Fil-C traps
+            // on the dangling pointer when unsetenv scans environ).
+            self.emit("  unsetenv(name);");
             self.emit("  if (lv + ln + 2 > _xe[k].cap) {");
             self.emit("    _xe[k].cap = lv + ln + 2;");
             self.emit("    _xe[k].blk = (char*)realloc(_xe[k].blk, _xe[k].cap);");
@@ -14418,7 +14488,6 @@ impl Render {
             self.emit("  memcpy(_xe[k].blk, name, ln);");
             self.emit("  _xe[k].blk[ln] = '=';");
             self.emit("  memcpy(_xe[k].blk + ln + 1, v, lv + 1);");
-            self.emit("  unsetenv(name);");
             self.emit("  putenv(_xe[k].blk);");
             self.emit("}");
             // getenv-or-empty as a HELPER, not an inline ternary. clang's
@@ -15096,6 +15165,383 @@ impl Render {
             self.emit("  while (y < x) { x = y; y = (x + ux / x) / 2; }");
             self.emit("  return (long long)x;");
             self.emit("}");
+            self.emit("");
+        }
+        if self.need_line {
+            self.emit("/* sh2.line — nth line of a captured multi-value return */");
+            self.emit("static const char *_sh_line(const char *s, long long idx) {");
+            self.emit("  static char b[8][512];");
+            self.emit("  static int bi = 0;");
+            self.emit("  char *out = b[bi]; bi = (bi + 1) & 7;");
+            self.emit("  out[0] = 0;");
+            self.emit("  if (!s || idx < 0) return out;");
+            self.emit("  const char *p = s;");
+            self.emit("  while (idx > 0) {");
+            self.emit("    const char *nl = strchr(p, '\\n');");
+            self.emit("    if (!nl) return out;");
+            self.emit("    p = nl + 1; idx--;");
+            self.emit("  }");
+            self.emit("  const char *nl = strchr(p, '\\n');");
+            self.emit("  size_t n = nl ? (size_t)(nl - p) : strlen(p);");
+            self.emit("  if (n > 511) n = 511;");
+            self.emit("  memcpy(out, p, n); out[n] = 0;");
+            self.emit("  return out;");
+            self.emit("}");
+            self.emit("");
+        }
+        if self.need_mem {
+            for line in r#"/* sh2.mem — heap arena for C-source pointers (handles are strings) */
+typedef struct { char **c; size_t n; } _sh_mem_slot;
+static _sh_mem_slot *_sh_mem_t = 0;
+static size_t _sh_mem_n = 0;
+static long long _sh_mem_seq = 0;
+typedef struct { char *name; char *h; void *p; int kind; size_t cap; } _sh_mem_var;
+static _sh_mem_var *_sh_mem_v = 0;
+static size_t _sh_mem_vn = 0, _sh_mem_vc = 0;
+static char *_sh_memAddr(const char *name, void *p, int kind, size_t cap) {
+  if (!name) return "";
+  for (size_t i = 0; i < _sh_mem_vn; i++) {
+    if (!strcmp(_sh_mem_v[i].name, name)) {
+      _sh_mem_v[i].p = p; _sh_mem_v[i].kind = kind; _sh_mem_v[i].cap = cap;
+      return _sh_mem_v[i].h;
+    }
+  }
+  if (_sh_mem_vn == _sh_mem_vc) {
+    size_t nc = _sh_mem_vc ? _sh_mem_vc * 2 : 16;
+    _sh_mem_var *nv = (_sh_mem_var *)realloc(_sh_mem_v, nc * sizeof *_sh_mem_v);
+    if (!nv) { fprintf(stderr, "sh2c: out of memory\n"); exit(127); }
+    _sh_mem_v = nv; _sh_mem_vc = nc;
+  }
+  size_t n = strlen(name);
+  char *nm = (char *)malloc(n + 1);
+  char *h = (char *)malloc(n + 16);
+  if (!nm || !h) { fprintf(stderr, "sh2c: out of memory\n"); exit(127); }
+  memcpy(nm, name, n + 1);
+  snprintf(h, n + 16, "\001mem:%s:0", name);
+  _sh_mem_v[_sh_mem_vn].name = nm;
+  _sh_mem_v[_sh_mem_vn].h = h;
+  _sh_mem_v[_sh_mem_vn].p = p;
+  _sh_mem_v[_sh_mem_vn].kind = kind;
+  _sh_mem_v[_sh_mem_vn].cap = cap;
+  return _sh_mem_v[_sh_mem_vn++].h;
+}
+static _sh_mem_var *_sh_mem_vfind(const char *h) {
+  if (!h || (unsigned char)h[0] != 1 || strncmp(h + 1, "mem:", 4) != 0) return 0;
+  const char *p = h + 5;
+  const char *colon = strrchr(p, ':');
+  if (!colon || colon == p) return 0;
+  size_t n = (size_t)(colon - p);
+  int all_digits = 1;
+  for (size_t i = 0; i < n; i++) if (p[i] < '0' || p[i] > '9') { all_digits = 0; break; }
+  if (all_digits) return 0;
+  for (size_t i = 0; i < _sh_mem_vn; i++)
+    if (strlen(_sh_mem_v[i].name) == n && memcmp(_sh_mem_v[i].name, p, n) == 0)
+      return &_sh_mem_v[i];
+  return 0;
+}
+static long long _sh_mem_hoff(const char *h) {
+  if (!h) return 0;
+  const char *colon = strrchr(h, ':');
+  if (!colon || !colon[1]) return 0;
+  return atoll(colon + 1);
+}
+static const char *_sh_mem_vh(const char *h, long long off) {
+  static char b[8][512];
+  static int bi = 0;
+  char *p = b[bi]; bi = (bi + 1) & 7;
+  const char *colon = strrchr(h, ':');
+  size_t n = colon ? (size_t)(colon - h) : strlen(h);
+  if (n > 480) n = 480;
+  snprintf(p, 512, "%.*s:%lld", (int)n, h, off);
+  return p;
+}
+static int _sh_mem_ty_unsigned(const char *ty) {
+  if (!ty) return 0;
+  return strstr(ty, "unsigned") != NULL || strstr(ty, "uint") != NULL
+      || !strcmp(ty, "size_t") || !strcmp(ty, "u32") || !strcmp(ty, "u64");
+}
+static int _sh_mem_num_kind(int kind, int *is_signed) {
+  switch (kind) {
+    case 10: case 50: *is_signed = 1; return 1;
+    case 11: case 51: *is_signed = 0; return 1;
+    case 12: case 52: *is_signed = 1; return 2;
+    case 13: case 53: *is_signed = 0; return 2;
+    case 14: case 54: *is_signed = 1; return 4;
+    case 15: case 55: *is_signed = 0; return 4;
+    case 16: case 56: *is_signed = 1; return 8;
+    case 17: case 57: *is_signed = 0; return 8;
+  }
+  return 0;
+}
+static void _sh_mem_vread_num(_sh_mem_var *v, size_t idx, long long *sv, unsigned long long *uv, int *ss) {
+  switch (v->kind) {
+    case 10: case 50: *sv = ((int8_t *)v->p)[idx]; *uv = (unsigned long long)*sv; *ss = 1; break;
+    case 11: case 51: *uv = ((uint8_t *)v->p)[idx]; *sv = (long long)*uv; *ss = 0; break;
+    case 12: case 52: *sv = ((int16_t *)v->p)[idx]; *uv = (unsigned long long)*sv; *ss = 1; break;
+    case 13: case 53: *uv = ((uint16_t *)v->p)[idx]; *sv = (long long)*uv; *ss = 0; break;
+    case 14: case 54: *sv = ((int32_t *)v->p)[idx]; *uv = (unsigned long long)*sv; *ss = 1; break;
+    case 15: case 55: *uv = ((uint32_t *)v->p)[idx]; *sv = (long long)*uv; *ss = 0; break;
+    case 16: case 56: *sv = ((long long *)v->p)[idx]; *uv = (unsigned long long)*sv; *ss = 1; break;
+    default: *uv = ((unsigned long long *)v->p)[idx]; *sv = (long long)*uv; *ss = 0; break;
+  }
+}
+static void _sh_mem_vwrite_num(_sh_mem_var *v, size_t idx, long long sv, unsigned long long uv) {
+  switch (v->kind) {
+    case 10: case 50: ((int8_t *)v->p)[idx] = (int8_t)sv; break;
+    case 11: case 51: ((uint8_t *)v->p)[idx] = (uint8_t)uv; break;
+    case 12: case 52: ((int16_t *)v->p)[idx] = (int16_t)sv; break;
+    case 13: case 53: ((uint16_t *)v->p)[idx] = (uint16_t)uv; break;
+    case 14: case 54: ((int32_t *)v->p)[idx] = (int32_t)sv; break;
+    case 15: case 55: ((uint32_t *)v->p)[idx] = (uint32_t)uv; break;
+    case 16: case 56: ((long long *)v->p)[idx] = sv; break;
+    case 17: case 57: ((unsigned long long *)v->p)[idx] = uv; break;
+  }
+}
+static long long _sh_mem_esize(const char *t);
+static const char *_sh_mem_vload_typed(_sh_mem_var *v, long long idx, const char *ty) {
+  static char b[8][64];
+  static int bi = 0;
+  if (!v || !v->p) return "";
+  int ss = 0;
+  if (_sh_mem_num_kind(v->kind, &ss)) {
+    if (idx < 0 || (v->cap > 0 && (size_t)idx >= v->cap)) return "";
+    long long sv = 0; unsigned long long uv = 0;
+    _sh_mem_vread_num(v, (size_t)idx, &sv, &uv, &ss);
+    int out_uns = ss;
+    if (ty) {
+      out_uns = _sh_mem_ty_unsigned(ty);
+      long long ts = _sh_mem_esize(ty);
+      if (out_uns) {
+        if (ss) uv = (unsigned long long)sv;
+        if (ts == 1) uv = (uint8_t)uv; else if (ts == 2) uv = (uint16_t)uv; else if (ts == 4) uv = (uint32_t)uv;
+      } else {
+        if (!ss) sv = (long long)uv;
+        if (ts == 1) sv = (int8_t)sv; else if (ts == 2) sv = (int16_t)sv; else if (ts == 4) sv = (int32_t)sv;
+      }
+    }
+    char *out = b[bi]; bi = (bi + 1) & 7;
+    if (out_uns) snprintf(out, 64, "%llu", uv);
+    else snprintf(out, 64, "%lld", sv);
+    return out;
+  }
+  if (v->kind == 30 || v->kind == 31) {
+    if (idx < 0 || (v->cap > 0 && (size_t)idx >= v->cap)) return "";
+    double dv = v->kind == 30 ? ((double *)v->p)[idx] : (double)((float *)v->p)[idx];
+    char *out = b[bi]; bi = (bi + 1) & 7;
+    snprintf(out, 64, "%.17g", dv);
+    return out;
+  }
+  if (v->kind == 1 || v->kind == 4 || v->kind == 6) {
+    if (idx != 0) return "";
+    char *s = *(char **)v->p;
+    return s ? s : "";
+  }
+  if (v->kind == 2) {
+    if (idx < 0 || (v->cap > 0 && (size_t)idx >= v->cap)) return "";
+    char *s = (char *)v->p;
+    if (idx == 0 && ty && _sh_mem_esize(ty) == 1) {
+      char *out = b[bi]; bi = (bi + 1) & 7;
+      out[0] = s[0]; out[1] = 0;
+      return out;
+    }
+    return s ? s : "";
+  }
+  if (v->kind == 40) {
+    if (idx < 0 || (v->cap > 0 && (size_t)idx >= v->cap)) return "";
+    char *s = ((char **)v->p)[idx];
+    return s ? s : "";
+  }
+  return "";
+}
+static void _sh_mem_vstore_typed(_sh_mem_var *v, long long idx, const char *ty, const char *val) {
+  if (!v || !v->p) return;
+  const char *s = val ? val : "";
+  int ss = 0;
+  if (_sh_mem_num_kind(v->kind, &ss)) {
+    if (idx < 0 || (v->cap > 0 && (size_t)idx >= v->cap)) return;
+    int uns = ty ? _sh_mem_ty_unsigned(ty) : 0;
+    long long sv = 0; unsigned long long uv = 0;
+    if (uns) { uv = strtoull(s, 0, 10); sv = (long long)uv; }
+    else { sv = strtoll(s, 0, 10); uv = (unsigned long long)sv; }
+    if (ty) {
+      long long ts = _sh_mem_esize(ty);
+      if (uns) {
+        if (ts == 1) uv = (uint8_t)uv; else if (ts == 2) uv = (uint16_t)uv; else if (ts == 4) uv = (uint32_t)uv;
+        sv = (long long)uv;
+      } else {
+        if (ts == 1) sv = (int8_t)sv; else if (ts == 2) sv = (int16_t)sv; else if (ts == 4) sv = (int32_t)sv;
+        uv = (unsigned long long)sv;
+      }
+    }
+    _sh_mem_vwrite_num(v, (size_t)idx, sv, uv);
+    return;
+  }
+  if (v->kind == 30 || v->kind == 31) {
+    if (idx < 0 || (v->cap > 0 && (size_t)idx >= v->cap)) return;
+    double dv = atof(s);
+    if (v->kind == 30) ((double *)v->p)[idx] = dv;
+    else ((float *)v->p)[idx] = (float)dv;
+    return;
+  }
+  if (v->kind == 1 || v->kind == 4 || v->kind == 6) {
+    if (idx != 0) return;
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (!p) { fprintf(stderr, "sh2c: out of memory\n"); exit(127); }
+    memcpy(p, s, n);
+    if (v->kind == 1 || v->kind == 4) free(*(char **)v->p);
+    *(char **)v->p = p;
+    return;
+  }
+  if (v->kind == 2) {
+    if (idx < 0) return;
+    if (v->cap > 0 && (size_t)idx >= v->cap) return;
+    if (idx == 0) {
+      if (v->cap > 0) {
+        strncpy((char *)v->p, s, v->cap - 1);
+        ((char *)v->p)[v->cap - 1] = 0;
+      }
+    } else {
+      ((char *)v->p)[idx] = s[0];
+    }
+    return;
+  }
+  if (v->kind == 40) {
+    if (idx < 0 || (v->cap > 0 && (size_t)idx >= v->cap)) return;
+    char *p = (char *)malloc(strlen(s) + 1);
+    if (!p) { fprintf(stderr, "sh2c: out of memory\n"); exit(127); }
+    strcpy(p, s);
+    free(((char **)v->p)[idx]);
+    ((char **)v->p)[idx] = p;
+  }
+}
+static const char *_sh_mem_vload(_sh_mem_var *v) {
+  return _sh_mem_vload_typed(v, 0, 0);
+}
+static void _sh_mem_vstore(_sh_mem_var *v, const char *val) {
+  _sh_mem_vstore_typed(v, 0, 0, val);
+}
+static long long _sh_mem_esize(const char *t) {
+  if (!t) return 1;
+  if (!strcmp(t, "char") || !strcmp(t, "signed char") || !strcmp(t, "unsigned char") || !strcmp(t, "int8")) return 1;
+  if (!strcmp(t, "short") || !strcmp(t, "short int") || !strcmp(t, "int16")) return 2;
+  if (!strcmp(t, "int") || !strcmp(t, "unsigned int") || !strcmp(t, "unsigned") || !strcmp(t, "float") || !strcmp(t, "int32") || !strcmp(t, "u32")) return 4;
+  if (!strcmp(t, "long") || !strcmp(t, "long int") || !strcmp(t, "long long") || !strcmp(t, "unsigned long") || !strcmp(t, "unsigned long long") || !strcmp(t, "double") || !strcmp(t, "void*") || !strcmp(t, "ptr") || !strcmp(t, "pointer") || !strcmp(t, "int64") || !strcmp(t, "u64")) return 8;
+  return 1;
+}
+static int _sh_mem_hparse(const char *h, long long *id, long long *off) {
+  if (!h || (unsigned char)h[0] != 1 || strncmp(h + 1, "mem:", 4) != 0) return 0;
+  const char *p = h + 5;
+  if (!(*p >= '0' && *p <= '9')) return 2; /* named / slice-1 handle */
+  long long v = 0;
+  while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+  if (*p != ':') return 0;
+  p++;
+  int neg = 0;
+  if (*p == '-') { neg = 1; p++; }
+  long long o = 0;
+  while (*p >= '0' && *p <= '9') { o = o * 10 + (*p - '0'); p++; }
+  if (*p) return 0;
+  *id = v; *off = neg ? -o : o;
+  return 1;
+}
+static const char *_sh_mem_h(long long id, long long off) {
+  static char b[8][48];
+  static int bi = 0;
+  char *p = b[bi]; bi = (bi + 1) & 7;
+  snprintf(p, 48, "\001mem:%lld:%lld", id, off);
+  return p;
+}
+static long long _sh_mem_pos(const char *h) {
+  long long id = 0, off = 0;
+  int hp = h ? _sh_mem_hparse(h, &id, &off) : 0;
+  if (hp == 1) return off;
+  if (hp == 2) return _sh_mem_hoff(h);
+  return h ? atoll(h) : 0;
+}
+static const char *_sh_memAlloc(long long size) {
+  long long id = ++_sh_mem_seq;
+  size_t n = size > 0 ? (size_t)size : 0;
+  if ((size_t)id >= _sh_mem_n) {
+    size_t nn = _sh_mem_n ? _sh_mem_n : 16;
+    while (nn <= (size_t)id) nn *= 2;
+    _sh_mem_slot *nt = (_sh_mem_slot *)realloc(_sh_mem_t, nn * sizeof *_sh_mem_t);
+    if (!nt) { fprintf(stderr, "sh2c: out of memory\n"); exit(127); }
+    for (size_t i = _sh_mem_n; i < nn; i++) { nt[i].c = 0; nt[i].n = 0; }
+    _sh_mem_t = nt; _sh_mem_n = nn;
+  }
+  _sh_mem_t[id].c = n ? (char **)calloc(n, sizeof(char *)) : 0;
+  _sh_mem_t[id].n = n;
+  if (n && !_sh_mem_t[id].c) { fprintf(stderr, "sh2c: out of memory\n"); exit(127); }
+  return _sh_mem_h(id, 0);
+}
+static const char *_sh_memAdvance(const char *h, long long n) {
+  long long id = 0, off = 0;
+  if (!h) return "";
+  int hp = _sh_mem_hparse(h, &id, &off);
+  if (hp == 1) return _sh_mem_h(id, off + n);
+  if (hp == 2) return _sh_mem_vh(h, _sh_mem_hoff(h) + n);
+  return h;
+}
+static const char *_sh_memLoad(const char *h, long long offset, const char *ty) {
+  long long id = 0, pos = 0;
+  if (!h) return "";
+  int hp = _sh_mem_hparse(h, &id, &pos);
+  if (hp == 2) {
+    _sh_mem_var *v = _sh_mem_vfind(h);
+    if (!v) return "";
+    return _sh_mem_vload_typed(v, _sh_mem_hoff(h) + offset, ty);
+  }
+  if (hp != 1) return "";
+  if ((size_t)id >= _sh_mem_n || !_sh_mem_t[id].c) return "";
+  long long i = (pos + offset) * _sh_mem_esize(ty);
+  if (i < 0 || (size_t)i >= _sh_mem_t[id].n) return "";
+  char *v = _sh_mem_t[id].c[i];
+  return v ? v : "0";
+}
+static int _sh_memStore(const char *h, long long offset, const char *ty, const char *val) {
+  long long id = 0, pos = 0;
+  if (!h) return 1;
+  int hp = _sh_mem_hparse(h, &id, &pos);
+  if (hp == 2) {
+    _sh_mem_var *v = _sh_mem_vfind(h);
+    if (v) _sh_mem_vstore_typed(v, _sh_mem_hoff(h) + offset, ty, val);
+    return 1;
+  }
+  if (hp != 1) return 1;
+  if ((size_t)id >= _sh_mem_n || !_sh_mem_t[id].c) return 1;
+  long long i = (pos + offset) * _sh_mem_esize(ty);
+  if (i < 0 || (size_t)i >= _sh_mem_t[id].n) return 1;
+  char *p = (char *)malloc(strlen(val ? val : "") + 1);
+  if (!p) { fprintf(stderr, "sh2c: out of memory\n"); exit(127); }
+  strcpy(p, val ? val : "");
+  free(_sh_mem_t[id].c[i]);
+  _sh_mem_t[id].c[i] = p;
+  return 1;
+}
+static int _sh_memFree(const char *h) {
+  long long id = 0, off = 0;
+  if (!h || _sh_mem_hparse(h, &id, &off) != 1) return 1;
+  if ((size_t)id >= _sh_mem_n || !_sh_mem_t[id].c) return 1;
+  for (size_t i = 0; i < _sh_mem_t[id].n; i++) free(_sh_mem_t[id].c[i]);
+  free(_sh_mem_t[id].c);
+  _sh_mem_t[id].c = 0; _sh_mem_t[id].n = 0;
+  return 1;
+}
+static int _sh_memTest(const char *op, const char *a, const char *b) {
+  long long pa = _sh_mem_pos(a), pb = _sh_mem_pos(b);
+  if (!op) return 0;
+  if (!strcmp(op, "<")) return pa < pb;
+  if (!strcmp(op, "<=")) return pa <= pb;
+  if (!strcmp(op, ">")) return pa > pb;
+  if (!strcmp(op, ">=")) return pa >= pb;
+  if (!strcmp(op, "==")) return pa == pb;
+  if (!strcmp(op, "!=")) return pa != pb;
+  return 0;
+}
+"#.lines() {
+                self.emit(line);
+            }
             self.emit("");
         }
         if self.need_time {
@@ -16811,6 +17257,21 @@ impl Render {
     /// `lso_size`) is NOT string-valued, and unknown expr shapes refuse,
     /// so a genuine integer compare can never be reinterpreted as
     /// strcmp.
+    /// Shell numeric specials whose C rendering is an integer, not a
+    /// `char *` (`$?` → `_sh_rc`, `$#` → argc, `$$` → pid, `$!`).
+    fn fil_c_numeric_special(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Var(n, _) | IrExpr::Ident(n) => {
+                matches!(n.as_str(), "?" | "#" | "!" | "$")
+            }
+            IrExpr::Call { func, args } if func == "getVar" => matches!(
+                Self::str_arg(args, 0).as_deref(),
+                Some("?" | "#" | "!" | "$")
+            ),
+            _ => false,
+        }
+    }
+
     fn str_cmp_valued(&self, e: &IrExpr) -> bool {
         match e {
             IrExpr::Str(..) | IrExpr::Interpolate(..) | IrExpr::Capture { .. } => true,
@@ -16956,6 +17417,20 @@ impl Render {
                     }
                 }
                 if eq_ne && str_cmp {
+                    // Fil-C mode: `$?`/`$#`/`$$`/`$!` classify as
+                    // string-valued through `str_cmp_valued`, but their C
+                    // form is an integer (`_sh_rc`). Passing that to
+                    // `_sh_sc(const char *)` is an integer-to-pointer
+                    // conversion that Fil-C traps on. Render the decimal
+                    // string first so the operand is a real `char *`.
+                    if fil_c_mode() {
+                        if Self::fil_c_numeric_special(lhs) {
+                            l = self.num_temp(&l);
+                        }
+                        if Self::fil_c_numeric_special(rhs) {
+                            r = self.num_temp(&r);
+                        }
+                    }
                     // Both operands may be raw global reads = NULL
                     // before first assignment; the helper restores the
                     // accidental NULL-safety of the pointer compare it
@@ -21946,7 +22421,8 @@ fn param_copy_alias(
                     Self::cstr(&items.join(" "))
                 }
                 "arrayIndex" => {
-                    let (Some(name), Some(key)) = (Self::str_arg(args, 0), Self::str_arg(args, 1))
+                    let (Some(name), Some(key)) =
+                        (Self::str_arg(args, 0), args.get(1).and_then(Self::array_key_text))
                     else {
                         return "0".into();
                     };
@@ -22206,6 +22682,7 @@ fn param_copy_alias(
                 self.num_read_c(name)
             }
             IrExpr::Var(name, _) | IrExpr::Ident(name) if self.is_num(name) => self.c_ident(name),
+            IrExpr::Call { func, args } if func == "ternary" => self.ternary_value_num(args),
             IrExpr::Call { func, args } if func == "getVar" => {
                 if let Some(name) = Self::str_arg(args, 0) {
                     if name == "?" {
@@ -22367,7 +22844,11 @@ fn param_copy_alias(
         self.shell_site(
             |r| {
                 let v = r.expr(&cond);
-                r.emit(&format!("return ({v});"));
+                if fil_c_mode() && fil_c_is_stub_call(&v) {
+                    r.emit(&format!("return (int)atoll({v});"));
+                } else {
+                    r.emit(&format!("return ({v});"));
+                }
             },
             false,
         )
@@ -27764,7 +28245,14 @@ fn param_copy_alias(
         // Refuse > guess: only the exact single-stmt shape.
         if let [IrExpr::Arrow(stmts)] = args {
             if let [IrStmt::Expr(IrExpr::Call { func, args: cargs })] = stmts.as_slice() {
-                if matches!(func.as_str(), "exec" | "builtin") {
+                let fn_call_args = if func == "fnCall" {
+                    Some(cargs)
+                } else if matches!(func.as_str(), "exec" | "builtin") {
+                    Some(cargs)
+                } else {
+                    None
+                };
+                if let Some(cargs) = fn_call_args {
                     if let Some(fname) = Self::str_arg(cargs, 0) {
                         if !fname.is_empty() && self.functions.contains(&fname) {
                             let words = match cargs.get(1) {
@@ -27830,9 +28318,27 @@ fn param_copy_alias(
     /// wrapped Arrow body as a command and capture its stdout (the
     /// runtime `_sh_capture` strips trailing newlines, bash semantics).
     fn capture_expr(&mut self, expr: &IrExpr) -> String {
-        // `$(uu-cmd args)` fast path (same as capture_call).
+        // `$(fnCall(...))` / `$(exec user_fn args)` — run the generated C
+        // function in-process and capture its stdout (fnValue dispatch).
         if let IrExpr::Arrow(stmts) = expr {
             if let [IrStmt::Expr(IrExpr::Call { func, args: cargs })] = stmts.as_slice() {
+                if func == "fnCall" {
+                    if let Some(fname) = Self::str_arg(cargs, 0) {
+                        if !fname.is_empty() && self.functions.contains(&fname) {
+                            let words = match cargs.get(1) {
+                                Some(IrExpr::Array(items)) => items.clone(),
+                                _ => vec![],
+                            };
+                            return self.expr(&IrExpr::Call {
+                                func: "fnValue".to_string(),
+                                args: vec![
+                                    IrExpr::Str(fname, crate::ir::StrStyle::DoubleQuoted),
+                                    IrExpr::Array(words),
+                                ],
+                            });
+                        }
+                    }
+                }
                 if matches!(func.as_str(), "exec" | "builtin") {
                     if let Some(cmd) = Self::str_arg(cargs, 0) {
                         if let Some(v) = self.uu_capture_opt(&cmd, cargs) {
@@ -27965,6 +28471,12 @@ fn param_copy_alias(
                                     let id = r.c_ident(v);
                                     if let Some(b) = r.buf_bound(v) {
                                         r.emit(&format!("char {sv_tag}_{id}[{}]; strcpy({sv_tag}_{id}, {id});", b + 1));
+                                    } else if fil_c_mode() && r.is_num(v) {
+                                        // Fil-C mode: save a numeric var with
+                                        // its own integer type (a `char *`
+                                        // temp makes int→pointer→int round
+                                        // trips that Fil-C cannot trust).
+                                        r.emit(&format!("long long {sv_tag}_{id} = {id};"));
                                     } else {
                                         r.emit(&format!("char *{sv_tag}_{id} = {id};"));
                                     }
@@ -29144,6 +29656,18 @@ fn param_copy_alias(
         // `[7]`). Additive by construction: this is the fallback
         // `let_render` already declined.
         if let Some(ast) = crate::shir::parse_arith(expr) {
+            // Test/condition position: a structurally-zero or unproven
+            // divisor must refusal-first to the shell site. The value
+            // path's total divider (`(r == 0 ? 0 : l / r)`) yields 0 where
+            // bash aborts-false, so using it in a `let` condition would
+            // make `v % 0 == 0` and `v % x == 0` spuriously true.
+            if !Self::arith_divisors_nonzero(&ast) {
+                return if allow_site {
+                    Some(self.arith_string_site(expr))
+                } else {
+                    None
+                };
+            }
             // The native store assigns the C IDENT, so it is only correct
             // where the READS resolve to that same ident — `store_read`'s own
             // condition. For any other var the read is `_sh_env(name)`, a
@@ -31426,6 +31950,98 @@ fn param_copy_alias(
         self.store_ref(name)
     }
 
+    /// True when text looks like a shell test expression, not pure arithmetic.
+    fn is_shell_test_text(s: &str) -> bool {
+        let padded = format!(" {} ", s.trim());
+        [" -eq ", " -ne ", " -gt ", " -ge ", " -lt ", " -le ", " = ", " != "]
+            .iter()
+            .any(|op| padded.contains(op))
+    }
+
+    /// C boolean expression for arithmetic truthiness in a testArith/ternary
+    /// condition: substitute numeric vars into the arithmetic text and compare
+    /// the result with zero.
+    fn test_arith_c(&mut self, text: &str) -> String {
+        let e = self.arith_text_expr(text);
+        format!("(({e}) != 0)")
+    }
+
+    /// Unwrap an arrayIndex/arrayStore key argument to the subscript text the
+    /// dynamic-key renderers understand (`Str`, `arith("$j")`, Var, getVar).
+    fn array_key_text(arg: &IrExpr) -> Option<String> {
+        match arg {
+            IrExpr::Str(s, _) => Some(s.clone()),
+            IrExpr::Int(i) => Some(i.to_string()),
+            IrExpr::Call { func, args } if func == "arith" => match args.first() {
+                Some(IrExpr::Str(s, _)) => Some(s.clone()),
+                Some(IrExpr::Arith(a, _)) => match Self::unwrap_cast(a) {
+                    ArithAst::Var(n) | ArithAst::Ident(n) => Some(format!("${n}")),
+                    ArithAst::Num(n) => Some(n.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            IrExpr::Var(n, _) | IrExpr::Ident(n) => Some(format!("${n}")),
+            IrExpr::Call { func, args } if func == "getVar" => match args.first() {
+                Some(IrExpr::Str(n, _)) => Some(format!("${n}")),
+                _ => None,
+            },
+            IrExpr::Arith(a, _) => match Self::unwrap_cast(a) {
+                ArithAst::Var(n) | ArithAst::Ident(n) => Some(format!("${n}")),
+                ArithAst::Num(n) => Some(n.to_string()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// C boolean condition of a `ternary` call (Str test/arith text, test,
+    /// testArith, arith, or any other expression).
+    fn ternary_cond_c(&mut self, cond: &IrExpr) -> String {
+        match cond {
+            IrExpr::Call { func, args } if func == "test" => match Self::str_arg(args, 0) {
+                Some(s) => self.test_render(&s),
+                None => "0".into(),
+            },
+            IrExpr::Call { func, args } if func == "testArith" || func == "arith" => {
+                match Self::str_arg(args, 0) {
+                    Some(s) => self.test_arith_c(&s),
+                    None => "0".into(),
+                }
+            }
+            IrExpr::Str(s, _) => {
+                if Self::is_shell_test_text(s) {
+                    self.test_render(s)
+                } else {
+                    self.test_arith_c(s)
+                }
+            }
+            other => self.expr(other),
+        }
+    }
+
+    fn ternary_value_c(&mut self, args: &[IrExpr]) -> String {
+        let (Some(cond), Some(then), Some(else_)) = (args.first(), args.get(1), args.get(2))
+        else {
+            return "\"\"".into();
+        };
+        let c = self.ternary_cond_c(cond);
+        let t = self.value_c(then);
+        let e = self.value_c(else_);
+        format!("(({c}) ? ({t}) : ({e}))")
+    }
+
+    fn ternary_value_num(&mut self, args: &[IrExpr]) -> String {
+        let (Some(cond), Some(then), Some(else_)) = (args.first(), args.get(1), args.get(2))
+        else {
+            return "0".into();
+        };
+        let c = self.ternary_cond_c(cond);
+        let t = self.value_num(then);
+        let e = self.value_num(else_);
+        format!("(({c}) ? ({t}) : ({e}))")
+    }
+
     fn call(&mut self, func: &str, args: &[IrExpr]) -> String {
         match func {
             "exec" | "builtin" => self.exec_call(args),
@@ -31713,6 +32329,11 @@ fn param_copy_alias(
                 }
                 None => "0".into(),
             },
+            "testArith" => match Self::str_arg(args, 0) {
+                Some(s) => self.test_arith_c(&s),
+                None => "0".into(),
+            },
+            "ternary" => self.ternary_value_c(args),
             "capture" | "captureWords" => self.capture_call(args),
             "and" | "or" => {
                 // `A && B` / `A || B` — run each Arrow as a shell site.
@@ -31872,11 +32493,29 @@ fn param_copy_alias(
             }
             "brace" => Self::cstr(&brace_expand(args).join(" ")),
             "arrayIndex" => {
-                let (Some(name), Some(key)) = (Self::str_arg(args, 0), Self::str_arg(args, 1))
+                let (Some(name), Some(key)) =
+                    (Self::str_arg(args, 0), args.get(1).and_then(Self::array_key_text))
                 else {
                     return "0".into();
                 };
                 self.array_index_read(&name, &key)
+            }
+            "arrayStore" => {
+                let Some(name) = Self::str_arg(args, 0) else {
+                    return "0".into();
+                };
+                let Some(key) = args.get(1).and_then(Self::array_key_text) else {
+                    return "0".into();
+                };
+                let Some(val) = args.get(2) else {
+                    return "0".into();
+                };
+                self.emit_array_assign(
+                    &name,
+                    &IrExpr::Str(key, crate::ir::StrStyle::DoubleQuoted),
+                    val,
+                );
+                "(_sh_rc = 0, 1)".into()
             }
             "arrayLen" => match Self::str_arg(args, 0) {
                 Some(name) => self.array_len(&name),
@@ -32054,6 +32693,9 @@ fn param_copy_alias(
                     let id = self.c_ident(v);
                     if let Some(b) = self.buf_bound(v) {
                         self.emit(&format!("char {sv_tag}_{id}[{}]; strcpy({sv_tag}_{id}, {id});", b + 1));
+                    } else if fil_c_mode() && self.is_num(v) {
+                        // Fil-C mode: numeric save/restore stays integer.
+                        self.emit(&format!("long long {sv_tag}_{id} = {id};"));
                     } else {
                         self.emit(&format!("char *{sv_tag}_{id} = {id};"));
                     }
@@ -32201,6 +32843,241 @@ fn param_copy_alias(
                     None => String::from("\"\"")
                 };
                 format!("_sh_isint31({v})")
+            }
+            "line" => {
+                self.need_line = true;
+                let s = args.first().map(|e| self.value_c(e)).unwrap_or_else(|| "\"\"".into());
+                let n = args.get(1).map(|e| self.value_ll(e)).unwrap_or_else(|| "0".into());
+                format!("_sh_line({s}, {n})")
+            }
+            "addrOf" => {
+                // Named runtime handles: register a variable, array element,
+                // or flattened struct field in the runtime and return its
+                // "\x01mem:<name>:<offset>" handle. No integer/pointer casts.
+                self.need_mem = true;
+                let mut raw = match args.first() {
+                    Some(IrExpr::Str(s, _)) => Some(s.clone()),
+                    Some(IrExpr::Call { func: gf, args: ga }) if gf == "getVar" => {
+                        Self::str_arg(ga, 0)
+                    }
+                    _ => None,
+                };
+                let Some(mut n) = raw.take() else {
+                    return self.sh2_stub(func, args, func);
+                };
+                let mut idx_expr: Option<IrExpr> = None;
+                if let Some(lb) = n.find('[') {
+                    if n.ends_with(']') {
+                        let inner = n[lb + 1..n.len() - 1].to_string();
+                        n = n[..lb].to_string();
+                        idx_expr = Some(IrExpr::Str(inner, crate::ir::StrStyle::DoubleQuoted));
+                    }
+                }
+                if let Some(ix) = args.get(1) {
+                    idx_expr = Some(ix.clone());
+                }
+                if n.is_empty() || n.chars().all(|c| c.is_ascii_digit()) {
+                    return self.sh2_stub(func, args, func);
+                }
+                let cname = Self::cstr(&n);
+                if idx_expr.is_some() || self.arrays.contains(&n) {
+                    let id = self.c_ident(&n);
+                    let mut kind = 0i32;
+                    let mut cap = 0usize;
+                    if self.int_arrays.contains(&n) {
+                        let w = self.int_array_widths.get(&n).copied().unwrap_or(Width::I64);
+                        kind = mem_array_kind_of_width(w);
+                        cap = self.array_cap(&n);
+                    } else if self.arrays.contains(&n) && !self.assoc_arrays.contains(&n) {
+                        kind = 40;
+                        cap = if self.vec_arrays.contains(&n) { 0 } else { self.array_cap(&n) };
+                    } else if let Some(b) = self.buf_bound(&n) {
+                        kind = 2;
+                        cap = (b + 1) as usize;
+                    }
+                    if kind != 0 {
+                        let addr = format!("_sh_memAddr({cname}, (void *){id}, {kind}, {cap})");
+                        if let Some(ix) = idx_expr {
+                            let off = self.value_ll(&ix);
+                            return format!("_sh_memAdvance({addr}, (long long)({off}))");
+                        }
+                        return addr;
+                    }
+                }
+                let id = self.c_ident(&n);
+                if self.is_num(&n)
+                    && !self.i128_vars.contains(&n)
+                    && !self.bigint_vars.contains(&n)
+                {
+                    let kind = mem_kind_of_width(self.width_of_var(&n));
+                    format!("_sh_memAddr({cname}, (void *)&{id}, {kind}, 0)")
+                } else if self.is_float(&n) {
+                    let kind = if self.float_ctype(&n) == "float" { 31 } else { 30 };
+                    format!("_sh_memAddr({cname}, (void *)&{id}, {kind}, 0)")
+                } else if self.buf_bound(&n).is_some() {
+                    format!("_sh_memAddr({cname}, (void *){id}, 2, sizeof {id})")
+                } else if self.managed_strings.contains(&n) {
+                    // _sh_mstr's sole member is char *p: same address as char **.
+                    format!("_sh_memAddr({cname}, (void *)&{id}, 4, 0)")
+                } else if self.const_lifted.contains(&n) {
+                    // Literal-backed const char *: load/store works, but do not
+                    // free the old literal pointer on store.
+                    format!("_sh_memAddr({cname}, (void *)&{id}, 6, 0)")
+                } else if self.has_c_decl(&n) || self.store.contains(&n) {
+                    let kind = if self.is_heap_store_var(&n) { 1 } else { 6 };
+                    format!("_sh_memAddr({cname}, (void *)&{id}, {kind}, 0)")
+                } else {
+                    self.sh2_stub(func, args, func)
+                }
+            }
+            "fnCall" => {
+                // `fnCall("f", [args...])` — statement-position user call.
+                // Lifted/void fns use their direct C ABI; generic fns read
+                // positional args from _sh_argv, so install a temporary argv.
+                let fname = Self::str_arg(args, 0).unwrap_or_default();
+                let call_args: Vec<IrExpr> = match args.get(1) {
+                    Some(IrExpr::Array(items)) => items.clone(),
+                    _ => vec![],
+                };
+                if fname.is_empty() || !self.functions.contains(&fname) {
+                    return self.sh2_stub(func, args, func);
+                }
+                let cid = self.c_ident(&fname);
+                if let Some(&arity) = self.void_fns.get(&fname) {
+                    let native = self.native_num_fns.contains(&fname);
+                    let big = self.bigint_param_fns.contains(&fname);
+                    let positions = if big {
+                        std::collections::BTreeSet::new()
+                    } else {
+                        self.native_positions.get(&fname).cloned().unwrap_or_default()
+                    };
+                    let mut a: Vec<String> = Vec::new();
+                    for i in 0..arity {
+                        let native_i = native || positions.contains(&(i + 1));
+                        let v = match call_args.get(i) {
+                            Some(w) => {
+                                if native_i {
+                                    self.value_ll(w)
+                                } else if big {
+                                    self.value_mpz(w)
+                                } else {
+                                    self.value_c(w)
+                                }
+                            }
+                            None => {
+                                if native_i || big { "0".into() } else { "\"\"".into() }
+                            }
+                        };
+                        a.push(v);
+                    }
+                    return format!("({cid}({}), _sh_rc == 0)", a.join(", "));
+                }
+                if let Some(&arity) = self.lifted_fns.get(&fname) {
+                    let native = self.native_num_fns.contains(&fname);
+                    let big = self.bigint_param_fns.contains(&fname);
+                    let mut a: Vec<String> = Vec::new();
+                    for i in 0..arity {
+                        let v = match call_args.get(i) {
+                            Some(w) => {
+                                if native {
+                                    self.value_ll(w)
+                                } else if big {
+                                    self.value_mpz(w)
+                                } else {
+                                    self.value_c(w)
+                                }
+                            }
+                            None => {
+                                if native || big { "0".into() } else { "\"\"".into() }
+                            }
+                        };
+                        a.push(v);
+                    }
+                    return format!("(_sh_noecho++, {cid}({}), _sh_noecho--, _sh_rc == 0)", a.join(", "));
+                }
+                let n = call_args.len() + 1;
+                let av = format!("_sh_av{}", self.temp_seq);
+                self.temp_seq += 1;
+                self.emit(&format!("char *{av}[{}];", n.max(2)));
+                self.emit(&format!("{av}[0] = {};", Self::cstr(&fname)));
+                for (i, a) in call_args.iter().enumerate() {
+                    let v = self.value_c(a);
+                    self.emit(&format!("{av}[{}] = {v};", i + 1));
+                }
+                let sv = format!("_sh_sv{}", self.temp_seq);
+                self.temp_seq += 1;
+                let sc = format!("_sh_sc{}", self.temp_seq);
+                self.temp_seq += 1;
+                self.emit(&format!("char **{sv} = _sh_argv; int {sc} = _sh_argc;"));
+                self.emit(&format!("_sh_argv = {av}; _sh_argc = {n};"));
+                format!(
+                    "(_sh_noecho++, {cid}(), _sh_noecho--, _sh_argv = {sv}, _sh_argc = {sc}, _sh_rc == 0)"
+                )
+            }
+            "memAlloc" => {
+                self.need_mem = true;
+                let size = args.first().map(|e| self.value_ll(e)).unwrap_or_else(|| "0".into());
+                format!("_sh_memAlloc({size})")
+            }
+            "memElemSize" => {
+                self.need_mem = true;
+                let ty = match args.first() {
+                    Some(IrExpr::Str(s, _)) => Self::cstr(s),
+                    Some(e) => self.value_c(e),
+                    None => "\"char\"".into(),
+                };
+                format!("_sh_mem_esize({ty})")
+            }
+            "memLoad" => {
+                self.need_mem = true;
+                let h = args.first().map(|e| self.value_c(e)).unwrap_or_else(|| "\"\"".into());
+                let off = args.get(1).map(|e| self.value_ll(e)).unwrap_or_else(|| "0".into());
+                let ty = match args.get(2) {
+                    Some(IrExpr::Str(s, _)) => Self::cstr(s),
+                    Some(e) => self.value_c(e),
+                    None => "\"char\"".into(),
+                };
+                format!("_sh_memLoad({h}, {off}, {ty})")
+            }
+            "memStore" => {
+                self.need_mem = true;
+                let (h, off, ty, v) = if args.len() >= 4 {
+                    let h = self.value_c(&args[0]);
+                    let off = self.value_ll(&args[1]);
+                    let ty = match &args[2] {
+                        IrExpr::Str(s, _) => Self::cstr(s),
+                        e => self.value_c(e),
+                    };
+                    let v = self.value_c(&args[3]);
+                    (h, off, ty, v)
+                } else {
+                    let h = args.first().map(|e| self.value_c(e)).unwrap_or_else(|| "\"\"".into());
+                    let v = args.get(1).map(|e| self.value_c(e)).unwrap_or_else(|| "\"\"".into());
+                    (h, "0".into(), "\"char\"".into(), v)
+                };
+                format!("_sh_memStore({h}, {off}, {ty}, {v})")
+            }
+            "memAdvance" => {
+                self.need_mem = true;
+                let h = args.first().map(|e| self.value_c(e)).unwrap_or_else(|| "\"\"".into());
+                let n = args.get(1).map(|e| self.value_ll(e)).unwrap_or_else(|| "1".into());
+                format!("_sh_memAdvance({h}, {n})")
+            }
+            "memFree" => {
+                self.need_mem = true;
+                let h = args.first().map(|e| self.value_c(e)).unwrap_or_else(|| "\"\"".into());
+                format!("_sh_memFree({h})")
+            }
+            "memTest" => {
+                self.need_mem = true;
+                let op = match args.first() {
+                    Some(IrExpr::Str(s, _)) => Self::cstr(s),
+                    Some(e) => self.value_c(e),
+                    None => "\"\"".into(),
+                };
+                let a = args.get(1).map(|e| self.value_c(e)).unwrap_or_else(|| "\"\"".into());
+                let b = args.get(2).map(|e| self.value_c(e)).unwrap_or_else(|| "\"\"".into());
+                format!("_sh_memTest({op}, {a}, {b})")
             }
             "isqrt" => {
                 // Structured `int(n**0.5)` (the py-sh-go isqrt node):
@@ -36460,7 +37337,11 @@ fn param_copy_alias(
                                             other => r.stmt(other),
                                         }
                                     }
-                                    r.emit(&format!("return ({v});"));
+                                    if fil_c_mode() && fil_c_is_stub_call(&v) {
+                                        r.emit(&format!("return (int)atoll({v});"));
+                                    } else {
+                                        r.emit(&format!("return ({v});"));
+                                    }
                                 },
                                 false,
                             );
@@ -39179,6 +40060,7 @@ fn param_copy_alias(
     /// Render an expression as a C integer (Int-typed assignment target).
     fn expr_as_num(&mut self, e: &IrExpr) -> String {
         match e {
+            IrExpr::Call { func, args } if func == "ternary" => self.ternary_value_num(args),
             IrExpr::Str(s, _) => {
                 // numeric literal in the ShIR ("5" for x=5)
                 if let Ok(n) = s.trim().parse::<i64>() {
@@ -39278,26 +40160,30 @@ fn param_copy_alias(
                         let kt = format!("_ak{}", self.temp_seq);
                         self.temp_seq += 1;
                         let key_c = match args.get(1) {
-                            // "$v" texts read the var (atoll("$v")
-                            // would parse the literal dollar-text).
-                            Some(IrExpr::Str(k, _)) => {
-                                let t = k.trim();
-                                let v = t
-                                    .strip_prefix('$')
-                                    .unwrap_or(t)
-                                    .trim_start_matches('{')
-                                    .trim_end_matches('}');
-                                if crate::c_backend::is_ident(v) {
-                                    if self.is_num(v) {
-                                        format!("(long long)({})", self.c_ident(v))
+                            Some(k) => match Self::array_key_text(k) {
+                                Some(t) => {
+                                    let t = t.trim();
+                                    let v = t
+                                        .strip_prefix('$')
+                                        .unwrap_or(t)
+                                        .trim_start_matches('{')
+                                        .trim_end_matches('}');
+                                    if v.strip_prefix('-').unwrap_or(v).chars().all(|c| c.is_ascii_digit())
+                                        && !v.is_empty()
+                                    {
+                                        v.to_string()
+                                    } else if crate::c_backend::is_ident(v) {
+                                        if self.is_num(v) {
+                                            format!("(long long)({})", self.c_ident(v))
+                                        } else {
+                                            format!("(long long)atoll({})", self.store_read(v))
+                                        }
                                     } else {
-                                        format!("(long long)atoll({})", self.store_read(v))
+                                        format!("(long long)({})", self.value_ll(k))
                                     }
-                                } else {
-                                    format!("(long long)({})", self.value_ll(args.get(1).unwrap()))
                                 }
-                            }
-                            Some(k) => format!("(long long)({})", self.value_ll(k)),
+                                None => format!("(long long)({})", self.value_ll(k)),
+                            },
                             None => "0".to_string(),
                         };
                         self.emit(&format!("long long {kt} = {key_c};"));
@@ -39987,8 +40873,15 @@ fn param_copy_alias(
         // a prototype the implicit int() decl clashes with the long long
         // definition (conflicting-types error, e.g. sh2_fnValue).
         let sh2_names: Vec<String> = self.sh2_calls.iter().cloned().collect();
+        let fil_c = fil_c_mode();
         for name in &sh2_names {
-            self.emit(&format!("static long long sh2_{name}(void);"));
+            if fil_c {
+                // Fil-C mode: a stub returns a real string pointer, so no
+                // call site ever casts an integer return to `char *`.
+                self.emit(&format!("static const char *sh2_{name}(void);"));
+            } else {
+                self.emit(&format!("static long long sh2_{name}(void);"));
+            }
         }
         // the transpiled shell functions' forward declarations: the
         // in-process capture dispatch inside a capture helper calls them
@@ -40112,12 +41005,21 @@ fn param_copy_alias(
         if !self.sh2_calls.is_empty() {
             self.emit("/* sh2.* runtime stubs — TODO: implement (harness/sh2-namespace.json) */");
             let names: Vec<String> = self.sh2_calls.iter().cloned().collect();
+            let fil_c = fil_c_mode();
             for name in names {
-                self.emit(&format!("static long long sh2_{name}(void) {{"));
-                self.emit(&format!("  fprintf(stderr, \"TODO sh2.{name}\\n\");"));
-                self.emit("  exit(2);");
-                self.emit("  return 0;");
-                self.emit("}");
+                if fil_c {
+                    self.emit(&format!("static const char *sh2_{name}(void) {{"));
+                    self.emit(&format!("  fprintf(stderr, \"TODO sh2.{name}\\n\");"));
+                    self.emit("  exit(2);");
+                    self.emit("  return \"\";");
+                    self.emit("}");
+                } else {
+                    self.emit(&format!("static long long sh2_{name}(void) {{"));
+                    self.emit(&format!("  fprintf(stderr, \"TODO sh2.{name}\\n\");"));
+                    self.emit("  exit(2);");
+                    self.emit("  return 0;");
+                    self.emit("}");
+                }
             }
             self.emit("");
         }
@@ -47646,6 +48548,13 @@ fn collect_store_expr(e: &IrExpr, out: &mut BTreeSet<String>) {
                         out.insert(n.clone());
                     }
                 }
+                "addrOf" => {
+                    if let Some(IrExpr::Str(n, _)) = args.first() {
+                        if !n.contains('[') {
+                            out.insert(n.clone());
+                        }
+                    }
+                }
                 "exec" | "builtin" => {
                     if let Some(IrExpr::Str(cmd, _)) = args.first() {
                         if cmd == "read" {
@@ -47970,8 +48879,10 @@ fn collect_bigint_consts(stmts: &[IrStmt], out: &mut BTreeSet<String>) {
 fn collect_bigint_consts_expr(e: &IrExpr, out: &mut BTreeSet<String>) {
     match e {
         IrExpr::Arith(a, _) => {
-            if let Some(v) = Render::bigint_const_value(a) {
-                out.insert(v);
+            if !matches!(a.as_ref(), ArithAst::Num(_)) {
+                if let Some(v) = Render::bigint_const_value(a) {
+                    out.insert(v);
+                }
             }
         }
         IrExpr::Call { args, .. } => {
@@ -49092,6 +50003,17 @@ fn collect_assigned_expr(e: &IrExpr, out: &mut BTreeSet<String>) {
         }
         // v10/v10b #1: `param` `=`/`:=` carries its target as args[1] —
         // extraction AND recursion, same as the model's chain.
+        // setVar/assign carry their target as args[0] — the frontend
+        // store seam (C-source heap handles etc.) writes named vars that
+        // must hoist a C declaration like any other assignment.
+        IrExpr::Call { func, args } if func == "setVar" || func == "assign" => {
+            if let Some(IrExpr::Str(n, _)) = args.first() {
+                out.insert(n.clone());
+            }
+            for a in args {
+                collect_assigned_expr(a, out);
+            }
+        }
         IrExpr::Call { func, args } if func == "param" => {
             if let Some(n) = param_write_target(args) {
                 out.insert(n);
@@ -49214,6 +50136,14 @@ fn collect_vars_expr(e: &IrExpr, out: &mut BTreeSet<String>) {
                         }
                     }
                 }
+            }
+            for a in args {
+                collect_vars_expr(a, out);
+            }
+        }
+        IrExpr::Call { func, args } if func == "setVar" || func == "assign" => {
+            if let Some(IrExpr::Str(n, _)) = args.first() {
+                out.insert(n.clone());
             }
             for a in args {
                 collect_vars_expr(a, out);
@@ -49344,6 +50274,109 @@ fn is_ident(s: &str) -> bool {
     !s.is_empty()
         && (s.chars().next().unwrap().is_ascii_alphabetic() || s.chars().next().unwrap() == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// True for a rendered sh2.* stub call (`sh2_name()`).
+fn fil_c_is_stub_call(s: &str) -> bool {
+    s.strip_prefix("sh2_")
+        .and_then(|r| r.strip_suffix("()"))
+        .map_or(false, |n| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// Drop `(char*)(sh2_x())` around a stub call in Fil-C mode: the stub
+/// returns `const char *`, so the cast is redundant and reads like an
+/// integer-to-pointer conversion. C string literals are left untouched.
+fn fil_c_strip_stub_casts(src: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scan {
+        Normal,
+        String(u8),
+        LineComment,
+        BlockComment,
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut scan = Scan::Normal;
+    while i < src.len() {
+        let b = src.as_bytes()[i];
+        match scan {
+            Scan::String(q) => {
+                if b == b'\\' && i + 1 < src.len() {
+                    for _ in 0..2 {
+                        let ch = src[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if b == q {
+                    scan = Scan::Normal;
+                }
+                continue;
+            }
+            Scan::LineComment => {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\n' {
+                    scan = Scan::Normal;
+                }
+                continue;
+            }
+            Scan::BlockComment => {
+                if src[i..].starts_with("*/") {
+                    out.push_str("*/");
+                    i += 2;
+                    scan = Scan::Normal;
+                    continue;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            Scan::Normal => {}
+        }
+        if src[i..].starts_with("/*") {
+            out.push_str("/*");
+            i += 2;
+            scan = Scan::BlockComment;
+            continue;
+        }
+        if src[i..].starts_with("//") {
+            out.push_str("//");
+            i += 2;
+            scan = Scan::LineComment;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            scan = Scan::String(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with("(char*)(") {
+            let rest = &src[i + "(char*)(".len()..];
+            if let Some(open) = rest.find('(') {
+                let call = &rest[..open + 2];
+                // `sh2_name()` followed by the cast's closing `)`
+                if rest[open..].starts_with("())") && fil_c_is_stub_call(call) {
+                    out.push_str(call);
+                    i += "(char*)(".len() + open + 3;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// A source expression that is STABLE for the duration of a helper
@@ -52727,12 +53760,13 @@ mod tests {
             var_bash_env: vec![],
         };
         let out = shir_to_c(&prog);
+        let main = out.split("int main").nth(1).expect("main");
         assert!(
-            out.contains("mpz_cmp"),
+            main.contains("mpz_cmp"),
             "bigint condition not compared via mpz_cmp:\n{out}"
         );
         assert!(
-            !out.contains("atoll"),
+            !main.contains("atoll"),
             "bigint condition truncated via atoll:\n{out}"
         );
     }
@@ -53185,16 +54219,17 @@ mod tests {
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("uint8_t a["), "int array not narrowed uint8_t[]:\n{out}");
+        let main = out.split("int main").nth(1).expect("main");
         assert!(
-            out.contains("_sh_sorted_intu8_join"),
-            "u8 join helper missing:\n{out}"
+            main.contains("_sh_sorted_intu8_join"),
+            "u8 join helper missing from main:\n{out}"
         );
         assert!(
-            !out.contains("_sh_sorted_int_join"),
+            !main.contains("_sh_sorted_int_join"),
             "char** join used for int array:\n{out}"
         );
         assert!(
-            !out.contains("= atoll((char*)("),
+            !main.contains("= atoll((char*)("),
             "string round-trip at the int-array store:\n{out}"
         );
         assert!(
@@ -53260,6 +54295,502 @@ mod tests {
             "bigint array mis-typed to int64 join:\n{out}"
         );
         assert!(!out.contains("long long a["), "bigint array truncated:\n{out}");
+    }
+
+    #[test]
+    fn fil_c_mode_emits_string_typed_stubs_and_no_int_ptr_cast() {
+        use crate::ir::{AssignTarget, StrStyle};
+        let prog = prog_of(vec![IrStmt::Assign {
+            targets: vec![AssignTarget {
+                var: "x".to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr: IrExpr::Call {
+                func: "mystery".to_string(),
+                args: vec![],
+            },
+            asm: None,
+        }]);
+        set_fil_c(true);
+        let out = shir_to_c(&prog);
+        set_fil_c(false);
+        assert!(
+            out.contains("static const char *sh2_mystery(void);"),
+            "string-typed stub prototype missing:\n{out}"
+        );
+        assert!(
+            out.contains("static const char *sh2_mystery(void) {"),
+            "string-typed stub definition missing:\n{out}"
+        );
+        assert!(
+            out.contains("return \"\";"),
+            "stub must return a real string pointer:\n{out}"
+        );
+        assert!(
+            !out.contains("(char*)(sh2_"),
+            "integer-to-pointer stub cast remains:\n{out}"
+        );
+    }
+
+    #[test]
+    fn mem_calls_render_arena_helpers_not_stubs() {
+        use crate::ir::{AssignTarget, StrStyle};
+        let prog = prog_of(vec![IrStmt::Assign {
+            targets: vec![AssignTarget {
+                var: "x".to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr: IrExpr::Call {
+                func: "memLoad".to_string(),
+                args: vec![
+                    IrExpr::Str("h".to_string(), StrStyle::DoubleQuoted),
+                    IrExpr::Str("0".to_string(), StrStyle::DoubleQuoted),
+                    IrExpr::Str("int".to_string(), StrStyle::DoubleQuoted),
+                ],
+            },
+            asm: None,
+        }]);
+        let out = shir_to_c(&prog);
+        assert!(out.contains("_sh_memLoad("), "arena call missing:\n{out}");
+        assert!(
+            out.contains("static const char *_sh_memLoad("),
+            "arena helper missing:\n{out}"
+        );
+        assert!(!out.contains("TODO sh2.memLoad"), "stub remains:\n{out}");
+    }
+
+    #[test]
+    fn mem_arena_renders_all_helpers_and_named_handles() {
+        use crate::ir::{AssignTarget, StrStyle};
+        fn assign(name: &str, expr: IrExpr) -> IrStmt {
+            IrStmt::Assign {
+                targets: vec![AssignTarget {
+                    var: name.to_string(),
+                    sigil: None,
+                    indices: vec![],
+                }],
+                expr,
+                asm: None,
+            }
+        }
+        let s = |v: &str| IrExpr::Str(v.to_string(), StrStyle::DoubleQuoted);
+        let call = |func: &str, args: Vec<IrExpr>| IrExpr::Call {
+            func: func.to_string(),
+            args,
+        };
+        let prog = prog_of(vec![
+            assign("x", IrExpr::Int(5)),
+            assign("p", call("memAlloc", vec![s("8")])),
+            assign("sz", call("memElemSize", vec![s("int")])),
+            assign("v", call("memLoad", vec![s("p"), s("0"), s("int")])),
+            assign("adv", call("memAdvance", vec![s("p"), s("1")])),
+            assign("hp", call("addrOf", vec![s("x")])),
+            IrStmt::Expr(call(
+                "memStore",
+                vec![s("p"), s("0"), s("int"), s("7")],
+            )),
+            IrStmt::Expr(call("memFree", vec![s("p")])),
+            assign(
+                "same",
+                call("memTest", vec![s("=="), s("p"), s("adv")]),
+            ),
+        ]);
+        let out = shir_to_c(&prog);
+        for sig in [
+            "static char *_sh_memAddr(const char *name, void *p, int kind, size_t cap)",
+            "static _sh_mem_var *_sh_mem_vfind(const char *h)",
+            "static const char *_sh_mem_vload(_sh_mem_var *v)",
+            "static void _sh_mem_vstore(_sh_mem_var *v, const char *val)",
+            "static long long _sh_mem_esize(const char *t)",
+            "static int _sh_mem_hparse(const char *h, long long *id, long long *off)",
+            "static const char *_sh_memAlloc(long long size)",
+            "static const char *_sh_memLoad(const char *h, long long offset, const char *ty)",
+            "static int _sh_memStore(const char *h, long long offset, const char *ty, const char *val)",
+            "static const char *_sh_memAdvance(const char *h, long long n)",
+            "static int _sh_memFree(const char *h)",
+            "static int _sh_memTest(const char *op, const char *a, const char *b)",
+        ] {
+            assert!(out.contains(sig), "arena helper missing: {sig}\n{out}");
+        }
+        for call_sig in [
+            "_sh_memAddr(\"x\",",
+            "_sh_memAlloc(",
+            "_sh_mem_esize(\"int\")",
+            "_sh_memLoad(",
+            "_sh_memStore(",
+            "_sh_memAdvance(",
+            "_sh_memFree(",
+            "_sh_memTest(",
+        ] {
+            assert!(out.contains(call_sig), "arena call missing: {call_sig}\n{out}");
+        }
+        for func in [
+            "addrOf",
+            "memAlloc",
+            "memElemSize",
+            "memLoad",
+            "memStore",
+            "memAdvance",
+            "memFree",
+            "memTest",
+        ] {
+            assert!(
+                !out.contains(&format!("TODO sh2.{func}")),
+                "sh2.{func} stub remains:\n{out}"
+            );
+        }
+        assert!(
+            !out.contains("sh2_addrOf("),
+            "addrOf fell back to stub:\n{out}"
+        );
+        assert!(
+            out.contains("snprintf(h, n + 16, \"\\001mem:%s:0\", name);"),
+            "named-handle encoding missing:\n{out}"
+        );
+    }
+
+    #[test]
+    fn mem_arena_named_handles_support_offsets_arrays_and_advance() {
+        use crate::ir::{AssignTarget, StrStyle};
+        fn assign(name: &str, expr: IrExpr) -> IrStmt {
+            IrStmt::Assign {
+                targets: vec![AssignTarget {
+                    var: name.to_string(),
+                    sigil: None,
+                    indices: vec![],
+                }],
+                expr,
+                asm: None,
+            }
+        }
+        let s = |v: &str| IrExpr::Str(v.to_string(), StrStyle::DoubleQuoted);
+        let call = |func: &str, args: Vec<IrExpr>| IrExpr::Call {
+            func: func.to_string(),
+            args,
+        };
+        let prog = prog_of(vec![
+            assign(
+                "a",
+                call(
+                    "setArray",
+                    vec![
+                        s("a"),
+                        IrExpr::Array(vec![IrExpr::Int(1), IrExpr::Int(2), IrExpr::Int(3)]),
+                    ],
+                ),
+            ),
+            assign("p", call("addrOf", vec![s("a"), s("1")])),
+            assign("v", call("memLoad", vec![s("p"), s("0"), s("int")])),
+            IrStmt::Expr(call(
+                "memStore",
+                vec![s("p"), s("0"), s("int"), s("7")],
+            )),
+            assign("q", call("memAdvance", vec![s("p"), s("2")])),
+        ]);
+        let out = shir_to_c(&prog);
+        assert!(
+            out.contains("static const char *_sh_mem_vh(const char *h, long long off)"),
+            "named handle advance helper missing:\n{out}"
+        );
+        assert!(
+            out.contains("return _sh_mem_vh(h, _sh_mem_hoff(h) + n);"),
+            "memAdvance must advance named handle offsets:\n{out}"
+        );
+        assert!(
+            out.contains("return _sh_mem_vload_typed(v, _sh_mem_hoff(h) + offset, ty);"),
+            "named memLoad must use offset and type:\n{out}"
+        );
+        assert!(
+            out.contains("if (v) _sh_mem_vstore_typed(v, _sh_mem_hoff(h) + offset, ty, val);"),
+            "named memStore must use offset and type:\n{out}"
+        );
+        let aline = out
+            .lines()
+            .find(|l| l.contains("_sh_memAddr(\"a\","))
+            .unwrap_or("");
+        assert!(
+            aline.contains("_sh_memAdvance(") && aline.contains("(long long)(1)"),
+            "array addrOf must register storage then advance offset:\n{out}"
+        );
+        assert!(
+            !out.contains("TODO sh2.addrOf") && !out.contains("sh2_addrOf("),
+            "array addrOf fell back to stub:\n{out}"
+        );
+    }
+
+    #[test]
+    fn mem_arena_e2e_runs_under_fil_c() {
+        use crate::ir::{AssignTarget, IrType, StrStyle};
+        use std::process::Command;
+
+        fn find_filcc() -> Option<std::path::PathBuf> {
+            if let Ok(p) = std::env::var("FILCC") {
+                if !p.is_empty() {
+                    return Some(std::path::PathBuf::from(p));
+                }
+            }
+            if let Ok(out) = Command::new("sh").arg("-c").arg("command -v filcc").output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(std::path::PathBuf::from(s));
+                    }
+                }
+            }
+            let mut bases = Vec::new();
+            if let Ok(home) = std::env::var("HOME") {
+                bases.push(home);
+            }
+            bases.push("/home".to_string());
+            for base in bases {
+                if let Ok(rd) = std::fs::read_dir(&base) {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with("filc-") {
+                            let p = e.path().join("build/bin/filcc");
+                            if p.exists() {
+                                return Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        fn assign(name: &str, expr: IrExpr) -> IrStmt {
+            IrStmt::Assign {
+                targets: vec![AssignTarget {
+                    var: name.to_string(),
+                    sigil: None,
+                    indices: vec![],
+                }],
+                expr,
+                asm: None,
+            }
+        }
+        fn q(v: &str) -> IrExpr {
+            IrExpr::Str(v.to_string(), StrStyle::DoubleQuoted)
+        }
+        fn out_var(name: &str) -> IrStmt {
+            IrStmt::Output {
+                value: IrExpr::Call {
+                    func: "getVar".to_string(),
+                    args: vec![q(name)],
+                },
+                newline: true,
+                target: None,
+            }
+        }
+        fn out_lit(v: &str) -> IrStmt {
+            IrStmt::Output {
+                value: q(v),
+                newline: true,
+                target: None,
+            }
+        }
+        fn test_if(cond: IrExpr, yes: &str, no: &str) -> IrStmt {
+            IrStmt::If {
+                cond,
+                then: vec![out_lit(yes)],
+                elsifs: vec![],
+                else_: vec![out_lit(no)],
+            }
+        }
+
+        let Some(filcc) = find_filcc() else {
+            eprintln!("skipping mem_arena_e2e_runs_under_fil_c: filcc not found");
+            return;
+        };
+        let s = |v: &str| IrExpr::Str(v.to_string(), StrStyle::DoubleQuoted);
+        let call = |func: &str, args: Vec<IrExpr>| IrExpr::Call {
+            func: func.to_string(),
+            args,
+        };
+        let gv = |name: &str| call("getVar", vec![s(name)]);
+
+        let prog = IrProgram {
+            imports: vec![],
+            requires: vec![],
+            stmts: vec![
+                // Arena allocation, store/load at offset 0, advance, store/load at offset 1.
+                assign("p", call("memAlloc", vec![s("16")])),
+                IrStmt::Expr(call("memStore", vec![gv("p"), s("0"), s("int"), s("42")])),
+                assign("v0", call("memLoad", vec![gv("p"), s("0"), s("int")])),
+                assign("adv", call("memAdvance", vec![gv("p"), s("1")])),
+                IrStmt::Expr(call("memStore", vec![gv("adv"), s("0"), s("int"), s("99")])),
+                assign("v1", call("memLoad", vec![gv("p"), s("1"), s("int")])),
+                assign("v2", call("memLoad", vec![gv("adv"), s("0"), s("int")])),
+                // Named scalar handle: store 300 as int, load as int and as char (300 -> 44).
+                assign("hx", call("addrOf", vec![s("x")])),
+                IrStmt::Expr(call("memStore", vec![gv("hx"), s("0"), s("int"), s("300")])),
+                assign("vxi", call("memLoad", vec![gv("hx"), s("0"), s("int")])),
+                // Named typed-array handles: offset through addrOf and advance.
+                assign(
+                    "nums",
+                    call(
+                        "setArray",
+                        vec![
+                            s("nums"),
+                            IrExpr::Array(vec![s("10"), s("20"), s("30")]),
+                        ],
+                    ),
+                ),
+                assign("hn", call("addrOf", vec![s("nums"), s("1")])),
+                IrStmt::Expr(call("memStore", vec![gv("hn"), s("0"), s("int"), s("88")])),
+                assign("vn1", call("memLoad", vec![gv("hn"), s("0"), s("int")])),
+                assign("hn2", call("memAdvance", vec![gv("hn"), s("1")])),
+                assign("vn2", call("memLoad", vec![gv("hn2"), s("0"), s("int")])),
+                // Typed named-array load: stored int 300 read as char gives 44.
+                assign("hb", call("addrOf", vec![s("nums")])),
+                IrStmt::Expr(call("memStore", vec![gv("hb"), s("0"), s("int"), s("300")])),
+                assign("vnc", call("memLoad", vec![gv("hb"), s("0"), s("char")])),
+                // Free after all arena accesses.
+                IrStmt::Expr(call("memFree", vec![gv("p")])),
+                out_var("v0"),
+                out_var("v1"),
+                out_var("v2"),
+                out_var("vxi"),
+                out_var("vn1"),
+                out_var("vn2"),
+                out_var("vnc"),
+                test_if(
+                    call("memTest", vec![s("=="), gv("p"), gv("p")]),
+                    "p_eq_p",
+                    "p_ne_p",
+                ),
+                test_if(
+                    call("memTest", vec![s("!="), gv("p"), gv("adv")]),
+                    "p_ne_adv",
+                    "p_eq_adv",
+                ),
+                test_if(
+                    call("memTest", vec![s("=="), gv("p"), gv("adv")]),
+                    "p_eq_adv",
+                    "p_not_adv",
+                ),
+                test_if(
+                    call("memTest", vec![s("<"), gv("p"), gv("adv")]),
+                    "p_lt_adv",
+                    "p_ge_adv",
+                ),
+            ],
+            subs: vec![],
+            var_types: vec![
+                ("x".to_string(), IrType::Int32),
+                ("nums".to_string(), IrType::Int32),
+            ],
+            stmt_lines: vec![],
+            var_lengths: vec![],
+            var_const: vec![],
+            var_lifetimes: vec![],
+            var_nospace: vec![],
+            var_storage: vec![],
+            var_bash_env: vec![],
+        };
+        set_fil_c(true);
+        let c = shir_to_c(&prog);
+        set_fil_c(false);
+
+        let dir = std::env::temp_dir().join(format!(
+            "sh2_mem_arena_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let src = dir.join("main.c");
+        let bin = dir.join("main");
+        std::fs::write(&src, &c).expect("write generated C");
+        let cc = Command::new(&filcc)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .expect("run filcc");
+        if !cc.status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!(
+                "filcc failed: {}\nstdout:\n{}\nstderr:\n{}\ngenerated C:\n{}\n",
+                cc.status,
+                String::from_utf8_lossy(&cc.stdout),
+                String::from_utf8_lossy(&cc.stderr),
+                c
+            );
+        }
+        let run = Command::new(&bin).output().expect("run compiled program");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run.status.success(),
+            "program failed: {}\nstderr:\n{}\ngenerated C:\n{}\n",
+            run.status,
+            String::from_utf8_lossy(&run.stderr),
+            c
+        );
+        let got = String::from_utf8_lossy(&run.stdout);
+        let want = "42\n99\n99\n300\n88\n30\n44\np_eq_p\np_ne_adv\np_not_adv\np_lt_adv\n";
+        assert_eq!(
+            got.trim_end_matches('\n'),
+            want.trim_end_matches('\n'),
+            "unexpected arena behavior output:\n{}\ngenerated C:\n{}",
+            got,
+            c
+        );
+    }
+
+    #[test]
+    fn mem_arena_stays_int_ptr_cast_free_under_fil_c() {
+        use crate::ir::{AssignTarget, StrStyle};
+        let s = |v: &str| IrExpr::Str(v.to_string(), StrStyle::DoubleQuoted);
+        let call = |func: &str, args: Vec<IrExpr>| IrExpr::Call {
+            func: func.to_string(),
+            args,
+        };
+        let prog = prog_of(vec![
+            IrStmt::Assign {
+                targets: vec![AssignTarget {
+                    var: "x".to_string(),
+                    sigil: None,
+                    indices: vec![],
+                }],
+                expr: IrExpr::Int(5),
+                asm: None,
+            },
+            IrStmt::Assign {
+                targets: vec![AssignTarget {
+                    var: "h".to_string(),
+                    sigil: None,
+                    indices: vec![],
+                }],
+                expr: call("addrOf", vec![s("x")]),
+                asm: None,
+            },
+            IrStmt::Expr(call("memStore", vec![s("h"), s("0"), s("int"), s("7")])),
+            IrStmt::Assign {
+                targets: vec![AssignTarget {
+                    var: "v".to_string(),
+                    sigil: None,
+                    indices: vec![],
+                }],
+                expr: call("memLoad", vec![s("h"), s("0"), s("int")]),
+                asm: None,
+            },
+        ]);
+        set_fil_c(true);
+        let out = shir_to_c(&prog);
+        set_fil_c(false);
+        assert!(out.contains("_sh_memAddr(\"x\","), "named handle call missing:\n{out}");
+        assert!(out.contains("_sh_memStore("), "memStore call missing:\n{out}");
+        assert!(out.contains("_sh_memLoad("), "memLoad call missing:\n{out}");
+        assert!(!out.contains("TODO sh2."), "sh2 stub remains:\n{out}");
+        assert!(
+            !out.contains("(char *)(long)") && !out.contains("(char*)(long)"),
+            "integer-to-pointer cast in Fil-C output:\n{out}"
+        );
     }
 
     #[test]
@@ -54874,7 +56405,8 @@ mod tests {
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = crate::shir::ast_to_ir(&cmds);
         let out = shir_to_c(&prog);
-        assert!(out.contains("_sh_vbuf"), "growable buffers missing:\n{out}");
+        let main = out.split("int main").nth(1).expect("main");
+        assert!(main.contains("_sh_vbuf"), "growable buffers missing:\n{out}");
         assert!(out.contains("_sh_vgrow"), "grow helper missing:\n{out}");
         for pat in [
             "[65536]", "[65535]", "65535]", "sizeof buf", "(char[65536])",
@@ -54882,7 +56414,7 @@ mod tests {
         ] {
             // _sh_split survives only in its growable-args form
             if pat == "_sh_split(" {
-                for line in out.lines().filter(|l| l.contains(pat)) {
+                for line in main.lines().filter(|l| l.contains(pat)) {
                     assert!(
                         line.contains("_sh_wgrow") || line.contains("char ***"),
                         "fixed-shape _sh_split call: {line}"
@@ -54890,7 +56422,7 @@ mod tests {
                 }
                 continue;
             }
-            assert!(!out.contains(pat), "fixed-cap remnant {pat:?} in:\n{out}");
+            assert!(!main.contains(pat), "fixed-cap remnant {pat:?} in:\n{out}");
         }
     }
 
@@ -55220,8 +56752,8 @@ mod tests {
         ]));
         assert!(out.contains("static uint16_t xs["), "element read forced char*:\n{out}");
         assert!(
-            out.contains("0 < (long long)xs_len)"),
-            "no length-only guard (0-element would read as unset):\n{out}"
+            out.contains("0 >= 0 && 0 < (long long)xs_len && _sh_pres_xs[0]"),
+            "no length-and-presence guard (0-element would read as unset):\n{out}"
         );
         assert!(
             !out.contains("xs[0] ? xs[0]"),
@@ -55320,8 +56852,9 @@ mod tests {
             out.contains("_sum_xs = (long long)(xs_sum);"),
             "sum assign not native:\n{out}"
         );
+        let main = out.split("int main").nth(1).expect("main");
         assert!(
-            !out.contains("= _s"),
+            !main.contains("= _s"),
             "string temp stored into long long:\n{out}"
         );
     }
@@ -55539,14 +57072,15 @@ mod tests {
         // `long long _licN = atoll(n)`, a bare `i < _licN` check per
         // iteration (no atoll in the loop, no _went machinery).
         let out = shir_to_c(&lic_while_text("i<n", vec![lic_incr("i")]));
-        assert!(out.contains("_lic"), "no hoist temp:\n{out}");
+        let main = out.split("int main").nth(1).expect("main");
+        assert!(main.contains("_lic"), "no hoist temp:\n{out}");
         assert_eq!(
-            out.matches("atoll(").count(),
+            main.matches("atoll(").count(),
             1,
             "atoll must appear exactly once (the hoist):\n{out}"
         );
-        assert!(!out.contains("_went"), "went machinery survives:\n{out}");
-        assert!(out.contains("i < _lic"), "rewritten cond missing:\n{out}");
+        assert!(!main.contains("_went"), "went machinery survives:\n{out}");
+        assert!(main.contains("i < _lic"), "rewritten cond missing:\n{out}");
     }
 
     #[test]
@@ -55737,8 +57271,9 @@ mod tests {
         // Bare `w % 8` with w unknown: no proof → signed (miss, safe).
         use crate::ir::ArithAst as A;
         let out = shir_to_c(&unsigned_prog(A::Var("w".to_string())));
+        let main = out.split("int main").nth(1).expect("main");
         assert!(
-            !out.contains("unsigned long long"),
+            !main.contains("unsigned long long"),
             "unsigned lowering without a proof:\n{out}"
         );
     }
@@ -55921,9 +57456,10 @@ mod tests {
             }
         }
         let out = shir_to_c(&prog);
-        assert!(!out.contains("_vi >= 0"), "spurious versioning:\n{out}");
+        let main = out.split("int main").nth(1).expect("main");
+        assert!(!main.contains("_vi >= 0"), "spurious versioning:\n{out}");
         assert!(
-            !out.contains("unsigned long long"),
+            !main.contains("unsigned long long"),
             "spurious unsigned:\n{out}"
         );
     }
@@ -57483,13 +59019,14 @@ mod tests {
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = crate::shir::ast_to_ir(&cmds);
         let out = shir_to_c(&prog);
-        assert!(out.contains("capacity exceeded"), "no cap check:\n{out}");
-        assert!(out.contains("exit(127)"), "no fail-stop:\n{out}");
-        let chk = out.find("capacity exceeded").unwrap();
-        let sto = out.find("a_len + 1 > ").expect("append guard shape");
-        assert!(chk == sto || out[..chk].contains("a_len"), "check names the array");
+        let main = out.split("int main").nth(1).expect("main");
+        assert!(main.contains("capacity exceeded: a"), "no cap check naming a:\n{out}");
+        assert!(main.contains("exit(127)"), "no fail-stop:\n{out}");
+        let chk = main.find("capacity exceeded").unwrap();
+        let sto = main.find("a_len + 1 > ").expect("append guard shape");
+        assert!(chk == sto || main[..chk].contains("a_len"), "check names the array:\n{out}");
         // the guard precedes the length bump of the same append
-        let bump = out.find("++a_len").expect("append bump");
+        let bump = main.find("++a_len").expect("append bump");
         assert!(sto < bump, "guard must precede the store");
     }
 
