@@ -13,6 +13,7 @@ impl std::fmt::Display for ParameterExpansion {
             ParameterExpansionOperator::UppercaseAll => write!(f, "${{{0}^^}}", self.variable),
             ParameterExpansionOperator::LowercaseAll => write!(f, "${{{0},,}}", self.variable),
             ParameterExpansionOperator::UppercaseFirst => write!(f, "${{{0}^}}", self.variable),
+            ParameterExpansionOperator::LowercaseFirst => write!(f, "${{{0},}}", self.variable),
             ParameterExpansionOperator::RemoveLongestPrefix(pattern) => {
                 write!(f, "${{{0}##{1}}}", self.variable, pattern)
             }
@@ -88,6 +89,7 @@ pub enum ParameterExpansionOperator {
     UppercaseAll,   // ^^
     LowercaseAll,   // ,,
     UppercaseFirst, // ^
+    LowercaseFirst, // ,
 
     // Substring removal
     RemoveLongestPrefix(String),  // ##pattern
@@ -327,6 +329,9 @@ impl std::fmt::Display for Word {
                             ParameterExpansionOperator::UppercaseFirst => {
                                 result.push_str(&format!("${{{}}}", pe.variable))
                             }
+                            ParameterExpansionOperator::LowercaseFirst => {
+                                result.push_str(&format!("${{{}}}", pe.variable))
+                            }
                             ParameterExpansionOperator::RemoveLongestPrefix(pattern) => {
                                 result.push_str(&format!("${{{}}}##{}", pe.variable, pattern))
                             }
@@ -550,6 +555,7 @@ impl Word {
                 ParameterExpansionOperator::UppercaseAll => format!("${{{}}}", pe.variable),
                 ParameterExpansionOperator::LowercaseAll => format!("${{{}}}", pe.variable),
                 ParameterExpansionOperator::UppercaseFirst => format!("${{{}}}", pe.variable),
+                ParameterExpansionOperator::LowercaseFirst => format!("${{{}}}", pe.variable),
                 ParameterExpansionOperator::RemoveLongestPrefix(pattern) => {
                     format!("${{{}}}##{}", pe.variable, pattern)
                 }
@@ -683,6 +689,9 @@ impl Word {
                                 result.push_str(&format!("${{{}}}", pe.variable))
                             }
                             ParameterExpansionOperator::UppercaseFirst => {
+                                result.push_str(&format!("${{{}}}", pe.variable))
+                            }
+                            ParameterExpansionOperator::LowercaseFirst => {
                                 result.push_str(&format!("${{{}}}", pe.variable))
                             }
                             ParameterExpansionOperator::RemoveLongestPrefix(pattern) => {

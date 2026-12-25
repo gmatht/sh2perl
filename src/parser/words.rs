@@ -2722,6 +2722,16 @@ fn parse_variable_expansion_inner(lexer: &mut Lexer) -> Result<Word, ParserError
                     },
                     None,
                 ))
+            } else if braced_content.ends_with(",") && !braced_content.ends_with(",,") {
+                let base_var = braced_content.trim_end_matches(",");
+                Ok(Word::ParameterExpansion(
+                    ParameterExpansion {
+                        variable: base_var.to_string(),
+                        operator: ParameterExpansionOperator::LowercaseFirst,
+                        is_mutable: true,
+                    },
+                    None,
+                ))
             } else if braced_content.ends_with("##*/")
                 // Also guard: the `#` of `#*/` must not be preceded by `#`
                 // (otherwise this is actually `${var##pattern}` not `${var##*/}`).
@@ -4695,6 +4705,12 @@ fn parse_parameter_expansion_content_inner(
                         operator: ParameterExpansionOperator::UppercaseFirst,
                         is_mutable: true,
                     });
+                } else if rest == "," {
+                    return Ok(ParameterExpansion {
+                        variable: format!("{}[{}]", var_name, key),
+                        operator: ParameterExpansionOperator::LowercaseFirst,
+                        is_mutable: true,
+                    });
                 } else if rest.starts_with('/') {
                     // This is ${arr[1]/pattern/replacement} - substitution on an array element
                     // We'll handle this later - for now, just treat as array access
@@ -4798,6 +4814,13 @@ fn parse_parameter_expansion_content_inner(
         Ok(ParameterExpansion {
             variable: base_var.to_string(),
             operator: ParameterExpansionOperator::UppercaseFirst,
+            is_mutable: true,
+        })
+    } else if content.ends_with(",") && !content.ends_with(",,") {
+        let base_var = content.trim_end_matches(",");
+        Ok(ParameterExpansion {
+            variable: base_var.to_string(),
+            operator: ParameterExpansionOperator::LowercaseFirst,
             is_mutable: true,
         })
     } else if content.ends_with("##*/") {
