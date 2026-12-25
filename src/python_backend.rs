@@ -5721,7 +5721,14 @@ impl Render {
                     // and the parsed tree cannot tell them apart, so the
                     // ORIGINAL text goes to bash (`n=$(($1 + 0))` is 0 with
                     // no $1; `$(($1 * 100 + $2))` fails).
+                    // The deterministic mathfunc subset is the exception: it
+                    // has no textual-substitution syntax edge and lowers
+                    // natively (zsh-mathfunc factor shape `(int(sqrt($1))+1)`).
                     if args.len() == 1 && Self::arith_mentions_positional(raw) {
+                        if let Some(py) = self.mathfunc_arith(raw) {
+                            self.need_strict = true;
+                            return format!("__sh_strict(lambda: {py})");
+                        }
                         self.need_arith_dollar = true;
                         self.need_subprocess = true;
                         // the helper raises `__ShExpandError`, which the

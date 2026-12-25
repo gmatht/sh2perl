@@ -23,10 +23,12 @@ fn render_and_compare(tag: &str, src: &str) -> String {
     std::fs::write(&py_path, &py).expect("write py");
     let sh = std::process::Command::new("bash")
         .arg(&sh_path)
+        .env_remove("PWD")
         .output()
         .expect("run bash");
     let got = std::process::Command::new("python3")
         .arg(&py_path)
+        .env_remove("PWD")
         .output()
         .expect("run python3");
     assert_eq!(
