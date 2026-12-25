@@ -1,0 +1,206 @@
+--- src/rust_backend.rs
++++ src/rust_backend.rs
+@@ -4253,10 +4253,142 @@ fn fold_num_of_paygate(text: String) -> String {
+ /// over 200 B or pushed over 200 B by the rewrite is refused, and a
+ /// rewrite that does not shrink the line is refused, so the metric
+ /// and the corpus bytes both only fall. A postfix is kept verbatim;
+ /// `.to_string()` after the peel is never dropped (it is the value's
+ /// own spelling, not the clone's).
++/// Fold trivial single-line `if false { ... }` and
++/// `if false { ... } else { ... }` blocks that slip through the dead-code
++/// pruning: the condition is a constant false, so the `if` body never runs
++/// and the `else` branch (when present) is the only path. Only single-line,
++/// brace-balanced shapes with no nested braces are touched, and the rewrite
++/// is applied only when it strictly shrinks the line.
++fn fold_if_false(text: String) -> String {
++    fn find_matching_brace(s: &str, open_brace: usize) -> Option<usize> {
++        // `open_brace` points to '{'. Return index of matching '}'.
++        let bytes = s.as_bytes();
++        let mut depth: i32 = 0;
++        let mut i = open_brace;
++        let mut in_str: Option<u8> = None; // Some(b'"') or Some(b'\'')
++        let mut esc = false;
++        while i < bytes.len() {
++            let b = bytes[i];
++            if let Some(q) = in_str {
++                if esc {
++                    esc = false;
++                } else if b == b'\\' {
++                    esc = true;
++                } else if b == q {
++                    in_str = None;
++                }
++                i += 1;
++                continue;
++            }
++            match b {
++                b'"' | b'\'' => { in_str = Some(b); i += 1; continue; }
++                b'{' => depth += 1,
++                b'}' => {
++                    depth -= 1;
++                    if depth == 0 {
++                        return Some(i);
++                    }
++                }
++                _ => {}
++            }
++            i += 1;
++        }
++        None
++    }
++
++    fn has_nested_braces(body: &str) -> bool {
++        // True if body contains any { or } outside string/char literals.
++        let bytes = body.as_bytes();
++        let mut i = 0usize;
++        let mut in_str: Option<u8> = None;
++        let mut esc = false;
++        while i < bytes.len() {
++            let b = bytes[i];
++            if let Some(q) = in_str {
++                if esc {
++                    esc = false;
++                } else if b == b'\\' {
++                    esc = true;
++                } else if b == q {
++                    in_str = None;
++                }
++                i += 1;
++                continue;
++            }
++            match b {
++                b'"' | b'\'' => { in_str = Some(b); }
++                b'{' | b'}' => return true,
++                _ => {}
++            }
++            i += 1;
++        }
++        false
++    }
++
++    let mut out = String::with_capacity(text.len());
++    let mut lines = text.split('\n').peekable();
++    let mut first = true;
++    while let Some(line) = lines.next() {
++        if !first {
++            out.push('\n');
++        }
++        first = false;
++        let mut cur = line.to_string();
++        loop {
++            let Some(start) = cur.find("if false {") else { break };
++            let open_if = start + "if false ".len(); // points to '{'
++            let Some(close_if) = find_matching_brace(&cur, open_if) else { break };
++            let body_if = &cur[open_if + 1..close_if];
++            if has_nested_braces(body_if) {
++                break;
++            }
++            let after_close_if = close_if + 1;
++            let rest = cur[after_close_if..].trim_start();
++            if rest.starts_with("else {") {
++                let else_open = cur[after_close_if..].find('{').unwrap() + after_close_if;
++                let Some(close_else) = find_matching_brace(&cur, else_open) else { break };
++                let body_else = &cur[else_open + 1..close_else];
++                if has_nested_braces(body_else) {
++                    break;
++                }
++                let prefix = &cur[..start];
++                let suffix = &cur[close_else + 1..];
++                let replacement = body_else.trim();
++                let candidate = format!("{}{}{}", prefix, replacement, suffix);
++                if candidate.len() < cur.len() {
++                    cur = candidate;
++                    continue;
++                } else {
++                    break;
++                }
++            } else {
++                // standalone: remove the whole `if false { ... }` part
++                let prefix = &cur[..start];
++                let suffix = &cur[close_if + 1..];
++                let mut candidate = format!("{}{}", prefix, suffix);
++                if candidate.trim().is_empty() {
++                    candidate.clear();
++                }
++                if candidate.len() < cur.len() {
++                    cur = candidate;
++                    continue;
++                } else {
++                    break;
++                }
++            }
++        }
++        out.push_str(&cur);
++    }
++    if text.ends_with('\n') && !out.ends_with('\n') {
++        out.push('\n');
++    }
++    out
++}
++
+ fn fold_print_cell_clone(text: String) -> String {
+     // Peel one bare-twin cell-read clone on a print line:
+     // `M.borrow().clone()` → `&*M.borrow()`. `{}` borrows its
+     // argument, and every postfix named below borrows its receiver
+     // too, so the rewrite is byte-exact: the `Ref` temporary lives
+@@ -4406,10 +4538,11 @@ fn p3_shipped_text(t0: &str) -> String {
+     x = prune_unused_helpers(x);
+     x = prune_unused_imports(x);
+     x = p3_shipped_tail(x);
+     x = fold_num_of_paygate(x);
+     x = fold_print_cell_clone(x);
++    x = fold_if_false(x);
+     x = prune_unused_helpers(x);
+     x = strip_str_lit_refs(&x);
+     if crate::shir::golf_enabled() {
+         x = golf_rust(&x);
+     }
+@@ -16362,10 +16495,11 @@ pub fn shir_to_rust(prog: &IrProgram) -> String {
+     // W4 printClone text fold on the final text (see the pass): a
+     // folded cell's print still spells the clone the macro never
+     // needed. Runs after every pruning pass, so what is scanned is
+     // what ships; whole-line and shrink-guarded per line.
+     let text = fold_print_cell_clone(text);
++    let text = fold_if_false(text);
+     // `-Oz` golf: strip comments/whitespace and shorten every
+     // renderer-owned identifier. Runs LAST (after all pruning passes,
+     // so only live names enter the short pool).
+     let text = if crate::shir::golf_enabled() {
+         golf_rust(&text)
+@@ -21829,22 +21963,28 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
+         // `value` (bool context) returns the bool; the caller's generic
+         // wrapper re-stores the register from it, so the bool form carries
+         // no store of its own. Statement context stores the register itself.
+         // The `PWD` sync runs only when the program reads `$PWD` (see
+         // `pwd_read`); when nothing reads it the update is dead work.
+-        let pwd = if self.pwd_read {
+-            " if __sh_res.is_ok() { std::env::set_var(\"PWD\", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()); }"
+-        } else {
+-            ""
+-        };
+-        if value {
++        if self.pwd_read {
++            let pwd = " let __sh_ok = __sh_res.is_ok(); if __sh_ok { std::env::set_var(\"PWD\", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()); }";
++            if value {
++                format!(
++                    "{{ let __sh_res = std::env::set_current_dir({dir});{pwd} __sh_ok }}"
++                )
++            } else {
++                format!(
++                    "{{ let __sh_res = std::env::set_current_dir({dir});{pwd} __SH_RC.store(if __sh_ok {{ 0 }} else {{ 1 }}, Ordering::Relaxed); }}"
++                )
++            }
++        } else if value {
+             format!(
+-                "{{ let __sh_res = std::env::set_current_dir({dir});{pwd} __sh_res.is_ok() }}"
++                "{{ let __sh_res = std::env::set_current_dir({dir}); __sh_res.is_ok() }}"
+             )
+         } else {
+             format!(
+-                "{{ let __sh_res = std::env::set_current_dir({dir});{pwd} __SH_RC.store(if __sh_res.is_ok() {{ 0 }} else {{ 1 }}, Ordering::Relaxed); }}"
++                "{{ let __sh_res = std::env::set_current_dir({dir}); __SH_RC.store(if __sh_res.is_ok() {{ 0 }} else {{ 1 }}, Ordering::Relaxed); }}"
+             )
+         }
+     }
+ 
+     /// `export X=1` / `declare -a arr=(...)` / `local x=$1` — word assigns.

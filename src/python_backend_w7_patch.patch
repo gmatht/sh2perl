@@ -1,0 +1,12 @@
+*** Begin Patch
+*** Update File: sh2perl/src/python_backend.rs
+*** Add helper group to SUBPROC_HELPERS after __sh_bash_in
+@@
+         ("__sh_bash_in", &[]),
++        ("__sh_fs_pred", &[]),
++        ("__sh_fs_pred_std", &["__sh_fs_pred"]),
++        ("__sh_fs_pred_guess_os", &["__sh_fs_pred"]),
++        ("__sh_fs_pred_guess_stat", &["__sh_fs_pred"]),
++        ("__sh_fs_pred_guess_samefile", &["__sh_fs_pred"]),
++        ("__sh_fs_pred_guess_uid_gid", &["__sh_fs_pred"]),
+*** End Patch
