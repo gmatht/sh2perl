@@ -14,7 +14,9 @@ the shapes and order the proof relies on are still present:
   * the empty-argument guard (`if !args.is_empty()`),
   * the literal-word guard (`if !is_literal`),
   * the literal extraction (`if let IrExpr::Str(t, _) = &text`),
-  * the trim (`let inner = t.trim();`),
+  * the trim over the six POSIX isspace bytes
+    (`let inner = t.trim_matches(|c: char| c == ' ' || c == '\\t' ||
+    c == '\\n' || c == '\\r' || c == '\\u{0b}' || c == '\\u{0c}');`),
   * the forbidden-run check (`contains('\\n')`, `contains('\\t')`,
     `contains("  ")`),
   * the non-literal refusal (`else { return None; }`),
@@ -40,7 +42,7 @@ ANCHORS = [
     ("empty args refusal", "return None;"),
     ("is_literal guard", "if !is_literal {"),
     ("literal extraction", "if let IrExpr::Str(t, _) = &text {"),
-    ("trim", "let inner = t.trim();"),
+    ("trim six-byte class", "let inner = t.trim_matches(|c: char| c == ' ' || c == '\\t' || c == '\\n' || c == '\\r' || c == '\\u{0b}' || c == '\\u{0c}');"),
     ("newline check", "if inner.contains('\\n') || inner.contains('\\t') || inner.contains(\"  \") {"),
     ("non-literal refusal", "} else { return None; }"),
     ("trim node", "Some(IrExpr::Ext(Box::new(StringTrim {"),
@@ -53,7 +55,7 @@ ORDER = [
     "empty args guard",
     "is_literal guard",
     "literal extraction",
-    "trim",
+    "trim six-byte class",
     "newline check",
     "non-literal refusal",
     "trim node",

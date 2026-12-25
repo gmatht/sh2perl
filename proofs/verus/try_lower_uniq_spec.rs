@@ -8,9 +8,11 @@
 //   - every argument it reads must be a literal string (`IrExpr::Str`);
 //     any other expression refuses at once.
 //   - `-c` sets count.
-//   - `-s N`: the next argument must exist and be a literal string;
-//     `N.parse::<i64>()` must succeed, and the parsed value must not be
-//     negative (`skip = N.parse::<i64>().ok()?; if skip < 0 { return None }`).
+//   - `-s N`: the next argument must exist and be a literal string; an
+//     operand that starts with `-` refuses (GNU getopt rejects it:
+//     `if n.starts_with('-') { return None }`); `N.parse::<i64>()` must
+//     succeed, and the parsed value must not be negative
+//     (`skip = N.parse::<i64>().ok()?; if skip < 0 { return None }`).
 //     The parsed value replaces `skip`. `i` advances over the operand.
 //   - a combined form starting with `-` and longer than 2 characters
 //     (`-cs3`, `-d`, ...) refuses; `-d` and `-u` are filters, not flags.
@@ -19,9 +21,9 @@
 // `parse::<i64>` is unfolded over `Seq<char>` (`parse_signed_i64`): an
 // optional leading `+` or `-`, then one or more ASCII digits, with the
 // exact i64 magnitude bounds (9223372036854775807 positive,
-// 9223372036854775808 negative). Two source quirks follow from Rust's
-// parser and are pinned: `+3` parses as 3 (accepted), and `-0` parses as
-// 0, which is not `< 0` (accepted with skip 0).
+// 9223372036854775808 negative). Rust's parser accepts a leading `+`,
+// which is pinned as accepted (`+3` parses as 3). An operand starting
+// with `-` is refused before parsing, so `-0` and negative values refuse.
 //
 // NOT MODELLED: the IR extraction itself beyond "literal string or None"
 // (the `IrExpr::Str` match is stated as the `Option<Seq<char>>` input)
@@ -111,16 +113,20 @@ pub open spec fn uniq_scan(
                     } else {
                         match args[i + 1] {
                             None => None,
-                            Some(n) => match parse_signed_i64(n) {
-                                None => None,
-                                Some(p) => {
-                                    let neg: bool = p.0;
-                                    let mag: nat = p.1;
-                                    // `if skip < 0 { return None }`
-                                    if neg && mag != 0 {
-                                        None
-                                    } else {
-                                        uniq_scan(args, i + 2, count, mag)
+                            Some(n) => if n.len() > 0 && n[0] == '-' {
+                                None // `if n.starts_with('-') { return None }`
+                            } else {
+                                match parse_signed_i64(n) {
+                                    None => None,
+                                    Some(p) => {
+                                        let neg: bool = p.0;
+                                        let mag: nat = p.1;
+                                        // `if skip < 0 { return None }`
+                                        if neg && mag != 0 {
+                                            None
+                                        } else {
+                                            uniq_scan(args, i + 2, count, mag)
+                                        }
                                     }
                                 }
                             },
@@ -188,16 +194,20 @@ pub proof fn scan_laws(
                                 assert(uniq_scan(args, i, count, skip) == None);
                             }
                             Some(n) => {
-                                match parse_signed_i64(n) {
-                                    None => {
-                                        assert(uniq_scan(args, i, count, skip) == None);
-                                    }
-                                    Some(p) => {
-                                        if p.0 && p.1 != 0 {
+                                if n.len() > 0 && n[0] == '-' {
+                                    assert(uniq_scan(args, i, count, skip) == None);
+                                } else {
+                                    match parse_signed_i64(n) {
+                                        None => {
                                             assert(uniq_scan(args, i, count, skip) == None);
-                                        } else {
-                                            assert(literal_prefix(args, i + 2));
-                                            scan_laws(args, i + 2, count, p.1);
+                                        }
+                                        Some(p) => {
+                                            if p.0 && p.1 != 0 {
+                                                assert(uniq_scan(args, i, count, skip) == None);
+                                            } else {
+                                                assert(literal_prefix(args, i + 2));
+                                                scan_laws(args, i + 2, count, p.1);
+                                            }
                                         }
                                     }
                                 }
@@ -246,9 +256,6 @@ pub proof fn accepted_pins() {
     // Rust's i64 parser accepts a leading `+`.
     assert(try_lower_uniq_spec(seq![Some(seq!['-', 's']), Some(seq!['+', '3'])])
         == Some((false, 3))) by (compute);
-    // Quirk of the source: `-0` parses as 0, which is not `< 0`.
-    assert(try_lower_uniq_spec(seq![Some(seq!['-', 's']), Some(seq!['-', '0'])])
-        == Some((false, 0))) by (compute);
     // The i64 upper bound itself is accepted.
     assert(try_lower_uniq_spec(seq![Some(seq!['-', 's']), Some(seq![
         '9', '2', '2', '3', '3', '7', '2', '0', '3', '6', '8', '5', '4', '7', '7', '5', '8', '0', '7'])])
@@ -305,6 +312,10 @@ pub proof fn refusal_pins() {
     // lone sign, whitespace, and a value above i64::MAX.
     assert(try_lower_uniq_spec(seq![
         Some(seq!['-', 's']), Some(seq!['-', '3'])])
+        .is_none()) by (compute);
+    // A leading-dash operand refuses even when it parses as zero.
+    assert(try_lower_uniq_spec(seq![
+        Some(seq!['-', 's']), Some(seq!['-', '0'])])
         .is_none()) by (compute);
     assert(try_lower_uniq_spec(seq![
         Some(seq!['-', 's']), Some(seq!['a', 'b', 'c'])])

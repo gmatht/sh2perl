@@ -624,8 +624,9 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                                     }
                                     _ if s.starts_with("-k") && s.len() > 2 => {
                                         if s[2..].contains(|c: char| !c.is_ascii_digit()) { bad = true; break; }
-                                        field = s[2..].parse::<u32>().ok();
-                                        if field == Some(0) { bad = true; break; }
+                                        let Some(n) = s[2..].parse::<u32>().ok() else { bad = true; break };
+                                        if n == 0 { bad = true; break; }
+                                        field = Some(n);
                                     }
                                     _ if s.starts_with('-') && s.len() > 1 => {
                                         for c in s[1..].chars() {
@@ -2197,10 +2198,11 @@ fn try_lower_sort(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
                 if s[2..].contains(|c: char| !c.is_ascii_digit()) {
                     return None;
                 }
-                field = s[2..].parse::<u32>().ok();
-                if field == Some(0) {
+                let Some(n) = s[2..].parse::<u32>().ok() else { return None };
+                if n == 0 {
                     return None; // sort fields are 1-based
                 }
+                field = Some(n);
             }
             // Combined single-dash flags (`-nr`) — every char must be known.
             _ if s.starts_with('-') && s.len() > 1 => {
@@ -2252,6 +2254,9 @@ fn try_lower_uniq(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
             "-c" => count = true,
             "-s" => {
                 let IrExpr::Str(n, _) = args.get(i + 1)? else { return None };
+                if n.starts_with('-') {
+                    return None; // GNU getopt rejects a leading-dash operand
+                }
                 skip = n.parse::<i64>().ok()?;
                 if skip < 0 {
                     return None;
@@ -2287,7 +2292,10 @@ fn try_lower_xargs(text: IrExpr, args: &[IrExpr], is_literal: bool) -> Option<Ir
         return None;
     }
     if let IrExpr::Str(t, _) = &text {
-        let inner = t.trim();
+        // The six POSIX isspace bytes: the same class the StringTrim
+        // renderers use (Rust's `trim()` is Unicode-aware and would eat
+        // NBSP, which `xargs` keeps).
+        let inner = t.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{0b}' || c == '\u{0c}');
         if inner.contains('\n') || inner.contains('\t') || inner.contains("  ") {
             return None;
         }

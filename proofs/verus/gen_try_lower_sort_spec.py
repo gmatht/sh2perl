@@ -6,8 +6,8 @@ The proof `try_lower_sort_spec.rs` specifies the REAL
 shapes it accepts (`-n`, `-r`, `-u`, `-f`, combined short flags,
 `-t X` with a one-character separator, `-kN` with a positive u32 field
 and a separator) and which it refuses (non-literal arguments, file
-operands, unknown flags, a missing or multi-char `-t` operand, a zero or
-non-digit `-k` field, and a field key without a separator).
+operands, unknown flags, a missing or multi-char `-t` operand, a zero,
+non-digit or overflow `-k` field, and a field key without a separator).
 
 This script re-extracts `try_lower_sort` from the SOURCE and checks that
 the shapes and order the proof relies on are still present:
@@ -18,7 +18,8 @@ the shapes and order the proof relies on are still present:
   * the `-t` branch (`i + 1 < strs.len()`, `chars().count() != 1`,
     `sep = Some(...)`, `i += 1`),
   * the `-k` branch (`starts_with("-k") && len() > 2`, the non-digit
-    refusal, `parse::<u32>().ok()`, the `Some(0)` refusal),
+    refusal, the `parse::<u32>().ok()` with its overflow refusal, the
+    zero refusal, and the field store),
   * the combined-flag branch (`starts_with('-') && len() > 1`, each of
     `n r u f`, anything else refuses),
   * the file-operand refusal, and
@@ -53,8 +54,9 @@ ANCHORS = [
     ("-t operand advance", "i += 1;"),
     ("-k branch", '_ if s.starts_with("-k") && s.len() > 2 => {'),
     ("-k non-digit refusal", "if s[2..].contains(|c: char| !c.is_ascii_digit()) {"),
-    ("-k u32 parse", "field = s[2..].parse::<u32>().ok();"),
-    ("-k zero refusal", "if field == Some(0) {"),
+    ("-k u32 parse and overflow refusal", "let Some(n) = s[2..].parse::<u32>().ok() else { return None };"),
+    ("-k zero refusal", "if n == 0 {"),
+    ("-k field store", "field = Some(n);"),
     ("combined flag branch", "_ if s.starts_with('-') && s.len() > 1 => {"),
     ("combined flag n", "'n' => numeric = true,"),
     ("combined flag r", "'r' => reverse = true,"),
@@ -86,8 +88,9 @@ ORDER = [
     "-t operand advance",
     "-k branch",
     "-k non-digit refusal",
-    "-k u32 parse",
+    "-k u32 parse and overflow refusal",
     "-k zero refusal",
+    "-k field store",
     "combined flag branch",
     "combined flag n",
     "combined flag r",

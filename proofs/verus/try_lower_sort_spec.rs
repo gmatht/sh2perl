@@ -11,9 +11,9 @@
 //   - `-t X`: the next argument must exist and be exactly one character
 //     (`chars().count() == 1`); anything else refuses; `sep = X`.
 //   - `-kREST` (length > 2): REST must be all ASCII digits and parse as
-//     `u32`; zero refuses; a value that overflows `u32` sets `field` to
-//     `None` (the source assigns `parse().ok()`, which overwrites any
-//     earlier field); any non-digit REFUSES.
+//     `u32`; zero refuses; a value that overflows `u32` also refuses
+//     (`let Some(n) = s[2..].parse::<u32>().ok() else { return None }`);
+//     any non-digit REFUSES.
 //   - a combined short flag (`-nr`, `-fu`, ...): every char after `-`
 //     must be one of `n r u f`; anything else refuses.
 //   - any other argument (a file operand, `-`, `-x`, `--long`, `-k` with
@@ -170,9 +170,8 @@ pub open spec fn sort_scan(
                                 sort_scan(args, i + 1, numeric, reverse, unique,
                                     ignore_case, sep, Some(n))
                             },
-                            // `parse().ok()` on overflow is None: field is cleared.
-                            None => sort_scan(args, i + 1, numeric, reverse, unique,
-                                ignore_case, sep, None),
+                            // `parse().ok()` on overflow is None: refused.
+                            None => None,
                         }
                     }
                 } else if s.len() > 1 && s[0] == '-' {
@@ -277,8 +276,8 @@ pub proof fn scan_laws(
                                     sep, Some(n));
                             },
                             None => {
-                                scan_laws(args, i + 1, numeric, reverse, unique, ignore_case,
-                                    sep, None);
+                                assert(sort_scan(args, i, numeric, reverse, unique, ignore_case,
+                                    sep, field) == None);
                             }
                         }
                     } else {
@@ -359,17 +358,11 @@ pub proof fn accepted_pins() {
         Some(seq!['-', 't']), Some(seq![','])])
         == Some((false, false, false, false, Some(','), Some(3)))) by (compute);
 
-    // Quirk of the source: `parse::<u32>().ok()` on overflow is None and
-    // overwrites the field, so an overflowing `-k` becomes the whole-line
-    // key (accepted, not refused), and also clears an earlier field.
+    // The u32 upper bound itself is accepted.
     assert(try_lower_sort_spec(seq![
-        Some(seq!['-', 'k', '4', '2', '9', '4', '9', '6', '7', '2', '9', '6']),
+        Some(seq!['-', 'k', '4', '2', '9', '4', '9', '6', '7', '2', '9', '5']),
         Some(seq!['-', 't']), Some(seq![','])])
-        == Some((false, false, false, false, Some(','), None))) by (compute);
-    assert(try_lower_sort_spec(seq![
-        Some(seq!['-', 'k', '1']),
-        Some(seq!['-', 'k', '4', '2', '9', '4', '9', '6', '7', '2', '9', '6'])])
-        == Some((false, false, false, false, None, None))) by (compute);
+        == Some((false, false, false, false, Some(','), Some(4294967295)))) by (compute);
 }
 
 // ── pins: refusals keep the original command ──────────────────────────
@@ -417,6 +410,16 @@ pub proof fn refusal_pins() {
         .is_none()) by (compute);
     assert(try_lower_sort_spec(seq![
         Some(seq!['-', 't']), Some(seq![',']), Some(seq!['-', 'k', '-', '1'])])
+        .is_none()) by (compute);
+    // `-k` numeric overflow refuses, with or without a separator and
+    // even after an earlier valid field.
+    assert(try_lower_sort_spec(seq![
+        Some(seq!['-', 'k', '4', '2', '9', '4', '9', '6', '7', '2', '9', '6']),
+        Some(seq!['-', 't']), Some(seq![','])])
+        .is_none()) by (compute);
+    assert(try_lower_sort_spec(seq![
+        Some(seq!['-', 'k', '1']),
+        Some(seq!['-', 'k', '4', '2', '9', '4', '9', '6', '7', '2', '9', '6'])])
         .is_none()) by (compute);
 
     // Unknown flags: lone dash, unknown short, unknown combined, long

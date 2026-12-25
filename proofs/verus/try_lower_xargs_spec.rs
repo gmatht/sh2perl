@@ -10,17 +10,21 @@
 //   - `is_literal` must be true; a dynamic word refuses.
 //   - `text` must be a literal string (`IrExpr::Str`); any other expression
 //     refuses.
-//   - the trimmed text (`t.trim()`) must not contain a newline, a tab, or
-//     two consecutive spaces; otherwise it refuses (xargs would split those
-//     words, so a plain trim would be wrong).
+//   - the trimmed text must not contain a newline, a tab, or two
+//     consecutive spaces; otherwise it refuses (xargs would split those
+//     words, so a plain trim would be wrong). The trim uses the six
+//     POSIX isspace bytes — the same class the StringTrim renderers use
+//     (`trim_matches(|c| c == ' ' || c == '\t' || c == '\n' ||
+//     c == '\r' || c == '\u{0b}' || c == '\u{0c}')`), not Rust's
+//     Unicode `trim()`, which would also eat NBSP that `xargs` keeps.
 //   - the `StringTrim` op must be offered (`offered("StringTrim")`).
 //
 // Accepted, the result is `StringTrim { leading: true, trailing: true }`;
 // the model returns `Some(true)` for that one node shape.
 //
-// `str::trim()` (Rust's `char::is_whitespace()`) is unfolded over `Seq<char>`
-// (`is_ws` lists the Unicode White_Space code points, `trim_start_from` /
-// `trim_end_from` find the inner bounds), and the forbidden-substring check
+// The six-byte whitespace class is unfolded over `Seq<char>` (`is_ws`
+// lists the six bytes, `trim_start_from` / `trim_end_from` find the inner
+// bounds), and the forbidden-substring check
 // is a recursive decision over the trimmed range (`has_forbidden_range`), so
 // the model constructs no subrange in a computed branch and makes no
 // unstated library assumption. The pins use `reveal_with_fuel` instead of
@@ -39,19 +43,9 @@ verus! {
 
 // ── shared ASCII / integer primitives ────────────────────────────────
 
-/// Rust's `char::is_whitespace()` — the Unicode White_Space property.
+/// The six POSIX isspace bytes — the class the StringTrim renderers use.
 pub open spec fn is_ws(c: char) -> bool {
-    ('\u{0009}' <= c && c <= '\u{000d}')
-    || c == ' '
-    || c == '\u{0085}'
-    || c == '\u{00a0}'
-    || c == '\u{1680}'
-    || ('\u{2000}' <= c && c <= '\u{200a}')
-    || c == '\u{2028}'
-    || c == '\u{2029}'
-    || c == '\u{202f}'
-    || c == '\u{205f}'
-    || c == '\u{3000}'
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{000b}' || c == '\u{000c}'
 }
 
 /// Start index of the trimmed text: skip leading whitespace.
@@ -231,6 +225,11 @@ pub proof fn accepted_pins() {
     // A single internal space is allowed.
     assert(try_lower_xargs_spec(0, true, Some(seq!['a', ' ', 'b']), true)
         == Some(true));
+
+    // NBSP is not in the six-byte class: it is kept (xargs keeps it too),
+    // and an NBSP-only word is accepted as a plain literal.
+    assert(try_lower_xargs_spec(0, true, Some(seq!['\u{a0}', 'x', '\u{a0}']), true)
+        == Some(true));
 }
 
 // ── pins: refusals keep the original command ──────────────────────────
@@ -272,6 +271,17 @@ pub proof fn refusal_pins() {
     // A tab next to a newline inside the text refuses.
     assert(try_lower_xargs_spec(0, true, Some(seq!['a', '\t', '\n', 'b']), true)
         .is_none());
+
+    // NBSP is not trimmed, so a newline between NBSPs is internal: refused.
+    assert(try_lower_xargs_spec(0, true, Some(seq!['\u{a0}', '\n', '\u{a0}']), true)
+        .is_none());
+    assert(try_lower_xargs_spec(0, true, Some(seq!['\u{a0}', ' ', ' ', '\u{a0}']), true)
+        .is_none());
+
+    // Vertical tab and form feed are in the six-byte class: an edge one is
+    // trimmed, an internal one is not caught by the newline/tab/space check.
+    assert(try_lower_xargs_spec(0, true, Some(seq!['\u{0b}', 'a', '\u{0c}']), true)
+        == Some(true));
 }
 
 fn main() {}

@@ -12354,10 +12354,8 @@ Accepted shapes:
   any accepted flags;
 - `-kN` where `N` is ASCII digits that parse as a positive `u32`, together
   with a one-character separator (leading zeros parse as the same value; a
-  later `-k` overwrites the earlier field);
-- an overflowing `-k` value: `parse::<u32>().ok()` yields `None` and
-  overwrites the field, so the source accepts it with a whole-line key.
-  This quirk is pinned as accepted behaviour, not refused.
+  later `-k` overwrites the earlier field; the `u32` upper bound itself is
+  accepted).
 
 Each refusal keeps the original command (the source returns `None`):
 
@@ -12365,8 +12363,9 @@ Each refusal keeps the original command (the source returns `None`):
 - a file operand or an empty argument;
 - a `-t` with no operand, an empty separator, or a separator longer than
   one character;
-- `-k` with no digits, `-k0` (sort fields are 1-based), a non-digit after
-  `-k`, or a field key with no separator;
+- `-k` with no digits, `-k0` (sort fields are 1-based), a numeric overflow
+  of the `-k` field (the parse must succeed; it used to clear the field),
+  a non-digit after `-k`, or a field key with no separator;
 - a lone `-`, an unknown short or combined flag (`-x`, `-nx`, `-nt`), a
   long option (`--long`), or `-k`/`-t` inside a combined cluster.
 
@@ -12406,12 +12405,11 @@ Accepted shapes:
 
 - no arguments (pass every line through);
 - `-c` (prefix the run length);
-- `-s N` where `N` is a literal string that parses as a non-negative
-  `i64` (skip N characters; leading zeros parse as the same value; a later
-  `-s` overwrites the earlier skip);
+- `-s N` where `N` is a literal string that does not start with `-` and
+  parses as a non-negative `i64` (skip N characters; leading zeros parse
+  as the same value; a later `-s` overwrites the earlier skip);
 - `-c` and `-s N` together, in either order;
-- Rust parser quirks: `+3` parses as 3, and `-0` parses as 0 (which is not
-  `< 0`), so both are accepted;
+- a leading `+`, which Rust's parser accepts (`+3` parses as 3);
 - the `i64` upper bound `9223372036854775807` itself.
 
 Each refusal keeps the original command (the source returns `None`):
@@ -12421,9 +12419,9 @@ Each refusal keeps the original command (the source returns `None`):
 - the filter flags `-d` and `-u`;
 - a combined form such as `-cs3` or `-s5`;
 - a `-s` with no operand;
-- `-s N` with a negative value, a non-number, an empty string, a lone
-  sign, whitespace, a value above `i64::MAX`, or the negative `i64`
-  minimum.
+- `-s N` with a leading-dash operand (`-0`, `-3`, ...: GNU getopt rejects
+  it), a non-number, an empty string, a lone sign, whitespace, a value
+  above `i64::MAX`, or the negative `i64` minimum.
 
 The general law `accepted_args_are_literal` is proved by induction over
 the scan (`scan_laws`): an accepted uniq has literal arguments only.
@@ -12466,8 +12464,11 @@ Accepted shapes:
 - a trimmed text with no newline, no tab, and no two consecutive spaces;
 - a single internal space is allowed;
 - only whitespace, or an empty string, trims to an empty clean text;
-- quirk of the source: check runs on `t.trim()`, so a leading or trailing
-  newline, tab, or double-space run is trimmed away and accepted.
+- the trim runs before the check, so a leading or trailing newline,
+  tab, or double-space run is trimmed away and accepted;
+- the trim class is the six POSIX isspace bytes (`space`, `\t`, `\n`,
+  `\r`, `\u{0b}`, `\u{0c}`), the same class the `StringTrim` renderers use:
+  NBSP is kept (so `NBSP NL NBSP` is refused as an internal newline).
 
 Each refusal keeps the original command (the source returns `None`):
 
@@ -12480,9 +12481,9 @@ Each refusal keeps the original command (the source returns `None`):
 The general laws `accepted_means_ok`, `accepted_shape`, `clean_accepts`,
 and `dirty_refuses` state the decision: anything accepted has no
 arguments, a literal word, an offered `StringTrim`, and clean trimmed
-text, and is exactly `Some(true)`. `str::trim()` (Rust's
-`char::is_whitespace()` Unicode White_Space set) is unfolded over
-`Seq<char>` (`is_ws`, `trim_start_from`, `trim_end_from`), and the
+text, and is exactly `Some(true)`. The six-byte whitespace class
+(`is_ws`) is unfolded over `Seq<char>` (`trim_start_from`,
+`trim_end_from`), and the
 forbidden-substring check is a recursive range decision
 (`has_forbidden_range`), so the model constructs no subrange in a
 computed branch. The pins use `reveal_with_fuel` rather than

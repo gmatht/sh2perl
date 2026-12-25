@@ -6,8 +6,8 @@ The proof `try_lower_uniq_spec.rs` specifies the REAL
 shapes it accepts (`-c`, `-s N` with a non-negative `i64`, both together,
 a later `-s` overwriting an earlier skip) and which it refuses
 (non-literal arguments, file operands, combined forms like `-cs3`, filter
-flags `-d`/`-u`, unknown flags, a missing `-s` operand, and a negative or
-non-numeric `-s` value).
+flags `-d`/`-u`, unknown flags, a missing `-s` operand, a leading-dash
+operand such as `-0`, and a negative or non-numeric `-s` value).
 
 This script re-extracts `try_lower_uniq` from the SOURCE and checks that
 the shapes and order the proof relies on are still present:
@@ -16,7 +16,8 @@ the shapes and order the proof relies on are still present:
     refuses),
   * the scan loop (`while i < args.len()`),
   * the `-c` branch (`count = true`),
-  * the `-s` branch (`args.get(i + 1)?` literal operand, the negative
+  * the `-s` branch (`args.get(i + 1)?` literal operand, the
+    leading-dash refusal `if n.starts_with('-')`, the parse, the negative
     refusal `if skip < 0`, and the operand advance `i += 1`),
   * the combined-form refusal (`starts_with('-') && len() > 2`),
   * the file-operand refusal, and
@@ -42,6 +43,7 @@ ANCHORS = [
     ("flag -c", '"-c" => count = true,'),
     ("-s branch", '"-s" => {'),
     ("-s operand", "let IrExpr::Str(n, _) = args.get(i + 1)? else { return None };"),
+    ("-s leading-dash refusal", "if n.starts_with('-') {"),
     ("-s parse", "skip = n.parse::<i64>().ok()?;"),
     ("-s negative refusal", "if skip < 0 {"),
     ("-s operand advance", "i += 1;"),
@@ -56,6 +58,7 @@ ORDER = [
     "flag -c",
     "-s branch",
     "-s operand",
+    "-s leading-dash refusal",
     "-s parse",
     "-s negative refusal",
     "-s operand advance",
