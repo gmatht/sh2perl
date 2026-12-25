@@ -6750,7 +6750,7 @@ mod tests {
         // The lastExit-tail hoist then LIFTS that write after the if —
         // semantically identical (the reader still sees 0), structurally
         // a post-if `sh2.lastExit = 0` instead of an else branch.
-        let json = to_json("if false; then echo yes; fi");
+        let json = to_json("if [ \"$x\" = 1 ]; then echo yes; fi");
         assert!(json.contains("\"type\":\"IfStatement\""));
         assert!(
             json.contains("\"alternate\":null") && json.contains("\"name\":\"lastExit\""),
@@ -6759,14 +6759,14 @@ mod tests {
         assert!(!json.contains("unsupported"));
         // a READER keeps the write: `; echo $?` observes the false-path 0
         // — the hoisted post-if write still precedes the reader
-        let json2 = to_json("if false; then echo yes; fi; echo $?");
+        let json2 = to_json("if [ \"$x\" = 1 ]; then echo yes; fi; echo $?");
         assert!(
             json2.contains("\"name\":\"lastExit\""),
             "read status → write kept (lifted after the if)"
         );
         assert!(!json2.contains("unsupported"));
         // a later WRITER shadows the if's status → the write is dead again
-        let json3 = to_json("if false; then echo yes; fi; false; echo $?");
+        let json3 = to_json("if [ \"$x\" = 1 ]; then echo yes; fi; false; echo $?");
         assert!(
             json3.contains("\"alternate\":null"),
             "shadowed by `false` → no else"
@@ -6898,8 +6898,9 @@ mod tests {
             !json.contains("\"name\":\"captureWords\""),
             "no captureWords machinery"
         );
-        assert!(json.contains("\"name\":\"readFile\""));
-        assert!(json.contains("\"name\":\"then\""), "the count maps inside the promise");
+        assert!(json.contains("\"name\":\"readText\""));
+        assert!(json.contains("\"name\":\"_readOk\""), "read success is guarded");
+        assert!(json.contains("\"name\":\"length\""), "byte count is native");
         assert!(!json.contains("\"value\":\"wc\""), "no wc dispatch");
         assert!(!json.contains("unsupported"));
     }
@@ -7002,11 +7003,15 @@ mod tests {
 
     #[test]
     fn echo_pipe_cut_statement_uses_cuttext() {
-        // statement-form `echo X | cut OP` → the sync cutText helper
-        // (the grepText precedent) — no async pipeline machinery
+        // statement-form `echo X | cut OP` folds to native JS operations —
+        // no async pipeline or runtime dispatch machinery
         let json = to_json("echo a:b | cut -d: -f1");
-        assert!(json.contains("\"name\":\"cutText\""));
-        assert!(!json.contains("\"name\":\"pipeline\""));
+        assert!(json.contains("\"name\":\"write\""));
+        assert!(json.contains("\"name\":\"split\""));
+        assert!(json.contains("\"value\":\":\""));
+        assert!(!json.contains("\"name\":\"pipeline"));
+        assert!(!json.contains("\"name\":\"builtin\""));
+        assert!(!json.contains("AwaitExpression"));
         assert!(!json.contains("unsupported"));
     }
 
@@ -7034,7 +7039,8 @@ mod tests {
         // (builtins.egrep = grep with -E prepended).
         let json = to_json("x=$(egrep '^pattern' /dev/null)");
         assert!(json.contains("\"value\":\"egrep\""));
-        assert!(json.contains("\"name\":\"builtin\""));
+        assert!(json.contains("\"name\":\"builtinValue\""));
+        assert!(!json.contains("\"name\":\"builtin\""));
         assert!(!json.contains("\"name\":\"exec\""), "no egrep spawn");
         assert!(!json.contains("unsupported"));
     }
@@ -7163,8 +7169,12 @@ mod tests {
         assert!(!json.contains("unsupported"));
         // printf producer folds too (`printf 'abcdef' | head -c 3`)
         let json2 = to_json("printf 'abcdef' | head -c 3");
-        assert!(json2.contains("\"value\":\"abc\""));
+        assert!(json2.contains("\"value\":\"abcdef\""));
+        assert!(json2.contains("\"name\":\"slice\""));
+        assert!(json2.contains("\"value\":3"));
+        assert!(json2.contains("\"name\":\"write\""));
         assert!(!json2.contains("\"name\":\"builtin\""));
+        assert!(!json2.contains("\"name\":\"pipeline"));
         // a dynamic producer keeps the pipeline
         let json3 = to_json("echo \"$x\" | head -1");
         assert!(json3.contains("\"name\":\"pipelineSync\""));
@@ -7187,7 +7197,9 @@ mod tests {
         assert!(!json.contains("unsupported"));
         // a metachar pattern keeps the runtime pipeline (regex matching)
         let json2 = to_json("x=$(echo a | grep -v \"a.*\" | wc -l)");
-        assert!(json2.contains("\"name\":\"pipelineSync\""));
+        assert!(json2.contains("\"name\":\"pipelineCaptureSync\""));
+        assert!(json2.contains("\"name\":\"builtin\""));
+        assert!(!json2.contains("\"name\":\"filter\""));
         assert!(!json2.contains("unsupported"));
     }
 
@@ -7210,15 +7222,14 @@ mod tests {
         assert!(json2.contains("\"name\":\"cwd\""));
         assert!(!json2.contains("\"name\":\"test\""));
         assert!(!json2.contains("unsupported"));
-        // a cmdsub with a dynamic command is PRE-EVALUATED into a temp
-        // (core request c-20261009-215050): the capture lowers natively
-        // (`fs.readFile`) and the compare is native — no runtime test
+        // a cmdsub with a dynamic command lowers the capture natively
+        // (`fs.readText`) and the compare is native — no runtime test
         // text (which would spawn a child bash per evaluation), no
         // unsupported.
         let json3 = to_json("[[ \"$(cat f)\" = x ]]");
         assert!(!json3.contains("\"name\":\"test\""));
-        assert!(json3.contains("\"name\":\"readFile\""));
-        assert!(json3.contains("\"name\":\"setVar\""));
+        assert!(json3.contains("\"name\":\"readText\""));
+        assert!(json3.contains("\"value\":\"f\""));
         assert!(!json3.contains("unsupported"));
     }
 
@@ -7328,9 +7339,11 @@ mod tests {
     #[test]
     fn cut_dynamic_args_not_lifted() {
         // a dynamic cut arg (a variable position list) keeps the runtime
-        // pipeline + builtin — the sync twin (both stages are sync)
+        // capture pipeline + builtin — the sync capture twin
         let json = to_json("x=$(echo a:b:c | cut -d: -f$n)");
-        assert!(json.contains("\"name\":\"pipelineSync\""));
+        assert!(json.contains("\"name\":\"pipelineCaptureSync\""));
+        assert!(json.contains("\"name\":\"builtin\""));
+        assert!(json.contains("\"value\":\"cut\""));
         assert!(!json.contains("\"name\":\"slice\""));
         assert!(!json.contains("\"name\":\"filter\""));
         assert!(!json.contains("unsupported"));
@@ -7406,9 +7419,12 @@ mod tests {
             "$ref let cond: no builtin dispatch"
         );
         assert!(!json3.contains("unsupported"));
-        // `$1` positionals are NOT strip-able — the runtime stays.
+        // `$1` positionals lower natively through the positional array read.
         let json4 = to_json("n=$(( $1 + 0 ))");
-        assert!(json4.contains("\"name\":\"arith\""));
+        assert!(json4.contains("\"name\":\"Number\""));
+        assert!(json4.contains("positional"));
+        assert!(!json4.contains("\"name\":\"arith\""));
+        assert!(!json4.contains("\"name\":\"builtin\""));
         assert!(!json4.contains("unsupported"));
     }
 
@@ -7430,7 +7446,7 @@ mod tests {
         let json2 = to_json("x=$(yes Hi | head -n 3)");
         assert!(json2.contains("\"name\":\"repeat\""));
         let json3 = to_json("x=$(yes Hi | head -n $n)");
-        assert!(json3.contains("\"name\":\"pipeline\""));
+        assert!(json3.contains("\"name\":\"pipelineCapture\""));
         assert!(!json3.contains("\"name\":\"repeat\""));
     }
 
@@ -7477,9 +7493,9 @@ mod tests {
         // collapsing it to a plain string silently merged the elements
         // (064_07's `sorted=($(sort <<<"${config[*]}"))` and 000__04h's
         // `files=(`ls *.sh`)`).
-        let json3 = to_json("#!/bin/bash\nfiles=(`sort <<< \"$y\"`)\n");
+        let json3 = to_json("#!/bin/bash\nfiles=(`sort <<< \"$y\"`)\necho \"${files[@]}\"\n");
         assert!(!json3.contains("\"name\":\"builtinValue\""), "{json3}");
-        assert!(json3.contains("captureWords"), "{json3}");
+        assert!(json3.contains("\"name\":\"captureWordsSync\""), "{json3}");
     }
 
     #[test]
@@ -7919,7 +7935,9 @@ mod tests {
         assert!(!json3.contains("\"name\":\"forLoopBatch\""));
         assert!(!json3.contains("\"name\":\"forLoopSync\""));
         assert!(json3.contains("\"type\":\"ForOfStatement\""));
-        assert!(json3.contains("\"name\":\"captureSync\""));
+        assert!(json3.contains("\"name\":\"builtinValue\""));
+        assert!(json3.contains("\"value\":\"ls\""));
+        assert!(!json3.contains("\"name\":\"captureSync\""));
         assert!(!json3.contains("\"name\":\"forLoop\""));
         assert!(!json3.contains("unsupported"));
         // a genuinely async capture (a spawn) keeps the async forLoop
@@ -8114,19 +8132,26 @@ mod tests {
 
     #[test]
     fn pipeline_lowers_to_pipeline_call() {
-        // `ls | grep foo` — every stage is a SYNC builtin (native ls, the
-        // sync grep builtin), so the await-free pipeline dispatches to the
-        // sync twin pipelineSync — identical fd0/fd1 stage swaps minus the
-        // per-stage promise (the *Sync family, see src/shir.rs
-        // SYNC_TWIN_CALLS).
+        // `ls | grep foo` — every stage is sync builtin; the pipeline folds
+        // into native inline JS operations with no runtime pipeline callback
+        // and no await.
         let json = to_json("ls | grep foo");
-        assert!(json.contains("\"name\":\"pipelineSync\""));
         assert!(json.contains("\"type\":\"ArrowFunctionExpression\""));
+        assert!(json.contains("\"name\":\"builtinText\""));
+        assert!(json.contains("\"name\":\"filter\""));
+        assert!(json.contains("\"value\":\"ls\""));
+        assert!(json.contains("\"value\":\"foo\""));
+        assert!(!json.contains("AwaitExpression"));
+        assert!(!json.contains("\"name\":\"pipeline"));
         assert!(!json.contains("unsupported"));
-        // an exec stage (a spawn) keeps the async pipeline
+        // a simple awk stage folds natively too: no async pipeline dispatch.
         let json2 = to_json("ls | awk '{print $1}'");
-        assert!(json2.contains("\"name\":\"pipeline\""));
-        assert!(json2.contains("\"type\":\"AwaitExpression\""));
+        assert!(json2.contains("\"type\":\"ArrowFunctionExpression\""));
+        assert!(json2.contains("\"name\":\"builtinText\""));
+        assert!(json2.contains("\"name\":\"write\""));
+        assert!(!json2.contains("AwaitExpression"));
+        assert!(!json2.contains("\"name\":\"pipeline"));
+        assert!(!json2.contains("unsupported"));
     }
 
     #[test]
@@ -8151,8 +8176,10 @@ mod tests {
         assert!(json4.contains("\"type\":\"AwaitExpression\""));
         assert!(json4.contains("\"name\":\"captureWords\""));
         let json2 = to_json("echo \"$(ls)\"");
-        assert!(json2.contains("\"name\":\"captureSync\""));
+        assert!(json2.contains("\"name\":\"builtinValue\""));
+        assert!(json2.contains("\"value\":\"ls\""));
         assert!(!json2.contains("captureWords"));
+        assert!(!json2.contains("\"type\":\"AwaitExpression\""));
     }
 
     #[test]
@@ -8237,9 +8264,12 @@ mod tests {
     #[test]
     fn redirect_lowers_to_redirect_call() {
         // `echo hi > out.txt` lowers ALL the way to a native file write
-        // (await sh2.fs.writeFile) — no redirect fd-swap, no dispatch.
+        // (sh2.fs.writeText) — no redirect fd-swap, no dispatch.
         let json = to_json("echo hi > out.txt");
-        assert!(json.contains("\"name\":\"writeFile\""));
+        assert!(json.contains("\"name\":\"writeText\""));
+        assert!(json.contains("\"value\":\"out.txt\""));
+        assert!(json.contains("\"value\":\"hi\""));
+        assert!(!json.contains("\"name\":\"writeFile\""));
         assert!(!json.contains("\"name\":\"redirect\""));
         assert!(!json.contains("\"name\":\"builtin\""));
         assert!(!json.contains("unsupported"));
@@ -8252,7 +8282,9 @@ mod tests {
         // so the await-free body + literal target lowers to the sync
         // twin: no per-call promise, no microtask.
         let json2 = to_json("ls > out.txt");
-        assert!(json2.contains("\"name\":\"redirectSync\""));
+        assert!(json2.contains("\"name\":\"builtin\""));
+        assert!(json2.contains("\"value\":\"out.txt\""));
+        assert!(!json2.contains("\"name\":\"redirectSync\""));
         assert!(!json2.contains("\"name\":\"redirect\""));
         // Property keys serialize as {key: Identifier{name}, value: Literal}.
         assert!(json2.contains("\"name\":\"mode\""));
@@ -8288,7 +8320,10 @@ mod tests {
         // collapse requires prop provably call-free parts, so the arg
         // order cannot be observed.
         let json3 = to_json("ls > \"$(cat /etc/hostname)\"");
-        assert!(json3.contains("\"name\":\"redirectSync\""));
+        assert!(json3.contains("\"name\":\"builtin\""));
+        assert!(json3.contains("\"name\":\"readText\""));
+        assert!(json3.contains("/etc/hostname"));
+        assert!(!json3.contains("\"name\":\"redirectSync\""));
         assert!(!json3.contains("\"name\":\"redirect\""));
         assert!(!json3.contains("unsupported"));
     }
@@ -8329,9 +8364,9 @@ mod tests {
         // a multi-statement body keeps the general form
         let multi = to_json("{ true; ls; } > /tmp/o.txt");
         assert!(multi.contains("\"name\":\"redirectSync\""));
-        // a non-builtin body (an external spawn) keeps the general form
+        // a non-builtin body (an external spawn) keeps the async redirect form
         let ext = to_json("awk '{print}' /etc/passwd > /tmp/o.txt");
-        assert!(ext.contains("\"name\":\"redirectSync\"") || ext.contains("\"name\":\"redirect\""));
+        assert!(ext.contains("\"name\":\"execRedirect\""));
     }
 
     #[test]
@@ -8394,12 +8429,13 @@ greet");
         let json2 = to_json("(awk '{print $1}')");
         assert!(json2.contains("\"name\":\"subshell\""));
         assert!(json2.contains("\"type\":\"AwaitExpression\""));
-        // a state-free body CONTAINING self-contained machinery (a
-        // pipeline of emits) folds too — the pipeline's fd swaps are
-        // restored in its own finally, identical under the fold
+        // a pipeline body stays on the sync twin and lowers inline with
+        // no async pipeline dispatch or await
         let json3 = to_json("(echo a | grep a)");
-        assert!(!json3.contains("\"name\":\"subshellSync\""));
-        assert!(!json3.contains("\"name\":\"pipelineSync\""));
+        assert!(json3.contains("\"name\":\"subshellSync\""));
+        assert!(!json3.contains("\"name\":\"subshell\""));
+        assert!(!json3.contains("\"name\":\"pipeline"));
+        assert!(!json3.contains("AwaitExpression"));
         assert!(!json3.contains("unsupported"));
     }
 
@@ -8814,7 +8850,10 @@ greet");
         // write, no builtin dispatch (the lifted-name twin keeps the
         // identifier write).
         let json4 = to_json("f() { local i=0; echo ${arr[$i]}; }; f");
-        assert!(json4.contains("\"name\":\"vars\""));
+        assert!(json4.contains("\"name\":\"functions\""));
+        assert!(json4.contains("\"name\":\"set\""));
+        assert!(json4.contains("\"name\":\"arrayIndex\""));
+        assert!(!json4.contains("\"name\":\"builtin\""));
         assert!(!json4.contains("\"value\":\"local\""));
     }
 
@@ -9023,9 +9062,10 @@ greet");
         assert!(!json.contains("\"name\":\"trimCapture\""));
         // diff is a native sync builtin now (the GNU-faithful gnuDiff —
         // no spawn), so the producer-capture form lowers to the sync
-        // builtin dispatch; an external name (awk) keeps the async exec.
+        // builtin dispatch; an external name (awk) keeps the async redirect exec.
         let jsona = to_json("awk <(echo a) <(echo b)");
-        assert!(jsona.contains("\"name\":\"exec\""));
+        assert!(jsona.contains("\"name\":\"execRedirect\""));
+        assert!(!jsona.contains("\"name\":\"exec\""));
         // mapfile is stdin-only: no appended path argument, still no gate leak
         // (the producer's capture is lowered as a here-string fd-0 redirect
         // feeding the sync mapfile builtin — no async capture machinery).
@@ -9132,7 +9172,9 @@ mod last_exit_hoist_tests {
     /// that write is the test command's status, not a branch tail.)
     #[test]
     fn top_level_if_common_tail_lifted() {
-        let json = to_json("if false; then echo yes; fi");
+        // Use a runtime condition so constant folding does not erase the if;
+        // the tail-lifting pass is what this test pins.
+        let json = to_json("if [ \"$x\" = 1 ]; then echo yes; fi");
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let stmts = v["body"].as_array().unwrap();
         assert_eq!(stmts.len(), 2, "if + hoisted write: {json}");
@@ -9301,7 +9343,7 @@ mod migrated_passes_tests {
         assert_eq!(count(&j4, "arrayIndex"), 0, "no arrayIndex dispatch: {j4}");
         assert!(j4.contains("\"name\":\"arr\""), "native array identifier: {j4}");
         // a nested (conditional) setArray can't become a top-level `let`
-        let j5 = to_json("if true; then arr=(a b); fi; echo ${arr[1]}");
+        let j5 = to_json("if [ \"$c\" = 1 ]; then arr=(a b); fi; echo ${arr[1]}");
         assert_eq!(count(&j5, "\"name\":\"setArray\""), 1, "nested setArray keeps runtime: {j5}");
         for j in [&j1, &j2, &j3, &j4, &j5] {
             assert!(!j.contains("unsupported"));
@@ -9342,7 +9384,7 @@ mod migrated_passes_tests {
     /// already stripped from branch tails by the lastExit hoist).
     #[test]
     fn dead_flags_dropped_except_program_last() {
-        let json = to_json("if false; then echo yes; fi; echo after");
+        let json = to_json("if [ \"$x\" = 1 ]; then echo yes; fi; echo after");
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let stmts = v["body"].as_array().unwrap();
         // the if's consequent is a bare write — no sequence, no flag

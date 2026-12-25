@@ -4227,7 +4227,9 @@ mod tests {
 
     #[test]
     fn if_arith_test() {
-        let out = render("x=3\nif [ \"$x\" -gt 3 ]; then\ny=$((x+1))\necho \"$y\"\nfi\n");
+        // A runtime positional keeps x as a variable instead of letting the
+        // constant folder turn the test into `if ((3 > 3))` / `y = 4;`.
+        let out = render("x=$(( $1 + 0 ))\nif [ \"$x\" -gt 3 ]; then\ny=$((x+1))\necho \"$y\"\nfi\n");
         assert!(out.contains("if ((x > 3)) {"), "{out}");
         assert!(out.contains("y = (x + 1);"), "{out}");
         assert!(out.contains("var y: i64 = 0;"), "{out}");
@@ -4252,7 +4254,10 @@ mod tests {
 
     #[test]
     fn string_var_and_comparison() {
-        let out = render("a=\"hello\"\nif [ \"$a\" = \"hello\" ]; then\necho yes\nfi\n");
+        // A runtime positional avoids constant-folding the comparison to two
+        // string literals; the variable binding and eql compare are what the
+        // test exercises.
+        let out = render("a=\"$1\"\nif [ \"$a\" = \"hello\" ]; then\necho yes\nfi\n");
         assert!(out.contains("var a: []const u8 = \"\";"), "{out}");
         assert!(out.contains("std.mem.eql(u8, a, \"hello\")"), "{out}");
     }

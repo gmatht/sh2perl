@@ -6799,7 +6799,9 @@ mod tests {
 
     #[test]
     fn if_arith_test() {
-        let out = render("x=3\nif [ \"$x\" -gt 3 ]; then\ny=$((x+1))\necho \"$y\"\nfi\n");
+        // A runtime positional keeps x as a variable instead of letting the
+        // constant folder turn the test into `if (3 > 3)` / `y = 4`.
+        let out = render("x=$(( $1 + 0 ))\nif [ \"$x\" -gt 3 ]; then\ny=$((x+1))\necho \"$y\"\nfi\n");
         assert!(out.contains("if (x > 3) {"), "{out}");
         assert!(out.contains("y = (x + 1)"), "{out}");
         assert!(out.contains("func main() {"), "{out}");

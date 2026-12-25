@@ -10731,13 +10731,13 @@ mod tests {
     /// A whole-array expansion that lands in a LONGER template must stay ONE
     /// word. `"$arr"` is a single word only when it is the whole string —
     /// embedded, fish emits one word per element (`Array: a Array: b`),
-    /// which is why the join is spelled out.
+    /// which is why the join is spelled out. The outer `string join '' --`
+    /// keeps the joined template as one argument to printf.
     #[test]
     fn array_expansion_inside_a_template_is_one_word() {
         let sh = render_sh("arr=(a b)\necho \"Array: ${arr[*]}\"");
         assert!(
-            sh.contains("Array: $(string join ' ' $arr)")
-                || sh.contains("(string join ' ' -- \"Array: $(string join ' ' $arr)\")"),
+            sh.contains("(string join '' -- \"Array: \" (string join ' ' $arr))"),
             "the expansion joins inside the template: {sh}"
         );
         assert!(!sh.contains("\"Array: $arr\""), "never a bare list in a template: {sh}");
@@ -10808,14 +10808,14 @@ mod tests {
     #[test]
     fn pipeline_grep_p_emits_polyfill() {
         let sh = render_sh("echo x | grep -oP '(?<![:-])\\b\\w+'");
-        assert!(sh.contains("grep_p() {"), "polyfill prologue emitted: {sh}");
+        assert!(sh.contains("function grep_p"), "polyfill prologue emitted: {sh}");
         assert!(sh.contains("grep -P"), "GNU grep -P fallback: {sh}");
         assert!(
             sh.contains("pcre2grep") && sh.contains("pcregrep"),
             "pcre fallbacks: {sh}"
         );
         assert!(
-            sh.contains("grep_p -o '(?<![:-])\\b\\w+'"),
+            sh.contains("grep_p -o '(?<![:-])\\\\b\\\\w+'"),
             "call uses grep_p with the -o flag before the pattern: {sh}"
         );
     }
@@ -10825,8 +10825,8 @@ mod tests {
     #[test]
     fn plain_grep_p_emits_polyfill() {
         let sh = render_sh("grep -P '\\bbar\\b' f");
-        assert!(sh.contains("grep_p() {"), "polyfill prologue: {sh}");
-        assert!(sh.contains("grep_p '\\bbar\\b' f"), "call: {sh}");
+        assert!(sh.contains("function grep_p"), "polyfill prologue: {sh}");
+        assert!(sh.contains("grep_p '\\\\bbar\\\\b' f"), "call: {sh}");
     }
 
     /// `((x++))` as a statement — the zsh-sh-go t29_increment A1 shape
@@ -10985,15 +10985,14 @@ mod tests {
         );
     }
 
-    /// Inside double quotes fish prints a bare `( )` as LITERAL TEXT, so the
-    /// count needs the `$( )` spelling there — the same split the `$(( ))`
-    /// arm makes, and the reason the dq form cannot simply reuse the bare
-    /// substitution.
+    /// Inside double quotes a bare `( )` is literal text in fish. The
+    /// renderer keeps the count live by lifting it out as its own argument
+    /// to `string join '' --` instead.
     #[test]
     fn positional_count_in_dquotes_uses_dollar_parens() {
         let sh = render_sh("echo \"n=$#\"");
         assert!(
-            sh.contains("\"n=$(count $argv)\""),
+            sh.contains("(string join '' -- \"n=\" (count $argv))"),
             "dq keeps a live substitution: {sh}"
         );
     }
@@ -11024,15 +11023,21 @@ mod tests {
     /// single-quoted prints `$name` where bash prints `world`.
     #[test]
     fn unquoted_heredoc_body_expands_but_a_quoted_one_does_not() {
-        let sh = render_sh("name=world\ncat << EOF\nHello $name\nEOF\n");
+        // Use a runtime variable so the optimizer cannot constant-fold the
+        // body into a literal before the heredoc renderer sees it.
+        let sh = render_sh("read name\ncat << EOF\nHello $name\nEOF\n");
         assert!(
             sh.contains(r#"printf '%s\n' "Hello $name" | cat"#),
             "unquoted delimiter interpolates: {sh}"
         );
-        let lit = render_sh("name=world\ncat <<'EOF'\nHello $name\nEOF\n");
+        let lit = render_sh("read name\ncat <<'EOF'\nHello $name\nEOF\n");
         assert!(
-            lit.contains(r#"printf '%s\n' 'Hello $name' | cat"#),
+            lit.contains("'Hello $name"),
             "quoted delimiter stays literal: {lit}"
+        );
+        assert!(
+            !lit.contains(r#""Hello $name""#),
+            "quoted delimiter must not interpolate: {lit}"
         );
     }
 
@@ -11261,12 +11266,15 @@ mod tests {
     /// after quote removal, so the arm still means the same thing.
     #[test]
     fn case_pattern_is_quoted_unless_it_carries_an_expansion() {
-        assert_eq!(fish_pattern_lit(r"*\$\{[^}]*\}*"), r"'*\$\{[^}]*\}*'");
+        // fish only glob-specializes `*`, `?` and `[` inside a quoted
+        // pattern; bash's backslashes before `$`, `{` and `}` are removed so
+        // the matcher sees the literal pattern bash meant.
+        assert_eq!(fish_pattern_lit(r"*\$\{[^}]*\}*"), r"'*${[^}]*}*'");
         // a LIVE expansion must stay expandable — quoting would make it text
         assert_eq!(fish_pattern_lit("$pat"), "$pat");
         assert_eq!(fish_pattern_lit("pre$pat*"), "pre$pat*");
         // an ESCAPED `$` is literal, so the pattern is safe to quote
-        assert_eq!(fish_pattern_lit(r"a\$b"), r"'a\$b'");
+        assert_eq!(fish_pattern_lit(r"a\$b"), r"'a$b'");
         // bash quoting inside the pattern is not part of the glob
         assert_eq!(fish_pattern_lit("*'&'*"), "'*&*'");
         assert_eq!(fish_pattern_lit("'a b'"), "'a b'");

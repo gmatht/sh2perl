@@ -6484,9 +6484,11 @@ mod tests {
         // whose VALUE holds spaces ("not a tty"). That is one shell word but
         // two+ argv elements, which is exactly what printf's per-word %s
         // arity got wrong.
+        // Runtime positionals prevent constant propagation from replacing
+        // the variables with literals before the print lowering runs.
         let sh = render_sh(
-            "so=\"not a tty\"\necho \"  stdout  : ${so}\"\n\
-             label=LAB\necho \"--- [${label}] ---\"",
+            "so=\"$1\"\necho \"  stdout  : ${so}\"\n\
+             label=\"$2\"\necho \"--- [${label}] ---\"",
         );
         for want in [
             "print -r -- \"  stdout  : \"",
@@ -6529,7 +6531,8 @@ mod tests {
     /// (`n="3+4"` is 7 to bash, 0 through `_num`).
     #[test]
     fn arith_reads_are_bare_not_a_num_polyfill() {
-        let sh = render_sh("n=1\necho $((n + 1))\n");
+        // Use a runtime value so the constant folder keeps the bare `n` read.
+        let sh = render_sh("n=$1\necho $((n + 1))\n");
         assert!(!sh.contains("_num"), "no runtime coercion helper: {sh}");
         assert!(sh.contains("n + 1"), "bare arithmetic read: {sh}");
     }
