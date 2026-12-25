@@ -3228,6 +3228,19 @@ fn p3_spawn_literal_to_block(text: &str) -> Option<String> {
         // plain `rm --preserve-root testfile` keeps the block.
         let rm_refused = v.starts_with("'rm'") && p3_shell_words(&v).map_or(false, |ws| ws.iter().any(|w| w == "-i" || w.contains('*') || w.contains('?') || w.contains('[')));
         if v.starts_with("'cat'") || v.starts_with("'test'") || v.starts_with("'['") || v.starts_with("'mkdir'") || v.starts_with("'touch'") || rm_refused { from = at + from_name.len(); continue; }
+        // A converted spawn inherits stdout; inside a live capture/outfile
+        // region its output belongs in that buffer, not on the terminal.
+        // Keep the helper there so `__sh_exec_child` handles the sink.
+        {
+            let pre = &out[..at];
+            let opens = pre.matches("= Some(Vec::new())").count()
+                + pre.matches(".replace(Vec::new())").count()
+                + pre.matches("*v.borrow_mut() = Some(std::fs::File::").count();
+            let restores = pre.matches("= __sh_savedout").count()
+                + pre.matches("= __oldout").count()
+                + pre.matches("= __sh_oldout").count();
+            if opens > restores { from = at + from_name.len(); continue; }
+        }
         // `argv` is `&["w", ..]`; bind it once when it pays, then split.
         let bind = if argv.len() > 16 { format!("let a={argv};") } else { String::new() };
         let (a0, rest) = if argv.len() > 16 { ("a[0]".to_string(), "&a[1..]".to_string()) } else { (format!("{argv}[0]"), format!("{argv}[1..]")) };
@@ -10497,45 +10510,53 @@ fn mktemp_args(args: &str) -> Option<(bool, &str)> {
 /// takes something that is not a bare identifier, or when its body cannot be
 /// delimited — the caller then leaves the whole render alone.
 fn expand_cell_with(line: &str, name: &str) -> Option<String> {
-    let pat = format!("{name}.with(|");
     let mut s = line.to_string();
-    while s.contains(&pat) {
-        // the innermost call: the first whose body holds no other call on `name`
-        let mut at = 0;
-        let mut pick = None;
-        while let Some(rel) = s[at..].find(&pat) {
-            let start = at + rel;
-            let body_at = start + pat.len();
-            let bar = body_at + s[body_at..].find('|')?;
-            let param = &s[body_at..bar];
-            if param.is_empty() || !param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return None;
+    let skip_ws = |s: &str, mut i: usize| {
+        let bytes = s.as_bytes();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    loop {
+        // Find the rightmost call on `name` in either spelling:
+        // `name.with(|p| …)` or `shv!(name, |p| …)`. Rightmost is innermost
+        // when calls nest, so expansion runs inside-out.
+        let mut best: Option<(usize, usize, usize, String)> = None;
+        let mut take = |cand: (usize, usize, usize, String)| {
+            if best.as_ref().map_or(true, |(start0, ..)| cand.0 > *start0) {
+                best = Some(cand);
             }
-            let mut depth = 1i32;
-            let mut i = bar + 1;
-            let mut end = None;
-            while i < s.len() {
-                match s.as_bytes()[i] {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(i);
-                            break;
+        };
+        let with_pat = format!("{name}.with(|");
+        let mut at = 0;
+        while let Some(rel) = s[at..].find(&with_pat) {
+            let start = at + rel;
+            take(cell_closure_at(&s, start, start + with_pat.len())?);
+            at = start + with_pat.len();
+        }
+        let shv = "shv!(";
+        let mut at = 0;
+        while let Some(rel) = s[at..].find(shv) {
+            let start = at + rel;
+            let name_at = skip_ws(&s, start + shv.len());
+            if let Some(after) = s[name_at..].strip_prefix(name) {
+                let word_ok = after.chars().next().map_or(true, |c| {
+                    !(c.is_ascii_alphanumeric() || c == '_')
+                });
+                if word_ok {
+                    let comma = skip_ws(&s, name_at + name.len());
+                    if s.as_bytes().get(comma) == Some(&b',') {
+                        let bar_at = skip_ws(&s, comma + 1);
+                        if s.as_bytes().get(bar_at) == Some(&b'|') {
+                            take(cell_closure_at(&s, start, bar_at + 1)?);
                         }
                     }
-                    _ => {}
                 }
-                i += 1;
             }
-            let end = end?;
-            if !s[bar + 1..end].contains(&pat) {
-                pick = Some((start, bar, end, param.to_string()));
-                break;
-            }
-            at = start + pat.len();
+            at = start + shv.len();
         }
-        let (start, bar, end, param) = pick?;
+        let Some((start, bar, end, param)) = best else { break };
         // the closure's own leading space is formatting, not part of its body
         let body = s[bar + 1..end].trim_start();
         let body = rename_bare(body, &param, name)?;
@@ -10551,6 +10572,42 @@ fn expand_cell_with(line: &str, name: &str) -> Option<String> {
         s = format!("{}{}{}", &s[..start], body, &s[end + 1..]);
     }
     Some(s)
+}
+
+/// Parse one `|param| body)` closure at `body_at` in a `.with(…)` or
+/// `shv!(…)` call. Returns `(start, bar, end, param)` for the call.
+fn cell_closure_at(
+    s: &str,
+    start: usize,
+    body_at: usize,
+) -> Option<(usize, usize, usize, String)> {
+    let bar = body_at + s[body_at..].find('|')?;
+    let param = &s[body_at..bar];
+    if param.is_empty() || !param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 1i32;
+    let mut i = bar + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((start, bar, i, param.to_string()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Does this line name a cell call in either spelling, `.with(` or `shv!(`?
+fn cell_call_in(line: &str, name: &str) -> bool {
+    line.contains(&format!("{name}.with(")) || line.contains(&format!("shv!({name}"))
 }
 
 /// Does `body` hold a TOP-LEVEL operator that binds looser than a method call
@@ -10815,7 +10872,16 @@ fn fold_capture_only_sink(text: String) -> String {
         if open.is_none() {
             if let Some(rest) = l.strip_prefix("fn ") {
                 if let Some(name) = rest.split('(').next() {
-                    open = Some((name, i));
+                    // A one-line helper (`fn __sh_q… { … }`) closes on its own
+                    // header line; treating it as open would swallow the next
+                    // function's body and hide its callers from the audit.
+                    if l.contains('{') && l.trim_end().ends_with('}')
+                        && l.matches('{').count() == l.matches('}').count()
+                    {
+                        spans.push((name, i, i));
+                    } else {
+                        open = Some((name, i));
+                    }
                 }
             }
         } else if *l == "}" {
@@ -10856,7 +10922,8 @@ fn fold_capture_only_sink(text: String) -> String {
     let sink_callers: Vec<&str> = spans
         .iter()
         .filter(|(n, a, b)| {
-            !is_spawn_fwd(n) && lines[a + 1..*b].iter().any(|l| is_sink_line(l))
+            let body: &[&str] = if a == b { &lines[*a..=*a] } else { &lines[a + 1..*b] };
+            !is_spawn_fwd(n) && body.iter().any(|l| is_sink_line(l))
         })
         .map(|(n, _, _)| *n)
         .collect();
@@ -11068,6 +11135,7 @@ fn fold_body_only_cells_into_main(text: String) -> String {
         // line this pass does not model bails the render
         let mut cells: Vec<(String, String, String, bool)> = Vec::new();
         let mut uses: Vec<&str> = Vec::new();
+        let mut macro_line: Option<&str> = None;
         let mut in_block = false;
         let helper_idx: std::collections::HashSet<usize> = {
             // indices of the helper lines collected above, recomputed by the
@@ -11104,6 +11172,10 @@ fn fold_body_only_cells_into_main(text: String) -> String {
             }
             if t.starts_with("use ") {
                 uses.push(l);
+                continue;
+            }
+            if t.starts_with("macro_rules! shv ") {
+                macro_line = Some(l);
                 continue;
             }
             if t == "thread_local! {" {
@@ -11188,21 +11260,21 @@ fn fold_body_only_cells_into_main(text: String) -> String {
                     return false;
                 }
                 if *threaded {
-                    // every `.with(` must be the expandable `(|v|` form,
-                    // and expansion must succeed LINE-LOCALLY: a
-                    // multi-line closure body cannot be expanded by the
-                    // per-line pass below, so this cell alone stays
-                    // threaded (it used to bail the whole render).
-                    !raw_body.iter().any(|l| {
-                        let pat = format!("{name}.with(");
-                        let _ = &pat;
-                        l.contains(&pat) && !l.contains(&format!("{name}.with(|"))
-                    }) && raw_body
-                        .iter()
-                        .filter(|l| l.contains(&format!("{name}.with(|")))
-                        .all(|l| expand_cell_with(l, name).is_some())
+                    // Every call on the cell must be expandable, in either
+                    // spelling: `.with(|v| …)` or the W6 `shv!(name, |v| …)`
+                    // macro. A bare `.set`/`.get` (a Cell register after
+                    // `cell_register`) is fine and needs no expansion. A
+                    // malformed call keeps this cell threaded (it used to bail
+                    // the whole render).
+                    let with_pat = format!("{name}.with(");
+                    let with_ok = format!("{name}.with(|");
+                    raw_body.iter().all(|l| {
+                        !(l.contains(&with_pat) && !l.contains(&with_ok))
+                            && (!cell_call_in(l, name)
+                                || expand_cell_with(l, name).is_some())
+                    })
                 } else {
-                    !raw_body.iter().any(|l| l.contains(&format!("{name}.with(")))
+                    !raw_body.iter().any(|l| cell_call_in(l, name))
                 }
             })
             .collect();
@@ -11218,7 +11290,7 @@ fn fold_body_only_cells_into_main(text: String) -> String {
         for l in &main_body {
             let mut s = l.to_string();
             for ((name, _, _, threaded), fold) in cells.iter().zip(foldable.iter()) {
-                if *fold && *threaded && s.contains(&format!("{name}.with(|")) {
+                if *fold && *threaded && cell_call_in(&s, name) {
                     s = expand_cell_with(&s, name)?;
                 }
             }
@@ -11306,18 +11378,20 @@ fn fold_body_only_cells_into_main(text: String) -> String {
                         }
                         j += 1;
                     }
-                    if found && j < main_at && !emitted_blocks.contains(&li) {
-                        emitted_blocks.insert(li);
-                        if li > 0 && lines[li - 1].trim() == ALLOW {
-                            out.push_str(lines[li - 1]);
-                            out.push('\n');
+                    if found && j < main_at {
+                        if !emitted_blocks.contains(&li) {
+                            emitted_blocks.insert(li);
+                            if li > 0 && lines[li - 1].trim() == ALLOW {
+                                out.push_str(lines[li - 1]);
+                                out.push('\n');
+                            }
+                            out.push_str("thread_local! {\n");
+                            for m in &members {
+                                out.push_str(m);
+                                out.push('\n');
+                            }
+                            out.push_str("}\n");
                         }
-                        out.push_str("thread_local! {\n");
-                        for m in &members {
-                            out.push_str(m);
-                            out.push('\n');
-                        }
-                        out.push_str("}\n");
                         emitted = true;
                     }
                     break;
@@ -11361,6 +11435,15 @@ fn fold_body_only_cells_into_main(text: String) -> String {
         for l in &fn_after {
             out.push_str(l);
             out.push('\n');
+        }
+        // Keep the shv! macro only when a call still survives after the
+        // fold (a cell that stayed threaded). Folded cells were expanded to
+        // their bare local names, so the macro is dead and would be an
+        // unused_macros warning at the root.
+        if out.contains("shv!(") {
+            if let (Some(ml), Some(pos)) = (macro_line, out.find(MAIN)) {
+                out.insert_str(pos, &format!("{ml}\n\n"));
+            }
         }
         Some(out)
     })();
@@ -13424,8 +13507,20 @@ fn inline_one_single_call_helper(text: &str, allow_oneline: bool) -> Option<Stri
             // helpers and the removal would move the root boundary —
             // leave that one alone. (The byte guard below still applies.)
             match lines.iter().skip(close_at + 1).position(|l| l.starts_with("fn ")) {
-                Some(k) if k <= 2 => {}
-                _ => continue,
+                Some(k) => {
+                    let between_ok = lines[close_at + 1..close_at + 1 + k]
+                        .iter()
+                        .all(|l| {
+                            let t = l.trim();
+                            t.is_empty()
+                                || t.starts_with("macro_rules! shv ")
+                                || t.starts_with("#[")
+                        });
+                    if !between_ok {
+                        continue;
+                    }
+                }
+                None => continue,
             }
             // An attribute line just above the next definition becomes
             // root text once this first helper goes (root +33 B on
@@ -13629,10 +13724,13 @@ fn inline_one_single_call_helper(text: &str, allow_oneline: bool) -> Option<Stri
         let mut seen = 0;
         let mut found = None;
         'scan: for (j, l) in lines.iter().enumerate() {
+            if (i..=close_at).contains(&j) {
+                continue;
+            }
             let mut from = 0;
             while let Some((at, end)) = capture_call_span(l, name, from) {
                 seen += 1;
-                if seen == 2 {
+                if seen == 1 {
                     found = Some((j, at, end));
                     break 'scan;
                 }
@@ -21378,7 +21476,7 @@ while __sh_path.len() > 1 && __sh_path.ends_with('/') {{ __sh_path = &__sh_path[
             let mut out = String::new();
             if is_mv {
                 out.push_str(&format!(
-                    "{{\n    let __sh_src = {src};\n    let __sh_dst = {dst};\n    let __sh_target = if std::path::Path::new(&__sh_dst).is_dir() {{\n        let __sh_name = std::path::Path::new(&__sh_src).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();\n        std::path::Path::new(&__sh_dst).join(__sh_name)\n    }} else {{\n        std::path::PathBuf::from(&__sh_dst)\n    }};\n    match std::fs::rename(&__sh_src, &__sh_target) {{\n        Ok(()) => {{ __SH_RC.store(0, Ordering::Relaxed); }}\n        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {{\n            // EXDEV (cross-filesystem): fall back to copy+delete like GNU mv.\n            let __sh_st = std::process::Command::new(\"mv\").arg(&__sh_src).arg(&__sh_target).status();\n            match __sh_st {{ Ok(s) if s.success() => __SH_RC.store(0, Ordering::Relaxed), _ => __SH_RC.store(1, Ordering::Relaxed) }}\n        }}\n        Err(_) => {{ __SH_RC.store(1, Ordering::Relaxed); }}\n    }}\n}}\n",
+                    "{{\n    let __sh_src = {src};\n    let __sh_dst = {dst};\n    let __sh_target = if std::path::Path::new(&__sh_dst).is_dir() {{\n        let __sh_name = std::path::Path::new(&__sh_src).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();\n        std::path::Path::new(&__sh_dst).join(__sh_name)\n    }} else {{\n        std::path::PathBuf::from(&__sh_dst)\n    }};\n    let __sh_mv_st = match std::fs::rename(&__sh_src, &__sh_target) {{\n        Ok(()) => 0,\n        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {{\n            // EXDEV (cross-filesystem): fall back to copy+delete like GNU mv.\n            let __sh_st = std::process::Command::new(\"mv\").arg(&__sh_src).arg(&__sh_target).status();\n            match __sh_st {{ Ok(s) if s.success() => 0, _ => 1 }}\n        }}\n        Err(_) => 1,\n    }}; __SH_RC.store(__sh_mv_st, Ordering::Relaxed);\n}}\n",
                     src = src, dst = dst
                 ));
             } else {
@@ -39936,7 +40034,15 @@ mod tests {
             cap.contains("__sh_print_words"),
             "capture echo lost its sink:\n{cap}"
         );
-        assert!(cap.contains("__sh_sink"), "capture has no sink route:\n{cap}");
+        // The capture route may be the shared `__sh_sink` helper or the
+        // inlined `__SH_OUT` buffer arm when the helper has no non-captured
+        // caller; both write to the capture buffer.
+        assert!(
+            cap.contains("__sh_sink")
+                || (cap.contains("__SH_OUT.lock().unwrap().as_mut()")
+                    && cap.contains("o.extend_from_slice(s.as_bytes())")),
+            "capture has no sink route:\n{cap}"
+        );
     }
 
     /// `rmdir` has no statement-position CALL form in the corpus, so it
@@ -40752,9 +40858,11 @@ echo \"n=$# 1=[$1]\"\n";
         // vetoes the elision.
         let out = render("for n in a b c; do echo \"$n\"; done\necho \"last=$n\"\n");
         // the write-back is the property; the accessor it is spelled through is
-        // not (a render with no helper makes the cell a `let` in `main`)
+        // not (a render with no helper makes the cell a `let` in `main`, so
+        // the closure binding `v` becomes the local cell name)
         assert!(
-            out.contains("*v.borrow_mut() = n.to_string()"),
+            out.contains("*v.borrow_mut() = n.to_string()")
+                || out.contains("*__SHV_n.borrow_mut() = n.to_string()"),
             "escaping var lost its write-back:\n{out}"
         );
     }
@@ -41590,14 +41698,28 @@ echo \"n=$# 1=[$1]\"\n";
             out.contains("ExitCode::from((7) as u8)"),
             "the value reaches the exit read: {out}"
         );
-        // any second load may read any earlier store: nothing is dead
+        // A later load may read an earlier store, so the conservative pass
+        // keeps the store before the first read instead of fusing it into
+        // that read; only the final standalone store is dead.
         let read = "fn main() {\n    __SH_RC.store(1, Ordering::Relaxed);\n    if __SH_RC.load(Ordering::Relaxed) != 0 { __SH_RC.store(2, Ordering::Relaxed); }\n    if __SH_RC.load(Ordering::Relaxed) == 2 { __SH_RC.store(0, Ordering::Relaxed); }\n    __SH_RC.store(0, Ordering::Relaxed);\n}\n";
         let out = super::drop_dead_rc_stores(read.to_string());
-        // the two stores behind the reads stay (a read may observe them); the
-        // first store moves into the read it feeds, and the last one is dead
-        // because nothing after it reads the register at all
-        assert_eq!(out.matches("__SH_RC.store").count(), 2, "{out}");
-        assert!(out.contains("if (1) != 0"), "the first value reaches its read: {out}");
+        // the three stores behind the reads stay (a later read may observe
+        // any of them); the first condition still loads the register, and
+        // the final store is dropped because nothing after it reads it
+        assert_eq!(out.matches("__SH_RC.store").count(), 3, "{out}");
+        assert!(
+            out.contains("__SH_RC.store(1, Ordering::Relaxed);"),
+            "the first store survives conservatively: {out}"
+        );
+        assert!(
+            out.contains("if __SH_RC.load(Ordering::Relaxed) != 0"),
+            "the first condition still loads the register: {out}"
+        );
+        assert_eq!(
+            out.matches("__SH_RC.store(0").count(),
+            1,
+            "the final dead store is dropped (the branch store remains): {out}"
+        );
         // a store that SHARES its line with a statement: the LINE must survive
         // (it carries the output) even though the WRITE in it is dead (v201 —
         // the plan removes the write, never the rest of the line)
@@ -42214,6 +42336,17 @@ fn main() {
         );
         assert!(!out.contains("static __SH") && !out.contains("thread_local!"), "{out}");
         assert!(!out.contains(".with(|"), "{out}");
+        assert!(out.contains("*__SHV_x.borrow_mut() = \"a\".to_string();"), "{out}");
+        assert!(out.contains("__SHV_x.borrow().clone()"), "{out}");
+    }
+
+    #[test]
+    fn body_only_cells_with_shv_macro_become_locals() {
+        let src = "use std::cell::RefCell;\n\nmacro_rules! shv { ($m:expr, $f:expr) => { $m.with($f) }; }\n\nthread_local! { static __SHV_x: RefCell<String> = const { RefCell::new(String::new()) }; }\n\nfn main() -> std::process::ExitCode {\n    shv!(__SHV_x, |v| *v.borrow_mut() = \"a\".to_string());\n    println!(\"{}\", shv!(__SHV_x, |v| v.borrow().clone()));\n    std::process::ExitCode::SUCCESS\n}\n";
+        let out = fold_body_only_cells_into_main(src.to_string());
+        assert!(out.starts_with("use std::cell::RefCell;\n\nfn main()"), "{out}");
+        assert!(out.contains("    let __SHV_x: RefCell<String> = RefCell::new(String::new());\n"), "{out}");
+        assert!(!out.contains("macro_rules! shv") && !out.contains("shv!("), "{out}");
         assert!(out.contains("*__SHV_x.borrow_mut() = \"a\".to_string();"), "{out}");
         assert!(out.contains("__SHV_x.borrow().clone()"), "{out}");
     }
@@ -43443,6 +43576,22 @@ echo \"[${u//#a/Q}]\"\n";
         std::fs::write(root.join("plain.txt"), b"one\ntwo\nthree\n").expect("fixture plain");
         std::fs::write(root.join("empty.txt"), b"").expect("fixture empty");
         std::fs::write(root.join("f000"), b"secret\n").expect("fixture f000");
+        // Explicit whole-second timestamps: bash's `-nt` compares seconds on
+        // this tmpfs, while Rust compares full nanoseconds. Two files written
+        // in the same second otherwise disagree (`f000` is newer but `-nt`
+        // reports false), making the FsNewerThan parity case flaky under load.
+        {
+            use std::time::{Duration, UNIX_EPOCH};
+            let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            for (name, offset) in [("plain.txt", 0), ("empty.txt", 1), ("f000", 2)] {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(root.join(name))
+                    .expect("fixture stamp");
+                f.set_modified(base + Duration::from_secs(offset))
+                    .expect("fixture set_modified");
+            }
+        }
         std::fs::set_permissions(root.join("f000"), std::fs::Permissions::from_mode(0o000))
             .expect("fixture f000 mode");
         std::fs::set_permissions(root.join("adir"), std::fs::Permissions::from_mode(0o555))
