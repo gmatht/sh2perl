@@ -18073,6 +18073,13 @@ impl Render {
         } else {
             e.to_string()
         };
+        // A RefCell borrow_mut evaluated on the left is held while the RHS
+        // runs. If the RHS reads the same cell (e.g. `j=$((j*i))`), that
+        // nested read panics with `RefCell already borrowed`; evaluate the
+        // RHS into a temporary first, then store it.
+        if e.contains(&format!("shv!({m},")) || e.contains(&format!("{m}.with(")) {
+            return format!("{{ let __sh_rhs = {e}; shv!({m}, |v| *v.borrow_mut() = __sh_rhs); }}");
+        }
         format!("shv!({m}, |v| *v.borrow_mut() = {e});")
     }
 
@@ -18092,7 +18099,11 @@ impl Render {
             return format!("{m} = {};", Self::unparen(e));
         }
         let m = self.tls(name);
-        format!("shv!({m}, |v| *v.borrow_mut() = {});", Self::unparen(e))
+        let e = Self::unparen(e);
+        if e.contains(&format!("shv!({m},")) || e.contains(&format!("{m}.with(")) {
+            return format!("{{ let __sh_rhs = {e}; shv!({m}, |v| *v.borrow_mut() = __sh_rhs); }}");
+        }
+        format!("shv!({m}, |v| *v.borrow_mut() = {e});")
     }
 
     fn push_arr(&mut self, name: &str, e: &str) -> String {
