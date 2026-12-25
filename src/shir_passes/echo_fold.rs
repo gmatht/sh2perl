@@ -1025,6 +1025,8 @@ fn printf_const_eval(fmt: &str, args: &[String]) -> Option<String> {
                 // Refuse the fold for an invalid numeric operand so the
                 // statement stays on the runtime path, which tracks the
                 // failing status and prints the diagnostic.
+                // `printf '%d' ' 17'` is valid in bash but a trailing space
+                // is not; printf_int_is_valid checks the bash-facing form.
                 if matches!(conv, 'd' | 'i' | 'u' | 'o' | 'x' | 'X')
                     && !crate::ir::printf_int_is_valid(&arg)
                 {
@@ -1428,12 +1430,15 @@ pub fn numeric_word(w: &IrExpr) -> bool {
 /// Interpolate).
 fn const_word_text(w: &IrExpr) -> Option<String> {
     match w {
-        IrExpr::Str(s, _) => Some(s.clone()),
+        IrExpr::Str(s, _) => if s.contains('\u{1}') { None } else { Some(s.clone()) },
         IrExpr::Interpolate(parts) => {
             let mut out = String::new();
             for p in parts {
                 match p {
-                    InterpPart::Lit(t) => out.push_str(t),
+                    InterpPart::Lit(t) => {
+                        if t.contains('\u{1}') { return None; }
+                        out.push_str(t)
+                    }
                     InterpPart::Expr(_) => return None,
                 }
             }
@@ -2022,17 +2027,17 @@ mod printf_tests {
 
     #[test]
     fn integer_conversions_port_the_engine_helpers() {
-        // %d through the ported atoi: trim, 0x prefix, else base 10,
-        // `unwrap_or(0)` — exactly what __sh_atoi returns at run time.
+        // Valid %d operands fold through the ported atoi: leading-space trim,
+        // 0x prefix, else base 10. Bash rejects a trailing space and non-
+        // numeric text (status 1 + diagnostic), so those must stay on the
+        // runtime path rather than folding to a successful Output.
         for (arg, want) in [
             ("42", "42"),
-            (" 17 ", "17"),
+            (" 17", "17"),
             ("0x1f", "31"),
-            ("abc", "0"),
-            ("", "0"),
         ] {
             let IrStmt::Output { value, .. } =
-                constant_printf(&printf_stmt(&["%d", arg])).expect("folds")
+                constant_printf(&printf_stmt(&["%d", arg])).expect("valid %d folds")
             else {
                 panic!("expected Output")
             };
@@ -2040,6 +2045,17 @@ mod printf_tests {
                 value,
                 IrExpr::Str(want.to_string(), StrStyle::DoubleQuoted),
                 "atoi port diverged for {arg:?}"
+            );
+        }
+        // The ported atoi helper itself still returns 0 for a non-numeric
+        // prefix; the fold refuses because the runtime diagnostic/status is
+        // observable. Check both halves so neither contract is lost.
+        assert_eq!(printf_atoi("abc"), 0);
+        assert_eq!(printf_atoi(""), 0);
+        for invalid in [" 17 ", "abc", ""] {
+            assert!(
+                constant_printf(&printf_stmt(&["%d", invalid])).is_none(),
+                "invalid %d operand {invalid:?} must keep the runtime path"
             );
         }
         // %x/%X/%o go through atou
