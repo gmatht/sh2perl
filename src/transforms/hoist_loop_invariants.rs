@@ -42,11 +42,31 @@
 //! local arith-only fallback below stands without it).
 
 use std::collections::HashSet;
+use std::ops::Deref;
 
-use crate::ir::{ArithAst, IrExpr, IrStmt};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_matches, mem_seam_target, scan_mem_seam, str_arg_at, ArithAst,
+    IrExpr, IrStmt, MemSeamScan,
+};
+
+/// User function bodies plus the program's memory-seam view, so recursive
+/// read/write walks can consult address-taken names through `fns` without
+/// threading another parameter through every call.
+struct HoistCtx<'a> {
+    fns: &'a [(String, Vec<IrStmt>)],
+    seam: &'a MemSeamScan,
+}
+
+impl Deref for HoistCtx<'_> {
+    type Target = [(String, Vec<IrStmt>)];
+    fn deref(&self) -> &Self::Target {
+        self.fns
+    }
+}
 
 /// Apply the transform. Returns whether anything changed.
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
+    let seam = scan_mem_seam(stmts);
     // user function bodies for the pure-call gate
     let mut fns: Vec<(String, Vec<IrStmt>)> = Vec::new();
     for st in stmts.iter() {
@@ -54,10 +74,11 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
             fns.push((name.clone(), body.clone()));
         }
     }
+    let ctx = HoistCtx { fns: &fns, seam: &seam };
     let mut changed = false;
     let mut i = 0;
     while i < stmts.len() {
-        let (hoisted, new_body) = split_loop(&stmts[i], &fns);
+        let (hoisted, new_body) = split_loop(&stmts[i], &ctx);
         if let Some(nb) = new_body {
             stmts[i] = set_loop_body(&stmts[i], nb);
             stmts.splice(i..i, hoisted); // insert just before the loop
@@ -71,7 +92,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
 
 /// If `st` is a loop with hoistable leading work, return (hoisted, new
 /// body); otherwise `(vec![], None)`.
-fn split_loop(st: &IrStmt, fns: &[(String, Vec<IrStmt>)]) -> (Vec<IrStmt>, Option<Vec<IrStmt>>) {
+fn split_loop(st: &IrStmt, fns: &HoistCtx) -> (Vec<IrStmt>, Option<Vec<IrStmt>>) {
     // A hoisted assignment runs once BEFORE the loop. That is equivalent to
     // running it on the first trip only if there IS a first trip: at zero
     // trips the original executes nothing while the prologue would execute.
@@ -135,7 +156,7 @@ fn set_loop_body(st: &IrStmt, body: Vec<IrStmt>) -> IrStmt {
 /// hoisted var is not read before its write in the same pass).
 /// `loop_vars` are the loop's own counters (the `For` variable): reads
 /// of them are loop-carried exactly like reads of body-written vars.
-fn hoist_body(body: &[IrStmt], fns: &[(String, Vec<IrStmt>)], loop_vars: &[String]) -> Vec<IrStmt> {
+fn hoist_body(body: &[IrStmt], fns: &HoistCtx, loop_vars: &[String]) -> Vec<IrStmt> {
     // total assigned-in-body (for loop-invariance of the candidate's reads)
     let mut assigned: HashSet<String> = HashSet::new();
     for s in body {
@@ -145,6 +166,9 @@ fn hoist_body(body: &[IrStmt], fns: &[(String, Vec<IrStmt>)], loop_vars: &[Strin
                 IrStmt::Assign{..}=>"Assign", IrStmt::While{..}=>"While", _=>"other" });
         }
         stmt_writes(s, &mut assigned, fns);
+    }
+    if assigned.contains("*") {
+        return Vec::new();
     }
     if std::env::var("SH2_T").is_ok() {
         eprintln!("[hb] assigned={:?}", assigned);
@@ -187,7 +211,7 @@ fn hoist_body(body: &[IrStmt], fns: &[(String, Vec<IrStmt>)], loop_vars: &[Strin
             continue;
         }
         // `target` not read before this write in the body
-        let read_before = body.iter().take(j).any(|s| stmt_reads(s, target));
+        let read_before = body.iter().take(j).any(|s| stmt_reads(s, target, fns));
         if read_before {
             continue;
         }
@@ -196,74 +220,95 @@ fn hoist_body(body: &[IrStmt], fns: &[(String, Vec<IrStmt>)], loop_vars: &[Strin
     hoisted
 }
 
-fn stmt_reads(st: &IrStmt, var: &str) -> bool {
+fn stmt_reads(st: &IrStmt, var: &str, fns: &HoistCtx) -> bool {
     match st {
-        IrStmt::Assign { expr, .. } => expr_reads(expr, var),
-        IrStmt::Output { value, .. } => expr_reads(value, var),
-        IrStmt::WriteFile { path, content, .. } => expr_reads(path, var) || expr_reads(content, var),
-        IrStmt::Declare { init, .. } => init.as_ref().map(|i| expr_reads(i, var)).unwrap_or(false),
-        IrStmt::DeclareArray { elements, .. } => elements.iter().any(|e| expr_reads(e, var)),
-        IrStmt::If { cond, then, elsifs, else_, .. } => {
-            expr_reads(cond, var)
-                || then.iter().any(|s| stmt_reads(s, var))
-                || elsifs.iter().any(|(c, b)| expr_reads(c, var) || b.iter().any(|s| stmt_reads(s, var)))
-                || else_.iter().any(|s| stmt_reads(s, var))
+        IrStmt::Assign { expr, .. } => expr_reads(expr, var, fns),
+        IrStmt::Output { value, .. } => expr_reads(value, var, fns),
+        IrStmt::WriteFile { path, content, .. } => {
+            expr_reads(path, var, fns) || expr_reads(content, var, fns)
         }
-        IrStmt::For { iter, body, .. } => expr_reads(iter, var) || body.iter().any(|s| stmt_reads(s, var)),
-        IrStmt::While { cond, body } => expr_reads(cond, var) || body.iter().any(|s| stmt_reads(s, var)),
+        IrStmt::Declare { init, .. } => {
+            init.as_ref().map(|i| expr_reads(i, var, fns)).unwrap_or(false)
+        }
+        IrStmt::DeclareArray { elements, .. } => {
+            elements.iter().any(|e| expr_reads(e, var, fns))
+        }
+        IrStmt::If { cond, then, elsifs, else_, .. } => {
+            expr_reads(cond, var, fns)
+                || then.iter().any(|s| stmt_reads(s, var, fns))
+                || elsifs
+                    .iter()
+                    .any(|(c, b)| expr_reads(c, var, fns) || b.iter().any(|s| stmt_reads(s, var, fns)))
+                || else_.iter().any(|s| stmt_reads(s, var, fns))
+        }
+        IrStmt::For { iter, body, .. } => {
+            expr_reads(iter, var, fns) || body.iter().any(|s| stmt_reads(s, var, fns))
+        }
+        IrStmt::While { cond, body } => {
+            expr_reads(cond, var, fns) || body.iter().any(|s| stmt_reads(s, var, fns))
+        }
         IrStmt::DoWhile { body, cond, .. } => {
-            body.iter().any(|s| stmt_reads(s, var)) || expr_reads(cond, var)
+            body.iter().any(|s| stmt_reads(s, var, fns)) || expr_reads(cond, var, fns)
         }
         IrStmt::Exec { cmd, args, redirects, env, .. } => {
-            expr_reads(cmd, var)
-                || args.iter().any(|a| expr_reads(a, var))
-                || redirects.iter().any(|r| expr_reads(r, var))
-                || env.iter().any(|(_, e)| expr_reads(e, var))
+            expr_reads(cmd, var, fns)
+                || args.iter().any(|a| expr_reads(a, var, fns))
+                || redirects.iter().any(|r| expr_reads(r, var, fns))
+                || env.iter().any(|(_, e)| expr_reads(e, var, fns))
         }
-        IrStmt::Pipeline { stages, .. } => stages.iter().any(|s| s.iter().any(|st| stmt_reads(st, var))),
-        IrStmt::Return(e) => e.as_ref().map(|e| expr_reads(e, var)).unwrap_or(false),
-        IrStmt::Exit(e) => e.as_ref().map(|e| expr_reads(e, var)).unwrap_or(false),
-        IrStmt::Die { expr, .. } | IrStmt::Warn { expr, .. } => expr_reads(expr, var),
-        IrStmt::SetChildError(e) => expr_reads(e, var),
+        IrStmt::Pipeline { stages, .. } => {
+            stages.iter().any(|s| s.iter().any(|st| stmt_reads(st, var, fns)))
+        }
+        IrStmt::Return(e) => e.as_ref().map(|e| expr_reads(e, var, fns)).unwrap_or(false),
+        IrStmt::Exit(e) => e.as_ref().map(|e| expr_reads(e, var, fns)).unwrap_or(false),
+        IrStmt::Die { expr, .. } | IrStmt::Warn { expr, .. } => expr_reads(expr, var, fns),
+        IrStmt::SetChildError(e) => expr_reads(e, var, fns),
         IrStmt::Case { discriminant, clauses, .. } => {
-            expr_reads(discriminant, var)
-                || clauses.iter().any(|c| c.body.iter().any(|s| stmt_reads(s, var)))
+            expr_reads(discriminant, var, fns)
+                || clauses.iter().any(|c| c.body.iter().any(|s| stmt_reads(s, var, fns)))
         }
         IrStmt::Redirect { inner, redirects, .. } => {
-            inner.iter().any(|s| stmt_reads(s, var))
-                || redirects.iter().any(|r| expr_reads(&r.target, var))
+            inner.iter().any(|s| stmt_reads(s, var, fns))
+                || redirects.iter().any(|r| expr_reads(&r.target, var, fns))
         }
-        IrStmt::Function { body, .. } => body.iter().any(|s| stmt_reads(s, var)),
+        IrStmt::Function { body, .. } => body.iter().any(|s| stmt_reads(s, var, fns)),
         IrStmt::Subshell(b) | IrStmt::Background(b) | IrStmt::Block(b) => {
-            b.iter().any(|s| stmt_reads(s, var))
+            b.iter().any(|s| stmt_reads(s, var, fns))
         }
-        IrStmt::Expr(e) => expr_reads(e, var),
+        IrStmt::Expr(e) => expr_reads(e, var, fns),
         _ => false,
     }
 }
 
-fn expr_reads(e: &IrExpr, var: &str) -> bool {
+fn expr_reads(e: &IrExpr, var: &str, fns: &HoistCtx) -> bool {
     match e {
         IrExpr::Var(v, _) | IrExpr::Ident(v) => v == var,
-        IrExpr::Index { var: v, key, .. } => v == var || expr_reads(key, var),
-        IrExpr::BinOp { lhs, rhs, .. } => expr_reads(lhs, var) || expr_reads(rhs, var),
+        IrExpr::Index { var: v, key, .. } => v == var || expr_reads(key, var, fns),
+        IrExpr::BinOp { lhs, rhs, .. } => expr_reads(lhs, var, fns) || expr_reads(rhs, var, fns),
         IrExpr::Arith(a, _) => arith_reads(a, var),
         IrExpr::Call { func, args, .. } => {
-            call_reads_var(func, args, var) || args.iter().any(|a| expr_reads(a, var))
+            call_reads_var(func, args, var, fns)
+                || args.iter().any(|a| expr_reads(a, var, fns))
         }
-        IrExpr::MethodCall { obj, args, .. } => expr_reads(obj, var) || args.iter().any(|a| expr_reads(a, var)),
+        IrExpr::MethodCall { obj, args, .. } => {
+            expr_reads(obj, var, fns) || args.iter().any(|a| expr_reads(a, var, fns))
+        }
         IrExpr::Ternary { cond, then, else_, .. } => {
-            expr_reads(cond, var) || expr_reads(then, var) || expr_reads(else_, var)
+            expr_reads(cond, var, fns)
+                || expr_reads(then, var, fns)
+                || expr_reads(else_, var, fns)
         }
-        IrExpr::DefinedOr { expr, default, .. } => expr_reads(expr, var) || expr_reads(default, var),
+        IrExpr::DefinedOr { expr, default, .. } => {
+            expr_reads(expr, var, fns) || expr_reads(default, var, fns)
+        }
         IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
-            crate::ir::InterpPart::Expr(x) => expr_reads(x, var),
+            crate::ir::InterpPart::Expr(x) => expr_reads(x, var, fns),
             _ => false,
         }),
-        IrExpr::Capture { expr, .. } => expr_reads(expr, var),
-        IrExpr::Arrow(body) => body.iter().any(|s| stmt_reads(s, var)),
-        IrExpr::Array(elems) => elems.iter().any(|e| expr_reads(e, var)),
-        IrExpr::Object(fields) => fields.iter().any(|(_, e)| expr_reads(e, var)),
+        IrExpr::Capture { expr, .. } => expr_reads(expr, var, fns),
+        IrExpr::Arrow(body) => body.iter().any(|s| stmt_reads(s, var, fns)),
+        IrExpr::Array(elems) => elems.iter().any(|e| expr_reads(e, var, fns)),
+        IrExpr::Object(fields) => fields.iter().any(|(_, e)| expr_reads(e, var, fns)),
         _ => false,
     }
 }
@@ -370,7 +415,7 @@ fn stmt_assigns(st: &IrStmt, var: &str) -> bool {
 
 /// `fns` are the user-defined shell functions: a CALL to one can write
 /// any global its body assigns, so those names count as body-written.
-fn stmt_writes(st: &IrStmt, out: &mut HashSet<String>, fns: &[(String, Vec<IrStmt>)]) {
+fn stmt_writes(st: &IrStmt, out: &mut HashSet<String>, fns: &HoistCtx) {
     match st {
         IrStmt::Assign { targets, expr, .. } => {
             for t in targets {
@@ -397,11 +442,7 @@ fn stmt_writes(st: &IrStmt, out: &mut HashSet<String>, fns: &[(String, Vec<IrStm
         // `sh2.setArrayAppend`, `sh2.assign`) write their name arg — a
         // body that stores to a var makes it loop-carried.
         IrStmt::Expr(IrExpr::Call { func, args, .. }) => {
-            if matches!(func.as_str(), "setVar" | "setArray" | "setArrayAppend" | "assign") {
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    out.insert(n.clone());
-                }
-            }
+            record_by_name_write(func, args, out, fns);
             // A call to a user-defined shell FUNCTION writes every global
             // that function's body assigns — see the long note on the
             // `Exec` arm. The call reaches the hoist in BOTH shapes: a
@@ -539,14 +580,10 @@ fn stmt_writes(st: &IrStmt, out: &mut HashSet<String>, fns: &[(String, Vec<IrStm
 /// the store calls and user-function calls it contains. Conditions are
 /// exactly where a `step`/`apply` call hides in a game-loop body, so
 /// this path is what keeps the hoist sound there.
-fn writes_of_expr(e: &IrExpr, out: &mut HashSet<String>, fns: &[(String, Vec<IrStmt>)]) {
+fn writes_of_expr(e: &IrExpr, out: &mut HashSet<String>, fns: &HoistCtx) {
     match e {
         IrExpr::Call { func, args } => {
-            if matches!(func.as_str(), "setVar" | "setArray" | "setArrayAppend" | "assign") {
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    out.insert(n.clone());
-                }
-            }
+            record_by_name_write(func, args, out, fns);
             // the command name is `func` for a direct call and `args[0]`
             // for the `exec` lowering of a bare command
             let callee: Option<String> = if func == "exec" {
@@ -601,16 +638,54 @@ fn writes_of_expr(e: &IrExpr, out: &mut HashSet<String>, fns: &[(String, Vec<IrS
     }
 }
 
+/// Record the variable slot(s) written by a by-name store call.
+fn record_by_name_write(
+    func: &str,
+    args: &[IrExpr],
+    out: &mut HashSet<String>,
+    fns: &HoistCtx,
+) {
+    let literal_op = matches!(func, "setVar" | "setArray" | "setArrayAppend" | "assign");
+    let seam_write = is_mem_seam_call(func) && matches!(func, "memStore" | "arrayStore");
+    if !(literal_op || seam_write) {
+        return;
+    }
+    if let Some(raw) = str_arg_at(args, 0) {
+        out.insert(raw.to_string());
+        let (full, base) = mem_seam_target(raw);
+        if !base.is_empty() {
+            out.insert(base.to_string());
+        }
+        if !full.is_empty() {
+            out.insert(full.to_string());
+        }
+    } else if is_mem_seam_call(func) {
+        // A non-literal store handle can write any address-taken slot.
+        if fns.seam.dynamic {
+            out.insert("*".to_string());
+        } else {
+            out.extend(fns.seam.addr_taken.iter().cloned());
+        }
+    }
+}
+
 /// Runtime-call variable access: `getVar`/`arrayIndex` read their name
 /// arg, `param` reads its second arg, and the string-eval calls
 /// (`arith`/`test`/`caseMatch`) may reference vars by name inside their
 /// string payloads (the estree path lowers `$i` reads to
 /// `getVar("i")` calls, so a plain `Var`/`Ident` scan misses them).
-fn call_reads_var(func: &str, args: &[IrExpr], var: &str) -> bool {
+fn call_reads_var(func: &str, args: &[IrExpr], var: &str, fns: &HoistCtx) -> bool {
     if matches!(func, "getVar" | "arrayIndex" | "listVar" | "arrayItems" | "arrayLen") {
         if let Some(IrExpr::Str(n, _)) = args.first() {
             return n == var;
         }
+    }
+    if is_mem_seam_call(func) {
+        return match str_arg_at(args, 0) {
+            Some(raw) => mem_seam_matches(raw, var),
+            // A non-literal handle can alias an address-taken slot.
+            None => fns.seam.is_addr_taken(var),
+        };
     }
     if func == "param" {
         if let Some(IrExpr::Str(n, _)) = args.get(1) {
@@ -1236,4 +1311,82 @@ mod tests {
         assert!(inside, "cx=$(( px * 1000 )) was hoisted even though `px` is written by `apply` from the loop CONDITION");
     }
 
+    fn test_ctx(seam: &MemSeamScan) -> HoistCtx<'_> {
+        HoistCtx { fns: &[], seam }
+    }
+
+    #[test]
+    fn addr_of_and_mem_names_are_reads() {
+        let w = |s: &str| IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted);
+        let mut seam = MemSeamScan::default();
+        seam.addr_taken.insert("x".to_string());
+        let ctx = test_ctx(&seam);
+        assert!(call_reads_var("addrOf", &[w("p.y")], "p", &ctx));
+        assert!(call_reads_var("addrOf", &[w("p.y")], "p.y", &ctx));
+        assert!(!call_reads_var("addrOf", &[w("p.y")], "q", &ctx));
+        // A non-literal handle aliases address-taken slots only.
+        assert!(call_reads_var("memLoad", &[IrExpr::Var("h".to_string(), None)], "x", &ctx));
+        assert!(!call_reads_var("memLoad", &[IrExpr::Var("h".to_string(), None)], "y", &ctx));
+    }
+
+    #[test]
+    fn mem_store_and_array_store_write_their_handle() {
+        let w = |s: &str| IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted);
+        let seam = MemSeamScan::default();
+        let ctx = test_ctx(&seam);
+        for func in ["memStore", "arrayStore"] {
+            let call = IrExpr::Call {
+                func: func.to_string(),
+                args: vec![w("p.y")],
+            };
+            let mut writes = std::collections::HashSet::new();
+            stmt_writes(&IrStmt::Expr(call.clone()), &mut writes, &ctx);
+            assert!(writes.contains("p"), "{func} writes base p: {writes:?}");
+            assert!(writes.contains("p.y"), "{func} writes full p.y: {writes:?}");
+
+            let mut expr_writes = std::collections::HashSet::new();
+            writes_of_expr(&call, &mut expr_writes, &ctx);
+            assert!(expr_writes.contains("p"), "{func} expr writes base p: {expr_writes:?}");
+            assert!(
+                expr_writes.contains("p.y"),
+                "{func} expr writes full p.y: {expr_writes:?}"
+            );
+        }
+        let mut seam = MemSeamScan::default();
+        seam.addr_taken.insert("x".to_string());
+        let ctx = test_ctx(&seam);
+        let handle = IrExpr::Call {
+            func: "getVar".to_string(),
+            args: vec![w("h")],
+        };
+        let call = IrExpr::Call {
+            func: "memStore".to_string(),
+            args: vec![handle],
+        };
+        let mut writes = std::collections::HashSet::new();
+        stmt_writes(&IrStmt::Expr(call), &mut writes, &ctx);
+        assert!(writes.contains("x"), "memStore(handle) writes address-taken x: {writes:?}");
+        assert!(!writes.contains("y"), "memStore(handle) must not write untaken y: {writes:?}");
+    }
+
+    #[test]
+    fn mem_store_in_body_blocks_hoisting_a_read() {
+        let mut stmts = vec![
+            assign("x", IrExpr::Int(1)),
+            IrStmt::While {
+                cond: IrExpr::Int(1),
+                body: vec![
+                    assign("y", IrExpr::Var("x".to_string(), None)),
+                    IrStmt::Expr(IrExpr::Call {
+                        func: "memStore".to_string(),
+                        args: vec![IrExpr::Str("x".to_string(), StrStyle::DoubleQuoted)],
+                    }),
+                ],
+            },
+        ];
+        assert!(
+            !transform(&mut stmts),
+            "x is stored through memStore inside the loop; y = x must not hoist"
+        );
+    }
 }

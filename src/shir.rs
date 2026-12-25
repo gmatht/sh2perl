@@ -8112,7 +8112,14 @@ pub fn ast_to_ir_transforms(prog: &mut IrProgram) {
     // the map can be re-indexed at the end of this function once these
     // passes have had their say.
     let pre_transforms = prog.stmts.clone();
-    crate::transforms::apply(&mut prog.stmts);
+    // A `${!prefix*}` / `${!prefix@}` name listing reads every matching
+    // variable, so the store-eliminating transforms must leave them alone.
+    let skip: &[&str] = if crate::shir_passes::optimize::has_var_prefix_listing(prog) {
+        &["copy-propagation", "dead-store-elim", "redundant-store-elim"]
+    } else {
+        &[]
+    };
+    crate::transforms::apply_with_skip(&mut prog.stmts, skip);
     // Generalise the split-fold offer (PLAN §11 marketplace): the shared
     // `shir_passes::split_fold` pass was a finished, unit-tested
     // shIR→shIR transform with NO caller in this tree — only the C
@@ -9949,6 +9956,25 @@ use std::collections::{HashMap, HashSet};
                     // declaration is a single assignment site
                     if let [IrExpr::Str(name, _), _] = args.as_slice() {
                         site(acc, name, multi_run);
+                    }
+                }
+                // Address-taken variables are runtime handles, not constants:
+                // the pointer can read/write the store slot outside static
+                // assignment counting. A dynamic addrOf target can alias
+                // any name, so disqualify every variable.
+                if is_mem_seam_call(func) {
+                    match str_arg_at(args, 0) {
+                        Some(raw) => {
+                            let (full, base) = mem_seam_target(raw);
+                            if !full.is_empty() {
+                                acc.runtime_written.insert(full.to_string());
+                            }
+                            if !base.is_empty() {
+                                acc.runtime_written.insert(base.to_string());
+                            }
+                        }
+                        None if func == "addrOf" => acc.dynamic = true,
+                        None => {}
                     }
                 }
                 if func == "exec" || func == "builtin" {
@@ -12786,10 +12812,10 @@ pub fn arith_refs_bigint(a: &crate::ir::ArithAst, vars: &std::collections::BTree
         crate::ir::ArithAst::Assign { rhs, .. } => arith_refs_bigint(rhs, vars),
         crate::ir::ArithAst::IncDec { var, .. } => vars.contains(var),
         crate::ir::ArithAst::Sizeof(_) => false,
-        crate::ir::ArithAst::Cast { ty, .. } => matches!(
-            ty,
-            crate::ir::IrType::Int64 | crate::ir::IrType::UInt64 | crate::ir::IrType::Int32 | crate::ir::IrType::UInt32
-        ),
+        crate::ir::ArithAst::Cast { ty, arg } => match ty {
+            crate::ir::IrType::Int64 | crate::ir::IrType::UInt64 => true,
+            _ => arith_refs_bigint(arg, vars),
+        },
     }
 }
 
@@ -17612,6 +17638,12 @@ fn cond_bound_resolved(
         // Number home (see the PROOF-GATED SLOTS note). `!=`/`Ne`
         // cannot cap a range and stays None, exactly like the Arith arm.
         IrExpr::BinOp { op, lhs, rhs } => {
+            // `until cond` wraps the cond in BinOp(Not, cond, cond); handle
+            // it here before the comparison map (which returns None for Not).
+            if matches!(op, BinOpKind::Not) {
+                return cond_bound_resolved(lhs, pre, carried)
+                    .map(|(v, c, n)| (v, cmp_flip(c), n));
+            }
             let cmp = match op {
                 BinOpKind::Lt => Cmp::Lt,
                 BinOpKind::Le => Cmp::Le,
@@ -20572,6 +20604,7 @@ fn param_ir(pe: &ParameterExpansion) -> IrExpr {
         ParameterExpansionOperator::UppercaseAll => ("^^".into(), vec![]),
         ParameterExpansionOperator::LowercaseAll => (",,".into(), vec![]),
         ParameterExpansionOperator::UppercaseFirst => ("^".into(), vec![]),
+        ParameterExpansionOperator::LowercaseFirst => (",".into(), vec![]),
         ParameterExpansionOperator::RemoveLongestPrefix(p) => ("##".into(), vec![st(p)]),
         ParameterExpansionOperator::RemoveShortestPrefix(p) => ("#".into(), vec![st(p)]),
         ParameterExpansionOperator::RemoveLongestSuffix(p) => ("%%".into(), vec![st(p)]),
@@ -35120,6 +35153,7 @@ pub fn shir_to_estree(prog: &IrProgram) -> Program {
     let _verdict_guard = render_verdict_lock();
     let mut stripped = prog.clone();
     crate::shir_passes::strip_cfor(&mut stripped);
+    crate::ir::populate_var_census(&stripped);
     // builtin-op acceptance (shir-builtin-op-20260816): the estree
     // renderer treats the A1 `builtin` op as the exec it came from — its
     // dispatch already lowers exec-of-builtin to the native sync
@@ -44241,6 +44275,20 @@ fn native_capture_cat(cmd_args: &[IrExpr], stdin_file: Option<&IrExpr>) -> Optio
     Some(trim_capture(joined))
 }
 
+/// `(a, b) => sh2.collateCmp(a, b)` — locale-aware string comparator for
+/// native `sort` lifts (GNU sort order, byte order in C/POSIX).
+fn collate_cmp_arrow() -> Expr {
+    Expr::ArrowFunctionExpression {
+        params: vec![ident("a"), ident("b")],
+        body: ArrowBody::Expr(Box::new(sh2_call(
+            "collateCmp",
+            vec![ident("a"), ident("b")],
+        ))),
+        expression: true,
+        r#async: false,
+    }
+}
+
 /// `$(sort f)` / `$(sort < f)` — read, drop the trailing empty line,
 /// sort (C-locale byte order on ASCII == JS default string order — the
 /// C_LOCALE assumption), re-join with newlines. GNU sort always ends its
@@ -44330,7 +44378,7 @@ fn native_capture_sort(cmd_args: &[IrExpr], stdin_file: Option<&IrExpr>) -> Opti
             computed: false,
             optional: false,
         }),
-        arguments: vec![],
+        arguments: vec![collate_cmp_arrow()],
         optional: false,
     };
     Some(Expr::CallExpression {
@@ -44656,7 +44704,7 @@ fn native_capture_cut_sort(stages: &[IrExpr]) -> Option<Expr> {
             }],
         )
     } else {
-        method_call(fields, "sort", vec![])
+        method_call(fields, "sort", vec![collate_cmp_arrow()])
     };
     let joined = method_call(sorted, "join", vec![str_lit("\n")]);
     Some(trim_capture(read_text_map(file_expr, 0, joined)))
@@ -44831,7 +44879,7 @@ fn native_capture_printf_sort_awk(stages: &[IrExpr]) -> Option<Expr> {
             }],
         )
     } else {
-        method_call(items, "sort", vec![])
+        method_call(items, "sort", vec![collate_cmp_arrow()])
     };
     // -u: GNU sort -u suppresses repeated LINES; on canonical integer
     // spellings (the -n gate) equal keys ⇔ equal strings, and on the
@@ -49101,21 +49149,26 @@ fn sort_stage(argv: &[IrExpr]) -> Option<Expr> {
             stage_const("ka", key(stage_ident("a"))),
             stage_const("kb", key(stage_ident("b"))),
         ];
-        let (ka, kb) = if o.numeric {
+        let c = if o.numeric {
             decls.push(stage_const("na", stage_parse_float(stage_ident("ka"))));
             decls.push(stage_const("nb", stage_parse_float(stage_ident("kb"))));
-            (stage_ident("na"), stage_ident("nb"))
+            let (na, nb) = (stage_ident("na"), stage_ident("nb"));
+            Expr::ConditionalExpression {
+                test: Box::new(stage_bin("<", na.clone(), nb.clone())),
+                consequent: Box::new(int_lit_expr(-1)),
+                alternate: Box::new(Expr::ConditionalExpression {
+                    test: Box::new(stage_bin(">", na, nb)),
+                    consequent: Box::new(int_lit_expr(1)),
+                    alternate: Box::new(int_lit_expr(0)),
+                }),
+            }
         } else {
-            (stage_ident("ka"), stage_ident("kb"))
-        };
-        let c = Expr::ConditionalExpression {
-            test: Box::new(stage_bin("<", ka.clone(), kb.clone())),
-            consequent: Box::new(int_lit_expr(-1)),
-            alternate: Box::new(Expr::ConditionalExpression {
-                test: Box::new(stage_bin(">", ka, kb)),
-                consequent: Box::new(int_lit_expr(1)),
-                alternate: Box::new(int_lit_expr(0)),
-            }),
+            // Match GNU sort's locale collation (and byte order in C/POSIX)
+            // rather than JS `<`, which ignores the shell locale.
+            sh2_call(
+                "collateCmp",
+                vec![stage_ident("ka"), stage_ident("kb")],
+            )
         };
         decls.push(stage_const("c", c));
         let ret = if o.reverse {
@@ -53361,8 +53414,7 @@ fn native_capture_echo_pipeline(pipe: &IrExpr) -> Option<Expr> {
                 )),
                 alternate: Box::new(text.clone()),
             };
-            Some(method(
-                method(method(sliced, "split", vec![str_lit("\n")]), "sort", vec![]),
+            Some(                method(method(method(sliced, "split", vec![str_lit("\n")]), "sort", vec![collate_cmp_arrow()]),
                 "join",
                 vec![str_lit("\n")],
             ))
@@ -56636,10 +56688,49 @@ fn unescape_one_level(s: &str) -> String {
     out
 }
 
+/// `${!prefix*}` / `${!prefix@}` — variable-name prefix listing.  Native-
+/// lifted JS bindings are not in the runtime store, so pass their names to
+/// `sh2.varPrefix` (the runtime also scans the store and environment).
+fn try_native_prefix_listing(name: &str) -> Option<Expr> {
+    let rest = name.strip_prefix('!')?;
+    let (pfx, star) = if let Some(p) = rest.strip_suffix('*') {
+        (p, true)
+    } else if let Some(p) = rest.strip_suffix('@') {
+        (p, false)
+    } else {
+        return None;
+    };
+    if pfx.is_empty()
+        || !pfx
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !pfx.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let lifted: Vec<String> = crate::ir::prefix_listing_var_names(pfx)
+        .into_iter()
+        .filter(|n| is_lifted(n.as_str()))
+        .collect();
+    let arr = array(lifted.iter().map(|n| str_lit(n)).collect());
+    let star_lit = Expr::Literal {
+        value: serde_json::Value::Bool(star),
+        raw: None,
+        regex: None,
+    };
+    Some(sh2_call("varPrefix", vec![str_lit(pfx), arr, star_lit]))
+}
+
 fn try_native_param(args: &[IrExpr]) -> Option<Expr> {
     let [IrExpr::Str(op, _), IrExpr::Str(name, _), ..] = args else {
         return None;
     };
+    if op.is_empty() {
+        if let Some(e) = try_native_prefix_listing(name) {
+            return Some(e);
+        }
+    }
     // zsh `${(flags)var}` / `${(flag:sep:)var}` — the flag/separator
     // ride the extra args (core requests zsh-sh-go-20260814-183409 /
     // 193615 + re-filings 20260815-000728 / 001515): the native getVar
@@ -57896,10 +57987,26 @@ fn lift_walk_expr(
             // store-bound — derefGet/derefSet resolve through getVar/
             // setVar at runtime, which read the STORE (a lifted native
             // binding would desync the alias)
-            if matches!(func.as_str(), "addrVar" | "derefGet" | "derefSet") {
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    if lift_is_ident(n) && !n.starts_with('#') {
-                        excluded.insert(n.clone());
+            if func == "addrVar"
+                || func == "derefGet"
+                || func == "derefSet"
+                || is_mem_seam_call(func)
+            {
+                // The name can be a literal (addrOf("x"), addrOf("p.y"))
+                // or the handle itself (memLoad(getVar("p"))). Both the
+                // handle and the target slot must stay store-bound.
+                let raw_name: Option<&str> = match args.first() {
+                    Some(IrExpr::Str(raw, _)) => Some(raw.as_str()),
+                    Some(IrExpr::Call { func: f, args: a }) if f == "getVar" => str_arg_at(a, 0),
+                    _ => None,
+                };
+                if let Some(raw) = raw_name {
+                    let (full, base) = mem_seam_target(raw);
+                    if lift_is_ident(base) && !base.starts_with('#') {
+                        excluded.insert(base.to_string());
+                    }
+                    if lift_is_ident(full) && !full.starts_with('#') {
+                        excluded.insert(full.to_string());
                     }
                 }
             }
@@ -58531,9 +58638,10 @@ fn lift_expr_mentions(e: &IrExpr, name: &str) -> bool {
                     | "derefGet"
                     | "derefSet"
                     | "appendTo"
-            ) {
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    if n == name {
+            ) || is_mem_seam_call(func)
+            {
+                if let Some(raw) = str_arg_at(args, 0) {
+                    if mem_seam_matches(raw, name) {
                         return true;
                     }
                 }
@@ -68102,6 +68210,73 @@ mod lowering_shape_tests {
     }
 }
 
+#[cfg(test)]
+mod lift_seam_tests {
+    use super::*;
+    use crate::ir::StrStyle;
+    use std::collections::HashSet;
+
+    fn word(s: &str) -> IrExpr {
+        IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted)
+    }
+
+    fn call(func: &str, args: Vec<IrExpr>) -> IrExpr {
+        IrExpr::Call { func: func.to_string(), args }
+    }
+
+    #[test]
+    fn addr_of_and_mem_calls_exclude_names_from_lifting() {
+        let mut excluded = HashSet::new();
+        let mut string_ctx = HashSet::new();
+        lift_walk_expr(
+            &call("addrOf", vec![word("p.y")]),
+            &mut excluded,
+            &mut string_ctx,
+            false,
+        );
+        assert!(excluded.contains("p"), "base p excluded: {excluded:?}");
+
+        for func in [
+            "addrOf", "memLoad", "memStore", "memAdvance", "memFree", "memTest",
+            "arrayStore",
+        ] {
+            let mut excluded = HashSet::new();
+            let mut string_ctx = HashSet::new();
+            lift_walk_expr(
+                &call(func, vec![word("a[i]")]),
+                &mut excluded,
+                &mut string_ctx,
+                false,
+            );
+            assert!(excluded.contains("a"), "{func} excludes base a: {excluded:?}");
+        }
+
+        // A handle passed as getVar("p") is excluded too.
+        let mut excluded = HashSet::new();
+        let mut string_ctx = HashSet::new();
+        lift_walk_expr(
+            &call("memLoad", vec![call("getVar", vec![word("p")])]),
+            &mut excluded,
+            &mut string_ctx,
+            false,
+        );
+        assert!(excluded.contains("p"), "getVar handle p excluded: {excluded:?}");
+    }
+
+    #[test]
+    fn expr_mentions_sees_addr_of_and_mem_names() {
+        let addr = call("addrOf", vec![word("p.y")]);
+        assert!(lift_expr_mentions(&addr, "p"));
+        assert!(lift_expr_mentions(&addr, "p.y"));
+        assert!(!lift_expr_mentions(&addr, "q"));
+
+        let mem = call("memLoad", vec![word("a[i]")]);
+        assert!(lift_expr_mentions(&mem, "a"));
+        assert!(lift_expr_mentions(&mem, "a[i]"));
+        assert!(!lift_expr_mentions(&mem, "b"));
+    }
+}
+
 mod const_analysis_tests {
     use super::*;
 
@@ -68193,6 +68368,106 @@ mod const_analysis_tests {
         // the conservative verdict)
         let v = consts_of("if true; then y=5; fi\necho $y");
         assert_eq!(kind(&v, "y"), Some(crate::ir::VarKind::Const));
+    }
+
+    fn stmts_of(stmts: Vec<IrStmt>) -> Vec<(String, crate::ir::VarKind)> {
+        let prog = IrProgram {
+            imports: vec![],
+            requires: vec![],
+            stmts,
+            subs: vec![],
+            var_types: vec![],
+            stmt_lines: vec![],
+            var_lengths: vec![],
+            var_const: vec![],
+            var_lifetimes: vec![],
+            var_nospace: vec![],
+            var_storage: vec![],
+            var_bash_env: vec![],
+        };
+        analyze_var_const(&prog)
+    }
+
+    fn raw_assign(name: &str, expr: IrExpr) -> IrStmt {
+        IrStmt::Assign {
+            targets: vec![crate::ir::AssignTarget {
+                var: name.to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr,
+            asm: None,
+        }
+    }
+
+    fn word(s: &str) -> IrExpr {
+        IrExpr::Str(s.to_string(), crate::ir::StrStyle::DoubleQuoted)
+    }
+
+    fn seam_call(func: &str, name: &str) -> IrStmt {
+        IrStmt::Expr(IrExpr::Call {
+            func: func.to_string(),
+            args: vec![word(name)],
+        })
+    }
+
+    #[test]
+    fn addr_of_target_is_var_not_const() {
+        let v = stmts_of(vec![
+            raw_assign("x", word("5")),
+            seam_call("addrOf", "x"),
+        ]);
+        assert_eq!(kind(&v, "x"), Some(crate::ir::VarKind::Var));
+    }
+
+    #[test]
+    fn addr_of_nested_handle_marks_base_var() {
+        let v = stmts_of(vec![
+            raw_assign("p", word("1")),
+            seam_call("addrOf", "p.y"),
+        ]);
+        assert_eq!(kind(&v, "p"), Some(crate::ir::VarKind::Var));
+    }
+
+    #[test]
+    fn dynamic_addr_of_disqualifies_everything() {
+        let v = stmts_of(vec![
+            raw_assign("x", word("5")),
+            IrStmt::Expr(IrExpr::Call {
+                func: "addrOf".to_string(),
+                args: vec![IrExpr::Call {
+                    func: "getVar".to_string(),
+                    args: vec![word("h")],
+                }],
+            }),
+        ]);
+        assert_eq!(kind(&v, "x"), Some(crate::ir::VarKind::Var));
+    }
+
+    #[test]
+    fn memory_seam_names_are_var_not_const() {
+        for func in [
+            "memLoad", "memStore", "memAdvance", "memFree", "memTest", "arrayStore",
+        ] {
+            let v = stmts_of(vec![
+                raw_assign("p", word("1")),
+                seam_call(func, "p.y"),
+            ]);
+            assert_eq!(
+                kind(&v, "p"),
+                Some(crate::ir::VarKind::Var),
+                "{func} marks base p Var"
+            );
+            let v = stmts_of(vec![
+                raw_assign("a", word("1")),
+                seam_call(func, "a[i]"),
+            ]);
+            assert_eq!(
+                kind(&v, "a"),
+                Some(crate::ir::VarKind::Var),
+                "{func} marks base a Var"
+            );
+        }
     }
 }
 
@@ -68495,18 +68770,24 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = ast_to_ir(&cmds);
         let js = serde_json::to_string(&shir_to_estree(&prog)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&js).unwrap();
+        let first = v["body"][0].to_string();
         assert!(
-            !js.contains("\"then\""),
-            "lastexit-dead write must not emit the .then status closure: {js}"
+            first.contains("\"name\":\"writeText\""),
+            "native sync write missing: {js}"
+        );
+        assert!(
+            !first.contains("\"name\":\"lastExit\""),
+            "lastexit-dead write must not record a status store: {first}"
         );
         // …and the error report is still there, so a failed write is visible.
         assert!(
-            js.contains("\"catch\""),
-            "the .catch report must survive the status elision: {js}"
+            first.contains("\"name\":\"stderr\""),
+            "the failure report must survive the status elision: {first}"
         );
         assert!(
-            js.contains("Permission denied"),
-            "the EACCES report text must survive the status elision: {js}"
+            first.contains("Permission denied"),
+            "the EACCES report text must survive the status elision: {first}"
         );
     }
 
@@ -68519,9 +68800,15 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = ast_to_ir(&cmds);
         let js = serde_json::to_string(&shir_to_estree(&prog)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&js).unwrap();
+        let first = v["body"][0].to_string();
         assert!(
-            js.contains("\"then\""),
-            "a write whose $? is read must keep the .then status closure: {js}"
+            first.contains("\"name\":\"writeText\""),
+            "native sync write missing: {js}"
+        );
+        assert!(
+            first.contains("\"name\":\"lastExit\"") && first.contains("\"value\":1"),
+            "a write whose $? is read must keep the failure status update: {first}"
         );
     }
 
@@ -68540,9 +68827,15 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = ast_to_ir(&cmds);
         let js = serde_json::to_string(&shir_to_estree(&prog)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&js).unwrap();
+        let first = v["body"][0].to_string();
         assert!(
-            js.contains("\"then\""),
-            "the program-final write's status IS the exit code and must stay live: {js}"
+            first.contains("\"name\":\"writeText\""),
+            "native sync write missing: {js}"
+        );
+        assert!(
+            first.contains("\"name\":\"lastExit\"") && first.contains("\"value\":1"),
+            "the program-final write's status IS the exit code and must stay live: {first}"
         );
     }
 
@@ -68910,15 +69203,45 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
             var_bash_env: vec![],
         };
         let json = serde_json::to_string(&shir_to_estree(&prog)).unwrap();
-        assert!(json.contains("\"name\":\"mye\""), "as-binding read kept: {json}");
-        // the folded form (`r = ""`) must not appear: find the r
-        // assignment and require a non-empty RHS
-        let i = json.find("\"name\": \"r\"").or_else(|| json.find("\"name\":\"r\""))
-            .expect("r assign");
-        let rhs = &json[i..(i + 600).min(json.len())];
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // The assignment lowers to sh2.setVar("r", sh2.vars.mye ?? "").
+        // Require that store call and its non-empty fallback read of `mye`.
+        fn has_r_from_mye(v: &serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::Array(a) => a.iter().any(has_r_from_mye),
+                serde_json::Value::Object(o) => {
+                    if o.get("type").and_then(|x| x.as_str()) == Some("CallExpression") {
+                        let prop = o
+                            .get("callee")
+                            .and_then(|c| c.get("property"))
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str());
+                        if prop == Some("setVar") {
+                            if let Some(args) = o.get("arguments").and_then(|a| a.as_array()) {
+                                let target_r = args
+                                    .first()
+                                    .and_then(|a| a.get("value"))
+                                    .and_then(|x| x.as_str())
+                                    == Some("r");
+                                if target_r && args.len() >= 2 {
+                                    let rhs = args[1].to_string();
+                                    if rhs.contains("\"name\":\"vars\"")
+                                        && rhs.contains("\"name\":\"mye\"")
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    o.values().any(has_r_from_mye)
+                }
+                _ => false,
+            }
+        }
         assert!(
-            !rhs.contains("\"value\": \"\"") && !rhs.contains("\"value\":\"\""),
-            "as-binding read folded to empty: {rhs}"
+            has_r_from_mye(&v),
+            "as-binding read folded to empty / no r store from mye: {json}"
         );
     }
 

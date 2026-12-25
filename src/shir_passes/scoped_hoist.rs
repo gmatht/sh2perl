@@ -64,7 +64,10 @@
 //! this code path (they go through `ast_to_ir`), so their output is
 //! untouched byte-for-byte.
 
-use crate::ir::{AssignTarget, Decl, InterpPart, IrExpr, IrProgram, IrStmt};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_target, str_arg_at, AssignTarget, Decl, InterpPart, IrExpr,
+    IrProgram, IrStmt,
+};
 
 use super::{PassContext, Transform};
 
@@ -121,6 +124,10 @@ struct Census {
     read_in_cond: bool,
     /// A mention (read or write) precedes the top-level assignment.
     mention_before: bool,
+    /// The variable's address is taken by `addrOf`/a memory seam call.
+    /// Hoisting its assignment to a `Declare` would change the storage
+    /// the runtime handle resolves, so it must stay a top-level assign.
+    addr_taken: bool,
     /// The name is read ONLY through a shell word's TEXT (`$name` inside a
     /// `test "-n \"$x\""` operand, an all-literal `Interpolate` part) —
     /// not through an IR expression the renderers' use census sees. Such a
@@ -409,6 +416,33 @@ fn walk_expr(
             }
         }
         IrExpr::Call { func, args } => {
+            if is_mem_seam_call(func) {
+                if let Some(raw) = str_arg_at(args, 0) {
+                    let (full, base) = mem_seam_target(raw);
+                    let names: &[&str] = if full != base { &[base, full] } else { &[base] };
+                    for name in names {
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let c = out.entry((*name).to_string()).or_default();
+                        c.read = true;
+                        c.addr_taken = true;
+                        if in_cond {
+                            c.read_in_cond = true;
+                        }
+                    }
+                    for a in args.iter().skip(1) {
+                        walk_expr(a, out, in_cond, dynamic);
+                    }
+                    return;
+                }
+                // A dynamic addrOf target can alias any name; refuse every
+                // hoist in this program.
+                if func == "addrOf" {
+                    *dynamic = true;
+                    return;
+                }
+            }
             if func == "getVar" {
                 if let Some(IrExpr::Str(n, _)) = args.first() {
                     read(out, n, in_cond);
@@ -540,6 +574,7 @@ impl Transform for ScopedHoist {
                 || c.assign_sites != 1
                 || c.impure_sites != 0
                 || c.other_writes != 0
+                || c.addr_taken
                 || c.decl
                 || c.loop_bind
                 || !c.read
@@ -866,6 +901,18 @@ mod tests {
                 })])],
             };
         }
+        let before = format!("{:?}", p.stmts);
+        ScopedHoist.run(&mut p, &PassContext::default());
+        assert_eq!(before, format!("{:?}", p.stmts));
+    }
+
+    #[test]
+    fn addr_taken_var_keeps_top_level_assignment() {
+        let mut p = cond_read_program();
+        p.stmts.push(IrStmt::Expr(IrExpr::Call {
+            func: "addrOf".to_string(),
+            args: vec![str_("s")],
+        }));
         let before = format!("{:?}", p.stmts);
         ScopedHoist.run(&mut p, &PassContext::default());
         assert_eq!(before, format!("{:?}", p.stmts));

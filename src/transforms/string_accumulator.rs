@@ -43,7 +43,10 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{ArithAst, AssignTarget, InterpPart, IrExpr, IrStmt, StrStyle};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_matches, str_arg_at, ArithAst, AssignTarget, InterpPart, IrExpr,
+    IrStmt, StrStyle,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Accumulator {
@@ -726,13 +729,16 @@ fn expr_read_walk(e: &IrExpr, var: &str, found: &mut bool) {
             }
         }
         IrExpr::Call { func, args } => {
-            // `getVar("v")` / `param("", "v")` — the name is a STRING arg,
-            // so the operand walk below cannot see the reference.
+            // `getVar("v")` / `param("", "v")` / the addr/mem seam — the
+            // name is a STRING arg, so the operand walk below cannot see
+            // the reference.
             let idx = if func == "param" { 1 } else { 0 };
-            if matches!(func.as_str(), "getVar" | "param")
-                && matches!(args.get(idx), Some(IrExpr::Str(n, _)) if n == var)
-            {
-                *found = true;
+            if is_mem_seam_call(func) || func == "getVar" || func == "param" {
+                if let Some(raw) = str_arg_at(args, idx) {
+                    if mem_seam_matches(raw, var) {
+                        *found = true;
+                    }
+                }
             }
             for a in args {
                 expr_read_walk(a, var, found);
@@ -1577,5 +1583,45 @@ mod tests {
         ];
         transform(&mut stmts);
         assert!(accumulators().is_empty(), "non-literal init must refuse");
+    }
+
+    fn seam_expr(func: &str, name: &str) -> IrExpr {
+        IrExpr::Call {
+            func: func.to_string(),
+            args: vec![IrExpr::Str(name.to_string(), StrStyle::DoubleQuoted)],
+        }
+    }
+
+    #[test]
+    fn addr_of_and_mem_calls_are_reads_of_the_accumulator() {
+        let mut found = false;
+        expr_read_walk(&seam_expr("addrOf", "blk"), "blk", &mut found);
+        assert!(found, "addrOf(\"blk\") must read blk");
+
+        for func in [
+            "addrOf", "memLoad", "memStore", "memAdvance", "memFree", "memTest",
+            "arrayStore",
+        ] {
+            for raw in ["blk", "blk.tail", "blk[0]"] {
+                let mut found = false;
+                expr_read_walk(&seam_expr(func, raw), "blk", &mut found);
+                assert!(found, "{func}({raw:?}) must read blk");
+            }
+            let mut found = false;
+            expr_read_walk(&seam_expr(func, "other"), "blk", &mut found);
+            assert!(!found, "{func}(\"other\") must not read blk");
+        }
+    }
+
+    #[test]
+    fn body_mid_loop_seam_read_blocks_verdict() {
+        let body = vec![
+            append("blk", "x"),
+            IrStmt::Return(Some(seam_expr("memLoad", "blk"))),
+        ];
+        assert!(
+            body_reads_var_nonleading(&body, "blk"),
+            "a mid-loop memLoad(\"blk\") must count as a non-leading read"
+        );
     }
 }

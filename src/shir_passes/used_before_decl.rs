@@ -79,7 +79,9 @@
 
 use std::collections::HashSet;
 
-use crate::ir::{ArithAst, IrExpr, IrProgram, IrStmt};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_target, str_arg_at, ArithAst, IrExpr, IrProgram, IrStmt,
+};
 use crate::shir_passes::PassContext;
 
 /// One report: `var` is read at `stmt_pos` before any definition on the
@@ -557,6 +559,28 @@ fn walk_expr_reads(
             walk_expr_reads(rhs, pos, must_def, globals, report);
         }
         IrExpr::Call { func, args } => match func.as_str() {
+            // addrOf/memory seam resolve their literal name through the
+            // store, which is a READ for declaration analysis too.
+            _ if is_mem_seam_call(func) => {
+                if let Some(raw) = str_arg_at(args, 0) {
+                    let (full, base) = mem_seam_target(raw);
+                    if !base.is_empty() && !must_def.contains(base) {
+                        report.push(UseBeforeDeclFinding {
+                            var: base.to_string(),
+                            stmt_pos: pos,
+                        });
+                    }
+                    if !full.is_empty() && full != base && !must_def.contains(full) {
+                        report.push(UseBeforeDeclFinding {
+                            var: full.to_string(),
+                            stmt_pos: pos,
+                        });
+                    }
+                }
+                for a in args.iter().skip(1) {
+                    walk_expr_reads(a, pos, must_def, globals, report);
+                }
+            }
             // getVar("x") — a $x read
             "getVar" => {
                 if let Some(IrExpr::Str(name, _)) = args.first() {
@@ -1108,6 +1132,20 @@ fn walk_defs_reads_expr(e: &IrExpr, defs: &mut HashSet<String>, reads: &mut Hash
             walk_defs_reads_expr(rhs, defs, reads);
         }
         IrExpr::Call { func, args } => match func.as_str() {
+            _ if is_mem_seam_call(func) => {
+                if let Some(raw) = str_arg_at(args, 0) {
+                    let (full, base) = mem_seam_target(raw);
+                    if !base.is_empty() {
+                        reads.insert(base.to_string());
+                    }
+                    if !full.is_empty() {
+                        reads.insert(full.to_string());
+                    }
+                }
+                for a in args.iter().skip(1) {
+                    walk_defs_reads_expr(a, defs, reads);
+                }
+            }
             "getVar" => {
                 if let Some(IrExpr::Str(name, _)) = args.first() {
                     reads.insert(name.clone());
@@ -1486,6 +1524,20 @@ mod tests {
         let prog = IrProgram {
             stmts: vec![IrStmt::Expr(IrExpr::Call {
                 func: "getVar".to_string(),
+                args: vec![IrExpr::Str("x".to_string(), StrStyle::SingleQuoted)],
+            })],
+            ..empty_prog()
+        };
+        let f = analyze_use_before_decl(&prog);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].var, "x");
+    }
+
+    #[test]
+    fn addr_of_treated_as_read() {
+        let prog = IrProgram {
+            stmts: vec![IrStmt::Expr(IrExpr::Call {
+                func: "addrOf".to_string(),
                 args: vec![IrExpr::Str("x".to_string(), StrStyle::SingleQuoted)],
             })],
             ..empty_prog()

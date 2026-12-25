@@ -55,7 +55,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{ArithAst, IrExpr, IrProgram, IrStmt, VarLifetime};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_target, str_arg_at, ArithAst, IrExpr, IrProgram, IrStmt,
+    VarLifetime,
+};
 use crate::shir_passes::PassContext;
 
 /// The pipeline analysis: populates `ctx.var_live_ranges` (per-variable
@@ -435,6 +438,24 @@ fn walk_expr(
         }
         IrExpr::Call { func, args } => {
             match func.as_str() {
+                // addrOf and the memory seam hold runtime handles: a
+                // literal target is accessed and escapes local storage.
+                _ if is_mem_seam_call(func) => {
+                    if let Some(raw) = str_arg_at(args, 0) {
+                        let (full, base) = mem_seam_target(raw);
+                        for name in [base, full] {
+                            if name.is_empty() {
+                                continue;
+                            }
+                            access(name, pos, first, last, escapes, in_closure);
+                            escapes.insert(name.to_string());
+                        }
+                    }
+                    for a in args.iter().skip(1) {
+                        walk_expr(a, pos, first, last, escapes, in_closure);
+                    }
+                    return;
+                }
                 // getVar("x") — a $x read
                 "getVar" => {
                     if let Some(IrExpr::Str(name, _)) = args.first() {
@@ -1261,5 +1282,24 @@ mod tests {
         assert_eq!(l.last, 2);
         // The closure body also escapes v.
         assert!(l.escapes);
+    }
+
+    #[test]
+    fn addr_of_marks_target_as_escaping() {
+        let prog = IrProgram {
+            stmts: vec![
+                assign("x", IrExpr::Int(1)),
+                IrStmt::Expr(IrExpr::Call {
+                    func: "addrOf".to_string(),
+                    args: vec![IrExpr::Str("x".to_string(), StrStyle::DoubleQuoted)],
+                }),
+            ],
+            ..empty_prog()
+        };
+        let verdicts = analyze_var_lifetimes(&prog);
+        let l = verdicts.iter().find(|(n, _)| n == "x").unwrap().1;
+        assert_eq!(l.first, 1);
+        assert_eq!(l.last, 2);
+        assert!(l.escapes, "addrOf target must escape local storage");
     }
 }

@@ -50,8 +50,12 @@
 //! agnostic: every backend consumes the hoisted A1 (the rewrite is
 //! value-preserving by the guards above).
 
-use crate::ir::{ArithAst, IrExpr, IrProgram, IrStmt, InterpPart};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_target, scan_mem_seam_program, str_arg_at, ArithAst, IrExpr,
+    IrProgram, IrStmt, InterpPart, MemSeamScan,
+};
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 
 // ────────────────────────────────────────────────────────────────────────
 // function-level analysis: purity + read set + write set (one fixpoint)
@@ -69,6 +73,21 @@ struct FnInfo {
     writes: HashSet<String>,
 }
 
+/// Function analysis plus the program's memory-seam view, so recursive
+/// read/write walks can consult address-taken names through `fns` without
+/// threading another parameter through every call.
+struct Analysis {
+    fns: HashMap<String, FnInfo>,
+    seam: MemSeamScan,
+}
+
+impl Deref for Analysis {
+    type Target = HashMap<String, FnInfo>;
+    fn deref(&self) -> &Self::Target {
+        &self.fns
+    }
+}
+
 fn function_bodies(stmts: &[IrStmt]) -> HashMap<String, Vec<IrStmt>> {
     let mut out = HashMap::new();
     for st in stmts {
@@ -79,21 +98,21 @@ fn function_bodies(stmts: &[IrStmt]) -> HashMap<String, Vec<IrStmt>> {
     out
 }
 
-fn analyze_functions(prog: &IrProgram) -> HashMap<String, FnInfo> {
+fn analyze_functions(prog: &IrProgram, seam: MemSeamScan) -> Analysis {
     let mut bodies = function_bodies(&prog.stmts);
     for sub in &prog.subs {
         bodies.insert(sub.name.clone(), sub.body.clone());
     }
-    let mut info: HashMap<String, FnInfo> = HashMap::new();
+    let mut ctx = Analysis { fns: HashMap::new(), seam };
     for (name, body) in &bodies {
-        let reads = stmts_read_names(body, &info);
-        let writes = stmts_write_names(body, &info);
+        let reads = stmts_read_names(body, &ctx);
+        let writes = stmts_write_names(body, &ctx);
         let purity = body
             .iter()
-            .map(|s| stmt_purity(s, &info))
+            .map(|s| stmt_purity(s, &ctx.fns))
             .min()
             .unwrap_or(Purity::Pure);
-        info.insert(
+        ctx.fns.insert(
             name.clone(),
             FnInfo { purity, reads, writes },
         );
@@ -103,14 +122,14 @@ fn analyze_functions(prog: &IrProgram) -> HashMap<String, FnInfo> {
     loop {
         let mut changed = false;
         for (name, body) in &bodies {
-            let reads = stmts_read_names(body, &info);
-            let writes = stmts_write_names(body, &info);
+            let reads = stmts_read_names(body, &ctx);
+            let writes = stmts_write_names(body, &ctx);
             let purity = body
                 .iter()
-                .map(|s| stmt_purity(s, &info))
+                .map(|s| stmt_purity(s, &ctx.fns))
                 .min()
                 .unwrap_or(Purity::Pure);
-            let e = info.get_mut(name).unwrap();
+            let e = ctx.fns.get_mut(name).unwrap();
             if e.purity != purity || e.reads != reads || e.writes != writes {
                 e.purity = purity;
                 e.reads = reads;
@@ -122,7 +141,7 @@ fn analyze_functions(prog: &IrProgram) -> HashMap<String, FnInfo> {
             break;
         }
     }
-    info
+    ctx
 }
 
 // ── purity ─────────────────────────────────────────────────────────────
@@ -255,7 +274,7 @@ fn arith_purity(a: &ArithAst) -> Purity {
 
 // ── read sets ──────────────────────────────────────────────────────────
 
-fn stmts_read_names(stmts: &[IrStmt], fns: &HashMap<String, FnInfo>) -> HashSet<String> {
+fn stmts_read_names(stmts: &[IrStmt], fns: &Analysis) -> HashSet<String> {
     let mut out = HashSet::new();
     for st in stmts {
         collect_stmt_reads(st, fns, &mut out);
@@ -263,7 +282,7 @@ fn stmts_read_names(stmts: &[IrStmt], fns: &HashMap<String, FnInfo>) -> HashSet<
     out
 }
 
-fn collect_stmt_reads(st: &IrStmt, fns: &HashMap<String, FnInfo>, out: &mut HashSet<String>) {
+fn collect_stmt_reads(st: &IrStmt, fns: &Analysis, out: &mut HashSet<String>) {
     match st {
         IrStmt::Assign { targets, expr, .. } => {
             collect_expr_reads(expr, fns, out);
@@ -370,7 +389,7 @@ fn collect_stmt_reads(st: &IrStmt, fns: &HashMap<String, FnInfo>, out: &mut Hash
     }
 }
 
-fn collect_expr_reads(e: &IrExpr, fns: &HashMap<String, FnInfo>, out: &mut HashSet<String>) {
+fn collect_expr_reads(e: &IrExpr, fns: &Analysis, out: &mut HashSet<String>) {
     match e {
         IrExpr::Var(n, _) | IrExpr::Ident(n) => {
             out.insert(n.clone());
@@ -439,10 +458,29 @@ fn collect_expr_reads(e: &IrExpr, fns: &HashMap<String, FnInfo>, out: &mut HashS
                     }
                 }
             }
-            // literal-name ops read the NAME
-            if matches!(func.as_str(), "getVar" | "listVar" | "arrayItems" | "arrayLen" | "setVar" | "setArray" | "arrayIndex" | "idxassign") {
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    out.insert(n.clone());
+            // literal-name ops read the NAME; the addr/memory seam does too
+            let literal_name_op = matches!(
+                func.as_str(),
+                "getVar" | "listVar" | "arrayItems" | "arrayLen" | "setVar" | "setArray"
+                    | "arrayIndex" | "idxassign"
+            );
+            if literal_name_op || is_mem_seam_call(func) {
+                if let Some(raw) = str_arg_at(args, 0) {
+                    out.insert(raw.to_string());
+                    let (full, base) = mem_seam_target(raw);
+                    if !base.is_empty() {
+                        out.insert(base.to_string());
+                    }
+                    if !full.is_empty() {
+                        out.insert(full.to_string());
+                    }
+                } else if is_mem_seam_call(func) {
+                    // A non-literal handle can alias any address-taken slot.
+                    if fns.seam.dynamic {
+                        out.insert("*".to_string());
+                    } else {
+                        out.extend(fns.seam.addr_taken.iter().cloned());
+                    }
                 }
                 // the array ops carry the INDEX as an UNEXPANDED string
                 // literal (`arrayIndex("mx", "$um_i")` — a Str, not a Var),
@@ -549,7 +587,7 @@ fn bare_dollar_names(s: &str, out: &mut HashSet<String>) {
 
 // ── write sets ─────────────────────────────────────────────────────────
 
-fn stmts_write_names(stmts: &[IrStmt], fns: &HashMap<String, FnInfo>) -> HashSet<String> {
+fn stmts_write_names(stmts: &[IrStmt], fns: &Analysis) -> HashSet<String> {
     let mut out = HashSet::new();
     for st in stmts {
         collect_stmt_writes(st, fns, &mut out);
@@ -557,7 +595,7 @@ fn stmts_write_names(stmts: &[IrStmt], fns: &HashMap<String, FnInfo>) -> HashSet
     out
 }
 
-fn collect_stmt_writes(st: &IrStmt, fns: &HashMap<String, FnInfo>, out: &mut HashSet<String>) {
+fn collect_stmt_writes(st: &IrStmt, fns: &Analysis, out: &mut HashSet<String>) {
     match st {
         IrStmt::Assign { targets, expr, .. } => {
             for t in targets {
@@ -643,8 +681,32 @@ fn collect_stmt_writes(st: &IrStmt, fns: &HashMap<String, FnInfo>, out: &mut Has
                 }
             }
             if matches!(func.as_str(), "setVar" | "setArray") {
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    out.insert(n.clone());
+                if let Some(n) = str_arg_at(args, 0) {
+                    out.insert(n.to_string());
+                    let (_, base) = mem_seam_target(n);
+                    if !base.is_empty() {
+                        out.insert(base.to_string());
+                    }
+                }
+            } else if is_mem_seam_call(func)
+                && matches!(func.as_str(), "memStore" | "arrayStore")
+            {
+                if let Some(n) = str_arg_at(args, 0) {
+                    out.insert(n.to_string());
+                    let (full, base) = mem_seam_target(n);
+                    if !base.is_empty() {
+                        out.insert(base.to_string());
+                    }
+                    if !full.is_empty() {
+                        out.insert(full.to_string());
+                    }
+                } else {
+                    // A non-literal store handle can write any address-taken slot.
+                    if fns.seam.dynamic {
+                        out.insert("*".to_string());
+                    } else {
+                        out.extend(fns.seam.addr_taken.iter().cloned());
+                    }
                 }
             } else if func == "param" {
                 if let Some(IrExpr::Str(op, _)) = args.first() {
@@ -765,7 +827,7 @@ fn arith_has_status(a: &ArithAst) -> bool {
 /// The caller splices them before the loop statement.
 fn hoist_group_len(
     body: &mut Vec<IrStmt>,
-    fns: &HashMap<String, FnInfo>,
+    fns: &Analysis,
     for_var: Option<&str>,
 ) -> usize {
     if body.len() < 2 {
@@ -784,6 +846,9 @@ fn hoist_group_len(
     if let Some(v) = for_var {
         *writer_count.entry(v.to_string()).or_insert(0) += 1;
     }
+    if writer_count.contains_key("*") {
+        return 0;
+    }
 
     let mut g_writes: HashSet<String> = HashSet::new();
     let mut g_reads: HashSet<String> = HashSet::new();
@@ -800,7 +865,7 @@ fn hoist_group_len(
         collect_stmt_reads(st, fns, &mut reads);
         let reads_ok = reads
             .iter()
-            .all(|r| !writer_count.contains_key(r) || g_writes.contains(r) || r == "?");
+            .all(|r| r != "*" && (!writer_count.contains_key(r) || g_writes.contains(r) || r == "?"));
         if !reads_ok {
             break;
         }
@@ -857,7 +922,7 @@ fn stmt_hoistable(st: &IrStmt, fns: &HashMap<String, FnInfo>) -> bool {
 /// One pass over a statement list: recurse into nested bodies first,
 /// then hoist each loop's leading invariant group into the enclosing
 /// list (the loop prologue).
-fn pass(stmts: &mut Vec<IrStmt>, fns: &HashMap<String, FnInfo>) -> bool {
+fn pass(stmts: &mut Vec<IrStmt>, fns: &Analysis) -> bool {
     let mut changed = false;
     let mut i = 0;
     while i < stmts.len() {
@@ -947,7 +1012,8 @@ impl IrStmt {
 /// the program (fixpoint — inner loops hoist first, then the outer
 /// loops may grab the moved group again).
 pub fn hoist_loop_invariants(prog: &mut IrProgram) -> bool {
-    let fns = analyze_functions(prog);
+    let seam = scan_mem_seam_program(prog);
+    let fns = analyze_functions(prog, seam);
     let mut changed = false;
     loop {
         let c = pass(&mut prog.stmts, &fns);
@@ -1320,5 +1386,71 @@ mod tests {
         assert!(!hoist_loop_invariants(&mut prog), "second run must be a no-op");
         let json2 = crate::shir_json::shir_to_shir_json(&prog);
         assert_eq!(json1, json2, "deterministic at the fixpoint");
+    }
+
+    fn seam_expr(func: &str, name: &str) -> IrExpr {
+        IrExpr::Call {
+            func: func.to_string(),
+            args: vec![IrExpr::Str(name.to_string(), StrStyle::DoubleQuoted)],
+        }
+    }
+
+    fn test_ctx(seam: MemSeamScan) -> Analysis {
+        Analysis { fns: HashMap::new(), seam }
+    }
+
+    #[test]
+    fn addr_of_and_mem_calls_enter_read_sets() {
+        let fns = test_ctx(MemSeamScan::default());
+        for func in [
+            "addrOf", "memLoad", "memStore", "memAdvance", "memFree", "memTest",
+            "arrayStore",
+        ] {
+            let mut reads = std::collections::HashSet::new();
+            collect_stmt_reads(&IrStmt::Expr(seam_expr(func, "p.y")), &fns, &mut reads);
+            assert!(reads.contains("p"), "{func} reads base p: {reads:?}");
+            assert!(reads.contains("p.y"), "{func} reads full p.y: {reads:?}");
+        }
+    }
+
+    #[test]
+    fn mem_store_and_array_store_enter_write_sets() {
+        let fns = test_ctx(MemSeamScan::default());
+        for func in ["memStore", "arrayStore"] {
+            let mut writes = std::collections::HashSet::new();
+            collect_stmt_writes(&IrStmt::Expr(seam_expr(func, "a[i]")), &fns, &mut writes);
+            assert!(writes.contains("a"), "{func} writes base a: {writes:?}");
+            assert!(writes.contains("a[i]"), "{func} writes full a[i]: {writes:?}");
+        }
+        let mut writes = std::collections::HashSet::new();
+        collect_stmt_writes(&IrStmt::Expr(seam_expr("addrOf", "a")), &fns, &mut writes);
+        assert!(writes.is_empty(), "addrOf must not count as a write: {writes:?}");
+    }
+
+    #[test]
+    fn handle_mem_calls_cover_address_taken_vars_only() {
+        let mut seam = MemSeamScan::default();
+        seam.addr_taken.insert("x".to_string());
+        let fns = test_ctx(seam);
+        let handle = || IrExpr::Call {
+            func: "getVar".to_string(),
+            args: vec![IrExpr::Str("h".to_string(), StrStyle::DoubleQuoted)],
+        };
+        let read_call = IrExpr::Call {
+            func: "memLoad".to_string(),
+            args: vec![handle()],
+        };
+        let mut reads = std::collections::HashSet::new();
+        collect_stmt_reads(&IrStmt::Expr(read_call), &fns, &mut reads);
+        assert!(reads.contains("x"), "memLoad(handle) reads address-taken x: {reads:?}");
+        assert!(!reads.contains("y"), "memLoad(handle) must not read untaken y: {reads:?}");
+        let write_call = IrExpr::Call {
+            func: "memStore".to_string(),
+            args: vec![handle(), int(1)],
+        };
+        let mut writes = std::collections::HashSet::new();
+        collect_stmt_writes(&IrStmt::Expr(write_call), &fns, &mut writes);
+        assert!(writes.contains("x"), "memStore(handle) writes address-taken x: {writes:?}");
+        assert!(!writes.contains("y"), "memStore(handle) must not write untaken y: {writes:?}");
     }
 }

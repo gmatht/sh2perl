@@ -31,25 +31,29 @@
 //! `transforms.rs` (SH2_TRANSFORMS gated). Prereq: function-purity
 //! (the pure-expression gate; a local conservative fallback is used here).
 
-use crate::ir::{ArithAst, IrExpr, IrStmt};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_matches, scan_mem_seam, str_arg_at, ArithAst, IrExpr, IrStmt,
+    MemSeamScan,
+};
 
 /// Apply the transform. Returns whether anything changed.
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
+    let seam = scan_mem_seam(stmts);
     let mut c = false;
     // top-level list
-    c |= drop_redundant(stmts);
+    c |= drop_redundant(stmts, &seam);
     // function bodies (recurse)
     let mut i = 0;
     while i < stmts.len() {
         if let IrStmt::Function { name: _, body, .. } = &mut stmts[i] {
-            c |= drop_redundant(body);
+            c |= drop_redundant(body, &seam);
         }
         i += 1;
     }
     c
 }
 
-fn drop_redundant(stmts: &mut Vec<IrStmt>) -> bool {
+fn drop_redundant(stmts: &mut Vec<IrStmt>, addr: &MemSeamScan) -> bool {
     let n = stmts.len();
     let mut remove = vec![false; n];
     for i in 0..n {
@@ -66,14 +70,14 @@ fn drop_redundant(stmts: &mut Vec<IrStmt>) -> bool {
             // evaluates the iterable first).
             if let IrStmt::For { var: lv, iter, .. } = &stmts[j] {
                 if lv == &var {
-                    if expr_reads(iter, &var) {
+                    if expr_reads(iter, &var, addr) {
                         break;
                     }
                     remove[i] = true;
                     break;
                 }
             }
-            if stmt_reads(&stmts[j], &var) || indirect_observer(&stmts[j]) {
+            if stmt_reads(&stmts[j], &var, addr) || indirect_observer(&stmts[j]) {
                 break;
             }
             if scalar_assign_to(&stmts[j], &var) {
@@ -130,79 +134,96 @@ fn expr_pure(e: &IrExpr) -> bool {
     }
 }
 
-fn stmt_reads(st: &IrStmt, var: &str) -> bool {
+fn stmt_reads(st: &IrStmt, var: &str, addr: &MemSeamScan) -> bool {
     match st {
-        IrStmt::Assign { expr, .. } => expr_reads(expr, var),
-        IrStmt::Output { value, .. } => expr_reads(value, var),
-        IrStmt::WriteFile { path, content, .. } => expr_reads(path, var) || expr_reads(content, var),
-        IrStmt::Declare { init, .. } => init.as_ref().map(|i| expr_reads(i, var)).unwrap_or(false),
-        IrStmt::DeclareArray { elements, .. } => elements.iter().any(|e| expr_reads(e, var)),
+        IrStmt::Assign { expr, .. } => expr_reads(expr, var, addr),
+        IrStmt::Output { value, .. } => expr_reads(value, var, addr),
+        IrStmt::WriteFile { path, content, .. } => {
+            expr_reads(path, var, addr) || expr_reads(content, var, addr)
+        }
+        IrStmt::Declare { init, .. } => init
+            .as_ref()
+            .map(|i| expr_reads(i, var, addr))
+            .unwrap_or(false),
+        IrStmt::DeclareArray { elements, .. } => elements.iter().any(|e| expr_reads(e, var, addr)),
         IrStmt::If { cond, then, elsifs, else_, .. } => {
-            expr_reads(cond, var)
-                || then.iter().any(|s| stmt_reads(s, var))
-                || elsifs.iter().any(|(c, b)| expr_reads(c, var) || b.iter().any(|s| stmt_reads(s, var)))
-                || else_.iter().any(|s| stmt_reads(s, var))
+            expr_reads(cond, var, addr)
+                || then.iter().any(|s| stmt_reads(s, var, addr))
+                || elsifs.iter().any(|(c, b)| {
+                    expr_reads(c, var, addr) || b.iter().any(|s| stmt_reads(s, var, addr))
+                })
+                || else_.iter().any(|s| stmt_reads(s, var, addr))
         }
         IrStmt::While { cond, body } | IrStmt::For { iter: cond, body, .. } => {
-            expr_reads(cond, var) || body.iter().any(|s| stmt_reads(s, var))
+            expr_reads(cond, var, addr) || body.iter().any(|s| stmt_reads(s, var, addr))
         }
         IrStmt::DoWhile { body, cond, .. } => {
-            body.iter().any(|s| stmt_reads(s, var)) || expr_reads(cond, var)
+            body.iter().any(|s| stmt_reads(s, var, addr)) || expr_reads(cond, var, addr)
         }
         IrStmt::Exec { cmd, args, redirects, env, .. } => {
-            expr_reads(cmd, var)
-                || args.iter().any(|a| expr_reads(a, var))
-                || redirects.iter().any(|r| expr_reads(r, var))
-                || env.iter().any(|(_, e)| expr_reads(e, var))
+            expr_reads(cmd, var, addr)
+                || args.iter().any(|a| expr_reads(a, var, addr))
+                || redirects.iter().any(|r| expr_reads(r, var, addr))
+                || env.iter().any(|(_, e)| expr_reads(e, var, addr))
         }
-        IrStmt::Pipeline { stages, .. } => {
-            stages.iter().any(|s| s.iter().any(|st| stmt_reads(st, var)))
-        }
-        IrStmt::Return(e) => e.as_ref().map(|e| expr_reads(e, var)).unwrap_or(false),
-        IrStmt::Exit(e) => e.as_ref().map(|e| expr_reads(e, var)).unwrap_or(false),
-        IrStmt::Die { expr, .. } | IrStmt::Warn { expr, .. } => expr_reads(expr, var),
-        IrStmt::SetChildError(e) => expr_reads(e, var),
+        IrStmt::Pipeline { stages, .. } => stages
+            .iter()
+            .any(|s| s.iter().any(|st| stmt_reads(st, var, addr))),
+        IrStmt::Return(e) => e.as_ref().map(|e| expr_reads(e, var, addr)).unwrap_or(false),
+        IrStmt::Exit(e) => e.as_ref().map(|e| expr_reads(e, var, addr)).unwrap_or(false),
+        IrStmt::Die { expr, .. } | IrStmt::Warn { expr, .. } => expr_reads(expr, var, addr),
+        IrStmt::SetChildError(e) => expr_reads(e, var, addr),
         IrStmt::Case { discriminant, clauses, .. } => {
-            expr_reads(discriminant, var)
-                || clauses.iter().any(|c| c.body.iter().any(|s| stmt_reads(s, var)))
+            expr_reads(discriminant, var, addr)
+                || clauses
+                    .iter()
+                    .any(|c| c.body.iter().any(|s| stmt_reads(s, var, addr)))
         }
         IrStmt::Redirect { inner, redirects, .. } => {
-            inner.iter().any(|s| stmt_reads(s, var))
-                || redirects.iter().any(|r| expr_reads(&r.target, var))
+            inner.iter().any(|s| stmt_reads(s, var, addr))
+                || redirects.iter().any(|r| expr_reads(&r.target, var, addr))
         }
-        IrStmt::Function { body, .. } => body.iter().any(|s| stmt_reads(s, var)),
+        IrStmt::Function { body, .. } => {
+            body.iter().any(|s| stmt_reads(s, var, addr))
+        }
         IrStmt::Subshell(b) | IrStmt::Background(b) | IrStmt::Block(b) => {
-            b.iter().any(|s| stmt_reads(s, var))
+            b.iter().any(|s| stmt_reads(s, var, addr))
         }
-        IrStmt::Expr(e) => expr_reads(e, var),
+        IrStmt::Expr(e) => expr_reads(e, var, addr),
         _ => false,
     }
 }
 
-fn expr_reads(e: &IrExpr, var: &str) -> bool {
+fn expr_reads(e: &IrExpr, var: &str, addr: &MemSeamScan) -> bool {
     match e {
         IrExpr::Var(v, _) | IrExpr::Ident(v) => v == var,
-        IrExpr::Index { var: v, key, .. } => v == var || expr_reads(key, var),
-        IrExpr::BinOp { lhs, rhs, .. } => expr_reads(lhs, var) || expr_reads(rhs, var),
+        IrExpr::Index { var: v, key, .. } => v == var || expr_reads(key, var, addr),
+        IrExpr::BinOp { lhs, rhs, .. } => expr_reads(lhs, var, addr) || expr_reads(rhs, var, addr),
         IrExpr::Arith(a, _) => arith_reads(a, var),
         IrExpr::Call { func, args, .. } => {
-            call_reads_var(func, args, var)
+            call_reads_var(func, args, var, addr)
                 || assign_rmw_reads(func, args, var)
-                || args.iter().any(|a| expr_reads(a, var))
+                || args.iter().any(|a| expr_reads(a, var, addr))
         }
-        IrExpr::MethodCall { obj, args, .. } => expr_reads(obj, var) || args.iter().any(|a| expr_reads(a, var)),
+        IrExpr::MethodCall { obj, args, .. } => {
+            expr_reads(obj, var, addr) || args.iter().any(|a| expr_reads(a, var, addr))
+        }
         IrExpr::Ternary { cond, then, else_, .. } => {
-            expr_reads(cond, var) || expr_reads(then, var) || expr_reads(else_, var)
+            expr_reads(cond, var, addr)
+                || expr_reads(then, var, addr)
+                || expr_reads(else_, var, addr)
         }
-        IrExpr::DefinedOr { expr, default, .. } => expr_reads(expr, var) || expr_reads(default, var),
+        IrExpr::DefinedOr { expr, default, .. } => {
+            expr_reads(expr, var, addr) || expr_reads(default, var, addr)
+        }
         IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
-            crate::ir::InterpPart::Expr(x) => expr_reads(x, var),
+            crate::ir::InterpPart::Expr(x) => expr_reads(x, var, addr),
             _ => false,
         }),
-        IrExpr::Capture { expr, .. } => expr_reads(expr, var),
-        IrExpr::Arrow(body) => body.iter().any(|s| stmt_reads(s, var)),
-        IrExpr::Array(elems) => elems.iter().any(|e| expr_reads(e, var)),
-        IrExpr::Object(fields) => fields.iter().any(|(_, e)| expr_reads(e, var)),
+        IrExpr::Capture { expr, .. } => expr_reads(expr, var, addr),
+        IrExpr::Arrow(body) => body.iter().any(|s| stmt_reads(s, var, addr)),
+        IrExpr::Array(elems) => elems.iter().any(|e| expr_reads(e, var, addr)),
+        IrExpr::Object(fields) => fields.iter().any(|(_, e)| expr_reads(e, var, addr)),
         // A read BURIED in a transform-declared (Ext) node's field is a
         // read — the same arm dead_store_elim's census carries (its
         // ext_node_read_keeps_store). Without it here,
@@ -213,7 +234,7 @@ fn expr_reads(e: &IrExpr, var: &str) -> bool {
         // function then started from the previous run's cursor.
         IrExpr::Ext(n) => crate::shir_nodes::ExtExpr::children(&**n)
             .into_iter()
-            .any(|c| expr_reads(c, var)),
+            .any(|c| expr_reads(c, var, addr)),
         _ => false,
     }
 }
@@ -255,11 +276,22 @@ fn assign_rmw_reads(func: &str, args: &[IrExpr], var: &str) -> bool {
 /// arg, `param` reads its second arg, and the string-eval calls
 /// (`arith`/`test`/`caseMatch`) may reference vars by name inside their
 /// string payloads.
-fn call_reads_var(func: &str, args: &[IrExpr], var: &str) -> bool {
+fn call_reads_var(func: &str, args: &[IrExpr], var: &str, addr: &MemSeamScan) -> bool {
     if matches!(func, "getVar" | "arrayIndex") {
         if let Some(IrExpr::Str(n, _)) = args.first() {
             return n == var;
         }
+    }
+    // The address/memory seam resolves its first argument through the
+    // store at runtime. A LITERAL name observes only its own target (and
+    // the base of a nested handle); a non-literal handle can alias only
+    // variables whose address has been taken. A dynamic `addrOf` target
+    // marks every variable as taken.
+    if is_mem_seam_call(func) {
+        return match str_arg_at(args, 0) {
+            Some(n) => mem_seam_matches(n, var),
+            None => addr.is_addr_taken(var),
+        };
     }
     if func == "param" {
         if let Some(IrExpr::Str(n, _)) = args.get(1) {
@@ -323,19 +355,25 @@ fn str_maybe_reads(s: &str, var: &str) -> bool {
 /// A statement that could read `x` indirectly (a call/capture/subshell/
 /// exec/write) — conservatively stops the drop-scan.
 fn indirect_observer(st: &IrStmt) -> bool {
-    matches!(
-        st,
+    match st {
+        // Memory seam calls are judged per variable in `stmt_reads`:
+        // a literal name observes its target, and a non-literal handle
+        // observes only address-taken variables.
+        IrStmt::Expr(IrExpr::Call { func, .. }) if is_mem_seam_call(func) => false,
         IrStmt::Exec { .. }
-            | IrStmt::Subshell(_)
-            | IrStmt::Background(_)
-            | IrStmt::WriteFile { .. }
-            | IrStmt::Expr(
-                IrExpr::Call { .. }
-                    | IrExpr::Capture { .. }
-                    | IrExpr::MethodCall { .. }
-                    | IrExpr::Arrow(_)
-            )
-    ) || (matches!(st, IrStmt::Return(_) | IrStmt::Exit(_)))
+        | IrStmt::Subshell(_)
+        | IrStmt::Background(_)
+        | IrStmt::WriteFile { .. }
+        | IrStmt::Expr(
+            IrExpr::Call { .. }
+                | IrExpr::Capture { .. }
+                | IrExpr::MethodCall { .. }
+                | IrExpr::Arrow(_),
+        )
+        | IrStmt::Return(_)
+        | IrStmt::Exit(_) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -560,6 +598,201 @@ mod tests {
             },
         ];
         assert!(!transform(&mut stmts));
+        assert_eq!(stmts.len(), 2);
+    }
+
+    #[test]
+    fn addr_of_and_mem_ops_block_drop() {
+        let mut stmts = vec![
+            assign("x", int_lit(1)),
+            assign(
+                "p",
+                IrExpr::Call {
+                    func: "addrOf".to_string(),
+                    args: vec![str_lit("x")],
+                },
+            ),
+            assign(
+                "y",
+                IrExpr::Call {
+                    func: "memLoad".to_string(),
+                    args: vec![getvar("p")],
+                },
+            ),
+            assign("x", int_lit(2)),
+        ];
+        assert!(!transform(&mut stmts), "addrOf/memLoad must block the drop");
+        assert_eq!(stmts.len(), 4);
+        assert_eq!(stmts[0], assign("x", int_lit(1)));
+    }
+
+    const MEM_OPS: &[&str] = &[
+        "addrOf", "memLoad", "memStore", "memAdvance", "memFree", "memTest", "arrayStore",
+    ];
+
+    fn call(func: &str, args: Vec<IrExpr>) -> IrExpr {
+        IrExpr::Call {
+            func: func.to_string(),
+            args,
+        }
+    }
+
+    #[test]
+    fn literal_mem_seam_call_only_observes_its_named_target() {
+        for func in MEM_OPS {
+            // Non-matching literal: does not observe x.
+            let mut stmts = vec![
+                assign("x", int_lit(1)),
+                assign("y", call(func, vec![str_lit("q")])),
+                assign("x", int_lit(2)),
+            ];
+            assert!(
+                transform(&mut stmts),
+                "{func}(\"q\") must not block dropping x=1"
+            );
+            assert_eq!(stmts.len(), 2);
+            assert!(matches!(&stmts[0], IrStmt::Assign { targets, .. } if targets[0].var == "y"));
+            assert_eq!(stmts[1], assign("x", int_lit(2)));
+
+            // Matching literal observes x.
+            let mut stmts = vec![
+                assign("x", int_lit(1)),
+                assign("y", call(func, vec![str_lit("x")])),
+                assign("x", int_lit(2)),
+            ];
+            assert!(!transform(&mut stmts), "{func}(\"x\") must block dropping x=1");
+            assert_eq!(stmts.len(), 3);
+
+            // Nested handle observes its base variable.
+            let mut stmts = vec![
+                assign("x", int_lit(1)),
+                assign("y", call(func, vec![str_lit("x.tail")])),
+                assign("x", int_lit(2)),
+            ];
+            assert!(
+                !transform(&mut stmts),
+                "{func}(\"x.tail\") must block dropping x=1 via its base name"
+            );
+            assert_eq!(stmts.len(), 3);
+        }
+    }
+
+    #[test]
+    fn handle_mem_call_observes_only_address_taken_vars() {
+        // No address-taken variable: the handle cannot alias x.
+        for func in [
+            "memLoad", "memStore", "memAdvance", "memFree", "memTest", "arrayStore",
+        ] {
+            let mut stmts = vec![
+                assign("x", int_lit(1)),
+                assign("y", call(func, vec![getvar("p")])),
+                assign("x", int_lit(2)),
+            ];
+            assert!(
+                transform(&mut stmts),
+                "{func}(handle) must not block dropping non-address-taken x"
+            );
+            assert_eq!(stmts.len(), 2);
+            assert!(matches!(&stmts[0], IrStmt::Assign { targets, .. } if targets[0].var == "y"));
+            assert_eq!(stmts[1], assign("x", int_lit(2)));
+        }
+
+        // q is address-taken, x is not: a handle may observe q, not x.
+        let mut stmts = vec![
+            assign("x", int_lit(1)),
+            assign("p", call("addrOf", vec![str_lit("q")])),
+            assign("y", call("memLoad", vec![getvar("p")])),
+            assign("x", int_lit(2)),
+        ];
+        assert!(
+            transform(&mut stmts),
+            "handle aliasing q must not block dropping x=1"
+        );
+        assert_eq!(stmts.len(), 3);
+        assert_eq!(stmts[2], assign("x", int_lit(2)));
+
+        // x is address-taken: the handle may observe x, so x=1 stays.
+        for func in [
+            "memLoad", "memStore", "memAdvance", "memFree", "memTest", "arrayStore",
+        ] {
+            let mut stmts = vec![
+                assign("x", int_lit(1)),
+                assign("p", call("addrOf", vec![str_lit("x")])),
+                assign("y", call(func, vec![getvar("p")])),
+                assign("x", int_lit(2)),
+            ];
+            assert!(
+                !transform(&mut stmts),
+                "{func}(handle) must block dropping address-taken x"
+            );
+            assert_eq!(stmts.len(), 4);
+        }
+    }
+
+    #[test]
+    fn address_taken_anywhere_protects_var_from_later_handle() {
+        // `addrOf("x")` appears after the memory read, but the scanner
+        // sees the whole program, so x is still treated as address-taken.
+        let mut stmts = vec![
+            assign("x", int_lit(1)),
+            assign("y", call("memLoad", vec![getvar("p")])),
+            assign("x", int_lit(2)),
+            assign("p", call("addrOf", vec![str_lit("x")])),
+        ];
+        assert!(!transform(&mut stmts), "x is address-taken later in the list");
+        assert_eq!(stmts.len(), 4);
+    }
+
+    #[test]
+    fn dynamic_addr_of_keeps_all_variables_protected() {
+        let mut stmts = vec![
+            assign("x", int_lit(1)),
+            assign("p", call("addrOf", vec![getvar("h")])),
+            assign("y", call("memLoad", vec![getvar("p")])),
+            assign("x", int_lit(2)),
+        ];
+        assert!(
+            !transform(&mut stmts),
+            "dynamic addrOf makes every variable address-taken"
+        );
+        assert_eq!(stmts.len(), 4);
+    }
+
+    #[test]
+    fn bare_mem_call_only_blocks_its_observed_targets() {
+        for func in MEM_OPS {
+            let mut stmts = vec![
+                assign("x", int_lit(1)),
+                expr_stmt(call(func, vec![str_lit("q")])),
+                assign("x", int_lit(2)),
+            ];
+            assert!(
+                transform(&mut stmts),
+                "bare {func}(\"q\") must not block dropping x=1"
+            );
+            assert_eq!(stmts.len(), 2);
+            assert_eq!(stmts[0], expr_stmt(call(func, vec![str_lit("q")])));
+            assert_eq!(stmts[1], assign("x", int_lit(2)));
+
+            let mut stmts = vec![
+                assign("x", int_lit(1)),
+                expr_stmt(call(func, vec![str_lit("x")])),
+                assign("x", int_lit(2)),
+            ];
+            assert!(
+                !transform(&mut stmts),
+                "bare {func}(\"x\") must block dropping x=1"
+            );
+            assert_eq!(stmts.len(), 3);
+        }
+
+        // A bare non-literal handle follows the same address-taken rule.
+        let mut stmts = vec![
+            assign("x", int_lit(1)),
+            expr_stmt(call("memLoad", vec![getvar("p")])),
+            assign("x", int_lit(2)),
+        ];
+        assert!(transform(&mut stmts), "unrelated handle does not observe x");
         assert_eq!(stmts.len(), 2);
     }
 }

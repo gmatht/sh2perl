@@ -27,7 +27,10 @@
 //! optimized A1 byte-identically (the folds are value-preserving reads;
 //! the drops are provably-unobserved stores).
 
-use crate::ir::{ArithAst, InterpPart, IrExpr, IrProgram, IrStmt, StrStyle, VarKind};
+use crate::ir::{
+    is_mem_seam_call, str_arg_at, ArithAst, InterpPart, IrExpr, IrProgram, IrStmt, StrStyle,
+    VarKind,
+};
 use std::collections::{HashMap, HashSet};
 
 // ────────────────────────────────────────────────────────────────────────
@@ -88,16 +91,12 @@ pub fn expr_reads(name: &str, e: &IrExpr) -> bool {
                         return true;
                     }
                 }
-            } else if matches!(func.as_str(), "memLoad" | "memAdvance" | "memStore" | "memFree" | "arrayStore") {
-                // the mem seam + element stores resolve their first arg
-                // (a var name or handle) through the store at runtime —
-                // a literal name here is a READ of that variable (a
-                // memStore also writes through it, which likewise keeps
-                // the name alive)
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    if n == name {
-                        return true;
-                    }
+            } else if is_mem_seam_call(func) {
+                // the mem seam resolves its first arg (a var name or
+                // handle) through the store at runtime — a literal name
+                // here is a READ of that variable
+                if str_arg_at(args, 0) == Some(name) {
+                    return true;
                 }
             } else if matches!(func.as_str(), "fnCall" | "fnValue" | "callDirect") {
                 // dispatch passes string args as the callee's $1.. and
@@ -528,16 +527,12 @@ fn expr_reads_name(name: &str, e: &IrExpr) -> bool {
                         return true;
                     }
                 }
-            } else if matches!(func.as_str(), "memLoad" | "memAdvance" | "memStore" | "memFree" | "arrayStore") {
-                // the mem seam + element stores resolve their first arg
-                // (a var name or handle) through the store at runtime —
-                // a literal name here is a READ of that variable (a
-                // memStore also writes through it, which likewise keeps
-                // the name alive)
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    if n == name {
-                        return true;
-                    }
+            } else if is_mem_seam_call(func) {
+                // the mem seam resolves its first arg (a var name or
+                // handle) through the store at runtime — a literal name
+                // here is a READ of that variable
+                if str_arg_at(args, 0) == Some(name) {
+                    return true;
                 }
             } else if matches!(func.as_str(), "fnCall" | "fnValue" | "callDirect") {
                 // dispatch passes string args as the callee's $1.. and
@@ -1948,16 +1943,12 @@ fn collect_expr_read_names(e: &IrExpr, out: &mut Vec<String>) {
                 || func == "addrVar"
                 || func == "derefGet"
                 || func == "derefSet"
-                || func == "memLoad"
-                || func == "memAdvance"
-                || func == "memStore"
-                || func == "memFree"
-                || func == "arrayStore"
+                || is_mem_seam_call(func)
             {
                 // pointer indirection (&x / *x): the named slot is BOTH
                 // read and written through the reference
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    out.push(n.clone());
+                if let Some(n) = str_arg_at(args, 0) {
+                    out.push(n.to_string());
                 }
                 if func == "derefSet" {
                     if let Some(IrExpr::Str(n, _)) = args.get(1) {
@@ -2238,12 +2229,50 @@ fn collect_decl_guard(st: &IrStmt, out: &mut HashSet<String>) {
 // the combined entry — called at A1 ingress right after strip_cfor
 // ────────────────────────────────────────────────────────────────────────
 
+/// Does `name` spell a bash variable-name prefix listing `${!prefix*}` /
+/// `${!prefix@}`?  Only a plain identifier prefix counts; the `[@]` /
+/// `[*]` key-list forms and the bad-substitution `${!p*[@]}` stay on
+/// their existing paths.
+fn is_var_prefix_listing_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('!') else { return false; };
+    let Some(pfx) = rest.strip_suffix('*').or_else(|| rest.strip_suffix('@')) else {
+        return false;
+    };
+    !pfx.is_empty()
+        && pfx
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && pfx.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// True when the program contains a bash `${!prefix*}` / `${!prefix@}`
+/// name listing.  Such an expansion reads EVERY matching variable, so the
+/// const/copy-prop and dead-store passes must keep the matching stores
+/// alive (a dropped `prefix_a=x` makes the listing miss `prefix_a`).
+pub fn has_var_prefix_listing(prog: &IrProgram) -> bool {
+    let mut names: Vec<String> = Vec::new();
+    for st in &prog.stmts {
+        collect_stmt_read_names(st, &mut names);
+    }
+    for sub in &prog.subs {
+        for st in &sub.body {
+            collect_stmt_read_names(st, &mut names);
+        }
+    }
+    names.iter().any(|n| is_var_prefix_listing_name(n))
+}
+
 /// Run the A1 optimizer family. Returns true if anything changed.
 pub fn optimize(prog: &mut IrProgram) -> bool {
     let mut changed = false;
     // 182434: the const-pool arith fold
     crate::shir::const_fold_arith(prog);
     changed = true;
+    if has_var_prefix_listing(prog) {
+        // Keep every variable a `${!prefix*}` listing can observe.
+        return changed;
+    }
     // 183713: const/copy prop + DSE for Const verdicts
     changed |= const_prop(prog);
     // 182435 + go-sh-20260816-164300: never-read store drop (param reads)

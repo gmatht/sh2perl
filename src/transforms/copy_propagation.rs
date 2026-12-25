@@ -64,7 +64,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::ir::{ArithAst, IrExpr, IrStmt, StrStyle};
+use crate::ir::{scan_mem_seam, ArithAst, IrExpr, IrStmt, StrStyle};
 use crate::shir_nodes::AffixStrip;
 use crate::transforms::affix_strip_fold::{is_literal_pattern, is_plain_ident};
 use crate::transforms::const_capture_fold;
@@ -131,12 +131,15 @@ fn collect_defs(stmts: &[IrStmt], int_typed: &HashSet<String>) -> HashMap<String
     let mut values: HashMap<String, (IrExpr, bool)> = HashMap::new();
     let mut dynamic = false;
     count_assigns(stmts, &mut counts, &mut values, &mut dynamic);
-    if dynamic {
+    // Address-taken variables live in runtime handles: a folded literal
+    // would bypass the store slot that addrOf/mem ops read and write.
+    let seam = scan_mem_seam(stmts);
+    if dynamic || seam.dynamic {
         return HashMap::new();
     }
     counts
         .into_iter()
-        .filter(|(_, c)| *c == 1)
+        .filter(|(v, c)| *c == 1 && !seam.names.contains(v))
         .filter_map(|(v, _)| {
             let (e, top) = values.get(&v)?;
             if !*top {
@@ -2232,6 +2235,35 @@ mod tests {
         let mut stmts = vec![assign("out", cap), expr_stmt(getvar("out"))];
         transform(&mut stmts);
         assert!(matches!(&stmts[1], IrStmt::Expr(IrExpr::Call { func, .. }) if func == "getVar"));
+    }
+
+    #[test]
+    fn address_taken_vars_are_not_folded() {
+        let mut stmts = vec![
+            assign("x", str_lit("1")),
+            expr_stmt(IrExpr::Call {
+                func: "addrOf".to_string(),
+                args: vec![str_lit("x")],
+            }),
+            expr_stmt(IrExpr::Call {
+                func: "memStore".to_string(),
+                args: vec![getvar("p"), str_lit("0"), str_lit("char"), str_lit("2")],
+            }),
+            expr_stmt(getvar("x")),
+        ];
+        assert!(!transform(&mut stmts), "addrOf target must not fold");
+        assert_eq!(stmts[0], assign("x", str_lit("1")));
+        assert!(matches!(&stmts[3], IrStmt::Expr(IrExpr::Call { func, .. }) if func == "getVar"));
+
+        let mut field = vec![
+            assign("p", str_lit("1")),
+            expr_stmt(IrExpr::Call {
+                func: "addrOf".to_string(),
+                args: vec![str_lit("p.y")],
+            }),
+            expr_stmt(getvar("p")),
+        ];
+        assert!(!transform(&mut field), "nested handle base must not fold");
     }
 }
 // Tests generated from the Verus manifest's [pins] rows by

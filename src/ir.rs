@@ -493,6 +493,327 @@ pub enum IrExpr {
     Ext(Box<dyn crate::shir_nodes::ExtExpr>),
 }
 
+// ── Address/memory seam helpers ─────────────────────────────────────
+
+/// The address/memory seam calls emitted by pointer lowering.
+pub const MEM_SEAM_CALLS: &[&str] = &[
+    "addrOf",
+    "memLoad",
+    "memStore",
+    "memAdvance",
+    "memFree",
+    "memTest",
+    "arrayStore",
+];
+
+/// Whether `func` is one of the address/memory seam calls.
+pub fn is_mem_seam_call(func: &str) -> bool {
+    MEM_SEAM_CALLS.contains(&func)
+}
+
+/// The literal string argument at `idx`, if it is a literal.
+pub fn str_arg_at(args: &[IrExpr], idx: usize) -> Option<&str> {
+    match args.get(idx) {
+        Some(IrExpr::Str(s, _)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Normalize a by-name handle (remove leading `!`/`#` and whitespace).
+/// Returns `(full, base)`, where `base` is the part before `[`, `*`, or `.`.
+pub fn mem_seam_target(raw: &str) -> (&str, &str) {
+    let full = raw.trim_start_matches(['!', '#']).trim();
+    let base = full
+        .split(['[', '*', '.'])
+        .next()
+        .unwrap_or(full)
+        .trim();
+    (full, base)
+}
+
+/// Does a literal handle name refer to `var` (raw, full, or base)?
+pub fn mem_seam_matches(raw: &str, var: &str) -> bool {
+    let (full, base) = mem_seam_target(raw);
+    raw == var || full == var || base == var
+}
+
+/// Literal names and address-taken targets reached through the memory seam.
+#[derive(Default)]
+pub struct MemSeamScan {
+    /// Every literal target named by a seam call.
+    pub names: std::collections::HashSet<String>,
+    /// Literal targets of `addrOf` (address-taken).
+    pub addr_taken: std::collections::HashSet<String>,
+    /// A non-literal `addrOf` target exists: any variable may be taken.
+    pub dynamic: bool,
+}
+
+impl MemSeamScan {
+    /// Whether a non-literal handle may alias `var`.
+    pub fn is_addr_taken(&self, var: &str) -> bool {
+        self.dynamic || self.addr_taken.contains(var)
+    }
+}
+
+/// Scan a statement list for memory-seam names and address-taken targets.
+pub fn scan_mem_seam(stmts: &[IrStmt]) -> MemSeamScan {
+    let mut scan = MemSeamScan::default();
+    scan_mem_stmts(stmts, &mut scan);
+    scan
+}
+
+/// Scan a whole program (top-level statements and subroutines).
+pub fn scan_mem_seam_program(prog: &IrProgram) -> MemSeamScan {
+    let mut scan = MemSeamScan::default();
+    scan_mem_stmts(&prog.stmts, &mut scan);
+    for sub in &prog.subs {
+        scan_mem_stmts(&sub.body, &mut scan);
+    }
+    scan
+}
+
+fn scan_mem_stmts(stmts: &[IrStmt], scan: &mut MemSeamScan) {
+    for st in stmts {
+        scan_mem_stmt(st, scan);
+    }
+}
+
+fn scan_mem_stmt(st: &IrStmt, scan: &mut MemSeamScan) {
+    match st {
+        IrStmt::Ext(x) => {
+            for c in crate::shir_nodes::ExtNode::children(&**x) {
+                scan_mem_stmt(c, scan);
+            }
+        }
+        IrStmt::Output { value, .. } => scan_mem_expr(value, scan),
+        IrStmt::WriteFile { path, content, .. } => {
+            scan_mem_expr(path, scan);
+            scan_mem_expr(content, scan);
+        }
+        IrStmt::Assign { targets, expr, .. } => {
+            for t in targets {
+                for k in &t.indices {
+                    scan_mem_expr(k, scan);
+                }
+            }
+            scan_mem_expr(expr, scan);
+        }
+        IrStmt::Declare { init, .. } => {
+            if let Some(i) = init {
+                scan_mem_expr(i, scan);
+            }
+        }
+        IrStmt::DeclareArray { elements, .. } => {
+            for e in elements {
+                scan_mem_expr(e, scan);
+            }
+        }
+        IrStmt::If { cond, then, elsifs, else_ } => {
+            scan_mem_expr(cond, scan);
+            scan_mem_stmts(then, scan);
+            for (c, b) in elsifs {
+                scan_mem_expr(c, scan);
+                scan_mem_stmts(b, scan);
+            }
+            scan_mem_stmts(else_, scan);
+        }
+        IrStmt::Try { body, excepts, else_body, finally_body } => {
+            scan_mem_stmts(body, scan);
+            for e in excepts {
+                if let Some(m) = &e.match_expr {
+                    scan_mem_expr(m, scan);
+                }
+                scan_mem_stmts(&e.body, scan);
+            }
+            scan_mem_stmts(else_body, scan);
+            scan_mem_stmts(finally_body, scan);
+        }
+        IrStmt::For { iter, body, .. } => {
+            scan_mem_expr(iter, scan);
+            scan_mem_stmts(body, scan);
+        }
+        IrStmt::ForInit { init, cond, step, body } => {
+            scan_mem_stmts(init, scan);
+            scan_mem_expr(cond, scan);
+            scan_mem_stmts(step, scan);
+            scan_mem_stmts(body, scan);
+        }
+        IrStmt::While { cond, body } => {
+            scan_mem_expr(cond, scan);
+            scan_mem_stmts(body, scan);
+        }
+        IrStmt::DoWhile { body, cond, .. } => {
+            scan_mem_stmts(body, scan);
+            scan_mem_expr(cond, scan);
+        }
+        IrStmt::Die { expr, .. }
+        | IrStmt::Warn { expr, .. }
+        | IrStmt::SetChildError(expr) => scan_mem_expr(expr, scan),
+        IrStmt::Exec { cmd, args, redirects, env, .. } => {
+            scan_mem_expr(cmd, scan);
+            for a in args {
+                scan_mem_expr(a, scan);
+            }
+            for r in redirects {
+                scan_mem_expr(r, scan);
+            }
+            for (_, e) in env {
+                scan_mem_expr(e, scan);
+            }
+        }
+        IrStmt::Pipeline { stages, .. } => {
+            for stage in stages {
+                scan_mem_stmts(stage, scan);
+            }
+        }
+        IrStmt::Return(e) | IrStmt::Exit(e) => {
+            if let Some(e) = e {
+                scan_mem_expr(e, scan);
+            }
+        }
+        IrStmt::Case { discriminant, clauses } => {
+            scan_mem_expr(discriminant, scan);
+            for c in clauses {
+                scan_mem_stmts(&c.body, scan);
+            }
+        }
+        IrStmt::Redirect { inner, redirects } => {
+            scan_mem_stmts(inner, scan);
+            for r in redirects {
+                scan_mem_expr(&r.target, scan);
+            }
+        }
+        IrStmt::Function { body, named_blocks, .. } => {
+            scan_mem_stmts(body, scan);
+            for (_, b) in named_blocks {
+                scan_mem_stmts(b, scan);
+            }
+        }
+        IrStmt::Subshell(b) | IrStmt::Background(b) | IrStmt::Block(b) => {
+            scan_mem_stmts(b, scan);
+        }
+        IrStmt::Select { clauses } => {
+            for c in clauses {
+                if let Some(ch) = &c.ch {
+                    scan_mem_expr(ch, scan);
+                }
+                if let Some(v) = &c.value {
+                    scan_mem_expr(v, scan);
+                }
+                scan_mem_stmts(&c.body, scan);
+            }
+        }
+        IrStmt::Asm { outputs, inputs, .. } => {
+            for (_, e) in outputs {
+                scan_mem_expr(e, scan);
+            }
+            for (_, e) in inputs {
+                scan_mem_expr(e, scan);
+            }
+        }
+        IrStmt::Expr(e) => scan_mem_expr(e, scan),
+        IrStmt::Shaderize { body, .. } => scan_mem_stmts(body, scan),
+        IrStmt::Continue
+        | IrStmt::Break
+        | IrStmt::Require(_)
+        | IrStmt::RawText(_)
+        | IrStmt::Label(_)
+        | IrStmt::Goto(_) => {}
+    }
+}
+
+fn scan_mem_expr(e: &IrExpr, scan: &mut MemSeamScan) {
+    match e {
+        IrExpr::Call { func, args } => {
+            if is_mem_seam_call(func) {
+                match str_arg_at(args, 0) {
+                    Some(raw) => {
+                        let (full, base) = mem_seam_target(raw);
+                        for name in [full, base] {
+                            if name.is_empty() {
+                                continue;
+                            }
+                            scan.names.insert(name.to_string());
+                            if func == "addrOf" {
+                                scan.addr_taken.insert(name.to_string());
+                            }
+                        }
+                    }
+                    None if func == "addrOf" => scan.dynamic = true,
+                    None => {}
+                }
+            }
+            for a in args {
+                scan_mem_expr(a, scan);
+            }
+        }
+        IrExpr::MethodCall { obj, args, .. } => {
+            scan_mem_expr(obj, scan);
+            for a in args {
+                scan_mem_expr(a, scan);
+            }
+        }
+        IrExpr::Ternary { cond, then, else_, .. } => {
+            scan_mem_expr(cond, scan);
+            scan_mem_expr(then, scan);
+            scan_mem_expr(else_, scan);
+        }
+        IrExpr::DefinedOr { expr, default, .. } => {
+            scan_mem_expr(expr, scan);
+            scan_mem_expr(default, scan);
+        }
+        IrExpr::Interpolate(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(x) = p {
+                    scan_mem_expr(x, scan);
+                }
+            }
+        }
+        IrExpr::Capture { expr, .. } => scan_mem_expr(expr, scan),
+        IrExpr::Arrow(stmts) | IrExpr::Lambda { body: stmts, .. } => {
+            scan_mem_stmts(stmts, scan);
+        }
+        IrExpr::Array(items) => {
+            for item in items {
+                scan_mem_expr(item, scan);
+            }
+        }
+        IrExpr::ArrayComp { iter, elem, cond, .. } => {
+            scan_mem_expr(iter, scan);
+            scan_mem_expr(elem, scan);
+            if let Some(c) = cond {
+                scan_mem_expr(c, scan);
+            }
+        }
+        IrExpr::Index { key, .. } => scan_mem_expr(key, scan),
+        IrExpr::BinOp { lhs, rhs, .. } => {
+            scan_mem_expr(lhs, scan);
+            scan_mem_expr(rhs, scan);
+        }
+        IrExpr::Object(pairs) => {
+            for (_, v) in pairs {
+                scan_mem_expr(v, scan);
+            }
+        }
+        IrExpr::Splice(inner) => scan_mem_expr(inner, scan),
+        IrExpr::Ext(x) => {
+            for c in crate::shir_nodes::ExtExpr::children(&**x) {
+                scan_mem_expr(c, scan);
+            }
+        }
+        IrExpr::Int(_)
+        | IrExpr::Str(_, _)
+        | IrExpr::Var(_, _)
+        | IrExpr::Regex { .. }
+        | IrExpr::Range { .. }
+        | IrExpr::RawExpr(_)
+        | IrExpr::Arith(_, _)
+        | IrExpr::Bool(_)
+        | IrExpr::Json(_)
+        | IrExpr::Ident(_) => {}
+    }
+}
+
 // ── Supporting types ─────────────────────────────────────────────────
 
 /// A 1-indexed field position or range (for FieldExtract, CharExtract).
@@ -1879,6 +2200,132 @@ pub struct EmbedResult {
     pub refusals: Vec<String>,
 }
 
+/// Rewrite Perl's error variable `$!` to its English.pm spelling `$OS_ERROR`
+/// for the `--english` embed profile. Single-quoted strings and q{} / q() /
+/// q[] / q<> literals are copied untouched: there `$!` is shell text (a
+/// child `bash -c` script or a literal), not the Perl special variable.
+fn englishify_perl_error_var(src: &str) -> String {
+    let cs: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '\\' && i + 1 < cs.len() {
+            out.push(c);
+            out.push(cs[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '\'' {
+            out.push(c);
+            i += 1;
+            while i < cs.len() {
+                if cs[i] == '\\' && i + 1 < cs.len() {
+                    out.push(cs[i]);
+                    out.push(cs[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                out.push(cs[i]);
+                if cs[i] == '\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < cs.len() {
+                if cs[i] == '\\' && i + 1 < cs.len() {
+                    out.push(cs[i]);
+                    out.push(cs[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if cs[i] == '"' {
+                    out.push(cs[i]);
+                    i += 1;
+                    break;
+                }
+                if cs[i] == '$' && i + 1 < cs.len() && cs[i + 1] == '!' {
+                    out.push_str("$OS_ERROR");
+                    i += 2;
+                    continue;
+                }
+                out.push(cs[i]);
+                i += 1;
+            }
+            continue;
+        }
+        // q{...} / q(...) / q[...] / q<...> and the qq{...} spelling.
+        let q_lit = if c == 'q' && i + 1 < cs.len() && cs[i + 1] == 'q' {
+            if i + 2 < cs.len() {
+                Some(2)
+            } else {
+                None
+            }
+        } else if c == 'q' && i + 1 < cs.len() {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(skip) = q_lit {
+            let open = cs[i + skip];
+            let close = match open {
+                '{' => Some('}'),
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '<' => Some('>'),
+                _ => None,
+            };
+            let prev = if i == 0 { '\0' } else { cs[i - 1] };
+            let boundary = !(prev.is_ascii_alphanumeric() || prev == '_' || prev == '$');
+            if let Some(close) = close {
+                if boundary {
+                    for &ch in &cs[i..i + skip] {
+                        out.push(ch);
+                    }
+                    out.push(open);
+                    i += skip + 1;
+                    let mut depth = 1;
+                    while i < cs.len() {
+                        if cs[i] == '\\' && i + 1 < cs.len() {
+                            out.push(cs[i]);
+                            out.push(cs[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        out.push(cs[i]);
+                        if cs[i] == open {
+                            depth += 1;
+                        }
+                        if cs[i] == close {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        if c == '$' && i + 1 < cs.len() && cs[i + 1] == '!' {
+            out.push_str("$OS_ERROR");
+            i += 2;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// Render a shell snippet as an embeddable Perl fragment. Deterministic:
 /// declaration order follows the Vec-based first-seen order of
 /// `collect_assigned_vars` / `collect_read_vars_stmts` — never hash order
@@ -1902,6 +2349,14 @@ pub fn shir_to_perl_embed(prog: &IrProgram, ctx: &EmbedCtx) -> EmbedResult {
     // keeps the shared pass honest).
     let mut stripped = prog.clone();
     crate::shir_passes::strip_cfor(&mut stripped);
+    // Mirror the standalone renderer's perl-only native-statement rewrites
+    // (e.g. `test -f f && A || B` → status-guarded If). Without this an
+    // embed fragment falls into emit_native_binop, whose `$?` guard does
+    // not see the folded test's `$CHILD_ERROR` result.
+    crate::transforms::shir_native_stmt::transform(&mut stripped.stmts);
+    for sub in stripped.subs.iter_mut() {
+        crate::transforms::shir_native_stmt::transform(&mut sub.body);
+    }
     // builtin-op native arm (shir-builtin-op-20260816): the embed renderer
     // ACCEPTS the op — same builtin arms as the standalone renderer; no
     // erasure.
@@ -2007,11 +2462,13 @@ pub fn shir_to_perl_embed(prog: &IrProgram, ctx: &EmbedCtx) -> EmbedResult {
     if ctx.backtick_newlines {
         // Perl `qx` does NOT strip trailing newlines (bash `$()` does); the
         // standalone's command-substitution chomp is wrong inside a Perl
-        // backtick replacement. Both strip shapes go: the s-strip form
-        // (open-idiom value captures) and the `chomp $_r;` form (embed
-        // captures render chomp; see `cmd_str_to_open_perl`).
+        // backtick replacement. Drop the outer open-idiom capture trim and
+        // the native-capability `$__sh_cap` trim; internal pipeline-stage
+        // `$__cap` captures must keep their newline trim (dropping it added
+        // blank lines between stages).
         out = out.replace("$_r =~ s/\\n+\\z//; ", "");
         out = out.replace("chomp $_r; ", "");
+        out = out.replace("$__sh_cap =~ s/\\n+\\z// if defined $__sh_cap; ", "");
     }
 
     if !ctx.english_names {
@@ -2021,15 +2478,20 @@ pub fn shir_to_perl_embed(prog: &IrProgram, ctx: &EmbedCtx) -> EmbedResult {
             .replace("$ERRNO", "$!")
             .replace("$EVAL_ERROR", "$@");
     } else {
-        // Mirror of the normalizer: spell the capture idiom's core vars
-        // with English.pm names (the caller promises `use English` in
-        // the host). Exact idiom markers only — a blind `$!` replace
-        // would rewrite `$!` inside the single-quoted bash -c text and
-        // change the child's semantics.
+        // Mirror of the normalizer: spell generated Perl's core vars with
+        // English.pm names (the caller promises `use English` in the host).
+        // `$!` is rewritten only in Perl code/double-quoted strings; shell
+        // text in single-quoted or q{} strings keeps its own `$!` syntax.
         out = out.replace("local $/;", "local $INPUT_RECORD_SEPARATOR;");
-        out = out.replace("cmd failed: $!\\n", "cmd failed: $OS_ERROR\\n");
+        out = englishify_perl_error_var(&out);
     }
 
+    // A subshell condition forks through `__sh_subshell`; an embed has no
+    // standalone preamble, so include the helper (it also writes
+    // `$CHILD_ERROR`, so insert before that declaration check below).
+    if out.contains("__sh_subshell(") && !out.contains("sub __sh_subshell") {
+        out = format!("{}{}", SH_SUBSHELL_HELPER, out);
+    }
     if out.contains("$CHILD_ERROR") {
         out.insert_str(0, "our $CHILD_ERROR = 0;\n");
     }
@@ -2045,6 +2507,12 @@ pub fn shir_to_perl_embed(prog: &IrProgram, ctx: &EmbedCtx) -> EmbedResult {
     {
         out.insert_str(0, "use Carp;\n");
     }
+
+    // Helpers the shared lowering calls must be defined in the fragment
+    // too: standalone gets them from inject_renderer_helpers, and embed
+    // fragments have no standalone preamble. Insert after the our/use lines
+    // already prepended above so strict/carp compile in order.
+    out = crate::perl_generator_fixed::inject_renderer_helpers(out);
 
     // Standalone status-tracker writes that are DEAD in an embed: the ls
     // emulation emits `$ls_success = 0/1;` and `$main_exit_code =
@@ -6484,7 +6952,11 @@ fn arith_ast_to_perl_ctx(ast: &ArithAst, diag: Option<&ArithDiag>) -> String {
             };
             let r = arith_ast_to_perl_ctx(rhs, diag);
             match op.as_str() {
-                "&&" | "||" | "**" => format!("({} {} {})", l, op, r),
+                "&&" | "||" => format!("({} {} {})", l, op, r),
+                // Parenthesize both operands of `**` so a unary-minus base
+                // stays the base: bash `-6 ** 2` is `(-6) ** 2` = 36, while
+                // Perl parses `-(6) ** 2` as `-(6 ** 2)` = -36.
+                "**" => format!("(({}) ** ({}))", l, r),
                 // bash `/` truncates toward zero; wrap the dividend so
                 // int() lands on the quotient (int(a / b) == trunc).
                 //
@@ -6527,14 +6999,14 @@ fn arith_ast_to_perl_ctx(ast: &ArithAst, diag: Option<&ArithDiag>) -> String {
                 },
                 "%" => match (tok, diag) {
                     (Some(t), Some(d)) => format!(
-                        "(do {{ my $__d = __sh_num({}); if ($main::__SH2_DIV0) {{ '' }} elsif ($__d == 0) {{ warn \"$0: line \" . __LINE__ . \": {}: division by 0 (error token is \\\"{}\\\")\\n\"; $main::__SH2_DIV0 = 1; '' }} else {{ eval {{ int((__sh_num({}))) % ($__d) }} // '' }} }})",
+                        "(do {{ my $__d = __sh_num({}); if ($main::__SH2_DIV0) {{ '' }} elsif ($__d == 0) {{ warn \"$0: line \" . __LINE__ . \": {}: division by 0 (error token is \\\"{}\\\")\\n\"; $main::__SH2_DIV0 = 1; '' }} else {{ eval {{ my $__a = int((__sh_num({}))); my $__m = $__a % ($__d); $__m -= $__d if $__m != 0 && (($__m < 0) != ($__a < 0)); $__m }} // '' }} }})",
                         r,
                         perl_dq(&d.expr),
                         perl_dq(&t),
                         l
                     ),
                     _ => format!(
-                        "(do {{ my $__d = __sh_num({}); eval {{ int((__sh_num({}))) % ($__d) }} // '' }})",
+                        "(do {{ my $__d = __sh_num({}); eval {{ my $__a = int((__sh_num({}))); my $__m = $__a % ($__d); $__m -= $__d if $__m != 0 && (($__m < 0) != ($__a < 0)); $__m }} // '' }})",
                         r, l
                     ),
                 },
@@ -6629,7 +7101,8 @@ fn render_word(e: &IrExpr) -> String {
             "getVar" => args
                 .first()
                 .and_then(call_arg_str)
-                .map(|n| var_read(&n))
+                .and_then(|n| perl_var_prefix_listing(&n))
+                .or_else(|| args.first().and_then(call_arg_str).map(|n| var_read(&n)))
                 .unwrap_or_else(|| "''".to_string()),
             "split" => args
                 .first()
@@ -6945,9 +7418,106 @@ fn nested_expansion_value(t: &str) -> Option<String> {
 }
 
 /// `${var…}` parameter expansion (Call param): op, var, value/pattern...
+/// Names from the renderer's censuses that begin with `pfx` (for the
+/// estree emitter's `${!prefix*}` lowering of native-lifted bindings).
+pub(crate) fn prefix_listing_var_names(pfx: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let mut push_from = |s: &std::cell::RefCell<std::collections::HashSet<String>>| {
+        for n in s.borrow().iter() {
+            if n.starts_with(pfx) {
+                v.push(n.clone());
+            }
+        }
+    };
+    ASSIGNED_VARS.with(|s| push_from(s));
+    ARRAY_VARS.with(|s| push_from(s));
+    HASH_VARS.with(|s| push_from(s));
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Perl expression for a bash variable-name prefix listing `${!prefix*}` /
+/// `${!prefix@}`: sorted names of the currently-set program variables and
+/// environment entries matching `prefix`, joined by spaces.  Program
+/// variables are enumerated from the renderer's censuses; lowercase names
+/// live in lexicals, uppercase/env-style names are covered by `%ENV`.
+fn perl_var_prefix_listing(name: &str) -> Option<String> {
+    let rest = name.strip_prefix('!')?;
+    let pfx = rest
+        .strip_suffix('*')
+        .or_else(|| rest.strip_suffix('@'))?;
+    if pfx.is_empty()
+        || !pfx
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !pfx.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let mut cands: Vec<String> = Vec::new();
+    ASSIGNED_VARS.with(|s| {
+        for n in s.borrow().iter() {
+            if n.starts_with(pfx) {
+                cands.push(n.clone());
+            }
+        }
+    });
+    ARRAY_VARS.with(|s| {
+        for n in s.borrow().iter() {
+            if n.starts_with(pfx) {
+                cands.push(n.clone());
+            }
+        }
+    });
+    HASH_VARS.with(|s| {
+        for n in s.borrow().iter() {
+            if n.starts_with(pfx) {
+                cands.push(n.clone());
+            }
+        }
+    });
+    cands.sort();
+    cands.dedup();
+    let mut items: Vec<String> = Vec::new();
+    for n in &cands {
+        if !n
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        // Env-style names are stored in %ENV and found by the keys scan.
+        if is_env_style_var_name(n) && !scalar_phase_var(n) {
+            continue;
+        }
+        let test = if array_var(n) {
+            format!("@{}", n)
+        } else if hash_var(n) {
+            format!("%{}", n)
+        } else {
+            format!("defined ${}", n)
+        };
+        items.push(format!("({} ? '{}' : ())", test, n));
+    }
+    items.push(format!("(grep {{ /^{}/ }} keys %ENV)", pfx));
+    let list = items.join(", ");
+    Some(format!(
+        "join(' ', do {{ my %__shv; $__shv{{$_}} = 1 for ({list}); sort keys %__shv }})"
+    ))
+}
+
 fn render_param(args: &[IrExpr]) -> String {
     let op = args.first().and_then(call_arg_str).unwrap_or_default();
     let name = args.get(1).and_then(call_arg_str).unwrap_or_default();
+    if op.is_empty() {
+        if let Some(expr) = perl_var_prefix_listing(&name) {
+            return expr;
+        }
+    }
     let var = if name.is_empty() {
         "''".to_string()
     } else if !name.contains('[') && array_var(&name) {
@@ -8529,6 +9099,11 @@ fn bash_word_for(w: &IrExpr) -> String {
 /// Rebuild bash brace syntax from a parsed `brace` Call:
 /// prefix + {range/list}{range/list}… + suffix (bash expands it).
 fn bash_brace_syntax(args: &[IrExpr]) -> String {
+    // Brace syntax that bash does NOT expand (`{}`, `{word}`) stays the
+    // literal braced word, prefix and suffix included (`xargs -I {}`).
+    if let Some(lit) = brace_literal_spelling(args) {
+        return bash_quote_word(&lit);
+    }
     // A brace word inside a `bash -c` command text: emit the EXPANDED
     // words (shell-quoted, space-joined) so nested/product alternatives
     // and the between-group middles are all exact. Reconstructing `{…}`
@@ -9044,26 +9619,31 @@ fn emit_shell_cmd(out: &mut String, indent: usize, cmd: &str) {
     // 000__07_find_path_commands listed the workspace instead of the mktemp
     // tree.
     let exports = var_exports_str(cmd);
-    if let Some(expr) = pipeline_value_cmd(cmd) {
-        for line in exports.lines() {
+    // Embed fragments disable the external seam (their helpers are not in
+    // the standalone preamble), so they fall through to the self-contained
+    // bash -c path below.
+    if uu_seam_enabled() {
+        if let Some(expr) = pipeline_value_cmd(cmd) {
+            for line in exports.lines() {
+                emit_indent(out, indent);
+                out.push_str(line);
+                out.push('\n');
+            }
+            // The pipe run is the COMMAND, not the status write: when the
+            // status is unread the call must still execute — only the
+            // assignment goes (dropping the whole line ran no command at all:
+            // redirect-pid-env-binding lost its echo).
             emit_indent(out, indent);
-            out.push_str(line);
-            out.push('\n');
+            if rc_unread() {
+                out.push_str(&format!("__sh_pipe_run({}, \"pipefail\");\n", expr));
+            } else {
+                out.push_str(&format!(
+                    "$main_exit_code = $CHILD_ERROR = __sh_pipe_run({}, \"pipefail\");\n",
+                    expr
+                ));
+            }
+            return;
         }
-        // The pipe run is the COMMAND, not the status write: when the
-        // status is unread the call must still execute — only the
-        // assignment goes (dropping the whole line ran no command at all:
-        // redirect-pid-env-binding lost its echo).
-        emit_indent(out, indent);
-        if rc_unread() {
-            out.push_str(&format!("__sh_pipe_run({}, \"pipefail\");\n", expr));
-        } else {
-            out.push_str(&format!(
-                "$main_exit_code = $CHILD_ERROR = __sh_pipe_run({}, \"pipefail\");\n",
-                expr
-            ));
-        }
-        return;
     }
     for line in exports.lines() {
         emit_indent(out, indent);
@@ -9446,6 +10026,25 @@ fn brace_nested_items(v: &serde_json::Value) -> Vec<String> {
     out
 }
 
+/// The literal spelling of a brace word bash does NOT expand: one group
+/// holding no items (`{}`) or a single literal (`{word}`). Returns None when
+/// the group is a real comma list or range and must expand.
+fn brace_literal_spelling(args: &[IrExpr]) -> Option<String> {
+    let prefix = args.first().and_then(call_arg_str).unwrap_or_default();
+    let suffix = args.get(3).and_then(call_arg_str).unwrap_or_default();
+    let v = brace_json_arg(args)?;
+    let groups = v.as_array()?;
+    if groups.len() != 1 {
+        return None;
+    }
+    let items = groups[0].as_array()?;
+    match items.as_slice() {
+        [] => Some(format!("{}{}{}", prefix, "{}", suffix)),
+        [serde_json::Value::String(s)] => Some(format!("{}{{{}}}{}", prefix, s, suffix)),
+        _ => None,
+    }
+}
+
 /// Expand the brace groups Json to one item-list per group (each range
 /// entry expanded).
 fn brace_groups(v: &serde_json::Value) -> Vec<Vec<String>> {
@@ -9553,6 +10152,9 @@ pub(crate) fn brace_expand(args: &[IrExpr]) -> Vec<String> {
 /// Render a `brace` Call in word position: the expanded items joined by
 /// spaces (echo {a,b,c} → a b c).
 fn render_brace_word(args: &[IrExpr]) -> String {
+    if let Some(lit) = brace_literal_spelling(args) {
+        return format!("'{}'", lit.replace('\'', "\\\\'"));
+    }
     let items = brace_expand(args);
     if items.is_empty() {
         return "''".to_string();
@@ -9567,6 +10169,9 @@ fn render_brace_word(args: &[IrExpr]) -> String {
 /// Render a `brace` Call as a for-iterable: {1..5} → 1..5; {a..c} →
 /// ('a'..'c'); {a,b,c} → ('a','b','c').
 pub(crate) fn render_brace_iter(args: &[IrExpr]) -> String {
+    if let Some(lit) = brace_literal_spelling(args) {
+        return format!("('{}')", lit.replace('\'', "\\\\'"));
+    }
     let v = match brace_json_arg(args) {
         Some(v) => v,
         None => return "()".to_string(),
@@ -12295,7 +12900,15 @@ fn emit_echo(out: &mut String, words: &[&IrExpr], indent: usize) {
         ok(out);
         return;
     }
-    let all_literal = args.iter().all(|a| {
+    // A GLOB-tagged word (`\u{1}SH2GLOB\u{1}*.txt`) is an EXPAND-me
+    // instruction, not literal text: the literal fast path below would
+    // bake the sentinel into a `print "..."` and never call glob()
+    // (echo "*.txt" '*.txt' *.txt). Refuse the fold so render_word's
+    // glob_call path runs instead.
+    let has_glob_sentinel = args.iter().any(|a| {
+        call_arg_str(a).map_or(false, |s| s.contains('\u{1}'))
+    });
+    let all_literal = !has_glob_sentinel && args.iter().all(|a| {
         matches!(a, IrExpr::Str(_, _))
             || matches!(
                 a,
@@ -12390,9 +13003,13 @@ fn emit_echo(out: &mut String, words: &[&IrExpr], indent: usize) {
         return;
     }
     if parts.len() == 1 && !has_split {
-        // A single glob word is a LIST in Perl — wrap in join(' ', …) so
-        // the expansion space-joins like bash (echo file_*.txt).
-        if parts[0].starts_with("glob(") {
+        // A single glob word or array/list word is a LIST in Perl — wrap in
+        // join(' ', …) so the expansion space-joins like bash
+        // (echo file_*.txt; echo "${arr[@]}").
+        if parts[0].starts_with("glob(")
+            || parts[0].starts_with("__sh_glob(")
+            || parts[0].starts_with('@')
+        {
             emit_indent(out, indent);
             out.push_str(&format!("print(join(' ', {}){});\n", parts[0], nl));
         } else {
@@ -14733,6 +15350,9 @@ fn chain_or_capture(e: &IrExpr) -> Option<String> {
 /// One pipeline-expressible command (no globs/vars it cannot expand)
 /// as a `__sh_pipe_capture` expression.
 fn pipeline_leaf_capture(e: &IrExpr) -> Option<String> {
+    if !uu_seam_enabled() {
+        return None;
+    }
     let cmd = expr_to_cmd(e)?;
     let v = pipeline_value_cmd(&cmd)?;
     Some(format!("__sh_pipe_capture({})", v))
@@ -17809,11 +18429,13 @@ pub(crate) fn cmd_str_to_open_perl(cmd: &str) -> String {
     // A linear pipeline / redirection the pipeline C ABI can run + capture.
     // The rebuilt argv holds the VALUES (`$n` inside the double-quoted
     // words), not the Perl names — no ENV prelude is needed (and none would
-    // help: the command string is no longer reparsed by a shell).
-    if let Some(expr) = pipeline_value_cmd(cmd) {
-        return format!("__sh_pipe_capture({}, \"pipefail\")", expr);
-    }
+    // help: the command string is no longer reparsed by a shell). Embed
+    // fragments disable the external seam (no preamble helpers) and use the
+    // self-contained open-idiom below instead.
     if uu_seam_enabled() {
+        if let Some(expr) = pipeline_value_cmd(cmd) {
+            return format!("__sh_pipe_capture({}, \"pipefail\")", expr);
+        }
         if let Some(argv) = sh_split_simple_cmd(cmd) {
             return sh_uu_capture_expr(&argv);
         }
@@ -17842,6 +18464,14 @@ pub(crate) fn cmd_str_to_open_perl(cmd: &str) -> String {
             localize_child_exports(&exports_raw)
         )
     };
+    // Embed fragments have no seam preamble: emit the self-contained
+    // open-idiom capture (chomp form; embed's backtick rewrite strips it).
+    if !uu_seam_enabled() {
+        return format!(
+            "do {{ {}open(my $__fh, '-|', 'bash', '-c', {}) or die \"cmd failed: $!\\n\"; my $_r = do {{ local $/; <$__fh> }}; close $__fh; chomp $_r; $CHILD_ERROR = $? >> 8; $_r; }}",
+            exports, quoted,
+        );
+    }
     // Route the shell-out through the preamble helper: check_qx strips
     // the preamble, so `bash -c` wrapping a builtin (`gzip`, `cat`, …)
     // is not flagged. `__sh_pipe_capture` tries the pipeline C ABI, then

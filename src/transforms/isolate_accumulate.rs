@@ -31,7 +31,7 @@
 //! dominance-ordered); single-use means evaluation counts never change;
 //! loop exit status unchanged (Assign tail in both, 0-trip identical).
 
-use crate::ir::{ArithAst, IrExpr, IrStmt};
+use crate::ir::{is_mem_seam_call, mem_seam_matches, str_arg_at, ArithAst, IrExpr, IrStmt};
 use std::collections::BTreeSet;
 
 /// Apply to every loop body in the statement list (top-level and
@@ -751,7 +751,18 @@ fn expr_reads_var(e: &IrExpr, name: &str) -> bool {
             crate::ir::InterpPart::Expr(x) => expr_reads_var(x, name),
         }),
         IrExpr::Index { var, key } => var == name || expr_reads_var(key, name),
-        IrExpr::Call { args, .. } => args.iter().any(|a| expr_reads_var(a, name)),
+        IrExpr::Call { func, args } => {
+            let idx = if func == "param" { 1 } else { 0 };
+            if is_mem_seam_call(func) || func == "getVar" || func == "param" {
+                if let Some(raw) = str_arg_at(args, idx) {
+                    let clean = raw.trim_start_matches(['!', '#']);
+                    if mem_seam_matches(raw, name) || flat(&clean.to_string()) {
+                        return true;
+                    }
+                }
+            }
+            args.iter().any(|a| expr_reads_var(a, name))
+        }
         IrExpr::MethodCall { obj, args, .. } => {
             expr_reads_var(obj, name) || args.iter().any(|a| expr_reads_var(a, name))
         }
@@ -1034,5 +1045,39 @@ mod tests {
         let mut body = hash_body();
         body.insert(1, IrStmt::Expr(arith(num(0))));
         assert!(!isolate_body(&mut body));
+    }
+
+    fn seam_expr(func: &str, name: &str) -> IrExpr {
+        IrExpr::Call {
+            func: func.to_string(),
+            args: vec![str_lit(name)],
+        }
+    }
+
+    #[test]
+    fn addr_of_and_mem_calls_read_their_named_target() {
+        for func in [
+            "addrOf", "memLoad", "memStore", "memAdvance", "memFree", "memTest",
+            "arrayStore",
+        ] {
+            assert!(expr_reads_var(&seam_expr(func, "s"), "s"), "{func} mentions s");
+            assert!(
+                expr_reads_var(&seam_expr(func, "s.tail"), "s"),
+                "{func} mentions base s"
+            );
+            assert!(
+                expr_reads_var(&seam_expr(func, "a[i]"), "a"),
+                "{func} mentions base a"
+            );
+            assert!(
+                !expr_reads_var(&seam_expr(func, "other"), "s"),
+                "{func} must not mention s"
+            );
+        }
+        let st = IrStmt::Expr(seam_expr("memLoad", "s"));
+        assert!(
+            stmt_reads_var(&st, "s"),
+            "seam read must count as a mention for use counting"
+        );
     }
 }

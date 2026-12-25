@@ -11,7 +11,7 @@
 //! scaffold) is the proof that the migration is safe: the Perl output
 //! must be byte-identical before and after the pipeline runs.
 
-use crate::ir::{IrExpr, IrProgram, IrStmt};
+use crate::ir::{is_mem_seam_call, IrExpr, IrProgram, IrStmt};
 use crate::shir_passes::PassContext;
 
 /// StoreToNative (core request shir-passes-store-to-native-20260806):
@@ -91,11 +91,9 @@ pub fn analyze_store_only(
                         | "setArray"
                         | "setArrayAppend"
                         | "param"
-                        | "memLoad"
-                        | "memStore"
-                        | "addrOf"
                         | "assign"
-                ) {
+                ) || is_mem_seam_call(name)
+                {
                     // a by-NAME reference — the first arg is the name
                     if let Some(IrExpr::Str(n, _)) = args.first() {
                         if is_plain_var(n) {

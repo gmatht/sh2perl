@@ -557,6 +557,13 @@ fn enabled_names() -> Vec<String> {
 /// changed. Called by `ast_to_ir` after `optimize_stmts` (NOT by
 /// `ast_to_ir_raw` — raw = unoptimized).
 pub fn apply(stmts: &mut Vec<IrStmt>) -> bool {
+    apply_with_skip(stmts, &[])
+}
+
+/// Like [`apply`], but never runs the named transforms. Used when a
+/// construct needs stores preserved (bash `${!prefix*}` name listings read
+/// every matching variable, so const/DSE transforms must not drop them).
+pub fn apply_with_skip(stmts: &mut Vec<IrStmt>, skip: &[&str]) -> bool {
     // A previous compilation's per-function end-live map must never leak
     // into a transform-phase walk (test_lowering's): transform phase runs
     // pre-emission, before shir_to_estree sets it fresh. Unset = all-live.
@@ -564,6 +571,9 @@ pub fn apply(stmts: &mut Vec<IrStmt>) -> bool {
     let enabled = enabled_names();
     let mut changed = false;
     for (name, tf) in all() {
+        if skip.contains(&name) {
+            continue;
+        }
         if enabled.is_empty() || enabled.iter().any(|e| e == name) {
             if transform_applies(name) {
                 changed |= tf(stmts);

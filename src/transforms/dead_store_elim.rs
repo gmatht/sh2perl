@@ -35,7 +35,9 @@
 
 use std::collections::HashSet;
 
-use crate::ir::{ArithAst, IrExpr, IrStmt};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_target, str_arg_at, ArithAst, IrExpr, IrStmt,
+};
 
 /// Is a Call a dynamic write (eval/source/.)? The A1 carries these as
 /// `builtin("eval", …)` / `exec("eval", …)` — the command name is
@@ -627,18 +629,42 @@ fn census_expr(
                 func.as_str(),
                 "getVar" | "arrayIndex" | "param" | "byteAt" | "jsonGet" | "jsonSet"
                     | "jsonArrGet" | "jsonArrSet" | "jsonArrAppend"
-                    | "memLoad" | "memAdvance" | "memFree"
-            ) {
+            ) || is_mem_seam_call(func)
+            {
                 let idx = if func == "param" { 1 } else { 0 };
-                if let Some(IrExpr::Str(raw_n, _)) = args.get(idx) {
+                if let Some(raw_n) = str_arg_at(args, idx) {
                     // `${!name[@]}` / `${#name}` carry a leading `!`/`#`
                     // operator in the name slot; the underlying variable is
                     // `name`. Record it under its real name so its stores stay
                     // live (otherwise a scalar `s` set and probed via
                     // `${!s[@]}` looked never-read and was culled).
                     let n = raw_n.trim_start_matches(['!', '#']);
-                    let base = n.split(['[', '*']).next().unwrap_or(n).trim();
+                    let (full, base) = mem_seam_target(raw_n);
                     reads.insert(base.to_string());
+                    // addrOf/mem ops can name a nested handle ("p.y"),
+                    // whose own store name must stay live too.
+                    if is_mem_seam_call(func) || func == "arrayIndex" {
+                        if !full.is_empty() {
+                            reads.insert(full.to_string());
+                        }
+                        if is_mem_seam_call(func)
+                            && matches!(
+                                func.as_str(),
+                                "addrOf" | "memStore" | "arrayStore" | "memAdvance"
+                            )
+                        {
+                            escapes.insert(base.to_string());
+                            escapes.insert(full.to_string());
+                        }
+                    }
+                    // Address-taken storage is a live runtime handle even
+                    // when the only mention is the addrOf call itself.
+                    if func == "addrOf" {
+                        reads.insert(n.trim_end_matches(',').to_string());
+                        if let Some(h) = n.strip_suffix('^').or_else(|| n.strip_suffix(',')) {
+                            reads.insert(h.to_string());
+                        }
+                    }
                     // A trailing SINGLE-CHAR case operator baked into
                     // the name slot is still a read of the plain
                     // variable: the parser spells `${v,}` / `${v^}` as
@@ -701,12 +727,11 @@ fn census_expr(
                 }
             }
             // memStore/arrayStore write THROUGH their first-arg handle:
-            // the receiver name is both read (handle resolution) and
-            // written — its initializing stores stay live
+            // the receiver read is recorded above, so record the write
+            // that keeps its initializing stores live.
             if matches!(func.as_str(), "memStore" | "arrayStore") {
-                if let Some(IrExpr::Str(n, _)) = args.first() {
-                    reads.insert(n.clone());
-                    writes.insert(n.clone());
+                if let Some(n) = str_arg_at(args, 0) {
+                    writes.insert(n.to_string());
                 }
             }
             // fnCall/fnValue/callDirect dispatch passes its string args
@@ -902,7 +927,7 @@ fn arith_census(
     escaping: bool,
 ) {
     match a {
-        ArithAst::Var(v) => {
+        ArithAst::Var(v) | ArithAst::Ident(v) => {
             reads.insert(v.clone());
             if escaping {
                 escapes.insert(v.clone());
@@ -929,6 +954,16 @@ fn arith_census(
         ArithAst::Assign { var, rhs, .. } => {
             writes.insert(var.clone());
             arith_census(rhs, reads, writes, escapes, escaping);
+        }
+        ArithAst::IncDec { var, .. } => {
+            reads.insert(var.clone());
+            writes.insert(var.clone());
+            if escaping {
+                escapes.insert(var.clone());
+            }
+        }
+        ArithAst::Cast { arg, .. } => {
+            arith_census(arg, reads, writes, escapes, escaping);
         }
         _ => {}
     }
@@ -1390,5 +1425,26 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, vec!["IFS"], "IFS store must survive; x is genuinely dead: {stmts:?}");
+    }
+
+    #[test]
+    fn addr_of_keeps_target_store_live() {
+        let mut stmts = vec![
+            IrStmt::Assign {
+                targets: vec![AssignTarget {
+                    var: "x".to_string(),
+                    sigil: None,
+                    indices: vec![],
+                }],
+                expr: str_("5"),
+                asm: None,
+            },
+            IrStmt::Expr(IrExpr::Call {
+                func: "addrOf".to_string(),
+                args: vec![str_("x")],
+            }),
+        ];
+        transform(&mut stmts);
+        assert_eq!(stmts.len(), 2, "addrOf target must stay live: {stmts:?}");
     }
 }

@@ -18,7 +18,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::ir::{ArithAst, InterpPart, IrExpr, IrProgram, IrStmt};
+use crate::ir::{
+    is_mem_seam_call, mem_seam_target, str_arg_at, ArithAst, InterpPart, IrExpr, IrProgram, IrStmt,
+};
 
 use super::bounds::{TripCtx, trip_of_loop};
 
@@ -1355,6 +1357,16 @@ fn var_mentions(e: &IrExpr, out: &mut Vec<String>) {
                 if let Some(IrExpr::Str(n, _)) = args.first() {
                     out.push(n.clone());
                 }
+            } else if is_mem_seam_call(func) {
+                if let Some(raw) = str_arg_at(args, 0) {
+                    let (full, base) = mem_seam_target(raw);
+                    if !base.is_empty() {
+                        out.push(base.to_string());
+                    }
+                    if !full.is_empty() && full != base {
+                        out.push(full.to_string());
+                    }
+                }
             }
             for a in args {
                 var_mentions(a, out);
@@ -1630,5 +1642,35 @@ mod tests {
         ]);
         let c = census(&p);
         assert!(!c.lists.contains_key("s"), "keys: {:?}", c.lists.keys());
+    }
+
+    #[test]
+    fn addr_of_and_mem_calls_mention_base_and_handle_names() {
+        let word = |s: &str| IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted);
+        for func in [
+            "addrOf", "memLoad", "memStore", "memAdvance", "memFree", "memTest",
+            "arrayStore",
+        ] {
+            let e = IrExpr::Call {
+                func: func.to_string(),
+                args: vec![word("p.y")],
+            };
+            let mut out = vec![];
+            var_mentions(&e, &mut out);
+            assert!(out.contains(&"p".to_string()), "{func} must mention base p: {out:?}");
+            assert!(
+                out.contains(&"p.y".to_string()),
+                "{func} must mention full p.y: {out:?}"
+            );
+            assert!(!out.contains(&"q".to_string()), "{func} must not mention q: {out:?}");
+        }
+        let e = IrExpr::Call {
+            func: "memLoad".to_string(),
+            args: vec![word("a[i]")],
+        };
+        let mut out = vec![];
+        var_mentions(&e, &mut out);
+        assert!(out.contains(&"a".to_string()), "base a: {out:?}");
+        assert!(out.contains(&"a[i]".to_string()), "full a[i]: {out:?}");
     }
 }
