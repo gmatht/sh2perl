@@ -10,7 +10,7 @@ my $__argc = @ARGV;
 sub f {
     local @__sh_args = @_;
     my $__argc = @__sh_args;
-    my $x = "1";
+    my $x = ("1" // '');
     return $x;
 }
 print(f(), "\n");

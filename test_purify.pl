@@ -352,7 +352,10 @@ sub count_matching_leading_lines {
 assert_rewrites_backticks(
     'backtick command substitution',
     "print `echo hi`\n",
-    qr/(['"])hi\1\s*\.\s*"\\n"/,
+    # The embed path wraps the lowered fragment in the fork/pipe __bt
+    # capture so the substitution has real subshell semantics; its `echo hi`
+    # body must lower to the native Perl print with the same output.
+    qr/print\s+__bt\(do\s*\{.*?open\(my\s+\$__bt_child_out,\s*'-\|'\).*?print\s+"hi\\n";.*?close\s+\$__bt_child_out;/s,
 );
 
 assert_rewrites_backticks(

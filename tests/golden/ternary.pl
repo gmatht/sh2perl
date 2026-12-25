@@ -10,9 +10,9 @@ sub __sh_str {
 my $x;
 my $y;
 
-$x = int(((1 > 0) ? 10 : 20));
+$x = (int(((1 > 0) ? 10 : 20)) // '');
 print(join(' ', grep { defined($_) && length($_) } split(/\s+/, __sh_str($x))), "\n");
-$y = int((0 ? 1 : 2));
+$y = (int((0 ? 1 : 2)) // '');
 print(join(' ', grep { defined($_) && length($_) } split(/\s+/, __sh_str($y))), "\n");
 $? = 0 << 8;
 

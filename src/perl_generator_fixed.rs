@@ -4892,9 +4892,25 @@ sub __sh_str {
 }
 "#;
 
+/// Shell single-quote a runtime value so the pipeline parser sees one argv.
+/// Standalone renders get this from the external-command seam preamble; an
+/// embed fragment has no seam preamble, so inject it on its own marker.
+pub const Q_PREAMBLE: &str = r#"sub __sh_q {
+    my $s = shift;
+    $s = '' unless defined $s;
+    $s =~ s/'/'\\''/g;
+    return "'$s'";
+}
+"#;
+
 /// True when the rendered program needs `__sh_str` defined.
 pub fn needs_str_helper(perl_src: &str) -> bool {
     perl_src.contains("__sh_str(")
+}
+
+/// True when the rendered program needs `__sh_q` defined.
+pub fn needs_q_helper(perl_src: &str) -> bool {
+    perl_src.contains("__sh_q(")
 }
 
 /// True when the rendered program needs `__sh_num` defined.
@@ -4913,7 +4929,7 @@ pub fn inject_renderer_helpers(mut src: String) -> String {
     // `sub` is file scope: a helper must precede the first use, and Perl
     // resolves a named sub called without parens at compile time, so each one
     // is injected right after the `use` block, before any statement runs.
-    let helpers: [(fn(&str) -> bool, &str); 7] = [
+    let helpers: [(fn(&str) -> bool, &str); 8] = [
         (needs_num_helper, NUM_PREAMBLE),
         (needs_str_helper, STR_PREAMBLE),
         (needs_fn_status_helper, FN_STATUS_PREAMBLE),
@@ -4921,6 +4937,7 @@ pub fn inject_renderer_helpers(mut src: String) -> String {
         (needs_pos_slice_helper, SLICE_PREAMBLE),
         (needs_glob_helper, GLOB_PREAMBLE),
         (needs_affix_helper, AFFIX_PREAMBLE),
+        (needs_q_helper, Q_PREAMBLE),
     ];
     for (needed, preamble) in helpers {
         let marker = preamble

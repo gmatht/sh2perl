@@ -5,6 +5,7 @@ use Getopt::Long;
 use IPC::Open3;
 use Symbol 'gensym';
 use IO::Select;
+use FindBin ();
 
 # Command line options
 my $help = 0;
@@ -27,7 +28,7 @@ GetOptions(
     'verbose|v' => \$verbose,
     'inplace|i' => \$inplace,
     'output|o=s' => \$output_file,
-    'otranspilerl-path=s' => \$otranspilerl_path,
+    'otranspilerl-cli-path|otranspilerl-path=s' => \$otranspilerl_path,
 ) or die "Error in command line arguments\n";
 
 if ($help) {
@@ -36,6 +37,17 @@ if ($help) {
 }
 
 # Try to load PPI, die if not available (after help check so --help works without PPI)
+if (!eval { require PPI; require PPI::Find; 1 }) {
+    # Prefer the system package (CI installs libppi-perl). If it is absent,
+    # use the checked-in pure-Perl fallback so a plain shell works too.
+    my $vendor = "$FindBin::RealBin/vendor/perl5";
+    if (-d $vendor) {
+        unshift @INC, $vendor;
+        # Params::Util ships an XS accelerator in the distro package; the
+        # vendored copy is pure Perl, so select its PP implementation.
+        $ENV{PERL_PARAMS_UTIL_PP} = 1;
+    }
+}
 eval {
     require PPI;
     require PPI::Find;
@@ -280,9 +292,8 @@ sub purify_perl_code {
     # Deduplicated; prepending is safe — `use` is compile-time, `our` is
     # package-wide and the assignments run before any fragment executes.
     if (length $EMBED_PREAMBLE) {
-        my %seen;
-        my @uniq = grep { !$seen{$_}++ } split /\n/, $EMBED_PREAMBLE;
-        my $need = join("\n", @uniq) . "\n";
+        my $need = $EMBED_PREAMBLE;
+        $need .= "\n" unless $need =~ /\n\z/;
         if ($serialized !~ /\Q$need\E/) {
             $serialized = $need . $serialized;
         }
@@ -293,6 +304,10 @@ sub purify_perl_code {
 
 sub process_system_calls_string {
     my ($content) = @_;
+
+    # PPI parsing is expensive on large generated fragments; skip it when
+    # there is no `system` word that the finder below could match.
+    return $content unless $content =~ /\bsystem\b/;
 
     my $document = PPI::Document->new(\$content);
     return $content unless $document;
@@ -524,6 +539,8 @@ sub _replace_system_in_expr {
 
 sub rewrite_banned_substrings_in_plain_strings {
     my ($content) = @_;
+    # No quote can contain either marker if neither appears anywhere.
+    return $content unless $content =~ /system|`/;
     my $doc = PPI::Document->new(\$content);
     return $content unless $doc;
 
@@ -649,10 +666,10 @@ sub process_single_backtick_string {
         # capture_stdout pattern (local *STDOUT; open STDOUT, '>', \$cap)
         # + __bt (list/scalar context) — the same wrapper the generator's
         # standalone capture_stdout uses.
-        my $embed = convert_shell_to_perl_embed($command);
-        if (defined $embed) {
-            my ($pre, $body) = split_embed_fragment($embed);
-            $EMBED_PREAMBLE .= $pre;
+                    my $embed = convert_shell_to_perl_embed($command);
+            if (defined $embed) {
+                my ($pre, $body) = split_embed_fragment($embed);
+                merge_embed_preamble($pre);
             (my $expr = $body) =~ s/;\s*$//s;   # drop the do-block's trailing ;
             # Run the fragment in a FORKED CHILD with stdout on a pipe
             # (`open '-|'`): (a) external commands fork grandchildren that
@@ -2171,15 +2188,46 @@ sub convert_shell_to_perl_embed {
     return $stdout;
 }
 
-# Split the fragment into (preamble, body): the leading `our $CHILD_ERROR = 0;`
-# / `use …;` lines (injected at FILE level — a `use` or `our` inside the
-# __bt(do{…}) expression would be a syntax error) and the `do { … };` body.
+# Merge a fragment preamble into the file-level preamble without duplicate
+# helper subs or duplicate simple declarations. Multi-line subs must be
+# merged as whole blocks (line-wise dedup would drop the shared closing `}`).
+sub merge_embed_preamble {
+    my ($pre) = @_;
+    return unless defined $pre && length $pre;
+    while (length $pre) {
+        if ($pre =~ s/\A\s+//s) { next; }
+        if ($pre =~ s/\A(sub\s+(\w+)\s*\{.*?^\}\s*\n?)//ms) {
+            my ($block, $name) = ($1, $2);
+            $EMBED_PREAMBLE .= $block unless $EMBED_PREAMBLE =~ /\bsub\s+\Q$name\E\b/;
+            next;
+        }
+        if ($pre =~ s/\A((?:#[^\n]*\n)+)//) {
+            my $comments = $1;
+            $EMBED_PREAMBLE .= $comments unless index($EMBED_PREAMBLE, $comments) >= 0;
+            next;
+        }
+        if ($pre =~ s/\A((?:use|our)\s+[^;]+;\s*\n?)//) {
+            my $line = $1;
+            $EMBED_PREAMBLE .= $line unless $EMBED_PREAMBLE =~ /(?:^|\n)\Q$line\E/;
+            next;
+        }
+        last;
+    }
+    if (length $pre) {
+        $EMBED_PREAMBLE .= $pre unless index($EMBED_PREAMBLE, $pre) >= 0;
+    }
+}
+
+# Split the fragment into (preamble, body): everything before the outer
+# `do {` (our/use lines and helper sub definitions, injected at FILE level)
+# and the `do { … };` body.
 sub split_embed_fragment {
     my ($fragment) = @_;
     my $f = $fragment;
     $f =~ s/\A\s*//s;
-    if ($f =~ s/\A((?:(?:our|use) [^;]+;\s*)+)(?=do \{)//s) {
-        return ($1, $f);
+    if ($f =~ /\A(.*?)(?=^do\s*\{)/ms) {
+        my $pre = $1;
+        return ($pre, substr($f, length($pre)));
     }
     return ('', $f);
 }
