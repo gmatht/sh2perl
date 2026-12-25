@@ -12461,11 +12461,13 @@ Accepted shapes:
 
 - no arguments, `is_literal` true, a literal string `text`, and an offered
   `StringTrim`;
-- a trimmed text with no newline, no tab, and no two consecutive spaces;
+- a trimmed text with no newline, no tab, no vertical tab, no form feed,
+  and no two consecutive spaces;
 - a single internal space is allowed;
 - only whitespace, or an empty string, trims to an empty clean text;
 - the trim runs before the check, so a leading or trailing newline,
-  tab, or double-space run is trimmed away and accepted;
+  tab, vertical tab, form feed, or double-space run is trimmed away and
+  accepted;
 - the trim class is the six POSIX isspace bytes (`space`, `\t`, `\n`,
   `\r`, `\u{0b}`, `\u{0c}`), the same class the `StringTrim` renderers use:
   NBSP is kept (so `NBSP NL NBSP` is refused as an internal newline).
@@ -12474,7 +12476,7 @@ Each refusal keeps the original command (the source returns `None`):
 
 - any argument (`-0`, `-n`, a command, ...);
 - a dynamic word (`is_literal` false) or a non-literal IR expression;
-- an internal newline, an internal tab, or an internal double space, even
+- an internal newline, tab, vertical tab, form feed, or double space, even
   when surrounded by spaces;
 - an unoffered `StringTrim` (the manifest gate).
 
@@ -12493,8 +12495,8 @@ the trim scan inside the forbidden-range scan.
 
 **Drift.** `gen_try_lower_xargs_spec.py` re-extracts `try_lower_xargs`
 from the live source and checks the empty-argument guard, the literal-word
-guard, the literal extraction, the trim, the newline/tab/double-space
-check, the non-literal refusal, the `StringTrim` node with leading and
+guard, the literal extraction, the trim, the newline/tab/vertical-tab/
+form-feed/double-space check, the non-literal refusal, the `StringTrim` node with leading and
 trailing true, and the `offered("StringTrim")` filter and their order,
 plus the required spec functions; the gate runs it in the GUARDS loop.
 
@@ -12602,3 +12604,104 @@ the GUARDS loop.
 `StrLen` / `RegCount` / `WordCount` node construction, the
 `trailing_newline` text rewrite for `wc -l`, and the `offered(...)`
 manifest verdicts (inputs).
+
+## try_lower_grep_spec.rs — the `grep -q` literal substring decision (7)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_grep_spec.rs
+    -> verification results:: 7 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_grep`, the helper that
+lowers a quiet literal `grep` stage to `StringContains { text, pattern }`.
+
+Accepted shapes:
+
+- exactly two collected literal arguments, the first `-q` and the second a
+  literal pattern (including an empty pattern and a dash-leading pattern);
+- the `StringContains` manifest gate offered;
+- quirk: the source's `filter_map` DROPS non-literal arguments, so a
+  non-literal argument between `-q` and a literal pattern still leaves the
+  two collected literal strings and is accepted (`grep -q $x pat`).
+
+Each refusal keeps the original command (the source returns `None`):
+
+- no arguments, a lone `-q`, or a lone pattern;
+- a third literal argument (a file operand or another flag);
+- a first literal that is not exactly `-q` (`-i`, `-qi`);
+- a non-literal pattern or first argument (one or zero literal strings left);
+- an unoffered `StringContains`.
+
+The general laws `accepted_means_ok`, `accepted_shape` and
+`accepted_is_q_pair` state the decision: anything accepted is `Some(true)`,
+has the offered gate, and has exactly two collected literal strings after
+the `filter_map` with the first `-q`. The argument filter is a recursive
+
+spec function (`filtered`), so the pins can be computed.
+
+**Drift.** `gen_try_lower_grep_spec.py` re-extracts `try_lower_grep` from
+the live source and checks the literal and single-literal-interpolate
+arms, the collect, the two-argument `-q` guard, the `StringContains` node,
+the `offered` filter and the final `None` and their order, plus the
+required spec functions; the gate runs it in the GUARDS loop.
+
+**Not modelled.** The distinction between `IrExpr::Str` and a
+single-literal `Interpolate` (both are `Some(s)` inputs), the IR
+filter_map beyond literal-or-None, the `StringContains` node
+construction, the `text` operand (carried unchanged), and the
+`offered("StringContains")` manifest verdict (an input).
+
+## try_lower_cut_spec.rs — the `cut` argument and refusal decision (9)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_cut_spec.rs
+    -> verification results:: 9 verified, 0 errors
+```
+
+**What is proved.** The argument decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_cut`, the helper that
+lowers a `cut` stage to `FieldExtract`.
+
+Accepted shapes:
+
+- `-d` / `-dX` and `-f` / `-fX`, attached or with a separate next word
+  (a bare `-d`/`-f` takes the next word as its operand);
+- `-s` sets `suppress_no_delim`; the order of `-f` and `-s` does not matter;
+- unknown words are ignored, and a later `-f`/`-d` overwrites an earlier one;
+- a trailing bare `-d` or `-f` with no operand keeps the old value;
+- the last `-o` / `-oX` word sets the output delimiter (a bare `-o` is an
+  empty delimiter);
+- a field spec that `parse_field_spec` accepts and selects fields from.
+
+Each refusal keeps the original command (the source returns `None`):
+
+- no field spec at all (no args, `-d` only, a bare `-f`);
+- a bare `-d` that consumes the next `-f1` as the delimiter, leaving no
+  field spec;
+- any collected word `-c`, `-b`, or starting with `--` (even a `-c`
+  consumed as a `-d` operand);
+- a field spec that `parse_field_spec` refuses or that selects no fields.
+
+The general laws `accepted_means_ok`, `accepted_shape` and
+`unsupported_refuses` state the decision: anything accepted has a
+non-empty field spec, no unsupported flag, and the field-spec verdict
+true, and has the scanned delimiter/suppress and the last `-o` output
+delimiter. The scan (`cut_scan`), the unsupported-flag check
+(`has_unsupported`) and the `-o` loop (`last_output_delim`) are recursive
+spec functions over `Seq<char>`.
+
+**Drift.** `gen_try_lower_cut_spec.py` re-extracts `try_lower_cut` from
+the live source and checks the literal extraction, the initial values,
+the scan loop and its `-d`/`-f`/`-s` branches, the empty-spec refusal,
+the `-c`/`-b`/`--` refusal, the `parse_field_spec` call and empty
+selection refusal, the `FieldExtract` node fields, the final `-o` loop and
+the accepted result and their order, plus the required spec functions;
+the gate runs it in the GUARDS loop.
+
+**Not modelled.** The `filter_map` drop of non-literal arguments (the
+input is the collected literal word list), `parse_field_spec` itself and
+its `literal_text` field-count input (its verdict is the
+`fields_accepted` boolean input; `parse_field_spec` is proved in
+`text_ops_field_spec.rs`), the `FieldExtract` node construction, and the
+per-line `cut` execution.

@@ -4,7 +4,8 @@
 The proof `try_lower_xargs_spec.rs` specifies the REAL
 `sh2perl/src/transforms/text_ops.rs::try_lower_xargs`: which `xargs` shapes
 it accepts (a bare `xargs` with no arguments, a literal word, a trimmed text
-with no internal newline, tab, or double space, and an offered `StringTrim`)
+with no internal newline, tab, vertical tab, form feed, or double space, and
+an offered `StringTrim`)
 and which it refuses (any argument, a dynamic word, a non-literal text, a
 forbidden whitespace run, and an unoffered `StringTrim`).
 
@@ -18,7 +19,7 @@ the shapes and order the proof relies on are still present:
     (`let inner = t.trim_matches(|c: char| c == ' ' || c == '\\t' ||
     c == '\\n' || c == '\\r' || c == '\\u{0b}' || c == '\\u{0c}');`),
   * the forbidden-run check (`contains('\\n')`, `contains('\\t')`,
-    `contains("  ")`),
+    `contains('\\u{0b}')`, `contains('\\u{0c}')`, `contains("  ")`),
   * the non-literal refusal (`else { return None; }`),
   * the `StringTrim { text, leading: true, trailing: true }` node, and
     the `offered("StringTrim")` filter.
@@ -43,7 +44,7 @@ ANCHORS = [
     ("is_literal guard", "if !is_literal {"),
     ("literal extraction", "if let IrExpr::Str(t, _) = &text {"),
     ("trim six-byte class", "let inner = t.trim_matches(|c: char| c == ' ' || c == '\\t' || c == '\\n' || c == '\\r' || c == '\\u{0b}' || c == '\\u{0c}');"),
-    ("newline check", "if inner.contains('\\n') || inner.contains('\\t') || inner.contains(\"  \") {"),
+    ("forbidden whitespace check", "if inner.contains('\\n') || inner.contains('\\t') || inner.contains('\\u{0b}') || inner.contains('\\u{0c}') || inner.contains(\"  \") {"),
     ("non-literal refusal", "} else { return None; }"),
     ("trim node", "Some(IrExpr::Ext(Box::new(StringTrim {"),
     ("leading trim", "leading: true,"),
@@ -56,7 +57,7 @@ ORDER = [
     "is_literal guard",
     "literal extraction",
     "trim six-byte class",
-    "newline check",
+    "forbidden whitespace check",
     "non-literal refusal",
     "trim node",
     "leading trim",

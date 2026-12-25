@@ -56,7 +56,7 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 | 34 | `i32_bounds_sync.rs` | 17 | `arith_abs_bound`, `arith_is_i32` | 4 MAPPED tests (`composed_bound_over_i32_is_refused`, `in_range_compound_is_marked`, `node_predicate_agrees_with_statement_verdict`, …) | — | `i32_bounds_sync.rs:17:40` |
 | 35 | `interp_lit_merge.rs` | 24 | — | 6 MAPPED tests (`merges_preexisting_adjacent_lits`, `refuses_command_style`, `folds_frozen_literal_expr_part_and_merges`, …); 1 UNMIRRORED | — | `interp_lit_merge.rs:24:40` |
 | 36 | `isolate_accumulate.rs` | 29 | — | 8 MAPPED tests (`carried_temp_blocks`, `temp_chain_collapses`, `control_flow_blocks`, …); 1 UNMIRRORED | 7 rows (`isolate_accumulate.movable_rhs`, `isolate_accumulate.ordered_defs`, …) | `isolate_accumulate.rs:29:40` |
-| 37 | `lane_private.rs` | 13 | — | 9 MAPPED tests (`acc_written_in_chain_vetoes`, `call_in_chain_vetoes`, `cast_wrapped_collatz_classifies`, …) | 7 rows (`lane_private.acc_write_recording`, `lane_private.cast_peel`, …) | `lane_private.rs:13:40` |
+| 37 | `lane_private.rs` | 62 | — | 9 MAPPED tests (`acc_written_in_chain_vetoes`, `call_in_chain_vetoes`, `cast_wrapped_collatz_classifies`, …) | 7 rows (`lane_private.acc_write_recording`, `lane_private.cast_peel`, …) | `lane_private.rs:62:40` |
 | 38 | `lifetime.rs` | 73 | — | 13 MAPPED tests (`arith_assign_is_def`, `arrow_body_after_expr_span`, `declare_counts_as_def`, …) | — | `lifetime.rs:73:40` |
 | 39 | `list_folds.rs` | 12 | — | 6 MAPPED tests (`empty_expansion_is_refused`, `echo_arg_fans_out`, `glob_magic_pattern_is_kept`, …) | — | `list_folds.rs:12:40` |
 | 40 | `loop_int_lift.rs` | 23 | — | 6 MAPPED tests (`lifts_int_typed_loop`, `lifts_when_the_body_is_arithmetic`, `refuses_leading_zero_and_non_decimal`, …); 3 UNMIRRORED | 4 rows (`loop_int_lift.leading_zero`, `loop_int_lift.lifted_value_off_by_one`, …) | `loop_int_lift.rs:23:40` |
@@ -80,10 +80,10 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 | 58 | `shir_native_echo.rs` | 26 | `decode_echo_escapes` | 8 MAPPED tests (`pin_e_decodes_escapes`, `pin_glob_word_refused`, `pin_n_clears_the_newline`, …) | 4 rows (`shir_native_echo.printf_escape_newline`, `shir_native_echo.printf_format_first`, …) | `shir_native_echo.rs:26:40` |
 | 59 | `shir_native_f1.rs` | 74 | — | 11 MAPPED tests (`pin_head_beyond_the_last_line_adds_a_newline`, `pin_head_one_line`, `pin_head_zero_is_empty`, …) | — | `shir_native_f1.rs:74:40` |
 | 60 | `shir_native_files_invariant.rs` | 38 | — | 9 MAPPED tests (`pin_append_is_not_recorded`, `pin_echo_two_words`, `pin_empty_echo_content`, …) | — | `shir_native_files_invariant.rs:38:40` |
-| 61 | `shir_native_perl_emit.rs` | 23 | `transform` | `pin_dollar_question_word_stays_literal`, `pin_first_argument_is_first`, `pin_unknown_escape_is_refused` | 4 rows (`shir_native_perl_emit.dollar_question_escape`, `shir_native_perl_emit.escaping_law`, …) | `shir_native_perl_emit.rs:23:40` |
-| 62 | `shir_native_pipelines.rs` | 211 | — | 48 MAPPED tests (`pin_both_numeric_flags_are_accepted_where_the_shell_refuses`, `pin_comm_common_prefix_line`, `pin_comm_disjoint_files_are_silent`, …); 2 UNMIRRORED | — | `shir_native_pipelines.rs:211:40` |
-| 63 | `shir_native_redirect.rs` | 21 | — | 8 MAPPED tests (`pin_append_not_a_write_fold`, `pin_dynamic_target_refused`, `pin_e_decodes_escapes`, …) | — | `shir_native_redirect.rs:21:40` |
-| 64 | `shir_native_status_folds.rs` | 71 | `transform_stmt` | 23 MAPPED tests (`pin_bash_script_args`, `pin_declare_lower`, `pin_declare_upper`, …) | 23 rows (`shir_native_status_folds.bash_script_count`, `shir_native_status_folds.declare_lower`, …) | `shir_native_status_folds.rs:71:40` |
+| 61 | `shir_native_perl_emit.rs` | 35 | `transform` | 7 MAPPED tests (`pin_dollar_question_word_stays_literal`, `pin_first_argument_is_first`, `pin_ne_bad_suffix_refused`, …) | 4 rows (`shir_native_perl_emit.dollar_question_escape`, `shir_native_perl_emit.escaping_law`, …) | `shir_native_perl_emit.rs:35:40` |
+| 62 | `shir_native_pipelines.rs` | 211 | — | 48 MAPPED tests (`pin_both_numeric_flags_are_accepted_where_the_shell_refuses`, `pin_comm_common_prefix_line`, `pin_comm_disjoint_files_are_silent`, …); 5 UNMIRRORED | — | `shir_native_pipelines.rs:211:40` |
+| 63 | `shir_native_redirect.rs` | 21 | — | 8 MAPPED tests (`pin_append_not_a_write_fold`, `pin_dynamic_target_refused`, `echo_e_decodes_escapes`, …) | — | `shir_native_redirect.rs:21:40` |
+| 64 | `shir_native_status_folds.rs` | 73 | `transform_stmt` | 23 MAPPED tests (`pin_bash_script_args`, `pin_declare_lower`, `pin_declare_upper`, …) | 23 rows (`shir_native_status_folds.bash_script_count`, `shir_native_status_folds.declare_lower`, …) | `shir_native_status_folds.rs:73:40` |
 | 65 | `slice_identity.rs` | 10 | — | 7 MAPPED tests (`length_absent_to_end_folds_at_zero`, `empty_offset_means_zero_and_folds`, `zero_offset_empty_length_folds_to_plain_read`, …) | — | `slice_identity.rs:10:40` |
 | 66 | `split_set.rs` | 14 | — | 4 MAPPED tests (`splits_set_into_two_partitions`, `disabled_by_default`, `refuses_iterated_set`, …); 1 UNMIRRORED | — | `split_set.rs:14:40` |
 | 67 | `status_reads.rs` | 28 | — | 11 MAPPED tests (`bare_exit_reads_the_status`, `a_store_overwritten_before_any_read_is_dead`, `each_read_keeps_the_store_it_observes`, …) | `status_reads.exit_stores`, `status_reads.output_stores` | `status_reads.rs:28:40` |
@@ -105,9 +105,9 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 ## Totals
 
 - registered (synced) law models: **81**
-- verified obligations asserted by the gate: **2263**
-- source tests executed as pins: **608** MAPPED (distinct tests)
-- pins with no isolating source test: **73** UNMIRRORED
+- verified obligations asserted by the gate: **2326**
+- source tests executed as pins: **612** MAPPED (distinct tests)
+- pins with no isolating source test: **76** UNMIRRORED
 - mutation rows over synced models: **82**
 
 ## Gated by count only (no `SYNCS` line)
@@ -192,6 +192,8 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `text_ops_decisions_spec.rs` — `text_ops_decisions_spec.rs:17:40`
 - `text_ops_field_spec.rs` — `text_ops_field_spec.rs:24:40`
 - `text_ops_planner.rs` — `text_ops_planner.rs:11:40`
+- `try_lower_cut_spec.rs` — `try_lower_cut_spec.rs:9:40`
+- `try_lower_grep_spec.rs` — `try_lower_grep_spec.rs:7:40`
 - `try_lower_head_tail_spec.rs` — `try_lower_head_tail_spec.rs:8:40`
 - `try_lower_sed_spec.rs` — `try_lower_sed_spec.rs:10:40`
 - `try_lower_sort_spec.rs` — `try_lower_sort_spec.rs:9:40`

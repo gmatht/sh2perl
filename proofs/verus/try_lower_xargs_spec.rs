@@ -10,9 +10,10 @@
 //   - `is_literal` must be true; a dynamic word refuses.
 //   - `text` must be a literal string (`IrExpr::Str`); any other expression
 //     refuses.
-//   - the trimmed text must not contain a newline, a tab, or two
-//     consecutive spaces; otherwise it refuses (xargs would split those
-//     words, so a plain trim would be wrong). The trim uses the six
+//   - the trimmed text must not contain a newline, a tab, a vertical tab,
+//     a form feed, or two consecutive spaces; otherwise it refuses (xargs
+//     would split those words, so a plain trim would be wrong). The trim
+//     uses the six
 //     POSIX isspace bytes — the same class the StringTrim renderers use
 //     (`trim_matches(|c| c == ' ' || c == '\t' || c == '\n' ||
 //     c == '\r' || c == '\u{0b}' || c == '\u{0c}')`), not Rust's
@@ -80,15 +81,17 @@ pub open spec fn inner_end(s: Seq<char>) -> int {
     if hi < lo { lo } else { hi }
 }
 
-/// True when the range `[i, hi)` of `s` contains `\n`, `\t`, or `"  "`.
-/// This is `inner.contains('\n') || inner.contains('\t') || inner.contains("  ")`
-/// over the trimmed text `inner` without constructing a subrange.
+/// True when the range `[i, hi)` of `s` contains `\n`, `\t`, `\u{0b}`,
+/// `\u{0c}`, or `"  "`. This is `inner.contains('\n') ||
+/// inner.contains('\t') || inner.contains('\u{0b}') ||
+/// inner.contains('\u{0c}') || inner.contains("  ")` over the trimmed text
+/// `inner` without constructing a subrange.
 pub open spec fn has_forbidden_range(s: Seq<char>, i: int, hi: int) -> bool
     decreases (hi - i) as nat,
 {
     if i >= hi {
         false
-    } else if s[i] == '\n' || s[i] == '\t' {
+    } else if s[i] == '\n' || s[i] == '\t' || s[i] == '\u{0b}' || s[i] == '\u{0c}' {
         true
     } else if i + 1 < hi && s[i] == ' ' && s[i + 1] == ' ' {
         true
@@ -279,9 +282,16 @@ pub proof fn refusal_pins() {
         .is_none());
 
     // Vertical tab and form feed are in the six-byte class: an edge one is
-    // trimmed, an internal one is not caught by the newline/tab/space check.
+    // trimmed away and accepted, while an internal one splits words in
+    // xargs and refuses.
     assert(try_lower_xargs_spec(0, true, Some(seq!['\u{0b}', 'a', '\u{0c}']), true)
         == Some(true));
+    assert(try_lower_xargs_spec(0, true, Some(seq!['a', '\u{0b}', 'b']), true)
+        .is_none());
+    assert(try_lower_xargs_spec(0, true, Some(seq!['a', '\u{0c}', 'b']), true)
+        .is_none());
+    assert(try_lower_xargs_spec(0, true, Some(seq![' ', 'a', '\u{0b}', 'b', ' ']), true)
+        .is_none());
 }
 
 fn main() {}

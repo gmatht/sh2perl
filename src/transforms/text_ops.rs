@@ -2296,7 +2296,10 @@ fn try_lower_xargs(text: IrExpr, args: &[IrExpr], is_literal: bool) -> Option<Ir
         // renderers use (Rust's `trim()` is Unicode-aware and would eat
         // NBSP, which `xargs` keeps).
         let inner = t.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{0b}' || c == '\u{0c}');
-        if inner.contains('\n') || inner.contains('\t') || inner.contains("  ") {
+        // xargs splits on newline, tab, vertical tab, and form feed (and
+        // double space is already a word split), so a plain trim would be
+        // wrong for any of them inside the text.
+        if inner.contains('\n') || inner.contains('\t') || inner.contains('\u{0b}') || inner.contains('\u{0c}') || inner.contains("  ") {
             return None;
         }
     } else {
