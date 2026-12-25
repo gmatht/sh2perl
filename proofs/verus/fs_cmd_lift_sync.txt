@@ -1,16 +1,16 @@
 # verus-sync-coverage manifest: fs_cmd_lift
-# source sha: fs_cmd_lift=eff4ce06e2d4  proof sha: 46df8d88e240
+# source sha: fs_cmd_lift=e22e4d0e4f99  proof sha: 46df8d88e240
 
 [pins]
 pin pin_a_refusal_is_the_identity -> test refuses_dynamic_and_unmodelled_shapes: MAPPED
 pin pin_an_accepted_shape_becomes_the_node -> test lifts_static_rm_mkdir_touch: MAPPED
-pin pin_idempotent -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_plain_words_exclude_every_hazard -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_idempotent -> test the_lift_is_idempotent: MAPPED
+pin pin_plain_words_exclude_every_hazard -> test plain_words_exclude_every_hazard: MAPPED
 pin pin_the_accepted_shapes_lift -> test lifts_static_rm_mkdir_touch: MAPPED
 pin pin_the_offered_gate -> test lifts_the_own_cleanup_but_not_a_user_variable: MAPPED
 pin pin_the_refused_shapes_stay_exec -> test refuses_dynamic_and_unmodelled_shapes: MAPPED
-pin pin_the_separator_survives -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_the_walk_reaches_every_position -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_the_separator_survives -> test the_separator_between_statements_survives: MAPPED
+pin pin_the_walk_reaches_every_position -> test the_walk_reaches_every_position: MAPPED
 
 [guards]
 guard plain_word: PRESENT
@@ -34,10 +34,10 @@ pins: 9
 # all suites built; per-test verdicts below
 exec pin_a_refusal_is_the_identity (refuses_dynamic_and_unmodelled_shapes): PASS
 exec pin_an_accepted_shape_becomes_the_node (lifts_static_rm_mkdir_touch): PASS
-exec pin_idempotent: UNMIRRORED (not executed)
-exec pin_plain_words_exclude_every_hazard: UNMIRRORED (not executed)
+exec pin_idempotent (the_lift_is_idempotent): PASS
+exec pin_plain_words_exclude_every_hazard (plain_words_exclude_every_hazard): PASS
 exec pin_the_accepted_shapes_lift (lifts_static_rm_mkdir_touch): PASS
 exec pin_the_offered_gate (lifts_the_own_cleanup_but_not_a_user_variable): PASS
 exec pin_the_refused_shapes_stay_exec (refuses_dynamic_and_unmodelled_shapes): PASS
-exec pin_the_separator_survives: UNMIRRORED (not executed)
-exec pin_the_walk_reaches_every_position: UNMIRRORED (not executed)
+exec pin_the_separator_survives (the_separator_between_statements_survives): PASS
+exec pin_the_walk_reaches_every_position (the_walk_reaches_every_position): PASS

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: arith_forms
-# source sha: arith_forms=9efe4e1d1dfe  proof sha: ea6a5e055027
+# source sha: arith_forms=ae1eaa89a5d8  proof sha: ea6a5e055027
 
 [pins]
 pin pin_comma_list -> test double_paren_comma_list_lowered: MAPPED

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: split_set
-# source sha: split_set=d9984f00a00c  proof sha: ceb3d43444a6
+# source sha: split_set=0eb90bf737dd  proof sha: ceb3d43444a6
 
 [pins]
 pin pin_dedup_within_partition -> test splits_set_into_two_partitions: MAPPED

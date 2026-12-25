@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: echo_return
-# source sha: echo_return=dd9e4d0ad6a8  proof sha: 181eea82e9dd
+# source sha: echo_return=7a9447d56553  proof sha: dedcdd6c8540
 
 [pins]
 pin pin_bare_is_not_echo -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
@@ -9,10 +9,12 @@ pin pin_both_arms_return -> test if_arms_lift: MAPPED
 pin pin_impure_refused -> test impure_body_refuses: MAPPED
 pin pin_last_stage_echoes -> test pipeline_last_stage_echoes_the_value: MAPPED
 pin pin_multi_echo_refuses -> test multi_echo_refuses: MAPPED
+pin pin_nested_if_whole_pass -> test if_arms_lift: MAPPED
 pin pin_no_echo_refuses -> test no_echo_path_refuses: MAPPED
 pin pin_single_echo_lifts -> test simple_value_function_lifts: MAPPED
 pin pin_status_return_in_an_arm_refused -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_status_return_refused -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_whole_pass_statement_position -> test simple_value_function_lifts: MAPPED
 pin pin_wrapped_prints_value -> test simple_value_function_lifts: MAPPED
 
 [guards]
@@ -22,8 +24,8 @@ guard fnValue wrap: PRESENT
 guard last-stage echo: PRESENT
 
 [counts]
-proof-fns: 20
-pins: 12
+proof-fns: 44
+pins: 14
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -41,8 +43,10 @@ exec pin_both_arms_return (if_arms_lift): PASS
 exec pin_impure_refused (impure_body_refuses): PASS
 exec pin_last_stage_echoes (pipeline_last_stage_echoes_the_value): PASS
 exec pin_multi_echo_refuses (multi_echo_refuses): PASS
+exec pin_nested_if_whole_pass (if_arms_lift): PASS
 exec pin_no_echo_refuses (no_echo_path_refuses): PASS
 exec pin_single_echo_lifts (simple_value_function_lifts): PASS
 exec pin_status_return_in_an_arm_refused: UNMIRRORED (not executed)
 exec pin_status_return_refused: UNMIRRORED (not executed)
+exec pin_whole_pass_statement_position (simple_value_function_lifts): PASS
 exec pin_wrapped_prints_value (simple_value_function_lifts): PASS

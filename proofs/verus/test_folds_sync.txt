@@ -1,11 +1,11 @@
 # verus-sync-coverage manifest: test_folds
-# source sha: test_simplification=8642e5de32ff  proof sha: 187af7ad6f3e
+# source sha: test_simplification=e26b3bbf701e  proof sha: f84ad5289d6b
 
 [pins]
-pin pin_false_ops -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_false_ops -> test self_comparisons_of_false_ops_fold_false: MAPPED
 pin pin_lt_false_at_runtime -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_streq_true_at_runtime -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_true_ops -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_true_ops -> test self_comparisons_of_true_ops_fold_true: MAPPED
 
 [guards]
 guard test-simplification op class: PRESENT
@@ -25,7 +25,7 @@ pins: 4
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_false_ops: UNMIRRORED (not executed)
+exec pin_false_ops (self_comparisons_of_false_ops_fold_false): PASS
 exec pin_lt_false_at_runtime: UNMIRRORED (not executed)
 exec pin_streq_true_at_runtime: UNMIRRORED (not executed)
-exec pin_true_ops: UNMIRRORED (not executed)
+exec pin_true_ops (self_comparisons_of_true_ops_fold_true): PASS

@@ -1,14 +1,14 @@
 # verus-sync-coverage manifest: f32_narrow
-# source sha: f32_narrow=9fd0af2daa0d  proof sha: 16c04355d630
+# source sha: f32_narrow=aef2aebe498a  proof sha: c69b83459ca1
 
 [pins]
-pin pin_general_mul_not_form -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_general_mul_not_form -> test dyadic_hazard_refuses: MAPPED
 pin pin_int_operand_uses_roundtrip -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_lit_pair_contract -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_mod_refused -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_mul_one_form -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_unknown_not_exact -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_var_lattice -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_lit_pair_contract -> test literal_fold_exact_narrows: MAPPED
+pin pin_mod_refused -> test modulo_is_not_an_exact_form: MAPPED
+pin pin_mul_one_form -> test multiply_by_one_keeps_both: MAPPED
+pin pin_unknown_not_exact -> test an_unknown_operand_blocks_the_narrowing: MAPPED
+pin pin_var_lattice -> test the_narrow_set_separates_int_and_exact_float: MAPPED
 
 [guards]
 guard f32_exact round-trip: PRESENT
@@ -36,10 +36,10 @@ pins: 7
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_general_mul_not_form: UNMIRRORED (not executed)
+exec pin_general_mul_not_form (dyadic_hazard_refuses): PASS
 exec pin_int_operand_uses_roundtrip: UNMIRRORED (not executed)
-exec pin_lit_pair_contract: UNMIRRORED (not executed)
-exec pin_mod_refused: UNMIRRORED (not executed)
-exec pin_mul_one_form: UNMIRRORED (not executed)
-exec pin_unknown_not_exact: UNMIRRORED (not executed)
-exec pin_var_lattice: UNMIRRORED (not executed)
+exec pin_lit_pair_contract (literal_fold_exact_narrows): PASS
+exec pin_mod_refused (modulo_is_not_an_exact_form): PASS
+exec pin_mul_one_form (multiply_by_one_keeps_both): PASS
+exec pin_unknown_not_exact (an_unknown_operand_blocks_the_narrowing): PASS
+exec pin_var_lattice (the_narrow_set_separates_int_and_exact_float): PASS

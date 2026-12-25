@@ -106,45 +106,46 @@ ANCHORS = {
     ],
 }
 
+# Anchor labels whose source text must appear in this order.
 ORDER = {
     "decode_tr_escapes": [
-        "while let Some(c) = it.next()",
-        "if c != '\\\\'",
-        "out.push(match it.next()?",
-        "_ => return None,",
+        "escape loop",
+        "non-backslash copy",
+        "checked next char",
+        "unknown escape refusal",
     ],
     "tr_class_members": [
-        '"[:lower:]" => Some("abcdefghijklmnopqrstuvwxyz")',
-        '"[:upper:]" => Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ")',
-        '"[:digit:]" => Some("0123456789")',
+        "lower class",
+        "upper class",
+        "digit class",
     ],
     "decode_echo_escapes": [
-        "let c = *cs.get(i + 1)?;",
-        "'0'..='7' => {",
-        "'x' => {",
-        "'c' | 'u' | 'U' => return None,",
-        "out.push(other);",
+        "checked escape char",
+        "octal arm",
+        "hex arm",
+        "c/u/U refusal",
+        "unknown escape char",
     ],
     "seq_text": [
-        "let s = literal_text(a)?;",
-        "nums.push(s.trim().parse::<i64>().ok()?);",
-        "[last] => (1, 1, *last),",
-        "if step == 0 {",
-        "const MAX_LINES: i64 = 4096;",
-        "while (step > 0 && v <= last) || (step < 0 && v >= last) {",
-        "if lines.len() as i64 >= MAX_LINES {",
-        "lines.push(v.to_string());",
-        "v = v.checked_add(step)?;",
-        "let trailing_newline = !lines.is_empty();",
+        "literal operand",
+        "trim + i64 parse",
+        "one-operand shape",
+        "step-zero refusal",
+        "line budget",
+        "active-range loop",
+        "budget refusal",
+        "line push",
+        "checked step add",
+        "trailing newline is non-empty",
     ],
     "head_count": [
-        "let strs: Vec<&str> = head_args.iter().filter_map(|a| match a {",
-        "while i < strs.len() {",
-        'if strs[i] == "-n" || strs[i] == "-c" {',
-        "} else if let Some(rest) = strs[i].strip_prefix('-') {",
-        "if rest.len() >= 1 && !rest.chars().all(|c| !c.is_ascii_digit()) {",
-        "if let Ok(n) = rest.parse::<i64>() { return Some(n); }",
-        "i += 1;",
+        "string-arg filter",
+        "scan loop",
+        "-n/-c branch",
+        "strip-prefix branch",
+        "has-ascii-digit guard",
+        "parse and return",
+        "scan increment",
     ],
 }
 
@@ -188,7 +189,8 @@ def check_fn(src: str, name: str) -> list:
         if needle not in flat:
             problems.append(f"{name}: {label}: source no longer has `{needle}`")
     if not problems:
-        seq = ORDER[name]
+        needles = dict(ANCHORS[name])
+        seq = [needles[label] for label in ORDER[name]]
         for a, b in zip(seq, seq[1:]):
             if flat.find(a) > flat.find(b):
                 problems.append(f"{name}: source order drifted: `{a}` must precede `{b}`")

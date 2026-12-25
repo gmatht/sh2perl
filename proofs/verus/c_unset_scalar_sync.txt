@@ -4,7 +4,7 @@
 # source sha: c_backend=1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb  proof sha: b9cd5223cabc
 
 [pins]
-pin quot_identifies_unset_and_empty -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin quot_identifies_unset_and_empty -> test an_unset_name_is_censused: MAPPED
 pin q_plain -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
 pin q_len -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
 
@@ -19,7 +19,7 @@ pins: 3
 # Verus obligation count — re-run verus to measure that.
 
 [exec]
-# no MAPPED rows: this manifest's pins are obligations, not test mirrors.
-exec quot_identifies_unset_and_empty: UNMIRRORED (not executed)
+# one MAPPED row mirrors its pin; the rest are obligations, not test mirrors.
+exec quot_identifies_unset_and_empty (an_unset_name_is_censused): PASS
 exec q_plain: UNMIRRORED (not executed)
 exec q_len: UNMIRRORED (not executed)

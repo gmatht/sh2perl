@@ -12,9 +12,11 @@
 //  ── the two sides ───────────────────────────────────────────────────────
 //
 //  The shell side (`bash_disk`) is a TWO-MODE model: `>` truncates and writes,
-//  `>>` appends to what is already there. The pass side (`rec_map`) is the
-//  single-mode thing the source really does (`files.insert(path, content)`, and
-//  only after `if r.mode != "w" { return false; }`). They are different
+//  `>>` appends to what is already there. The pass side has two maps:
+//  `rec_map` is the INSERT-ONLY half (`files.insert(path, content)`, reached
+//  only after `if r.mode != "w" { return false; }`), and `rec_map_invalidating`
+//  is what the source does now (`files.insert` on the accepted write,
+//  `files.remove(path)` on any other) — the d-A2 fix. They are different
 //  functions on a deliberately different domain, and the restriction is where
 //  the theorem lives:
 //
@@ -34,7 +36,7 @@
 //        trailing newline) is the bytes bash writes — two recursions, one
 //        threading the newline, one joining with a separator.
 //
-//  ── the laws as landed (28 verified, 0 errors) ─────────────────────────
+//  ── the laws as landed (38 verified, 0 errors) ─────────────────────────
 //
 //    files_sound_on_truncating_programs   map == disk at every path, by induction
 //    files_sound_step                     one accepted write keeps them in step
@@ -48,6 +50,16 @@
 //    truncate_and_append_differ_on_a_written_path   the two modes' difference
 //    echo_bytes_are_what_bash_writes      spaces + trailing newline
 //    second_redirect_is_refused           the one-spec, fd-1 gate
+//    refused_write_drops_the_entry        d-A2: a refusal leaves NO entry
+//    absent_entry_is_not_stale            d-A2: the fold has nothing to print
+//    rec_drop_other_key                   d-A2: only the written path moves
+//    no_stale_entry_step                  d-A2: one step of the invariant
+//    files_sound_with_invalidation        d-A2: present ⇒ current, over ANY
+//                                         sequence (recorded or refused)
+//    invalidation_prints_only_current_bytes  the consumer law after the fix
+//    unrecorded_append_refuses_the_fold   d-A2: `> f` then `>> f`, before/after
+//    refusal_removes_only_its_path        d-A2: a refusal is not a no-op
+//    bash_write_other_path                bash leaves an untouched path alone
 //
 //  ── mutants (measured on these bytes; see the manifest) ─────────────────
 //
@@ -58,6 +70,15 @@
 //    M5 the last write dropped from the log           27v/1e
 //    M6 a record also deletes key 0                   23v/5e
 //    M7 bash's append modelled as a truncate          27v/1e
+//    M8 (d-A2) the refused branch leaves the old entry 36v/2e —
+//       refused_write_drops_the_entry's two postconditions and
+//       no_stale_entry_step's "the path was dropped" assertion
+//    M9 (d-A2) the refused branch inserts empty bytes  36v/2e — the same three
+//       obligations (the fold would print "" instead of declining)
+//    Source-level mutant: deleting the `invalidate_written_paths` call in the
+//    `Redirect` arm reddens `a_refused_append_drops_the_recorded_entry` and
+//    `a_later_write_stops_the_cat_fold` (10 passed, 2 failed), and the file
+//    was restored byte-identically (sha256 checked).
 //
 //  ── what is delegated, and what is out of model ─────────────────────────
 //
@@ -65,10 +86,23 @@
 //    models the payload as an opaque byte sequence and proves the MAP law. The
 //    echo string IS modelled here, because the space and the newline are
 //    exactly what a mutant gets wrong.
-//  * Out of model, stated: the renderer, the parser, and every OTHER way a path
-//    can change (a fold leaves an exec in place for `echo $X > P`; `cp`, `mv`,
-//    `sed -i`, a subshell write, a program outside the transform). Those leave
-//    the map stale (d-A2) — the price of `files` being a syntactic cache.
+//  * d-A2 is CLOSED on the pass side: an unrecorded write now DROPS the path
+//    (`files.remove`), so the fold declines instead of printing stale bytes.
+//    The source does this for every `Redirect` write to a literal path (any
+//    fd, modes `w` and `a`), for `WriteFile` nodes, and for a small command
+//    table (`cp`/`mv`/`install`/`ln`/`truncate` name their last operand; `rm`
+//    and `tee` name all of them; `sed` only with `-i`/`--in-place`; `dd`
+//    names `of=PATH`). A non-literal operand clears the whole map, because the
+//    pass cannot name what changed.
+//  * Still OUT of the model, stated: a write performed by a command NOT in
+//    that table (`perl -pi -e …`, an arbitrary program), and a write from
+//    outside the transform (another process). The renderer and the parser are
+//    out of model as before.
+//  * MEASURED (2026-12-14): in the live pipeline the earlier rewrites lower
+//    most `echo … > P` shapes to an Output/call body before
+//    `record_file_write` is consulted, so the record (and therefore the fold)
+//    only fires for the shapes those rewrites decline. The map laws are about
+//    the fold's own contract, not a claim that it fires on every program.
 //  * `record_file_write` also requires exactly ONE redirect spec, on fd 1; the
 //    model keeps that as `records_spec` and proves the gate.
 //  ─────────────────────────────────────────────────────────────────────────
@@ -256,7 +290,210 @@ pub proof fn cat_reads_current_disk(
     files_sound_on_truncating_programs(disk0, rec0, ws, p);
 }
 
-// ─────────────────────────────────────────── §6  d-A1: why the gate exists ──
+// ────────────────────────────── §5b  d-A2: invalidation, not staleness ────
+//
+// The source used to leave an old entry in place when a write was not
+// recorded, so a later `cat P` folded bytes the file no longer held. It now
+// DROPS the entry (`files.remove(P)`), which makes the fold decline. These
+// laws are that fix: the map may hold fewer entries than the disk, never a
+// wrong one.
+
+/// The pass's map update after the fix: record when the gate accepts, else
+/// DROP the path.
+pub open spec fn rec_drop(rec: Map<int, Seq<int>>, w: Write) -> Map<int, Seq<int>> {
+    if pass_accepts(w) {
+        rec.insert(w.path, w.bytes)
+    } else {
+        rec.remove(w.path)
+    }
+}
+
+pub open spec fn rec_map_invalidating(rec0: Map<int, Seq<int>>, ws: Seq<Write>) -> Map<
+    int,
+    Seq<int>,
+>
+    decreases ws.len(),
+{
+    if ws.len() == 0 {
+        rec0
+    } else {
+        rec_map_invalidating(rec_drop(rec0, ws[0]), ws.subrange(1, ws.len() as int))
+    }
+}
+
+/// The invariant that survives a refusal: every entry the map HOLDS is what
+/// the disk holds at that path. (The map may hold fewer — an absent entry
+/// only means the fold declines.)
+pub open spec fn present_entries_are_current(
+    disk: Map<int, Seq<int>>,
+    rec: Map<int, Seq<int>>,
+) -> bool {
+    forall|p: int| #[trigger] rec.contains_key(p) ==> disk.get(p) == rec.get(p)
+}
+
+/// The substitution site: the bytes the fold would print for `cat P`, or
+/// `None` when it declines.
+pub open spec fn fold_prints(rec: Map<int, Seq<int>>, p: int) -> Option<Seq<int>> {
+    rec.get(p)
+}
+
+/// A refused write leaves NO entry for its path.
+pub proof fn refused_write_drops_the_entry(rec: Map<int, Seq<int>>, w: Write)
+    requires !pass_accepts(w),
+    ensures
+        !rec_drop(rec, w).contains_key(w.path),
+        rec_drop(rec, w).get(w.path) == None::<Seq<int>>,
+{
+    assert(!pass_accepts(w));
+}
+
+/// The consumer law: after a refused write to `P`, the fold cannot print
+/// `P`'s old bytes — it has nothing to print.
+pub proof fn absent_entry_is_not_stale(rec: Map<int, Seq<int>>, w: Write, p: int)
+    requires
+        !pass_accepts(w),
+        p == w.path,
+    ensures fold_prints(rec_drop(rec, w), p) == None::<Seq<int>>,
+{
+    refused_write_drops_the_entry(rec, w);
+}
+
+/// The pass's update at a path the write does not name: unchanged, whether
+/// the write was recorded or dropped.
+pub proof fn rec_drop_other_key(rec: Map<int, Seq<int>>, w: Write, p: int)
+    requires p != w.path,
+    ensures
+        rec_drop(rec, w).get(p) == rec.get(p),
+        rec_drop(rec, w).contains_key(p) == rec.contains_key(p),
+{
+    if pass_accepts(w) {
+        record_keeps_every_other_key(rec, w, p);
+    } else {
+        assert(rec.remove(w.path).get(p) == rec.get(p));
+        assert(!rec.remove(w.path).contains_key(w.path));
+    }
+}
+
+/// `bash_write` at a path the write does not touch.
+pub proof fn bash_write_other_path(disk: Map<int, Seq<int>>, w: Write, p: int)
+    requires p != w.path,
+    ensures bash_write(disk, w).get(p) == disk.get(p),
+{
+}
+
+/// One step of the invariant, for both outcomes of the gate.
+pub proof fn no_stale_entry_step(
+    disk: Map<int, Seq<int>>,
+    rec: Map<int, Seq<int>>,
+    w: Write,
+)
+    requires present_entries_are_current(disk, rec),
+    ensures present_entries_are_current(bash_write(disk, w), rec_drop(rec, w)),
+{
+    assert forall|p: int| #[trigger] rec_drop(rec, w).contains_key(p) implies bash_write(
+        disk,
+        w,
+    ).get(p) == rec_drop(rec, w).get(p) by {
+        if p == w.path {
+            if pass_accepts(w) {
+                assert(rec_drop(rec, w).get(p) == Some(w.bytes));
+                assert(bash_write(disk, w).get(p) == Some(w.bytes));
+            } else {
+                // The path was dropped, so the invariant says nothing about
+                // it: the fold declines.
+                assert(!rec_drop(rec, w).contains_key(p));
+            }
+        } else {
+            rec_drop_other_key(rec, w, p);
+            assert(rec_drop(rec, w).contains_key(p) == rec.contains_key(p));
+            assert(rec.contains_key(p));
+            bash_write_other_path(disk, w, p);
+            assert(disk.get(p) == rec.get(p));
+        }
+    };
+}
+
+/// **files_sound_with_invalidation.** Over ANY program of writes — recorded
+/// or refused — every entry the map holds is current. This is the law the
+/// `cat P` fold needs: when it fires, its bytes are the disk's bytes.
+pub proof fn files_sound_with_invalidation(
+    disk0: Map<int, Seq<int>>,
+    rec0: Map<int, Seq<int>>,
+    ws: Seq<Write>,
+)
+    requires present_entries_are_current(disk0, rec0),
+    ensures present_entries_are_current(bash_disk(disk0, ws), rec_map_invalidating(rec0, ws)),
+    decreases ws.len(),
+{
+    if ws.len() == 0 {
+    } else {
+        let w = ws[0];
+        let rest = ws.subrange(1, ws.len() as int);
+        no_stale_entry_step(disk0, rec0, w);
+        files_sound_with_invalidation(bash_write(disk0, w), rec_drop(rec0, w), rest);
+    }
+}
+
+/// The use site after the fix: a fold that fires prints the current disk
+/// bytes; a fold that declines prints nothing.
+pub proof fn invalidation_prints_only_current_bytes(
+    disk0: Map<int, Seq<int>>,
+    rec0: Map<int, Seq<int>>,
+    ws: Seq<Write>,
+    p: int,
+)
+    requires present_entries_are_current(disk0, rec0),
+    ensures
+        match fold_prints(rec_map_invalidating(rec0, ws), p) {
+            Some(b) => bash_disk(disk0, ws).get(p) == Some(b),
+            None => true,
+        },
+{
+    files_sound_with_invalidation(disk0, rec0, ws);
+    assert forall|q: int| #[trigger] rec_map_invalidating(rec0, ws).contains_key(q) implies
+        bash_disk(disk0, ws).get(q) == rec_map_invalidating(rec0, ws).get(q) by {};
+}
+
+/// **d-A2, closed.** `echo a > f; echo b >> f; cat f`: the old pass kept
+/// `a` (stale); the fixed pass drops the entry, so the fold declines.
+pub proof fn unrecorded_append_refuses_the_fold(p: int, a: Seq<int>, b: Seq<int>)
+    requires b.len() > 0,
+    ensures
+        // the pre-fix update still holds the stale bytes …
+        fold_prints(rec_write(rec_write(Map::<int, Seq<int>>::empty(), Write {
+            path: p,
+            bytes: a,
+            mode: Mode::Truncate,
+        }), Write { path: p, bytes: b, mode: Mode::Append }), p) == Some(a),
+        // … and the fixed pass has nothing to print.
+        fold_prints(rec_drop(rec_drop(Map::<int, Seq<int>>::empty(), Write {
+            path: p,
+            bytes: a,
+            mode: Mode::Truncate,
+        }), Write { path: p, bytes: b, mode: Mode::Append }), p) == None::<Seq<int>>,
+{
+    let t = Write { path: p, bytes: a, mode: Mode::Truncate };
+    let ap = Write { path: p, bytes: b, mode: Mode::Append };
+    assert(!pass_accepts(ap));
+    truncate_then_append_diverges(p, a, b);
+    assert(fold_prints(rec_write(rec_write(Map::<int, Seq<int>>::empty(), t), ap), p)
+        == Some(a));
+    refused_write_drops_the_entry(rec_write(Map::<int, Seq<int>>::empty(), t), ap);
+    assert(fold_prints(rec_drop(rec_drop(Map::<int, Seq<int>>::empty(), t), ap), p)
+        == None::<Seq<int>>);
+}
+
+/// A refused record is no longer invisible: it drops its own path.
+pub proof fn refusal_removes_only_its_path(rec: Map<int, Seq<int>>, w: Write, p: int)
+    requires
+        !pass_accepts(w),
+        p != w.path,
+    ensures rec_drop(rec, w).get(p) == rec.get(p),
+{
+    refused_write_drops_the_entry(rec, w);
+}
+
+// ────────────────────────────── §6  d-A1: why the gate exists ──
 
 /// An APPEND is refused by the pass: the map does not move.
 pub proof fn append_is_refused_by_the_pass(disk: Map<int, Seq<int>>, p: int, bytes: Seq<int>)
@@ -420,8 +657,15 @@ pub proof fn second_redirect_is_refused()
 
 // ─────────────────────────────────────────────────────────── §9  the pins ──
 //
-// `record_file_write` has no source test (the module's 8 tests cover other
-// folds), so every pin here is model-level and UNMIRRORED by design.
+// Every pin here also has a HAND-WRITTEN source test in the transform's own
+// `files_inv_tests` module (`src/transforms/shir_native_stmt.rs`): e.g.
+// `pin_two_word_content` ↔ `an_echo_joins_two_words_with_one_space`,
+// `pin_append_is_not_recorded` ↔ `an_append_is_not_recorded`. d-A2 added
+// `a_refused_append_drops_the_recorded_entry`,
+// `a_later_write_stops_the_cat_fold` and `a_cp_target_drops_the_entry`;
+// `unrecorded_append_refuses_the_fold` is tied to the dispatch by the first
+// two. The harness `pin_map` for this model was written when these tests did
+// not exist, so its UNMIRRORED rows can now be promoted.
 
 /// pin: `echo a b > f` records `a b\n`.
 pub proof fn pin_two_word_content()

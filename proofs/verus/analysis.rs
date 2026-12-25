@@ -359,7 +359,11 @@ proof fn pin_false_is_all_pure()
 }
 
 // True claims nothing (a logical property of the conservative
-// direction — no source behavior to mirror).
+// direction — no source behavior to mirror). UNMIRRORED and
+// unisolatable: the obligation is the tautology `p || !p`, so no test
+// can fail if it is "broken". The fail-closed walk arm it describes is
+// already covered by `a_shell_out_marks_the_runtime` and the redirect,
+// capture and pipeline pins.
 proof fn pin_true_claims_nothing()
     ensures needs_runtime_top(seq![Stmt::Unknown]) || !needs_runtime_top(seq![Stmt::Unknown]),
 {

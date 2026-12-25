@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: interp_lit_merge
-# source sha: interp_lit_merge=bea2ec82bf20  proof sha: 4b8924345dc0
+# source sha: interp_lit_merge=cce17d34bac0  proof sha: 4b8924345dc0
 
 [pins]
 pin pin_adjacent_lits_merge -> test merges_preexisting_adjacent_lits: MAPPED

@@ -2,17 +2,17 @@
 # source sha: shir_native_stmt=73ce7c16b682  proof sha: bfbad0ada2dd
 
 [pins]
-pin pin_head_beyond_the_last_line_adds_a_newline -> test pin_head_beyond_the_last_line_adds_a_newline: MAPPED (generated suite native_pin_tests)
-pin pin_head_one_line -> test pin_head_one_line: MAPPED (generated suite native_pin_tests)
-pin pin_head_zero_is_empty -> test pin_head_zero_is_empty: MAPPED (generated suite native_pin_tests)
-pin pin_numeric_order_differs_from_plain_order -> test pin_numeric_order_differs_from_plain_order: MAPPED (generated suite native_pin_tests)
-pin pin_plain_sort_is_byte_order -> test pin_plain_sort_is_byte_order: MAPPED (generated suite native_pin_tests)
-pin pin_tail_clamps -> test pin_tail_clamps: MAPPED (generated suite native_pin_tests)
-pin pin_tail_lines_add_a_newline_bash_does_not -> test pin_tail_lines_add_a_newline_bash_does_not: MAPPED (generated suite native_pin_tests)
-pin pin_tail_lines_selects_the_trailing_empty_segment -> test pin_tail_lines_selects_the_trailing_empty_segment: MAPPED (generated suite native_pin_tests)
-pin pin_tr_only_maps_the_set -> test pin_tr_only_maps_the_set: MAPPED (generated suite native_pin_tests)
-pin pin_unknown_sort_flags_keep_the_shell_out -> test pin_unknown_sort_flags_keep_the_shell_out: MAPPED (generated suite native_pin_tests)
-pin pin_wc_needs_a_newline_per_line -> test pin_wc_needs_a_newline_per_line: MAPPED (generated suite native_pin_tests)
+pin pin_head_beyond_the_last_line_adds_a_newline -> test pin_head_beyond_the_last_line_adds_a_newline: MAPPED
+pin pin_head_one_line -> test pin_head_one_line: MAPPED
+pin pin_head_zero_is_empty -> test pin_head_zero_is_empty: MAPPED
+pin pin_numeric_order_differs_from_plain_order -> test pin_numeric_order_differs_from_plain_order: MAPPED
+pin pin_plain_sort_is_byte_order -> test pin_plain_sort_is_byte_order: MAPPED
+pin pin_tail_clamps -> test pin_tail_clamps: MAPPED
+pin pin_tail_lines_add_a_newline_bash_does_not -> test pin_tail_lines_add_a_newline_bash_does_not: MAPPED
+pin pin_tail_lines_selects_the_trailing_empty_segment -> test pin_tail_lines_selects_the_trailing_empty_segment: MAPPED
+pin pin_tr_only_maps_the_set -> test pin_tr_only_maps_the_set: MAPPED
+pin pin_unknown_sort_flags_keep_the_shell_out -> test pin_unknown_sort_flags_keep_the_shell_out: MAPPED
+pin pin_wc_needs_a_newline_per_line -> test pin_wc_needs_a_newline_per_line: MAPPED
 
 [guards]
 guard shir_native_stmt transform entry: PRESENT

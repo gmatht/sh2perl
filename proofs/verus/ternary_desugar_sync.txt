@@ -1,13 +1,13 @@
 # verus-sync-coverage manifest: ternary_desugar
-# source sha: ternary_desugar=e60db32621f3  proof sha: f29f77d029a0
+# source sha: ternary_desugar=74b00198beb3  proof sha: 95b32c3b94de
 
 [pins]
-pin pin_arithstr_becomes_arith -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_branch_preserved -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_calls_pass_through -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_other_refuses -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_testarith_normalizes -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_teststr_becomes_test -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_arithstr_becomes_arith -> test a_non_test_string_condition_becomes_an_arith_call: MAPPED
+pin pin_branch_preserved -> test the_two_branches_are_preserved: MAPPED
+pin pin_calls_pass_through -> test an_existing_test_or_arith_call_passes_through: MAPPED
+pin pin_other_refuses -> test an_unknown_condition_is_refused: MAPPED
+pin pin_testarith_normalizes -> test testarith_normalizes_to_the_arith_call: MAPPED
+pin pin_teststr_becomes_test -> test a_test_string_condition_becomes_a_test_call: MAPPED
 
 [guards]
 guard ternary-desugar ternary match: PRESENT
@@ -28,9 +28,9 @@ pins: 6
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_arithstr_becomes_arith: UNMIRRORED (not executed)
-exec pin_branch_preserved: UNMIRRORED (not executed)
-exec pin_calls_pass_through: UNMIRRORED (not executed)
-exec pin_other_refuses: UNMIRRORED (not executed)
-exec pin_testarith_normalizes: UNMIRRORED (not executed)
-exec pin_teststr_becomes_test: UNMIRRORED (not executed)
+exec pin_arithstr_becomes_arith (a_non_test_string_condition_becomes_an_arith_call): PASS
+exec pin_branch_preserved (the_two_branches_are_preserved): PASS
+exec pin_calls_pass_through (an_existing_test_or_arith_call_passes_through): PASS
+exec pin_other_refuses (an_unknown_condition_is_refused): PASS
+exec pin_testarith_normalizes (testarith_normalizes_to_the_arith_call): PASS
+exec pin_teststr_becomes_test (a_test_string_condition_becomes_a_test_call): PASS

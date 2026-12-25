@@ -1,12 +1,12 @@
 # verus-sync-coverage manifest: dead_store_elim
-# source sha: dead_store_elim=9f4bccb8a85e  proof sha: f4aef395c41f
+# source sha: dead_store_elim=b14844564410  proof sha: f4aef395c41f
 
 [pins]
-pin pin_dyn_freezes -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_dyn_freezes -> test a_dynamic_write_freezes_the_whole_program: MAPPED
 pin pin_implicit_kept -> test implicit_shell_var_store_is_never_dead: MAPPED
-pin pin_impure_rhs_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_lone_store_drops -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_multi_write_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_impure_rhs_kept -> test an_impure_rhs_is_kept: MAPPED
+pin pin_lone_store_drops -> test a_lone_pure_store_with_no_readers_drops: MAPPED
+pin pin_multi_write_kept -> test a_twice_written_variable_keeps_both_stores: MAPPED
 pin pin_read_store_kept -> test case_pattern_read_keeps_store: MAPPED
 
 [guards]
@@ -28,9 +28,9 @@ pins: 6
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_dyn_freezes: UNMIRRORED (not executed)
+exec pin_dyn_freezes (a_dynamic_write_freezes_the_whole_program): PASS
 exec pin_implicit_kept (implicit_shell_var_store_is_never_dead): PASS
-exec pin_impure_rhs_kept: UNMIRRORED (not executed)
-exec pin_lone_store_drops: UNMIRRORED (not executed)
-exec pin_multi_write_kept: UNMIRRORED (not executed)
+exec pin_impure_rhs_kept (an_impure_rhs_is_kept): PASS
+exec pin_lone_store_drops (a_lone_pure_store_with_no_readers_drops): PASS
+exec pin_multi_write_kept (a_twice_written_variable_keeps_both_stores): PASS
 exec pin_read_store_kept (case_pattern_read_keeps_store): PASS

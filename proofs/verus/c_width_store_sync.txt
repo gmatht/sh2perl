@@ -5,8 +5,8 @@
 
 [pins]
 pin pin_shir_width_table -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
-pin pin_c_type_table -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
-pin pin_trunc_shape_detected -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_c_type_table -> test the_c_type_table_names_the_standard_widths: MAPPED
+pin pin_trunc_shape_detected -> test a_narrow_width_widens_to_i64: MAPPED
 
 [guards]
 guard c_width_store width of var: PRESENT
@@ -21,7 +21,7 @@ pins: 3
 # Verus obligation count — re-run verus to measure that.
 
 [exec]
-# no MAPPED rows: this manifest's pins are obligations, not test mirrors.
+# two MAPPED rows mirror their pins; the rest are obligations, not test mirrors.
 exec pin_shir_width_table: UNMIRRORED (not executed)
-exec pin_c_type_table: UNMIRRORED (not executed)
-exec pin_trunc_shape_detected: UNMIRRORED (not executed)
+exec pin_c_type_table (the_c_type_table_names_the_standard_widths): PASS
+exec pin_trunc_shape_detected (a_narrow_width_widens_to_i64): PASS

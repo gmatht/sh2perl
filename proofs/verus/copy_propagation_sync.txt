@@ -1,10 +1,11 @@
 # verus-sync-coverage manifest: copy_propagation
-# source sha: copy_propagation=5feac05e6d89  proof sha: bab6ad48bf1b
+# source sha: copy_propagation=4bb317be1194  proof sha: f50c25f394b1
 
 [pins]
 pin pin_copy_def_not_folded -> test folds_copy_rhs: MAPPED
 pin pin_fold_after_def -> test folds_read_after_def: MAPPED
 pin pin_fold_both_reads -> test folds_both_reads_in_one_stmt: MAPPED
+pin pin_fold_chain_keeps_run -> test pin_fold_chain_keeps_run: MAPPED
 pin pin_other_opaque -> test refuses_background_read: MAPPED
 pin pin_refuse_before_def -> test refuses_read_before_def: MAPPED
 pin pin_refuse_multi_def -> test refuses_multi_def: MAPPED
@@ -14,10 +15,23 @@ guard def-before-read di<i: PRESENT
 guard opaque-kind Subshell/Background refusal: PRESENT
 guard opaque-kind Capture: PRESENT
 guard single-def census: PRESENT
+guard law census_counts_every_write (count_assigns): PRESENT
+guard per-statement counter: PRESENT
+guard law not_single_write_is_refused (count == 1): PRESENT
+guard law census_def_site_is_top_level_literal (the top gate): PRESENT
+guard law read_makes_it_multi_def / unset_makes_it_multi_def (builtin writers): PRESENT
+guard law dynamic_empties_the_table (eval/source/. disqualifies all): PRESENT
+guard law arith_write_makes_it_multi_def (arith writes counted): PRESENT
+guard arith writes are counted at top=false: PRESENT
+guard law header_write_makes_it_multi_def (loop header write): PRESENT
+guard law cond_write_makes_it_multi_def (condition writes counted): PRESENT
+guard law index_write_makes_it_multi_def (index write counts the base name): PRESENT
+guard law copy_sound_from_census (the fold's premise comes from the census): PRESENT
+guard law census_def_implies_defs_sound: PRESENT
 
 [counts]
-proof-fns: 23
-pins: 6
+proof-fns: 51
+pins: 7
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -31,6 +45,7 @@ pins: 6
 exec pin_copy_def_not_folded (folds_copy_rhs): PASS
 exec pin_fold_after_def (folds_read_after_def): PASS
 exec pin_fold_both_reads (folds_both_reads_in_one_stmt): PASS
+exec pin_fold_chain_keeps_run (pin_fold_chain_keeps_run): PASS
 exec pin_other_opaque (refuses_background_read): PASS
 exec pin_refuse_before_def (refuses_read_before_def): PASS
 exec pin_refuse_multi_def (refuses_multi_def): PASS

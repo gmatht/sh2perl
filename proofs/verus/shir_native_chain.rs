@@ -467,6 +467,71 @@ pub proof fn pin_mixed_and_or_refused() {
     assert(all_and(seq![0, 0]));
 }
 
+// ──────────────────────────── the fold, and what a refusal leaves ──────
+
+/// The fold's guards as one predicate: the lead must be statement-native and
+/// every connector a `&&` (the two gates `cmd_and_chain_to_if` tests).
+pub open spec fn chain_ok(kind: int, ops: Seq<int>) -> bool {
+    chain_native(kind) && all_and(ops)
+}
+
+/// `cmd_and_chain_to_if`'s answer: the nested-If form when the guards hold,
+/// `None` (refusal) otherwise.
+pub open spec fn chain_fold(kind: int, ops: Seq<int>, ss: Seq<S>) -> Option<S> {
+    if chain_ok(kind, ops) && ss.len() > 0 {
+        Some(build_chain(ss))
+    } else {
+        None
+    }
+}
+
+/// The caller keeps the statement unless the fold answers `Some`.
+pub open spec fn apply_chain(kind: int, ops: Seq<int>, ss: Seq<S>, orig: S) -> S {
+    match chain_fold(kind, ops, ss) {
+        Some(new) => new,
+        None => orig,
+    }
+}
+
+/// **The refusal half.** When either guard fails — a `cd` lead, a pure-boolean
+/// lead, a non-statement element, or a mixed `&&`/`||` chain — the statement is
+/// exactly the one the pass started with: no partial rewrite.
+pub proof fn chain_refusal_keeps_the_statement(
+    kind: int,
+    ops: Seq<int>,
+    ss: Seq<S>,
+    orig: S,
+)
+    requires !(chain_ok(kind, ops) && ss.len() > 0),
+    ensures apply_chain(kind, ops, ss, orig) == orig,
+{
+}
+
+/// The guards are not "always refuse": a two-command all-`&&` chain with a
+/// plain lead fires, and the fold's answer is the nested-If form.
+pub proof fn the_chain_fold_fires()
+    ensures
+        chain_fold(0, seq![0], seq![S::Exec(1, 0), S::Exec(2, 0)]) is Some,
+        apply_chain(0, seq![0], seq![S::Exec(1, 0), S::Exec(2, 0)], S::Skip)
+            == build_chain(seq![S::Exec(1, 0), S::Exec(2, 0)]),
+{
+    assert(chain_ok(0, seq![0])) by (compute);
+    assert(chain_fold(0, seq![0], seq![S::Exec(1, 0), S::Exec(2, 0)]) is Some) by (compute);
+    assert(apply_chain(0, seq![0], seq![S::Exec(1, 0), S::Exec(2, 0)], S::Skip)
+        == build_chain(seq![S::Exec(1, 0), S::Exec(2, 0)])) by (compute);
+}
+
+/// The law is not vacuous: on a concrete all-success chain the emitted form
+/// runs both commands in order and ends with status 0.
+pub proof fn chain_fires_and_runs()
+    ensures
+        status(build_chain(seq![S::Exec(1, 0), S::Exec(2, 0)]), 0) == 0,
+        trace(build_chain(seq![S::Exec(1, 0), S::Exec(2, 0)]), 0) == seq![1, 2],
+{
+    assert(status(build_chain(seq![S::Exec(1, 0), S::Exec(2, 0)]), 0) == 0) by (compute);
+    assert(trace(build_chain(seq![S::Exec(1, 0), S::Exec(2, 0)]), 0) == seq![1, 2]) by (compute);
+}
+
 fn main() {}
 
 } // verus!

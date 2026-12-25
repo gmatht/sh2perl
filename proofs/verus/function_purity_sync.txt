@@ -1,14 +1,14 @@
 # verus-sync-coverage manifest: function_purity
-# source sha: function_purity=513089b11d1b  proof sha: 0b29a19253dd
+# source sha: function_purity=b724b8a61743  proof sha: 0b29a19253dd
 
 [pins]
-pin pin_impure_arg_taints -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_other_body_impure -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_output_body_emulable -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_pure_assign_body -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_pure_call_pure -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_impure_arg_taints -> test a_capture_argument_taints_a_pure_call: MAPPED
+pin pin_other_body_impure -> test a_shell_out_body_is_impure: MAPPED
+pin pin_output_body_emulable -> test an_echo_body_is_emulable: MAPPED
+pin pin_pure_assign_body -> test an_assignment_body_is_pure: MAPPED
+pin pin_pure_call_pure -> test a_call_to_a_pure_function_is_pure: MAPPED
 pin pin_pure_runs_silent -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_unknown_callee_impure -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_unknown_callee_impure -> test a_call_to_an_unknown_function_is_impure: MAPPED
 
 [guards]
 guard lattice Impure/Emulable/Pure: PRESENT
@@ -29,10 +29,10 @@ pins: 7
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_impure_arg_taints: UNMIRRORED (not executed)
-exec pin_other_body_impure: UNMIRRORED (not executed)
-exec pin_output_body_emulable: UNMIRRORED (not executed)
-exec pin_pure_assign_body: UNMIRRORED (not executed)
-exec pin_pure_call_pure: UNMIRRORED (not executed)
+exec pin_impure_arg_taints (a_capture_argument_taints_a_pure_call): PASS
+exec pin_other_body_impure (a_shell_out_body_is_impure): PASS
+exec pin_output_body_emulable (an_echo_body_is_emulable): PASS
+exec pin_pure_assign_body (an_assignment_body_is_pure): PASS
+exec pin_pure_call_pure (a_call_to_a_pure_function_is_pure): PASS
 exec pin_pure_runs_silent: UNMIRRORED (not executed)
-exec pin_unknown_callee_impure: UNMIRRORED (not executed)
+exec pin_unknown_callee_impure (a_call_to_an_unknown_function_is_impure): PASS

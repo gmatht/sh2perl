@@ -477,6 +477,189 @@ proof fn the_batch_run_really_chunks()
     reveal_with_fuel(yields, 4);
 }
 
+// ---------------------------------------------------------------------------
+// PINS: one obligation per law/claim of record above, so the tie to the source
+// can be audited claim by claim. A pin is mapped only to a test in
+// src/transforms/sync_ok_loops.rs that isolates THAT claim; a claim no test
+// isolates stays UNMIRRORED in sync_ok_loops_sync.txt — never mapped to a test
+// that merely touches the same subject.
+// ---------------------------------------------------------------------------
+
+/// L1 instance: the chunked run emits the reference bytes at BATCH, at the
+/// per-iteration form (k = 1) and at one chunk (k >= n). UNMIRRORED, and
+/// unisolatable: the byte stream is produced by the JS renderer, not by this
+/// crate, so no Rust test can compare `batch` against `eager`. A test that
+/// only read the verdict would not isolate this claim.
+proof fn pin_chunked_emission_preserves_order()
+    ensures
+        batch(b_echo(), 0nat, 3000nat, BATCH as nat) == eager(b_echo(), 0nat, 3000nat),
+        batch(b_echo(), 0nat, 3000nat, 1nat) == eager(b_echo(), 0nat, 3000nat),
+        batch(b_echo(), 0nat, 3nat, 1024nat) == eager(b_echo(), 0nat, 3nat),
+{
+    chunked_emission_preserves_order(b_echo(), 0, 3000, BATCH as nat);
+    chunked_emission_preserves_order(b_echo(), 0, 3000, 1);
+    chunked_emission_preserves_order(b_echo(), 0, 3, 1024);
+}
+
+/// L2: a const-true condition (the parser's `let`/`test` constant spelling) is
+/// never finite, hence never `sync_ok`. Isolated by
+/// `a_while_let_true_is_not_finite`; `a_while_bracket_true_is_not_finite` is
+/// the second spelling of the same claim (one obligation, one tie).
+proof fn pin_sync_ok_implies_finite()
+    ensures
+        !finite(Run::Spins),
+        !sync_ok(Run::Spins, b_pure()),
+        !sync_ok(Run::Spins, b_echo()),
+{
+    sync_ok_implies_finite(Run::Spins, b_pure());
+    sync_ok_implies_finite(Run::Spins, b_echo());
+}
+
+/// L3a numeric instance: 200 000 empty iterations price at exactly the budget
+/// by the per-iteration term (`n * LOOP_OVERHEAD_US`). Isolated by
+/// `the_budget_accepts_exactly_two_hundred_thousand_iterations`, which also
+/// shows the next iteration is refused.
+proof fn pin_cheap_is_within_budget()
+    ensures
+        within_budget(Run::Trip(200_000nat), b_empty()),
+{
+    cheap_is_within_budget(Run::Trip(200_000nat), b_empty());
+}
+
+/// L3b: an accepted emitting loop's whole run is inside the budget and it is
+/// accepted (non-vacuity). Isolated by
+/// `an_accepted_emitting_loop_is_inside_the_budget`: it reads the verdict AND
+/// `cheap_total` on the same loop, so the implication is not assumed.
+proof fn pin_sync_ok_implies_budget()
+    ensures
+        sync_ok(Run::Trip(1000nat), b_echo()),
+        within_budget(Run::Trip(1000nat), b_echo()),
+{
+    sync_ok_implies_budget(Run::Trip(1000nat), b_echo());
+}
+
+/// L4: a checkpointed loop's body is sync-executable, and a long emitting loop
+/// is checkpointed at all. Isolated by `a_long_emitting_loop_is_checkpointed`
+/// (the batch verdict on a million-iteration echo loop; the sync verdict is
+/// false there).
+proof fn pin_batch_ok_implies_sync_executable()
+    ensures
+        batch_ok(Run::Trip(10_000_000nat), b_echo()),
+        sync_executable(b_echo()),
+{
+    batch_ok_implies_sync_executable(Run::Trip(10_000_000nat), b_echo());
+}
+
+/// L5: BATCH is the power of two the runtime's bitmask checkpoint assumes.
+/// Isolated by `the_checkpoint_cadence_is_a_power_of_two`.
+proof fn pin_batch_factor_is_a_power_of_two()
+    ensures
+        BATCH == 1024u64,
+        BATCH > 0u64,
+        (BATCH & ((BATCH - 1) as u64)) == 0u64,
+{
+    batch_factor_is_a_power_of_two();
+}
+
+/// Completeness: a statically cheap loop IS marked sync (an identity census is
+/// red here). Isolated by `a_cheap_loop_is_marked_sync`, which reads the
+/// verdict for a cheap loop and for an exactly-at-budget one.
+proof fn pin_cheap_loop_is_sync_ok()
+    ensures
+        sync_ok(Run::Trip(1000nat), b_pure()),
+        sync_ok(Run::Trip(200_000nat), b_empty()),
+{
+    a_cheap_loop_is_sync_ok();
+}
+
+/// The defect pin: a billion trivial iterations are not cheap, because the
+/// per-iteration overhead bounds the ITERATIONS. Isolated by
+/// `a_huge_trip_trivial_body_is_not_cheap`.
+proof fn pin_huge_trip_trivial_body_is_not_cheap()
+    ensures
+        !cheap(Run::Trip(1_000_000_000nat), b_empty()),
+        cheap(Run::Trip(200_000nat), b_empty()),
+{
+    a_huge_trip_trivial_body_is_not_cheap();
+}
+
+/// The control: a thousand priced or emitting iterations fit the budget.
+/// Isolated by `a_small_trip_trivial_body_is_cheap`.
+proof fn pin_small_trip_trivial_body_is_cheap()
+    ensures
+        cheap(Run::Trip(1000nat), b_pure()),
+        cheap(Run::Trip(1000nat), b_echo()),
+{
+}
+
+/// A blocking or unknown-cost body is outside the pricing, so it is neither
+/// sync nor batch. Isolated by `a_blocking_body_is_not_cheap`.
+proof fn pin_blocking_body_is_not_cheap()
+    ensures
+        !cheap(Run::Trip(3nat), b_block()),
+        !cheap(Run::Trip(3nat), b_unknown()),
+        !batch_ok(Run::Trip(10_000_000nat), b_block()),
+{
+    a_blocking_body_is_not_accepted();
+}
+
+/// The freeze the finiteness rule exists to prevent: an infinite loop is never
+/// marked sync. Isolated by `an_infinite_loop_is_never_marked_sync` on both
+/// parser spellings of a constant-true condition.
+proof fn pin_infinite_loop_is_not_sync_ok()
+    ensures
+        !sync_ok(Run::Spins, b_pure()),
+        !sync_ok(Run::Spins, b_echo()),
+        !sync_ok(Run::Spins, b_empty()),
+{
+    an_infinite_loop_is_not_sync_ok();
+}
+
+/// A const-false condition runs zero times, so it is finite AND full-sync.
+/// Isolated by `a_while_let_zero_is_finite`.
+proof fn pin_while_zero_iteration_is_finite()
+    ensures
+        finite(Run::Trip(0nat)),
+        sync_ok(Run::Trip(0nat), b_pure()),
+{
+}
+
+/// A data-dependent condition is finite under the census's stated hypothesis,
+/// so an output-free body keeps the full-sync branch. Isolated by
+/// `a_data_dependent_while_is_finite`; `a_while_let_variable_is_data_dependent`
+/// is the second spelling of the same claim.
+proof fn pin_data_dependent_while_is_finite()
+    ensures
+        finite(Run::DataDep),
+        sync_ok(Run::DataDep, b_pure()),
+{
+}
+
+/// The verdict is a decision, not a constant. Isolated by
+/// `the_verdict_answers_both_ways`, which reads all four answers.
+proof fn pin_verdict_is_not_constant()
+    ensures
+        sync_ok(Run::Trip(10nat), b_pure()),
+        !sync_ok(Run::Spins, b_pure()),
+        batch_ok(Run::Trip(10_000_000nat), b_echo()),
+        !batch_ok(Run::Trip(10_000_000nat), b_block()),
+{
+    the_verdict_is_not_constant();
+}
+
+/// L1 is not vacuous: with a factor below the run there is at least one
+/// checkpoint (`yields`), so the batched run is really chunked. UNMIRRORED,
+/// and unisolatable: the checkpoint cadence is implemented by the JS
+/// renderer's loop lowering, and `yields` has no Rust counterpart — no test can
+/// observe the chunk count without running the emitted program.
+proof fn pin_batch_run_really_chunks()
+    ensures
+        forall|n: nat, k: nat| k >= 1 && n > k ==> yields(n, k) >= 1,
+        yields(2048nat, 1024nat) == 1,
+{
+    the_batch_run_really_chunks();
+}
+
 fn main() {}
 
 }

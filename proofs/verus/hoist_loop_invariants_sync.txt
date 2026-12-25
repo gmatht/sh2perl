@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: hoist_loop_invariants
-# source sha: hoist_loop_invariants=afc4c7ea9d54  proof sha: f4a133738fe9
+# source sha: hoist_loop_invariants=6695c19c27de  proof sha: f4a133738fe9
 
 [pins]
 pin pin_accumulator_refused -> test refuses_accumulator: MAPPED

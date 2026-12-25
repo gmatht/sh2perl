@@ -1,14 +1,14 @@
 # verus-sync-coverage manifest: arith_folds
-# source sha: arith_normalize=9eb6f34144db bc_float_clean=c5767ccaaa36  proof sha: 344ad4aeffe8
+# source sha: arith_normalize=cd5f5a307071 bc_float_clean=c5767ccaaa36  proof sha: a65e14c36d11
 
 [pins]
 pin pin_bc_strip_identity -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_nonzero_no_fold -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_nonzero_no_fold -> test a_nonzero_subtraction_is_not_folded: MAPPED
 pin pin_norm_invisible_at_runtime -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_one_mul_identity -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_zero_add_identity -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_zero_minus_negates -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_zero_mul_div_refuse -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_one_mul_identity -> test one_mul_is_the_identity: MAPPED
+pin pin_zero_add_identity -> test zero_add_is_the_identity: MAPPED
+pin pin_zero_minus_negates -> test zero_minus_negates: MAPPED
+pin pin_zero_mul_div_refuse -> test zero_mul_and_zero_div_are_not_folded: MAPPED
 
 [guards]
 guard arith-normalize rule ArithAst::Num(0): PRESENT
@@ -32,9 +32,9 @@ pins: 7
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
 exec pin_bc_strip_identity: UNMIRRORED (not executed)
-exec pin_nonzero_no_fold: UNMIRRORED (not executed)
+exec pin_nonzero_no_fold (a_nonzero_subtraction_is_not_folded): PASS
 exec pin_norm_invisible_at_runtime: UNMIRRORED (not executed)
-exec pin_one_mul_identity: UNMIRRORED (not executed)
-exec pin_zero_add_identity: UNMIRRORED (not executed)
-exec pin_zero_minus_negates: UNMIRRORED (not executed)
-exec pin_zero_mul_div_refuse: UNMIRRORED (not executed)
+exec pin_one_mul_identity (one_mul_is_the_identity): PASS
+exec pin_zero_add_identity (zero_add_is_the_identity): PASS
+exec pin_zero_minus_negates (zero_minus_negates): PASS
+exec pin_zero_mul_div_refuse (zero_mul_and_zero_div_are_not_folded): PASS

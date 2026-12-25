@@ -2,59 +2,59 @@
 # source sha: shir_native_stmt=73ce7c16b682  proof sha: ece535daf78d
 
 [pins]
-pin pin_both_numeric_flags_are_accepted_where_the_shell_refuses -> test pin_both_numeric_flags_are_accepted_where_the_shell_refuses: MAPPED (generated suite native_pin_tests)
-pin pin_comm_common_prefix_line -> test pin_comm_common_prefix_line: MAPPED (generated suite native_pin_tests)
-pin pin_comm_disjoint_files_are_silent -> test pin_comm_disjoint_files_are_silent: MAPPED (generated suite native_pin_tests)
-pin pin_comm_duplicate_prints_once -> test pin_comm_duplicate_prints_once: MAPPED (generated suite native_pin_tests)
-pin pin_comm_exhausted_cursor_stops -> test pin_comm_exhausted_cursor_stops: MAPPED (generated suite native_pin_tests)
-pin pin_comm_gate_is_order_free -> test pin_comm_gate_is_order_free: MAPPED (generated suite native_pin_tests)
-pin pin_comm_gate_refuses_every_other_spelling -> test pin_comm_gate_refuses_every_other_spelling: MAPPED (generated suite native_pin_tests)
-pin pin_comm_one_line_each -> test pin_comm_one_line_each: MAPPED (generated suite native_pin_tests)
-pin pin_comm_shared_middle_lines -> test pin_comm_shared_middle_lines: MAPPED (generated suite native_pin_tests)
-pin pin_dec_key_falls_back_to_zero -> test pin_dec_key_falls_back_to_zero: MAPPED (generated suite native_pin_tests)
-pin pin_dec_key_reads_decimals_and_exponents -> test pin_dec_key_reads_decimals_and_exponents: MAPPED (generated suite native_pin_tests)
-pin pin_diff_appended_line_prints -> test pin_diff_appended_line_prints: MAPPED (generated suite native_pin_tests)
-pin pin_diff_changed_line_prints -> test pin_diff_changed_line_prints: MAPPED (generated suite native_pin_tests)
-pin pin_diff_equal_files_are_silent -> test pin_diff_equal_files_are_silent: MAPPED (generated suite native_pin_tests)
-pin pin_diff_gate_takes_a_flag_as_a_path -> test pin_diff_gate_takes_a_flag_as_a_path: MAPPED (generated suite native_pin_tests)
-pin pin_diff_of_differing_files_prints -> test pin_diff_of_differing_files_prints: MAPPED (generated suite native_pin_tests)
-pin pin_diff_reordered_lines_print -> test pin_diff_reordered_lines_print: MAPPED (generated suite native_pin_tests)
-pin pin_diff_truncated_file_prints -> test pin_diff_truncated_file_prints: MAPPED (generated suite native_pin_tests)
-pin pin_file_sort_gate_needs_exactly_one_operand -> test pin_file_sort_gate_needs_exactly_one_operand: MAPPED (generated suite native_pin_tests)
-pin pin_file_sort_gate_refuses_what_the_pipeline_accepts -> test pin_file_sort_gate_refuses_what_the_pipeline_accepts: MAPPED (generated suite native_pin_tests)
-pin pin_file_sort_gate_takes_flags_around_the_operand -> test pin_file_sort_gate_takes_flags_around_the_operand: MAPPED (generated suite native_pin_tests)
+pin pin_both_numeric_flags_are_accepted_where_the_shell_refuses -> test pin_both_numeric_flags_are_accepted_where_the_shell_refuses: MAPPED
+pin pin_comm_common_prefix_line -> test pin_comm_common_prefix_line: MAPPED
+pin pin_comm_disjoint_files_are_silent -> test pin_comm_disjoint_files_are_silent: MAPPED
+pin pin_comm_duplicate_prints_once -> test pin_comm_duplicate_prints_once: MAPPED
+pin pin_comm_exhausted_cursor_stops -> test pin_comm_exhausted_cursor_stops: MAPPED
+pin pin_comm_gate_is_order_free -> test pin_comm_gate_is_order_free: MAPPED
+pin pin_comm_gate_refuses_every_other_spelling -> test pin_comm_gate_refuses_every_other_spelling: MAPPED
+pin pin_comm_one_line_each -> test pin_comm_one_line_each: MAPPED
+pin pin_comm_shared_middle_lines -> test pin_comm_shared_middle_lines: MAPPED
+pin pin_dec_key_falls_back_to_zero -> test pin_dec_key_falls_back_to_zero: MAPPED
+pin pin_dec_key_reads_decimals_and_exponents -> test pin_dec_key_reads_decimals_and_exponents: MAPPED
+pin pin_diff_appended_line_prints -> test pin_diff_appended_line_prints: MAPPED
+pin pin_diff_changed_line_prints -> test pin_diff_changed_line_prints: MAPPED
+pin pin_diff_equal_files_are_silent -> test pin_diff_equal_files_are_silent: MAPPED
+pin pin_diff_gate_takes_a_flag_as_a_path -> test pin_diff_gate_takes_a_flag_as_a_path: MAPPED
+pin pin_diff_of_differing_files_prints -> test pin_diff_of_differing_files_prints: MAPPED
+pin pin_diff_reordered_lines_print -> test pin_diff_reordered_lines_print: MAPPED
+pin pin_diff_truncated_file_prints -> test pin_diff_truncated_file_prints: MAPPED
+pin pin_file_sort_gate_needs_exactly_one_operand -> test pin_file_sort_gate_needs_exactly_one_operand: MAPPED
+pin pin_file_sort_gate_refuses_what_the_pipeline_accepts -> test pin_file_sort_gate_refuses_what_the_pipeline_accepts: MAPPED
+pin pin_file_sort_gate_takes_flags_around_the_operand -> test pin_file_sort_gate_takes_flags_around_the_operand: MAPPED
 pin pin_file_sort_needs_one_operand -> test pin_file_sort_gate_needs_exactly_one_operand: MAPPED
 pin pin_file_sort_nr_is_n_then_r -> test pin_file_sort_gate_takes_flags_around_the_operand: MAPPED
 pin pin_file_sort_orders_like_the_shell -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_file_sort_reads_the_leading_number -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_file_sort_refuses_human -> test pin_file_sort_gate_refuses_what_the_pipeline_accepts: MAPPED
-pin pin_flag_spelling_nr_matches_n_then_r -> test pin_flag_spelling_nr_matches_n_then_r: MAPPED (generated suite native_pin_tests)
-pin pin_float_spelling_is_outside_the_numeric_key -> test pin_float_spelling_is_outside_the_numeric_key: MAPPED (generated suite native_pin_tests)
-pin pin_human_key_disagrees_with_the_shell_on_mixed_units -> test pin_human_key_disagrees_with_the_shell_on_mixed_units: MAPPED (generated suite native_pin_tests)
-pin pin_human_key_reads_the_suffix -> test pin_human_key_reads_the_suffix: MAPPED (generated suite native_pin_tests)
-pin pin_key_order_on_the_spellings -> test pin_key_order_on_the_spellings: MAPPED (generated suite native_pin_tests)
-pin pin_ls_all_present_silent -> test pin_ls_all_present_silent: MAPPED (generated suite native_pin_tests)
-pin pin_ls_missing_operand_prints -> test pin_ls_missing_operand_prints: MAPPED (generated suite native_pin_tests)
-pin pin_non_number_reads_as_zero -> test pin_non_number_reads_as_zero: MAPPED (generated suite native_pin_tests)
-pin pin_numeric_key_accepts_exponents_where_the_shell_does_not -> test pin_numeric_key_accepts_exponents_where_the_shell_does_not: MAPPED (generated suite native_pin_tests)
-pin pin_numeric_key_disagrees_with_byte_order -> test pin_numeric_key_disagrees_with_byte_order: MAPPED (generated suite native_pin_tests)
-pin pin_numeric_key_is_the_line_value -> test pin_numeric_key_is_the_line_value: MAPPED (generated suite native_pin_tests)
-pin pin_one_word_echo_is_the_word_plus_newline -> test pin_one_word_echo_is_the_word_plus_newline: MAPPED (generated suite native_pin_tests)
-pin pin_sort_gate_accepts_the_modelled_spellings -> test pin_sort_gate_accepts_the_modelled_spellings: MAPPED (generated suite native_pin_tests)
-pin pin_sort_gate_and_law_compose -> test pin_sort_gate_and_law_compose: MAPPED (generated suite native_pin_tests)
-pin pin_sort_gate_human_is_covered_by_the_key_model -> test pin_sort_gate_human_is_covered_by_the_key_model: MAPPED (generated suite native_pin_tests)
-pin pin_sort_gate_refuses_the_unmodelled_flags -> test pin_sort_gate_refuses_the_unmodelled_flags: MAPPED (generated suite native_pin_tests)
-pin pin_sort_keeps_duplicates -> test pin_sort_keeps_duplicates: MAPPED (generated suite native_pin_tests)
-pin pin_sort_n_keeps_equal_keys_in_input_order -> test pin_sort_n_keeps_equal_keys_in_input_order: MAPPED (generated suite native_pin_tests)
-pin pin_sort_n_puts_9_before_10 -> test pin_sort_n_puts_9_before_10: MAPPED (generated suite native_pin_tests)
-pin pin_sort_nr_descends -> test pin_sort_nr_descends: MAPPED (generated suite native_pin_tests)
-pin pin_sort_r_reverses_the_two_line_file -> test pin_sort_r_reverses_the_two_line_file: MAPPED (generated suite native_pin_tests)
-pin pin_sort_s_human_orders_sizes -> test pin_sort_s_human_orders_sizes: MAPPED (generated suite native_pin_tests)
-pin pin_sort_s_numeric_orders_floats -> test pin_sort_s_numeric_orders_floats: MAPPED (generated suite native_pin_tests)
-pin pin_sort_s_reversed_descends -> test pin_sort_s_reversed_descends: MAPPED (generated suite native_pin_tests)
-pin pin_sort_sorted_permutation -> test pin_sort_sorted_permutation: MAPPED (generated suite native_pin_tests)
-pin pin_unknown_flag_is_refused -> test pin_unknown_flag_is_refused: MAPPED (generated suite native_pin_tests)
-pin pin_xargs_appends_one_word -> test pin_xargs_appends_one_word: MAPPED (generated suite native_pin_tests)
+pin pin_flag_spelling_nr_matches_n_then_r -> test pin_flag_spelling_nr_matches_n_then_r: MAPPED
+pin pin_float_spelling_is_outside_the_numeric_key -> test pin_float_spelling_is_outside_the_numeric_key: MAPPED
+pin pin_human_key_disagrees_with_the_shell_on_mixed_units -> test pin_human_key_disagrees_with_the_shell_on_mixed_units: MAPPED
+pin pin_human_key_reads_the_suffix -> test pin_human_key_reads_the_suffix: MAPPED
+pin pin_key_order_on_the_spellings -> test pin_key_order_on_the_spellings: MAPPED
+pin pin_ls_all_present_silent -> test pin_ls_all_present_silent: MAPPED
+pin pin_ls_missing_operand_prints -> test pin_ls_missing_operand_prints: MAPPED
+pin pin_non_number_reads_as_zero -> test pin_non_number_reads_as_zero: MAPPED
+pin pin_numeric_key_accepts_exponents_where_the_shell_does_not -> test pin_numeric_key_accepts_exponents_where_the_shell_does_not: MAPPED
+pin pin_numeric_key_disagrees_with_byte_order -> test pin_numeric_key_disagrees_with_byte_order: MAPPED
+pin pin_numeric_key_is_the_line_value -> test pin_numeric_key_is_the_line_value: MAPPED
+pin pin_one_word_echo_is_the_word_plus_newline -> test pin_one_word_echo_is_the_word_plus_newline: MAPPED
+pin pin_sort_gate_accepts_the_modelled_spellings -> test pin_sort_gate_accepts_the_modelled_spellings: MAPPED
+pin pin_sort_gate_and_law_compose -> test pin_sort_gate_and_law_compose: MAPPED
+pin pin_sort_gate_human_is_covered_by_the_key_model -> test pin_sort_gate_human_is_covered_by_the_key_model: MAPPED
+pin pin_sort_gate_refuses_the_unmodelled_flags -> test pin_sort_gate_refuses_the_unmodelled_flags: MAPPED
+pin pin_sort_keeps_duplicates -> test pin_sort_keeps_duplicates: MAPPED
+pin pin_sort_n_keeps_equal_keys_in_input_order -> test pin_sort_n_keeps_equal_keys_in_input_order: MAPPED
+pin pin_sort_n_puts_9_before_10 -> test pin_sort_n_puts_9_before_10: MAPPED
+pin pin_sort_nr_descends -> test pin_sort_nr_descends: MAPPED
+pin pin_sort_r_reverses_the_two_line_file -> test pin_sort_r_reverses_the_two_line_file: MAPPED
+pin pin_sort_s_human_orders_sizes -> test pin_sort_s_human_orders_sizes: MAPPED
+pin pin_sort_s_numeric_orders_floats -> test pin_sort_s_numeric_orders_floats: MAPPED
+pin pin_sort_s_reversed_descends -> test pin_sort_s_reversed_descends: MAPPED
+pin pin_sort_sorted_permutation -> test pin_sort_sorted_permutation: MAPPED
+pin pin_unknown_flag_is_refused -> test pin_unknown_flag_is_refused: MAPPED
+pin pin_xargs_appends_one_word -> test pin_xargs_appends_one_word: MAPPED
 
 [guards]
 guard shir_native_stmt transform entry: PRESENT

@@ -1,16 +1,16 @@
 # verus-sync-coverage manifest: capture_folds
-# source sha: const_capture_fold=ae1c979c0e7a text_capture_fold=79d9e2520f57  proof sha: 8766a37293b0
+# source sha: const_capture_fold=c3b307eed674 text_capture_fold=79d9e2520f57  proof sha: 8766a37293b0
 
 [pins]
 pin pin_and_chain_status_refuses -> test chain_status_loss_refuses: MAPPED
 pin pin_echo_joins_space -> test multi_word_echo_joins_with_a_space: MAPPED
 pin pin_echo_newline_stripped -> test frontend_constant_echo_capture_folds: MAPPED
 pin pin_or_chain_reachable -> test or_chain_folds_to_reachable_arm: MAPPED
-pin pin_printf_flag_refuses -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_printf_flag_refuses -> test a_printf_flag_is_refused: MAPPED
 pin pin_printf_literal_format -> test printf_literal_folds_via_format: MAPPED
-pin pin_printf_numeric_out_of_scope -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_printf_passes_cycle -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_printf_percent_escape -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_printf_numeric_out_of_scope -> test a_numeric_conversion_with_no_argument_is_refused: MAPPED
+pin pin_printf_passes_cycle -> test printf_unsupported_shapes_refuse: MAPPED
+pin pin_printf_percent_escape -> test a_percent_escape_consumes_no_argument: MAPPED
 pin pin_printf_surplus_args_refuses -> test printf_unsupported_shapes_refuse: MAPPED
 pin pin_true_empty -> test folds_true_to_empty: MAPPED
 pin pin_unknown_refuses -> test other_command_refuses: MAPPED
@@ -38,11 +38,11 @@ exec pin_and_chain_status_refuses (chain_status_loss_refuses): PASS
 exec pin_echo_joins_space (multi_word_echo_joins_with_a_space): PASS
 exec pin_echo_newline_stripped (frontend_constant_echo_capture_folds): PASS
 exec pin_or_chain_reachable (or_chain_folds_to_reachable_arm): PASS
-exec pin_printf_flag_refuses: UNMIRRORED (not executed)
+exec pin_printf_flag_refuses (a_printf_flag_is_refused): PASS
 exec pin_printf_literal_format (printf_literal_folds_via_format): PASS
-exec pin_printf_numeric_out_of_scope: UNMIRRORED (not executed)
-exec pin_printf_passes_cycle: UNMIRRORED (not executed)
-exec pin_printf_percent_escape: UNMIRRORED (not executed)
+exec pin_printf_numeric_out_of_scope (a_numeric_conversion_with_no_argument_is_refused): PASS
+exec pin_printf_passes_cycle (printf_unsupported_shapes_refuse): PASS
+exec pin_printf_percent_escape (a_percent_escape_consumes_no_argument): PASS
 exec pin_printf_surplus_args_refuses (printf_unsupported_shapes_refuse): PASS
 exec pin_true_empty (folds_true_to_empty): PASS
 exec pin_unknown_refuses (other_command_refuses): PASS

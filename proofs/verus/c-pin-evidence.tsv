@@ -17,8 +17,8 @@
 # `harness/c-pin-evidence.sh` checks every row mechanically and fails when a
 # manifest gains an UNMIRRORED pin with no row here.
 #
-c_unset_scalar	pin_q_plain	NOTE	quot is model-only: the census returns names, not quoted text, so no shipped function computes c_plain(quot(v))
-c_unset_scalar	pin_q_len	NOTE	quot is model-only: the census returns names, not quoted text, so no shipped function computes c_len(quot(v))
+c_unset_scalar	q_plain	NOTE	quot is model-only: the census returns names, not quoted text, so no shipped function computes c_plain(quot(v))
+c_unset_scalar	q_len	NOTE	quot is model-only: the census returns names, not quoted text, so no shipped function computes c_len(quot(v))
 c_write_arm	pin_unset_colon_assign	EXERCISED	assign_default_unset
 c_write_arm	pin_set_nonempty_no_write	EXERCISED	assign_default_set
 c_write_arm	pin_setempty_colon_buf	EXERCISED	assign_default_empty
@@ -33,7 +33,11 @@ c_vbuf	pin_vgrow_stall	NOTE	the stall is at 2^63; unreachable in a run, a domain
 c_str_lit	pin_hex_divergence_t1	NOTE	records the RETIRED greedy backslash-x spelling; the source emits octal only now, so nothing shipped can produce it
 c_str_lit	pin_hex_divergence_t5	NOTE	records the RETIRED greedy backslash-x spelling; the source emits octal only now
 c_str_lit	pin_hex_divergence_t7	NOTE	records the RETIRED greedy backslash-x spelling; the source emits octal only now
+c_str_lit	pin_marker	FUNCTION	cstr sh2perl/src/c_backend.rs
+c_str_lit	pin_named	FUNCTION	cstr sh2perl/src/c_backend.rs
+c_str_lit	pin_octal_follower	FUNCTION	cstr sh2perl/src/c_backend.rs
 c_str_helpers	pin_call_sites	EXERCISED	substring
 c_str_helpers	pin_nwords_walk	NOTE	IFS word walk of "a b  c": no case in the oracle family splits on IFS, so nothing measures this walk
 c_str_helpers	pin_replace_aa_step1	FUNCTION	emit_runtime sh2perl/src/c_backend.rs
 c_str_helpers	pin_replace_aa_step2	FUNCTION	emit_runtime sh2perl/src/c_backend.rs
+c_width_store	pin_shir_width_table	FUNCTION	range_width_name sh2perl/src/shir.rs

@@ -5,7 +5,7 @@
 pin pin_c_render_agrees -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_call_preserves_output -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_out_preserves_input -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_seq_no_residue -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_seq_no_residue -> test the_tmp_cleanup_recognises_the_seq_temp: MAPPED
 pin pin_seq_preserves_output -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_status_is_rm_zero -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 
@@ -35,6 +35,6 @@ pins: 6
 exec pin_c_render_agrees: UNMIRRORED (not executed)
 exec pin_call_preserves_output: UNMIRRORED (not executed)
 exec pin_out_preserves_input: UNMIRRORED (not executed)
-exec pin_seq_no_residue: UNMIRRORED (not executed)
+exec pin_seq_no_residue (the_tmp_cleanup_recognises_the_seq_temp): PASS
 exec pin_seq_preserves_output: UNMIRRORED (not executed)
 exec pin_status_is_rm_zero: UNMIRRORED (not executed)

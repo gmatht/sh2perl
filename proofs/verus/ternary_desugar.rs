@@ -173,8 +173,9 @@ proof fn testarith_sound(a: TArg)
     }
 }
 
-// ---- Fidelity pins (model-internal: the transform has no unit suite;
-// the pins record the exact mapping table, UNMIRRORED by design) ----
+// ---- Fidelity pins. Each is isolated by a test in
+// src/transforms/ternary_desugar.rs that calls `walk_expr` on a hand-built
+// `ternary(...)` call, one per row of the mapping table. ----
 
 // A test-string Str becomes `test(s)`.
 proof fn pin_teststr_becomes_test()

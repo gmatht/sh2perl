@@ -757,5 +757,351 @@ pub proof fn the_mod_interval_is_an_over_approximation()
     assert(fmod(3, 4) == 3);
 }
 
+// ---------------------------------------------------------------------------
+// PINS: one obligation per law, refusal and recorded divergence above, each a
+// thin wrapper that restates the claim at concrete values and calls the law.
+// No law or specification changes here. Every pin is mapped to a test in
+// shir_passes/bigint_range.rs that isolates THAT claim: the interval laws call
+// the same helper the analysis calls, and each refusal asserts the exact
+// `None` (or `Some`) the table returns. None is UNMIRRORED.
+// ---------------------------------------------------------------------------
+
+/// The analysis names a literal exactly, not unknown (the `range_of` `Num`
+/// arm). Isolated by `huge_literal_is_exact_not_unknown` (also
+/// `u64_literal_is_exact_not_wrapped`, a second spelling of the same claim).
+pub proof fn pin_a_literal_is_exact()
+    ensures
+        range_of(A::Num(100000000000000000000000000000000000000000int),
+                 Map::<int, Option<(int, int)>>::empty())
+            == Some((100000000000000000000000000000000000000000int,
+                     100000000000000000000000000000000000000000int)),
+{
+    reveal(range_of);
+}
+
+/// A point power and a product of point intervals are exact (the `Pow` and
+/// `Mul` arms of `big_arith_range`). Isolated by
+/// `huge_intermediates_stay_exact` (`2**100 * 3`).
+pub proof fn pin_a_point_power_is_exact()
+    ensures
+        big_arith_range(Op::Mul, ipow(2int, 100int), ipow(2int, 100int), 3int, 3int)
+            == Some((ipow(2int, 100int) * 3int, ipow(2int, 100int) * 3int)),
+        big_arith_range(Op::Pow, 2int, 2int, 100int, 100int)
+            == Some((ipow(2int, 100int), ipow(2int, 100int))),
+{
+}
+
+/// A point modulus uses the floor residue, both sides sign-aware (the point
+/// `Mod` arm, whose value is `fmod`). Isolated by
+/// `floor_mod_negative_dividend` (`-7 % 3 == 2`).
+pub proof fn pin_a_point_mod_is_the_floor_residue()
+    ensures
+        big_arith_range(Op::Mod, -7int, -7int, 3int, 3int) == Some((2int, 2int)),
+{
+    fchar_pos(-7, 3);
+    assert(fmod(-7int, 3int) == 2int);
+}
+
+/// `b > 0` and `x >= 0`: the code's tdiv/tmod adjust shape equals ordinary
+/// division and Euclidean residue. No test calls `floor_div`/`floor_mod`
+/// directly, so UNMIRRORED.
+proof fn pin_fchar_pos_nonneg()
+    ensures
+        fdiv(17int, 5int) == 3int,
+        fmod(17int, 5int) == 2int,
+        17int == 5int * fdiv(17int, 5int) + fmod(17int, 5int),
+        0 <= fmod(17int, 5int) < 5int,
+{
+    fchar_pos_nonneg(17, 5);
+}
+
+/// `b > 0` and `x < 0`: the quotient drops one and the residue rises. UNMIRRORED
+/// (no direct unit test of the floor pair).
+proof fn pin_fchar_pos_neg()
+    ensures
+        -17int == 5int * fdiv(-17int, 5int) + fmod(-17int, 5int),
+        0 <= fmod(-17int, 5int) < 5int,
+{
+    fchar_pos_neg(-17, 5);
+}
+
+/// Both signs for `b > 0`: the residue IS the Euclidean one, which reconciles
+/// Python's floor `%` with Verus's. UNMIRRORED (the suite reaches `fmod` only
+/// through the table).
+proof fn pin_fchar_pos()
+    ensures
+        fmod(-7int, 3int) == 2int,
+        -7int == 3int * fdiv(-7int, 3int) + fmod(-7int, 3int),
+        0 <= fmod(-7int, 3int) < 3int,
+{
+    fchar_pos(-7, 3);
+}
+
+/// A negative divisor puts the residue in `(b, 0]`. UNMIRRORED (no test uses a
+/// negative modulus).
+proof fn pin_fmod_neg_bounds()
+    ensures
+        -6int < fmod(7int, -6int) <= 0int,
+{
+    fmod_neg_bounds(7, -6);
+}
+
+/// The sign-directed closed form for `b > 0`, `x <= 0`. UNMIRRORED (it is an
+/// intermediate of the monotonicity laws, never called by a test).
+proof fn pin_fdiv_nonpos_form()
+    ensures
+        fdiv(-17int, 5int) == -((17int - 1) / 5int) - 1int,
+{
+    fdiv_nonpos_form(-17, 5);
+}
+
+/// Floor division is monotone in the dividend. UNMIRRORED (monotonicity is not
+/// a table output a test can read).
+proof fn pin_fdiv_mono_x()
+    ensures
+        fdiv(-3int, 5int) <= fdiv(4int, 5int),
+{
+    fdiv_mono_x(-3, 4, 5);
+}
+
+/// ... and monotone in the divisor in the direction its dividend sign
+/// dictates. UNMIRRORED.
+proof fn pin_fdiv_mono_b()
+    ensures
+        fdiv(7int, 9int) <= fdiv(7int, 5int),
+        fdiv(-7int, 5int) <= fdiv(-7int, 9int),
+{
+    fdiv_mono_b(7, 5, 9);
+    fdiv_mono_b(-7, 5, 9);
+}
+
+/// Interval addition. UNMIRRORED (the suite asserts whole-program ranges, not
+/// the ladder).
+proof fn pin_add_sound()
+    ensures
+        0int + 0int <= 3int + 4int <= 10int + 10int,
+{
+    add_sound(0, 10, 0, 10, 3, 4);
+}
+
+/// Interval subtraction. UNMIRRORED.
+proof fn pin_sub_sound()
+    ensures
+        0int - 10int <= 3int - 4int <= 10int - 0int,
+{
+    sub_sound(0, 10, 0, 10, 3, 4);
+}
+
+/// Interval negation. UNMIRRORED.
+proof fn pin_neg_sound()
+    ensures
+        -10int <= -3int <= -0int,
+{
+    neg_sound(0, 10, 3);
+}
+
+/// The four-corner product bounds every product in the rectangle. UNMIRRORED.
+proof fn pin_mul_sound()
+    ensures
+        min4(-2int * 3int, -2int * 7int, 5int * 3int, 5int * 7int) <= 4int * 5int
+            <= max4(-2int * 3int, -2int * 7int, 5int * 3int, 5int * 7int),
+{
+    mul_sound(-2, 5, 3, 7, 4, 5);
+}
+
+/// The positive-divisor sign rule for `%`: `0 <= r <= r1-1`. Isolated by
+/// `floor_mod_positive_range_is_sign_bounded` (it asserts the table's `(0,29)`
+/// for `x` in `[0,100]`, `b = 30`; a different rule changes that output).
+proof fn pin_mod_pos_sound()
+    ensures
+        0 <= fmod(3int, 30int) <= 30int - 1int,
+{
+    mod_pos_sound(0, 100, 30, 30, 3, 30);
+}
+
+/// The negative-divisor sign rule for `%`: `r0+1 <= r <= 0`. UNMIRRORED (no
+/// test uses a negative modulus).
+proof fn pin_mod_neg_sound()
+    ensures
+        -6int + 1int <= fmod(3int, -5int) <= 0int,
+{
+    mod_neg_sound(-5, 3, -6, -4, 3, -5);
+}
+
+/// The corner table for `//` is sound when the divisor interval is entirely
+/// positive. UNMIRRORED as a law (the suite reads the table's corners only
+/// through `floor_div_straddling_divisor_refused`'s accepted half, not this
+/// bound over an arbitrary dividend).
+proof fn pin_div_corner_sound()
+    ensures
+        min4(fdiv(-5int, 2int), fdiv(-5int, 9int), fdiv(3int, 2int), fdiv(3int, 9int)) <= fdiv(1int, 4int),
+        fdiv(1int, 4int) <= max4(fdiv(-5int, 2int), fdiv(-5int, 9int), fdiv(3int, 2int), fdiv(3int, 9int)),
+{
+    div_corner_sound(-5, 3, 2, 9, 1, 4);
+}
+
+/// The `Cond` join keeps the left arm's value. UNMIRRORED.
+proof fn pin_hull_left()
+    ensures
+        match bhull(Some((0int, 3int)), Some((5int, 9int))) {
+            Some((lo, hi)) => lo <= 2int <= hi,
+            None => true,
+        },
+{
+    hull_left(Some((0, 3)), Some((5, 9)), 2);
+}
+
+/// ... and the right arm's. UNMIRRORED.
+proof fn pin_hull_right()
+    ensures
+        match bhull(Some((0int, 3int)), Some((5int, 9int))) {
+            Some((lo, hi)) => lo <= 7int <= hi,
+            None => true,
+        },
+{
+    hull_right(Some((0, 3)), Some((5, 9)), 7);
+}
+
+/// THE THEOREM OF RECORD, instantiated: the reported interval bounds the
+/// evaluated tree. UNMIRRORED as a single test (the suite samples the walk at
+/// whole programs; no test asserts the general bound).
+pub proof fn pin_range_sound(env: Map<int, Option<(int, int)>>, st: Map<int, int>)
+    requires
+        sound(env, st),
+    ensures
+        match range_of(A::Add(Box::new(A::Num(1int)), Box::new(A::Var(0int))), env) {
+            Some((lo, hi)) => lo <= ev(A::Add(Box::new(A::Num(1int)), Box::new(A::Var(0int))), st) <= hi,
+            None => true,
+        },
+{
+    range_sound(A::Add(Box::new(A::Num(1)), Box::new(A::Var(0))), env, st);
+}
+
+/// `/` (float-producing) is refused. UNMIRRORED (the suite exercises the float
+/// refusal through a CAST, a node this model does not cover).
+pub proof fn pin_float_division_is_refused()
+    ensures
+        range_of(A::FloatDiv(Box::new(A::Num(1int)), Box::new(A::Num(2int))),
+                 Map::<int, Option<(int, int)>>::empty()) == None,
+{
+    float_division_is_refused(A::Num(1), A::Num(2));
+}
+
+/// Bitwise operators are refused. UNMIRRORED (no test).
+pub proof fn pin_bitwise_operators_are_refused()
+    ensures
+        range_of(A::Bitwise(Box::new(A::Num(1int)), Box::new(A::Num(2int))),
+                 Map::<int, Option<(int, int)>>::empty()) == None,
+{
+    bitwise_operators_are_refused(A::Num(1), A::Num(2));
+}
+
+/// A modulus interval that straddles zero is refused. UNMIRRORED (the suite's
+/// straddle test is for `//`, not `%`).
+pub proof fn pin_a_straddling_modulus_is_refused()
+    ensures
+        big_arith_range(Op::Mod, -5int, 3int, -2int, 4int) == None,
+{
+    a_straddling_modulus_is_refused();
+}
+
+/// A `//` divisor interval that reaches zero is refused. Isolated by
+/// `floor_div_straddling_divisor_refused` (6 // `b` in `[-5,3]` is `None`;
+/// without the guard the corner table returns a value).
+pub proof fn pin_a_non_positive_floordiv_divisor_is_refused()
+    ensures
+        big_arith_range(Op::Floordiv, -5int, 3int, -2int, 4int) == None,
+{
+    a_non_positive_floordiv_divisor_is_refused();
+}
+
+/// A `//` divisor interval that starts at zero is refused. UNMIRRORED (the
+/// suite's straddle test covers the negative case only).
+pub proof fn pin_a_zero_floordiv_divisor_is_refused()
+    ensures
+        big_arith_range(Op::Floordiv, -5int, 3int, 0int, 9int) == None,
+{
+    a_zero_floordiv_divisor_is_refused();
+}
+
+/// `**` needs a point base. UNMIRRORED (no test).
+pub proof fn pin_a_non_point_power_is_refused()
+    ensures
+        big_arith_range(Op::Pow, -5int, 3int, 2int, 2int) == None,
+{
+    a_non_point_power_is_refused();
+}
+
+/// `**` needs an exponent in `[0, 4096]` (upper end). UNMIRRORED.
+pub proof fn pin_an_oversized_power_is_refused()
+    ensures
+        big_arith_range(Op::Pow, 2int, 2int, 4097int, 4097int) == None,
+{
+    an_oversized_power_is_refused();
+}
+
+/// `**` needs an exponent in `[0, 4096]` (lower end). UNMIRRORED.
+pub proof fn pin_a_negative_exponent_is_refused()
+    ensures
+        big_arith_range(Op::Pow, 2int, 2int, -1int, -1int) == None,
+{
+    a_negative_exponent_is_refused();
+}
+
+/// `x % 0` at a point is refused. UNMIRRORED (no test).
+pub proof fn pin_a_zero_modulus_point_is_refused()
+    ensures
+        big_arith_range(Op::Mod, 7int, 7int, 0int, 0int) == None,
+{
+    a_zero_modulus_point_is_refused();
+}
+
+/// The accepted side of the table, so each refusal excludes only what it
+/// names. UNMIRRORED (no single test asserts all five shapes).
+pub proof fn pin_the_table_accepts_the_shapes_it_should()
+    ensures
+        big_arith_range(Op::Mod, -5int, 3int, 2int, 9int) == Some((0int, 8int)),
+        big_arith_range(Op::Mod, 7int, 7int, 3int, 3int) == Some((1int, 1int)),
+        big_arith_range(Op::Floordiv, -5int, 3int, 2int, 9int) == Some((-3int, 1int)),
+{
+    the_table_accepts_the_shapes_it_should();
+}
+
+/// D1: the corner table for `//` needs a positive divisor. UNMIRRORED as a
+/// theorem (the suite pins the refusal, i.e. the guard, not the counterexample).
+pub proof fn pin_the_corner_table_for_floordiv_needs_a_positive_divisor()
+    ensures
+        fdiv(-6int, -1int) > max4(fdiv(-6int, -4int), fdiv(-6int, 1int), fdiv(-6int, -4int), fdiv(-6int, 1int)),
+{
+    the_corner_table_for_floordiv_needs_a_positive_divisor();
+}
+
+/// D2: the corner table for `%` is unsound for negative divisors. UNMIRRORED.
+pub proof fn pin_the_corner_table_for_mod_is_unsound_for_negative_divisors()
+    ensures
+        fmod(-8int, -5int) < imin(fmod(-8int, -6int), fmod(-8int, -4int)),
+{
+    the_corner_table_for_mod_is_unsound_for_negative_divisors();
+}
+
+/// D3: a wholly negative `//` divisor interval is refused though the corner
+/// table would be sound there (precision loss, not unsoundness). UNMIRRORED.
+pub proof fn pin_negative_floordiv_divisors_are_refused_though_sound()
+    ensures
+        big_arith_range(Op::Floordiv, -8int, 8int, -6int, -4int) == None,
+{
+    negative_floordiv_divisors_are_refused_though_sound();
+}
+
+/// D4: the `%` sign rule is an over-approximation, not a tight interval.
+/// UNMIRRORED (the suite asserts the rule's output but not that it is loose).
+pub proof fn pin_the_mod_interval_is_an_over_approximation()
+    ensures
+        big_arith_range(Op::Mod, -5int, 3int, 2int, 9int) == Some((0int, 8int)),
+        fmod(3int, 4int) < 8int,
+{
+    the_mod_interval_is_an_over_approximation();
+}
+
 fn main() {}
 }

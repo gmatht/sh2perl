@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: not_folds
-# source sha: not_identity=9208238a69ac  proof sha: 9fafbb4156fd
+# source sha: not_identity=7b8c1dfd0603  proof sha: 9fafbb4156fd
 
 [pins]
 pin pin_double_not_folds -> test folds_double_not: MAPPED

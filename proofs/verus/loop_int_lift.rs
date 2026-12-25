@@ -518,6 +518,36 @@ pub proof fn pin_arith_read_allowed()
 {
 }
 
+/// A CONSTANT iteration list whose lifted integer stays LIVE: the body reads
+/// the loop variable in arithmetic (`$(( i + 1 ))`), so the value has to be
+/// the same after the rewrite. Witness: `for i in 1 2 3; do : $(( i + 1 ));
+/// done` under the caller's INT verdict.
+pub proof fn pin_lift_keeps_value_live()
+    ensures
+        is_canonical(Strn { neg: false, digits: seq![1nat] }),
+        lift_elem(E::StrLit(Strn { neg: false, digits: seq![1nat] })) == Option::Some(E::IntLit(
+            canonical_value(Strn { neg: false, digits: seq![1nat] }),
+        )),
+        eval_stmt(
+            S::ExprS(E::Arith(Box::new(E::Var(1nat)))),
+            1nat,
+            Val::Text(Strn { neg: false, digits: seq![1nat] }),
+        ) == eval_stmt(
+            S::ExprS(E::Arith(Box::new(E::Var(1nat)))),
+            1nat,
+            Val::Int(canonical_value(Strn { neg: false, digits: seq![1nat] })),
+        ),
+        !stmt_text_reads(S::ExprS(E::Arith(Box::new(E::Var(1nat)))), 1nat),
+{
+    lift_preserves_element(Strn { neg: false, digits: seq![1nat] });
+    stmt_agrees(
+        S::ExprS(E::Arith(Box::new(E::Var(1nat)))),
+        1nat,
+        Strn { neg: false, digits: seq![1nat] },
+        canonical_value(Strn { neg: false, digits: seq![1nat] }),
+    );
+}
+
 fn main() {}
 
 } // verus!

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: numstr
-# source sha: numstr=daafbc7026dd  proof sha: d234e9409d98
+# source sha: numstr=bc9f519dd19d  proof sha: d234e9409d98
 
 [pins]
 pin pin_int_homed_canonical -> test noncanonical_literal_disqualifies: MAPPED

@@ -188,6 +188,11 @@ proof fn multi_scope_store(n: Name, c: Census, dynkey: Marks, whole: Marks, is_a
 // c_backend.rs:9929 spells the same decision as `ok` over the class;
 // the two definitions agree, so the C decision IS `acc_ok` on the model
 // class, and everything proved of one is proved of the other.
+//
+// UNMIRRORED (tranche 13): the law compares two definitions, the model's
+// `acc_ok` and the C renderer's inline `ok`. The escape-classes pass has no
+// `ok` of its own, so no test in that module can fail if the two drift; the
+// C-side consumer is where this fact is observable, not here.
 proof fn pin_acc_ok_matches_consumer(n: Name, c: Census, dynkey: Marks, whole: Marks, is_array: bool, store_ok: bool)
     ensures acc_ok(class_of(n, c, dynkey, whole, is_array), store_ok) == (is_local(
         n,
@@ -209,6 +214,13 @@ proof fn pin_plain_scalar_local()
 }
 
 // `arr[$i]` anywhere: Store (non-array) / StoreArray (array) — never Local.
+//
+// UNMIRRORED (tranche 13): the Store half is not reachable from the source.
+// Every dynamic-key mark comes from an Index or an indexed Assign target,
+// and both also insert the name into `arrays` — so the real pass can only
+// reach the StoreArray arm here. The case is kept in the model because
+// `class_of` is stated over an abstract census; no source break can make a
+// test observe class 1 with a dynamic key.
 proof fn pin_dynamic_key_store()
     ensures class_of(7nat, Map::empty().insert(7nat, 1nat), Map::empty().insert(7nat, true), Map::empty(), false)
         == 1,
@@ -251,6 +263,11 @@ proof fn acc_ok_not_array(cls: nat, store_ok: bool)
 
 // The Local arm is sound without any `store_ok` premise: that is why
 // the eval/source blob only gates the Store arm.
+//
+// UNMIRRORED (tranche 13): `acc_ok` is the CONSUMER's table, and the
+// escape-classes pass has no acceptance function. A test can see the class
+// (`verdict(name)`) but not the acceptance of it, so no break in the pass
+// reddens a test for this row.
 proof fn pin_local_accepted_without_store_ok()
     ensures acc_ok(0, false),
 {

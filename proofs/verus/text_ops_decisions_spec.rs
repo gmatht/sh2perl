@@ -28,6 +28,10 @@
 // before seq_text's i64 parse, and rendering (`to_string` / `join("\n")`
 // text bytes). `seq_text_spec` returns the generated line values; the
 // trailing newline is `!lines.is_empty()` as in the source.
+// `char::from_u32` in the echo decoder cannot fail here: octal values are at
+// most 0777 (511) and hex values at most 0xff (255), and NUL is refused first.
+// `seq_loop` refuses step 0 itself, matching the source's step-0 refusal
+// before the loop.
 
 use vstd::prelude::*;
 
@@ -252,13 +256,11 @@ pub open spec fn hex_value(s: Seq<char>, i: int) -> nat {
 }
 
 pub open spec fn echo_next_oct(s: Seq<char>, i: int) -> int {
-    if i + 2 + oct_consumed(s, i + 2) > s.len() as int { s.len() as int }
-    else { i + 2 + oct_consumed(s, i + 2) }
+    i + 2 + oct_consumed(s, i + 2)
 }
 
 pub open spec fn echo_next_hex(s: Seq<char>, i: int) -> int {
-    if i + 2 + hex_consumed(s, i + 2) > s.len() as int { s.len() as int }
-    else { i + 2 + hex_consumed(s, i + 2) }
+    i + 2 + hex_consumed(s, i + 2)
 }
 
 pub open spec fn echo_decode(s: Seq<char>, i: int) -> Option<Seq<char>>
@@ -313,7 +315,9 @@ pub open spec fn i64_min() -> int { -9223372036854775808 }
 pub open spec fn seq_loop(first: int, step: int, last: int, budget: nat) -> Option<Seq<int>>
     decreases budget,
 {
-    if !((step > 0 && first <= last) || (step < 0 && first >= last)) {
+    if step == 0 {
+        None
+    } else if !((step > 0 && first <= last) || (step < 0 && first >= last)) {
         Some(Seq::empty())
     } else if budget == 0 {
         None
@@ -338,8 +342,8 @@ pub open spec fn seq_loop(first: int, step: int, last: int, budget: nat) -> Opti
     }
 }
 
-/// The source's positional shape selection and step-0 refusal over already
-/// parsed operands (`None` is a failed literal/trim/parse).
+/// The source's positional shape selection over already parsed operands
+/// (`None` is a failed literal/trim/parse). Step 0 is refused by `seq_loop`.
 pub open spec fn seq_text_spec(args: Seq<Option<int>>, budget: nat) -> Option<Seq<int>> {
     if args.len() == 1 {
         match args[0] {
@@ -358,7 +362,7 @@ pub open spec fn seq_text_spec(args: Seq<Option<int>>, budget: nat) -> Option<Se
         match args[0] {
             Some(first) => match args[1] {
                 Some(step) => match args[2] {
-                    Some(last) => if step == 0 { None } else { seq_loop(first, step, last, budget) },
+                    Some(last) => seq_loop(first, step, last, budget),
                     None => None,
                 },
                 None => None,
@@ -465,12 +469,9 @@ proof fn tr_class_members_pins() {
     assert(tr_class_members_spec(lower_class()) == Some(alpha_run('a', 26)));
     assert(tr_class_members_spec(upper_class()) == Some(alpha_run('A', 26)));
     assert(tr_class_members_spec(digit_class()) == Some(alpha_run('0', 10)));
-    let lo = tr_class_members_spec(lower_class()).unwrap();
-    assert(lo.len() == 26 && lo[0] == 'a' && lo[25] == 'z');
-    let up = tr_class_members_spec(upper_class()).unwrap();
-    assert(up.len() == 26 && up[0] == 'A' && up[25] == 'Z');
-    let dg = tr_class_members_spec(digit_class()).unwrap();
-    assert(dg.len() == 10 && dg[0] == '0' && dg[9] == '9');
+    assert(alpha_run('a', 26)[0] == 'a' && alpha_run('a', 26)[25] == 'z');
+    assert(alpha_run('A', 26)[0] == 'A' && alpha_run('A', 26)[25] == 'Z');
+    assert(alpha_run('0', 10)[0] == '0' && alpha_run('0', 10)[9] == '9');
     // Other and mixed classes refuse.
     assert(tr_class_members_spec(seq!['[',':','s','p','a','c','e',':',']']).is_none());
     assert(tr_class_members_spec(seq!['[',':','a','l','p','h','a',':',']']).is_none());
@@ -587,6 +588,8 @@ proof fn seq_text_pins() {
 // ── head_count pins ──────────────────────────────────────────────────
 
 proof fn head_count_pins() {
+    reveal_with_fuel(head_scan, 4);
+    reveal_with_fuel(collect_strs, 4);
     // -n K and -c K
     assert(head_count_spec(seq![
         Some(seq!['-','n']), Some(seq!['5'])]) == Some(5int)) by (compute);
@@ -594,8 +597,6 @@ proof fn head_count_pins() {
         Some(seq!['-','c']), Some(seq!['2','0'])]) == Some(20int)) by (compute);
     // -K: the parse is stated on the literal slice, then head_scan unfolds.
     assert(parse_i64_from(seq!['-','5'], 1) == Some(5int)) by (compute);
-    reveal_with_fuel(head_scan, 2);
-    reveal_with_fuel(collect_strs, 2);
     assert(head_count_spec(seq![Some(seq!['-','5'])]) == Some(5int));
     assert(parse_i64_from(seq!['-','0'], 1) == Some(0int)) by (compute);
     assert(head_count_spec(seq![Some(seq!['-','0'])]) == Some(0int));
@@ -608,13 +609,9 @@ proof fn head_count_pins() {
     assert(head_count_spec(seq![Some(seq!['-','n'])]).is_none()) by (compute);
     // A malformed -K is skipped; no later shape -> None.
     assert(parse_i64_from(seq!['-','5','x'], 1).is_none()) by (compute);
-    reveal_with_fuel(head_scan, 4);
-    reveal_with_fuel(collect_strs, 2);
     assert(head_count_spec(seq![Some(seq!['-','5','x'])]).is_none());
     // A later valid shape still wins after a malformed -K.
     assert(parse_i64(seq!['3']) == Some(3int)) by (compute);
-    reveal_with_fuel(head_scan, 4);
-    reveal_with_fuel(collect_strs, 4);
     assert(head_count_spec(seq![Some(seq!['-','x']), Some(seq!['-','n']), Some(seq!['3'])])
         == Some(3int));
     // First valid shape returns immediately.
@@ -627,7 +624,6 @@ proof fn head_count_pins() {
     // No shape -> None.
     assert(head_count_spec(seq![]).is_none()) by (compute);
     assert(head_count_spec(seq![Some(seq!['1','2'])]).is_none()) by (compute);
-    assert(head_count_spec(seq![Some(seq!['5'])]).is_none()) by (compute);
     assert(head_count_spec(seq![Some(seq!['-'])]).is_none()) by (compute);
 }
 

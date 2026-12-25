@@ -35,6 +35,14 @@
 //     position, forward-ref init, call/output/counter-write in
 //     chain, and the two positive classifications (plain + cast-
 //     wrapped collatz).
+//   - The acc-clean clause is REDUNDANT in the shipped order: writes ⊆
+//     inits and acc ∉ inits together imply the acc is never chain-written
+//     (`acc_is_never_chain_written`). The dedicated
+//     `writes.contains(&acc)` test in classify_seq_chain is therefore
+//     unreachable. Measured: deleting it from the source leaves
+//     `acc_written_in_chain_vetoes` GREEN, so that test's sweep row is
+//     not kept (it would be vacuous) and the test is recorded as
+//     isolating the dominating-defs gate instead.
 //   - Guards mirror the 9 source unit tests (in-module pins):
 //       collatz_classifies -> pin_collatz_classifies
 //       cast_wrapped_collatz_classifies -> pin_cast_collatz_classifies
@@ -46,15 +54,18 @@
 //       output_in_chain_vetoes -> pin_output_in_chain_vetoes
 //       counter_write_in_chain_vetoes -> pin_counter_write_vetoes
 //
-// MUTANT (checked red): admitting a chain write with no init def
-// (dropping the dominating-defs gate) makes the same command report
-// 10 verified, 2 errors — pin_uninit_write_vetoes and classify_sound
-// go red. The file was restored and re-checked at 12 verified, 0
-// errors.
+// MUTANT (checked red, 2026-12-11): admitting a chain write with no init
+// def (dropping `&& writes_covered(b.inits, b.chain_writes)` from
+// `classifiable`) makes the same command report 11 verified, 2 errors —
+// `classify_sound` and `pin_uninit_write_vetoes` fail their
+// postconditions. The file was restored byte-identically
+// (sha256 ee2143d8…) and re-checked at 13 verified, 0 errors. The SOURCE
+// side has its own row: `harness/pin-mutations.tsv`
+// `lane_private.dominating_defs` turns `chain_writes_uninit_vetoes` red.
 //
 // Verus 0.2026.10.18.7d82994, rust toolchain 1.99.1:
 //   verus --triggers-mode silent --rlimit 40 lane_private.rs
-//   -> verification results:: 12 verified, 0 errors
+//   -> verification results:: 13 verified, 0 errors
 use vstd::prelude::*;
 
 verus! {
@@ -120,6 +131,24 @@ proof fn classify_nonempty(b: Body)
     requires classifiable(b),
     ensures b.chain_writes.len() > 0,
 {
+}
+
+// The acc-clean clause is REDUNDANT in the shipped check order: the
+// dominating-defs gate (writes ⊆ inits) runs first, and the tail clause
+// already requires acc ∉ inits, so a chain write of the acc cannot
+// reach the dedicated `writes.contains(&acc)` test. Measured against
+// the source: deleting that clause leaves
+// `acc_written_in_chain_vetoes` GREEN (the sweep row is vacuous), which
+// is why that test's row is recorded as isolating the dominating-defs
+// gate, not a separate acc law.
+proof fn acc_is_never_chain_written(inits: Seq<Name>, writes: Seq<Name>, acc: Name)
+    requires writes_covered(inits, writes), !seq_contains(inits, acc),
+    ensures !seq_contains(writes, acc),
+{
+    if seq_contains(writes, acc) {
+        let k = choose|k: int| 0 <= k < writes.len() && writes[k] == acc;
+        assert(seq_contains(inits, writes[k]));
+    }
 }
 
 // ---- Fidelity pins (mirror lane_private.rs's 9 unit tests) ----

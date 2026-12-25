@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: case_lowering
-# source sha: case_lowering=581f16c2d0ff  proof sha: b2fc6aa76ef3
+# source sha: case_lowering=5bfc85f210a6  proof sha: b2fc6aa76ef3
 
 [pins]
 pin pin_alternations_or -> test alternations_split_into_ored_conditions: MAPPED

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: numeric_observed
-# source sha: numeric_observed=c262099d840e  proof sha: 7dccf02776b7
+# source sha: numeric_observed=dde2481ae5fc  proof sha: 7dccf02776b7
 
 [pins]
 pin pin_array_chain_veto -> test array_chain_reaches_downstream_scalars: MAPPED

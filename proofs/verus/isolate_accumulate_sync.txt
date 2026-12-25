@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: isolate_accumulate
-# source sha: isolate_accumulate=207b8b75c2f8  proof sha: edc9a3ebbb38
+# source sha: isolate_accumulate=207b8b75c2f8  proof sha: 8ad3979332fd
 
 [pins]
 pin pin_carried_blocks -> test carried_temp_blocks: MAPPED
@@ -21,7 +21,7 @@ guard single-use gate: PRESENT
 guard tail commit rule: PRESENT
 
 [counts]
-proof-fns: 10
+proof-fns: 17
 pins: 9
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

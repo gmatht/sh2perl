@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: append_store
-# source sha: append_to_store=1f1990ee0f72  proof sha: 4958f701e47a
+# source sha: append_to_store=f9bfdb797d33  proof sha: 4958f701e47a
 
 [pins]
 pin pin_all_guards_pass -> test append_in_counted_loop_becomes_store: MAPPED

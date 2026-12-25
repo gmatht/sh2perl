@@ -1,15 +1,15 @@
 # verus-sync-coverage manifest: elim_trio
-# source sha: const_condition_elim=ba7bbd048b97 unreachable_after_exit=21dacdcb3df8 merge_init_assignments=5354c2b10fac  proof sha: 553b87ab8b91
+# source sha: const_condition_elim=bd8c40d3c3a3 unreachable_after_exit=deaa467b4b41 merge_init_assignments=6490d1721aff  proof sha: 553b87ab8b91
 
 [pins]
-pin pin_cce_dowhile_once -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_cce_false_branch -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_cce_true_branch -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_cce_while_false_drops -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_mia_merges -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_mia_pair_agrees -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_uae_keeps_clean -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_uae_truncates -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_cce_dowhile_once -> test a_false_dowhile_becomes_its_body: MAPPED
+pin pin_cce_false_branch -> test a_literal_false_condition_keeps_the_else_branch: MAPPED
+pin pin_cce_true_branch -> test a_literal_true_condition_keeps_the_then_branch: MAPPED
+pin pin_cce_while_false_drops -> test a_false_while_is_dropped: MAPPED
+pin pin_mia_merges -> test the_declaration_default_merges_into_the_first_assignment: MAPPED
+pin pin_mia_pair_agrees -> test the_merged_pair_agrees_with_the_direct_first_value: MAPPED
+pin pin_uae_keeps_clean -> test a_list_without_a_terminator_is_kept: MAPPED
+pin pin_uae_truncates -> test the_tail_after_an_exit_is_dropped: MAPPED
 
 [guards]
 guard const-condition-elim eval_cond: PRESENT
@@ -33,11 +33,11 @@ pins: 8
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_cce_dowhile_once: UNMIRRORED (not executed)
-exec pin_cce_false_branch: UNMIRRORED (not executed)
-exec pin_cce_true_branch: UNMIRRORED (not executed)
-exec pin_cce_while_false_drops: UNMIRRORED (not executed)
-exec pin_mia_merges: UNMIRRORED (not executed)
-exec pin_mia_pair_agrees: UNMIRRORED (not executed)
-exec pin_uae_keeps_clean: UNMIRRORED (not executed)
-exec pin_uae_truncates: UNMIRRORED (not executed)
+exec pin_cce_dowhile_once (a_false_dowhile_becomes_its_body): PASS
+exec pin_cce_false_branch (a_literal_false_condition_keeps_the_else_branch): PASS
+exec pin_cce_true_branch (a_literal_true_condition_keeps_the_then_branch): PASS
+exec pin_cce_while_false_drops (a_false_while_is_dropped): PASS
+exec pin_mia_merges (the_declaration_default_merges_into_the_first_assignment): PASS
+exec pin_mia_pair_agrees (the_merged_pair_agrees_with_the_direct_first_value): PASS
+exec pin_uae_keeps_clean (a_list_without_a_terminator_is_kept): PASS
+exec pin_uae_truncates (the_tail_after_an_exit_is_dropped): PASS

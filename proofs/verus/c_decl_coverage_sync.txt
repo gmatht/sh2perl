@@ -1,16 +1,16 @@
 # verus-sync-coverage manifest: c_decl_coverage
-# source sha: c_backend-walkers=8e2e1bc551f4  proof sha: 70d63fefe961
+# source sha: c_backend-walkers=91945db5e836  proof sha: 70d63fefe961
 
 [pins]
-pin pin_array_elem -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_array_elem -> test an_array_element_target_is_not_a_scalar_write: MAPPED
 pin pin_assign_chain -> test expr_position_assign_routes_to_the_variable: MAPPED
-pin pin_elsif_cond -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_printf_nested -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_raw_nested -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_return_fn3 -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_select_ch -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_t04_param -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_while_cond -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_elsif_cond -> test an_elsif_condition_assignment_is_seen: MAPPED
+pin pin_printf_nested -> test a_nested_printf_v_target_is_seen: MAPPED
+pin pin_raw_nested -> test a_raw_default_assignment_is_seen: MAPPED
+pin pin_return_fn3 -> test an_assignment_in_a_return_is_seen: MAPPED
+pin pin_select_ch -> test a_select_channel_assignment_is_seen: MAPPED
+pin pin_t04_param -> test an_expression_position_assignment_is_seen: MAPPED
+pin pin_while_cond -> test a_while_condition_assignment_is_seen: MAPPED
 
 [guards]
 fn collect_vars_full
@@ -36,6 +36,7 @@ fn collect_vars_expr
   arm IrExpr::Interpolate(parts) | calls: collect_vars_expr
   arm IrExpr::Array(items) | calls: collect_vars_expr
   arm IrExpr::Call { func, args } if func == "exec" || func == "builtin" | calls: collect_vars_expr,let_var_name
+  arm IrExpr::Call { func, args } if func == "setVar" || func == "assign" | calls: collect_vars_expr
   arm IrExpr::Call { args, .. } | calls: collect_vars_expr
   arm IrExpr::Call { func, args } if func == "param" | calls: collect_vars_expr,param_write_target
   arm _ | calls: -
@@ -75,6 +76,7 @@ fn collect_assigned_expr
   arm IrExpr::Array(items) | calls: -
   arm IrExpr::Call { args, .. } if is_printf_v_call(args) | calls: collect_assigned_expr
   arm IrExpr::Call { args, .. } if matches!(args.first(), Some(IrExpr::Str(c, _)) if c == "let") && matches!( args.get(1), Some(IrExpr::Array(items)) if matches!(items.first(), Some(IrExpr::Str(..))) ) | calls: collect_assigned_expr,let_var_name
+  arm IrExpr::Call { func, args } if func == "setVar" || func == "assign" | calls: collect_assigned_expr
   arm IrExpr::Call { func, args } if func == "param" | calls: collect_assigned_expr,param_write_target
   arm IrExpr::Call { func, args } if func == "assign" | calls: collect_assigned_expr
   arm IrExpr::Call { args, .. } | calls: collect_assigned_expr
@@ -132,12 +134,12 @@ pins: 9
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_array_elem: UNMIRRORED (not executed)
+exec pin_array_elem (an_array_element_target_is_not_a_scalar_write): PASS
 exec pin_assign_chain (expr_position_assign_routes_to_the_variable): PASS
-exec pin_elsif_cond: UNMIRRORED (not executed)
-exec pin_printf_nested: UNMIRRORED (not executed)
-exec pin_raw_nested: UNMIRRORED (not executed)
-exec pin_return_fn3: UNMIRRORED (not executed)
-exec pin_select_ch: UNMIRRORED (not executed)
-exec pin_t04_param: UNMIRRORED (not executed)
-exec pin_while_cond: UNMIRRORED (not executed)
+exec pin_elsif_cond (an_elsif_condition_assignment_is_seen): PASS
+exec pin_printf_nested (a_nested_printf_v_target_is_seen): PASS
+exec pin_raw_nested (a_raw_default_assignment_is_seen): PASS
+exec pin_return_fn3 (an_assignment_in_a_return_is_seen): PASS
+exec pin_select_ch (a_select_channel_assignment_is_seen): PASS
+exec pin_t04_param (an_expression_position_assignment_is_seen): PASS
+exec pin_while_cond (a_while_condition_assignment_is_seen): PASS

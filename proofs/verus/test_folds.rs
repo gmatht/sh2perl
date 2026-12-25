@@ -175,6 +175,8 @@ proof fn pin_false_ops()
 }
 
 // Value check: `[ "$n" -lt "$n" ]` with n=5 is false either way.
+// UNMIRRORED (tranche 14): the runtime half (`eval_selfcmp_num`) is the
+// model's own evaluator. The fold table itself is mapped to the false-ops test.
 proof fn pin_lt_false_at_runtime()
     ensures eval_selfcmp_num(CmpOp::Lt, 5) == false,
 {
@@ -182,6 +184,8 @@ proof fn pin_lt_false_at_runtime()
 }
 
 // Value check: `[ "$a" = "$a" ]` with a="xy" is true either way.
+// UNMIRRORED (tranche 14): the runtime half (`eval_selfcmp_str`) is the model's
+// own evaluator. The fold table itself is mapped to the true-ops test.
 proof fn pin_streq_true_at_runtime()
     ensures eval_selfcmp_str(CmpOp::StrEq, seq!['x', 'y']) == true,
 {

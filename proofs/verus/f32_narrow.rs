@@ -439,6 +439,11 @@ proof fn pin_unknown_not_exact()
 
 // A small int literal operand converts exactly; a 2^24+1-style one does
 // not (modelled abstractly: the int arm checks `f32_exact(cval)`).
+// UNMIRRORED and unisolatable through the verdict: an int operand large
+// enough to fail the round-trip also fails the form gate (`*`/`/` need a
+// 0 or ±1 operand), so no program can produce a verdict that depends on
+// this arm alone. The form gate it sits behind is isolated by
+// `multiply_by_one_keeps_both` and `dyadic_hazard_refuses`.
 proof fn pin_int_operand_uses_roundtrip(x: real)
     ensures operand_exact(
         FVal {

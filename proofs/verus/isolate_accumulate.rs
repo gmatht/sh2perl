@@ -53,14 +53,14 @@
 //     plus pin_subst_agrees (the array_len_fold-style runtime check:
 //     the substituted tail reads the same value).
 //
-// MUTANT (checked red): inlining a MULTI-use temp (dropping the
-// single-use gate) makes the same command report 17 verified, 1
-// error — pin_multi_use_blocks goes red. The file was restored and
-// re-checked at 18 verified, 0 errors.
+// MUTANT (checked red): weakening the ordered gate in `inline_ok`
+// makes pin_multi_use_blocks go red; the measured counts are recorded
+// in harness/model-mutants.tsv. Re-checked clean at 29 verified, 0
+// errors.
 //
 // Verus 0.2026.10.18.7d82994, rust toolchain 1.99.1:
 //   verus --triggers-mode silent --rlimit 40 isolate_accumulate.rs
-//   -> verification results:: 18 verified, 0 errors
+//   -> verification results:: 29 verified, 0 errors
 use vstd::prelude::*;
 
 verus! {
@@ -245,6 +245,296 @@ proof fn subst_agrees(e: Expr, n: Name, rhs: Expr, s: Store)
             subst_agrees(*b, n, rhs, s);
         },
     }
+}
+
+// ---- The whole-body law: inlining a single-use temp preserves every
+// other name's value and the unique later read ----
+
+// Writes of `n` in a statement sequence.
+pub open spec fn writes_in(body: Seq<Assign>, n: Name) -> nat
+    decreases body.len(),
+{
+    if body.len() == 0 {
+        0
+    } else if body[0].target == n {
+        1 + writes_in(body.drop_first(), n)
+    } else {
+        writes_in(body.drop_first(), n)
+    }
+}
+
+// Whether a statement sequence writes any name in `vs`.
+pub open spec fn hits_vars(body: Seq<Assign>, vs: Set<Name>) -> bool
+    decreases body.len(),
+{
+    if body.len() == 0 {
+        false
+    } else {
+        vs.contains(body[0].target) || hits_vars(body.drop_first(), vs)
+    }
+}
+
+// The two stores agree on every name except `skip`.
+pub open spec fn agrees_except(a: Store, b: Store, skip: Name) -> bool {
+    forall|m: Name| m != skip ==> lookup(a, m) == lookup(b, m)
+}
+
+// Execute a straight-line body: each assignment evaluates its RHS in the
+// store before the write.
+pub open spec fn run_body(body: Seq<Assign>, s: Store) -> Store
+    decreases body.len(),
+{
+    if body.len() == 0 {
+        s
+    } else {
+        run_body(body.drop_first(), s.insert(body[0].target, eval(body[0].rhs, s)))
+    }
+}
+
+// Substitute `rhs` for `n` in every RHS of a statement sequence.
+pub open spec fn subst_body(body: Seq<Assign>, n: Name, rhs: Expr) -> Seq<Assign>
+    decreases body.len(),
+{
+    if body.len() == 0 {
+        body
+    } else {
+        seq![Assign { target: body[0].target, rhs: subst(body[0].rhs, n, rhs) }]
+            .add(subst_body(body.drop_first(), n, rhs))
+    }
+}
+
+// Evaluating an expression only reads its free variables.
+proof fn eval_agrees_on_free_vars(e: Expr, s1: Store, s2: Store)
+    requires forall|m: Name| free_vars(e).contains(m) ==> lookup(s1, m) == lookup(s2, m),
+    ensures eval(e, s1) == eval(e, s2),
+    decreases e,
+{
+    match e {
+        Expr::Lit(_) => {},
+        Expr::Var(_) => {},
+        Expr::Add(a, b) => {
+            eval_agrees_on_free_vars(*a, s1, s2);
+            eval_agrees_on_free_vars(*b, s1, s2);
+        },
+        Expr::Mul(a, b) => {
+            eval_agrees_on_free_vars(*a, s1, s2);
+            eval_agrees_on_free_vars(*b, s1, s2);
+        },
+        Expr::Mod(a, b) => {
+            eval_agrees_on_free_vars(*a, s1, s2);
+            eval_agrees_on_free_vars(*b, s1, s2);
+        },
+    }
+}
+
+// A write to a name outside `e`'s free variables does not change `e`'s value.
+proof fn eval_insert_unrelated(e: Expr, k: Name, v: int, s: Store)
+    requires !free_vars(e).contains(k),
+    ensures eval(e, s.insert(k, v)) == eval(e, s),
+    decreases e,
+{
+    match e {
+        Expr::Lit(_) => {},
+        Expr::Var(_) => {},
+        Expr::Add(a, b) => {
+            eval_insert_unrelated(*a, k, v, s);
+            eval_insert_unrelated(*b, k, v, s);
+        },
+        Expr::Mul(a, b) => {
+            eval_insert_unrelated(*a, k, v, s);
+            eval_insert_unrelated(*b, k, v, s);
+        },
+        Expr::Mod(a, b) => {
+            eval_insert_unrelated(*a, k, v, s);
+            eval_insert_unrelated(*b, k, v, s);
+        },
+    }
+}
+
+// Substitution at one step: replacing `n` by `rhs` equals evaluating the
+// original expression in the store where `n` holds `rhs`'s value.
+proof fn eval_subst_insert(e: Expr, n: Name, rhs: Expr, s: Store)
+    ensures eval(subst(e, n, rhs), s) == eval(e, s.insert(n, eval(rhs, s))),
+    decreases e,
+{
+    match e {
+        Expr::Lit(_) => {},
+        Expr::Var(m) => {
+            if m == n {
+            } else {
+            }
+        },
+        Expr::Add(a, b) => {
+            eval_subst_insert(*a, n, rhs, s);
+            eval_subst_insert(*b, n, rhs, s);
+        },
+        Expr::Mul(a, b) => {
+            eval_subst_insert(*a, n, rhs, s);
+            eval_subst_insert(*b, n, rhs, s);
+        },
+        Expr::Mod(a, b) => {
+            eval_subst_insert(*a, n, rhs, s);
+            eval_subst_insert(*b, n, rhs, s);
+        },
+    }
+}
+
+// Running `subst_body` over a suffix agrees with running the original suffix
+// from the store where the removed temp still holds its RHS value, except on
+// the temp name itself. The two premises are the source's ordered-defs gate:
+// the suffix neither writes the temp nor races the RHS's free variables.
+proof fn subst_body_run_agrees(
+    body: Seq<Assign>,
+    n: Name,
+    rhs: Expr,
+    a: Store,
+    b: Store,
+)
+    requires
+        writes_in(body, n) == 0,
+        hits_vars(body, free_vars(rhs)) == false,
+        agrees_except(a, b, n),
+        lookup(b, n) == eval(rhs, a),
+    ensures agrees_except(run_body(subst_body(body, n, rhs), a), run_body(body, b), n),
+    decreases body.len(),
+{
+    if body.len() == 0 {
+    } else {
+        let s0 = body[0];
+        let rest = body.drop_first();
+        assert(!free_vars(rhs).contains(s0.target));
+        assert(writes_in(rest, n) == 0);
+        assert(hits_vars(rest, free_vars(rhs)) == false);
+        assert(s0.target != n);
+        let rhs_sub = subst(s0.rhs, n, rhs);
+        reveal_with_fuel(subst_body, 2);
+        reveal_with_fuel(run_body, 2);
+        assert(subst_body(body, n, rhs) == seq![Assign { target: s0.target, rhs: rhs_sub }].add(subst_body(rest, n, rhs)));
+        let a1 = a.insert(s0.target, eval(rhs_sub, a));
+        let b1 = b.insert(s0.target, eval(s0.rhs, b));
+        // The substituted RHS evaluates as the original RHS in the store
+        // with the temp bound to rhs's value.
+        eval_subst_insert(s0.rhs, n, rhs, a);
+        assert(forall|m: Name| free_vars(s0.rhs).contains(m) ==> lookup(a.insert(n, eval(rhs, a)), m) == lookup(b, m)) by {
+            assert forall|m: Name| free_vars(s0.rhs).contains(m) implies lookup(a.insert(n, eval(rhs, a)), m) == lookup(b, m) by {
+                if m == n {
+                    assert(lookup(b, n) == eval(rhs, a));
+                } else {
+                    assert(lookup(a, m) == lookup(b, m));
+                }
+            }
+        };
+        eval_agrees_on_free_vars(s0.rhs, a.insert(n, eval(rhs, a)), b);
+        assert(eval(rhs_sub, a) == eval(s0.rhs, b));
+        // The invariant survives one write to a name outside free_vars(rhs).
+        assert(agrees_except(a1, b1, n)) by {
+            assert forall|m: Name| m != n implies lookup(a1, m) == lookup(b1, m) by {
+                if m == s0.target {
+                    assert(lookup(a1, m) == eval(rhs_sub, a));
+                    assert(lookup(b1, m) == eval(s0.rhs, b));
+                } else {
+                    assert(lookup(a1, m) == lookup(a, m));
+                    assert(lookup(b1, m) == lookup(b, m));
+                }
+            }
+        };
+        eval_insert_unrelated(rhs, s0.target, eval(rhs_sub, a), a);
+        assert(eval(rhs, a1) == eval(rhs, a));
+        assert(lookup(b1, n) == eval(rhs, a1));
+        subst_body_run_agrees(rest, n, rhs, a1, b1);
+        let sub_rest = subst_body(rest, n, rhs);
+        run_body_cat(seq![Assign { target: s0.target, rhs: rhs_sub }], sub_rest, a);
+        assert(run_body(seq![Assign { target: s0.target, rhs: rhs_sub }], a) == a1) by {
+            reveal_with_fuel(run_body, 2);
+        };
+        assert(run_body(subst_body(body, n, rhs), a) == run_body(sub_rest, a1));
+        assert(run_body(body, b) == run_body(rest, b1));
+    }
+}
+
+// Concatenating statement sequences composes their runs.
+proof fn run_body_cat(a: Seq<Assign>, b: Seq<Assign>, s: Store)
+    ensures run_body(a.add(b), s) == run_body(b, run_body(a, s)),
+    decreases a.len(),
+{
+    if a.len() == 0 {
+    } else {
+        assert(a.add(b)[0] == a[0]);
+        assert(a.add(b).drop_first() == a.drop_first().add(b));
+        run_body_cat(a.drop_first(), b, s.insert(a[0].target, eval(a[0].rhs, s)));
+    }
+}
+
+// THE LAW OF RECORD: one inline step (`x = E` removed, `E` substituted at its
+// single later use) preserves every name except the removed temp, provided the
+// suffix does not write `x` and does not race `E`'s free variables. `inline_ok`
+// supplies the use-discipline side (single later use, no earlier read, no other
+// write); `ordered` supplies the no-race side.
+proof fn isolate_sound(
+    prefix: Seq<Assign>,
+    n: Name,
+    rhs: Expr,
+    suffix: Seq<Assign>,
+    s: Store,
+)
+    requires
+        !free_vars(rhs).contains(n),
+        writes_in(suffix, n) == 0,
+        hits_vars(suffix, free_vars(rhs)) == false,
+    ensures agrees_except(
+        run_body(prefix.add(subst_body(suffix, n, rhs)), s),
+        run_body(prefix.add(seq![Assign { target: n, rhs: rhs }]).add(suffix), s),
+        n,
+    ),
+{
+    let pre = run_body(prefix, s);
+    reveal_with_fuel(run_body, 4);
+    reveal_with_fuel(subst_body, 2);
+    run_body_cat(prefix, subst_body(suffix, n, rhs), s);
+    run_body_cat(prefix, seq![Assign { target: n, rhs: rhs }].add(suffix), s);
+    run_body_cat(seq![Assign { target: n, rhs: rhs }], suffix, pre);
+    run_body_cat(prefix.add(seq![Assign { target: n, rhs: rhs }]), suffix, s);
+    run_body_cat(prefix, seq![Assign { target: n, rhs: rhs }], s);
+    let with_def = pre.insert(n, eval(rhs, pre));
+    assert(run_body(seq![Assign { target: n, rhs: rhs }], pre) == with_def) by {
+        reveal_with_fuel(run_body, 2);
+    };
+    assert(agrees_except(pre, with_def, n)) by {
+        assert forall|m: Name| m != n implies lookup(pre, m) == lookup(with_def, m) by {
+        }
+    };
+    assert(lookup(with_def, n) == eval(rhs, pre));
+    subst_body_run_agrees(suffix, n, rhs, pre, with_def);
+}
+
+// Negative control: without the no-race premise, substitution captures the
+// new value of a free variable and changes the result.
+// Original `t = x; x = x + 1; y = t` gives y = 5; inlined `x = x + 1; y = x`
+// gives y = 6.
+proof fn unstable_rhs_breaks_the_law()
+    ensures {
+        let rhs = Expr::Var(2nat);
+        let suffix = seq![
+            Assign { target: 2nat, rhs: Expr::Add(Box::new(Expr::Var(2nat)), Box::new(Expr::Lit(1))) },
+            Assign { target: 3nat, rhs: Expr::Var(1nat) },
+        ];
+        let s = Map::empty().insert(2nat, 5int);
+        lookup(run_body(subst_body(suffix, 1nat, rhs), s), 3nat) == 6
+            && lookup(run_body(seq![Assign { target: 1nat, rhs: rhs }].add(suffix), s), 3nat) == 5
+    },
+{
+    let rhs = Expr::Var(2nat);
+    let suffix = seq![
+        Assign { target: 2nat, rhs: Expr::Add(Box::new(Expr::Var(2nat)), Box::new(Expr::Lit(1))) },
+        Assign { target: 3nat, rhs: Expr::Var(1nat) },
+    ];
+    let s = Map::empty().insert(2nat, 5int);
+    reveal_with_fuel(eval, 3);
+    reveal_with_fuel(subst_body, 3);
+    reveal_with_fuel(run_body, 5);
+    reveal_with_fuel(subst, 3);
+    assert(lookup(run_body(subst_body(suffix, 1nat, rhs), s), 3nat) == 6);
+    assert(lookup(run_body(seq![Assign { target: 1nat, rhs: rhs }].add(suffix), s), 3nat) == 5);
 }
 
 // ---- Fidelity pins (mirror isolate_accumulate.rs's 8 unit tests) ----

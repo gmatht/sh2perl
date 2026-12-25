@@ -244,6 +244,9 @@ proof fn pin_nonzero_no_fold()
 }
 
 // Value check on a live store: `0 - x` with x=7 denotes -7 either way.
+// UNMIRRORED (tranche 14): the claim is about the model's own
+// `ieval` evaluator — the source has no interpreter, so no unit test can
+// fail if this row is broken. The fold itself is mapped (the arm tests).
 proof fn pin_norm_invisible_at_runtime()
     ensures ieval(
         arith_norm_step(Arith::Sub(Box::new(Arith::Num(0)), Box::new(Arith::Var(3nat)))),
@@ -262,6 +265,9 @@ proof fn pin_norm_invisible_at_runtime()
 }
 
 // bc strip is the identity on a finite shader value.
+// UNMIRRORED (tranche 14): `fadd(x, 0) == x` is an IEEE float-bit fact about
+// the model's runtime; the source's bc-clean pass never computes it, so a
+// test can observe the pass but not the arithmetic identity.
 proof fn pin_bc_strip_identity()
     ensures fadd(Finite { v: 1065353216 }, fzero()) == (Finite { v: 1065353216 }),
 {

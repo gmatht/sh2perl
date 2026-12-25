@@ -1,24 +1,27 @@
 # verus-sync-coverage manifest: lifetime
-# source sha: lifetime=aa83643041ec  proof sha: 4fb2204c7ee1
+# source sha: lifetime=6ac452e6af4e  proof sha: e003e0e1270c
 
 [pins]
+pin pin_arith_assign_is_def -> test arith_assign_is_def: MAPPED
+pin pin_arrow_rhs_span -> test arrow_body_after_expr_span: MAPPED
+pin pin_declare_counts_as_def -> test declare_counts_as_def: MAPPED
+pin pin_empty_program -> test empty_program_no_verdicts: MAPPED
 pin pin_escape_closure -> test closure_capture_escapes: MAPPED
+pin pin_escape_declare_array -> test declare_array_escapes: MAPPED
 pin pin_escape_return -> test return_escapes: MAPPED
 pin pin_escape_store -> test array_element_write_escapes: MAPPED
+pin pin_getvar_setvar_tracked -> test getvar_setvar_tracked: MAPPED
+pin pin_if_elsif_span_is_not_shrunk -> test if_elsif_span_is_not_shrunk: MAPPED
+pin pin_later_def_extends_span -> test later_def_extends_span: MAPPED
+pin pin_live_span_covers_def_to_use -> test live_span_covers_def_to_use: MAPPED
 pin pin_no_escape_exec -> test exec_args_are_uses_not_escapes: MAPPED
-pin pin_retained_needs_escape -> test return_escapes: MAPPED
-pin pin_single_access_degenerate -> test live_span_covers_def_to_use: MAPPED
-pin pin_span_covers_all -> test live_span_covers_def_to_use: MAPPED
-pin pin_span_ordering -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_spurious_escape_ok -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_use_needs_liveness -> test live_span_covers_def_to_use: MAPPED
 
 [guards]
 guard analysis entry: PRESENT
 
 [counts]
-proof-fns: 13
-pins: 10
+proof-fns: 35
+pins: 13
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -29,13 +32,16 @@ pins: 10
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
+exec pin_arith_assign_is_def (arith_assign_is_def): PASS
+exec pin_arrow_rhs_span (arrow_body_after_expr_span): PASS
+exec pin_declare_counts_as_def (declare_counts_as_def): PASS
+exec pin_empty_program (empty_program_no_verdicts): PASS
 exec pin_escape_closure (closure_capture_escapes): PASS
+exec pin_escape_declare_array (declare_array_escapes): PASS
 exec pin_escape_return (return_escapes): PASS
 exec pin_escape_store (array_element_write_escapes): PASS
+exec pin_getvar_setvar_tracked (getvar_setvar_tracked): PASS
+exec pin_if_elsif_span_is_not_shrunk (if_elsif_span_is_not_shrunk): PASS
+exec pin_later_def_extends_span (later_def_extends_span): PASS
+exec pin_live_span_covers_def_to_use (live_span_covers_def_to_use): PASS
 exec pin_no_escape_exec (exec_args_are_uses_not_escapes): PASS
-exec pin_retained_needs_escape (return_escapes): PASS
-exec pin_single_access_degenerate (live_span_covers_def_to_use): PASS
-exec pin_span_covers_all (live_span_covers_def_to_use): PASS
-exec pin_span_ordering: UNMIRRORED (not executed)
-exec pin_spurious_escape_ok: UNMIRRORED (not executed)
-exec pin_use_needs_liveness (live_span_covers_def_to_use): PASS

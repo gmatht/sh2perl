@@ -45,6 +45,11 @@
 //                              character — so refusing costs a fold, never
 //                              correctness
 //    code_is_emitted_verbatim  the program text is the fold's input, unchanged
+//    dollar_question_crosses_literally  the `$` of a literal `$?` is escaped,
+//                              so Perl reads the word, not its own status
+//    perl_quote_leaves_no_live_dollar  the ESCAPING direction: no emitted body
+//                              carries a `$` Perl would interpolate, for EVERY
+//                              word (independent of the parser)
 //
 //  ── what is NOT proved here ─────────────────────────────────────────────
 //
@@ -290,7 +295,176 @@ pub proof fn every_char_roundtrips(c: char)
     assert(seq![c].add(Seq::empty()) == seq![c]);
 }
 
+/// **The `$?`-crossing law.** A shell word that carries the two LITERAL
+/// characters `$` `?` is what crosses into `@ARGV`: bash has already decided
+/// what the word is, so the emitted Perl must see those two bytes. `pq_char`
+/// escapes the `$` (the first ensures), because a bare `$?` in a Perl
+/// double-quoted literal interpolates Perl's own last-child status instead. The
+/// `?` needs no escape (the second ensures), and the escaped pair parses back to
+/// the same two characters (the third), so the reading the shell stage relies on
+/// — the word as text — is what the emitted program receives.
+///
+/// This names the case the cluster's `every_char_roundtrips` covers generically:
+/// a mutant that drops the `$` escape breaks the first ensures directly, which
+/// is the negative control this law is registered with.
+pub proof fn dollar_question_crosses_literally(s: Seq<char>)
+    ensures
+        pq_char('$') == seq!['\\', '$'],
+        pq_char('?') == seq!['?'],
+        pdq_until(pq_body(s.push('$').push('?')).add(seq!['"']))
+            == Some(s.push('$').push('?')),
+{
+    assert(pq_char('$') == seq!['\\', '$']);
+    assert(pq_char('?') == seq!['?']);
+    perl_literal_roundtrip(s.push('$').push('?'));
+}
+
+// ──── §3b  the ESCAPING direction: no live `$` survives the quoting ────────
+//
+//  The laws above say the emitted text PARSES back to the word. This section
+//  says something stronger and independent of the parser: the text the fold
+//  emits contains no `$` that Perl would INTERPOLATE. That is the property the
+//  `$?` crossing needs — an operand that arrived as literal text must not be
+//  read as live status — stated for EVERY word, not just for the `$?` pair.
+
+/// A `$` a Perl reader would interpolate: it is in the text and no escape
+/// backslash precedes it. (`\$` is literal; a bare `$` is not.)
+pub open spec fn live_dollar_at(t: Seq<char>, i: int) -> bool {
+    0 <= i < t.len() && t[i] == '$' && (i == 0 || t[i - 1] != '\\')
+}
+
+/// The emitted body carries NO live `$` anywhere.
+pub open spec fn no_live_dollar(t: Seq<char>) -> bool {
+    forall|i: int| !live_dollar_at(t, i)
+}
+
+/// An escape pair `\x` is never live, whatever `x` is: at the `\` the
+/// character is not `$`, and at `x` the preceding character is the `\`.
+pub proof fn no_live_dollar_escaped(x: char)
+    ensures no_live_dollar(seq!['\\', x]),
+{
+    assert forall|i: int| !live_dollar_at(seq!['\\', x], i) by {
+        if 0 <= i && i < 2 {
+            if i == 0 {
+                assert(seq!['\\', x][0] == '\\');
+            } else {
+                assert(seq!['\\', x][i - 1] == '\\');
+            }
+        }
+    }
+}
+
+/// Escaping is LOCAL (it is decided by the character before the `$`), so
+/// concatenating two clean texts is clean.
+pub proof fn no_live_dollar_append(a: Seq<char>, b: Seq<char>)
+    requires no_live_dollar(a), no_live_dollar(b),
+    ensures no_live_dollar(a.add(b)),
+{
+    assert forall|i: int| !live_dollar_at(a.add(b), i) by {
+        if 0 <= i && i < a.add(b).len() {
+            if i < a.len() {
+                assert(a.add(b)[i] == a[i]);
+                if i > 0 {
+                    assert(a.add(b)[i - 1] == a[i - 1]);
+                }
+                assert(!live_dollar_at(a, i));
+            } else {
+                let j = i - a.len();
+                assert(0 <= j && j < b.len());
+                assert(a.add(b)[i] == b[j]);
+                if j == 0 {
+                    // index 0 of b: live iff b[0] is `$`; no_live_dollar(b) at 0
+                    // says it is not.
+                    assert(!live_dollar_at(b, 0));
+                } else {
+                    assert(a.add(b)[i - 1] == b[j - 1]);
+                    assert(!live_dollar_at(b, j));
+                }
+            }
+        }
+    }
+}
+
+/// One encoder step leaves no live `$`.
+pub proof fn pq_char_no_live_dollar(c: char)
+    ensures no_live_dollar(pq_char(c)),
+{
+    if c == '"' {
+        no_live_dollar_escaped('"');
+    } else if c == '\\' {
+        no_live_dollar_escaped('\\');
+    } else if c == '$' {
+        no_live_dollar_escaped('$');
+    } else if c == '@' {
+        no_live_dollar_escaped('@');
+    } else if c == '\n' {
+        no_live_dollar_escaped('n');
+    } else if c == '\t' {
+        no_live_dollar_escaped('t');
+    } else if c == '\r' {
+        no_live_dollar_escaped('r');
+    } else {
+        // a lone character is live only if it IS a `$`, and this branch is
+        // reached only for a character no arm above named.
+        assert forall|i: int| !live_dollar_at(seq![c], i) by {
+            if 0 <= i && i < 1 {
+                assert(seq![c][0] == c);
+            }
+        }
+    }
+}
+
+/// **The escaping law.** No word written by `perl_quote` can be read as live
+/// status: its body has no unescaped `$`, so Perl reads the literal characters
+/// the shell stage decided. The proof IS the induction over the word
+/// (an escaped pair or one literal character per step, and
+/// `no_live_dollar_append` for the concatenation); the fold's own word `a$?b`
+/// is one instance, so the law needs no case of its own.
+pub proof fn perl_quote_leaves_no_live_dollar(s: Seq<char>)
+    ensures no_live_dollar(pq_body(s)),
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        assert(pq_body(s) == Seq::empty());
+        assert forall|i: int| !live_dollar_at(Seq::<char>::empty(), i) by {}
+    } else {
+        assert(pq_body(s) == pq_char(s[0]).add(pq_body(s.drop_first())));
+        pq_char_no_live_dollar(s[0]);
+        perl_quote_leaves_no_live_dollar(s.drop_first());
+        no_live_dollar_append(pq_char(s[0]), pq_body(s.drop_first()));
+    }
+}
+
 // ────────────────────────────────────── §4  the `@ARGV` list, in order ────
+
+/// The `$?` pair need not be the word's LAST characters: an escaped `$?`
+/// followed by any suffix still parses back to that suffix. (`pdq_append`
+/// lifts the single-character law to an arbitrary tail.)
+pub proof fn dollar_question_before_a_suffix(s: Seq<char>, t: Seq<char>)
+    ensures
+        pdq_until(pq_body(s.push('$').push('?')).add(t)) == (match pdq_until(t) {
+            Some(r) => Some(s.push('$').push('?').add(r)),
+            None => None,
+        }),
+{
+    pdq_append(s.push('$').push('?'), t);
+}
+
+/// **The `$?`-crossing pin, on the fold's own word.** In `a$?b` the `$` is
+/// escaped, and the escaped prefix followed by the rest of the word and the
+/// closing quote parses back to `a$?b`, so the emitted program's `@ARGV` holds
+/// the shell's text and Perl's own `$?` is never interpolated. The source test
+/// `the_dollar_question_word_is_escaped_in_the_argv_prelude` runs the REAL
+/// `native_perl_e_stmt` fold on this word and asserts the emitted prelude text.
+pub proof fn pin_dollar_question_word_stays_literal()
+    ensures
+        pq_char('$') == seq!['\\', '$'],
+        pdq_until(pq_body(seq!['a', '$', '?', 'b']).add(seq!['"']))
+            == Some(seq!['a', '$', '?', 'b']),
+{
+    assert(pq_char('$') == seq!['\\', '$']);
+    perl_literal_roundtrip(seq!['a', '$', '?', 'b']);
+}
 
 /// **`argv_prelude_law`.** The prelude the fold emits parses back to the shell
 /// words, in the same order and with the same count — so the emitted program

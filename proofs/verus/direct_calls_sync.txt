@@ -11,8 +11,10 @@ pin pin_redefined_kept -> test refuses_capture_of_a_redefined_function: MAPPED
 pin pin_undefined_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 
 [guards]
-guard call extraction: PRESENT
-guard pure-function gate: PRESENT
+guard transform_stmt: PRESENT
+guard is_defined_pure_function: PRESENT
+guard extract_call: PRESENT
+guard law lemma_impure_rejected: PRESENT
 
 [counts]
 proof-fns: 15

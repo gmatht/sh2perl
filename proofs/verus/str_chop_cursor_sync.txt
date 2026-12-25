@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: str_chop_cursor
-# source sha: str_chop_cursor=633c6e23d70b  proof sha: 0e3b96c3ac8c
+# source sha: str_chop_cursor=4a405103515e  proof sha: 0e3b96c3ac8c
 
 [pins]
 pin pin_array_base_refuses -> test refuses_when_s_is_an_appended_array: MAPPED

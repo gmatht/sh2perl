@@ -1,18 +1,18 @@
 # verus-sync-coverage manifest: counted_while_forinit
-# source sha: counted_while_forinit=ea09a9d3bfad  proof sha: 698948d4cdac
+# source sha: counted_while_forinit=12941fe20905  proof sha: 4dc1c59ce294
 
 [pins]
-pin pin_accumulator_refuses -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_accumulator_refuses -> test the_mentions_guard_refuses_a_condition_that_never_reads_the_counter: MAPPED
 pin pin_arith_step_folds -> test arith_wrapped_step_folds: MAPPED
 pin pin_binop_step_folds -> test binop_step_still_folds: MAPPED
 pin pin_body_write_refuses -> test body_write_refuses: MAPPED
-pin pin_counter_cond_accepted -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_counter_cond_accepted -> test a_condition_reading_the_counter_folds: MAPPED
 pin pin_declare_refuses -> test declare_in_body_refuses: MAPPED
 pin pin_dynamic_step_refuses -> test dynamic_arith_step_refuses: MAPPED
-pin pin_guard_is_the_mentions_test -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_guard_is_the_mentions_test -> test differing_variables_never_trip_the_mentions_guard: MAPPED
 pin pin_plain_while_untouched -> test plain_while_is_untouched: MAPPED
-pin pin_step_gate_load_bearing -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_trace_agrees -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_step_gate_load_bearing -> test zero_arith_step_refuses: MAPPED
+pin pin_trace_agrees -> test the_folded_header_walks_the_same_counter_values: MAPPED
 pin pin_zero_step_refuses -> test zero_arith_step_refuses: MAPPED
 
 [guards]
@@ -33,15 +33,15 @@ pins: 12
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_accumulator_refuses: UNMIRRORED (not executed)
+exec pin_accumulator_refuses (the_mentions_guard_refuses_a_condition_that_never_reads_the_counter): PASS
 exec pin_arith_step_folds (arith_wrapped_step_folds): PASS
 exec pin_binop_step_folds (binop_step_still_folds): PASS
 exec pin_body_write_refuses (body_write_refuses): PASS
-exec pin_counter_cond_accepted: UNMIRRORED (not executed)
+exec pin_counter_cond_accepted (a_condition_reading_the_counter_folds): PASS
 exec pin_declare_refuses (declare_in_body_refuses): PASS
 exec pin_dynamic_step_refuses (dynamic_arith_step_refuses): PASS
-exec pin_guard_is_the_mentions_test: UNMIRRORED (not executed)
+exec pin_guard_is_the_mentions_test (differing_variables_never_trip_the_mentions_guard): PASS
 exec pin_plain_while_untouched (plain_while_is_untouched): PASS
-exec pin_step_gate_load_bearing: UNMIRRORED (not executed)
-exec pin_trace_agrees: UNMIRRORED (not executed)
+exec pin_step_gate_load_bearing (zero_arith_step_refuses): PASS
+exec pin_trace_agrees (the_folded_header_walks_the_same_counter_values): PASS
 exec pin_zero_step_refuses (zero_arith_step_refuses): PASS

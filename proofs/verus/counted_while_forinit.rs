@@ -144,6 +144,10 @@ proof fn pin_declare_refuses()
 }
 
 // Runtime check: two trips with a live cond visit init, init+delta.
+// UNMIRRORED, and unisolatable from the Rust suite: the crate has no IR
+// interpreter, so the trip trace is only the model's own `run_counted`. The
+// suite's trace-adjacent content is the splice shape (init, cond and step kept
+// in order), which the other step/body/mid-body pins already cover.
 proof fn pin_trace_agrees()
     ensures run_counted(0, 1, |c: int| c < 2, 3) == seq![0int, 1int],
 {
@@ -158,6 +162,8 @@ proof fn pin_trace_agrees()
     };
 }
 
+// Isolated by `zero_arith_step_refuses` (the rejected half) and
+// `arith_wrapped_step_folds` (the accepted half).
 proof fn pin_step_gate_load_bearing()
     ensures nonzero(1) && !nonzero(0),
 {

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: string_folds
-# source sha: interp_fold=3aea4df5c382 default_empty_fold=2ea08342e7b4  proof sha: 7003ba148a5d
+# source sha: interp_fold=3aea4df5c382 default_empty_fold=3cfd9295d630  proof sha: 7003ba148a5d
 
 [pins]
 pin pin_default_invisible_at_runtime -> test empty_default_folds_to_plain_read: MAPPED

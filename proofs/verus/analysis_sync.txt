@@ -1,15 +1,15 @@
 # verus-sync-coverage manifest: analysis
-# source sha: analysis=663e208ca255  proof sha: 82b2ede271c5
+# source sha: analysis=b1303b5d8ac8  proof sha: 4323c993cf29
 
 [pins]
-pin pin_capture_marks -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_false_is_all_pure -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_impure_call_marks -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_pipeline_marks -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_pure_calls_free -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_pure_program_free -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_redirect_marks -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_true_claims_nothing -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_capture_marks -> test a_capture_marks_the_runtime: MAPPED
+pin pin_false_is_all_pure -> test a_runtime_free_verdict_covers_the_whole_program: MAPPED
+pin pin_impure_call_marks -> test a_shell_out_marks_the_runtime: MAPPED
+pin pin_pipeline_marks -> test a_pipeline_marks_the_runtime: MAPPED
+pin pin_pure_calls_free -> test pure_calls_and_output_need_no_runtime: MAPPED
+pin pin_pure_program_free -> test pure_assignments_need_no_runtime: MAPPED
+pin pin_redirect_marks -> test a_redirect_marks_the_runtime: MAPPED
+pin pin_true_claims_nothing -> test a_control_flow_statement_claims_nothing: MAPPED
 
 [guards]
 guard walk entry: PRESENT
@@ -33,11 +33,11 @@ pins: 8
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_capture_marks: UNMIRRORED (not executed)
-exec pin_false_is_all_pure: UNMIRRORED (not executed)
-exec pin_impure_call_marks: UNMIRRORED (not executed)
-exec pin_pipeline_marks: UNMIRRORED (not executed)
-exec pin_pure_calls_free: UNMIRRORED (not executed)
-exec pin_pure_program_free: UNMIRRORED (not executed)
-exec pin_redirect_marks: UNMIRRORED (not executed)
-exec pin_true_claims_nothing: UNMIRRORED (not executed)
+exec pin_capture_marks (a_capture_marks_the_runtime): PASS
+exec pin_false_is_all_pure (a_runtime_free_verdict_covers_the_whole_program): PASS
+exec pin_impure_call_marks (a_shell_out_marks_the_runtime): PASS
+exec pin_pipeline_marks (a_pipeline_marks_the_runtime): PASS
+exec pin_pure_calls_free (pure_calls_and_output_need_no_runtime): PASS
+exec pin_pure_program_free (pure_assignments_need_no_runtime): PASS
+exec pin_redirect_marks (a_redirect_marks_the_runtime): PASS
+exec pin_true_claims_nothing (a_control_flow_statement_claims_nothing): PASS
