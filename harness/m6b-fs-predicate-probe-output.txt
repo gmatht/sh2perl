@@ -1,0 +1,71 @@
+=== probe: [ -nt /a/b ] ===
+stored TestExpression.expression:
+ -nt /a/b
+test_tokens:
+["-nt", "/a/b"]  (count=2)
+test_render (dbl=false):
+None
+
+=== probe: [ -ot /a/b ] ===
+stored TestExpression.expression:
+ -ot /a/b
+test_tokens:
+["-ot", "/a/b"]  (count=2)
+test_render (dbl=false):
+None
+
+=== probe: [ -ef /a/b ] ===
+stored TestExpression.expression:
+ -ef /a/b
+test_tokens:
+["-ef", "/a/b"]  (count=2)
+test_render (dbl=false):
+None
+
+=== probe: [ -nt /a /b ] ===
+stored TestExpression.expression:
+ -nt /a/b
+test_tokens:
+["-nt", "/a/b"]  (count=2)
+test_render (dbl=false):
+None
+
+=== probe: [ -ot /a /b ] ===
+stored TestExpression.expression:
+ -ot /a/b
+test_tokens:
+["-ot", "/a/b"]  (count=2)
+test_render (dbl=false):
+None
+
+=== probe: [ -ef /a /b ] ===
+stored TestExpression.expression:
+ -ef /a/b
+test_tokens:
+["-ef", "/a/b"]  (count=2)
+test_render (dbl=false):
+None
+
+=== probe: [[ -nt /a/b ]] ===
+stored TestExpression.expression:
+ -nt /a/b
+test_tokens:
+["-nt", "/a/b"]  (count=2)
+test_render (dbl=true):
+None
+
+=== probe: [[ -ot /a/b ]] ===
+stored TestExpression.expression:
+ -ot /a/b
+test_tokens:
+["-ot", "/a/b"]  (count=2)
+test_render (dbl=true):
+None
+
+=== probe: [[ -ef /a/b ]] ===
+stored TestExpression.expression:
+ -ef /a/b
+test_tokens:
+["-ef", "/a/b"]  (count=2)
+test_render (dbl=true):
+None

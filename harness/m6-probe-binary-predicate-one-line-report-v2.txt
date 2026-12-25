@@ -1,0 +1,13 @@
+Probe: rendered probe_hist.sh through ./target/debug/python_backend (command: ./target/debug/python_backend probe_hist.sh).
+
+Native os.path.exists / getmtime / samefile lines for -nt/-ot/-ef: 0
+__sh_bash( lines total: 4
+
+Exact rendered lines for the binary-predicate bodies:
+  40: if (__sh_bash("[ -nt /a/b ]", (), __sh_env()).returncode == 0):
+  44: if (__sh_bash("[ -ot /a/b ]", (), __sh_env()).returncode == 0):
+  48: if (__sh_bash("[ -ef /a/b ]", (), __sh_env()).returncode == 0):
+
+Conclusion:
+  literal [ -nt /a /b ] / [ -ot /a /b ] / [ -ef /a /b ] body forms do NOT reach the
+  native Python renderer in this cut; they fall back to __sh_bash(
