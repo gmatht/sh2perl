@@ -12500,3 +12500,104 @@ plus the required spec functions; the gate runs it in the GUARDS loop.
 **Not modelled.** The IR extraction beyond literal-or-None, the
 `StringTrim` node construction, and the manifest gate itself (its verdict
 is the `offered` boolean input).
+
+## try_lower_head_tail_spec.rs — the `head`/`tail` count decision (8)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_head_tail_spec.rs
+    -> verification results:: 8 verified, 0 errors
+```
+
+**What is proved.** The argument decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_head_tail`, the helper
+that lowers a `head ARGS` / `tail ARGS` stage with a known text source
+to the `TakeLines` node (`from_end` picks head or tail).
+
+Accepted shapes:
+
+- no arguments (default count 10);
+- `-n N` and `-c N`, and the attached forms `-5` (lines) and `-c5`
+  (bytes);
+- plain ASCII-digit counts (leading zeros parse as the same value; the
+  `i64` upper bound itself is accepted);
+- flag order does not matter: a later `-n` keeps `bytes` from an earlier
+  `-c5`;
+- quirk of the source: a trailing `-n` or `-c` with no operand does not
+  refuse — the loop ends and the previous (or default) count stays, so
+  `head -n` is 10 lines and `head -c` is 10 bytes;
+- quirk of the source: a line-mode count above `i64::MAX` is accepted
+  with no integer count (`count` = None), so `TakeLines` keeps the
+  count string.
+
+Each refusal keeps the original command (the source returns `None`):
+
+- any non-literal argument, wherever it appears;
+- a bare word operand (`head -1 a b`), or a lone `-`;
+- a signed count (`+2`, `-2`), a non-numeric count, an empty count;
+- `-c 0`, or a byte-mode count above `i64::MAX`;
+- an unknown flag such as `--` or `-nc`.
+
+The general law `accepted_args_are_literal` is proved by induction over
+the scan (`scan_laws`): an accepted head/tail has literal arguments only.
+The digit value is unfolded over `Seq<char>` (`parse_digits_from` /
+`parse_digits`) with the exact `i64::MAX` bound; `all_digits_from` is
+recursive (not a quantifier) so the pins compute. The pins use
+`by (compute)`.
+
+**Drift.** `gen_try_lower_head_tail_spec.py` re-extracts
+`try_lower_head_tail` from the live source and checks the literal
+extraction, the default count, the `-n`/`-c` and attached branches, the
+bare-word refusal, the digit check, the byte-mode parse and positive
+guard, the line-mode count and `TakeLines` node, the `offered` gate and
+their order, plus the required spec functions; the gate runs it in the
+GUARDS loop.
+
+**Not modelled.** The IR extraction beyond literal-or-None, the literal
+byte-slice / UTF-8 / trailing-newline checks of the `-c` branch, the
+`TakeLines` node construction, the `offered("TakeLines")` manifest
+verdict (an input), and the `from_end` choice (the decision is the same
+for head and tail).
+
+## try_lower_wc_spec.rs — the `wc` flag decision (7)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_wc_spec.rs
+    -> verification results:: 7 verified, 0 errors
+```
+
+**What is proved.** The argument decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_wc`, the helper that
+lowers a `wc ARGS` stage to a count node (`-c`/`-m` -> `StrLen`,
+`-l` -> `RegCount("\n")`, `-w` -> `WordCount`).
+
+Accepted shapes:
+
+- exactly one mode set: `-c`, `-m`, `-l`, `-w`;
+- repeated flags of the same mode (`-l -l`);
+- `-cm` and `-mc` (both set the same character/byte boolean, so it is
+  one mode);
+- unknown letters ignored when one known mode is present (`-lq`,
+  `-qw`), and a second dash is an unknown letter (`--l`);
+- flag order does not matter (`wc -q -c`).
+
+Each refusal keeps the original command (the source returns `None`):
+
+- no mode, or only unknown flags (`wc`, `wc -`, `wc -q`);
+- more than one mode (`-cl`, `-lw`, `-l -w`, `-clq`);
+- a file operand, a bare word, an empty argument, or a dynamic word.
+
+The general law `accepted_args_are_literal` is proved by induction over
+the scan (`scan_laws`): an accepted `wc` has literal words only. Mode
+selection is a triple of booleans (`WcMask`); the pins use `by (compute)`.
+
+**Drift.** `gen_try_lower_wc_spec.py` re-extracts `try_lower_wc` from
+the live source and checks the argument-literal filter, the flags
+collection, the three flag arms and the ignore arm, the `set_count != 1`
+guard, the three mode branches and their nodes, the `offered` filters
+and their order, plus the required spec functions; the gate runs it in
+the GUARDS loop.
+
+**Not modelled.** The IR extraction beyond literal-word-or-None, the
+`StrLen` / `RegCount` / `WordCount` node construction, the
+`trailing_newline` text rewrite for `wc -l`, and the `offered(...)`
+manifest verdicts (inputs).
