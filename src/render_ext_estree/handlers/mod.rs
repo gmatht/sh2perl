@@ -9,6 +9,7 @@
     pub(crate) mod element_read;
     pub(crate) mod err_line;
     pub(crate) mod field_read;
+    pub(crate) mod field_write;
     pub(crate) mod gpu_op;
     pub(crate) mod map_literal;
     pub(crate) mod regexp_find;

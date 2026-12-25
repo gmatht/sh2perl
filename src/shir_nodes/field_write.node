@@ -1,0 +1,15 @@
+# shir_nodes/field_write.node — FieldWrite: assignment to a named field.
+#
+# Mirrors FieldRead on the write side: object is any expression evaluating
+# to a record/object value; name is the plain field ident; value is the
+# RHS. Renders as an assignment expression `obj.name = value` (JS) so a
+# statement-position use lowers as an expression statement.
+
+node FieldWrite
+tag "FieldWrite"
+kind expr
+# storage_class str_bounded
+field object: expr
+field name: string
+field value: expr
+spec: TextOps#field_read_sound
