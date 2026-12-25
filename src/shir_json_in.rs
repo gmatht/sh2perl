@@ -1391,6 +1391,7 @@ fn style_from(s: &str) -> StrStyle {
         "SingleQuoted" => StrStyle::SingleQuoted,
         "Command" => StrStyle::Command,
         "Heredoc" => StrStyle::Heredoc,
+        "Raw" => StrStyle::Raw,
         _ => StrStyle::DoubleQuoted,
     }
 }
@@ -1693,7 +1694,9 @@ mod tests {
         // baked-name TEXT (`arr[$i]`) and the slice offset as the variable
         // text `$k`. They must round-trip byte-identically.
         let json1 = {
-            let src = r#"arr=(10 20 30); i=1; echo "${arr[$i]}"; s=abcd; k=1; echo "${s:$k:1}""#;
+            // `$1` keeps the key/offset dynamic so constant propagation
+            // cannot replace the subscript text with a literal index.
+            let src = r#"arr=(10 20 30); i=$1; echo "${arr[$i]}"; s=abcd; k=$1; echo "${s:$k:1}""#;
             let cmds = crate::parser::commands::Parser::new(src).parse().unwrap();
             shir_to_shir_json(&crate::shir::ast_to_ir(&cmds))
         };

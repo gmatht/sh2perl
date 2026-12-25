@@ -13,6 +13,7 @@
 node Argv
 tag "Argv"
 kind expr
+spec: none (effect: frontend shape)
 # Spec: TextOps#element_read_sound for the readback side (indexing the
 # vector is the same element read as any other array); no new law is
 # introduced by the node itself — argv is an immutable input, so the

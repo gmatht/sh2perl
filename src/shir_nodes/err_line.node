@@ -15,6 +15,7 @@ node ErrLine
 tag "ErrLine"
 kind expr
 field value: expr
+spec: none (effect: I/O)
 # Spec: TextOps#spread_sound is NOT the law here; the obligation is the
 # stream separation itself (the value reaches stderr verbatim, once, with
 # one trailing newline, and stdout receives nothing). Recorded as a
