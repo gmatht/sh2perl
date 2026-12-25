@@ -193,4 +193,7 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `text_ops_field_spec.rs` — `text_ops_field_spec.rs:24:40`
 - `text_ops_planner.rs` — `text_ops_planner.rs:11:40`
 - `try_lower_sed_spec.rs` — `try_lower_sed_spec.rs:10:40`
+- `try_lower_sort_spec.rs` — `try_lower_sort_spec.rs:9:40`
+- `try_lower_uniq_spec.rs` — `try_lower_uniq_spec.rs:7:40`
+- `try_lower_xargs_spec.rs` — `try_lower_xargs_spec.rs:10:40`
 - `word_boundary.rs` — `word_boundary.rs:14:40`

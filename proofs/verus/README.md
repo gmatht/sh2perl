@@ -12280,6 +12280,10 @@ descending accepted, `continue` ignored, unchecked `bound-1`, `lo/hi` swap)
 and passes on the fixed `end_of`/`fires`. Verified: 26 verified / 0 errors
 (gate entry `for_recovery.rs:26:60`).
 
+The four counterexamples sit at the end of the module, before the
+`prefix_end_of`/`prefix_decide` pre-fix table and the four
+correct-behaviour theorems that follow it.
+
 ## parse_find_args_spec.rs — the `find` argument parser and its refusals (8)
 
 ```
@@ -12328,3 +12332,171 @@ loop.
 **Not modelled.** The IR extraction beyond literal-or-None, `to_string()`
 allocation, and the `WalkDir` runtime's glob/fnmatch matching.
 
+
+## try_lower_sort_spec.rs — the `sort` flag and key decision (9)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_sort_spec.rs
+    -> verification results:: 9 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_sort`, the helper that lowers
+a `sort ARGS` stage to the `SortLines` node.
+
+Accepted shapes:
+
+- no arguments (whole-line sort);
+- `-n` numeric, `-r` reverse, `-u` unique, `-f` case-insensitive;
+- a combined short flag (`-nr`, `-fu`, ...) whose every character after
+  `-` is one of `n`, `r`, `u`, `f`;
+- `-t X` where `X` is exactly one character (the separator), followed by
+  any accepted flags;
+- `-kN` where `N` is ASCII digits that parse as a positive `u32`, together
+  with a one-character separator (leading zeros parse as the same value; a
+  later `-k` overwrites the earlier field);
+- an overflowing `-k` value: `parse::<u32>().ok()` yields `None` and
+  overwrites the field, so the source accepts it with a whole-line key.
+  This quirk is pinned as accepted behaviour, not refused.
+
+Each refusal keeps the original command (the source returns `None`):
+
+- any non-literal argument, wherever it appears;
+- a file operand or an empty argument;
+- a `-t` with no operand, an empty separator, or a separator longer than
+  one character;
+- `-k` with no digits, `-k0` (sort fields are 1-based), a non-digit after
+  `-k`, or a field key with no separator;
+- a lone `-`, an unknown short or combined flag (`-x`, `-nx`, `-nt`), a
+  long option (`--long`), or `-k`/`-t` inside a combined cluster.
+
+The general law `accepted_args_are_literal` is proved by induction over
+the scan (`scan_laws`): an accepted sort has literal arguments only.
+`parse::<u32>` is unfolded over `Seq<char>` (`parse_u32`), and the digit
+check is a recursive decision (`all_digits_from`), so the model makes no
+unstated parser assumption and the pins can be computed.
+
+**Drift.** `gen_try_lower_sort_spec.py` re-extracts `try_lower_sort` from
+the live source and checks the literal extraction, each flag branch, the
+`-t`/`-k`/combined-flag guards, the final `(field, sep)` match and their
+order, plus the required spec functions; the gate runs it in the GUARDS
+loop.
+
+**Not modelled.** The IR extraction beyond literal-or-None, `to_string()`
+allocation, the final key string formatting
+(`format!("{sep}{n}")`), and the separator string itself.
+
+One live gap is recorded here rather than left silent: the model keeps
+the single character it accepted, the source the whole `-t` operand;
+the source enforces `chars().count() == 1` first, so on every accepted
+shape they are the same string.
+
+## try_lower_uniq_spec.rs — the `uniq` flag and skip decision (7)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_uniq_spec.rs
+    -> verification results:: 7 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_uniq`, the helper that lowers
+a `uniq ARGS` stage to the `UniqLines` node.
+
+Accepted shapes:
+
+- no arguments (pass every line through);
+- `-c` (prefix the run length);
+- `-s N` where `N` is a literal string that parses as a non-negative
+  `i64` (skip N characters; leading zeros parse as the same value; a later
+  `-s` overwrites the earlier skip);
+- `-c` and `-s N` together, in either order;
+- Rust parser quirks: `+3` parses as 3, and `-0` parses as 0 (which is not
+  `< 0`), so both are accepted;
+- the `i64` upper bound `9223372036854775807` itself.
+
+Each refusal keeps the original command (the source returns `None`):
+
+- any non-literal argument, wherever it appears;
+- a file operand, an empty argument, or any other flag (`-`, `-x`);
+- the filter flags `-d` and `-u`;
+- a combined form such as `-cs3` or `-s5`;
+- a `-s` with no operand;
+- `-s N` with a negative value, a non-number, an empty string, a lone
+  sign, whitespace, a value above `i64::MAX`, or the negative `i64`
+  minimum.
+
+The general law `accepted_args_are_literal` is proved by induction over
+the scan (`scan_laws`): an accepted uniq has literal arguments only.
+`parse::<i64>` is unfolded over `Seq<char>` (`parse_signed_i64` /
+`parse_mag_from`) with the exact range bounds, so the model makes no
+unstated parser assumption and the pins can be computed.
+
+**Drift.** `gen_try_lower_uniq_spec.py` re-extracts `try_lower_uniq` from
+the live source and checks the literal extraction, the `-c`/`-s`/
+combined-form branches, the `-s` operand/parse/negative guards, the file
+operand refusal and their order, plus the required spec functions; the
+gate runs it in the GUARDS loop.
+
+**Not modelled.** The IR extraction beyond literal-or-None, the
+`UniqLines` node construction, and the key string
+(`format!("{sep}{n}")`, and the separator string itself: the
+model keeps the single character, the source the whole `-t`
+operand; the source enforces one character first).
+
+One live gap is recorded here rather than left silent: the model
+keeps the single character it accepted, the source the whole
+`-t` operand; the source enforces `chars().count() == 1` first,
+so on every accepted shape they are the same string.
+
+## try_lower_xargs_spec.rs — the bare `xargs` trim decision (10)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_xargs_spec.rs
+    -> verification results:: 10 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_xargs`, the helper that
+lowers a bare `xargs` stage to `StringTrim { leading: true, trailing: true }`.
+
+Accepted shapes:
+
+- no arguments, `is_literal` true, a literal string `text`, and an offered
+  `StringTrim`;
+- a trimmed text with no newline, no tab, and no two consecutive spaces;
+- a single internal space is allowed;
+- only whitespace, or an empty string, trims to an empty clean text;
+- quirk of the source: check runs on `t.trim()`, so a leading or trailing
+  newline, tab, or double-space run is trimmed away and accepted.
+
+Each refusal keeps the original command (the source returns `None`):
+
+- any argument (`-0`, `-n`, a command, ...);
+- a dynamic word (`is_literal` false) or a non-literal IR expression;
+- an internal newline, an internal tab, or an internal double space, even
+  when surrounded by spaces;
+- an unoffered `StringTrim` (the manifest gate).
+
+The general laws `accepted_means_ok`, `accepted_shape`, `clean_accepts`,
+and `dirty_refuses` state the decision: anything accepted has no
+arguments, a literal word, an offered `StringTrim`, and clean trimmed
+text, and is exactly `Some(true)`. `str::trim()` (Rust's
+`char::is_whitespace()` Unicode White_Space set) is unfolded over
+`Seq<char>` (`is_ws`, `trim_start_from`, `trim_end_from`), and the
+forbidden-substring check is a recursive range decision
+(`has_forbidden_range`), so the model constructs no subrange in a
+computed branch. The pins use `reveal_with_fuel` rather than
+`by (compute)`: the Verus compute interpreter loops on a recursive call
+nested inside another recursive call's arguments, and this decision nests
+the trim scan inside the forbidden-range scan.
+
+**Drift.** `gen_try_lower_xargs_spec.py` re-extracts `try_lower_xargs`
+from the live source and checks the empty-argument guard, the literal-word
+guard, the literal extraction, the trim, the newline/tab/double-space
+check, the non-literal refusal, the `StringTrim` node with leading and
+trailing true, and the `offered("StringTrim")` filter and their order,
+plus the required spec functions; the gate runs it in the GUARDS loop.
+
+**Not modelled.** The IR extraction beyond literal-or-None, the
+`StringTrim` node construction, and the manifest gate itself (its verdict
+is the `offered` boolean input).
