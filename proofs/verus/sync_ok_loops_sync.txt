@@ -1,0 +1,56 @@
+# verus-sync-coverage manifest: sync_ok_loops
+# source sha: sync_ok_loops=0e85a95c3435  proof sha: d29b4f3a3947
+
+[pins]
+pin pin_batch_factor_is_a_power_of_two -> test the_checkpoint_cadence_is_a_power_of_two: MAPPED
+pin pin_batch_ok_implies_sync_executable -> test a_long_emitting_loop_is_checkpointed: MAPPED
+pin pin_batch_run_really_chunks -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_blocking_body_is_not_cheap -> test a_blocking_body_is_not_cheap: MAPPED
+pin pin_cheap_is_within_budget -> test the_budget_accepts_exactly_two_hundred_thousand_iterations: MAPPED
+pin pin_cheap_loop_is_sync_ok -> test a_cheap_loop_is_marked_sync: MAPPED
+pin pin_chunked_emission_preserves_order -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_data_dependent_while_is_finite -> test a_data_dependent_while_is_finite: MAPPED
+pin pin_huge_trip_trivial_body_is_not_cheap -> test a_huge_trip_trivial_body_is_not_cheap: MAPPED
+pin pin_infinite_loop_is_not_sync_ok -> test an_infinite_loop_is_never_marked_sync: MAPPED
+pin pin_small_trip_trivial_body_is_cheap -> test a_small_trip_trivial_body_is_cheap: MAPPED
+pin pin_sync_ok_implies_budget -> test an_accepted_emitting_loop_is_inside_the_budget: MAPPED
+pin pin_sync_ok_implies_finite -> test a_while_let_true_is_not_finite: MAPPED
+pin pin_verdict_is_not_constant -> test the_verdict_answers_both_ways: MAPPED
+pin pin_while_zero_iteration_is_finite -> test a_while_let_zero_is_finite: MAPPED
+
+[guards]
+guard body_output_free: PRESENT
+guard loop_finite: PRESENT
+guard cheap_total: PRESENT
+guard batch_executable: PRESENT
+guard BATCH 1024: PRESENT
+guard law chunked_emission_preserves_order: PRESENT
+
+[counts]
+proof-fns: 30
+pins: 15
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_batch_factor_is_a_power_of_two (the_checkpoint_cadence_is_a_power_of_two): PASS
+exec pin_batch_ok_implies_sync_executable (a_long_emitting_loop_is_checkpointed): PASS
+exec pin_batch_run_really_chunks: UNMIRRORED (not executed)
+exec pin_blocking_body_is_not_cheap (a_blocking_body_is_not_cheap): PASS
+exec pin_cheap_is_within_budget (the_budget_accepts_exactly_two_hundred_thousand_iterations): PASS
+exec pin_cheap_loop_is_sync_ok (a_cheap_loop_is_marked_sync): PASS
+exec pin_chunked_emission_preserves_order: UNMIRRORED (not executed)
+exec pin_data_dependent_while_is_finite (a_data_dependent_while_is_finite): PASS
+exec pin_huge_trip_trivial_body_is_not_cheap (a_huge_trip_trivial_body_is_not_cheap): PASS
+exec pin_infinite_loop_is_not_sync_ok (an_infinite_loop_is_never_marked_sync): PASS
+exec pin_small_trip_trivial_body_is_cheap (a_small_trip_trivial_body_is_cheap): PASS
+exec pin_sync_ok_implies_budget (an_accepted_emitting_loop_is_inside_the_budget): PASS
+exec pin_sync_ok_implies_finite (a_while_let_true_is_not_finite): PASS
+exec pin_verdict_is_not_constant (the_verdict_answers_both_ways): PASS
+exec pin_while_zero_iteration_is_finite (a_while_let_zero_is_finite): PASS

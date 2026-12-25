@@ -1,0 +1,39 @@
+# verus-sync-coverage manifest: grep_o
+# source sha: grep_o=14d56b314018  proof sha: b8cf98a2ab45
+
+[pins]
+pin pin_fold_flags -> test the_flag_fold_accepts_o_and_carries_i: MAPPED
+pin pin_parse_accepts_o_pattern -> test a_static_o_pattern_lifts: MAPPED
+pin pin_parse_bare_pattern_refused -> test a_bare_pattern_keeps_the_exec: MAPPED
+pin pin_parse_end_of_flags -> test a_double_dash_ends_the_flags: MAPPED
+pin pin_parse_refuses_dynamic_pattern -> test a_dynamic_pattern_keeps_the_exec: MAPPED
+pin pin_parse_refuses_two_patterns -> test two_patterns_keep_the_exec: MAPPED
+pin pin_parse_refuses_unknown_flag -> test an_unknown_flag_keeps_the_exec: MAPPED
+pin pin_three_stages_out_of_shape -> test a_three_stage_pipeline_keeps_the_exec: MAPPED
+
+[guards]
+guard argv parse: PRESENT
+guard matches op: PRESENT
+guard law grep_o_sound: PRESENT
+
+[counts]
+proof-fns: 13
+pins: 8
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_fold_flags (the_flag_fold_accepts_o_and_carries_i): PASS
+exec pin_parse_accepts_o_pattern (a_static_o_pattern_lifts): PASS
+exec pin_parse_bare_pattern_refused (a_bare_pattern_keeps_the_exec): PASS
+exec pin_parse_end_of_flags (a_double_dash_ends_the_flags): PASS
+exec pin_parse_refuses_dynamic_pattern (a_dynamic_pattern_keeps_the_exec): PASS
+exec pin_parse_refuses_two_patterns (two_patterns_keep_the_exec): PASS
+exec pin_parse_refuses_unknown_flag (an_unknown_flag_keeps_the_exec): PASS
+exec pin_three_stages_out_of_shape (a_three_stage_pipeline_keeps_the_exec): PASS

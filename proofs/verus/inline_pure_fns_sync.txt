@@ -1,0 +1,31 @@
+# verus-sync-coverage manifest: inline_pure_fns
+# source sha: inline_pure_fns=177f41c608d5  proof sha: 594843333e0f
+
+[pins]
+pin pin_constant_body -> test a_body_without_positional_reads_keeps_its_constant: MAPPED
+pin pin_leaf_is_pure -> test a_pure_leaf_inlines_and_an_impure_one_does_not: MAPPED
+pin pin_substitution_is_positional -> test positional_reads_substitute_the_matching_argument: MAPPED
+
+[guards]
+guard expr_pure: PRESENT
+guard leaf_value: PRESENT
+guard subst: PRESENT
+guard rewrite_expr: PRESENT
+guard law inline_preserves: PRESENT
+
+[counts]
+proof-fns: 10
+pins: 3
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_constant_body (a_body_without_positional_reads_keeps_its_constant): PASS
+exec pin_leaf_is_pure (a_pure_leaf_inlines_and_an_impure_one_does_not): PASS
+exec pin_substitution_is_positional (positional_reads_substitute_the_matching_argument): PASS

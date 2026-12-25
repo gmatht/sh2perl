@@ -1,0 +1,94 @@
+# verus-sync-coverage manifest: bigint_range
+# source sha: bigint_range=cae01079d6ad  proof sha: e598674d8783
+
+[pins]
+pin pin_a_literal_is_exact -> test huge_literal_is_exact_not_unknown: MAPPED
+pin pin_a_negative_exponent_is_refused -> test a_negative_exponent_is_refused: MAPPED
+pin pin_a_non_point_power_is_refused -> test a_power_over_a_range_base_is_refused: MAPPED
+pin pin_a_non_positive_floordiv_divisor_is_refused -> test floor_div_straddling_divisor_refused: MAPPED
+pin pin_a_point_mod_is_the_floor_residue -> test floor_mod_negative_dividend: MAPPED
+pin pin_a_point_power_is_exact -> test huge_intermediates_stay_exact: MAPPED
+pin pin_a_straddling_modulus_is_refused -> test a_modulus_with_a_straddling_divisor_is_refused: MAPPED
+pin pin_a_zero_floordiv_divisor_is_refused -> test a_floordiv_with_a_jointly_non_positive_divisor_is_refused: MAPPED
+pin pin_a_zero_modulus_point_is_refused -> test a_point_modulus_by_zero_is_refused: MAPPED
+pin pin_add_sound -> test interval_addition_bounds_every_point_sum: MAPPED
+pin pin_an_oversized_power_is_refused -> test a_power_above_the_cap_is_refused: MAPPED
+pin pin_bitwise_operators_are_refused -> test bitwise_operators_have_no_range: MAPPED
+pin pin_div_corner_sound -> test the_floordiv_corners_bound_every_quotient_for_a_positive_divisor: MAPPED
+pin pin_fchar_pos -> test the_floor_residue_of_minus_seven_is_two: MAPPED
+pin pin_fchar_pos_neg -> test floor_pair_drops_the_quotient_for_a_negative_dividend: MAPPED
+pin pin_fchar_pos_nonneg -> test floor_pair_is_euclidean_for_a_non_negative_dividend: MAPPED
+pin pin_fdiv_mono_b -> test floor_division_is_monotone_in_the_divisor: MAPPED
+pin pin_fdiv_mono_x -> test floor_division_is_monotone_in_the_dividend: MAPPED
+pin pin_fdiv_nonpos_form -> test a_non_positive_quotient_follows_the_closed_form: MAPPED
+pin pin_float_division_is_refused -> test float_division_has_no_integer_range: MAPPED
+pin pin_fmod_neg_bounds -> test a_negative_divisor_bounds_the_residue_below_zero: MAPPED
+pin pin_hull_left -> test the_join_covers_the_left_arm: MAPPED
+pin pin_hull_right -> test the_join_covers_the_right_arm: MAPPED
+pin pin_mod_neg_sound -> test the_mod_sign_rule_for_a_negative_divisor_is_bounded: MAPPED
+pin pin_mod_pos_sound -> test floor_mod_positive_range_is_sign_bounded: MAPPED
+pin pin_mul_sound -> test the_four_corners_bound_every_product: MAPPED
+pin pin_neg_sound -> test interval_negation_flips_the_bounds: MAPPED
+pin pin_negative_floordiv_divisors_are_refused_though_sound -> test a_wholly_negative_floordiv_divisor_is_refused_though_sound: MAPPED
+pin pin_range_sound -> test the_reported_interval_bounds_the_evaluated_sum: MAPPED
+pin pin_sub_sound -> test interval_subtraction_bounds_every_point_difference: MAPPED
+pin pin_the_corner_table_for_floordiv_needs_a_positive_divisor -> test the_floordiv_corner_table_needs_a_positive_divisor: MAPPED
+pin pin_the_corner_table_for_mod_is_unsound_for_negative_divisors -> test the_mod_corner_table_is_unsound_for_negative_divisors: MAPPED
+pin pin_the_mod_interval_is_an_over_approximation -> test the_mod_interval_is_an_over_approximation: MAPPED
+pin pin_the_table_accepts_the_shapes_it_should -> test the_table_accepts_the_shapes_it_should: MAPPED
+
+[guards]
+guard big_arith_range: PRESENT
+guard analyze_var_ranges_big: PRESENT
+guard floor_div: PRESENT
+guard floor_mod: PRESENT
+guard bhull: PRESENT
+guard law range_sound: PRESENT
+
+[counts]
+proof-fns: 65
+pins: 34
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_a_literal_is_exact (huge_literal_is_exact_not_unknown): PASS
+exec pin_a_negative_exponent_is_refused (a_negative_exponent_is_refused): PASS
+exec pin_a_non_point_power_is_refused (a_power_over_a_range_base_is_refused): PASS
+exec pin_a_non_positive_floordiv_divisor_is_refused (floor_div_straddling_divisor_refused): PASS
+exec pin_a_point_mod_is_the_floor_residue (floor_mod_negative_dividend): PASS
+exec pin_a_point_power_is_exact (huge_intermediates_stay_exact): PASS
+exec pin_a_straddling_modulus_is_refused (a_modulus_with_a_straddling_divisor_is_refused): PASS
+exec pin_a_zero_floordiv_divisor_is_refused (a_floordiv_with_a_jointly_non_positive_divisor_is_refused): PASS
+exec pin_a_zero_modulus_point_is_refused (a_point_modulus_by_zero_is_refused): PASS
+exec pin_add_sound (interval_addition_bounds_every_point_sum): PASS
+exec pin_an_oversized_power_is_refused (a_power_above_the_cap_is_refused): PASS
+exec pin_bitwise_operators_are_refused (bitwise_operators_have_no_range): PASS
+exec pin_div_corner_sound (the_floordiv_corners_bound_every_quotient_for_a_positive_divisor): PASS
+exec pin_fchar_pos (the_floor_residue_of_minus_seven_is_two): PASS
+exec pin_fchar_pos_neg (floor_pair_drops_the_quotient_for_a_negative_dividend): PASS
+exec pin_fchar_pos_nonneg (floor_pair_is_euclidean_for_a_non_negative_dividend): PASS
+exec pin_fdiv_mono_b (floor_division_is_monotone_in_the_divisor): PASS
+exec pin_fdiv_mono_x (floor_division_is_monotone_in_the_dividend): PASS
+exec pin_fdiv_nonpos_form (a_non_positive_quotient_follows_the_closed_form): PASS
+exec pin_float_division_is_refused (float_division_has_no_integer_range): PASS
+exec pin_fmod_neg_bounds (a_negative_divisor_bounds_the_residue_below_zero): PASS
+exec pin_hull_left (the_join_covers_the_left_arm): PASS
+exec pin_hull_right (the_join_covers_the_right_arm): PASS
+exec pin_mod_neg_sound (the_mod_sign_rule_for_a_negative_divisor_is_bounded): PASS
+exec pin_mod_pos_sound (floor_mod_positive_range_is_sign_bounded): PASS
+exec pin_mul_sound (the_four_corners_bound_every_product): PASS
+exec pin_neg_sound (interval_negation_flips_the_bounds): PASS
+exec pin_negative_floordiv_divisors_are_refused_though_sound (a_wholly_negative_floordiv_divisor_is_refused_though_sound): PASS
+exec pin_range_sound (the_reported_interval_bounds_the_evaluated_sum): PASS
+exec pin_sub_sound (interval_subtraction_bounds_every_point_difference): PASS
+exec pin_the_corner_table_for_floordiv_needs_a_positive_divisor (the_floordiv_corner_table_needs_a_positive_divisor): PASS
+exec pin_the_corner_table_for_mod_is_unsound_for_negative_divisors (the_mod_corner_table_is_unsound_for_negative_divisors): PASS
+exec pin_the_mod_interval_is_an_over_approximation (the_mod_interval_is_an_over_approximation): PASS
+exec pin_the_table_accepts_the_shapes_it_should (the_table_accepts_the_shapes_it_should): PASS

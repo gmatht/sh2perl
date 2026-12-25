@@ -395,5 +395,89 @@ proof fn the_lt_corner_is_refused(fuel: nat)
     assert(!test(Cmp::Lt, i64_min(), i64_min()));
 }
 
+
+// ── the four correct-behaviour theorems, anchored against the pre-fix model ──
+//
+// Each theorem states what the FIXED transform MUST do on one bug shape and
+// is refuted by the PRE-FIX version of the same decision function. The
+// `prefix_*` specs below are the pre-fix code (`3d12ac12^`): they accept the
+// descending shape, ignore `continue`, wrap the corner, and normalise the
+// empty range. A theorem that passes on `fires`/`end_of` but fails on its
+// `prefix_*` twin is therefore anchored: it provably failed before the fix.
+
+// the pre-fix `end` table: descending accepted, unchecked subtraction
+pub open spec fn prefix_end_of(cmp: Cmp, step: int, bound: int) -> Option<int> {
+    match cmp {
+        Cmp::Lt => if step == 1 { Some(bound - 1) } else { None },
+        Cmp::Le => if step == 1 { Some(bound) } else { None },
+        Cmp::Gt => if step == -1 { Some(bound + 1) } else { None },
+        Cmp::Ge => if step == -1 { Some(bound) } else { None },
+    }
+}
+
+// the pre-fix decision: descends and NORMALISES to lo<=hi, ignores continue
+pub open spec fn prefix_decide(cmp: Cmp, step: int, start: int, bound: int) -> Option<(int, int)> {
+    match prefix_end_of(cmp, step, bound) {
+        None => None,
+        Some(e) => {
+            let (lo, hi) = if step > 0 { (start, e) } else { (e, start) };
+            if lo > hi { None } else { Some((lo, hi)) }
+        }
+    }
+}
+
+// BUG 1: a descending `Gt` loop with step -1 must NOT be recovered as an
+// ascending Range. The fixed `end_of` refuses it (`None`); the pre-fix table
+// returns the normalised ascending pair, which is a different loop.
+proof fn the_descending_gt_is_refused_correctly(start: int, bound: int)
+    requires bound + 1 <= start, // the pre-fix normalised range is non-empty
+    ensures end_of(Cmp::Gt, -1, bound) == None,
+            fires(Cmp::Gt, -1, Some(start), bound, true, false, false, false)
+                == None::<(int, int)>,
+            prefix_decide(Cmp::Gt, -1, start, bound).is_some(),
+            prefix_decide(Cmp::Gt, -1, start, bound) != Some((start, bound - 1)),
+{
+}
+
+// BUG 2: a body with a `continue` must NOT be recovered. The fixed `fires`
+// refuses when `continue_in_body`; the pre-fix decision ignores it and
+// returns a pair.
+proof fn the_continue_body_is_refused_correctly()
+    ensures fires(Cmp::Lt, 1, Some(0), 10, true, false, false, true)
+                == None::<(int, int)>,
+            prefix_decide(Cmp::Lt, 1, 0, 10) == Some((0, 9)),
+            fires(Cmp::Lt, 1, Some(0), 10, true, false, false, false)
+                == Some((0, 9)),
+{
+}
+
+// BUG 3: the i64::MIN `Lt` bound must be refused, not wrapped. The fixed
+// `end_of` returns `None`; the pre-fix `prefix_end_of` would compute
+// `i64_min() - 1` and (in i64) wrap to i64::MAX.
+proof fn the_lt_min_bound_is_refused_correctly()
+    ensures end_of(Cmp::Lt, 1, i64_min()) == None,
+            fires(Cmp::Lt, 1, Some(0), i64_min(), true, false, false, false)
+                == None::<(int, int)>,
+            // the pre-fix table would compute bound - 1 with NO check, a
+            // bound one below the i64 range the fixed refuses
+            prefix_end_of(Cmp::Lt, 1, i64_min()) == Some(i64_min() - 1),
+            prefix_end_of(Cmp::Lt, 1, i64_min()) != end_of(Cmp::Lt, 1, i64_min()),
+{
+}
+
+// BUG 4: a descending loop whose counter starts AT the bound (the empty
+// descending range, e.g. `i = 10; while (i >= 10) { ...; i -= 1 }`) must NOT
+// be normalised into an ascending Range. The pre-fix `lo/hi` swap produced
+// `Range { start: 10, end: 10 }` and accepted it; the fixed `end_of` refuses
+// every `Gt`/`Ge`, so `fires` returns `None`.
+proof fn the_empty_range_is_refused_correctly()
+    ensures end_of(Cmp::Ge, -1, 10) == None,
+            fires(Cmp::Ge, -1, Some(10), 10, true, false, false, false)
+                == None::<(int, int)>,
+            prefix_end_of(Cmp::Ge, -1, 10) == Some(10),
+            prefix_decide(Cmp::Ge, -1, 10, 10) == Some((10, 10)),
+{
+}
+
 fn main() {}
 }

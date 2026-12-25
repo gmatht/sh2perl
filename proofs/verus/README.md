@@ -12258,3 +12258,73 @@ C-side probe instrument for the 15 rows whose subject is emitted C text
 (`c_vbuf`, `c_str_helpers`, `c_write_arm`); and the three
 `pin_hex_divergence_*` rows, which pin the retired `\x` spelling and have no
 live code to test.
+
+### for_recovery — four counterexamples fixed, four correct-behaviour theorems added
+
+The counter-while → `Range` recovery pass had four counterexamples where it
+recorded a divergent loop instead of refusing: descending `Gt`/`Ge` loops were
+accepted and normalised to an ascending `Range`; a body `continue` was
+invisible to the expression-only body scan (so the `while` could stall while
+the `For` advanced); `i64::MIN`/`i64::MAX` bounds wrapped through unchecked
+`±1`; and descending-empty ranges were normalised into bogus ascending
+ranges. Commit `3d12ac12` fixed all four in `src/transforms/for_recovery.rs`
+(descending refused, a `stmt_has_continue` statement scan added, `checked_sub`
+on the `Lt` bound, and the ascending `start > end` check).
+
+`proofs/verus/for_recovery.rs` now carries four **correct-behaviour**
+theorems alongside the existing refusals — `the_descending_gt_is_refused_correctly`,
+`the_continue_body_is_refused_correctly`, `the_lt_min_bound_is_refused_correctly`
+and `the_empty_range_is_refused_correctly`. Each is refuted by the pre-fix
+decision function (`prefix_end_of`/`prefix_decide`, the `3d12ac12^` table:
+descending accepted, `continue` ignored, unchecked `bound-1`, `lo/hi` swap)
+and passes on the fixed `end_of`/`fires`. Verified: 26 verified / 0 errors
+(gate entry `for_recovery.rs:26:60`).
+
+## parse_find_args_spec.rs — the `find` argument parser and its refusals (8)
+
+```
+    verus --triggers-mode silent --rlimit 40 parse_find_args_spec.rs
+    -> verification results:: 8 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::parse_find_args`, the parser behind
+`find ARGS | wc -l` and `$(find ARGS | wc -l)`. It reads a literal string list
+into the four `WalkDir` fields: one path, `-type f|d`, `-maxdepth N` (parsed
+as `i64`), and one `-name GLOB`.
+
+Accepted shapes:
+
+- a lone path (`find .`);
+- `-maxdepth N` whose operand is a valid `i64` (`-1`, `+5` and `0` parse; a
+  later `-maxdepth` overwrites the earlier one);
+- `-type f` or `-type d` (a later `-type` overwrites the earlier one);
+- one `-name GLOB`, carried verbatim;
+- flags before the path (the first non-flag argument is the path).
+
+Each refusal keeps the original command (the source returns `None`):
+
+- no path at all;
+- a missing operand for `-maxdepth`, `-type` or `-name`;
+- a non-numeric or malformed `-maxdepth` (`x`, `2x`, empty);
+- a `-type` other than `f`/`d` (including `fd` and empty);
+- a second `-name` (GNU `find`'s implicit `-o` is not lowered);
+- any unknown flag, a lone `-`, or a dash-leading first argument;
+- a second path (multi-path falls back);
+- any non-literal argument, wherever it appears.
+
+The general law `accepted_path_is_an_arg` is proved by induction over the
+scan: any accepted result's path is one of the arguments. `parse::<i64>` is
+unfolded over `Seq<char>` (`parse_i64`, the same spelling as
+`text_ops_decisions_spec.rs`), so the model makes no unstated parser
+assumption. `find_scan` states the source's `while i < strs.len()` loop with
+`Option<Seq<char>>` per argument (`None` for a non-literal IR expression).
+
+**Drift.** `gen_parse_find_args_spec.py` re-extracts `parse_find_args` from
+the live source and checks the literal extraction, the four branches and
+their order, and the required spec functions; the gate runs it in the GUARDS
+loop.
+
+**Not modelled.** The IR extraction beyond literal-or-None, `to_string()`
+allocation, and the `WalkDir` runtime's glob/fnmatch matching.
+

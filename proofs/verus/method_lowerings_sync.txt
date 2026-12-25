@@ -1,0 +1,53 @@
+# verus-sync-coverage manifest: method_lowerings
+# source sha: method_lowerings=4a07e15ddcf6  proof sha: 7fc32c4c4da0
+
+[pins]
+pin pin_abs_getvar_rewrites -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_abs_ignores_reverse_method -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_abs_negative_value -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_abs_nonnegative_value -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_abs_rejects_args -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_abs_rejects_non_pure_receiver -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_other_expr_untouched -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_other_stmt_untouched -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_reverse_arrayitems_rewrites -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_reverse_getvar_rewrites -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_reverse_rejects_args -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_reverse_rejects_non_receiver -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+
+[guards]
+guard getVar pure receiver: PRESENT
+guard arrayItems pure receiver: PRESENT
+guard abs zero-arg gate: PRESENT
+guard abs test string: PRESENT
+guard reverse zero-arg gate: PRESENT
+guard reverse receiver selector: PRESENT
+guard reverse setVar replacement: PRESENT
+guard reverse arrayItems replacement: PRESENT
+guard laws (10) present: PRESENT
+
+[counts]
+proof-fns: 22
+pins: 12
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_abs_getvar_rewrites: UNMIRRORED (not executed)
+exec pin_abs_ignores_reverse_method: UNMIRRORED (not executed)
+exec pin_abs_negative_value: UNMIRRORED (not executed)
+exec pin_abs_nonnegative_value: UNMIRRORED (not executed)
+exec pin_abs_rejects_args: UNMIRRORED (not executed)
+exec pin_abs_rejects_non_pure_receiver: UNMIRRORED (not executed)
+exec pin_other_expr_untouched: UNMIRRORED (not executed)
+exec pin_other_stmt_untouched: UNMIRRORED (not executed)
+exec pin_reverse_arrayitems_rewrites: UNMIRRORED (not executed)
+exec pin_reverse_getvar_rewrites: UNMIRRORED (not executed)
+exec pin_reverse_rejects_args: UNMIRRORED (not executed)
+exec pin_reverse_rejects_non_receiver: UNMIRRORED (not executed)

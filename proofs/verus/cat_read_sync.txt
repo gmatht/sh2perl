@@ -1,0 +1,34 @@
+# verus-sync-coverage manifest: cat_read
+# source sha: cat_read=e2dcc22cc671  proof sha: 71d67f222da9
+
+[pins]
+pin pin_flag_after_file_refused -> test a_flag_after_a_file_is_refused: MAPPED
+pin pin_numbered_path -> test a_numbered_path_gets_the_printf_body: MAPPED
+pin pin_numbered_two_files -> test numbered_files_chain_in_order: MAPPED
+pin pin_second_n_refused -> test a_second_number_flag_is_refused: MAPPED
+pin pin_static_path -> test a_static_path_becomes_a_streaming_loop: MAPPED
+
+[guards]
+guard cat replacement: PRESENT
+guard foreach node: PRESENT
+guard printf body: PRESENT
+guard law cat_read_sound: PRESENT
+
+[counts]
+proof-fns: 12
+pins: 5
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_flag_after_file_refused (a_flag_after_a_file_is_refused): PASS
+exec pin_numbered_path (a_numbered_path_gets_the_printf_body): PASS
+exec pin_numbered_two_files (numbered_files_chain_in_order): PASS
+exec pin_second_n_refused (a_second_number_flag_is_refused): PASS
+exec pin_static_path (a_static_path_becomes_a_streaming_loop): PASS

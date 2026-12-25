@@ -1,0 +1,28 @@
+# verus-sync-coverage manifest: merge_init_assignments
+# source sha: merge_init_assignments=6490d1721aff  proof sha: b44c63c68f95
+
+[pins]
+pin pin_merged_to_the_first_value -> test the_declaration_default_merges_into_the_first_assignment: MAPPED
+pin pin_other_name_is_refused -> test an_assignment_to_another_name_is_refused: MAPPED
+
+[guards]
+guard is_literal: PRESENT
+guard pure: PRESENT
+guard reads_var: PRESENT
+guard law lower_sound: PRESENT
+
+[counts]
+proof-fns: 10
+pins: 2
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_merged_to_the_first_value (the_declaration_default_merges_into_the_first_assignment): PASS
+exec pin_other_name_is_refused (an_assignment_to_another_name_is_refused): PASS

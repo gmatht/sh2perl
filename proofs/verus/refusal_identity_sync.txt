@@ -1,0 +1,27 @@
+# verus-sync-coverage manifest: refusal_identity
+# source sha: arith_forms=ae1eaa89a5d8  proof sha: 3c52559ba0b7
+
+[pins]
+pin pin_a_non_arith_word_is_unchanged -> test let_with_non_arith_arg_is_left_alone: MAPPED
+
+[guards]
+guard driver apply(stmts): PRESENT
+guard driver changed |= tf(stmts) (a refusal adds false): PRESENT
+guard test let_with_non_arith_arg_is_left_alone: PRESENT
+guard law refusal_is_identity: PRESENT
+guard law guarded_refusal_keeps_the_program: PRESENT
+
+[counts]
+proof-fns: 12
+pins: 1
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_a_non_arith_word_is_unchanged (let_with_non_arith_arg_is_left_alone): PASS
