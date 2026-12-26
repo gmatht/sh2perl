@@ -957,43 +957,123 @@ the model list.
 accepts octal/`\x` and more classes (`[:alpha:]`, `[:space:]`, …). This
 spec covers the compiled lowering's decision, which is what builds the node.
 
-## try_lower_sed_spec.rs — `sed` accepts only `g` and `i` (10)
+## try_lower_tr_spec.rs — the `tr` lowering decision and its refusals (47)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_tr_spec.rs
+    -> verification results:: 47 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_tr`, the helper that lowers a
+`tr ARGS` stage to `CharTranslate { text, from, to, delete, squeeze }`.
+
+Accepted shapes:
+
+- literal `IrExpr::Str` / single-literal `IrExpr::Interpolate` arguments; the
+  source's `filter_map` DROPS non-literal arguments (quirk pinned: `a None b`
+  still lowers with from `a` and to `b`), and an empty word is skipped by the
+  `from.is_empty()` / `to.is_empty()` tests (quirk pinned);
+- `-d` sets delete, `-s` sets squeeze; flags may appear after the sets and
+  repeat; the first non-flag word is `from`, the next is `to`, and later words
+  are ignored;
+- a lone `-` is a literal set (only exact `-d` / `-s` are flags);
+- whole-set classes `[:lower:]`, `[:upper:]`, `[:digit:]`; owned escapes
+  `\n \t \r \a \b \f \v \\`; ranges `a-c`, `x-z` inclusive ascending and
+  `c-a` descending; the trailing-dash quirk `a-c-e` -> `abc-e`;
+- an escaped newline mapped to a newline is the one accepted newline mapping.
+
+Each refusal keeps the original command (the source returns `None`):
+
+- no `from` word (no args, a flag only, or an empty word only);
+- both `-d` and `-s`;
+- `-s` with a dash in either raw set;
+- a newline map that is not the fixed point (`\n` -> `x`), or delete/squeeze
+  of a newline-containing set;
+- an unknown escape (`\q`), a trailing backslash, an escaped set that also
+  contains a dash (`\n-a`), or a non-ASCII range endpoint (`a-\u{e9}`);
+- a mixed class (`aa[:digit:]`) or an unknown class (`[:space:]`, `[:alpha:]`).
+
+The general laws `accepted_has_config` (`!(delete && squeeze)`) and
+`accepted_newline_is_fixed_point` (a newline in the expanded from-set
+implies the fixed-point rule) hold for every argument list and configuration.
+There are 34 concrete pins. Leaf decisions use `by (compute)` and the range
+pins unfold `inc_from` / `dec_from` explicitly, so every pin verifies quickly
+at rlimit 40.
+
+**Drift.** `gen_try_lower_tr_spec.py` re-extracts `try_lower_tr`,
+`expand_tr_set`, `tr_class_members` and `decode_tr_escapes` from the live
+source and checks the literal filter, the flag/set scan branches, the
+refusals, the expansion/escape/class anchors and their order, plus every
+required spec, general law and pin name. The gate runs it in the GUARDS loop.
+
+**Not modelled.** The distinction between `IrExpr::Str` and a single-literal
+`Interpolate`, the `filter_map` drop of non-literal arguments (modelled by
+`filtered`), the `CharTranslate` node construction, and the manifest gate
+(this helper has no `offered(...)` filter). `tr_class_members` and
+`decode_tr_escapes` are also proved in `text_ops_decisions_spec.rs`, and
+`expand_tr_set` in `expand_tr_set_spec.rs`.
+
+## try_lower_sed_spec.rs — the `sed` substitution decision and its `g`/`i` flags (13)
 
 ```
     verus --triggers-mode silent --rlimit 40 try_lower_sed_spec.rs
-    -> verification results:: 10 verified, 0 errors
+    -> verification results:: 13 verified, 0 errors
 ```
 
-**What is proved.** The flag decision of the real
-`sh2perl/src/transforms/text_ops.rs::try_lower_sed`. The lowering builds the
-`Substitute` node only for `s/pattern/replacement/flags`; it accepts a flag
-tail exactly when it is non-empty and every character is `g` or `i`. The
-proof re-pastes that decision as the pure predicate `accepted` and shows
-each refusal keeps the original command (the caller rewrites only on
-`Some`, so a `None` leaves the text untouched):
+**What is proved.** The full decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_sed`, the helper that lowers
+`sed 's/pattern/replacement/flags'` to the `Substitute` node. The source:
 
-- `p` — print, a value-changing flag: it makes the command print the
-  match, so its output differs from the input line set. Refused.
-- `w` — write to a FILE; the node has no file output. Refused.
-- `N` — read the next line, changing the input stream. Refused.
-- a leading digit (`s/x/y/2`) — selects the Nth match, a different
-  function. Refused.
-- any digit in the tail (`g2`, `gi3`) — refused: the tail is the whole
-  flag set, so one digit disqualifies the whole command.
+- collects literal arguments with a `filter_map` (`IrExpr::Str` and a
+  single-literal `IrExpr::Interpolate` are kept; every other argument is
+  DROPPED, not refused — pinned quirk);
+- scans the collected words in order and takes the FIRST word that starts
+  with `s/` and whose remainder, split on `/`, has at least two parts; a
+  word with fewer parts is skipped and the scan continues, while a
+  qualifying word decides the command (accept or refuse);
+- takes the flags from `parts[2]` when present, else the empty string
+  (`parts.get(2).copied().unwrap_or("")`); extra parts after the third are
+  IGNORED (pinned quirk).
 
-The accepted side is pinned by `accepted_only_g_i` and
-`accepted_reads_both_flags` (`g` sets global, `i` sets ignore_case).
-`refused_by_one_char` is the general law: any tail with a character that
-is not `g` or `i` is refused, witnessed by that index.
+Accepted shapes:
 
-**Drift.** `gen_try_lower_sed_spec.py` re-extracts the two refusal lines
-from the live source and fails if the proof's predicate no longer matches.
-The gate runs every registered guard before the model list, so a drifted
-spec fails even if the count still matches.
+- `s/pattern/replacement/g` and `/i`; both flags in either order;
+- an empty flag tail: `s/a/b` and `s/a/b/` have neither `g` nor `i` and are
+  accepted;
+- empty pattern and empty replacement (`s//x/g`, `s/a//g`);
+- an earlier non-`s/` word or a short `s/only` word is skipped; extra slash
+  parts after the flags are ignored; a non-literal word before the
+  substitute is dropped and does not refuse (all pinned).
 
-**Not modelled.** The `s///` address forms (`2,4s///`), `d`, `y///`,
-multiple `-e` scripts, and the regex dialect — the node's own spec states
-those are refused or abstract, and this spec claims only the flag set.
+Each refusal keeps the original command (the source returns `None`):
+
+- no arguments, no `s/` word, or a word that does not start with `s/`;
+- fewer than two parts after `s/`;
+- a forbidden flag character: `p` (print), `w` (write a file), `N` (next
+  line), any digit (select the Nth match), mixed digits with `g`/`i`, and
+  `G`;
+- a forbidden flag on the first qualifying `s/` word refuses immediately,
+  even when a later word is valid.
+
+The general laws `accepted_shape`, `accepted_has_substitute`,
+`bad_flag_refuses` and `refused_by_one_char` cover the whole argument list
+and the scan. `split('/')` is unfolded over `Seq<char>` with `first_char`
+and `split_slash`, so the pins are computed without an unstated library
+assumption.
+
+**Drift.** `gen_try_lower_sed_spec.py` re-extracts `try_lower_sed` from the
+live source and checks the literal filter, the scan loop, the `s/` prefix,
+`split('/')`, the two-part guard, pattern/replacement/flags tail, both
+flag refusals, the `Substitute` node fields and the final `None`, plus the
+required spec, law and pin names; the gate runs it in the GUARDS loop.
+
+**Not modelled.** The distinction between `IrExpr::Str` and a single-literal
+`Interpolate`, the IR extraction beyond literal-or-None, the `filter_map`
+drop of non-literal arguments (modelled by `filtered`), the `Substitute`
+node construction, and `sed`'s per-line execution. The `s///` address forms
+(`2,4s///`), `d`, `y///`, multiple `-e` scripts, and the regex dialect are
+out of scope: the node supports only the substitution form.
 
 ## text_ops_planner.rs — `wc -l` counts the newline echo appends (11)
 
@@ -12652,66 +12732,71 @@ the GUARDS loop.
 `trailing_newline` text rewrite for `wc -l`, and the `offered(...)`
 manifest verdicts (inputs).
 
-## try_lower_grep_spec.rs — the `grep -q` literal substring decision (7)
+## try_lower_grep_spec.rs — the `grep -q` literal substring decision (8)
 
 ```
     verus --triggers-mode silent --rlimit 40 try_lower_grep_spec.rs
-    -> verification results:: 7 verified, 0 errors
+    -> verification results:: 8 verified, 0 errors
 ```
 
 **What is proved.** The decision of the real
 `sh2perl/src/transforms/text_ops.rs::try_lower_grep`, the helper that
 lowers a quiet literal `grep` stage to `StringContains { text, pattern }`.
+Every argument must be a literal string: `IrExpr::Str` or an
+`IrExpr::Interpolate` with exactly one `InterpPart::Lit`. Any other argument
+refuses at once.
 
 Accepted shapes:
 
-- exactly two collected literal arguments, the first `-q` and the second a
-  literal pattern (including an empty pattern and a dash-leading pattern);
-- the `StringContains` manifest gate offered;
-- quirk: the source's `filter_map` DROPS non-literal arguments, so a
-  non-literal argument between `-q` and a literal pattern still leaves the
-  two collected literal strings and is accepted (`grep -q $x pat`).
+- every argument literal, exactly two of them, the first exactly `-q` and
+  the second a literal pattern (including an empty pattern and a
+  dash-leading pattern);
+- the `StringContains` manifest gate offered.
 
 Each refusal keeps the original command (the source returns `None`):
 
+- any non-literal argument, even between `-q` and a literal pattern (the
+  old `filter_map` drop of non-literal arguments is fixed);
 - no arguments, a lone `-q`, or a lone pattern;
 - a third literal argument (a file operand or another flag);
 - a first literal that is not exactly `-q` (`-i`, `-qi`);
-- a non-literal pattern or first argument (one or zero literal strings left);
 - an unoffered `StringContains`.
 
-The general laws `accepted_means_ok`, `accepted_shape` and
-`accepted_is_q_pair` state the decision: anything accepted is `Some(true)`,
-has the offered gate, and has exactly two collected literal strings after
-the `filter_map` with the first `-q`. The argument filter is a recursive
-
-spec function (`filtered`), so the pins can be computed.
+The general laws `accepted_means_ok`, `accepted_shape`,
+`accepted_is_q_pair` and `non_literal_refuses` state the decision: anything
+accepted is `Some(true)`, has the offered gate, has every argument literal
+(exactly two, with the first `-q`), and any non-literal argument refuses.
+The argument check `all_literal` is a recursive spec function over `Seq`,
+so the pins can be computed.
 
 **Drift.** `gen_try_lower_grep_spec.py` re-extracts `try_lower_grep` from
-the live source and checks the literal and single-literal-interpolate
-arms, the collect, the two-argument `-q` guard, the `StringContains` node,
-the `offered` filter and the final `None` and their order, plus the
-required spec functions; the gate runs it in the GUARDS loop.
+the live source and checks the literal buffer, the literal and
+single-literal-interpolate arms, the non-literal refusal, the
+argument-count and `-q` guard, the `StringContains` node, the `offered`
+filter and the final `None` and their order, plus the required spec
+fragments; the gate runs it in the GUARDS loop.
 
 **Not modelled.** The distinction between `IrExpr::Str` and a
 single-literal `Interpolate` (both are `Some(s)` inputs), the IR
-filter_map beyond literal-or-None, the `StringContains` node
+extraction beyond literal-or-None, the `StringContains` node
 construction, the `text` operand (carried unchanged), and the
 `offered("StringContains")` manifest verdict (an input).
 
-## try_lower_cut_spec.rs — the `cut` argument and refusal decision (9)
+## try_lower_cut_spec.rs — the `cut` argument and refusal decision (13)
 
 ```
     verus --triggers-mode silent --rlimit 40 try_lower_cut_spec.rs
-    -> verification results:: 9 verified, 0 errors
+    -> verification results:: 13 verified, 0 errors
 ```
 
 **What is proved.** The argument decision of the real
 `sh2perl/src/transforms/text_ops.rs::try_lower_cut`, the helper that
-lowers a `cut` stage to `FieldExtract`.
+lowers a `cut` stage to `FieldExtract`. Every argument must be a literal
+string (`IrExpr::Str`); any other argument refuses at once.
 
 Accepted shapes:
 
+- every argument literal;
 - `-d` / `-dX` and `-f` / `-fX`, attached or with a separate next word
   (a bare `-d`/`-f` takes the next word as its operand);
 - `-s` sets `suppress_no_delim`; the order of `-f` and `-s` does not matter;
@@ -12723,6 +12808,7 @@ Accepted shapes:
 
 Each refusal keeps the original command (the source returns `None`):
 
+- any non-literal argument (the old `filter_map` drop is fixed);
 - no field spec at all (no args, `-d` only, a bare `-f`);
 - a bare `-d` that consumes the next `-f1` as the delimiter, leaving no
   field spec;
@@ -12730,25 +12816,160 @@ Each refusal keeps the original command (the source returns `None`):
   consumed as a `-d` operand);
 - a field spec that `parse_field_spec` refuses or that selects no fields.
 
-The general laws `accepted_means_ok`, `accepted_shape` and
-`unsupported_refuses` state the decision: anything accepted has a
-non-empty field spec, no unsupported flag, and the field-spec verdict
-true, and has the scanned delimiter/suppress and the last `-o` output
-delimiter. The scan (`cut_scan`), the unsupported-flag check
-(`has_unsupported`) and the `-o` loop (`last_output_delim`) are recursive
-spec functions over `Seq<char>`.
+The general laws `accepted_means_ok`, `accepted_args_are_literal`,
+`accepted_shape`, `non_literal_refuses` and `unsupported_refuses` state the
+decision: anything accepted has literal arguments, a non-empty field spec,
+no unsupported flag, and the field-spec verdict true, and has the scanned
+delimiter/suppress and the last `-o` output delimiter. The literal filter
+(`all_literal`/`lits_of`), the scan (`cut_scan`), the unsupported-flag
+check (`has_unsupported`) and the `-o` loop (`last_output_delim`) are
+recursive spec functions over `Seq`.
 
 **Drift.** `gen_try_lower_cut_spec.py` re-extracts `try_lower_cut` from
-the live source and checks the literal extraction, the initial values,
-the scan loop and its `-d`/`-f`/`-s` branches, the empty-spec refusal,
-the `-c`/`-b`/`--` refusal, the `parse_field_spec` call and empty
-selection refusal, the `FieldExtract` node fields, the final `-o` loop and
-the accepted result and their order, plus the required spec functions;
-the gate runs it in the GUARDS loop.
+the live source and checks the literal buffer, the literal extraction and
+non-literal refusal, the initial values, the scan loop and its
+`-d`/`-f`/`-s` branches, the empty-spec refusal, the `-c`/`-b`/`--`
+refusal, the `parse_field_spec` call and empty-selection refusal, the
+`FieldExtract` node fields, the final `-o` loop and the accepted result
+and their order, plus the required spec fragments; the gate runs it in the
+GUARDS loop.
 
-**Not modelled.** The `filter_map` drop of non-literal arguments (the
-input is the collected literal word list), `parse_field_spec` itself and
-its `literal_text` field-count input (its verdict is the
-`fields_accepted` boolean input; `parse_field_spec` is proved in
-`text_ops_field_spec.rs`), the `FieldExtract` node construction, and the
-per-line `cut` execution.
+**Not modelled.** The IR extraction beyond literal-or-None,
+`parse_field_spec` itself and its `literal_text` field-count input (its
+verdict is the `fields_accepted` boolean input; `parse_field_spec` is
+proved in `text_ops_field_spec.rs`), the `FieldExtract` node construction,
+and the per-line `cut` execution.
+
+## try_lower_param_len_spec.rs — the `param("length", var)` / `param("len", var)` decision (6)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_param_len_spec.rs
+    -> verification results:: 6 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_param_len`, the helper that
+lowers `param("length", var)` / `param("len", var)` to
+`StrLen { text: read(var) }`.
+
+Accepted shapes:
+
+- at least two arguments (`args.len() >= 2`); arguments past the second
+  are IGNORED (quirk, pinned);
+- `args[0]` is `IrExpr::Str` holding exactly `length` or `len`, case-sensitive;
+- `args[1]` is a literal string (the variable name may be empty);
+- the `StrLen` manifest gate offered.
+
+Each refusal keeps the original command (the source returns `None`): no
+arguments or fewer than two, an op word other than `length`/`len` or a
+non-literal first argument, a non-literal variable argument, or an
+unoffered `StrLen`.
+
+The general laws `accepted_means_ok`, `accepted_shape` and
+`accepted_is_length_call` state the decision. Accepted and refusal shapes
+are computed pins.
+
+**Drift.** `gen_try_lower_param_len_spec.py` re-extracts
+`try_lower_param_len` from the live source and checks the arity guard, the
+first `Str` arm, the op match, the variable read, the `StrLen` node, the
+`offered` filter and the final `None` in order, plus the required spec
+fragments; the gate runs it in the GUARDS loop.
+
+**Not modelled.** The IR extraction beyond literal-string-or-None (both
+`IrExpr::Str` and a non-string argument arrive as `Option<Seq<char>>`), the
+`param("", name)` read-call construction, the `StrLen` node construction,
+and the manifest verdict (the `offered` input).
+
+## try_lower_getvar_len_spec.rs — the `getVar("##name")` length decision (6)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_getvar_len_spec.rs
+    -> verification results:: 6 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_getvar_len`, the helper that
+lowers `getVar("##name")` to `StrLen { text: read(name) }`.
+
+Accepted shapes:
+
+- exactly one argument, an `IrExpr::Str` with a name that starts with `#`
+  and has more than one character (`name.len() > 1`); the rest after the
+  first `#` is the variable name;
+- the `StrLen` manifest gate offered;
+- quirk: only the first `#` is stripped, so `##x` reads `x` and `###x`
+  reads `##x` (both pinned).
+
+Each refusal keeps the original command (the source returns `None`): no
+arguments or more than one, a name without `#` or the bare name `#`, a
+non-literal argument, or an unoffered `StrLen`.
+
+The general laws `accepted_means_ok`, `accepted_shape` and
+`accepted_is_hash_name` state the decision. Accepted and refusal shapes are
+computed pins.
+
+**Drift.** `gen_try_lower_getvar_len_spec.py` re-extracts
+`try_lower_getvar_len` from the live source and checks the single-`Str`
+arm, the `#` and length check, the `&name[1..]` slice, the variable read,
+the `StrLen` node, the `offered` filter and the refusal arms in order, plus
+the required spec fragments; the gate runs it in the GUARDS loop.
+
+**Not modelled.** The IR extraction beyond literal-string-or-None, the
+`param("", name)` read-call construction, the `StrLen` node construction,
+and the manifest verdict (the `offered` input). The byte slice `&name[1..]`
+is safe because the first char is ASCII `#`; the model removes the first
+character.
+
+## try_lower_printf_repeat_spec.rs — the `printf 'x%.0s' a b c` repeat decision (7)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_printf_repeat_spec.rs
+    -> verification results:: 7 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_printf_repeat`, the helper
+that lowers the `printf 'x%.0s' a b c` repeat idiom to
+`RepeatStr { text: unit, count: total }`.
+
+Accepted shapes:
+
+- the first argument is a literal format (`IrExpr::Str`, or an
+  `IrExpr::Interpolate` whose parts are all literal in the single-part
+  case);
+- the format ENDS in `%.0s`, and the unit before that suffix contains no
+  other `%` conversion; the unit may be empty (quirk pinned: `printf
+  '%.0s' a` is accepted as `RepeatStr { text: "", count: 1 }`);
+- each remaining argument contributes to `total`: a literal string or
+  all-literal interpolate contributes 1; a single-group, single-item,
+  step-absent `brace` range `s..e` contributes `e - s + 1`, and 0 when
+  `e < s`;
+- `total` is at least 1;
+- the `RepeatStr` manifest gate offered.
+
+Each refusal keeps the original command (the source returns `None`): a
+non-literal format, a format without the exact `%.0s` suffix or with `%` in
+the unit, an argument the source does not classify (including any other
+`brace` shape), a total below 1 (no arguments or only zero contributions),
+or an unoffered `RepeatStr`.
+
+The spec models the format decision with `ends_with_repeat_suffix`,
+`prefix_has_percent` and `printf_fmt_ok`, and the argument aggregation with
+`describe_args` over per-argument contributions. Each contribution is an
+explicit input: `Some(1)` for a literal word or `Some(e - s + 1)` (or
+`Some(0)`) for a range, and `None` for an argument the source refuses. The
+general laws `accepted_means_ok` and `accepted_is_clean_sum` state the
+decision; accepted and refusal shapes are computed pins.
+
+**Drift.** `gen_try_lower_printf_repeat_spec.py` re-extracts
+`try_lower_printf_repeat` from the live source and checks the format arms,
+the `%.0s` suffix and `%` check, the argument loop, the literal/interpolate/
+brace arms, the JSON `groups`/`range` extraction, the step-absent check,
+the range addition, the positive check, the `RepeatStr` node and the
+`offered` filter in order, plus the required spec fragments; the gate runs
+it in the GUARDS loop.
+
+**Not modelled.** The IR extraction beyond literal-or-None, the per-argument
+classification, the JSON `groups`/`range` extraction and `str::parse::<i64>`
+of the range endpoints, the `RepeatStr` node construction, and the manifest
+verdict (the `offered` input).

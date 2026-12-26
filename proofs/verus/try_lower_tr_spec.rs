@@ -31,7 +31,8 @@
 // NO `offered(...)` filter in this helper (unlike the other lowerings), so
 // the spec has no offered input. `tr_class_members` and
 // `decode_tr_escapes`/`expand_tr_set` are modelled here directly (they are
-// also proved separately in `text_ops_decisions_spec.rs`).
+// also proved separately in `text_ops_decisions_spec.rs` and
+// `expand_tr_set_spec.rs`).
 
 use vstd::prelude::*;
 
@@ -394,104 +395,95 @@ pub proof fn accepted_newline_is_fixed_point(
 
 // Bind a from-set and a to-set.
 pub proof fn accepted_bind_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![Some(seq!['a']), Some(seq!['b'])])
-        == Some((seq!['a'], seq!['b'], false, false)));
+        == Some((seq!['a'], seq!['b'], false, false))) by (compute);
+}
+
+// Multi-character literal sets are kept as written.
+pub proof fn accepted_literal_words_pin() {
+    assert(try_lower_tr_spec(seq![Some(seq!['a', 'b', 'c']), Some(seq!['x', 'y', 'z'])])
+        == Some((seq!['a', 'b', 'c'], seq!['x', 'y', 'z'], false, false))) by (compute);
 }
 
 // `-d` sets delete; the to-set stays empty.
 pub proof fn accepted_delete_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
-    assert(try_lower_tr_spec(
-        seq![Some(seq!['-', 'd']), Some(seq!['a'])])
-        == Some((seq!['a'], Seq::empty(), true, false)));
+    assert(try_lower_tr_spec(seq![Some(seq!['-', 'd']), Some(seq!['a'])])
+        == Some((seq!['a'], Seq::empty(), true, false))) by (compute);
 }
 
 // `-s` sets squeeze; flags may appear after the sets.
 pub proof fn accepted_squeeze_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['a', 'a']), Some(seq!['b', 'b']), Some(seq!['-', 's'])])
-        == Some((seq!['a', 'a'], seq!['b', 'b'], false, true)));
+        == Some((seq!['a', 'a'], seq!['b', 'b'], false, true))) by (compute);
+}
+
+// Squeeze with a space set (the `tr -s ' '` shape).
+pub proof fn accepted_squeeze_space_pin() {
+    assert(try_lower_tr_spec(seq![Some(seq!['-', 's']), Some(seq![' '])])
+        == Some((seq![' '], Seq::empty(), false, true))) by (compute);
 }
 
 // Repeated flags keep their bit.
 pub proof fn accepted_repeat_flag_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['-', 'd']), Some(seq!['-', 'd']), Some(seq!['a'])])
-        == Some((seq!['a'], Seq::empty(), true, false)));
+        == Some((seq!['a'], Seq::empty(), true, false))) by (compute);
 }
 
 // A third word is ignored once from and to are set.
 pub proof fn accepted_extra_word_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['a']), Some(seq!['b']), Some(seq!['c'])])
-        == Some((seq!['a'], seq!['b'], false, false)));
+        == Some((seq!['a'], seq!['b'], false, false))) by (compute);
 }
 
 // Quirk: an empty word is skipped by the `from.is_empty()` test rather
 // than stored as the from-set.
 pub proof fn accepted_empty_word_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![Some(seq![]), Some(seq!['a'])])
-        == Some((seq!['a'], Seq::empty(), false, false)));
+        == Some((seq!['a'], Seq::empty(), false, false))) by (compute);
 }
 
 // Quirk: non-literal arguments are dropped by `filter_map`.
 pub proof fn accepted_drop_nonliteral_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['a']), None, Some(seq!['b'])])
-        == Some((seq!['a'], seq!['b'], false, false)));
+        == Some((seq!['a'], seq!['b'], false, false))) by (compute);
+}
+
+// A lone dash is a literal from-set (only exact `-d` / `-s` are flags).
+pub proof fn accepted_literal_dash_pin() {
+    assert(try_lower_tr_spec(seq![
+        Some(seq!['-']), Some(seq!['x'])])
+        == Some((seq!['-'], seq!['x'], false, false))) by (compute);
+}
+
+// An owned `\\` escape decodes to one backslash.
+pub proof fn accepted_backslash_pin() {
+    assert(try_lower_tr_spec(seq![
+        Some(seq!['\\', '\\']), Some(seq!['x'])])
+        == Some((seq!['\\'], seq!['x'], false, false))) by (compute);
 }
 
 // Ranges expand inclusively, ascending.
 pub proof fn accepted_range_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
+    assert(filtered(seq![Some(seq!['a', '-', 'c']), Some(seq!['x', '-', 'z'])], 0)
+        == seq![seq!['a', '-', 'c'], seq!['x', '-', 'z']]) by (compute);
+    assert(tr_scan(seq![seq!['a', '-', 'c'], seq!['x', '-', 'z']], 0,
+            false, false, Seq::empty(), Seq::empty())
+        == (false, false, seq!['a', '-', 'c'], seq!['x', '-', 'z'])) by (compute);
+    assert(tr_decode(seq!['a', '-', 'c'], 0) == Some(seq!['a', '-', 'c'])) by (compute);
+    assert(tr_decode(seq!['x', '-', 'z'], 0) == Some(seq!['x', '-', 'z'])) by (compute);
+    assert(!contains_class_marker(seq!['a', '-', 'c'], 0)) by (compute);
+    assert(!contains_char(seq!['a', '-', 'c'], '\\', 0)) by (compute);
+    assert(!contains_class_marker(seq!['x', '-', 'z'], 0)) by (compute);
+    assert(!contains_char(seq!['x', '-', 'z'], '\\', 0)) by (compute);
     reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     reveal_with_fuel(inc_from, 8);
-    reveal_with_fuel(dec_from, 8);
+    assert(expand_tr_ranges(seq!['a', '-', 'c'], 0) == Some(seq!['a', 'b', 'c']));
+    assert(expand_tr_ranges(seq!['x', '-', 'z'], 0) == Some(seq!['x', 'y', 'z']));
+    assert(!contains_char(seq!['a', 'b', 'c'], '\n', 0)) by (compute);
     assert(try_lower_tr_spec(seq![
         Some(seq!['a', '-', 'c']), Some(seq!['x', '-', 'z'])])
         == Some((
@@ -503,14 +495,22 @@ pub proof fn accepted_range_pin() {
 
 // Ranges expand inclusively, descending.
 pub proof fn accepted_desc_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
+    assert(filtered(seq![Some(seq!['c', '-', 'a']), Some(seq!['x'])], 0)
+        == seq![seq!['c', '-', 'a'], seq!['x']]) by (compute);
+    assert(tr_scan(seq![seq!['c', '-', 'a'], seq!['x']], 0,
+            false, false, Seq::empty(), Seq::empty())
+        == (false, false, seq!['c', '-', 'a'], seq!['x'])) by (compute);
+    assert(tr_decode(seq!['c', '-', 'a'], 0) == Some(seq!['c', '-', 'a'])) by (compute);
+    assert(tr_decode(seq!['x'], 0) == Some(seq!['x'])) by (compute);
+    assert(!contains_class_marker(seq!['c', '-', 'a'], 0)) by (compute);
+    assert(!contains_char(seq!['c', '-', 'a'], '\\', 0)) by (compute);
+    assert(!contains_class_marker(seq!['x'], 0)) by (compute);
+    assert(!contains_char(seq!['x'], '\\', 0)) by (compute);
     reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
-    reveal_with_fuel(inc_from, 8);
     reveal_with_fuel(dec_from, 8);
+    assert(expand_tr_ranges(seq!['c', '-', 'a'], 0) == Some(seq!['c', 'b', 'a']));
+    assert(expand_tr_ranges(seq!['x'], 0) == Some(seq!['x']));
+    assert(!contains_char(seq!['c', 'b', 'a'], '\n', 0)) by (compute);
     assert(try_lower_tr_spec(seq![
         Some(seq!['c', '-', 'a']), Some(seq!['x'])])
         == Some((
@@ -520,196 +520,171 @@ pub proof fn accepted_desc_pin() {
             false)));
 }
 
+// Quirk: a dash with no character on its right stays literal while the
+// earlier range expands: `a-c-e` -> `abc-e`.
+pub proof fn accepted_trailing_dash_range_pin() {
+    assert(filtered(seq![Some(seq!['a', '-', 'c', '-', 'e']), Some(seq!['x'])], 0)
+        == seq![seq!['a', '-', 'c', '-', 'e'], seq!['x']]) by (compute);
+    assert(tr_scan(seq![seq!['a', '-', 'c', '-', 'e'], seq!['x']], 0,
+            false, false, Seq::empty(), Seq::empty())
+        == (false, false, seq!['a', '-', 'c', '-', 'e'], seq!['x'])) by (compute);
+    assert(tr_decode(seq!['a', '-', 'c', '-', 'e'], 0) == Some(seq!['a', '-', 'c', '-', 'e'])) by (compute);
+    assert(tr_decode(seq!['x'], 0) == Some(seq!['x'])) by (compute);
+    assert(!contains_class_marker(seq!['a', '-', 'c', '-', 'e'], 0)) by (compute);
+    assert(!contains_char(seq!['a', '-', 'c', '-', 'e'], '\\', 0)) by (compute);
+    assert(!contains_class_marker(seq!['x'], 0)) by (compute);
+    assert(!contains_char(seq!['x'], '\\', 0)) by (compute);
+    reveal_with_fuel(expand_tr_ranges, 8);
+    reveal_with_fuel(inc_from, 8);
+    assert(expand_tr_ranges(seq!['a', '-', 'c', '-', 'e'], 0) == Some(seq!['a', 'b', 'c', '-', 'e']));
+    assert(expand_tr_ranges(seq!['x'], 0) == Some(seq!['x']));
+    assert(!contains_char(seq!['a', 'b', 'c', '-', 'e'], '\n', 0)) by (compute);
+    assert(try_lower_tr_spec(seq![
+        Some(seq!['a', '-', 'c', '-', 'e']), Some(seq!['x'])])
+        == Some((
+            seq!['a', 'b', 'c', '-', 'e'],
+            seq!['x'],
+            false,
+            false)));
+}
+
 // Whole-set classes expand to their member sets.
 pub proof fn accepted_class_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
-    reveal_with_fuel(char_run_from, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['[', ':', 'd', 'i', 'g', 'i', 't', ':', ']']),
         Some(seq!['[', ':', 'd', 'i', 'g', 'i', 't', ':', ']'])])
-        == Some((char_run('0', 10), char_run('0', 10), false, false)));
+        == Some((char_run('0', 10), char_run('0', 10), false, false))) by (compute);
+}
+
+// The other two whole-set classes are carried too.
+pub proof fn accepted_lower_upper_class_pin() {
+    assert(try_lower_tr_spec(seq![
+        Some(seq!['[', ':', 'l', 'o', 'w', 'e', 'r', ':', ']']),
+        Some(seq!['[', ':', 'u', 'p', 'p', 'e', 'r', ':', ']'])])
+        == Some((char_run('a', 26), char_run('A', 26), false, false))) by (compute);
 }
 
 // Escaped newline to newline is the one accepted newline mapping.
 pub proof fn accepted_newline_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
-    reveal_with_fuel(position_of, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['\\', 'n']), Some(seq!['\\', 'n'])])
-        == Some((seq!['\n'], seq!['\n'], false, false)));
+        == Some((seq!['\n'], seq!['\n'], false, false))) by (compute);
 }
 
 // Escaped tab is decoded and does not trigger the newline rule.
 pub proof fn accepted_tab_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['\\', 't']), Some(seq!['x'])])
-        == Some((seq!['\t'], seq!['x'], false, false)));
+        == Some((seq!['\t'], seq!['x'], false, false))) by (compute);
 }
 
 // ── pins: refusals keep the original command ──────────────────────────
 
 // No from-set: no args, a flag only, or only an empty word.
 pub proof fn refused_no_args_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    assert(try_lower_tr_spec(seq![]) == None);
+    assert(try_lower_tr_spec(seq![]) == None) by (compute);
 }
 
 pub proof fn refused_flag_only_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    assert(try_lower_tr_spec(seq![Some(seq!['-', 'd'])]) == None);
+    assert(try_lower_tr_spec(seq![Some(seq!['-', 'd'])]) == None) by (compute);
 }
 
 pub proof fn refused_empty_only_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    assert(try_lower_tr_spec(seq![Some(seq![])]) == None);
+    assert(try_lower_tr_spec(seq![Some(seq![])]) == None) by (compute);
 }
 
 // Both delete and squeeze refuse.
 pub proof fn refused_delete_squeeze_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
     assert(try_lower_tr_spec(seq![
-        Some(seq!['-', 'd']), Some(seq!['-', 's']), Some(seq!['a'])]) == None);
+        Some(seq!['-', 'd']), Some(seq!['-', 's']), Some(seq!['a'])]) == None) by (compute);
 }
 
 // Squeeze with a dash in either raw set refuses (even a valid range).
 pub proof fn refused_squeeze_dash_from_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(contains_char, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['-', 's']), Some(seq!['a', '-', 'b']), Some(seq!['c'])])
-        == None);
+        == None) by (compute);
 }
 
 pub proof fn refused_squeeze_dash_to_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(contains_char, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['-', 's']), Some(seq!['a']), Some(seq!['b', '-', 'c'])])
-        == None);
+        == None) by (compute);
 }
 
 // Newline mapping only accepts the fixed point: mapping to another char
 // refuses.
 pub proof fn refused_newline_to_other_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
-    reveal_with_fuel(position_of, 8);
     assert(try_lower_tr_spec(seq![
-        Some(seq!['\\', 'n']), Some(seq!['x'])]) == None);
+        Some(seq!['\\', 'n']), Some(seq!['x'])]) == None) by (compute);
 }
 
 // Deleting or squeezing a newline-containing set refuses.
 pub proof fn refused_delete_newline_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
-    reveal_with_fuel(position_of, 8);
     assert(try_lower_tr_spec(seq![
-        Some(seq!['-', 'd']), Some(seq!['\\', 'n'])]) == None);
+        Some(seq!['-', 'd']), Some(seq!['\\', 'n'])]) == None) by (compute);
 }
 
 pub proof fn refused_squeeze_newline_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
-    reveal_with_fuel(position_of, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['-', 's']), Some(seq!['\\', 'n']), Some(seq!['\\', 'n'])])
-        == None);
+        == None) by (compute);
 }
 
-// Unknown escapes refuse.
+// Unknown escapes and a trailing backslash refuse.
 pub proof fn refused_unknown_escape_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
-        Some(seq!['\\', 'q']), Some(seq!['x'])]) == None);
+        Some(seq!['\\', 'q']), Some(seq!['x'])]) == None) by (compute);
+}
+
+pub proof fn refused_trailing_backslash_pin() {
+    assert(try_lower_tr_spec(seq![
+        Some(seq!['\\']), Some(seq!['x'])]) == None) by (compute);
 }
 
 // An escaped set that also contains a dash refuses.
 pub proof fn refused_escape_dash_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
-        Some(seq!['\\', 'n', '-', 'a']), Some(seq!['x'])]) == None);
+        Some(seq!['\\', 'n', '-', 'a']), Some(seq!['x'])]) == None) by (compute);
 }
 
 // Non-ASCII range endpoints refuse.
 pub proof fn refused_nonascii_range_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
+    assert(filtered(seq![Some(seq!['a', '-', '\u{e9}']), Some(seq!['x'])], 0)
+        == seq![seq!['a', '-', '\u{e9}'], seq!['x']]) by (compute);
+    assert(tr_scan(seq![seq!['a', '-', '\u{e9}'], seq!['x']], 0,
+            false, false, Seq::empty(), Seq::empty())
+        == (false, false, seq!['a', '-', '\u{e9}'], seq!['x'])) by (compute);
+    assert(tr_decode(seq!['a', '-', '\u{e9}'], 0) == Some(seq!['a', '-', '\u{e9}'])) by (compute);
+    assert(tr_decode(seq!['x'], 0) == Some(seq!['x'])) by (compute);
+    assert(!contains_class_marker(seq!['a', '-', '\u{e9}'], 0)) by (compute);
+    assert(!contains_char(seq!['a', '-', '\u{e9}'], '\\', 0)) by (compute);
+    assert(!contains_class_marker(seq!['x'], 0)) by (compute);
+    assert(!contains_char(seq!['x'], '\\', 0)) by (compute);
     reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
+    assert(expand_tr_ranges(seq!['a', '-', '\u{e9}'], 0) == None);
     assert(try_lower_tr_spec(seq![
         Some(seq!['a', '-', '\u{e9}']), Some(seq!['x'])]) == None);
 }
 
 // A mixed class is not a whole-set class and refuses.
 pub proof fn refused_mixed_class_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['a', 'a', '[', ':', 'd', 'i', 'g', 'i', 't', ':', ']']),
-        Some(seq!['x'])]) == None);
+        Some(seq!['x'])]) == None) by (compute);
 }
 
 // An unknown whole-set class refuses.
 pub proof fn refused_unknown_class_pin() {
-    reveal_with_fuel(filtered, 8);
-    reveal_with_fuel(tr_scan, 8);
-    reveal_with_fuel(expand_tr_ranges, 8);
-    reveal_with_fuel(tr_decode, 8);
-    reveal_with_fuel(contains_char, 8);
-    reveal_with_fuel(contains_class_marker, 8);
     assert(try_lower_tr_spec(seq![
         Some(seq!['[', ':', 's', 'p', 'a', 'c', 'e', ':', ']']),
-        Some(seq!['x'])]) == None);
+        Some(seq!['x'])]) == None) by (compute);
+}
+
+pub proof fn refused_unknown_alpha_class_pin() {
+    assert(try_lower_tr_spec(seq![
+        Some(seq!['[', ':', 'a', 'l', 'p', 'h', 'a', ':', ']']),
+        Some(seq!['x'])]) == None) by (compute);
 }
 
 fn main() {}
