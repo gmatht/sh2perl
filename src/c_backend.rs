@@ -307,6 +307,12 @@ pub struct Render {
     fn_private: HashMap<String, HashSet<String>>,
     /// distinct sh2.* callee names that need stubs
     sh2_calls: BTreeSet<String>,
+    /// Shared SHIR Fil-C verdicts (fixed-width ints, handle provenance,
+    /// numeric specials, call/stub result contexts).
+    filc_ints: crate::shir_passes::filc_ints::FixedWidth,
+    filc_handles: crate::shir_passes::filc_handles::Handles,
+    filc_specials: crate::shir_passes::filc_specials::Specials,
+    filc_stubs: crate::shir_passes::filc_stubs::StubUses,
     need_upper: bool,
     need_lower: bool,
     need_slice: bool,
@@ -10762,6 +10768,14 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
     // makes the eval'd assignments ordinary statements, so one census (and
     // one read-routing rule) serves both.
     expand_static_evals(&mut prog.stmts, 0);
+    // Shared Fil-C analyses run on the frontend's own `var_types` (which
+    // still carry the fixed-width C integer types and handle/type
+    // verdicts) BEFORE `analyze_var_types` rebuilds a widthless
+    // Int/Str table below.
+    let filc_ints_verdict = crate::shir_passes::filc_ints::analyze(&prog);
+    let filc_handles_verdict = crate::shir_passes::filc_handles::analyze(&prog);
+    let filc_specials_verdict = crate::shir_passes::filc_specials::analyze(&prog);
+    let filc_stubs_verdict = crate::shir_passes::filc_stubs::analyze(&prog);
     if std::env::var("SH2_DBG_VARS").is_ok() {
         pdebug!("DBG shir_to_c entry stmts={} t0={}", prog.stmts.len(),
             match prog.stmts.first() { Some(IrStmt::Assign{..}) => "Assign", Some(IrStmt::Expr(_)) => "Expr", _ => "?" });
@@ -11063,7 +11077,19 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
     // GMP bigint vars (Cast(Int64)-tainted assigns, fixpoint over
     // reads). Set before rendering: decls need it, and need_gmp must
     // be settled before emit_runtime runs.
+    r.filc_ints = filc_ints_verdict;
+    r.filc_handles = filc_handles_verdict;
+    r.filc_specials = filc_specials_verdict;
+    r.filc_stubs = filc_stubs_verdict;
     r.bigint_vars = crate::shir::analyze_bigint_vars(&prog);
+    // Frontend fixed-width C integers and pointer handles are native C
+    // values, never arbitrary-precision GMP slots (C-source Fil-C port).
+    for v in &r.filc_ints.vars {
+        r.bigint_vars.remove(v);
+    }
+    for v in &r.filc_handles.vars {
+        r.bigint_vars.remove(v);
+    }
     // SH2_PROFILE_WIDE (instrumented-build only): home the detected
     // growers in GMP so the wide probe measures the true magnitude.
     // Without it the probe reads a wrapped `long long` and the bucket
@@ -11139,9 +11165,11 @@ pub fn shir_to_c(prog: &IrProgram) -> String {
     }
     // compile-time-constant bigints become GLOBAL mpz_t constants
     // (shared across functions, init once in main).
-    collect_bigint_consts(&prog.stmts, &mut r.bigint_consts);
-    for sub in &prog.subs {
-        collect_bigint_consts(&sub.body, &mut r.bigint_consts);
+    if !r.filc_ints.native_c_widths {
+        collect_bigint_consts(&prog.stmts, &mut r.bigint_consts);
+        for sub in &prog.subs {
+            collect_bigint_consts(&sub.body, &mut r.bigint_consts);
+        }
     }
     if !r.bigint_consts.is_empty() {
         r.need_gmp = true;
@@ -12658,6 +12686,11 @@ impl Render {
     }
 
     fn is_num(&self, name: &str) -> bool {
+        // A memory-seam pointer handle must stay pointer/string-typed
+        // under Fil-C (coercing it to an integer loses the capability).
+        if self.filc_handles.vars.contains(name) {
+            return false;
+        }
         !self.force_str.contains(name)
             && self.var_types.get(name).copied() == Some(IrType::Int)
     }
@@ -17259,17 +17292,11 @@ static int _sh_memTest(const char *op, const char *a, const char *b) {
     /// strcmp.
     /// Shell numeric specials whose C rendering is an integer, not a
     /// `char *` (`$?` → `_sh_rc`, `$#` → argc, `$$` → pid, `$!`).
-    fn fil_c_numeric_special(e: &IrExpr) -> bool {
-        match e {
-            IrExpr::Var(n, _) | IrExpr::Ident(n) => {
-                matches!(n.as_str(), "?" | "#" | "!" | "$")
-            }
-            IrExpr::Call { func, args } if func == "getVar" => matches!(
-                Self::str_arg(args, 0).as_deref(),
-                Some("?" | "#" | "!" | "$")
-            ),
-            _ => false,
+    fn fil_c_numeric_special(&self, e: &IrExpr) -> bool {
+        if self.filc_specials.numeric_specials.is_empty() {
+            return false;
         }
+        crate::shir_passes::filc_specials::is_numeric_special(e)
     }
 
     fn str_cmp_valued(&self, e: &IrExpr) -> bool {
@@ -17424,10 +17451,10 @@ static int _sh_memTest(const char *op, const char *a, const char *b) {
                     // conversion that Fil-C traps on. Render the decimal
                     // string first so the operand is a real `char *`.
                     if fil_c_mode() {
-                        if Self::fil_c_numeric_special(lhs) {
+                        if self.fil_c_numeric_special(lhs) {
                             l = self.num_temp(&l);
                         }
-                        if Self::fil_c_numeric_special(rhs) {
+                        if self.fil_c_numeric_special(rhs) {
                             r = self.num_temp(&r);
                         }
                     }
@@ -21047,6 +21074,37 @@ fn param_copy_alias(
         "(_sh_argc - 1)".into()
     }
 
+    /// Native C integer expression for a numeric shell special (`$?`,
+    /// `$#`, `$$`, `$!`) via the shared Fil-C special verdict. Returns
+    /// `None` for an ordinary variable name.
+    fn fil_c_special_num_expr(&self, name: &str) -> Option<String> {
+        if !crate::shir_passes::filc_specials::is_numeric_special_name(name) {
+            return None;
+        }
+        let trimmed = name.trim();
+        let norm = trimmed
+            .strip_prefix("${")
+            .and_then(|s| s.strip_suffix('}'))
+            .or_else(|| trimmed.strip_prefix('$'))
+            .unwrap_or(trimmed);
+        match norm {
+            "?" => Some("_sh_rc".into()),
+            "$" => Some("getpid()".into()),
+            "#" => Some(self.argc_expr_l()),
+            "!" => Some("(_sh_bg_n ? (long long)_sh_bg_pids[_sh_bg_n - 1] : 0)".into()),
+            _ => None,
+        }
+    }
+
+    /// Decimal-text value of a numeric shell special (`$?`, `$#`, `$$`,
+    /// `$!`) via the shared Fil-C special verdict. Returns `None` for an
+    /// ordinary variable name. Always a `char *` temp so Fil-C never sees
+    /// a raw integer in a string/pointer position.
+    fn fil_c_special_num_value(&mut self, name: &str) -> Option<String> {
+        let expr = self.fil_c_special_num_expr(name)?;
+        Some(self.num_temp(&expr))
+    }
+
     /// store read with the env fallback: an ASSIGNED var reads the C
     /// store; anything else reads the real environment (unset → "").
     /// Render-time membership is safe here — pass 1 hoisted every
@@ -21814,7 +21872,11 @@ fn param_copy_alias(
         if let Some(sb) = &self.spec_bigint {
             return arith_is_bigint_spec(a, sb);
         }
-        crate::shir::arith_refs_bigint(a, &self.bigint_vars)
+        crate::shir_passes::filc_ints::arith_refs_bigint(
+            a,
+            &self.bigint_vars,
+            &self.filc_ints,
+        )
     }
 
     /// Does this arith expression read a `__int128`-homed var? Drives
@@ -22360,16 +22422,8 @@ fn param_copy_alias(
                             return self.num_temp(&format!("(long long)strlen({v})"));
                         }
                     }
-                    if name == "?" {
-                        return self.num_temp("_sh_rc");
-                    }
-                    if name == "$" {
-                        // `$$` — the shell PID
-                        return self.num_temp("getpid()");
-                    }
-                    if name == "#" {
-                        // string form: `echo $#` prints the count
-                        return self.num_temp(&self.argc_expr_l());
+                    if let Some(v) = self.fil_c_special_num_value(&name) {
+                        return v;
                     }
                     if name == "@" || name == "*" {
                         let t = self.vbuf_temp();
@@ -22583,7 +22637,9 @@ fn param_copy_alias(
             }
             IrExpr::Call { func, args } if func == "getVar" => {
                 if let Some(name) = Self::str_arg(args, 0) {
-                    if self.is_num(&name) {
+                    if let Some(expr) = self.fil_c_special_num_expr(&name) {
+                        expr
+                    } else if self.is_num(&name) {
                         self.c_ident(&name)
                     } else {
                         format!("atoll({})", self.store_ref(&name))
@@ -22685,8 +22741,8 @@ fn param_copy_alias(
             IrExpr::Call { func, args } if func == "ternary" => self.ternary_value_num(args),
             IrExpr::Call { func, args } if func == "getVar" => {
                 if let Some(name) = Self::str_arg(args, 0) {
-                    if name == "?" {
-                        return "_sh_rc".into();
+                    if let Some(expr) = self.fil_c_special_num_expr(&name) {
+                        return expr;
                     }
                     if self.is_num(&name) {
                         return self.num_read_c(&name);
@@ -31126,6 +31182,15 @@ fn param_copy_alias(
         let Some(mut name) = Self::str_arg(args, 1) else {
             return "0".into();
         };
+        // Bare numeric shell specials (`${?}`, `${#}`, `${$}`, `${!}`)
+        // used to fall through to the environment store and render empty.
+        // The shared Fil-C special analysis classifies the param shape and
+        // we materialize the decimal text before any generic var_expr arm.
+        if op.is_empty() {
+            if let Some(v) = self.fil_c_special_num_value(&name) {
+                return v;
+            }
+        }
         // `${arr[i]<op>}` element reads with a REAL operator feed here
         // with name = "arr[i]" text; param_array's element arm returns
         // the bare read and drops op. Divert those through the scalar
@@ -31495,8 +31560,8 @@ fn param_copy_alias(
             v
         } else if name.is_empty() {
             "\"\"".to_string()
-        } else if name == "#" {
-            self.argc_expr_l()
+        } else if let Some(v) = self.fil_c_special_num_value(&name) {
+            v
         } else if name == "@" || name == "*" {
             let t = self.vbuf_temp();
             let sep = if name == "*" { "IFS[0]" } else { "' '" };
@@ -32077,6 +32142,10 @@ fn param_copy_alias(
                 }
                 if name == "#" {
                     return self.argc_expr_l();
+                }
+                if name == "!" {
+                    // `$!` — last background pid (0 when none).
+                    return "(_sh_bg_n ? (long long)_sh_bg_pids[_sh_bg_n - 1] : 0)".into();
                 }
                 if name == "0" {
                     // $0 — the program name (argv[0]; bash carries the
@@ -35628,14 +35697,18 @@ fn param_copy_alias(
 
     fn expr_is_num(&mut self, e: &IrExpr) -> bool {
         match e {
-            IrExpr::Var(name, _) => self.is_num(name),
+            IrExpr::Var(name, _) => {
+                crate::shir_passes::filc_specials::is_numeric_special_name(name)
+                    || self.is_num(name)
+            }
             IrExpr::Int(_) | IrExpr::Arith(_, _) | IrExpr::BinOp { .. } => true,
             // `$y` reads arrive as getVar("y"); a typed-Int var is numeric
             IrExpr::Call { func, args } if func == "getVar" => {
                 matches!(
                     args.first(),
                     Some(IrExpr::Str(name, _))
-                        if name == "?" || name == "#" || name == "$" || self.is_num(name)
+                        if crate::shir_passes::filc_specials::is_numeric_special_name(name)
+                            || self.is_num(name)
                 )
             }
             IrExpr::Call { func, .. } if func == "arrayLen" => true,
@@ -40878,7 +40951,7 @@ fn param_copy_alias(
             if fil_c {
                 // Fil-C mode: a stub returns a real string pointer, so no
                 // call site ever casts an integer return to `char *`.
-                self.emit(&format!("static const char *sh2_{name}(void);"));
+                self.emit(&format!("static char *sh2_{name}(void);"));
             } else {
                 self.emit(&format!("static long long sh2_{name}(void);"));
             }
@@ -41008,10 +41081,20 @@ fn param_copy_alias(
             let fil_c = fil_c_mode();
             for name in names {
                 if fil_c {
-                    self.emit(&format!("static const char *sh2_{name}(void) {{"));
+                    let ctx = if self.filc_stubs.needs_numeric(&name) {
+                        "numeric"
+                    } else if self.filc_stubs.needs_text(&name) {
+                        "text"
+                    } else {
+                        "neutral"
+                    };
+                    self.emit(&format!(
+                        "/* Fil-C stub result context: {ctx} */"
+                    ));
+                    self.emit(&format!("static char *sh2_{name}(void) {{"));
                     self.emit(&format!("  fprintf(stderr, \"TODO sh2.{name}\\n\");"));
                     self.emit("  exit(2);");
-                    self.emit("  return \"\";");
+                    self.emit("  return (char*)\"\";");
                     self.emit("}");
                 } else {
                     self.emit(&format!("static long long sh2_{name}(void) {{"));
@@ -54316,20 +54399,88 @@ mod tests {
         let out = shir_to_c(&prog);
         set_fil_c(false);
         assert!(
-            out.contains("static const char *sh2_mystery(void);"),
+            out.contains("static char *sh2_mystery(void);"),
             "string-typed stub prototype missing:\n{out}"
         );
         assert!(
-            out.contains("static const char *sh2_mystery(void) {"),
+            out.contains("static char *sh2_mystery(void) {"),
             "string-typed stub definition missing:\n{out}"
         );
         assert!(
-            out.contains("return \"\";"),
+            out.contains("return (char*)\"\";"),
             "stub must return a real string pointer:\n{out}"
         );
         assert!(
             !out.contains("(char*)(sh2_"),
             "integer-to-pointer stub cast remains:\n{out}"
+        );
+        assert!(
+            out.contains("/* Fil-C stub result context: text */"),
+            "shared stub-context verdict not attached:\n{out}"
+        );
+    }
+
+    #[test]
+    fn fil_c_fixed_width_ints_avoid_gmp_and_render_native() {
+        use crate::ir::{ArithAst, AssignTarget, IrType};
+        let mut prog = prog_of(vec![IrStmt::Assign {
+            targets: vec![AssignTarget {
+                var: "big".to_string(),
+                sigil: None,
+                indices: vec![],
+            }],
+            expr: IrExpr::Arith(
+                Box::new(ArithAst::Cast {
+                    ty: IrType::Int64,
+                    arg: Box::new(ArithAst::Num(4000000000)),
+                }),
+                None,
+            ),
+            asm: None,
+        }]);
+        prog.var_types = vec![
+            ("big".to_string(), IrType::Int64),
+            ("u".to_string(), IrType::UInt32),
+        ];
+        set_fil_c(true);
+        let out = shir_to_c(&prog);
+        set_fil_c(false);
+        assert!(
+            !out.contains("<gmp.h>") && !out.contains("mpz_t"),
+            "fixed-width C ints must not pull in GMP under Fil-C:\n{out}"
+        );
+        assert!(
+            out.contains("big"),
+            "fixed-width variable missing from output:\n{out}"
+        );
+    }
+
+    #[test]
+    fn fil_c_param_numeric_special_renders_rc_text() {
+        use crate::ir::StrStyle;
+        let prog = prog_of(vec![IrStmt::Output {
+            value: IrExpr::Call {
+                func: "param".to_string(),
+                args: vec![
+                    IrExpr::Str("".to_string(), StrStyle::DoubleQuoted),
+                    IrExpr::Str("?".to_string(), StrStyle::DoubleQuoted),
+                    IrExpr::Str("@".to_string(), StrStyle::DoubleQuoted),
+                    IrExpr::Str("".to_string(), StrStyle::DoubleQuoted),
+                ],
+            },
+            newline: true,
+            target: None,
+        }]);
+        set_fil_c(true);
+        let out = shir_to_c(&prog);
+        set_fil_c(false);
+        assert!(
+            !out.contains("_sh_env(\"?\")"),
+            "${{?}} must not read the environment:\n{out}"
+        );
+        assert!(
+            out.contains("_sh_rc"),
+            "${{?}} must read the last status:\n{out}"
         );
     }
 

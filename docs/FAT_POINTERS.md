@@ -219,12 +219,19 @@ the portable C fallbacks still available:
 
 Other Fil-C mode changes:
 
-- `sh2.*` stubs are declared `static const char *sh2_name(void)` and
-  return `""` after the TODO `exit(2)` (instead of `long long`). Call
-  sites never cast a stub's integer return to `char *` and dereference
-  it (`atoll((char*)(sh2_x()))`, `printf("%s", (char*)(sh2_x()))`,
-  `_sh_word(sh2_memLoad())`, ...); redundant `(char*)(sh2_x())` casts
-  are stripped in the final text pass.
+- `sh2.*` stubs are declared `static char *sh2_name(void)` and
+  return `(char*)""` after the TODO `exit(2)` (instead of `long long`
+  or `const char *`). This avoids const-discard warnings when a stub
+  result is assigned to `char *`. Call sites never cast a stub's integer
+  return to `char *` and dereference it (`atoll((char*)(sh2_x()))`,
+  `printf("%s", (char*)(sh2_x()))`, `_sh_word(sh2_memLoad())`, ...);
+  redundant `(char*)(sh2_x())` casts are stripped in the final text pass.
+- Frontend fixed-width C integers (`Int32`/`UInt32`/`Int64`/`UInt64`)
+  stay native C widths. Their casts are not treated as BigInt/GMP
+  markers, so C-source Fil-C output does not include `<gmp.h>`.
+- Memory-seam handles (`addrOf`, `memAlloc`, `memAdvance`) stay
+  pointer/string-typed. The C backend does not home them in an integer
+  or GMP variable.
 - Recursive-function save/restore temps for numeric variables keep
   type `long long` instead of `char *` (no int→pointer→int round trip
   through a pointer temp).
@@ -234,6 +241,24 @@ Other Fil-C mode changes:
 
 The flag is C-target only; `SH2_FIL_C=1` also works for callers that
 drive `debashl::c_backend::shir_to_c` directly.
+
+### Shared Fil-C SHIR analyses
+
+The Fil-C decisions above come from shared analyses in
+`src/shir_passes/`, registered in `Pipeline::canonical` and stored in
+`PassContext`:
+
+- `filc_ints::FixedWidth` — variables declared with fixed-width C
+  integer types and whether casts are native C widths rather than
+  BigInt markers (`filc_ints::arith_refs_bigint`).
+- `filc_handles::Handles` — variables with memory-seam pointer-handle
+  provenance, dynamic-handle status, and mixed handle/number hazards.
+- `filc_specials::Specials` — numeric shell specials (`$?`, `$#`, `$$`,
+  `$!`), including `param` shapes such as `${?}`, and the string-context
+  sites that must produce decimal text.
+- `filc_stubs::StubUses` — call-result use contexts (text, numeric,
+  neutral) so unknown-call stubs can use Fil-C-safe signatures and
+  conversions.
 
 ### C-source pointers and integer/pointer casts
 

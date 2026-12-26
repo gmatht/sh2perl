@@ -44,6 +44,14 @@
 //! that every backend can either render natively or fall back to.
 
 pub mod analysis;
+/// Fil-C fixed-width C integer verdicts (native C widths, not GMP/BigInt).
+pub mod filc_ints;
+/// Fil-C pointer-handle provenance over the sh2.mem/addrOf seam.
+pub mod filc_handles;
+/// Fil-C numeric shell-special string-coercion analysis.
+pub mod filc_specials;
+/// Fil-C unknown-call (stub) result-context analysis.
+pub mod filc_stubs;
 /// The spelling rule for a CHARACTER in emitted python text: a printable
 /// `chr(N)` becomes a string literal (`chr(34)` → `'"'`). Applied by the
 /// python renderer at its text sink and at its f-string delimiter choice,
@@ -409,6 +417,12 @@ impl Pipeline {
                 // (and the PowerShell/ESTree frontends) can surface, and a
                 // `--shir`-serialised verdict for the corpus to assert on.
                 Box::new(used_before_decl::UseBeforeDecl),
+                // Fil-C porting verdicts (shared by the C backend's --fil-c
+                // mode and any future Fil-C-aware renderer).
+                Box::new(filc_ints::FilCInts),
+                Box::new(filc_handles::FilCHandles),
+                Box::new(filc_specials::FilCSpecials),
+                Box::new(filc_stubs::FilCStubs),
             ],
             transforms: vec![
                 Box::new(transform::ConstantFold),

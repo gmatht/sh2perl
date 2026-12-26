@@ -143,6 +143,26 @@ pub struct PassContext {
     /// undeclared reads as errors. Sorted by (var, stmt_pos) for
     /// determinism; deduplicated to one earliest-position finding per var.
     pub use_before_decl: Vec<UseBeforeDeclFinding>,
+
+    // ── Fil-C porting verdicts ────────────────────────────────────
+    /// Fixed-width C integer verdicts. Populated by
+    /// [`crate::shir_passes::filc_ints::FilCInts`]; consumed by the C
+    /// backend so frontend-typed C integers stay native (no GMP header).
+    pub filc_ints: crate::shir_passes::filc_ints::FixedWidth,
+
+    /// Pointer-handle provenance over `addrOf`/`mem*`/`memAlloc`. Populated
+    /// by [`crate::shir_passes::filc_handles::FilCHandles`]; consumed by the
+    /// C backend's Fil-C mode to keep handles pointer-typed.
+    pub filc_handles: crate::shir_passes::filc_handles::Handles,
+
+    /// Numeric shell specials (`$?`, `$#`, `$$`, `$!`) and the string
+    /// contexts that must coerce them to decimal text. Populated by
+    /// [`crate::shir_passes::filc_specials::FilCSpecials`].
+    pub filc_specials: crate::shir_passes::filc_specials::Specials,
+
+    /// Unknown-call (sh2.* stub) result contexts. Populated by
+    /// [`crate::shir_passes::filc_stubs::FilCStubs`].
+    pub filc_stubs: crate::shir_passes::filc_stubs::StubUses,
 }
 
 impl PassContext {
