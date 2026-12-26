@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: analysis
-# source sha: analysis=b1303b5d8ac8  proof sha: 4323c993cf29
+# source sha: analysis=06878a0d5aa7  proof sha: 67d355ca7144
 
 [pins]
 pin pin_capture_marks -> test a_capture_marks_the_runtime: MAPPED
@@ -21,7 +21,7 @@ guard output-target rule: PRESENT
 guard fail-closed arm: PRESENT
 
 [counts]
-proof-fns: 16
+proof-fns: 41
 pins: 8
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

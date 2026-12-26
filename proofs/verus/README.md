@@ -11857,23 +11857,48 @@ non-vacuous by breaking its guard once (red), then restoring the source.
   therefore an input the shipped checker can only agree with, never a law it
   must enforce.
 
-### `analysis.rs` (21 verified) — the runtime-footprint walk
+### `analysis.rs` (54 verified) — the runtime-footprint walk
 
-- **Theorem.** `footprint_sound`: a `false` `needs_runtime` verdict implies
-  every statement is in the runtime-free fragment, so a renderer may emit
-  plain host code. A `true` verdict claims nothing (the walk is a
-  conservative over-approximation).
-- **Negative control.** The module's three tests never ran the walk, so
-  tranche 12 added seven, one per arm of `needs_runtime`: two assignments
-  (free), a redirect (marks), a capture (marks), a pipeline (marks), a pure
-  `test` call plus a stdout write (free), a shell-out (marks) and the
-  all-pure licence program. Breaking an arm (recurse into a redirect, make a
-  capture pure, widen the pure-call table) reddens the matching test.
-- **Scope.** `pin_true_claims_nothing` is now MAPPED (2026-12-12):
-  `a_control_flow_statement_claims_nothing` shows the `{}` arm it names — bare
-  `break`/`continue` add no runtime construct, so the only verdict they can
-  force is "no claim". The theorem itself is the tautology `p || !p`; the test
-  isolates the walk arm, not the tautology.
+- **Theorem.** `footprint_complete`: for every program (main statement list
+  and sub bodies), the walker's verdict is exactly the negation of an
+  independent runtime-free fragment predicate: `program_walk(stmts, subs) ==
+  !(slist_ok(stmts) && slist_ok(subs))`. `footprint_sound` is the consumer
+  licence: a `false` verdict implies every statement is in the runtime-free
+  fragment, so a renderer may emit plain host code. A `true` verdict claims
+  only that some node sits outside the fragment.
+- **The law is no longer a shadow tautology.** The walker and the fragment
+  are separate definitions, with no fuel bound (structural recursion over
+  cons-list sequences). The model covers every live statement arm (Output
+  fd-target rule + value, Assign indices + RHS, Declare with/without init,
+  DeclareArray, If with all elsif conditions/bodies and else, For, While,
+  DoWhile, Block, Function body + named blocks, Label/Goto, Try body +
+  excepts + else + finally, ForInit init/cond/step/body, Case discriminant +
+  clause bodies, Expr, Return/Exit Some/None, Break/Continue, fail-closed
+  Redirect/Capture/Pipeline/Exec/Subshell/unknown), every expression arm
+  (Index key, BinOp, Ternary, Interpolate Expr parts, Call 15-name pure-call
+  table + args, Arith, Array, fail-closed fallback) and every arithmetic arm
+  (Index key, Bin, Un, Cond, Assign RHS, IncDec, Cast, fail-closed fallback).
+  Per-walker agreement lemmas (`stmt_walk_ok`, `expr_walk_ok`,
+  `arith_walk_ok`, `elist_walk_ok`, `slist_walk_ok`, `elif_walk_ok`) carry
+  the induction; per-arm obligations (`output_target_marks`,
+  `impure_call_marks`, `stmt_fallback_marks`, `expr_fallback_marks`,
+  `arith_fallback_marks`, `pure_call_table_exact`, `function_named_blocks_walked`,
+  `try_parts_walked`, `if_elsif_and_else_walked`, `loop_and_forinit_parts_walked`,
+  `case_parts_walked`, `assign_walks_indices_and_rhs`,
+  `ternary_branches_walked`, …) pin each construct's contribution.
+- **Negative control.** The recorded model mutant in
+  `harness/model-mutants.tsv` (`drop_negation` on the Output fragment arm:
+  `!has_target` -> `has_target`) is measured at `0v/2e` and reddens
+  `pin_pure_calls_free`; the exactness/soundness laws reject it. The module's
+  source tests were extended by tranche 12 and all eight pins map to tests
+  which execute PASS.
+- **Scope.** The pins keep the eight walker-arm witnesses; `pin_true_claims_nothing`
+  now states the `{}` arm for bare `break`/`continue` as a real false verdict
+  (`!program_walk(...)` and `slist_ok(...)`), not a `p || !p` tautology.
+  Ir fields the walker does not inspect, flattened sequence fields whose OR
+  result is order-independent, the duplicate unreachable `DeclareArray` arm,
+  and the renderer consumers of the verdict are stated limits in the proof
+  header.
 
 ### `f32_narrow.rs` (10 verified) — the form table, mapped
 

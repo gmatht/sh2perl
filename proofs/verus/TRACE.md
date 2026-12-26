@@ -20,7 +20,7 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 
 | # | Law model | Verified | Shipped function(s) | Source test(s) (MAPPED) | Mutation row(s) | Gate entry |
 |---|---|---|---|---|---|---|
-| 1 | `analysis.rs` | 21 | — | 8 MAPPED tests (`a_capture_marks_the_runtime`, `a_runtime_free_verdict_covers_the_whole_program`, `a_shell_out_marks_the_runtime`, …) | `analysis.control_flow_claims_nothing` | `analysis.rs:21:40` |
+| 1 | `analysis.rs` | 54 | — | 8 MAPPED tests (`a_capture_marks_the_runtime`, `a_runtime_free_verdict_covers_the_whole_program`, `a_shell_out_marks_the_runtime`, …) | `analysis.control_flow_claims_nothing` | `analysis.rs:54:40` |
 | 2 | `append_store.rs` | 20 | — | 7 MAPPED tests (`append_in_counted_loop_becomes_store`, `break_vetoes`, `nonempty_init_vetoes`, …); 2 UNMIRRORED | — | `append_store.rs:20:40` |
 | 3 | `arith_cmdsub.rs` | 30 | 6 functions (`capture_of`, `lift_args`, `lift_guarded`, …) | 9 MAPPED tests (`an_array_element_operand_still_parses_natively`, `a_compound_substitution_is_not_lifted`, `nested_arithmetic_is_left_to_arith_bind`, …) | — | `arith_cmdsub.rs:30:40` |
 | 4 | `arith_folds.rs` | 11 | — | 5 MAPPED tests (`a_nonzero_subtraction_is_not_folded`, `one_mul_is_the_identity`, `zero_add_is_the_identity`, …); 2 UNMIRRORED | `arith_folds.zero_add_identity` | `arith_folds.rs:11:40` |
@@ -105,7 +105,7 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 ## Totals
 
 - registered (synced) law models: **81**
-- verified obligations asserted by the gate: **2325**
+- verified obligations asserted by the gate: **2358**
 - source tests executed as pins: **612** MAPPED (distinct tests)
 - pins with no isolating source test: **73** UNMIRRORED
 - mutation rows over synced models: **82**
