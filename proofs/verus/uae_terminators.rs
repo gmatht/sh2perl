@@ -28,9 +28,11 @@
 //                       after it: the tail's prints never appear. Stated for
 //                       BOTH source arms — `While` and `ForInit`
 //    return_truncates_only_a_function_body
-//                       `Return` is a terminator exactly when `in_fn`
+//                       `Return` is a terminator exactly when `in_fn`; in a
+//                       body it drops the tail, at top level it keeps it
 //    break_truncates_its_own_list / continue_… / exit_…
-//                       the three signal-terminators, as instances
+//                       for any tail, each signal terminator keeps only
+//                       itself and stops the run with its signal
 //
 //  ── the run model ──────────────────────────────────────────────────────
 //
@@ -55,7 +57,9 @@
 //     terminator (`pin_case_exit_may_not_fire`).
 //   * `BreakCall` models `break || exit 1`, where `break` arrives as a
 //     CONTROL CALL inside a `BinOp` rather than as `IrStmt::Break`
-//     (`pin_break_call_escapes`).
+//     (`pin_break_call_escapes`). It escapes loops, but it is NOT a direct
+//     terminator: the source's `stmt_terminates` hits `_ => false`, so the
+//     transform keeps it and its tail.
 //   * Not modelled, stated: the pass's `changed` bookkeeping and the
 //     `named_blocks` rebuilding (a separate bug class, pinned by the
 //     source's own `a_functions_named_blocks_survive`); the renderer's
@@ -66,7 +70,8 @@
 //     counts, each restored byte-identically with the proof sha re-verified;
 //     sha in the sync file) ──
 //
-//  baseline 31 verified, 0 errors
+//  baseline 31 verified, 0 errors (the current baseline is 33; see the
+//  2026-12-13 ForInit entries below)
 //
 //  counted (a verification failure, after the mutation compiles):
 //    m2  truncate after a terminator nested in an `if`      30 verified, 1 error
@@ -293,7 +298,9 @@ pub open spec fn terminates(st: Stmt, in_fn: bool) -> bool {
         Stmt::Exit => true,
         Stmt::Break => true,
         Stmt::Continue => true,
-        Stmt::BreakCall => true,
+        // `break || exit 1` is an Expr(BinOp) in the source, so
+        // `stmt_terminates` hits `_ => false`; only `loop_escapes` sees it.
+        Stmt::BreakCall => false,
         Stmt::Return => in_fn,
         Stmt::While { cond_const, cond, body } => cond_const && cond && !escapes(body),
         Stmt::ForS { cond_const, cond, body } => cond_const && cond && !escapes(body),
@@ -318,19 +325,13 @@ pub open spec fn esc_one(st: Stmt) -> bool
     match st {
         Stmt::Break => true,
         Stmt::BreakCall => true,
-        // a nested loop owns its own breaks
-        Stmt::While { .. } => false,
-        Stmt::ForS { .. } => false,
         Stmt::If { then, els, .. } => escapes(then) || escapes(els),
         Stmt::Case { body, .. } => escapes(body),
         Stmt::Block(b) => escapes(b),
+        // A nested loop (While/ForS) owns its own breaks; every other
+        // statement kind has none.
         _ => false,
     }
-}
-
-/// `list_terminates`: only the LAST statement decides.
-pub open spec fn list_terminates(l: Seq<Stmt>, in_fn: bool) -> bool {
-    l.len() > 0 && terminates(l[l.len() - 1], in_fn)
 }
 
 /// The transform: keep statements until the first verdict-terminator.
@@ -487,7 +488,6 @@ pub proof fn terminates_stops(st: Stmt, in_fn: bool)
         Stmt::Exit => {}
         Stmt::Break => {}
         Stmt::Continue => {}
-        Stmt::BreakCall => {}
         Stmt::Return => {
             assert(in_fn);
         }
@@ -583,44 +583,106 @@ pub proof fn no_escape_head(st: Stmt, in_fn: bool)
 
 // ──────────────────────────────────────────────── the named laws + pins ───
 
-/// A break terminates the list it sits in.
-pub proof fn break_truncates_its_own_list(l: Seq<Stmt>, in_fn: bool)
-    ensures run(trunc(l.add(seq![Stmt::Break]), in_fn), in_fn)
-        == run(l.add(seq![Stmt::Break]), in_fn),
+/// A break terminates the list it sits in: the transform keeps the break,
+/// drops any tail, and the run stops at the break.
+pub proof fn break_truncates_its_own_list(tail: Seq<Stmt>, in_fn: bool)
+    ensures
+        terminates(Stmt::Break, in_fn),
+        trunc(seq![Stmt::Break].add(tail), in_fn) == seq![Stmt::Break],
+        run(seq![Stmt::Break].add(tail), in_fn) == (Seq::<int>::empty(), Sig::Brk),
+        run(trunc(seq![Stmt::Break].add(tail), in_fn), in_fn)
+            == run(seq![Stmt::Break].add(tail), in_fn),
 {
-    trunc_sound(l.add(seq![Stmt::Break]), in_fn);
+    reveal_with_fuel(trunc, 2);
+    reveal_with_fuel(step, 2);
+    reveal_with_fuel(run, 2);
+    trunc_sound(seq![Stmt::Break].add(tail), in_fn);
+    assert(terminates(Stmt::Break, in_fn));
+    assert(seq![Stmt::Break].add(tail)[0] == Stmt::Break);
+    assert(trunc(seq![Stmt::Break].add(tail), in_fn) == seq![Stmt::Break]);
+    run_cons_stop(Stmt::Break, tail, in_fn);
+    assert(run(seq![Stmt::Break].add(tail), in_fn)
+        == (Seq::<int>::empty(), Sig::Brk));
 }
 
-pub proof fn continue_truncates_its_own_list(l: Seq<Stmt>, in_fn: bool)
-    ensures run(trunc(l.add(seq![Stmt::Continue]), in_fn), in_fn)
-        == run(l.add(seq![Stmt::Continue]), in_fn),
+/// A continue terminates the list it sits in the same way.
+pub proof fn continue_truncates_its_own_list(tail: Seq<Stmt>, in_fn: bool)
+    ensures
+        terminates(Stmt::Continue, in_fn),
+        trunc(seq![Stmt::Continue].add(tail), in_fn) == seq![Stmt::Continue],
+        run(seq![Stmt::Continue].add(tail), in_fn) == (Seq::<int>::empty(), Sig::Cont),
+        run(trunc(seq![Stmt::Continue].add(tail), in_fn), in_fn)
+            == run(seq![Stmt::Continue].add(tail), in_fn),
 {
-    trunc_sound(l.add(seq![Stmt::Continue]), in_fn);
+    reveal_with_fuel(trunc, 2);
+    reveal_with_fuel(step, 2);
+    reveal_with_fuel(run, 2);
+    trunc_sound(seq![Stmt::Continue].add(tail), in_fn);
+    assert(terminates(Stmt::Continue, in_fn));
+    assert(seq![Stmt::Continue].add(tail)[0] == Stmt::Continue);
+    assert(trunc(seq![Stmt::Continue].add(tail), in_fn) == seq![Stmt::Continue]);
+    run_cons_stop(Stmt::Continue, tail, in_fn);
+    assert(run(seq![Stmt::Continue].add(tail), in_fn)
+        == (Seq::<int>::empty(), Sig::Cont));
 }
 
-pub proof fn exit_truncates_its_own_list(l: Seq<Stmt>, in_fn: bool)
-    ensures run(trunc(l.add(seq![Stmt::Exit]), in_fn), in_fn)
-        == run(l.add(seq![Stmt::Exit]), in_fn),
+/// An exit terminates the list it sits in in the same way.
+pub proof fn exit_truncates_its_own_list(tail: Seq<Stmt>, in_fn: bool)
+    ensures
+        terminates(Stmt::Exit, in_fn),
+        trunc(seq![Stmt::Exit].add(tail), in_fn) == seq![Stmt::Exit],
+        run(seq![Stmt::Exit].add(tail), in_fn) == (Seq::<int>::empty(), Sig::Exit),
+        run(trunc(seq![Stmt::Exit].add(tail), in_fn), in_fn)
+            == run(seq![Stmt::Exit].add(tail), in_fn),
 {
-    trunc_sound(l.add(seq![Stmt::Exit]), in_fn);
+    reveal_with_fuel(trunc, 2);
+    reveal_with_fuel(step, 2);
+    reveal_with_fuel(run, 2);
+    trunc_sound(seq![Stmt::Exit].add(tail), in_fn);
+    assert(terminates(Stmt::Exit, in_fn));
+    assert(seq![Stmt::Exit].add(tail)[0] == Stmt::Exit);
+    assert(trunc(seq![Stmt::Exit].add(tail), in_fn) == seq![Stmt::Exit]);
+    run_cons_stop(Stmt::Exit, tail, in_fn);
+    assert(run(seq![Stmt::Exit].add(tail), in_fn)
+        == (Seq::<int>::empty(), Sig::Exit));
 }
 
 /// `Return` truncates exactly inside a function body; at top level it is not
-/// a terminator (bash errors and continues), so the tail must be kept.
-pub proof fn return_truncates_only_a_function_body(l: Seq<Stmt>)
+/// a terminator (bash errors and continues), so the tail is kept (and only
+/// its own nested bodies are transformed, not dropped by the return).
+pub proof fn return_truncates_only_a_function_body(tail: Seq<Stmt>)
     ensures
         terminates(Stmt::Return, true),
         !terminates(Stmt::Return, false),
-        run(seq![Stmt::Return], true).1 == Sig::Ret,
-        run(seq![Stmt::Return], false).1 == Sig::None,
-        terminates(Stmt::Break, false),
+        trunc(seq![Stmt::Return].add(tail), true) == seq![Stmt::Return],
+        trunc(seq![Stmt::Return].add(tail), false)
+            == seq![Stmt::Return].add(trunc(tail, false)),
+        run(seq![Stmt::Return].add(tail), true) == (Seq::<int>::empty(), Sig::Ret),
+        run(seq![Stmt::Return].add(tail), false) == run(tail, false),
+        run(trunc(seq![Stmt::Return].add(tail), true), true)
+            == run(seq![Stmt::Return].add(tail), true),
+        run(trunc(seq![Stmt::Return].add(tail), false), false)
+            == run(seq![Stmt::Return].add(tail), false),
 {
-    reveal_with_fuel(run, 2);
+    reveal_with_fuel(trunc, 2);
+    reveal_with_fuel(trunc_stmt, 2);
     reveal_with_fuel(step, 2);
+    reveal_with_fuel(run, 2);
     assert(terminates(Stmt::Return, true));
     assert(!terminates(Stmt::Return, false));
-    assert(run(seq![Stmt::Return], true) == (Seq::<int>::empty(), Sig::Ret));
-    assert(run(seq![Stmt::Return], false) == (Seq::<int>::empty(), Sig::None));
+    assert(seq![Stmt::Return].add(tail)[0] == Stmt::Return);
+    assert(seq![Stmt::Return].add(tail).drop_first() == tail);
+    assert(trunc_stmt(Stmt::Return, false) == Stmt::Return);
+    assert(trunc(seq![Stmt::Return].add(tail), true) == seq![Stmt::Return]);
+    assert(trunc(seq![Stmt::Return].add(tail), false)
+        == seq![Stmt::Return].add(trunc(tail, false)));
+    run_cons_stop(Stmt::Return, tail, true);
+    run_cons_go(Stmt::Return, tail, false);
+    assert(run(seq![Stmt::Return].add(tail), true)
+        == (Seq::<int>::empty(), Sig::Ret));
+    assert(run(seq![Stmt::Return].add(tail), false) == run(tail, false));
+    trunc_sound(seq![Stmt::Return].add(tail), true);
+    trunc_sound(seq![Stmt::Return].add(tail), false);
 }
 
 /// The loop arm: with no escaping break a constant-true loop contributes
@@ -707,14 +769,22 @@ pub proof fn pin_case_break_escapes()
 
 /// The control-call spelling `break || exit 1` escapes too — missing it
 /// pruned the live tail (the source's `a_break_control_call_makes_the_loop_escapable`).
+/// It is not a DIRECT terminator (`stmt_terminates` hits `_ => false`), so
+/// the transform keeps the statement and its tail.
 pub proof fn pin_break_call_escapes()
     ensures
         escapes(seq![Stmt::BreakCall]),
+        !terminates(Stmt::BreakCall, false),
         !terminates(forever(seq![Stmt::BreakCall]), false),
+        trunc(seq![Stmt::BreakCall, Stmt::Print(5)], false)
+            == seq![Stmt::BreakCall, Stmt::Print(5)],
         run(seq![forever(seq![Stmt::BreakCall]), Stmt::Print(5)], false).0 == seq![5],
 {
     assert(escapes(seq![Stmt::BreakCall])) by (compute);
+    assert(!terminates(Stmt::BreakCall, false)) by (compute);
     assert(!terminates(forever(seq![Stmt::BreakCall]), false)) by (compute);
+    assert(trunc(seq![Stmt::BreakCall, Stmt::Print(5)], false)
+        == seq![Stmt::BreakCall, Stmt::Print(5)]) by (compute);
     assert(run(seq![forever(seq![Stmt::BreakCall]), Stmt::Print(5)], false).0 == seq![5]) by (compute);
 }
 

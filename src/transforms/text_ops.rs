@@ -92,6 +92,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let mut arrays: std::collections::HashSet<String> = std::collections::HashSet::new();
     collect_array_names(stmts, &mut arrays);
     let before = LIFT_COUNT.with(|c| c.get());
+    let debug = std::env::var("SH2C_DEBUG").is_ok();
     for stmt in stmts.iter_mut() {
         // The OFFER, enforced: a rewrite may build a node this target cannot
         // render (every site is filtered by `offered()`, but a site can also
@@ -101,7 +102,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
         let keep = stmt.clone();
         lower_stmt(stmt, true, &arrays);
         if let Some(tag) = first_unoffered(stmt) {
-            if std::env::var("SH2C_DEBUG").is_ok() {
+            if debug {
                 eprintln!("text-ops: restoring the command, {tag} is not offered to this target");
             }
             *stmt = keep;

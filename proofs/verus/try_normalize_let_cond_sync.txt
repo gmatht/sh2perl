@@ -1,0 +1,41 @@
+// GENERATED from sh2perl/src/transforms/text_ops.rs @ e6a284e2be51 proof @ 4d6b913e0881
+[source-anchors]
+anchor try_normalize_let_cond:signature: PRESENT
+anchor try_normalize_let_cond:two-element destructure: PRESENT
+anchor try_normalize_let_cond:let name check: PRESENT
+anchor try_normalize_let_cond:one-word destructure: PRESENT
+anchor try_normalize_let_cond:core call: PRESENT
+anchor let_cond_from_text:signature: PRESENT
+anchor let_cond_from_text:assignment-shape condition: PRESENT
+anchor let_cond_from_text:trim predicate: PRESENT
+anchor let_cond_from_text:body starts with eq refusal: PRESENT
+anchor let_cond_from_text:parse_arith call: PRESENT
+anchor let_cond_from_text:arith construction: PRESENT
+[proof-fragments]
+fragment pub enum Cond {: PRESENT
+fragment pub enum Arg {: PRESENT
+fragment pub enum TheExpr {: PRESENT
+fragment pub open spec fn is_ascii_digit(: PRESENT
+fragment pub open spec fn is_ascii_alphanumeric(: PRESENT
+fragment pub open spec fn is_word(: PRESENT
+fragment pub open spec fn has_eq(: PRESENT
+fragment pub open spec fn first_is_digit(: PRESENT
+fragment pub open spec fn trim_nons(: PRESENT
+fragment pub open spec fn starts_eq(: PRESENT
+fragment pub open spec fn let_cond_from_text_spec(: PRESENT
+fragment pub open spec fn let_text_of(: PRESENT
+fragment pub open spec fn try_normalize_let_cond_spec(: PRESENT
+fragment pub open spec fn head_is_let(: PRESENT
+fragment pub open spec fn second_is_one_str(: PRESENT
+fragment pub proof fn trim_nons_first_is_word(: PRESENT
+fragment pub proof fn assignment_guard_is_dead(: PRESENT
+fragment pub proof fn let_cond_ignores_assignment_guard(: PRESENT
+fragment pub proof fn let_text_implies_shape(: PRESENT
+fragment pub proof fn let_text_of_shape(: PRESENT
+fragment pub proof fn accepted_means_shape(: PRESENT
+fragment pub proof fn accepted_means_parse_ok(: PRESENT
+fragment pub proof fn accepted_when_shape_and_parse(: PRESENT
+fragment pub proof fn bad_shape_refuses(: PRESENT
+fragment pub proof fn parse_refusal_blocks(: PRESENT
+fragment pub proof fn core_pins(: PRESENT
+fragment pub proof fn wrapper_pins(: PRESENT

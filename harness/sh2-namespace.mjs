@@ -3958,6 +3958,12 @@ captureSync(fn) {
   },
   // strItoa / strAtoi: Go strconv.Itoa/Atoi twins
   strItoa(n) { return String(Number(n)); },
+  // rustDebug: Rust `{:?}`/`{:#?}` for the rust-frontend. `desc` is the
+  // JSON type descriptor built by debug_desc_json(); `alt` is the pretty
+  // form.
+  rustDebug(value, desc, alt) {
+    return rustDebugFormat(this, value, desc, alt === true || alt === 'true' || alt === '1', 0);
+  },
   strAtoi(s) {
     const t = parseInt(String(s).trim(), 10);
     if (Number.isNaN(t)) { this.lastExit = 1; return '0'; }
@@ -12134,6 +12140,146 @@ function expandBraceNested(items) {
   }
   return out;
 }
+// ── Rust Debug formatting (the rust-frontend's `{:?}` / `{:#?}`) ──
+// Descriptor kinds match the frontend's debug_desc_json(). Values are the
+// store's native JS shapes: strings/numbers/bools, arrays for Vec/tuple/
+// payload enums, plain objects for structs, `""` for an absent Option.
+function rustDebugEscape(s, quote) {
+  let out = quote;
+  const str = String(s ?? '');
+  for (const ch of str) {
+    const cp = ch.codePointAt(0);
+    if (ch === '\\') out += '\\\\';
+    else if (ch === quote) out += '\\' + quote;
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (cp === 0) out += '\\0';
+    else if (cp < 0x20 || cp === 0x7f) out += '\\u{' + cp.toString(16) + '}';
+    else out += ch;
+  }
+  return out + quote;
+}
+function rustDebugList(sh, v) {
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'string' && sh && sh._objStore) {
+    const o = sh._objStore.get(v);
+    if (o && o.kind === 'list') return o.items;
+  }
+  return [];
+}
+function rustDebugObj(sh, v) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+  if (typeof v === 'string' && sh && sh._objStore) {
+    const o = sh._objStore.get(v);
+    if (o && o.kind === 'struct') return o.f;
+  }
+  return null;
+}
+function rustDebugFormat(sh, value, descStr, alt, indent) {
+  indent = indent || 0;
+  let desc = { k: 'auto' };
+  if (typeof descStr === 'string' && descStr) {
+    try { desc = JSON.parse(descStr); } catch { desc = { k: 'auto' }; }
+  } else if (descStr && typeof descStr === 'object') desc = descStr;
+  const k = desc.k || 'auto';
+  const pad = alt ? '    '.repeat(indent) : '';
+  const padIn = alt ? '    '.repeat(indent + 1) : '';
+  const child = (v, d) => rustDebugFormat(sh, v, d, alt, indent + 1);
+  switch (k) {
+    case 'int': return String(value ?? '');
+    case 'bool': return (value === true || value === 'true' || value === '1') ? 'true' : 'false';
+    case 'str': return rustDebugEscape(value, '"');
+    case 'char': return rustDebugEscape(value, "'");
+    case 'bytes': {
+      const s = String(value ?? '');
+      const xs = [];
+      for (let i = 0; i < s.length; i++) xs.push(s.charCodeAt(i));
+      return '[' + xs.join(', ') + ']';
+    }
+    case 'opt': {
+      const absent = value === '' || value == null;
+      if (absent) return 'None';
+      const inner = child(value, desc.e);
+      return alt ? 'Some(\n' + padIn + inner + ',\n' + pad + ')' : 'Some(' + inner + ')';
+    }
+    case 'tup': {
+      const xs = rustDebugList(sh, value);
+      const es = desc.es || [];
+      if (xs.length === 0) return '()';
+      if (alt) return '(\n' + xs.map((x, i) => padIn + child(x, es[i]) + ',').join('\n') + '\n' + pad + ')';
+      return '(' + xs.map((x, i) => child(x, es[i])).join(', ') + (xs.length === 1 ? ',' : '') + ')';
+    }
+    case 'arr': {
+      const xs = rustDebugList(sh, value);
+      if (xs.length === 0) return '[]';
+      if (alt) return '[\n' + xs.map(x => padIn + child(x, desc.e) + ',').join('\n') + '\n' + pad + ']';
+      return '[' + xs.map(x => child(x, desc.e)).join(', ') + ']';
+    }
+    case 'struct': {
+      const o = rustDebugObj(sh, value);
+      const name = String(desc.n ?? '');
+      const fs = desc.fs || [];
+      if (!o) return name + (fs.length ? ' { }' : '');
+      if (!fs.length) return name;
+      if (alt) {
+        return name + ' {\n' + fs.map(([fnm, fd]) => padIn + fnm + ': ' + child(o[fnm] ?? '', fd) + ',').join('\n') + '\n' + pad + '}';
+      }
+      return name + ' { ' + fs.map(([fnm, fd]) => fnm + ': ' + child(o[fnm] ?? '', fd)).join(', ') + ' }';
+    }
+    case 'enum': {
+      const vs = desc.vs || [];
+      let tag, fields;
+      if (Array.isArray(value)) { tag = String(value[0] ?? ''); fields = value.slice(1); }
+      else if (value && typeof value === 'object' && 'v' in value && Object.keys(value).length <= 1) {
+        const inner = value.v;
+        if (Array.isArray(inner)) { tag = String(inner[0] ?? ''); fields = inner.slice(1); }
+        else { tag = String(inner ?? ''); fields = []; }
+      } else { tag = String(value ?? ''); fields = []; }
+      let vname = tag;
+      const cut = vname.lastIndexOf('::');
+      if (cut >= 0) vname = vname.slice(cut + 2);
+      const found = vs.find(x => x[0] === vname || x[0] === tag);
+      if (!found) return tag;
+      const shape = found[1];
+      const vals = fields || [];
+      if (shape === 'u') return found[0];
+      if (shape === 't') {
+        const ds = found[2] || [];
+        if (!vals.length) return found[0] + '()';
+        if (alt) return found[0] + '(\n' + vals.map((x, i) => padIn + child(x, ds[i]) + ',').join('\n') + '\n' + pad + ')';
+        return found[0] + '(' + vals.map((x, i) => child(x, ds[i])).join(', ') + ')';
+      }
+      if (shape === 'n') {
+        const ds = found[2] || [];
+        if (alt) return found[0] + ' {\n' + ds.map(([fnm, fd], i) => padIn + fnm + ': ' + child(vals[i] ?? '', fd) + ',').join('\n') + '\n' + pad + '}';
+        return found[0] + ' { ' + ds.map(([fnm, fd], i) => fnm + ': ' + child(vals[i] ?? '', fd)).join(', ') + ' }';
+      }
+      return tag;
+    }
+    default: {
+      // Auto fallback for an unproven type: preserve old scalar text, but
+      // show arrays/objects structurally instead of "[object Object]".
+      if (Array.isArray(value)) {
+        const xs = value;
+        if (xs.length === 0) return '[]';
+        const d = { k: 'auto' };
+        if (alt) return '[\n' + xs.map(x => padIn + child(x, d) + ',').join('\n') + '\n' + pad + ']';
+        return '[' + xs.map(x => child(x, d)).join(', ') + ']';
+      }
+      const o = rustDebugObj(sh, value);
+      if (o) {
+        const keys = Object.keys(o).sort();
+        if (!keys.length) return '{}';
+        const d = { k: 'auto' };
+        if (alt) return '{\n' + keys.map(k2 => padIn + k2 + ': ' + child(o[k2], d) + ',').join('\n') + '\n' + pad + '}';
+        return '{ ' + keys.map(k2 => k2 + ': ' + child(o[k2], d)).join(', ') + ' }';
+      }
+      return String(value ?? '');
+    }
+  }
+}
+
 // A `{product:[g0,g1,…]}` Compound alternative: the cartesian
 // concatenation of the sub-groups (`x/{p,q}` → `x/p`, `x/q`).
 function expandBraceProduct(subs) {

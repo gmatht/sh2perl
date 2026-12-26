@@ -878,26 +878,47 @@ fn fold_expr(
             if !matches!(
                 style,
                 crate::ir::StrStyle::SingleQuoted | crate::ir::StrStyle::Raw
-            ) && foldable.iter().any(|n| t.contains(&format!("${n}")))
-        => {
-            let mut text = t.clone();
-            for n in foldable.iter() {
-                if let Some(rep) = resolved.get(n) {
-                    let lit = match rep {
-                        IrExpr::Str(v, _) => v.clone(),
-                        IrExpr::Int(i) => i.to_string(),
-                        IrExpr::Bool(b) => b.to_string(),
-                        _ => continue,
-                    };
-                    let esc = lit.replace('\\', "\\\\").replace('"', "\\\"");
-                    text = text.replace(&format!("${{{n}}}"), &esc);
-                    text = text.replace(&format!("${n}"), &esc);
+            ) =>
+        {
+            // Fast path: nothing to fold unless the literal contains '$'.
+            if t.contains('$') {
+                let mut text = t.clone();
+                // Sort foldable names for deterministic iteration order
+                // (HashSet order is randomized per process).
+                let mut names: Vec<&String> = foldable.iter().collect();
+                names.sort();
+                for n in names {
+                    // Skip vars that cannot appear in this text (cheap
+                    // substring check avoids building format! strings).
+                    if !text.contains(n.as_str()) {
+                        continue;
+                    }
+                    let brace = format!("${{{}}}", n);
+                    let plain = format!("${}", n);
+                    if !text.contains(&brace) && !text.contains(&plain) {
+                        continue;
+                    }
+                    if let Some(rep) = resolved.get(n) {
+                        let lit = match rep {
+                            IrExpr::Str(v, _) => v.clone(),
+                            IrExpr::Int(i) => i.to_string(),
+                            IrExpr::Bool(b) => b.to_string(),
+                            _ => continue,
+                        };
+                        let esc = lit.replace('\\', "\\\\").replace('"', "\\\"");
+                        if text.contains(&brace) {
+                            text = text.replace(&brace, &esc);
+                        }
+                        if text.contains(&plain) {
+                            text = text.replace(&plain, &esc);
+                        }
+                    }
                 }
-            }
-            if text != *t {
-                *t = text;
-                let _ = style;
-                c = true;
+                if text != *t {
+                    *t = text;
+                    let _ = style;
+                    c = true;
+                }
             }
         }
         IrExpr::Arith(a, _) => {

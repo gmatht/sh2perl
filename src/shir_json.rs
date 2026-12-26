@@ -28,8 +28,15 @@ pub fn shir_to_shir_json(prog: &IrProgram) -> String {
     // analysis (the shell lift's verdicts don't apply to a C-produced
     // IR).
     let mut prog = prog.clone();
-    if prog.var_types.is_empty() {
-        prog.var_types = crate::shir::analyze_var_types(&prog);
+    // Merge: frontend-provided sized var_types take precedence;
+    // analyze_var_types fills in names the frontend left untyped.
+    let provided: std::collections::HashSet<String> =
+        prog.var_types.iter().map(|(n, _)| n.clone()).collect();
+    let analyzed = crate::shir::analyze_var_types(&prog);
+    for (n, t) in analyzed {
+        if !provided.contains(&n) {
+            prog.var_types.push((n, t));
+        }
     }
     if prog.var_lengths.is_empty() {
         prog.var_lengths = crate::shir::analyze_string_lengths(&prog);
@@ -114,6 +121,7 @@ fn program_json(p: &IrProgram, contract_version: u32) -> Value {
         "var_lifetimes": p.var_lifetimes.iter().map(|(n, l)| json!({"name": n, "first": l.first, "last": l.last, "escapes": l.escapes})).collect::<Vec<_>>(),
         "var_nospace": p.var_nospace.iter().map(|(n, b)| json!({"name": n, "nospace": b})).collect::<Vec<_>>(),
         "var_bash_env": p.var_bash_env,
+        "var_int_widths": p.var_int_widths.iter().map(|(n, w)| json!({"name": n, "width": w})).collect::<Vec<_>>(),
         "subs": p.subs.iter().map(sub_json).collect::<Vec<_>>(),
         "stmts": p.stmts.iter().map(stmt_json).collect::<Vec<_>>(),
     })

@@ -32,6 +32,7 @@ fn program(stmts: Vec<IrStmt>) -> IrProgram {
         var_nospace: vec![],
         stmt_lines: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
         var_lengths: vec![],
         var_storage: vec![],
     }

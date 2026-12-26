@@ -66,6 +66,7 @@ fn array_value_first_element_path_exists() {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
     };
     let c = debashl::c_backend::shir_to_c(&prog);
     let id = "arr";
@@ -115,6 +116,7 @@ fn array_value_indexed_read_path_exists() {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
     };
     let c = debashl::c_backend::shir_to_c(&prog);
     let id = "arr";
@@ -203,6 +205,7 @@ fn array_value_assoc_key_read_path_exists() {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
     };
     let c = debashl::c_backend::shir_to_c(&prog);
     assert!(c.contains("_sh_assoc_get"), "assoc key read path missing\n---\n{c}");
@@ -236,6 +239,7 @@ fn array_value_undeclared_array_fallback_exists() {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
     };
     let c = debashl::c_backend::shir_to_c(&prog);
     assert!(c.contains(r#""#), "undeclared-array empty fallback missing\n---\n{c}");

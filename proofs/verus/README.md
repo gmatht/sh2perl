@@ -1050,6 +1050,92 @@ plus the required spec fragments.
 construction, and runtime execution. `head_count` is also proved in
 `text_ops_decisions_spec.rs`.
 
+## try_lower_find_stmt_spec.rs — the statement `find` lowering (31)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_find_stmt_spec.rs
+    -> verification results:: 31 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_find_stmt`, the wrapper that
+lowers a statement-level `find ARGS` into `WalkDir`. It calls
+`parse_find_args(cmd_args)?` and maps the accepted `(path, type_filter,
+maxdepth, name_filter)` tuple into the node fields; `None` from the parser
+is `None` from the wrapper. The parser decision is modelled exactly as in
+`parse_find_args_spec.rs`: one path, optional `-type f|d`, `-maxdepth N`
+(parsed as i64, later value overwrites), one `-name GLOB`; missing path,
+missing operand, bad type/depth, second path/name, unknown flag and
+non-literal arguments refuse.
+
+General laws are `accepted_iff_parse_ok`, `accepted_result_is_parse`,
+`refusal_is_none`, `accepted_path_is_arg`, `scan_path_is_an_arg` and
+`path_from_args_mono`; 22 named pins cover accepted shapes (lone path,
+full shape, flags before path, overwrite quirks, signed and zero depths)
+and refusals (missing path/operands, bad type/depth, duplicate name/path,
+unknown flag, non-literal).
+
+**Negative control.** On a `/tmp` copy, making the wrapper accept a parser
+refusal (`None => Some((Seq::empty(), None, None, None))`) makes
+`refused_empty_pin` fail with a verification error; the restored file
+returns 31 verified, 0 errors.
+
+**Drift.** `gen_try_lower_find_stmt_spec.py` re-extracts
+`try_lower_find_stmt` and `parse_find_args` from the live source and checks
+the parser call, `WalkDir` fields, literal filter, scan branches, parse and
+store anchors in order, plus every spec, general law and pin name.
+
+**Not modelled.** IR extraction beyond the literal-or-None argument list,
+`to_string()` allocations, `WalkDir` node construction and runtime
+matching, and the loop variable/output body beyond the guarded shape.
+
+## try_normalize_let_cond_spec.rs — the `let` condition normalisation (15)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_normalize_let_cond_spec.rs
+    -> verification results:: 15 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_normalize_let_cond` and
+`let_cond_from_text`. The wrapper accepts only exactly two arguments:
+`[Str("let"), Array(wa)]` with `wa` exactly one literal `Str` holding
+the text. The helper's assignment-shaped guard checks for `=` with a
+non-digit first character, trims leading non-word characters and refuses if
+the body starts with `=`. Because `trim_start_matches` removes every leading
+non-word character including `=`, the trimmed body starts with a word
+character or is empty: the proof shows the guard is dead
+(`trim_nons_first_is_word`, `assignment_guard_is_dead`). The core decision
+therefore ignores the guard and accepts iff `parse_arith` accepts
+(`let_cond_ignores_assignment_guard`).
+
+General laws are `trim_nons_first_is_word`, `assignment_guard_is_dead`,
+`let_cond_ignores_assignment_guard`, `let_text_implies_shape`,
+`let_text_of_shape`, `accepted_means_shape`, `accepted_means_parse_ok`,
+`accepted_when_shape_and_parse`, `bad_shape_refuses` and
+`parse_refusal_blocks`. Pins are `core_pins` and `wrapper_pins`; they cover
+assignment-looking text (`x=1`, `1=2`, ` =1`) with accepted and refused
+parses, a non-assignment condition, empty text, accepted shape, wrong
+arity, wrong head, non-array second argument, empty/two-word/non-literal
+argv and parse refusal.
+
+**Negative control.** On a `/tmp` copy, making `let_cond_from_text_spec`
+ignore `parse_ok` gives 12 verified, 3 errors (including
+`let_cond_ignores_assignment_guard` and core/wrapper pins). The restored
+file returns 15 verified, 0 errors.
+
+**Drift.** `gen_try_normalize_let_cond_spec.py` re-extracts
+`try_normalize_let_cond` and `let_cond_from_text` from the live source and
+checks the signature, two-element destructure, `let` name check, one-word
+destructure, core call, assignment condition, trim predicate, dead `=`
+refusal, `parse_arith` call and `Arith` construction in order, plus every
+spec, helper, law and pin name. When `OUT_TMP` is set it emits
+`try_normalize_let_cond_sync.txt`.
+
+**Not modelled.** IR extraction beyond the three element shapes, the
+`Arith` node construction, the arithmetic parser itself (input boolean),
+and runtime execution.
+
 ## try_lower_sed_spec.rs — the `sed` substitution decision and its `g`/`i` flags (13)
 
 ```
@@ -9578,9 +9664,15 @@ truncation sound in general.
   loop contributes nothing after it; `terminates_stops` supplies the step
   that says so, via `no_escape_no_brk`. The law states BOTH source arms:
   `While` and `ForInit` (`Stmt::ForS` in the model).
-- **`return_truncates_only_a_function_body`**, and the three signal
-  instances `break_truncates_its_own_list` /
-  `continue_truncates_its_own_list` / `exit_truncates_its_own_list`.
+- **`return_truncates_only_a_function_body`**: inside a function body
+  `Return` is a terminator (the transform keeps the return and drops the
+  tail; the run signal is `Ret`); at top level it is not (the transform
+  keeps `Return` followed by `trunc(tail)` and the run continues through
+  `tail`).
+- The three signal terminators **`break_truncates_its_own_list` /
+  `continue_truncates_its_own_list` / `exit_truncates_its_own_list`**: for
+  any tail, the transform keeps only the signal statement, and the run
+  stops with `Brk` / `Cont` / `Exit`.
 
 ### The refusals, proved as pins
 
@@ -9594,7 +9686,9 @@ because the arm may not run — this is why only a DIRECT terminator prunes.
 loop-escapability decisions; the first two of those mirror the source's own
 `a_break_inside_a_nested_loop_does_not_escape` and
 `a_break_inside_a_case_still_escapes_the_loop`, and the third mirrors
-`a_break_control_call_makes_the_loop_escapable`.
+`a_break_control_call_makes_the_loop_escapable`. The control call is not a
+DIRECT terminator (`stmt_terminates` hits `_ => false`), so the transform
+keeps it and its tail; the pin states that shape too.
 
 ### Pins, executed
 
@@ -9655,11 +9749,11 @@ breaks).
 
 ### Mutants, measured
 
-Counted: truncating after an `if`-nested terminator gives **30 verified,
-1 error** (`trunc_sound`); treating a top-level `Return` as a terminator
-**29 verified, 2 errors** (`trunc_sound` and
-`return_truncates_only_a_function_body`); pruning after a `case`-nested
-`Exit` **30 verified, 1 error** (`trunc_sound`). Refuted at simplification
+On the current 33-obligation baseline, counted: truncating after an
+`if`-nested terminator gives **32 verified, 1 error** (`trunc_sound`);
+treating a top-level `Return` as a terminator **31 verified, 2 errors**
+(`trunc_sound` and `return_truncates_only_a_function_body`); pruning after
+a `case`-nested `Exit` **32 verified, 1 error** (`trunc_sound`). Refuted at simplification
 by a concrete pin: counting a nested loop's `break` as escaping
 (`pin_nested_break_does_not_escape`), dropping the terminator from the kept
 prefix (`pin_trunc_shapes`), letting a `case` break fall through instead of
@@ -9667,8 +9761,9 @@ ending the loop (`pin_case_break_escapes`), and running past a non-None
 signal (`pin_break_stops_the_list`). Restored byte-identically after each
 run (sha256 in `uae_terminators_sync.txt`).
 
-Re-measured 2026-12-13, after the loop law was extended to the `ForInit`
-arm (each mutant applied alone, file restored byte-identically with `cmp`):
+Re-measured 2026-12-13 on the then-31-obligation baseline, after the loop
+law was extended to the `ForInit` arm (each mutant applied alone, file
+restored byte-identically with `cmp`):
 the `ForInit` verdict without its escape test (`Stmt::ForS { .. } =>
 cond_const && cond`) gives **30 verified, 1 error** at `terminates_stops`'
 `ForInit` assert; a top-level `Return` as a terminator (`Stmt::Return =>
@@ -10232,10 +10327,10 @@ the REDIRECT, since `command` with no arguments would itself succeed.
   requires at least one spec, since a zero-spec `redirect` Call is not a parse
   product.
 
-### Cluster G (part 4) — the status-only and identity folds (73 obligations, 23 executed pins)
+### Cluster G (part 4) — the status-only and identity folds (72 obligations, 23 executed pins)
 
     verus --triggers-mode silent --rlimit 40 proofs/verus/shir_native_status_folds.rs
-    -> verification results:: 73 verified, 0 errors
+    -> verification results:: 72 verified, 0 errors
 
 The remaining ten folds of cluster G, each with the pass's own construction
 (`pass_*`) against a semantic side written from what bash does (`bash_*`):
@@ -10251,7 +10346,8 @@ through a function neither side implements by calling the other.
   a constant status, and bash's status is not always that constant. Measured
   with bash and recorded as laws with both answers side by side: d-G1 `let x=0`
   (bash 1, fold 0), d-G2 `declare -ul v=abc` (bash lowercase, fold uppercase —
-  only flags with at most one of `l`/`u` are covered by the law), d-G3 a
+  the law covers every flag spelling and isolates `-ul` as the one divergence;
+  `-lu` matches), d-G3 a
   non-EXIT/INT `trap` (fold emits a no-op, the source's own decision), d-G4
   `( eval "false" ) >/dev/null` (bash 1, and `exit 3` → 3; fold 0), d-G5
   `rm -r MISSING` (bash 1, fold 0).
@@ -10273,10 +10369,10 @@ through a function neither side implements by calling the other.
   (`P a\n` vs `P a\n\n`); `blank_lines_are_kept` and the retained
   `the_prefix_is_kept` pin the cases the old model got wrong. The existing
   `pin_perl_ne_prefix` still verifies; the manifest was regenerated and the gate
-  entry is `shir_native_status_folds.rs:73:40`.
+  entry is `shir_native_status_folds.rs:72:40`.
 - **Registration (tranche 34).** This model now has a SYNCS line in
   `harness/verus-gate.sh` and a generated manifest. Gate entry
-  `shir_native_status_folds.rs:73:40`. The 23 pins are MAPPED to the generated
+  `shir_native_status_folds.rs:72:40`. The 23 pins are MAPPED to the generated
   tests of the same name in `src/transforms/native_pin_tests.rs` (found through
   the `#[path]` module the source declares), and the gate RUNS them: 23 `[exec]`
   rows, all PASS. One guard per fold ties the model to the live source: the

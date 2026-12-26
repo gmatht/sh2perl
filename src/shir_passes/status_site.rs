@@ -248,6 +248,7 @@ mod tests {
             var_nospace: Vec::new(),
             var_storage: Vec::new(),
             var_bash_env: Vec::new(),
+            var_int_widths: vec![],
         }
     }
 

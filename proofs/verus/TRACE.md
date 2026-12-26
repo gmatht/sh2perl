@@ -83,7 +83,7 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 | 61 | `shir_native_perl_emit.rs` | 35 | `transform` | 7 MAPPED tests (`pin_dollar_question_word_stays_literal`, `pin_first_argument_is_first`, `pin_ne_bad_suffix_refused`, …) | 4 rows (`shir_native_perl_emit.dollar_question_escape`, `shir_native_perl_emit.escaping_law`, …) | `shir_native_perl_emit.rs:35:40` |
 | 62 | `shir_native_pipelines.rs` | 211 | — | 48 MAPPED tests (`pin_both_numeric_flags_are_accepted_where_the_shell_refuses`, `pin_comm_common_prefix_line`, `pin_comm_disjoint_files_are_silent`, …); 2 UNMIRRORED | — | `shir_native_pipelines.rs:211:40` |
 | 63 | `shir_native_redirect.rs` | 21 | — | 8 MAPPED tests (`pin_append_not_a_write_fold`, `pin_dynamic_target_refused`, `pin_e_decodes_escapes`, …) | — | `shir_native_redirect.rs:21:40` |
-| 64 | `shir_native_status_folds.rs` | 73 | `transform_stmt` | 23 MAPPED tests (`pin_bash_script_args`, `pin_declare_lower`, `pin_declare_upper`, …) | 23 rows (`shir_native_status_folds.bash_script_count`, `shir_native_status_folds.declare_lower`, …) | `shir_native_status_folds.rs:73:40` |
+| 64 | `shir_native_status_folds.rs` | 72 | `transform_stmt` | 23 MAPPED tests (`pin_bash_script_args`, `pin_declare_lower`, `pin_declare_upper`, …) | 23 rows (`shir_native_status_folds.bash_script_count`, `shir_native_status_folds.declare_lower`, …) | `shir_native_status_folds.rs:72:40` |
 | 65 | `slice_identity.rs` | 10 | — | 7 MAPPED tests (`length_absent_to_end_folds_at_zero`, `empty_offset_means_zero_and_folds`, `zero_offset_empty_length_folds_to_plain_read`, …) | — | `slice_identity.rs:10:40` |
 | 66 | `split_set.rs` | 14 | — | 4 MAPPED tests (`splits_set_into_two_partitions`, `disabled_by_default`, `refuses_iterated_set`, …); 1 UNMIRRORED | — | `split_set.rs:14:40` |
 | 67 | `status_reads.rs` | 28 | — | 11 MAPPED tests (`bare_exit_reads_the_status`, `a_store_overwritten_before_any_read_is_dead`, `each_read_keeps_the_store_it_observes`, …) | `status_reads.exit_stores`, `status_reads.output_stores` | `status_reads.rs:28:40` |
@@ -105,7 +105,7 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 ## Totals
 
 - registered (synced) law models: **81**
-- verified obligations asserted by the gate: **2326**
+- verified obligations asserted by the gate: **2325**
 - source tests executed as pins: **612** MAPPED (distinct tests)
 - pins with no isolating source test: **73** UNMIRRORED
 - mutation rows over synced models: **82**
@@ -197,6 +197,7 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `try_lower_cat_pipe_spec.rs` — `try_lower_cat_pipe_spec.rs:9:40`
 - `try_lower_chain_spec.rs` — `try_lower_chain_spec.rs:23:40`
 - `try_lower_cut_spec.rs` — `try_lower_cut_spec.rs:13:40`
+- `try_lower_find_stmt_spec.rs` — `try_lower_find_stmt_spec.rs:31:40`
 - `try_lower_getvar_len_spec.rs` — `try_lower_getvar_len_spec.rs:6:40`
 - `try_lower_grep_spec.rs` — `try_lower_grep_spec.rs:8:40`
 - `try_lower_head_tail_spec.rs` — `try_lower_head_tail_spec.rs:8:40`
@@ -210,4 +211,5 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `try_lower_wc_spec.rs` — `try_lower_wc_spec.rs:7:40`
 - `try_lower_xargs_spec.rs` — `try_lower_xargs_spec.rs:10:40`
 - `try_lower_yes_head_spec.rs` — `try_lower_yes_head_spec.rs:15:40`
+- `try_normalize_let_cond_spec.rs` — `try_normalize_let_cond_spec.rs:15:40`
 - `word_boundary.rs` — `word_boundary.rs:14:40`

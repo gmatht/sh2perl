@@ -14180,11 +14180,18 @@ impl Render {
             self.emit("  _sh_vgrow(d, dn + 1); d->p[dn] = 0; return d->p;");
             self.emit("}");
             } // !pos_const || need_sh_argv: the argv helpers
-            self.emit("/* wrap the built command as `bash -c '<cmd>'` (single-quote escaped) */");
+            self.emit("/* wrap the built command as `bash -c '<cmd>'` (single-quote escaped).");
+            self.emit("   Seed the child's `$?` from `_sh_rc`: a fresh `bash -c` starts at 0,");
+            self.emit("   but the logical shell's status is the parent's, so a shell-out");
+            self.emit("   after `false` must see 1 (`(exit N);` sets `$?` for the child's");
+            self.emit("   first command, as in the same shell) */");
             self.emit("static inline void _sh_wrap_cmd(const char *cmd) {");
-            self.emit("  size_t n = strlen(cmd), need = n * 2 + 16;");
+            self.emit("  char _rcpre[32];");
+            self.emit("  snprintf(_rcpre, sizeof _rcpre, \"(exit %d); \", _sh_rc);");
+            self.emit("  size_t n = strlen(cmd), pn = strlen(_rcpre), need = (n + pn) * 2 + 16;");
             self.emit("  _sh_grow(&_sh_wrap, &_sh_wrapcap, need);");
             self.emit("  char *p = _sh_wrap; strcpy(p, \"bash -c '\"); p += 9;");
+            self.emit("  memcpy(p, _rcpre, pn); p += pn;");
             self.emit("  for (const char *c = cmd; *c; c++) {");
             self.emit("    if (*c == '\\'') { memcpy(p, \"'\\\"'\\\"'\", 5); p += 5; }");
             self.emit("    else *p++ = *c;");
@@ -52258,6 +52265,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         for pat in [
@@ -52316,6 +52324,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         let helper = out
@@ -52367,6 +52376,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         for name in ["tfn_a", "tfn_b"] {
@@ -52408,6 +52418,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -52668,6 +52679,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         // tfn_a is defined FIRST here, so even the mention needs no
@@ -53018,6 +53030,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -53051,6 +53064,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -53136,6 +53150,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -53841,6 +53856,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         let main = out.split("int main").nth(1).expect("main");
@@ -53913,6 +53929,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -53994,6 +54011,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -54074,6 +54092,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("mpz_add"), "X+1 must stay an add:\n{out}");
@@ -54121,6 +54140,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -54173,6 +54193,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("_sh_mpz_str"), "helper trimmed while referenced:\n{out}");
@@ -54234,6 +54255,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             };
             let out = shir_to_c(&prog);
             let helper = if want_mpz {
@@ -54299,6 +54321,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("uint8_t a["), "int array not narrowed uint8_t[]:\n{out}");
@@ -54366,6 +54389,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("char *a["), "bigint array not char*[]:\n{out}");
@@ -54840,6 +54864,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         set_fil_c(true);
         let c = shir_to_c(&prog);
@@ -54982,6 +55007,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("fnmatch("), "caseMatch not native:\n{out}");
@@ -55040,6 +55066,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("x[x_len++]"), "ArrayComp no append:\n{out}");
@@ -55114,6 +55141,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -55159,6 +55187,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -55231,6 +55260,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("long long n"), "n not homed numeric:\n{out}");
@@ -55309,6 +55339,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         fold_hoist_pairs(&mut prog);
         assert_eq!(prog.stmts.len(), 3, "pair folded despite extra read");
@@ -55380,6 +55411,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -55493,6 +55525,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -55591,6 +55624,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -55669,6 +55703,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("strchr("), "fused take missing:\n{out}");
@@ -56013,6 +56048,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -56136,6 +56172,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -56221,6 +56258,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let positions = analyze_native_positions(&prog, &HashMap::new());
         let native = analyze_native_num_fns(&prog, &positions);
@@ -56303,6 +56341,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         // the analysis consults the POST-seed state (shir_to_c's
         // pipeline: analyze_var_types → frontend-int restore → seed)
@@ -56394,6 +56433,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let big = analyze_bigint_param_fns(&prog);
         assert!(big.contains("f"), "f not bigint-param: {big:?}");
@@ -56458,6 +56498,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let arr = analyze_array_return_fns(&prog);
         assert_eq!(arr.get("f").map(|s| s.as_str()), Some("f"), "f not array-return: {arr:?}");
@@ -56513,6 +56554,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         // the array must exist as a plain array for the trigger
         // (registered via setArray assigns, like the frontend emits)
@@ -56674,6 +56716,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("uint32_t _hv"), "bound temp not narrowed:\n{out}");
@@ -56756,6 +56799,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         // positive: isqrt bound + init/step only → uint32_t i.
@@ -56831,6 +56875,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("uint16_t xs["), "len() forced string storage:\n{out}");
@@ -56894,6 +56939,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         let out = shir_to_c(&prog_of(vec![
@@ -56989,6 +57035,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -57043,6 +57090,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         // indexed store in either form: the legacy `_sh_arr_set` string
@@ -57097,6 +57145,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(
@@ -57142,6 +57191,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -57376,6 +57426,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -58028,6 +58079,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -58350,6 +58402,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         // _t assigned+read only at top level → main local. (Two
@@ -58419,6 +58472,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         let out = shir_to_c(&prog_of(test_call("-f somefile")));
@@ -58540,6 +58594,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         let out = shir_to_c(&prog_of(
@@ -58846,6 +58901,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let vt = HashMap::new();
         let big = BTreeSet::new();
@@ -58916,6 +58972,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         // three STRING literals, no appends → exact small decl (not
@@ -59035,6 +59092,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         fn echo_expr(e: IrExpr) -> IrStmt {
@@ -59203,6 +59261,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_c(&prog);
         assert!(out.contains("capacity exceeded: big"), "no cap refusal:\n{out}");
@@ -59332,6 +59391,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         // proven literal assign → guard dropped.
@@ -59604,6 +59664,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             };
             let out = shir_to_c(&prog);
             assert!(
@@ -59917,6 +59978,7 @@ mod c_render_pin_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         demote_unset_scalars(&mut prog);
         assert!(

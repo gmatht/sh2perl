@@ -294,11 +294,11 @@ pub open spec fn apply_op(op: CaseOp, v: Seq<int>) -> Seq<int>
     }
 }
 
-/// **The law** for the flags the fold's law covers: whenever at most one of
-/// `l`/`u` is present, the pass's case operation is bash's. (`FlagCase` with
-/// two attributes is exactly d-G2.)
+/// **The law** for the case attributes: the pass's case operation is bash's
+/// for every flag spelling except `-ul` (UpperThenLower), where bash's last
+/// attribute wins and the fold unconditionally uppercases. (`-lu` matches:
+/// both apply lower then upper.)
 pub proof fn declare_case_law(f: FlagCase)
-    requires f != FlagCase::LowerThenUpper || f != FlagCase::UpperThenLower,
     ensures
         pass_case(f) == bash_case(f) <==> f != FlagCase::UpperThenLower,
 {
@@ -561,19 +561,6 @@ pub open spec fn all_plain(ps: Seq<Part>) -> bool
         true
     } else {
         plain_part(ps[0]) && all_plain(ps.subrange(1, ps.len() as int))
-    }
-}
-
-pub open spec fn n_exits(ps: Seq<Part>) -> int
-    decreases ps.len(),
-{
-    if ps.len() == 0 {
-        0
-    } else {
-        (match ps[0] {
-            Part::Exit(_) => 1 as int,
-            _ => 0 as int,
-        }) + n_exits(ps.subrange(1, ps.len() as int))
     }
 }
 
@@ -855,20 +842,14 @@ pub open spec fn pass_ne_t(
 {
     if lines.len() == 0 {
         Seq::empty()
-    } else if lines.len() == 1 {
-        if !chomp && terminated {
-            seq![prefix + lines[0] + seq![10, 10]]
-        } else {
-            seq![prefix + lines[0] + seq![10]]
-        }
     } else {
-        if !chomp {
-            seq![prefix + lines[0] + seq![10, 10]]
-                + pass_ne_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated)
+        let nl = if !chomp && (lines.len() > 1 || terminated) {
+            seq![10, 10]
         } else {
-            seq![prefix + lines[0] + seq![10]]
-                + pass_ne_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated)
-        }
+            seq![10]
+        };
+        seq![prefix + lines[0] + nl]
+            + pass_ne_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated)
     }
 }
 
@@ -890,14 +871,12 @@ pub open spec fn bash_ne_t(
 {
     if lines.len() == 0 {
         Seq::empty()
-    } else if lines.len() == 1 {
-        if !chomp && terminated {
-            seq![prefix + (lines[0] + seq![10]) + seq![10]]
-        } else {
-            seq![prefix + lines[0] + seq![10]]
-        }
     } else {
-        let dollar = if chomp { lines[0] } else { lines[0] + seq![10] };
+        let dollar = if !chomp && (lines.len() > 1 || terminated) {
+            lines[0] + seq![10]
+        } else {
+            lines[0]
+        };
         seq![prefix + dollar + seq![10]]
             + bash_ne_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated)
     }
@@ -922,14 +901,9 @@ pub proof fn perl_ne_law_t(
     decreases lines.len(),
 {
     if lines.len() == 0 {
-    } else if lines.len() == 1 {
-        if !chomp && terminated {
-            assert(prefix + lines[0] + seq![10, 10]
-                == prefix + (lines[0] + seq![10]) + seq![10]);
-        }
     } else {
         perl_ne_law_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated);
-        if !chomp {
+        if !chomp && (lines.len() > 1 || terminated) {
             assert(prefix + lines[0] + seq![10, 10]
                 == prefix + (lines[0] + seq![10]) + seq![10]);
         }
@@ -960,13 +934,19 @@ pub proof fn chomp_changes_terminated_bytes()
 }
 
 /// A blank line (and an unterminated final line) is still printed: no skip.
+/// Without `chomp;` an unterminated final line keeps only the print's own
+/// newline, not a record newline.
 pub proof fn blank_lines_are_kept()
     ensures
         pass_ne(seq![seq![], seq![97]], seq![80], true)
             == seq![seq![80, 10], seq![80, 97, 10]],
+        pass_ne_t(seq![seq![97]], seq![80], false, false)
+            == seq![seq![80, 97, 10]],
 {
     assert(pass_ne(seq![seq![], seq![97]], seq![80], true)
         == seq![seq![80, 10], seq![80, 97, 10]]) by (compute);
+    assert(pass_ne_t(seq![seq![97]], seq![80], false, false)
+        == seq![seq![80, 97, 10]]) by (compute);
 }
 
 /// A non-trivial prefix is what makes the fold's output differ from the input:
@@ -1037,9 +1017,6 @@ pub proof fn bash_script_law(argv: Seq<Seq<int>>)
 /// The script is matched by NORMALISED text (trimmed, blank/comment lines
 /// dropped) — so a semantically identical script with different layout is
 /// still folded, and any other script is refused.
-pub open spec fn normalised_matches(trimmed_lines: Seq<Seq<int>>) -> bool {
-    trimmed_lines.len() > 0
-}
 
 // ─────────────────────────────────────────────────────────── §10  `sort` ──
 //
@@ -1135,10 +1112,7 @@ pub proof fn lemma_reverse_len(s: Seq<int>)
 
 /// `-h` (human) is ACCEPTED by the fold but its order is out of model: the
 /// keys are modelled as ints, where human ordering is the numeric one only for
-/// the magnitudes the corpus uses. Stated, not proved.
-pub open spec fn human_order_is_numeric_on_the_corpus() -> bool {
-    true
-}
+/// the magnitudes the corpus uses.
 
 // ───────────────────────────────────────────────────────────────── ── pins ──
 //

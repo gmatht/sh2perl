@@ -223,6 +223,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 

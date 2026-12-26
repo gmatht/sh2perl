@@ -1254,8 +1254,15 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     // miss C-typed vars (triage-python 20260814-1425xx cluster: getVar
     // stubs for Int32 vars the analysis never lifted). Mirror of the
     // shir_json.rs serialization rule: analyze only when empty.
-    if prog.var_types.is_empty() {
-        prog.var_types = crate::shir::analyze_var_types(&prog);
+    // Merge: frontend-provided sized var_types take precedence;
+    // analyze_var_types fills in names the frontend left untyped.
+    let provided: std::collections::HashSet<String> =
+        prog.var_types.iter().map(|(n, _)| n.clone()).collect();
+    let analyzed = crate::shir::analyze_var_types(&prog);
+    for (n, t) in analyzed {
+        if !provided.contains(&n) {
+            prog.var_types.push((n, t));
+        }
     }
     // Typed shared rewrite (the loop-int-lift OFFER's first consumer): an
     // Int-typed loop variable over a literal decimal list takes integer

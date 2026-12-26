@@ -144,6 +144,17 @@ fn program_from_value(v: &Value) -> Result<IrProgram, String> {
             .collect(),
         _ => vec![],
     };
+    let var_int_widths = match obj.get("var_int_widths") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| {
+                let n = v.get("name")?.as_str()?.to_string();
+                let w = v.get("width")?.as_str()?.to_string();
+                Some((n, w))
+            })
+            .collect(),
+        _ => vec![],
+    };
     Ok(IrProgram {
         imports,
         requires,
@@ -156,6 +167,7 @@ fn program_from_value(v: &Value) -> Result<IrProgram, String> {
         var_lifetimes,
         var_nospace,
         var_bash_env,
+        var_int_widths,
         var_storage: Vec::new(),
     })
 }
@@ -1760,6 +1772,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json_raw(&prog);
         assert!(json.contains("\"kind\":\"Float\""), "json: {json}");
@@ -1806,6 +1819,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             };
             let json = crate::shir_json::shir_to_shir_json_raw(&prog);
             assert!(
@@ -1884,6 +1898,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json_raw(&prog);
         assert!(json.contains("\"type\":\"ForInit\""), "json: {json}");
@@ -2116,6 +2131,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let json = shir_to_shir_json(&prog);
         // valid
@@ -2203,6 +2219,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         let json = crate::shir_json::shir_to_shir_json_raw(&mk());
@@ -2386,6 +2403,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json_raw(&prog);
         assert!(json.contains("\"type\":\"Asm\""), "json: {json}");
@@ -2450,6 +2468,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json_raw(&prog);
         assert!(json.contains("\"asm\":{\"clobbers\":[],\"inputs\":[],\"outputs\":[],\"template\":\"myx\""), "json: {json}");

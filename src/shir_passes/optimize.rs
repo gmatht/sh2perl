@@ -2294,6 +2294,7 @@ mod tests {
             var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             imports: vec![],
             requires: vec![],
             stmts: vec![IrStmt::Assign {
@@ -2330,6 +2331,7 @@ mod tests {
             var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             imports: vec![],
             requires: vec![],
             stmts: vec![IrStmt::Assign {
@@ -2366,6 +2368,7 @@ mod tests {
             var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             imports: vec![],
             requires: vec![],
             stmts: vec![IrStmt::Assign {
@@ -2413,6 +2416,7 @@ mod tests {
             var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             imports: vec![],
             requires: vec![],
             stmts,

@@ -77,6 +77,10 @@ pub enum IrType {
     UInt32,
     /// C `unsigned long long` — unsigned 64-bit. Serialized as `{"kind": "UInt64"}`.
     UInt64,
+    /// C `__int128` — signed 128-bit, wraps mod 2^128. Serialized as `{"kind": "Int128"}`.
+    Int128,
+    /// C `unsigned __int128` — unsigned 128-bit, wraps mod 2^128. Serialized as `{"kind": "UInt128"}`.
+    UInt128,
 }
 
 impl IrType {
@@ -87,6 +91,7 @@ impl IrType {
         match self {
             IrType::Int32 | IrType::UInt32 => Some(4),
             IrType::Int64 | IrType::UInt64 => Some(8),
+            IrType::Int128 | IrType::UInt128 => Some(16),
             _ => None,
         }
     }
@@ -109,14 +114,19 @@ impl serde::Serialize for IrType {
             IrType::AsciiStr
             | IrType::Int32
             | IrType::Int64
+            | IrType::Int128
             | IrType::UInt32
-            | IrType::UInt64 => {
+            | IrType::UInt64
+            | IrType::UInt128 => {
                 use serde::ser::SerializeStruct;
                 let kind = match self {
                     IrType::AsciiStr => "AsciiStr",
                     IrType::Int32 => "Int32",
                     IrType::Int64 => "Int64",
+                    IrType::Int128 => "Int128",
                     IrType::UInt32 => "UInt32",
+                    IrType::UInt64 => "UInt64",
+                    IrType::UInt128 => "UInt128",
                     _ => "UInt64",
                 };
                 let mut st = s.serialize_struct("IrType", 1)?;
@@ -170,8 +180,10 @@ impl<'de> serde::Deserialize<'de> for IrType {
                     Some("AsciiStr") => Ok(IrType::AsciiStr),
                     Some("Int32") => Ok(IrType::Int32),
                     Some("Int64") => Ok(IrType::Int64),
+                    Some("Int128") => Ok(IrType::Int128),
                     Some("UInt32") => Ok(IrType::UInt32),
                     Some("UInt64") => Ok(IrType::UInt64),
+                    Some("UInt128") => Ok(IrType::UInt128),
                     _ => Err(serde::de::Error::custom(
                         "expected {\"kind\":\"Float\",\"width\":N} or {\"kind\":\"Int32\"} etc.",
                     )),
@@ -1247,6 +1259,13 @@ pub struct IrProgram {
     /// backends that ignore it are unaffected.  Sorted for deterministic
     /// serialization.
     pub var_bash_env: Vec<String>,
+    /// Conservative integer-width annotations (additive, advisory only):
+    /// per variable, the declared Rust integer width ("i8".."i128" /
+    /// "u8".."u128"). Populated by the rust frontend from cx.vars. Used by
+    /// the core only for rendering/optimization hints (i64-omit, loop-int-lift);
+    /// never consulted by arithmetic or BigInt-homing. Existing backends ignore
+    /// it. Sorted by name for deterministic serialization.
+    pub var_int_widths: Vec<(String, String)>,
 }
 
 // ── Backend: IR → Perl text ─────────────────────────────────────────
@@ -19740,6 +19759,7 @@ impl IrProgram {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 }
@@ -20465,6 +20485,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let perl = shir_to_perl(&prog);
         assert!(perl.contains("use Carp;"), "{perl}");

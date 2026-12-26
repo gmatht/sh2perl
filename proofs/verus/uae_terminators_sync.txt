@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: uae_terminators
-# source sha: shir=a782f4f479c3 transforms/unreachable_after_exit=deaa467b4b41  proof sha: cbf6bc70ea64
+# source sha: shir=49eba27daf49 transforms/unreachable_after_exit=deaa467b4b41  proof sha: 410a91c9e7c8
 
 [pins]
 pin pin_break_call_escapes -> test pin_break_call_escapes: MAPPED

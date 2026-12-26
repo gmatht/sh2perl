@@ -703,7 +703,7 @@ pub fn analyze_bigint_homed(prog: &IrProgram) -> HashSet<String> {
     let is_int_typed = |v: &str| {
         prog.var_types
             .iter()
-            .any(|(n, ty)| n == v && matches!(ty, IrType::Int))
+            .any(|(n, ty)| n == v && matches!(ty, IrType::Int | IrType::Int64 | IrType::UInt64))
     };
     let mut homed: HashSet<String> = HashSet::new();
     for _round in 0..=64 {
@@ -8094,6 +8094,7 @@ pub fn ast_to_ir_pre_transforms(commands: &[Command], lines: &[usize]) -> IrProg
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
     };
     prog
 }
@@ -8210,6 +8211,7 @@ pub fn ast_to_ir_raw(commands: &[Command]) -> IrProgram {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
     }
 }
 
@@ -12497,7 +12499,15 @@ pub fn analyze_i64_omittable(prog: &IrProgram) -> I64OmitInfo {
     use std::collections::HashSet;
 
     let ranges = analyze_var_ranges(prog);
-    let widths = analyze_widths(&prog.stmts, &ranges);
+    let mut widths = analyze_widths(&prog.stmts, &ranges);
+    // Seed widths from declared integer widths (advisory): a declared
+    // i8/i16/i32 var cannot exceed i32, so it qualifies for i64-omit even
+    // when range analysis is conservative.
+    for (name, w) in &prog.var_int_widths {
+        if w == "i8" || w == "i16" || w == "i32" {
+            widths.insert(name.clone(), "i32".to_string());
+        }
+    }
 
     // Collect every variable name that appears as an array-index KEY in
     // the IR. The Rust backend renders index keys as i64 temporaries
@@ -22145,7 +22155,10 @@ pub fn arith_fully_bigint(a: &ArithAst) -> bool {
     match a {
         ArithAst::Num(_) => true64_enabled(),
         ArithAst::Var(n) | ArithAst::Ident(n) => {
-            true64_int_var(n) || slot_var_index(n).is_some() || bigint_homed_var(n)
+            true64_int_var(n)
+                || slot_var_index(n).is_some()
+                || bigint_homed_var(n)
+                || matches!(var_type_of(n), Some(IrType::Int64) | Some(IrType::UInt64))
         }
         ArithAst::Cast { ty, .. } => matches!(ty, IrType::Int64 | IrType::UInt64),
         ArithAst::Index { .. } => false,
@@ -35361,6 +35374,18 @@ pub fn shir_to_estree(prog: &IrProgram) -> Program {
     // treat a BARE var read as BigInt (t87_bignum: `x // 7` with x =
     // 2**100 — the var is homed by its Cast{Int64} assignments, so the
     // native BigInt `/` arm fires instead of the sh2.idiv helper).
+    // C typed vars (frontend-emitted var_types): the arith read coercion
+    // for Int64/UInt64 vars uses BigInt (Number would round past 2^53).
+    // `--true64` adds the out-of-range bash vars (non-slot ones) as Int64.
+    // Set BEFORE analyze_bigint_homed so arith_fully_bigint can consult
+    // var_type_of during the homing fixpoint.
+    let mut vt: HashMap<String, IrType> = prog.var_types.iter().cloned().collect();
+    for v in &true64_int {
+        if !true64_slots.contains_key(v) {
+            vt.insert(v.clone(), IrType::Int64);
+        }
+    }
+    *VAR_TYPES.lock().unwrap() = Some(vt);
     let homed = analyze_bigint_homed(prog);
     *BIGINT_HOMED.lock().unwrap() = Some(homed);
     // NONZERO-DIVISOR proof (shared shIR analysis): a var whose proven
@@ -35485,16 +35510,7 @@ pub fn shir_to_estree(prog: &IrProgram) -> Program {
     let str: HashSet<String> = str.iter().filter(|v| js_bindable(v)).cloned().collect();
     *LIFTED_NUMERIC.lock().unwrap() = Some(num);
     *LIFTED_STRING.lock().unwrap() = Some(str);
-    // C typed vars (frontend-emitted var_types): the arith read coercion
-    // for Int64/UInt64 vars uses BigInt (Number would round past 2^53).
-    // `--true64` adds the out-of-range bash vars (non-slot ones) as Int64.
-    let mut vt: HashMap<String, IrType> = prog.var_types.iter().cloned().collect();
-    for v in &true64_int {
-        if !true64_slots.contains_key(v) {
-            vt.insert(v.clone(), IrType::Int64);
-        }
-    }
-    *VAR_TYPES.lock().unwrap() = Some(vt);
+    // (VAR_TYPES already set before analyze_bigint_homed above.)
     // INT-ITEM arrays (shared shIR analysis): an array variable whose
     // every write (setArray / setArrayAppend, anywhere in the program)
     // carries PROVABLY-integer elements — an Int literal, a bash arith
@@ -68478,6 +68494,7 @@ mod const_analysis_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         analyze_var_const(&prog)
     }
@@ -68960,6 +68977,7 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let prog = IrProgram {
             stmts: vec![
@@ -69202,6 +69220,7 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
             var_lifetimes: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         // bare try/except: TryStatement + CatchClause + instanceof ladder
         // + signal guard + rethrow
@@ -69295,6 +69314,7 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
             var_lifetimes: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let json = serde_json::to_string(&shir_to_estree(&prog)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -69484,6 +69504,7 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let r = analyze_var_ranges(&prog);
         assert!(!r.contains_key("flag"));
@@ -70224,6 +70245,7 @@ mod sink_context_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         assert_eq!(
             analyze_fn_sink_contexts(&prog).get("f").copied(),
@@ -70263,6 +70285,7 @@ mod sink_context_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         assert_eq!(
             analyze_fn_sink_contexts(&prog).get("f").copied(),
@@ -70534,6 +70557,7 @@ mod bigint_hoist_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -71429,6 +71453,7 @@ mod static_word_list_tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         };
         let v = analyze_loop_var_escapes(&mk(vec![]));
@@ -71490,6 +71515,7 @@ mod static_word_list_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let v = analyze_static_arrays(&prog);
         assert_eq!(
@@ -71534,6 +71560,7 @@ mod static_word_list_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let v = analyze_static_arrays(&prog);
         assert!(v.get("xs").is_none(), "appended array marked static: {v:?}");
@@ -71566,6 +71593,7 @@ mod static_word_list_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         // the old position-keyed verdict is gone; a For over a NAMED
         // static array is covered by analyze_static_arrays (below). This
@@ -71601,6 +71629,7 @@ mod const_len_array_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -71796,6 +71825,7 @@ mod unread_status_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -72001,6 +72031,7 @@ mod whole_argv_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -72091,6 +72122,7 @@ mod shift_offset_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -72257,6 +72289,7 @@ mod named_param_emission_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmts: vec![IrStmt::Function {
                 name: "isYes".to_string(),
                 params: vec!["s".to_string()],
@@ -72382,6 +72415,7 @@ mod record_store_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmts: vec![IrStmt::Assign {
                 targets: vec![crate::ir::AssignTarget {
                     var: var.to_string(),

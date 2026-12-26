@@ -40131,6 +40131,7 @@ mod tests {
                 var_storage: vec![],
                 var_nospace: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
             }
         }
         let dead = shir_to_rust(&prog(false));
@@ -40211,6 +40212,7 @@ mod tests {
             var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let mut big = BTreeSet::new();
         collect_bigint_vars(&prog.stmts, &prog.subs, &mut big);
@@ -40825,6 +40827,7 @@ echo \"n=$# 1=[$1]\"\n";
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_rust(&prog);
         assert!(!out.contains("__SH_RC"), "dead rc kept:\n{out}");
@@ -41025,6 +41028,7 @@ echo \"n=$# 1=[$1]\"\n";
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_rust(&prog);
         // A runtime-free program (setArray + direct output) lowers the
@@ -41093,6 +41097,7 @@ echo \"n=$# 1=[$1]\"\n";
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_rust(&prog);
         assert!(
@@ -41982,6 +41987,7 @@ echo \"n=$# 1=[$1]\"\n";
             var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -42008,6 +42014,7 @@ echo \"n=$# 1=[$1]\"\n";
             var_storage: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         }
     }
 
@@ -48170,6 +48177,7 @@ rm -f /tmp/sh2_stdin_battery.txt\n";
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
         };
         let out = shir_to_rust(&prog);
         assert!(!out.contains("__sh_puts"), "sink helper kept:\n{out}");

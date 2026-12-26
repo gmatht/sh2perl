@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_status_folds
-# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: bba0deb4c775
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: 68bf1868fefc
 
 [pins]
 pin pin_bash_script_args -> test pin_bash_script_args: MAPPED

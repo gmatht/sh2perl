@@ -207,13 +207,16 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
     })
     .into_iter()
     .filter(|(_, k)| matches!(k, crate::ir::VarKind::Const))
     .map(|(n, _)| n)
     .collect();
 
-    let dead: Vec<String> = writes
+    // Keep `dead` as a HashSet so `purge`'s membership tests are O(1)
+    // instead of O(n) slice scans (called on every statement).
+    let dead: HashSet<String> = writes
         .iter()
         .filter(|v| {
             if reads.contains(*v) || escapes.contains(*v) {
@@ -1032,7 +1035,7 @@ fn arith_pure(a: &ArithAst) -> bool {
 /// Recursively remove statements that only touch dead vars. Returns
 /// `None` when the statement is dropped, `Some` (possibly with trimmed
 /// nested bodies) when kept.
-fn purge(st: IrStmt, dead: &[String]) -> Option<IrStmt> {
+fn purge(st: IrStmt, dead: &HashSet<String>) -> Option<IrStmt> {
     match st {
         IrStmt::Assign { targets, expr, .. } => {
             // An assignment's RHS is evaluated even when its destination is
