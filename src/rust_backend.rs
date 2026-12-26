@@ -44635,7 +44635,7 @@ echo \"[${u//#a/Q}]\"\n";
         const NOT_OFFERED: &[&str] = &[
             "AddressOf", "Argv", "CgoCall", "CharExtract", "CloneDeep", "CutAt", "Deref",
             "ElementRead", "ErrLine", "FieldGrab", "FieldRead", "FieldStrip", "FieldStripEnd",
-            "MapLiteral", "ReadLine", "Spread", "StrSplice",
+            "FieldWrite", "MapLiteral", "ReadLine", "Spread", "StrSplice",
             "Substitute", "TypeAssert",
         ];
 

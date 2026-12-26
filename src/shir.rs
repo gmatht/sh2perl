@@ -22187,6 +22187,67 @@ fn arith_has_cast(a: &ArithAst) -> bool {
     }
 }
 
+/// Does a bare variable read render as a JS BigInt? Mirrors the read arms
+/// in [`arith_var_read`]: `--true64` vars, slots, bigint-homed vars, and
+/// frontend-emitted Int64/UInt64 `var_types` all read BigInt.
+fn arith_var_renders_bigint(name: &str) -> bool {
+    true64_int_var(name)
+        || slot_var_index(name).is_some()
+        || bigint_homed_var(name)
+        || matches!(var_type_of(name), Some(IrType::Int64 | IrType::UInt64))
+}
+
+/// Does an arith tree render a BigInt value somewhere? Used to widen the
+/// sibling operand of a mixed Number/BigInt operation: JS arithmetic and
+/// bitwise operators throw on mixed arity.
+fn arith_renders_bigint(a: &ArithAst) -> bool {
+    match a {
+        ArithAst::Num(_) | ArithAst::Ident(_) | ArithAst::Index { .. } | ArithAst::Sizeof(_) => {
+            false
+        }
+        ArithAst::Var(n) => arith_var_renders_bigint(n),
+        ArithAst::Cast { ty, .. } => matches!(ty, IrType::Int64 | IrType::UInt64),
+        ArithAst::Bin { op, lhs, rhs } => {
+            if matches!(
+                op.as_str(),
+                "<" | "<=" | ">" | ">=" | "==" | "!=" | "&&" | "||"
+            ) {
+                false
+            } else {
+                arith_renders_bigint(lhs) || arith_renders_bigint(rhs)
+            }
+        }
+        ArithAst::Un { op, arg } => *op != "!" && arith_renders_bigint(arg),
+        ArithAst::Cond { then, else_, .. } => {
+            arith_renders_bigint(then) || arith_renders_bigint(else_)
+        }
+        ArithAst::Assign { var, rhs, .. } => {
+            arith_renders_bigint(rhs) || arith_var_renders_bigint(var)
+        }
+        ArithAst::IncDec { var, .. } => arith_var_renders_bigint(var),
+    }
+}
+
+/// Render an operand in the BigInt domain: keep BigInt-producing trees as
+/// they are, emit exact BigInt literals, use the exact store read for a
+/// plain variable, and coerce other Number expressions via `BigInt(...)`.
+fn arith_to_bigint_estree(a: &ArithAst) -> Expr {
+    if arith_renders_bigint(a) {
+        return arith_to_estree(a);
+    }
+    match a {
+        ArithAst::Num(n) => bigint_lit_expr(*n),
+        ArithAst::Var(_) => arith_bigint_safe_operand(a),
+        _ => Expr::CallExpression {
+            callee: Box::new(Expr::Identifier {
+                name: "BigInt".to_string(),
+            }),
+            arguments: vec![arith_to_estree(a)],
+            optional: false,
+        },
+    }
+}
+
 /// Dual-loop versioning: when >0, EVERY arith render wraps its leaves
 /// `Cast(Int64, …)` (the --true64 treatment) regardless of the flag —
 /// the wide arm of a versioned loop must be exact-i64 even though the
@@ -22368,7 +22429,12 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
         // assigned one for plain vars). The RHS is provably write-free
         // (see arith_lowerable).
         ArithAst::Assign { var, op, rhs } => {
-            let rhs_e = arith_to_estree(rhs);
+            let any_big = arith_var_renders_bigint(var) || arith_renders_bigint(rhs);
+            let rhs_e = if any_big && !arith_renders_bigint(rhs) {
+                arith_to_bigint_estree(rhs)
+            } else {
+                arith_to_estree(rhs)
+            };
             // `--true64` slot target: the native int64 element IS the
             // home — write the new value straight to the slot (the
             // store-write + read-back seq below would read the slot
@@ -22404,7 +22470,11 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
                     right: Box::new(rhs_e),
                 };
             }
-            let cur = arith_var_read(var);
+            let cur = if any_big && !arith_var_renders_bigint(var) {
+                arith_to_bigint_estree(&ArithAst::Var(var.clone()))
+            } else {
+                arith_var_read(var)
+            };
             let bin = |op: &'static str, l: Expr, r: Expr| Expr::BinaryExpression {
                 operator: op.to_string(),
                 left: Box::new(l),
@@ -22477,7 +22547,7 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
             // throws (the cstyle-for step / `((i++))` on an escalated
             // var; core request zsh-sh-go-20260814-134501).
             let int1 = || {
-                if true64_int_var(var) {
+                if arith_var_renders_bigint(var) {
                     bigint_lit_expr(1)
                 } else {
                     Expr::Literal {
@@ -22563,15 +22633,14 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
                 // must read exactly (`BigInt(read || 0)`, not the rounding
                 // `Number(read) || 0`). No-cast pairs (the t88 i53 loop)
                 // render exactly as before.
-                let lhs_cast = arith_has_cast(lhs);
-                let rhs_cast = arith_has_cast(rhs);
-                let lhs_e = if rhs_cast {
-                    arith_bigint_safe_operand(lhs)
+                let any_big = arith_renders_bigint(lhs) || arith_renders_bigint(rhs);
+                let lhs_e = if any_big {
+                    arith_to_bigint_estree(lhs)
                 } else {
                     arith_to_estree(lhs)
                 };
-                let r = if lhs_cast {
-                    arith_bigint_safe_operand(rhs)
+                let r = if any_big {
+                    arith_to_bigint_estree(rhs)
                 } else {
                     arith_to_estree(rhs)
                 };
@@ -22586,7 +22655,8 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
                 // maps to the same empty result). `%` is NOT tainted: the
                 // native `%` operator is BigInt-safe (a zero divisor NaN
                 // flows to the arithEval boundary like bash's abort).
-                let may_bigint = arith_has_cast(lhs)
+                let may_bigint = any_big
+                    || arith_has_cast(lhs)
                     || arith_has_cast(rhs)
                     || arith_has_var_read(lhs)
                     || arith_has_var_read(rhs);
@@ -22705,15 +22775,14 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
                 // pairs render exactly as before; comparisons keep loose
                 // `==` (mixed compares by value, no throw) and are
                 // untouched.
-                let lhs_cast = arith_has_cast(lhs);
-                let rhs_cast = arith_has_cast(rhs);
-                let lhs_e = if rhs_cast {
-                    arith_bigint_safe_operand(lhs)
+                let any_big = arith_renders_bigint(lhs) || arith_renders_bigint(rhs);
+                let lhs_e = if any_big {
+                    arith_to_bigint_estree(lhs)
                 } else {
                     arith_to_estree(lhs)
                 };
-                let r = if lhs_cast {
-                    arith_bigint_safe_operand(rhs)
+                let r = if any_big {
+                    arith_to_bigint_estree(rhs)
                 } else {
                     arith_to_estree(rhs)
                 };
@@ -22747,15 +22816,14 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
                 // Cast, widen the other side via arith_bigint_safe_operand so
                 // a direct-Var store read becomes BigInt(read || 0) (exact)
                 // instead of the rounding Number(read) || 0.
-                let lhs_cast = arith_has_cast(lhs);
-                let rhs_cast = arith_has_cast(rhs);
-                let lhs_e = if rhs_cast {
-                    arith_bigint_safe_operand(lhs)
+                let any_big = arith_renders_bigint(lhs) || arith_renders_bigint(rhs);
+                let lhs_e = if any_big {
+                    arith_to_bigint_estree(lhs)
                 } else {
                     arith_to_estree(lhs)
                 };
-                let rhs_e = if lhs_cast {
-                    arith_bigint_safe_operand(rhs)
+                let rhs_e = if any_big {
+                    arith_to_bigint_estree(rhs)
                 } else {
                     arith_to_estree(rhs)
                 };
@@ -22777,10 +22845,21 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
                     }),
                 }
             } else {
+                let any_big = arith_renders_bigint(lhs) || arith_renders_bigint(rhs);
+                let lhs_e = if any_big {
+                    arith_to_bigint_estree(lhs)
+                } else {
+                    arith_to_estree(lhs)
+                };
+                let rhs_e = if any_big {
+                    arith_to_bigint_estree(rhs)
+                } else {
+                    arith_to_estree(rhs)
+                };
                 Expr::BinaryExpression {
                     operator: op.to_string(),
-                    left: Box::new(arith_to_estree(lhs)),
-                    right: Box::new(arith_to_estree(rhs)),
+                    left: Box::new(lhs_e),
+                    right: Box::new(rhs_e),
                 }
             }
         }
