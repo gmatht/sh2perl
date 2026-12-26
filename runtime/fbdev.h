@@ -183,6 +183,10 @@ void fb_span(int y, int x0, int n, int r, int g, int b);
  * a malformed line. The per-pixel rules are the bash program's; only the
  * loop moved (see the transcription note in fbdev.c). */
 int  fb_tris(const char *payload);
+/* Build and upload the shell texstore for the GPU tris shader.
+ * Called by fb_tris and by the split _sh_gpu_tris path so binding 2
+ * always points at the current texture data before sampling. */
+int  fb_tris_ensure_texstore(void);
 
 /* Draw one frame's world payload and flush it NOW: the GPU path when
  * SH2_FB_GPU=1 and the host is usable, the CPU rasterizer otherwise.
@@ -229,6 +233,17 @@ void fb_blend_px(int x, int y, int r, int g, int b, int a);
  * pixel. Opaque quads coalesce to fb_span runs. */
 void fb_quad_fill(int x0, int y0, int x1, int y1, int x2, int y2,
                   int x3, int y3, int cr, int cg, int cb, int ca);
+/* Float-corner (milli-pixel) twin of fb_quad_fill for rotated quads:
+ * oracle canvas coverage is float corners + pixel-centre test. */
+void fb_quad_fill_milli(long long x0, long long y0, long long x1,
+                        long long y1, long long x2, long long y2,
+                        long long x3, long long y3,
+                        int cr, int cg, int cb, int ca);
+/* Rotated rect, oracle-exact float geometry from the record's micro
+ * units (centre/extents/degrees x1e6). */
+void fb_rot_quad_fill(long long cxm, long long cym, long long wm,
+                      long long hm, long long degm,
+                      int cr, int cg, int cb, int ca);
 
 /* The camera in the units a fixed-point shell renderer already has:
  * x/y/z and shift in MICRO world units, yaw in MILLI-degrees. Same
@@ -344,6 +359,17 @@ void fb_frag_color(int texidx, int shade, int tr, int tg, int tb,
  * canvas. Getting that wrong makes every HUD element the size of the
  * screen, which is a spectacular failure rather than a subtle one. */
 void fb_overlay(const char *payload);
+void fb_rect(double cx, double cy, double w, double h,
+             double r, double g, double b, double a);
+void fb_text_cell_milli(int cx_milli, int cy_milli,
+                        int w_ndc_micro, int h_ndc_micro,
+                        double r, double g, double b);
+/* A whole 3x5 glyph in one call: glyph INDEX, the top-left ink cell's
+ * centre in MILLI-NDC (0..2000 = -1..1, fmt_ndc's own units), the cell
+ * pitch in the same units, and the colour. The bitmap is the device's
+ * mirror of the game's GFONT; see fbdev.c for why the index is enough. */
+void fb_draw_char_5x3(int glyph, int bx, int by, int px, int py,
+                      double r, double g, double b);
 
 /* The alpha of one PERSISTENT layer pixel, right now. See fbdev.c: the
  * flash layer is cleared as it composites, so its state cannot be read
@@ -416,6 +442,52 @@ const char *fb_window_msg(void);
  * composites, or paint it under the read-back — a missing HUD with no
  * error anywhere. fb_hud_layer(0) always returns 0. */
 int  fb_hud_layer(int on);
+
+/* THE PERSISTENT HUD LAYER'S DAMAGE PRIMITIVES.
+ *
+ * fb_hud_layer leaves the dynamic layer's pixels in place between
+ * presents, so a caller edits it instead of repainting it:
+ *
+ *   fb_hud_erase(cx, cy, w, h)  clear that rect back to transparent (the
+ *                               static layer shows through again) — erase
+ *                               an element's old position before moving it
+ *   fb_hud_keep(cx, cy, w, h)   mark the rect as part of this frame's
+ *                               composite footprint, for an element that
+ *                               did not change and was not redrawn
+ *   fb_hud_invalidate()         discard the whole dynamic layer on the next
+ *                               activation (level start, resize, texture or
+ *                               settings change, first frame)
+ *
+ * Coordinates are MILLI-NDC (0..2000 across the canvas, +y up — the units
+ * fmt_ndc produces) and w/h are full extents in those units. Both are
+ * no-ops until fb_hud_layer(1) has activated a layer. A frame that is not
+ * ready simply skips them: fb_present composites the last complete HUD,
+ * which is the frame-pacing fallback. */
+int  fb_hud_erase(int cx, int cy, int w, int h);
+int  fb_hud_keep(int cx, int cy, int w, int h);
+int  fb_hud_invalidate(void);
+
+/* ── double-buffered HUD overlay RECORD production ───────────────────
+ *
+ * The GPU HUD overlay path turns the shell's overlay payloads into OvRecs
+ * and rasterizes them into the offscreen HUD layer. The game emits the HUD
+ * in many payloads per frame; recording each one as its own host pass is
+ * most of the HUD cost. These three calls add a double buffer between HUD
+ * record PRODUCTION and the present-time CONSUMPTION:
+ *
+ *   fb_hud_back()     start a fresh back set (erase/clear touches ONLY back)
+ *   fb_hud_commit()   publish the back set as the newest COMPLETE set
+ *   fb_hud_acquire()  select the front: newest complete, else the last one
+ *
+ * The front is what present composites. A frame whose new set has not been
+ * committed yet is therefore presented with the OLD HUD — one frame of HUD
+ * lag instead of a missing or half-drawn one. All three are no-ops unless
+ * `SH2_FB_HUD_THREAD` is set (to a value other than "0"), so the default
+ * path is unchanged. Implementation: the record-set section at the top of
+ * runtime/fb_gpu.c (selftest under FB_HUD_REC_SELFTEST). */
+int  fb_hud_back(void);
+int  fb_hud_commit(void);
+int  fb_hud_acquire(void);
 
 /* Dump the RAM surface as a binary P6 PPM (no-op when a real /dev/fb0
  * is open — that surface is the display, not a file). */

@@ -64,6 +64,49 @@
  * Unset, the answer is "yes if there is an X display to ask". */
 int  fbwin_open(int w, int h);
 
+/* HIDPI / COMPOSITOR SCALING, AND WHAT AN X11 WINDOW CAN AND CANNOT DO.
+ *
+ * On a compositor that scales X11 clients (Xwayland/KWin at 200% or at a
+ * fractional 1.45 on a 4K panel) an X window's pixels are LOGICAL: the X
+ * root is the panel's device size (e.g. 2784x1566) while the user's visible
+ * desktop is smaller (1920x1080), and Xwayland 24.x no longer reads the old
+ * per-window scale opt-out. So:
+ *
+ *   - The requested size is CLAMPED to the visible logical desktop
+ *     (_NET_DESKTOP_GEOMETRY, or root/scale when it is the same thing), at
+ *     open, on a resize, and on a ConfigureNotify. A window can therefore
+ *     never extend past the screen: measured on the real desktop, a
+ *     2560x2040 request used to become a 2559x2040 client at +639+41 on a
+ *     1920-wide logical desktop (right edge 3198, bottom 2081), with the
+ *     HUD off the panel. It is now 1920x1080 at 0,0.
+ *   - A window that fills the logical desktop is undecorated and pinned at
+ *     0,0. A request for the ROOT size on an integer-scaled compositor is
+ *     the native-fullscreen case instead: EWMH fullscreen returns the
+ *     panel's device pixels, so 4K content is presented 1:1 at 4K.
+ *   - When the clamp changes the size, the caller is told once through the
+ *     ordinary "resize WxH" message and re-renders at the clamped size, so
+ *     the image, the WSI surface extent (which Xwayland derives from the
+ *     window) and the render size stay one number. Until it acts, presents
+ *     are sampled down into the window rather than dropped.
+ *
+ * $FBWIN_SCALE overrides the detected scale. No EWMH desktop and no scale
+ * means no clamp (the request is left alone, as before). */
+
+/* THE SIZE A WINDOW OF w x h WILL ACTUALLY GET, WITHOUT OPENING ONE.
+ *
+ * fbdev allocates its pixel surface before the window exists, and the WSI
+ * swapchain is created from the window's extent at the first GPU present.
+ * Asking here lets the SURFACE be clamped with the window, so the runner
+ * and the swapchain agree from the first frame (a window clamped behind a
+ * larger runner is a present-path failure: measured SIGSEGV in the game's
+ * first HUD+WSI present). Fills ow and oh and returns 1 when the request had
+ * to be reduced to the visible desktop; returns 0 (leaving ow/oh at w/h)
+ * when it fits, when the request is the native-fullscreen case, or when
+ * there is no display/desktop to measure. The caller should still pass the
+ * ORIGINAL w,h to fbwin_open: that is what queues the "resize WxH" the game
+ * adopts so its own HUD/layout numbers follow. */
+int  fbwin_fit_size(int w, int h, int *ow, int *oh);
+
 /* Blit the w x h 0xAARRGGBB surface to the window and flush. Returns 1
  * when a blit happened, 0 when the window was not open or the frame
  * needed no redraw.
@@ -155,6 +198,8 @@ void fbwin_sync(void);
  * satisfied by our own bookkeeping. It is a window id, which is
  * meaningless off this display, and a game has no use for it. */
 unsigned long fbwin_window_id(void);
+/* The X11 Display* (opaque). NULL before the window exists. */
+void *fbwin_display(void);
 
 /* Non-zero when a window is open. A game can use this to pick a
  * frame's pacing (sleep when there is no window to vsync against)

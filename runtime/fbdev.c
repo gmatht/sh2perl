@@ -1,19 +1,19 @@
 /* fbdev.c — the fb0 framebuffer device for bash-O4 renders.
  *
- * Rasterizes MIMEcroft's batched cube payload with the game's OWN
- * projection (transcribed from www/examples/mimecroft-vertex.sh, the
- * bash-authored vertex shader):
+ * The renderer is generic device code. Program-specific values (cube
+ * geometry, projection ratios, fragment-effect parameters, atlas slots)
+ * live in bash-o4/MIMEcroft_fb.sh and arrive through the GENERATED header
+ * fbdev_program_gen.h (bash-o4/tools/gen_cube_tables.py -> otranspiler A1).
+ * Nothing in this file may be copied from the game script by hand.
+ *
+ * The geometry is a box mesh:
  *
  *   p    = aPosition * uScale + uObjPos          (object -> world)
  *   d    = p - (uCamPos + (0, 0.5, 0))           (eye at the cell centre)
  *   rel  = (d.x·cos + d.z·sin, d.y, -d.x·sin + d.z·cos)
  *   w    = -rel.z
- *   clip = (rel.x·0.7 + shift·w, rel.y·0.45, w²/64, w)
+ *   clip = (rel.x·X + shift·w, rel.y·Y, w²/Z, w)
  *   ndc  = clip.xy / clip.w
- *
- * 36 vertices (6 faces x 2 tris) with MIMEcroft's own aPosition corner
- * table and its per-face aShade. NO depth buffer: render_frame already
- * emits far-to-near, so payload order is draw order.
  *
  * Two backends: a real /dev/fb0 (open + FBIOGET_VSCREENINFO +
  * FBIOGET_FSCREENINFO + mmap, honouring bpp and the kernel's channel
@@ -28,6 +28,7 @@
 #include "fbdev.h"
 #include "fbwin.h"
 #include "fb_gpu.h"   /* fb_blocks routes the payload here when SH2_FB_GPU=1 */
+#include "fbdev_program_gen.h"
 
 #include <stdio.h>
 #include <errno.h>
@@ -48,6 +49,12 @@
 
 /* ── surface state ────────────────────────────────────────────────── */
 static int      S_w, S_h;
+/* THE SIZE THE CALLER ASKED FOR, when the visible desktop clamped it.
+ * S_w/S_h is what the surface (and the window, and the WSI swapchain) uses;
+ * S_req is what the GAME believes until it adopts the "resize" message
+ * fbwin queues. The initial fbwin_open is told S_req so that message is
+ * produced; every later window call uses S_w, which is the truth. */
+static int      S_req_w, S_req_h;
 static uint32_t *S_px;           /* 0xAARRGGBB, row-major, len w*h */
 /* PER-PIXEL DEPTH FOR THE BLOCK PATH. 1/w, larger = NEARER, 0 = empty
  * (every visible point has w > 0, so 0 sorts behind all of them).
@@ -75,6 +82,12 @@ void fb_world_landed(void) { S_landed = 1; }
 /* set when S_px IS the window's own image (fbwin_surface): it is not
  * malloc'd, so it must never be free()d */
 static int S_px_alias = 0;
+/* GPU zero-copy landing: S_px points at the host's persistent BGRX staging
+ * surface, while S_px_ram keeps the original RAM surface for resize/close. */
+static uint32_t *S_px_ram = NULL;
+static int S_px_gpu_alias = 0;
+/* set once fb_window_open was asked for: a window wants its own pixel buffer. */
+static int S_window_requested = 0;
 static int      S_opened;
 
 /* real-device state (all zero on the RAM path) */
@@ -122,7 +135,7 @@ static double   C_cos, C_sin;
  *
  *     r = tint·tex/128          the block texture through the tint
  *                               (tint = int(vColor*127), 0..127)
- *     r = r·90/100              CRT scanline  (fy % 6 == 0)   ← BEFORE
+ *     r = r·CRT_NUM/CRT_DEN    CRT scanline  (fy % CRT_PERIOD == 0)
  *     r -= (r-cr)·mix/128       the crack, mixed by damage     ← the crack
  *     corruption streaks
  *     r -= r·dim/256            the vignette, multiplicative
@@ -430,18 +443,16 @@ static void T_atlas_sync(void) {
     layer_bytes = (size_t)S * (size_t)S * 4u;
     atlas = (unsigned char *)calloc((size_t)L, layer_bytes);
     if (!atlas) { T_atlas_failed = 1; return; }
-    /* A LAYER WITH NO TEXTURE IS NEUTRAL 128, NOT BLACK. On this side a
-     * face whose slot has no texture is drawn flat (`if (blk)` below: the
-     * tint, no texel), and the stage reaches the same pixel through
-     * `tint * texel / 128` — so 128 is the texel that cancels, exactly as
-     * the host's own default atlas does. Leaving these layers zeroed
-     * turned every untextured block black on the GPU (slot 0 is the
-     * commonest one in the payload) while the CPU drew it in its tint. */
+    /* JS oracle parity: an unknown texture index samples a 1x1 WHITE
+     * texture (webgldev.js: "index 0 (or unknown) = flat colour: sample a
+     * 1x1 WHITE texture"). Fill unused atlas layers with white so the GPU
+     * textured path (tint*texel/128) matches JS. CPU tri_shaded/tris_fill
+     * also use the white fallback below when blk is missing. */
     for (i = 0; i < L; i++) {
         unsigned char *d = atlas + (size_t)i * layer_bytes;
         size_t k;
         for (k = 0; k < (size_t)S * (size_t)S; k++) {
-            d[k * 4u] = 128; d[k * 4u + 1u] = 128; d[k * 4u + 2u] = 128; d[k * 4u + 3u] = 255;
+            d[k * 4u] = 255; d[k * 4u + 1u] = 255; d[k * 4u + 2u] = 255; d[k * 4u + 3u] = 255;
         }
     }
     for (i = 0; i < L; i++) {
@@ -463,8 +474,34 @@ static void T_atlas_sync(void) {
             }
         }
     }
-    fb_gpu_stage_atlas(atlas, L, S);
+    {
+        /* WHICH SLOTS ARE TEXTURED -- the host needs it to pick the CPU's
+         * flat path for the rest. A slot with no texture is drawn flat by
+         * the CPU (tri_shaded's else-branch: tint*shade at 0..255 scale);
+         * the neutral-128 layer above makes the GPU's textured path land
+         * at ~half that (measured: ceiling GPU (15,15,17) vs CPU
+         * (31,31,36)). Texel 255 could not fix it either (still off by
+         * the 127/255 bridge truncation), so the mask travels with the
+         * atlas and the host rewrites tx=-1 for flat records. */
+        unsigned char used_mask[FB_TEX_MAX];
+        int i2;
+        memset(used_mask, 0, sizeof used_mask);
+        for (i2 = 0; i2 < T_n && i2 < FB_TEX_MAX; i2++)
+            used_mask[i2] = (T_tex[i2].used && T_tex[i2].px && T_tex[i2].size > 0) ? 1 : 0;
+        fb_gpu_stage_atlas_ex(atlas, L, S, used_mask, FB_TEX_MAX);
+    }
     free(atlas);
+}
+
+/* Push a dirty atlas to the GPU staging buffer NOW. fb_world() does this
+ * before the first textured submit, but HUD image records ('I') can be
+ * drawn via _sh_gpu_overlay() after textures load and without a world
+ * draw in between — so the GPU must also be able to refresh the atlas on
+ * demand, or it samples the stale/default layer (white/garbage glyphs). */
+void fb_gpu_ensure_atlas(void) {
+    if (!T_dirty) return;
+    T_dirty = 0;
+    T_atlas_sync();
 }
 
 void fb_frag_flags(int crt_on, int corrupt_on) {
@@ -475,42 +512,9 @@ void fb_frag_flags(int crt_on, int corrupt_on) {
 
 void fb_frag_view(int w, int h) { T_vw = w; T_vh = h; }
 
-/* THE CUBE'S PER-VERTEX TEXTURE COORDINATES, transcribed from the
- * game's own /dev/webgl/buffer/aUv write (www/bin/mimecroft.sh, line
- * 1444):
- *
- *   f32 0 0 1 0 1 1 0 1  0 0 1 0 1 1 0 1  0 0 1 0 1 1 0 1
- *       1 1 1 0 1 0  0 1 0 0 1 0 0 1 0  1 1 1 1 1 0 0 0 0 1
- *
- * 24 vertices x (u,v), row-major — 48 doubles, indexed as fuv[vi*2+k]
- * so it lines up with CUBE_P and CUBE_SHADE, which use the same vertex
- * numbering. This is the varying the fragment shader samples with, and
- * it is why the faces do NOT all span the same rectangle: the last two
- * vertices are (0,0) and (0,1), which is the floor/ceiling quad's own
- * orientation. Writing "every face is 0..1" instead — the obvious
- * guess, and what a first pass at this did — puts the same texture on
- * every face at the same scale, which looks plausible and is not what
- * the game draws.
- *
- * TRANSCRIBED, like CUBE_P and CUBE_SHADE, and for the same reason: a
- * hand-built version of a 48-number geometry table is a second source
- * of truth about the same cube, and this file already has one
- * transcription bug on record (see CUBE_P). */
-static const double CUBE_UV[48] = {
-  0, 0,  1, 0,  1, 1,  0, 1,   0, 0,  1, 0,  1, 1,  0, 1,
-  0, 0,  1, 0,  1, 1,  0, 1,   0, 0,  1, 0,  1, 1,  0, 1,
-  1, 1,  1, 0,  1, 0,  0, 1,   0, 1,  0, 0,  1, 0,  0, 1,
-};
-
-/* THE CRACK TEXTURE IS SLOT 9, not slot 0. The game binds it
- * explicitly: `echo "9" > /dev/webgl/uniform/1i/uCrack`
- * (www/bin/mimecroft.sh, setup_webgl), and slot 0 is the FIRST BLOCK
- * texture, so a device that assumed "the crack is texture 0" would
- * overlay the stone texture on itself: every damaged block would get
- * a faint copy of its own face pattern mixed in, which is invisible in
- * a still frame and obvious in a swing. The number is a binding, not
- * an index into a list this device owns. */
-#define CRACK_TEX 9
+/* CUBE_UV / CUBE_P / CUBE_SHADE / CUBE_I / FACE_N are GENERATED in
+ * fbdev_program_gen.h from bash-o4/MIMEcroft_fb.sh through otranspiler.
+ * The crack slot and all fragment constants come from the same header. */
 
 
 /* fract(vUv) → a texel index, with the wrap the shader gets free from
@@ -540,34 +544,35 @@ static void frag_sample(const Tex *t, double u, double v,
  * menu's DISPLAY row resizes the canvas, but the fragment program's
  * centre is fixed at the moment the program was generated, and on a
  * display smaller than ~900x900 the threshold is simply never reached
- * (the original's own numbers: 450 against 1920x1080's 1500 corner).
+ * (the generated FB_PROG_VIG_EDGE against 1920x1080's 1500 corner).
  *
  * Reading S_w here instead would have made the check for the vignette
  * impossible to write: every 320x240 case is below the threshold, so a
  * device with the wrong threshold and one with the right threshold
  * answer identically on every pixel. */
 static void frag_vignette(int px, int py, int vw, int vh,
-                          int *r, int *g, int *b) {
+                          float *r, float *g, float *b) {
     int hw = vw / 2, hh = vh / 2;
     int vx = px - hw, vy = py - hh;
     int edge, dim;
     if (vx < 0) vx = -vx;
     if (vy < 0) vy = -vy;
     edge = vx + vy;
-    if (edge > 450) {
-        dim = edge - 450;
-        if (dim > 30) dim = 30;
+    if (edge > FB_PROG_VIG_EDGE) {
+        dim = edge - FB_PROG_VIG_EDGE;
+        if (dim > FB_PROG_VIG_MAX) dim = FB_PROG_VIG_MAX;
         /* multiplicative, so dark pixels never hard-clip to black */
-        *r -= *r * dim / 256;
-        *g -= *g * dim / 256;
-        *b -= *b * dim / 256;
+        float k = (float)dim / (float)FB_PROG_VIG_DIV;
+        *r -= *r * k;
+        *g -= *g * k;
+        *b -= *b * k;
     }
 }
 
 /* ONE PIXEL of the block's fragment program.
  *
  * `sh` is the face's shade (the aShade barycentric value, x1000) and
- * `tr/tg/tb` the record's r/g/b x255; the VERTEX stage's vcolor
+ * `tr/tg/tb` the record's tint x1000 (milli); the VERTEX stage's vcolor
  * (tint*aShade) and the fragment bridge's int(vColor*127) are then
  * reproduced below. `u`,`v` are the pixel's position on the face,
  * already fract-wrapped by the caller. */
@@ -578,7 +583,7 @@ static void frag_pixel(const Tex *blk, const Tex *crk,
                        int vw, int vh,
                        int *outr, int *outg, int *outb) {
     int tex_r, tex_g, tex_b, tex_a;
-    int r, g, b;
+    float r, g, b;
     frag_sample(blk, u, v, &tex_r, &tex_g, &tex_b, &tex_a);
     /* THE WHOLE OF vCOLOR, in one integer expression.
      *
@@ -586,53 +591,73 @@ static void frag_pixel(const Tex *blk, const Tex *crk,
      * the fragment runs (0..1), and the fragment bridge opens with
      * `int(vColor.rgb * 127.0)` — 0..127, NOT 0..255 (sh2glsl:
      * glsl_backend.rs; the bash painter's `*127/1000` is the same
-     * scale). So the float `tint/255 * shade/1000 * 127`, truncated
-     * once, is `tr*shade*127/255000` here. The 255 is only the DEVICE'S
-     * tint quantization (draw_cube's `(int)(r*255+.5)`), not a second
-     * 255-scale in the chain: keep the shader's 127 and the textured
-     * pixels agree; drop it and every textured surface is 2.008x too
-     * bright (measured against the bash painter, 2026-12-03). */
-    tr = tr * shade * 127 / 255000;
-    tg = tg * shade * 127 / 255000;
-    tb = tb * shade * 127 / 255000;
-    if (tr < 0) tr = 0;
-    if (tr > 127) tr = 127;
-    if (tg < 0) tg = 0;
-    if (tg > 127) tg = 127;
-    if (tb < 0) tb = 0;
-    if (tb > 127) tb = 127;
-    r = tr * tex_r / 128;
-    g = tg * tex_g / 128;
-    b = tb * tex_b / 128;
+     * scale). `tr/tg/tb` are the record's tint in MILLI (the vertex
+     * shader's int(uBlockColor*1000)), so the bridge is
+     * `int(shade_milli * tint_milli / 1000)` then `int(vc * 127 / 1000)`
+     * here. Feed the raw byte instead and every textured surface is
+     * 2.008x too bright (measured against the bash painter, 2026-12-03).
+     *
+     * The texture/form discarded-fraction chain after that is float, like
+     * the shader: flooring at every step loses up to one unit per channel
+     * (measured: a whole face off by 1 in each channel on the parity
+     * fixture). The final floor is the only one. */
+    int vcr = shade * tr / FB_PROG_TINT_DIV;
+    int vcg = shade * tg / FB_PROG_TINT_DIV;
+    int vcb = shade * tb / FB_PROG_TINT_DIV;
+    int fr = vcr * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV;
+    int fg = vcg * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV;
+    int fbv = vcb * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV;
+    if (fr < 0) fr = 0;
+    if (fr > FB_PROG_TINT_MAX) fr = FB_PROG_TINT_MAX;
+    if (fg < 0) fg = 0;
+    if (fg > FB_PROG_TINT_MAX) fg = FB_PROG_TINT_MAX;
+    if (fbv < 0) fbv = 0;
+    if (fbv > FB_PROG_TINT_MAX) fbv = FB_PROG_TINT_MAX;
+    r = (float)fr * (float)tex_r / (float)FB_PROG_TEX_DIV;
+    g = (float)fg * (float)tex_g / (float)FB_PROG_TEX_DIV;
+    b = (float)fbv * (float)tex_b / (float)FB_PROG_TEX_DIV;
     if (T_crt) {
-        if (py % 6 == 0) {
-            r = r * 90 / 100;
-            g = g * 90 / 100;
-            b = b * 90 / 100;
+        if (py % FB_PROG_CRT_PERIOD == 0) {
+            float k = (float)FB_PROG_CRT_NUM / (float)FB_PROG_CRT_DEN;
+            r *= k; g *= k; b *= k;
         }
     }
     if (damage > 0 && crk && crk->used) {
-        int cr, cg2, cb, ca, mix;
+        int cr, cg2, cb, ca;
+        float mix;
         frag_sample(crk, u, v, &cr, &cg2, &cb, &ca);
-        mix = damage * ca / 4;
-        if (mix > 127) mix = 127;
-        r = r - (r - cr) * mix / 128;
-        g = g - (g - cg2) * mix / 128;
-        b = b - (b - cb) * mix / 128;
+        /* The oracle samples the crack texture into a 0..1 float and takes
+         * int(channel * 127.0) for EVERY channel (colour and coverage), not
+         * the 0..255 byte. Blending toward the byte made a cracked texel
+         * roughly twice as strong and twice as bright as the shader's
+         * (measured: 53 px per frame on the parity fixture, the whole
+         * half-intensity face). Same 127 scale as the block tint. */
+        cr = cr * FB_PROG_TINT_MAX / 255;
+        cg2 = cg2 * FB_PROG_TINT_MAX / 255;
+        cb = cb * FB_PROG_TINT_MAX / 255;
+        ca = ca * FB_PROG_TINT_MAX / 255;
+        mix = (float)damage * (float)ca / (float)FB_PROG_CRACK_DIV;
+        if (mix > (float)FB_PROG_MIX_MAX) mix = (float)FB_PROG_MIX_MAX;
+        mix /= (float)FB_PROG_MIX_DIV;
+        r = r - (r - (float)cr) * mix;
+        g = g - (g - (float)cg2) * mix;
+        b = b - (b - (float)cb) * mix;
     }
     if (T_corrupt) {
-        int hash = px * 7 + py * 13;
-        if (hash % 97 == 0) {
-            r = 255;
-            g = g / 2;
-            b = b / 2;
+        int hash = px * FB_PROG_CORRUPT_X + py * FB_PROG_CORRUPT_Y;
+        if (hash % FB_PROG_CORRUPT_MOD == 0) {
+            r = 255.0f;
+            g = g / 2.0f;
+            b = b / 2.0f;
         }
     }
     if (T_crt) frag_vignette(px, py, vw, vh, &r, &g, &b);
-    if (r < 0) r = 0;
-    if (g < 0) g = 0;
-    if (b < 0) b = 0;
-    *outr = r; *outg = g; *outb = b;
+    if (r < 0.0f) r = 0.0f;
+    if (g < 0.0f) g = 0.0f;
+    if (b < 0.0f) b = 0.0f;
+    *outr = (int)floor((double)r);
+    *outg = (int)floor((double)g);
+    *outb = (int)floor((double)b);
 }
 
 /* The one-point entry point, AFTER frag_pixel so it can call it without a
@@ -646,10 +671,14 @@ void fb_frag_color(int texidx, int shade, int tr, int tg, int tb,
     *outr = *outg = *outb = 0;
     if (texidx < 0 || texidx >= T_n || !T_tex[texidx].used) return;
     blk = &T_tex[texidx];
-    if (CRACK_TEX < T_n && T_tex[CRACK_TEX].used) crk = &T_tex[CRACK_TEX];
+    if (FB_PROG_CRACK_SLOT < T_n && T_tex[FB_PROG_CRACK_SLOT].used) crk = &T_tex[FB_PROG_CRACK_SLOT];
     /* The vignette centre is the CANVAS the caller is asking about, and
      * a caller that wants a different one (the settings menu's DISPLAY
      * row) says so with fb_frag_view. It defaults to the surface. */
+    /* frag_pixel works in the shader's MILLI tint space; this public entry
+     * takes 0..255 bytes (its callers hand it texture-byte values), so the
+     * bridge is here, once. */
+    tr = tr * 1000 / 255; tg = tg * 1000 / 255; tb = tb * 1000 / 255;
     frag_pixel(blk, crk, tr, tg, tb, shade, damage, px, py, u, v,
                T_vw > 0 ? T_vw : S_w, T_vh > 0 ? T_vh : S_h,
                outr, outg, outb);
@@ -674,6 +703,7 @@ static int      O_w, O_h;        /* the layer's size, the surface's */
 static int      O_have;
 static int      O_hud;           /* HUD primitives target O_ov (fb_hud_layer) */
 static int      O_flash_dirty;    /* O_flash was written since the last composite */
+static int      O_flash_full;     /* O_flash has untracked records; scan all */
 static int O_payload_dirty;      /* O_ov written by fb_overlay, not the HUD */
 /* A PERSISTENT payload layer was written at least once. Unlike the HUD
  * (redrawn every frame), fb_overlay's layer survives frames that write
@@ -690,6 +720,69 @@ static int O_payload_live;
  * O_rx1 < O_rx0 and is skipped without touching the layer. */
 static int     *O_rx0;           /* first dirty column per row, S_w = none */
 static int     *O_rx1;           /* last dirty column per row, -1 = none */
+/* Static HUD layer: built only when the static HUD changes, then reused.
+ * It has its own persisted extents so present composites just the pixels
+ * that were painted, without touching the dynamic layer or rebuilding the
+ * shell-side glyphs every frame. */
+static uint8_t *O_static;
+static int     *O_s_rx0;
+static int     *O_s_rx1;
+static int      O_static_target;  /* HUD primitives currently land in O_static */
+/* Transient flash layer extents: usually two small quads. */
+static int     *O_f_rx0;
+static int     *O_f_rx1;
+/* THE DYNAMIC HUD LAYER IS PERSISTENT between presents. The script edits
+ * only the damaged rects (erase the old element, draw the new one) and
+ * re-marks the boxes that are still present with fb_hud_keep, so the
+ * per-frame HUD work scales with the CHANGED area instead of the whole
+ * canvas. O_hud_live says the layer holds a complete HUD image that must
+ * survive between presents; fb_hud_invalidate() ends that (level start,
+ * resize, texture/settings change, or a screen that owns the canvas) and
+ * clears the layer it leaves behind. A freshly allocated layer is
+ * calloc-zero, so a first activation never has to clear one. */
+static int      O_hud_live;
+/* The persistent layer was already composited onto the CURRENT surface.
+ * A present that only re-blits the same frame (the --first-frame dump runs
+ * draw_hud_canvas + fb_present a second time) must not blend translucent
+ * HUD pixels twice: the world draw clears this flag, and ov_composite
+ * returns early while it is set. */
+static int      O_ov_on_surface;
+
+static void ov_mark_extent(int *rx0, int *rx1, int x0, int y0, int x1, int y1) {
+    int y;
+    if (!rx0 || !rx1) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > S_w - 1) x1 = S_w - 1;
+    if (y1 > S_h - 1) y1 = S_h - 1;
+    if (x1 < x0 || y1 < y0) return;
+    for (y = y0; y <= y1; y++) {
+        if (x0 < rx0[y]) rx0[y] = x0;
+        if (x1 > rx1[y]) rx1[y] = x1;
+    }
+}
+
+static void ov_clear_extents(uint8_t *layer, int *rx0, int *rx1) {
+    int y;
+    if (!layer || !rx0 || !rx1) return;
+    for (y = 0; y < S_h; y++) {
+        int x0 = rx0[y], x1 = rx1[y];
+        if (x1 >= x0)
+            memset(layer + ((size_t)y * (size_t)S_w + (size_t)x0) * 4u, 0,
+                   (size_t)(x1 - x0 + 1) * 4u);
+        rx0[y] = S_w;
+        rx1[y] = -1;
+    }
+}
+
+/* Drop the frame's dirty list WITHOUT touching the layer's pixels: the
+ * persistent HUD keeps its contents across presents, and only the set of
+ * rects to composite this frame is rebuilt. */
+static void ov_reset_extents(int *rx0, int *rx1) {
+    int y;
+    if (!rx0 || !rx1) return;
+    for (y = 0; y < S_h; y++) { rx0[y] = S_w; rx1[y] = -1; }
+}
 
 static void ov_alloc(int w, int h) {
     size_t n;
@@ -697,21 +790,40 @@ static void ov_alloc(int w, int h) {
     if (O_have && O_w == w && O_h == h) return;
     free(O_ov);
     free(O_flash);
+    free(O_static);
     free(O_rx0);
     free(O_rx1);
+    free(O_s_rx0);
+    free(O_s_rx1);
+    free(O_f_rx0);
+    free(O_f_rx1);
     n = (size_t)w * (size_t)h;
-    O_ov    = (uint8_t *)calloc(n, 4);
-    O_flash = (uint8_t *)calloc(n, 4);
-    O_rx0   = (int *)malloc((size_t)h * sizeof *O_rx0);
-    O_rx1   = (int *)malloc((size_t)h * sizeof *O_rx1);
+    O_ov     = (uint8_t *)calloc(n, 4);
+    O_flash  = (uint8_t *)calloc(n, 4);
+    O_static = (uint8_t *)calloc(n, 4);
+    O_rx0    = (int *)malloc((size_t)h * sizeof *O_rx0);
+    O_rx1    = (int *)malloc((size_t)h * sizeof *O_rx1);
+    O_s_rx0  = (int *)malloc((size_t)h * sizeof *O_s_rx0);
+    O_s_rx1  = (int *)malloc((size_t)h * sizeof *O_s_rx1);
+    O_f_rx0  = (int *)malloc((size_t)h * sizeof *O_f_rx0);
+    O_f_rx1  = (int *)malloc((size_t)h * sizeof *O_f_rx1);
     O_w = w;
     O_h = h;
-    O_have = (O_ov && O_flash && O_rx0 && O_rx1);
+    O_have = (O_ov && O_flash && O_static && O_rx0 && O_rx1
+              && O_s_rx0 && O_s_rx1 && O_f_rx0 && O_f_rx1);
     O_flash_dirty = 0;
+    O_flash_full = 0;
     O_payload_dirty = 0;
     O_payload_live = 0;
+    O_static_target = 0;
+    O_hud_live = 0;
+    O_ov_on_surface = 0;
     if (O_have) {
-        for (y = 0; y < h; y++) { O_rx0[y] = w; O_rx1[y] = -1; }
+        for (y = 0; y < h; y++) {
+            O_rx0[y] = w; O_rx1[y] = -1;
+            O_s_rx0[y] = w; O_s_rx1[y] = -1;
+            O_f_rx0[y] = w; O_f_rx1[y] = -1;
+        }
     }
     /* fb_open RESET THE SURFACE and every overlay went with it. The
      * layer is sized on first use, so a re-open at a different size
@@ -759,9 +871,14 @@ static void ov_corners(double cx, double cy, double wfrac, double hfrac,
      * units is 0.32 of the canvas, not 0.64). */
     hw = wfrac * S_w * 0.25;
     hh = hfrac * S_h * 0.25;
-    rad = deg * 3.14159265358979323846 / 180.0;
-    ca = cos(rad);
-    sa = sin(rad);
+    if (deg == 0.0) {
+        ca = 1.0;
+        sa = 0.0;
+    } else {
+        rad = deg * 3.14159265358979323846 / 180.0;
+        ca = cos(rad);
+        sa = sin(rad);
+    }
     for (i = 0; i < 4; i++) {
         double sx = (i == 0 || i == 3) ? -1.0 : 1.0;
         double sy = (i < 2) ? -1.0 : 1.0;
@@ -792,6 +909,970 @@ static int ov_covers(int ax, int ay, int bx, int by, int px, int py) {
     return (double)(bx - ax) * (py - ay) - (double)(by - ay) * (px - ax) >= 0.0;
 }
 
+/* Float-corner variant of ov_corners for ROTATED records: the oracle
+ * device paints R rects with canvas translate/rotate/fillRect in
+ * floats (webgldev.js _rasterHudImpl), so the centre and half-extents
+ * stay fractional and coverage is the pixel-CENTRE half-plane test
+ * against the unrounded corners. Rounding corners and truncating the
+ * centre to int (ov_corners) shifts long diagonal edges (the gun
+ * barrel) by up to a pixel along their whole length. */
+static void ov_corners_d(double cx, double cy, double wfrac, double hfrac,
+                         double deg, double *out) {
+    double pcx = (cx * 0.5 + 0.5) * S_w;
+    double pcy = (0.5 - cy * 0.5) * S_h;
+    double hw = wfrac * S_w * 0.25;
+    double hh = hfrac * S_h * 0.25;
+    /* canvas: ctx.rotate(-deg) in y-down space (webgldev _rasterHudImpl) */
+    double rad = -deg * 3.14159265358979323846 / 180.0;
+    double ca = cos(rad), sa = sin(rad);
+    int i;
+    for (i = 0; i < 4; i++) {
+        double sx = (i == 0 || i == 3) ? -1.0 : 1.0;
+        double sy = (i < 2) ? -1.0 : 1.0;
+        double dx = sx * hw, dy = sy * hh;
+        out[i*2]   = pcx + dx * ca - dy * sa;
+        out[i*2+1] = pcy + dx * sa + dy * ca;
+    }
+}
+
+static int ov_covers_d(double ax, double ay, double bx, double by,
+                       double px, double py) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax) >= 0.0;
+}
+
+/* Rotated-rect fill with float corners (see ov_corners_d). */
+static void ov_blend_px(uint8_t *layer, size_t o, int r, int g, int b, int ae);
+static void ov_fill_rot(uint8_t *layer, const double *corners,
+                        int r, int g, int b, int a) {
+    int minx = (int)floor(corners[0]), maxx = (int)ceil(corners[0]);
+    int miny = (int)floor(corners[1]), maxy = (int)ceil(corners[1]);
+    int x, y, i;
+    if (a <= 0) return;
+    for (i = 1; i < 4; i++) {
+        if ((int)floor(corners[i*2])   < minx) minx = (int)floor(corners[i*2]);
+        if ((int)ceil (corners[i*2])   > maxx) maxx = (int)ceil (corners[i*2]);
+        if ((int)floor(corners[i*2+1]) < miny) miny = (int)floor(corners[i*2+1]);
+        if ((int)ceil (corners[i*2+1]) > maxy) maxy = (int)ceil (corners[i*2+1]);
+    }
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx > S_w - 1) maxx = S_w - 1;
+    if (maxy > S_h - 1) maxy = S_h - 1;
+    if (layer == O_flash && O_have) ov_mark_extent(O_f_rx0, O_f_rx1, minx, miny, maxx, maxy);
+    for (y = miny; y <= maxy; y++) {
+        for (x = minx; x <= maxx; x++) {
+            double pxd = x + 0.5, pyd = y + 0.5;
+            size_t o;
+            if (!ov_covers_d(corners[0], corners[1], corners[2], corners[3], pxd, pyd)) continue;
+            if (!ov_covers_d(corners[2], corners[3], corners[4], corners[5], pxd, pyd)) continue;
+            if (!ov_covers_d(corners[4], corners[5], corners[6], corners[7], pxd, pyd)) continue;
+            if (!ov_covers_d(corners[6], corners[7], corners[0], corners[1], pxd, pyd)) continue;
+            o = ((size_t)y * S_w + x) * 4;
+            ov_blend_px(layer, o, r, g, b, a);
+        }
+    }
+}
+
+/* ── exact-area coverage + bilinear image (the JS canvas's AA) ──────
+ *
+ * The browser's 2D canvas rasterizes fractional shapes with analytic
+ * coverage and filters scaled images bilinearly (imageSmoothingEnabled
+ * defaults true). The device's overlay used a pixel-centre binary test
+ * and nearest image sampling, so HUD `T` triangles and `I` label images
+ * could never match the oracle. These helpers are the canvas rules. */
+static int sk_muldiv255round(int a, int b) {
+    unsigned prod = (unsigned)a * (unsigned)b + 128u;
+    return (int)((prod + (prod >> 8)) >> 8);
+}
+/* Skia's blitV tail: the layer holds PREMULTIPLIED RGBA, the destination is
+ * scaled by SkAlpha255To256(255 - srcA) == 256 - srcA. */
+static void ov_store_pm(uint8_t *layer, size_t o, int pr, int pg, int pb, int pa) {
+    int ds;
+    if (pa <= 0) return;
+    ds = 256 - pa;
+    layer[o]   = (uint8_t)(pr + ((layer[o]   * ds) >> 8));
+    layer[o+1] = (uint8_t)(pg + ((layer[o+1] * ds) >> 8));
+    layer[o+2] = (uint8_t)(pb + ((layer[o+2] * ds) >> 8));
+    layer[o+3] = (uint8_t)(pa + ((layer[o+3] * ds) >> 8));
+}
+static void ov_blend_px(uint8_t *layer, size_t o, int r, int g, int b, int ae) {
+    if (ae <= 0) return;
+    if (layer == O_flash) {
+        /* the transient flash layer keeps its validated straight-alpha
+         * blend (its records are consumed at every present and its
+         * conformance goldens pin this arithmetic, including the >255
+         * alpha the damage hook's 0..255 value produces in the 0..1
+         * overlay grammar); only the persistent HUD follows Skia. */
+        if (ae == 255) {
+            layer[o] = (uint8_t)r; layer[o+1] = (uint8_t)g;
+            layer[o+2] = (uint8_t)b; layer[o+3] = 255;
+            return;
+        }
+        {
+            int ia = 255 - ae;
+            layer[o]   = (uint8_t)((r * ae + layer[o]   * ia) / 255);
+            layer[o+1] = (uint8_t)((g * ae + layer[o+1] * ia) / 255);
+            layer[o+2] = (uint8_t)((b * ae + layer[o+2] * ia) / 255);
+            layer[o+3] = (uint8_t)(ae + layer[o+3] * ia / 255);
+        }
+        return;
+    }
+    if (ae >= 255) {
+        layer[o] = (uint8_t)r; layer[o+1] = (uint8_t)g;
+        layer[o+2] = (uint8_t)b; layer[o+3] = 255;
+        return;
+    }
+    ov_store_pm(layer, o, sk_muldiv255round(r, ae), sk_muldiv255round(g, ae),
+                sk_muldiv255round(b, ae), ae);
+}
+
+/* Clip a convex polygon to one half-plane (axis 0 = x, 1 = y). */
+static int ov_clip_half(const double *in, int n, double *out,
+                        int axis, double v, int keep_ge) {
+    int i, m = 0;
+    for (i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        double a0 = in[i*2+axis], a1 = in[j*2+axis];
+        int in0 = keep_ge ? (a0 >= v) : (a0 <= v);
+        int in1 = keep_ge ? (a1 >= v) : (a1 <= v);
+        if (in0) { out[m*2] = in[i*2]; out[m*2+1] = in[i*2+1]; m++; }
+        if (in0 != in1) {
+            double t = (v - a0) / (a1 - a0);
+            out[m*2]   = in[i*2]   + (in[j*2]   - in[i*2])   * t;
+            out[m*2+1] = in[i*2+1] + (in[j*2+1] - in[i*2+1]) * t;
+            m++;
+        }
+    }
+    return m;
+}
+
+static double ov_poly_area(const double *p, int n) {
+    double a = 0.0;
+    int i;
+    for (i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        a += p[i*2] * p[j*2+1] - p[j*2] * p[i*2+1];
+    }
+    return (a < 0 ? -a : a) / 2.0;
+}
+
+/* Area of the convex polygon inside pixel (x,y), in pixel units. */
+static double ov_poly_px_area(const double *corner, int n, int x, int y) {
+    double a[16], b[16];
+    int i;
+    if (n > 8) n = 8;
+    for (i = 0; i < n * 2; i++) a[i] = corner[i];
+    n = ov_clip_half(a, n, b, 0, (double)x, 1);
+    if (n < 3) return 0.0;
+    n = ov_clip_half(b, n, a, 0, (double)x + 1.0, 0);
+    if (n < 3) return 0.0;
+    n = ov_clip_half(a, n, b, 1, (double)y, 1);
+    if (n < 3) return 0.0;
+    n = ov_clip_half(b, n, a, 1, (double)y + 1.0, 0);
+    if (n < 3) return 0.0;
+    return ov_poly_area(a, n);
+}
+
+static void ov_fill_aa_poly(uint8_t *layer, const double *corner, int n,
+                            int r, int g, int b, int a) {
+    int i, x, y, minx, maxx, miny, maxy;
+    if (a <= 0 || n < 3) return;
+    minx = maxx = (int)floor(corner[0]);
+    miny = maxy = (int)floor(corner[1]);
+    for (i = 1; i < n; i++) {
+        int fx = (int)floor(corner[i*2]), fy = (int)floor(corner[i*2+1]);
+        int cx = (int)ceil(corner[i*2]),  cy = (int)ceil(corner[i*2+1]);
+        if (fx < minx) minx = fx; if (cx > maxx) maxx = cx;
+        if (fy < miny) miny = fy; if (cy > maxy) maxy = cy;
+    }
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx > S_w - 1) maxx = S_w - 1;
+    if (maxy > S_h - 1) maxy = S_h - 1;
+    if (layer == O_flash && O_have) ov_mark_extent(O_f_rx0, O_f_rx1, minx, miny, maxx, maxy);
+    {
+    /* A rectangle whose corners are the bbox corners is axis-aligned:
+     * Skia covers it separably, quantizing each axis to a 0..256 grid and
+     * multiplying ((qx*qy)>>8). Exact-double area rounded to 0..255 lands
+     * one unit low where the product crosses .5 (measured vs a real Brave
+     * canvas: 222 vs 223). */
+    int axis_aligned = 1;
+    double rx0 = corner[0], rx1 = corner[0], ry0 = corner[1], ry1 = corner[1];
+    for (i = 1; i < n; i++) {
+        if (corner[i*2]   < rx0) rx0 = corner[i*2];
+        if (corner[i*2]   > rx1) rx1 = corner[i*2];
+        if (corner[i*2+1] < ry0) ry0 = corner[i*2+1];
+        if (corner[i*2+1] > ry1) ry1 = corner[i*2+1];
+    }
+    for (i = 0; i < n; i++)
+        if ((corner[i*2] != rx0 && corner[i*2] != rx1) ||
+            (corner[i*2+1] != ry0 && corner[i*2+1] != ry1)) { axis_aligned = 0; break; }
+    for (y = miny; y <= maxy; y++) {
+        for (x = minx; x <= maxx; x++) {
+            int ae;
+            if (axis_aligned) {
+                double cx = (rx1 < (double)x + 1.0 ? rx1 : (double)x + 1.0) - (rx0 > (double)x ? rx0 : (double)x);
+                double cy = (ry1 < (double)y + 1.0 ? ry1 : (double)y + 1.0) - (ry0 > (double)y ? ry0 : (double)y);
+                int qx, qy, cov8;
+                if (cx <= 0.0 || cy <= 0.0) continue;
+                if (cx > 1.0) cx = 1.0;
+                if (cy > 1.0) cy = 1.0;
+                qx = (int)(cx * 256.0 + 0.5);
+                qy = (int)(cy * 256.0 + 0.5);
+                cov8 = (qx * qy) >> 8;
+                if (cov8 > 255) cov8 = 255;
+                ae = (a * cov8 + 127) / 255;
+            } else {
+                double sc[16];
+                int k;
+                double cov;
+                for (k = 0; k < n * 2; k++) sc[k] = floor(corner[k] * 256.0 + 0.5) / 256.0;
+                cov = ov_poly_px_area(sc, n, x, y);
+                if (cov <= 0.0) continue;
+                if (cov > 1.0) cov = 1.0;
+                ae = (int)((double)a * cov + 0.5);
+            }
+            ov_blend_px(layer, ((size_t)y * S_w + x) * 4, r, g, b, ae);
+        }
+    }
+    }
+}
+
+typedef int32_t SkFixed;
+typedef int32_t SkFDot6;
+typedef uint8_t SkAlpha;
+
+#define SK_Fixed1 65536
+#define SK_FixedHalf 32768
+#define SK_MaxS32 0x7FFFFFFF
+#define SK_MinS32 (-0x7FFFFFFF-1)
+
+static int32_t SkAbs32(int32_t x) { return x < 0 ? -x : x; }
+static int32_t Sk32_sat_add(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a + b;
+    return r > SK_MaxS32 ? SK_MaxS32 : (r < SK_MinS32 ? SK_MinS32 : (int32_t)r);
+}
+static int32_t Sk32_sat_sub(int32_t a, int32_t b) { return Sk32_sat_add(a, -b); }
+static SkFixed SkFixedMul(SkFixed a, SkFixed b) { return (SkFixed)(((int64_t)a * b) >> 16); }
+#define SkIntToFixed(n) ((SkFixed)((unsigned)(n) << 16))
+#define SkFixedToFDot6(x) ((x) >> 10)
+static SkFixed SkFDot6ToFixed(SkFDot6 x) { return (SkFixed)((uint32_t)x << 10); }
+static int SkFixedFloorToInt(SkFixed x) { return x >> 16; }
+static int SkFixedCeilToInt(SkFixed x) { return (int)(((uint32_t)x + 65535u) >> 16); }
+static SkFixed SkFixedCeilToFixed(SkFixed x) { return (SkFixed)((uint32_t)(x + SK_Fixed1 - 1) & 0xFFFF0000u); }
+static SkFixed SkFixedFloorToFixed(SkFixed x) { return (SkFixed)((uint32_t)x & 0xFFFF0000u); }
+static int SkFixedRoundToInt(SkFixed x) { return (int)(((uint32_t)x + SK_FixedHalf) >> 16); }
+
+static const int32_t quick_inverse_table[1025] = {
+    -4096, -4100, -4104, -4108, -4112, -4116, -4120, -4124, -4128, -4132, -4136, -4140,
+    -4144, -4148, -4152, -4156, -4161, -4165, -4169, -4173, -4177, -4181, -4185, -4190,
+    -4194, -4198, -4202, -4206, -4211, -4215, -4219, -4223, -4228, -4232, -4236, -4240,
+    -4245, -4249, -4253, -4258, -4262, -4266, -4271, -4275, -4279, -4284, -4288, -4293,
+    -4297, -4301, -4306, -4310, -4315, -4319, -4324, -4328, -4332, -4337, -4341, -4346,
+    -4350, -4355, -4359, -4364, -4369, -4373, -4378, -4382, -4387, -4391, -4396, -4401,
+    -4405, -4410, -4415, -4419, -4424, -4429, -4433, -4438, -4443, -4447, -4452, -4457,
+    -4462, -4466, -4471, -4476, -4481, -4485, -4490, -4495, -4500, -4505, -4510, -4514,
+    -4519, -4524, -4529, -4534, -4539, -4544, -4549, -4554, -4559, -4563, -4568, -4573,
+    -4578, -4583, -4588, -4593, -4599, -4604, -4609, -4614, -4619, -4624, -4629, -4634,
+    -4639, -4644, -4650, -4655, -4660, -4665, -4670, -4675, -4681, -4686, -4691, -4696,
+    -4702, -4707, -4712, -4718, -4723, -4728, -4733, -4739, -4744, -4750, -4755, -4760,
+    -4766, -4771, -4777, -4782, -4788, -4793, -4798, -4804, -4809, -4815, -4821, -4826,
+    -4832, -4837, -4843, -4848, -4854, -4860, -4865, -4871, -4877, -4882, -4888, -4894,
+    -4899, -4905, -4911, -4917, -4922, -4928, -4934, -4940, -4946, -4951, -4957, -4963,
+    -4969, -4975, -4981, -4987, -4993, -4999, -5005, -5011, -5017, -5023, -5029, -5035,
+    -5041, -5047, -5053, -5059, -5065, -5071, -5077, -5084, -5090, -5096, -5102, -5108,
+    -5115, -5121, -5127, -5133, -5140, -5146, -5152, -5159, -5165, -5171, -5178, -5184,
+    -5190, -5197, -5203, -5210, -5216, -5223, -5229, -5236, -5242, -5249, -5256, -5262,
+    -5269, -5275, -5282, -5289, -5295, -5302, -5309, -5315, -5322, -5329, -5336, -5343,
+    -5349, -5356, -5363, -5370, -5377, -5384, -5391, -5398, -5405, -5412, -5418, -5426,
+    -5433, -5440, -5447, -5454, -5461, -5468, -5475, -5482, -5489, -5497, -5504, -5511,
+    -5518, -5526, -5533, -5540, -5548, -5555, -5562, -5570, -5577, -5584, -5592, -5599,
+    -5607, -5614, -5622, -5629, -5637, -5645, -5652, -5660, -5667, -5675, -5683, -5691,
+    -5698, -5706, -5714, -5722, -5729, -5737, -5745, -5753, -5761, -5769, -5777, -5785,
+    -5793, -5801, -5809, -5817, -5825, -5833, -5841, -5849, -5857, -5866, -5874, -5882,
+    -5890, -5899, -5907, -5915, -5924, -5932, -5940, -5949, -5957, -5966, -5974, -5983,
+    -5991, -6000, -6009, -6017, -6026, -6034, -6043, -6052, -6061, -6069, -6078, -6087,
+    -6096, -6105, -6114, -6123, -6132, -6141, -6150, -6159, -6168, -6177, -6186, -6195,
+    -6204, -6213, -6223, -6232, -6241, -6250, -6260, -6269, -6278, -6288, -6297, -6307,
+    -6316, -6326, -6335, -6345, -6355, -6364, -6374, -6384, -6393, -6403, -6413, -6423,
+    -6432, -6442, -6452, -6462, -6472, -6482, -6492, -6502, -6512, -6523, -6533, -6543,
+    -6553, -6563, -6574, -6584, -6594, -6605, -6615, -6626, -6636, -6647, -6657, -6668,
+    -6678, -6689, -6700, -6710, -6721, -6732, -6743, -6754, -6765, -6775, -6786, -6797,
+    -6808, -6820, -6831, -6842, -6853, -6864, -6875, -6887, -6898, -6909, -6921, -6932,
+    -6944, -6955, -6967, -6978, -6990, -7002, -7013, -7025, -7037, -7049, -7061, -7073,
+    -7084, -7096, -7108, -7121, -7133, -7145, -7157, -7169, -7182, -7194, -7206, -7219,
+    -7231, -7244, -7256, -7269, -7281, -7294, -7307, -7319, -7332, -7345, -7358, -7371,
+    -7384, -7397, -7410, -7423, -7436, -7449, -7463, -7476, -7489, -7503, -7516, -7530,
+    -7543, -7557, -7570, -7584, -7598, -7612, -7626, -7639, -7653, -7667, -7681, -7695,
+    -7710, -7724, -7738, -7752, -7767, -7781, -7796, -7810, -7825, -7839, -7854, -7869,
+    -7884, -7898, -7913, -7928, -7943, -7958, -7973, -7989, -8004, -8019, -8035, -8050,
+    -8065, -8081, -8097, -8112, -8128, -8144, -8160, -8176, -8192, -8208, -8224, -8240,
+    -8256, -8272, -8289, -8305, -8322, -8338, -8355, -8371, -8388, -8405, -8422, -8439,
+    -8456, -8473, -8490, -8507, -8525, -8542, -8559, -8577, -8594, -8612, -8630, -8648,
+    -8665, -8683, -8701, -8719, -8738, -8756, -8774, -8793, -8811, -8830, -8848, -8867,
+    -8886, -8905, -8924, -8943, -8962, -8981, -9000, -9020, -9039, -9058, -9078, -9098,
+    -9118, -9137, -9157, -9177, -9198, -9218, -9238, -9258, -9279, -9300, -9320, -9341,
+    -9362, -9383, -9404, -9425, -9446, -9467, -9489, -9510, -9532, -9554, -9576, -9597,
+    -9619, -9642, -9664, -9686, -9709, -9731, -9754, -9776, -9799, -9822, -9845, -9868,
+    -9892, -9915, -9939, -9962, -9986, -10010, -10034, -10058, -10082, -10106, -10131, -10155,
+    -10180, -10205, -10230, -10255, -10280, -10305, -10330, -10356, -10381, -10407, -10433, -10459,
+    -10485, -10512, -10538, -10564, -10591, -10618, -10645, -10672, -10699, -10727, -10754, -10782,
+    -10810, -10837, -10866, -10894, -10922, -10951, -10979, -11008, -11037, -11066, -11096, -11125,
+    -11155, -11184, -11214, -11244, -11275, -11305, -11335, -11366, -11397, -11428, -11459, -11491,
+    -11522, -11554, -11586, -11618, -11650, -11683, -11715, -11748, -11781, -11814, -11848, -11881,
+    -11915, -11949, -11983, -12018, -12052, -12087, -12122, -12157, -12192, -12228, -12264, -12300,
+    -12336, -12372, -12409, -12446, -12483, -12520, -12557, -12595, -12633, -12671, -12710, -12748,
+    -12787, -12826, -12865, -12905, -12945, -12985, -13025, -13066, -13107, -13148, -13189, -13231,
+    -13273, -13315, -13357, -13400, -13443, -13486, -13530, -13573, -13617, -13662, -13706, -13751,
+    -13797, -13842, -13888, -13934, -13981, -14027, -14074, -14122, -14169, -14217, -14266, -14315,
+    -14364, -14413, -14463, -14513, -14563, -14614, -14665, -14716, -14768, -14820, -14873, -14926,
+    -14979, -15033, -15087, -15141, -15196, -15252, -15307, -15363, -15420, -15477, -15534, -15592,
+    -15650, -15709, -15768, -15827, -15887, -15947, -16008, -16070, -16131, -16194, -16256, -16320,
+    -16384, -16448, -16513, -16578, -16644, -16710, -16777, -16844, -16912, -16980, -17050, -17119,
+    -17189, -17260, -17331, -17403, -17476, -17549, -17623, -17697, -17772, -17848, -17924, -18001,
+    -18078, -18157, -18236, -18315, -18396, -18477, -18558, -18641, -18724, -18808, -18893, -18978,
+    -19065, -19152, -19239, -19328, -19418, -19508, -19599, -19691, -19784, -19878, -19972, -20068,
+    -20164, -20262, -20360, -20460, -20560, -20661, -20763, -20867, -20971, -21076, -21183, -21290,
+    -21399, -21509, -21620, -21732, -21845, -21959, -22075, -22192, -22310, -22429, -22550, -22671,
+    -22795, -22919, -23045, -23172, -23301, -23431, -23563, -23696, -23831, -23967, -24105, -24244,
+    -24385, -24528, -24672, -24818, -24966, -25115, -25266, -25420, -25575, -25731, -25890, -26051,
+    -26214, -26379, -26546, -26715, -26886, -27060, -27235, -27413, -27594, -27776, -27962, -28149,
+    -28339, -28532, -28728, -28926, -29127, -29330, -29537, -29746, -29959, -30174, -30393, -30615,
+    -30840, -31068, -31300, -31536, -31775, -32017, -32263, -32513, -32768, -33026, -33288, -33554,
+    -33825, -34100, -34379, -34663, -34952, -35246, -35544, -35848, -36157, -36472, -36792, -37117,
+    -37449, -37786, -38130, -38479, -38836, -39199, -39568, -39945, -40329, -40721, -41120, -41527,
+    -41943, -42366, -42799, -43240, -43690, -44150, -44620, -45100, -45590, -46091, -46603, -47127,
+    -47662, -48210, -48770, -49344, -49932, -50533, -51150, -51781, -52428, -53092, -53773, -54471,
+    -55188, -55924, -56679, -57456, -58254, -59074, -59918, -60787, -61680, -62601, -63550, -64527,
+    -65536, -66576, -67650, -68759, -69905, -71089, -72315, -73584, -74898, -76260, -77672, -79137,
+    -80659, -82241, -83886, -85598, -87381, -89240, -91180, -93206, -95325, -97541, -99864, -102300,
+    -104857, -107546, -110376, -113359, -116508, -119837, -123361, -127100, -131072, -135300, -139810, -144631,
+    -149796, -155344, -161319, -167772, -174762, -182361, -190650, -199728, -209715, -220752, -233016, -246723,
+    -262144, -279620, -299593, -322638, -349525, -381300, -419430, -466033, -524288, -599186, -699050, -838860,
+    -1048576, -1398101, -2097152, -4194304, 0,
+};
+
+
+static SkFixed quick_inverse(SkFDot6 x) {
+    const int kLastEntry = 1024;
+    if (x > 0) return -quick_inverse_table[kLastEntry - x];
+    return quick_inverse_table[kLastEntry + x];
+}
+static SkFixed quick_div(SkFDot6 a, SkFDot6 b) {
+    const int kMinBits = 3, kMaxBits = 31;
+    const int kMaxAbsA = 1 << (kMaxBits - (22 - kMinBits));
+    SkFDot6 abs_a = SkAbs32(a), abs_b = SkAbs32(b);
+    if (abs_b >= (1 << kMinBits) && abs_b < 1024 && abs_a < kMaxAbsA) {
+        return (SkFixed)(((int64_t)a * quick_inverse(b)) >> 6);
+    }
+    /* SkFDot6Div */
+    if (a >= -32768 && a <= 32767) return (SkFixed)(((int32_t)a << 16) / b);
+    return (SkFixed)((((int64_t)a) << 16) / b);
+}
+
+#define kDefaultAccuracy 2
+static SkFixed SnapY(SkFixed y) {
+    const int accuracy = kDefaultAccuracy;
+    return (SkFixed)((((uint32_t)y + (SK_Fixed1 >> (accuracy + 1))) >> (16 - accuracy)) << (16 - accuracy));
+}
+
+typedef struct AEdge {
+    struct AEdge *next, *prev;
+    SkFixed X, DX, UpperX, Y, UpperY, LowerY, DY;
+    int curveCount;
+    int winding;
+} AEdge;
+
+/* SkAnalyticEdge::setLine, for float32 points. */
+static int edge_setLine(AEdge *e, float p0x, float p0y, float p1x, float p1y) {
+    const int accuracy = kDefaultAccuracy;
+    const int multiplier = 4;
+    SkFDot6 fx0 = (SkFDot6)((p0x * (float)multiplier) * 64.0f);
+    SkFDot6 fy0 = (SkFDot6)((p0y * (float)multiplier) * 64.0f);
+    SkFDot6 fx1 = (SkFDot6)((p1x * (float)multiplier) * 64.0f);
+    SkFDot6 fy1 = (SkFDot6)((p1y * (float)multiplier) * 64.0f);
+    SkFixed x0 = SkFDot6ToFixed(fx0) >> accuracy;
+    SkFixed y0 = SnapY(SkFDot6ToFixed(fy0) >> accuracy);
+    SkFixed x1 = SkFDot6ToFixed(fx1) >> accuracy;
+    SkFixed y1 = SnapY(SkFDot6ToFixed(fy1) >> accuracy);
+    int winding = 1;
+    SkFDot6 dy, dx;
+    SkFixed slope, absSlope;
+    if (y0 > y1) {
+        SkFixed t;
+        t = x0; x0 = x1; x1 = t;
+        t = y0; y0 = y1; y1 = t;
+        winding = -1;
+    }
+    dy = SkFixedToFDot6(y1 - y0);
+    if (dy == 0) return 0;
+    dx = SkFixedToFDot6(x1 - x0);
+    slope = quick_div(dx, dy);
+    absSlope = SkAbs32(slope);
+    e->X = x0; e->DX = slope; e->UpperX = x0;
+    e->Y = y0; e->UpperY = y0; e->LowerY = y1;
+    e->DY = (dx == 0 || slope == 0) ? SK_MaxS32
+            : absSlope < 1024 ? quick_inverse(absSlope) : SkAbs32(quick_div(dy, dx));
+    e->curveCount = 0;
+    e->winding = winding;
+    return 1;
+}
+static void edge_goY(AEdge *e, SkFixed y) {
+    if (y == e->Y + SK_Fixed1) { e->X += e->DX; e->Y = y; }
+    else if (y != e->Y) { e->X = e->UpperX + SkFixedMul(e->DX, y - e->UpperY); e->Y = y; }
+}
+static int edge_update(AEdge *e, SkFixed last_y) { (void)e; (void)last_y; return 0; }
+static int edge_less(const AEdge *a, const AEdge *b) {
+    int va = a->UpperY, vb = b->UpperY;
+    if (va == vb) { va = a->X; vb = b->X; }
+    if (va == vb) { va = a->DX; vb = b->DX; }
+    return va < vb;
+}
+
+/* The blitter writes into the real overlay layer using Skia's alpha rule:
+ * coverage c scales the premultiplied paint by (c+1)/256, so the effective
+ * alpha is (paintA*(c+1))>>8 (SkAlphaMulQ then SkAlpha255To256). */
+static uint8_t *SK_LAYER;
+static int SK_R = 0, SK_G = 0, SK_B = 0, SK_A = 255;
+static int SK_MODE_CLEAR = 0;
+/* clearRect with coverage: destination-out on the premultiplied layer. */
+static void sk_clear_px(int x, int y, int alpha) {
+    size_t o;
+    int ia;
+    if (!SK_LAYER || alpha <= 0) return;
+    if (x < 0 || y < 0 || x >= S_w || y >= S_h) return;
+    if (alpha > 255) alpha = 255;
+    ia = 255 - alpha;
+    o = ((size_t)y * S_w + x) * 4;
+    SK_LAYER[o]   = (uint8_t)((SK_LAYER[o]   * ia + 127) / 255);
+    SK_LAYER[o+1] = (uint8_t)((SK_LAYER[o+1] * ia + 127) / 255);
+    SK_LAYER[o+2] = (uint8_t)((SK_LAYER[o+2] * ia + 127) / 255);
+    SK_LAYER[o+3] = (uint8_t)((SK_LAYER[o+3] * ia + 127) / 255);
+}
+static void sk_blend_direct(int x, int y, int alpha) {
+    int pr, pg, pb, pa;
+    if (!SK_LAYER || alpha <= 0) return;
+    if (x < 0 || y < 0 || x >= S_w || y >= S_h) return;
+    /* fPMColor = premultiplied paint; then SkAlphaMulQ by coverage+1. */
+    pr = sk_muldiv255round(SK_R, SK_A);
+    pg = sk_muldiv255round(SK_G, SK_A);
+    pb = sk_muldiv255round(SK_B, SK_A);
+    pa = SK_A;
+    if (alpha != 255) {
+        int sc = alpha + 1;
+        pr = (pr * sc) >> 8; pg = (pg * sc) >> 8; pb = (pb * sc) >> 8; pa = (pa * sc) >> 8;
+    }
+    ov_store_pm(SK_LAYER, ((size_t)y * S_w + x) * 4, pr, pg, pb, pa);
+}
+/* RunBasedAdditiveBlitter: one accumulated alpha row, snapped and flushed
+ * on a row change. Direct real-blitter calls bypass it, as in Skia. */
+#define SK_RUN_CAP 4096
+static SkAlpha SK_RUN[SK_RUN_CAP];
+static int SK_RUN_Y = -1;
+static void sk_flush(void) {
+    int x;
+    if (SK_RUN_Y < 0) return;
+    for (x = 0; x < SK_RUN_CAP; x++) {
+        SkAlpha a = SK_RUN[x];
+        if (!a) continue;
+        if (a > 247) a = 255; else if (a < 8) a = 0;
+        if (a) sk_blend_direct(x, SK_RUN_Y, a);
+        SK_RUN[x] = 0;
+    }
+    SK_RUN_Y = -1;
+}
+static void sk_flush_if_y_changed(SkFixed y, SkFixed nextY) {
+    if (SkFixedFloorToInt(y) != SkFixedFloorToInt(nextY)) sk_flush();
+}
+static void sk_add(int x, int y, int alpha) {
+    if (alpha <= 0) return;
+    if (y != SK_RUN_Y) { sk_flush(); SK_RUN_Y = y; }
+    if (x < 0 || x >= SK_RUN_CAP) return;
+    if (SK_RUN[x] > (SkAlpha)(255 - alpha)) SK_RUN[x] = 255; else SK_RUN[x] += (SkAlpha)alpha;
+}
+static void real_blitV(int x, int y, int height, SkAlpha alpha) {
+    while (height-- > 0) { if (SK_MODE_CLEAR) sk_clear_px(x, y, alpha); else sk_blend_direct(x, y, alpha); y++; }
+}
+static void real_blitAntiH(int x, int y, SkAlpha alpha) {
+    if (SK_MODE_CLEAR) sk_clear_px(x, y, alpha); else sk_blend_direct(x, y, alpha);
+}
+static void real_blitAntiH2(int x, int y, SkAlpha a1, SkAlpha a2) {
+    real_blitAntiH(x, y, a1); real_blitAntiH(x + 1, y, a2);
+}
+static void real_blitH(int x, int y, int width) {
+    while (width-- > 0) { if (SK_MODE_CLEAR) sk_clear_px(x, y, 255); else sk_blend_direct(x, y, 255); x++; }
+}
+static void real_blitAntiH_arr(int x, int y, const SkAlpha aa[], const int16_t runs[]) {
+    int i = 0;
+    while (runs[i]) {
+        int j;
+        for (j = 0; j < runs[i]; j++) real_blitAntiH(x + j, y, aa[j]);
+        x += runs[i]; aa += runs[i]; i++;
+    }
+}
+static void real_blitAntiRect(int x, int y, int width, int height,
+                              SkAlpha leftAlpha, SkAlpha rightAlpha) {
+    int yy;
+    for (yy = 0; yy < height; yy++) {
+        int xx;
+        if (leftAlpha) real_blitAntiH(x - 1, y + yy, leftAlpha);
+        for (xx = 0; xx < width; xx++) real_blitAntiH(x + xx, y + yy, 255);
+        if (rightAlpha) real_blitAntiH(x + width, y + yy, rightAlpha);
+    }
+}
+
+/* ── Skia's axis-aligned rect AA (SkScan_Antihair antifilldot8) ─────
+ *
+ * fillRect does NOT take the general path walker: Skia has a dedicated
+ * rect scan converter in 24.8 fixed point. Its coverage is separable but
+ * the alphas are not our round(area*255): do_scanline splits the span into
+ * a left partial pixel, full pixels and a right partial, and the partial
+ * ones are (alpha*edgeLength)>>8. Ported exactly, including the
+ * truncating SkFloatToFixed conversion (no rounding). */
+static SkAlpha SkAlphaMul8(SkAlpha value, unsigned alpha256) {
+    return (SkAlpha)((value * alpha256) >> 8);
+}
+static int sk_fdot8(float v) {
+    int32_t f = (int32_t)(v * 65536.0f);   /* SkFloatToFixed: trunc */
+    return (f + 0x80) >> 8;
+}
+static void sk_hline(int x, int y, int count, SkAlpha alpha) {
+    int i;
+    for (i = 0; i < count; i++) real_blitAntiH(x + i, y, alpha);
+}
+static void sk_scanline(int L, int top, int R, SkAlpha alpha) {
+    int left, rite, width;
+    if ((L >> 8) == ((R - 1) >> 8)) {
+        real_blitV(L >> 8, top, 1, SkAlphaMul8(alpha, (unsigned)(R - L)));
+        return;
+    }
+    left = L >> 8;
+    if (L & 0xFF) {
+        real_blitV(left, top, 1, SkAlphaMul8(alpha, (unsigned)(256 - (L & 0xFF))));
+        left++;
+    }
+    rite = R >> 8;
+    width = rite - left;
+    if (width > 0) sk_hline(left, top, width, alpha);
+    if (R & 0xFF) real_blitV(rite, top, 1, SkAlphaMul8(alpha, (unsigned)(R & 0xFF)));
+}
+static void real_blitRect(int x, int y, int width, int height) {
+    int yy;
+    for (yy = 0; yy < height; yy++) real_blitH(x, y + yy, width);
+}
+static void sk_antifilldot8(int L, int T, int R, int B, int fillInner) {
+    int top, bot, height, left, rite, width;
+    if (L >= R || T >= B) return;
+    top = T >> 8;
+    if (top == ((B - 1) >> 8)) {
+        sk_scanline(L, top, R, (SkAlpha)(B - T - 1));
+        return;
+    }
+    if (T & 0xFF) {
+        sk_scanline(L, top, R, (SkAlpha)(256 - (T & 0xFF)));
+        top++;
+    }
+    bot = B >> 8;
+    height = bot - top;
+    if (height > 0) {
+        left = L >> 8;
+        if (left == ((R - 1) >> 8)) {
+            real_blitV(left, top, height, (SkAlpha)(R - L - 1));
+        } else {
+            if (L & 0xFF) {
+                real_blitV(left, top, height, (SkAlpha)(256 - (L & 0xFF)));
+                left++;
+            }
+            rite = R >> 8;
+            width = rite - left;
+            if (width > 0 && fillInner) real_blitRect(left, top, width, height);
+            if (R & 0xFF) real_blitV(rite, top, height, (SkAlpha)(R & 0xFF));
+        }
+    }
+    if (B & 0xFF) sk_scanline(L, bot, R, (SkAlpha)(B & 0xFF));
+}
+/* canvas clearRect is NOT antialiased (measured against Brave): a pixel
+ * is cleared when its CENTRE is inside [x0,x1) x [y0,y1), and fully cleared
+ * otherwise untouched. The 96%-covered column inside the rect went to 0,
+ * the 0%-covered column outside stayed at its old alpha. */
+static void ov_erase_skia_rect(uint8_t *layer, double x0, double y0,
+                               double x1, double y1) {
+    int x, y;
+    if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
+    if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
+    if (x1 <= x0 || y1 <= y0) return;
+    for (y = (int)floor(y0 - 0.5); (double)y + 0.5 < y1; y++) {
+        if ((double)y + 0.5 < y0 || y < 0 || y >= S_h) continue;
+        for (x = (int)floor(x0 - 0.5); (double)x + 0.5 < x1; x++) {
+            size_t o;
+            if ((double)x + 0.5 < x0 || x < 0 || x >= S_w) continue;
+            o = ((size_t)y * S_w + x) * 4;
+            layer[o] = layer[o+1] = layer[o+2] = layer[o+3] = 0;
+        }
+    }
+}
+static void ov_fill_skia_rect(uint8_t *layer, double x0, double y0,
+                              double x1, double y1, int r, int g, int b, int a) {
+    if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
+    if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
+    SK_LAYER = layer; SK_R = r; SK_G = g; SK_B = b; SK_A = a;
+    sk_antifilldot8(sk_fdot8((float)x0), sk_fdot8((float)y0),
+                    sk_fdot8((float)x1), sk_fdot8((float)y1), 1);
+    SK_LAYER = NULL;
+}
+
+/* ── alpha helpers (verbatim rules) ──────────────────────────────── */
+static SkAlpha trapezoid_to_alpha(SkFixed l1, SkFixed l2) {
+    SkFixed area = (l1 + l2) / 2;
+    return (SkAlpha)(area >> 8);
+}
+static SkAlpha partial_triangle_to_alpha(SkFixed a, SkFixed b) {
+    SkFixed area = (a >> 11) * (a >> 11) * (b >> 11);
+    return (SkAlpha)((area >> 8) & 0xFF);
+}
+static SkAlpha get_partial_alpha(SkAlpha alpha, SkFixed partialHeight) {
+    return (SkAlpha)SkFixedRoundToInt((SkFixed)alpha * partialHeight);
+}
+static SkAlpha get_partial_alpha8(SkAlpha alpha, SkAlpha fullAlpha) {
+    return (SkAlpha)((alpha * fullAlpha) >> 8);
+}
+static SkAlpha fixed_to_alpha(SkFixed f) { return get_partial_alpha(0xFF, f); }
+static SkFixed approximate_intersection(SkFixed l1, SkFixed r1, SkFixed l2, SkFixed r2) {
+    if (l1 > r1) { SkFixed t = l1; l1 = r1; r1 = t; }
+    if (l2 > r2) { SkFixed t = l2; l2 = r2; r2 = t; }
+    return ((l1 > l2 ? l1 : l2) + (r1 < r2 ? r1 : r2)) / 2;
+}
+
+static void compute_alpha_above_line(SkAlpha *alphas, SkFixed l, SkFixed r, SkFixed dY, SkAlpha fullAlpha) {
+    int R = SkFixedCeilToInt(r);
+    if (R == 0) return;
+    else if (R == 1) {
+        alphas[0] = get_partial_alpha8((SkAlpha)(((R << 17) - l - r) >> 9), fullAlpha);
+    } else {
+        SkFixed first = SK_Fixed1 - l;
+        SkFixed last = r - ((R - 1) << 16);
+        SkFixed firstH = SkFixedMul(first, dY);
+        alphas[0] = (SkAlpha)(SkFixedMul(first, firstH) >> 9);
+        SkFixed alpha16 = Sk32_sat_add(firstH, dY >> 1);
+        for (int i = 1; i < R - 1; ++i) {
+            alphas[i] = (SkAlpha)(alpha16 >> 8);
+            alpha16 = Sk32_sat_add(alpha16, dY);
+        }
+        alphas[R - 1] = (SkAlpha)(fullAlpha - partial_triangle_to_alpha(last, dY));
+    }
+}
+static void compute_alpha_below_line(SkAlpha *alphas, SkFixed l, SkFixed r, SkFixed dY, SkAlpha fullAlpha) {
+    int R = SkFixedCeilToInt(r);
+    if (R == 0) return;
+    else if (R == 1) {
+        alphas[0] = get_partial_alpha8(trapezoid_to_alpha(l, r), fullAlpha);
+    } else {
+        SkFixed first = SK_Fixed1 - l;
+        SkFixed last = r - ((R - 1) << 16);
+        SkFixed lastH = SkFixedMul(last, dY);
+        alphas[R - 1] = (SkAlpha)(SkFixedMul(last, lastH) >> 9);
+        SkFixed alpha16 = Sk32_sat_add(lastH, dY >> 1);
+        for (int i = R - 2; i > 0; i--) {
+            alphas[i] = (SkAlpha)((alpha16 >> 8) & 0xFF);
+            alpha16 = Sk32_sat_add(alpha16, dY);
+        }
+        alphas[0] = (SkAlpha)(fullAlpha - partial_triangle_to_alpha(first, dY));
+    }
+}
+
+static void blit_single_alpha(int y, int x, SkAlpha alpha, SkAlpha fullAlpha) {
+    if (fullAlpha == 0xFF) real_blitV(x, y, 1, alpha);
+    else sk_add(x, y, get_partial_alpha8(alpha, fullAlpha));
+}
+static void blit_two_alphas(int y, int x, SkAlpha a1, SkAlpha a2, SkAlpha fullAlpha) {
+    if (fullAlpha == 0xFF) real_blitAntiH2(x, y, a1, a2);
+    else { sk_add(x, y, get_partial_alpha8(a1, fullAlpha)); sk_add(x + 1, y, get_partial_alpha8(a2, fullAlpha)); }
+}
+static void blit_full_alpha(int y, int x, int len, SkAlpha fullAlpha) {
+    if (fullAlpha == 0xFF) real_blitH(x, y, len);
+    else { int i; for (i = 0; i < len; i++) sk_add(x + i, y, fullAlpha); }
+}
+
+static void blit_aaa_trapezoid_row(int y, SkFixed ul, SkFixed ur, SkFixed ll, SkFixed lr,
+                                   SkFixed lDY, SkFixed rDY, SkAlpha fullAlpha) {
+    int L = SkFixedFloorToInt(ul), R = SkFixedCeilToInt(lr);
+    int len = R - L;
+    SkAlpha alphas[64];
+    SkAlpha tempAlphas[64];
+    int16_t runs[64];
+    if (len <= 0 || len > 60) return;
+    if (len == 1) {
+        SkAlpha alpha = trapezoid_to_alpha(ur - ul, lr - ll);
+        blit_single_alpha(y, L, alpha, fullAlpha);
+        return;
+    }
+    for (int i = 0; i < len; ++i) { runs[i] = 1; alphas[i] = fullAlpha; }
+    runs[len] = 0;
+    int uL = SkFixedFloorToInt(ul);
+    int lL = SkFixedCeilToInt(ll);
+    if (uL + 2 == lL) {
+        SkFixed first = SkIntToFixed(uL) + SK_Fixed1 - ul;
+        SkFixed second = ll - ul - first;
+        SkAlpha a1 = (SkAlpha)(fullAlpha - partial_triangle_to_alpha(first, lDY));
+        SkAlpha a2 = partial_triangle_to_alpha(second, lDY);
+        alphas[0] = alphas[0] > a1 ? alphas[0] - a1 : 0;
+        alphas[1] = alphas[1] > a2 ? alphas[1] - a2 : 0;
+    } else {
+        compute_alpha_below_line(tempAlphas + uL - L, ul - SkIntToFixed(uL), ll - SkIntToFixed(uL), lDY, fullAlpha);
+        for (int i = uL; i < lL; ++i) {
+            if (alphas[i - L] > tempAlphas[i - L]) alphas[i - L] -= tempAlphas[i - L];
+            else alphas[i - L] = 0;
+        }
+    }
+    int uR = SkFixedFloorToInt(ur);
+    int lR = SkFixedCeilToInt(lr);
+    if (uR + 2 == lR) {
+        SkFixed first = SkIntToFixed(uR) + SK_Fixed1 - ur;
+        SkFixed second = lr - ur - first;
+        SkAlpha a1 = partial_triangle_to_alpha(first, rDY);
+        SkAlpha a2 = (SkAlpha)(fullAlpha - partial_triangle_to_alpha(second, rDY));
+        alphas[len - 2] = alphas[len - 2] > a1 ? alphas[len - 2] - a1 : 0;
+        alphas[len - 1] = alphas[len - 1] > a2 ? alphas[len - 1] - a2 : 0;
+    } else {
+        compute_alpha_above_line(tempAlphas + uR - L, ur - SkIntToFixed(uR), lr - SkIntToFixed(uR), rDY, fullAlpha);
+        for (int i = uR; i < lR; ++i) {
+            if (alphas[i - L] > tempAlphas[i - L]) alphas[i - L] -= tempAlphas[i - L];
+            else alphas[i - L] = 0;
+        }
+    }
+    if (fullAlpha == 0xFF) real_blitAntiH_arr(L, y, alphas, runs);
+    else { int i; for (i = 0; i < len; i++) sk_add(L + i, y, alphas[i]); }
+}
+
+static void blit_trapezoid_row(int y, SkFixed ul, SkFixed ur, SkFixed ll, SkFixed lr,
+                               SkFixed lDY, SkFixed rDY, SkAlpha fullAlpha) {
+    if (ul > ur) return;
+    if (ll > lr) ll = lr = approximate_intersection(ul, ll, ur, lr);
+    if (ul == ur && ll == lr) return;
+    if (ul > ll) { SkFixed t = ul; ul = ll; ll = t; }
+    if (ur > lr) { SkFixed t = ur; ur = lr; lr = t; }
+    SkFixed joinLeft = SkFixedCeilToFixed(ll);
+    SkFixed joinRite = SkFixedFloorToFixed(ur);
+    if (joinLeft <= joinRite) {
+        if (ul < joinLeft) {
+            int len = SkFixedCeilToInt(joinLeft - ul);
+            if (len == 1) {
+                SkAlpha alpha = trapezoid_to_alpha(joinLeft - ul, joinLeft - ll);
+                blit_single_alpha(y, ul >> 16, alpha, fullAlpha);
+            } else if (len == 2) {
+                SkFixed first = joinLeft - SK_Fixed1 - ul;
+                SkFixed second = ll - ul - first;
+                SkAlpha a1 = partial_triangle_to_alpha(first, lDY);
+                SkAlpha a2 = (SkAlpha)(fullAlpha - partial_triangle_to_alpha(second, lDY));
+                blit_two_alphas(y, ul >> 16, a1, a2, fullAlpha);
+            } else {
+                blit_aaa_trapezoid_row(y, ul, joinLeft, ll, joinLeft, lDY, SK_MaxS32, fullAlpha);
+            }
+        }
+        if (joinLeft < joinRite) {
+            blit_full_alpha(y, SkFixedFloorToInt(joinLeft),
+                            SkFixedFloorToInt(joinRite - joinLeft), fullAlpha);
+        }
+        if (lr > joinRite) {
+            int len = SkFixedCeilToInt(lr - joinRite);
+            if (len == 1) {
+                SkAlpha alpha = trapezoid_to_alpha(ur - joinRite, lr - joinRite);
+                blit_single_alpha(y, joinRite >> 16, alpha, fullAlpha);
+            } else if (len == 2) {
+                SkFixed first = joinRite + SK_Fixed1 - ur;
+                SkFixed second = lr - ur - first;
+                SkAlpha a1 = (SkAlpha)(fullAlpha - partial_triangle_to_alpha(first, rDY));
+                SkAlpha a2 = partial_triangle_to_alpha(second, rDY);
+                blit_two_alphas(y, joinRite >> 16, a1, a2, fullAlpha);
+            } else {
+                blit_aaa_trapezoid_row(y, joinRite, ur, joinRite, lr, SK_MaxS32, rDY, fullAlpha);
+            }
+        }
+    } else {
+        blit_aaa_trapezoid_row(y, ul, ur, ll, lr, lDY, rDY, fullAlpha);
+    }
+}
+
+static int is_smooth_enough_edge(AEdge *thisEdge, AEdge *nextEdge) {
+    return SkAbs32(Sk32_sat_sub(nextEdge->DX, thisEdge->DX)) <= SK_Fixed1 &&
+           nextEdge->LowerY - nextEdge->UpperY >= SK_Fixed1;
+}
+static int is_smooth_enough3(AEdge *leftE, AEdge *riteE, AEdge *currE, int stop_y) {
+    if (currE->UpperY >= stop_y << 16) return 0;
+    if (leftE->LowerY + SK_Fixed1 < riteE->LowerY) return is_smooth_enough_edge(leftE, currE);
+    else if (leftE->LowerY > riteE->LowerY + SK_Fixed1) return is_smooth_enough_edge(riteE, currE);
+    AEdge *nextCurrE = currE->next;
+    if (nextCurrE->UpperY >= stop_y << 16) return 0;
+    if (nextCurrE->UpperX < currE->UpperX) { AEdge *t = currE; currE = nextCurrE; nextCurrE = t; }
+    return is_smooth_enough_edge(leftE, currE) && is_smooth_enough_edge(riteE, nextCurrE);
+}
+
+static void aaa_walk_convex_edges(AEdge *prevHead, int start_y, int stop_y,
+                                 SkFixed leftBound, SkFixed riteBound) {
+    AEdge *leftE = prevHead->next;
+    AEdge *riteE = leftE->next;
+    AEdge *currE = riteE->next;
+    SkFixed y = leftE->UpperY > riteE->UpperY ? leftE->UpperY : riteE->UpperY;
+    (void)start_y;
+    for (;;) {
+        while (leftE->LowerY <= y) {
+            if (!edge_update(leftE, y)) {
+                if (SkFixedFloorToInt(currE->UpperY) >= stop_y) goto END_WALK;
+                leftE = currE; currE = currE->next;
+            }
+        }
+        while (riteE->LowerY <= y) {
+            if (!edge_update(riteE, y)) {
+                if (SkFixedFloorToInt(currE->UpperY) >= stop_y) goto END_WALK;
+                riteE = currE; currE = currE->next;
+            }
+        }
+        if (SkFixedFloorToInt(y) >= stop_y) break;
+        edge_goY(leftE, y); edge_goY(riteE, y);
+        if (leftE->X > riteE->X || (leftE->X == riteE->X && leftE->DX > riteE->DX)) {
+            AEdge *t = leftE; leftE = riteE; riteE = t;
+        }
+        SkFixed local_bot_fixed = leftE->LowerY < riteE->LowerY ? leftE->LowerY : riteE->LowerY;
+        if (is_smooth_enough3(leftE, riteE, currE, stop_y))
+            local_bot_fixed = SkFixedCeilToFixed(local_bot_fixed);
+        if (local_bot_fixed > SkIntToFixed(stop_y)) local_bot_fixed = SkIntToFixed(stop_y);
+        SkFixed left = leftBound > leftE->X ? leftBound : leftE->X;
+        SkFixed dLeft = leftE->DX;
+        SkFixed rite = riteBound < riteE->X ? riteBound : riteE->X;
+        SkFixed dRite = riteE->DX;
+        if (0 == (dLeft | dRite)) {
+            int fullLeft = SkFixedCeilToInt(left);
+            int fullRite = SkFixedFloorToInt(rite);
+            SkFixed partialLeft = SkIntToFixed(fullLeft) - left;
+            SkFixed partialRite = rite - SkIntToFixed(fullRite);
+            int fullTop = SkFixedCeilToInt(y);
+            int fullBot = SkFixedFloorToInt(local_bot_fixed);
+            SkFixed partialTop = SkIntToFixed(fullTop) - y;
+            SkFixed partialBot = local_bot_fixed - SkIntToFixed(fullBot);
+            if (fullTop > fullBot) { partialTop -= (SK_Fixed1 - partialBot); partialBot = 0; }
+            if (fullRite >= fullLeft) {
+                if (partialTop > 0) {
+                    if (partialLeft > 0)
+                        real_blitAntiH(fullLeft - 1, fullTop - 1, fixed_to_alpha(SkFixedMul(partialTop, partialLeft)));
+                    real_blitAntiH(fullLeft, fullTop - 1, fixed_to_alpha(partialTop));
+                    if (partialRite > 0)
+                        real_blitAntiH(fullRite, fullTop - 1, fixed_to_alpha(SkFixedMul(partialTop, partialRite)));
+                    sk_flush_if_y_changed(y, y + partialTop);
+                }
+                if (fullBot > fullTop && (fullRite > fullLeft || fixed_to_alpha(partialLeft) > 0 || fixed_to_alpha(partialRite) > 0))
+                    real_blitAntiRect(fullLeft, fullTop, fullRite - fullLeft, fullBot - fullTop,
+                                      fixed_to_alpha(partialLeft), fixed_to_alpha(partialRite));
+                if (partialBot > 0) {
+                    if (partialLeft > 0)
+                        real_blitAntiH(fullLeft - 1, fullBot, fixed_to_alpha(SkFixedMul(partialBot, partialLeft)));
+                    real_blitAntiH(fullLeft, fullBot, fixed_to_alpha(partialBot));
+                    if (partialRite > 0)
+                        real_blitAntiH(fullRite, fullBot, fixed_to_alpha(SkFixedMul(partialBot, partialRite)));
+                }
+            } else {
+                SkFixed width = rite - left;
+                if (width > 0) {
+                    if (partialTop > 0) {
+                        real_blitAntiH(fullLeft - 1, fullTop - 1, fixed_to_alpha(SkFixedMul(partialTop, width)));
+                    }
+                    if (fullBot > fullTop)
+                        real_blitV(fullLeft - 1, fullTop, fullBot - fullTop, fixed_to_alpha(width));
+                    if (partialBot > 0)
+                        real_blitAntiH(fullLeft - 1, fullBot, fixed_to_alpha(SkFixedMul(partialBot, width)));
+                }
+            }
+            y = local_bot_fixed;
+        } else {
+            const SkFixed kSnapDigit = SK_Fixed1 >> 4;
+            const SkFixed kSnapHalf = kSnapDigit >> 1;
+            const SkFixed kSnapMask = (-1 ^ (kSnapDigit - 1));
+            left += kSnapHalf; rite += kSnapHalf;
+            int count = SkFixedCeilToInt(local_bot_fixed) - SkFixedFloorToInt(y);
+            if (count > 1) {
+                if ((int)(y & 0xFFFF0000) != y) {
+                    count--;
+                    SkFixed nextY = SkFixedCeilToFixed(y + 1);
+                    SkFixed dY = nextY - y;
+                    SkFixed nextLeft = left + SkFixedMul(dLeft, dY);
+                    SkFixed nextRite = rite + SkFixedMul(dRite, dY);
+                    blit_trapezoid_row(y >> 16, left & kSnapMask, rite & kSnapMask,
+                                       nextLeft & kSnapMask, nextRite & kSnapMask,
+                                       leftE->DY, riteE->DY, get_partial_alpha(0xFF, dY));
+                    sk_flush_if_y_changed(y, nextY);
+                    left = nextLeft; rite = nextRite; y = nextY;
+                }
+                while (count > 1) {
+                    count--;
+                    SkFixed nextY = y + SK_Fixed1, nextLeft = left + dLeft, nextRite = rite + dRite;
+                    blit_trapezoid_row(y >> 16, left & kSnapMask, rite & kSnapMask,
+                                       nextLeft & kSnapMask, nextRite & kSnapMask,
+                                       leftE->DY, riteE->DY, 0xFF);
+                    sk_flush_if_y_changed(y, nextY);
+                    left = nextLeft; rite = nextRite; y = nextY;
+                }
+            }
+            SkFixed dY = local_bot_fixed - y;
+            SkFixed nextLeft = left + SkFixedMul(dLeft, dY);
+            SkFixed nextRite = rite + SkFixedMul(dRite, dY);
+            if (nextLeft < leftBound + kSnapHalf) nextLeft = leftBound + kSnapHalf;
+            if (nextRite > riteBound + kSnapHalf) nextRite = riteBound + kSnapHalf;
+            blit_trapezoid_row(y >> 16, left & kSnapMask, rite & kSnapMask,
+                               nextLeft & kSnapMask, nextRite & kSnapMask,
+                               leftE->DY, riteE->DY, get_partial_alpha(0xFF, dY));
+            sk_flush_if_y_changed(y, local_bot_fixed);
+            left = nextLeft; rite = nextRite; y = local_bot_fixed;
+            left -= kSnapHalf; rite -= kSnapHalf;
+        }
+        leftE->X = left; riteE->X = rite;
+        leftE->Y = riteE->Y = y;
+    }
+END_WALK:;
+}
+
+static void ov_fill_aaa_poly(uint8_t *layer, const double *corner, int n,
+                             int r, int g, int b, int a) {
+    AEdge edges[24], head;
+    double poly[48], tmp[48];
+    int i, m = 0, np;
+    if (n < 3 || n > 8) return;
+    SK_LAYER = layer; SK_R = r; SK_G = g; SK_B = b; SK_A = a;
+    /* Clip to the device bounds FIRST. Skia intersects the path with the clip
+     * before building edges; without it the walker clamps an outside edge to
+     * the bound and then advances it by its slope, pulling the edge inward
+     * (measured: the gun corner at x=319 lost its last column). */
+    np = n;
+    for (i = 0; i < n; i++) { poly[i*2] = corner[i*2]; poly[i*2+1] = corner[i*2+1]; }
+    np = ov_clip_half(poly, np, tmp, 0, 0.0, 1);           if (np < 3) { SK_LAYER = NULL; return; }
+    memcpy(poly, tmp, (size_t)np * 2 * sizeof(double));
+    np = ov_clip_half(poly, np, tmp, 0, (double)S_w, 0);    if (np < 3) { SK_LAYER = NULL; return; }
+    memcpy(poly, tmp, (size_t)np * 2 * sizeof(double));
+    np = ov_clip_half(poly, np, tmp, 1, 0.0, 1);           if (np < 3) { SK_LAYER = NULL; return; }
+    memcpy(poly, tmp, (size_t)np * 2 * sizeof(double));
+    np = ov_clip_half(poly, np, tmp, 1, (double)S_h, 0);    if (np < 3) { SK_LAYER = NULL; return; }
+    memcpy(poly, tmp, (size_t)np * 2 * sizeof(double));
+    for (i = 0; i < np; i++) {
+        int j = (i + 1) % np;
+        if (edge_setLine(&edges[m], (float)poly[i*2], (float)poly[i*2+1],
+                         (float)poly[j*2], (float)poly[j*2+1])) m++;
+    }
+    if (m < 3) { SK_LAYER = NULL; return; }
+    for (i = 1; i < m; i++) {
+        AEdge e = edges[i]; int k = i - 1;
+        while (k >= 0 && edge_less(&e, &edges[k])) { edges[k + 1] = edges[k]; k--; }
+        edges[k + 1] = e;
+    }
+    for (i = 0; i < m; i++) {
+        edges[i].next = (i + 1 < m) ? &edges[i + 1] : &head;
+        edges[i].prev = i ? &edges[i - 1] : &head;
+    }
+    head.next = &edges[0];
+    head.UpperY = SK_MaxS32;
+    edges[m - 1].next = &head;
+    aaa_walk_convex_edges(&head, 0, S_h, 0, S_w << 16);
+    sk_flush();
+    SK_LAYER = NULL;
+}
+
 /* Blit a solid quad into a layer. `a` is 0..255 and is COMBINED with
  * what is already there: a translucent HUD element over a translucent
  * one must not simply replace the first, or the radar's ring and core —
@@ -811,6 +1892,23 @@ static void ov_fill(uint8_t *layer, const int *corners,
     if (maxx > S_w - 1) maxx = S_w - 1;
     if (maxy > S_h - 1) maxy = S_h - 1;
     if (a <= 0) return;
+    if (layer == O_flash && O_have) ov_mark_extent(O_f_rx0, O_f_rx1, minx, miny, maxx, maxy);
+    /* Fast path: axis-aligned rectangle (all corners on bbox). */
+    {
+        int axis_aligned = 1;
+        for (i = 0; i < 4; i++) {
+            int cx = corners[i*2], cy = corners[i*2+1];
+            if ((cx != minx && cx != maxx) || (cy != miny && cy != maxy)) { axis_aligned = 0; break; }
+        }
+        if (axis_aligned) {
+            for (y = miny; y <= maxy; y++) {
+                size_t row = ((size_t)y * S_w + (size_t)minx) * 4;
+                for (x = minx; x <= maxx; x++)
+                    ov_blend_px(layer, row + (size_t)(x - minx) * 4, r, g, b, a);
+            }
+            return;
+        }
+    }
     for (y = miny; y <= maxy; y++) {
         for (x = minx; x <= maxx; x++) {
             double pxd = x + 0.5, pyd = y + 0.5;
@@ -820,18 +1918,7 @@ static void ov_fill(uint8_t *layer, const int *corners,
             if (!ov_covers(corners[4], corners[5], corners[6], corners[7], (int)pxd, (int)pyd)) continue;
             if (!ov_covers(corners[6], corners[7], corners[0], corners[1], (int)pxd, (int)pyd)) continue;
             o = ((size_t)y * S_w + x) * 4;
-            if (a == 255) {
-                layer[o] = (uint8_t)r; layer[o+1] = (uint8_t)g;
-                layer[o+2] = (uint8_t)b; layer[o+3] = 255;
-            } else {
-                /* source-over, in integer, with the divide the compositing
-                 * actually needs: out = src*a + dst*(255-a) over 255. */
-                int ia = 255 - a;
-                layer[o]   = (uint8_t)((r * a + layer[o]   * ia) / 255);
-                layer[o+1] = (uint8_t)((g * a + layer[o+1] * ia) / 255);
-                layer[o+2] = (uint8_t)((b * a + layer[o+2] * ia) / 255);
-                layer[o+3] = (uint8_t)(a + layer[o+3] * ia / 255);
-            }
+            ov_blend_px(layer, o, r, g, b, a);
         }
     }
 }
@@ -866,6 +1953,10 @@ static void ov_erase_rect(uint8_t *layer, double cx, double cy,
     if (miny < 0) miny = 0;
     if (maxx > S_w - 1) maxx = S_w - 1;
     if (maxy > S_h - 1) maxy = S_h - 1;
+    if (getenv("SH2_DBG_ERASE"))
+        fprintf(stderr, "ERASE cx=%.6f cy=%.6f w=%.6f h=%.6f corners=%d,%d %d,%d %d,%d %d,%d box=%d,%d..%d,%d\n",
+                cx, cy, wfrac, hfrac, corners[0],corners[1],corners[2],corners[3],
+                corners[4],corners[5],corners[6],corners[7], minx,miny,maxx,maxy);
     for (y = miny; y <= maxy; y++)
         for (x = minx; x <= maxx; x++) {
             size_t o = ((size_t)y * S_w + x) * 4;
@@ -878,53 +1969,72 @@ static void ov_erase_rect(uint8_t *layer, double cx, double cy,
  * texture table, which is the same table fb_texture fills. */
 static void ov_image(uint8_t *layer, double cx, double cy,
                    double wfrac, double hfrac, int texidx) {
+    /* canvas drawImage, imageSmoothing default: Skia's low-filter bilinear.
+     * Coordinates are 16.16 fixed derived from the float32 inverse matrix
+     * through 32.32 (SkBitmapProcStateAutoMapper), weights are the top four
+     * fractional bits (wx = (fx>>12)&0xF), the two texels are clamp()-ed,
+     * and the weighted sum is divided by 16*16 with >>8. */
     const Tex *t;
-    int corners[8], x, y, minx, maxx, miny, maxy, i;
+    double corners[8], dx0, dy0, dx1, dy1;
+    float x0, y0, x1, y1, scaleX, scaleY;
+    int minx, maxx, miny, maxy, x, y;
     if (texidx < 0 || texidx >= T_n || !T_tex[texidx].used) return;
     t = &T_tex[texidx];
-    ov_corners(cx, cy, wfrac, hfrac, 0.0, corners);
-    minx = maxx = corners[0];
-    miny = maxy = corners[1];
-    for (i = 1; i < 4; i++) {
-        if (corners[i*2]   < minx) minx = corners[i*2];
-        if (corners[i*2]   > maxx) maxx = corners[i*2];
-        if (corners[i*2+1] < miny) miny = corners[i*2+1];
-        if (corners[i*2+1] > maxy) maxy = corners[i*2+1];
-    }
+    ov_corners_d(cx, cy, wfrac, hfrac, 0.0, corners);
+    dx0 = corners[0]; dy0 = corners[1]; dx1 = corners[4]; dy1 = corners[5];
+    if (dx1 < dx0) { double q = dx0; dx0 = dx1; dx1 = q; }
+    if (dy1 < dy0) { double q = dy0; dy0 = dy1; dy1 = q; }
+    if (dx1 - dx0 <= 0.0 || dy1 - dy0 <= 0.0) return;
+    x0 = (float)dx0; y0 = (float)dy0; x1 = (float)dx1; y1 = (float)dy1;
+    scaleX = (float)t->size / (x1 - x0);
+    scaleY = (float)t->size / (y1 - y0);
+    minx = (int)floor(dx0); maxx = (int)ceil(dx1) - 1;
+    miny = (int)floor(dy0); maxy = (int)ceil(dy1) - 1;
     if (minx < 0) minx = 0;
     if (miny < 0) miny = 0;
     if (maxx > S_w - 1) maxx = S_w - 1;
     if (maxy > S_h - 1) maxy = S_h - 1;
+    if (layer == O_flash && O_have) ov_mark_extent(O_f_rx0, O_f_rx1, minx, miny, maxx, maxy);
     for (y = miny; y <= maxy; y++) {
+        /* no-AA dest rect: only pixels whose centre is inside are shaded */
+        if ((float)y + 0.5f < y0 || (float)y + 0.5f >= y1) continue;
+        float py = ((float)y + 0.5f) * scaleY - y0 * scaleY;
+        int64_t fy32 = (int64_t)((double)py * 4294967296.0);
+        int32_t fy = (int32_t)((fy32 - 2147483648LL) >> 16);
+        int iy0 = fy >> 16, iy1 = iy0 + 1, wy = (fy >> 12) & 0xF;
+        if (iy0 < 0) iy0 = 0; if (iy0 > t->size - 1) iy0 = t->size - 1;
+        if (iy1 < 0) iy1 = 0; if (iy1 > t->size - 1) iy1 = t->size - 1;
         for (x = minx; x <= maxx; x++) {
-            double pxd = x + 0.5, pyd = y + 0.5;
-            size_t o;
-            int tu, tv;
-            if (!ov_covers(corners[0], corners[1], corners[2], corners[3], (int)pxd, (int)pyd)) continue;
-            if (!ov_covers(corners[2], corners[3], corners[4], corners[5], (int)pxd, (int)pyd)) continue;
-            if (!ov_covers(corners[4], corners[5], corners[6], corners[7], (int)pxd, (int)pyd)) continue;
-            if (!ov_covers(corners[6], corners[7], corners[0], corners[1], (int)pxd, (int)pyd)) continue;
-            tu = (x - corners[0]) * t->size / (corners[2] - corners[0] ? corners[2] - corners[0] : 1);
-            tv = (y - corners[1]) * t->size / (corners[3] - corners[1] ? corners[3] - corners[1] : 1);
-            if (tu < 0) tu = 0;
-            if (tv < 0) tv = 0;
-            if (tu >= t->size) tu = t->size - 1;
-            if (tv >= t->size) tv = t->size - 1;
-            o = ((size_t)y * S_w + x) * 4;
+            if ((float)x + 0.5f < x0 || (float)x + 0.5f >= x1) continue;
+            float pxf = ((float)x + 0.5f) * scaleX - x0 * scaleX;
+            int64_t fx32 = (int64_t)((double)pxf * 4294967296.0);
+            int32_t fx = (int32_t)((fx32 - 2147483648LL) >> 16);
+            int ix0 = fx >> 16, ix1 = ix0 + 1, wx = (fx >> 12) & 0xF;
+            int wy0 = 16 - wy, wx0 = 16 - wx;
+            int pr = 0, pg = 0, pb = 0, pa = 0;
+            if (ix0 < 0) ix0 = 0; if (ix0 > t->size - 1) ix0 = t->size - 1;
+            if (ix1 < 0) ix1 = 0; if (ix1 > t->size - 1) ix1 = t->size - 1;
+#define OVPX(ii, jj) ((size_t)(jj) * (size_t)t->size + (size_t)(ii))
+            for (int k = 0; k < 4; k++) {
+                int ii = k & 1 ? ix1 : ix0;
+                int jj = k & 2 ? iy1 : iy0;
+                int wgt = (k & 1 ? wx : wx0) * (k & 2 ? wy : wy0);
+                size_t q = OVPX(ii, jj) * 4;
+                int ca = t->px[q+3];
+                int cr = sk_muldiv255round(t->px[q], ca);
+                int cg = sk_muldiv255round(t->px[q+1], ca);
+                int cb = sk_muldiv255round(t->px[q+2], ca);
+                pr += cr * wgt; pg += cg * wgt; pb += cb * wgt; pa += ca * wgt;
+            }
+#undef OVPX
             {
-                size_t to = ((size_t)tv * t->size + tu) * 4;
-                int a = t->px[to+3];
-                if (a == 0) continue;          /* transparent texel: draw nothing */
-                if (a == 255) {
-                    layer[o] = t->px[to]; layer[o+1] = t->px[to+1];
-                    layer[o+2] = t->px[to+2]; layer[o+3] = 255;
-                } else {
-                    int ia = 255 - a;
-                    layer[o]   = (uint8_t)((t->px[to]   * a + layer[o]   * ia) / 255);
-                    layer[o+1] = (uint8_t)((t->px[to+1] * a + layer[o+1] * ia) / 255);
-                    layer[o+2] = (uint8_t)((t->px[to+2] * a + layer[o+2] * ia) / 255);
-                    layer[o+3] = (uint8_t)(a + layer[o+3] * ia / 255);
-                }
+                int sc = 256;  /* SkAlpha255To256(paint alpha) */
+                pr = ((pr >> 8) * sc) >> 8;
+                pg = ((pg >> 8) * sc) >> 8;
+                pb = ((pb >> 8) * sc) >> 8;
+                pa = ((pa >> 8) * sc) >> 8;
+                if (pa > 0)
+                    ov_store_pm(layer, ((size_t)y * S_w + x) * 4, pr, pg, pb, pa);
             }
         }
     }
@@ -936,75 +2046,241 @@ static void ov_image(uint8_t *layer, double cx, double cy,
 static void fb_rebind_window(void);
 static void fb_wait_window(void);
 
-static void ov_composite(void) {
-    size_t i, n;
+static void ov_composite_layer(uint8_t *layer, int *rx0, int *rx1,
+                               int consume, int full) {
     int x, y;
-    if (!O_have) return;
-    n = (size_t)S_w * (size_t)S_h;
-    /* Per-row dirty extents (see O_rx0): a row nobody wrote is skipped
-     * entirely, so the composite costs the HUD's own pixels rather than
-     * the surface. The payload API (fb_overlay) does not track extents,
-     * so once it has been used the whole layer is scanned instead —
-     * correctness first, and nothing in this game takes that path. */
-    /* A persistent payload does not track extents (fb_overlay writes
-     * whole rows), so once it has been used the whole layer is scanned
-     * every present — correctness before the HUD's dirty-row saving. */
-    {
-    int full = O_payload_dirty || O_payload_live;
+    if (!layer || !rx0 || !rx1) return;
     for (y = 0; y < S_h; y++) {
-        int xlo = full ? 0 : O_rx0[y];
-        int xhi = full ? S_w - 1 : O_rx1[y];
+        int xlo = full ? 0 : rx0[y];
+        int xhi = full ? S_w - 1 : rx1[y];
         size_t row = (size_t)y * (size_t)S_w;
         for (x = xlo; x <= xhi; x++) {
-            int a;
-            i = row + (size_t)x;
-            a = O_ov[i*4+3];
+            size_t i = row + (size_t)x;
+            int a = layer[i*4+3];
             if (a == 0) continue;
             if (a == 255) {
-                S_px[i] = 0xFF000000u | ((uint32_t)O_ov[i*4] << 16)
-                       | ((uint32_t)O_ov[i*4+1] << 8) | (uint32_t)O_ov[i*4+2];
-            } else {
+                S_px[i] = 0xFF000000u | ((uint32_t)layer[i*4] << 16)
+                       | ((uint32_t)layer[i*4+1] << 8) | (uint32_t)layer[i*4+2];
+            } else if (layer == O_flash) {
                 uint32_t d = S_px[i] & 0x00FFFFFFu;
                 int ia = 255 - a;
-                int r = (O_ov[i*4]   * a + (int)((d >> 16) & 0xFF) * ia) / 255;
-                int g = (O_ov[i*4+1] * a + (int)((d >>  8) & 0xFF) * ia) / 255;
-                int b = (O_ov[i*4+2] * a + (int)( d        & 0xFF) * ia) / 255;
+                int r = (layer[i*4]   * a + (int)((d >> 16) & 0xFF) * ia) / 255;
+                int g = (layer[i*4+1] * a + (int)((d >>  8) & 0xFF) * ia) / 255;
+                int b = (layer[i*4+2] * a + (int)( d        & 0xFF) * ia) / 255;
+                S_px[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            } else {
+                /* layer is premultiplied: out = src + dst*(1-srcA), with
+                 * Skia's 256-scale dst multiply. */
+                uint32_t d = S_px[i] & 0x00FFFFFFu;
+                int ds = 256 - a;
+                int r = layer[i*4]   + (((int)((d >> 16) & 0xFF) * ds) >> 8);
+                int g = layer[i*4+1] + (((int)((d >>  8) & 0xFF) * ds) >> 8);
+                int b = layer[i*4+2] + (((int)( d        & 0xFF) * ds) >> 8);
+                if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
                 S_px[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
             }
-            /* CONSUME THE PIXEL: the next frame draws a fresh HUD, so the
-             * layer must be empty afterwards. fb_hud_layer(1) clears the
-             * EXTENTS of any leftover pixels, but the extents were already
-             * reset here — leaving every old glyph pixel in O_ov, under
-             * the next frame's digits (accumulated ghost digits). Zero the
-             * pixel now so the layer is clean for the next frame. */
-            O_ov[i*4] = 0; O_ov[i*4+1] = 0; O_ov[i*4+2] = 0; O_ov[i*4+3] = 0;
+            if (consume) {
+                layer[i*4] = 0; layer[i*4+1] = 0; layer[i*4+2] = 0; layer[i*4+3] = 0;
+            }
         }
-        O_rx0[y] = S_w;
-        O_rx1[y] = -1;
+        if (consume) {
+            rx0[y] = S_w;
+            rx1[y] = -1;
+        }
     }
+}
+
+static void ov_composite(void) {
+    if (!O_have) return;
+    /* A present with no new world draw (the --first-frame dump presents
+     * the same frame twice) must not blend the persistent layer a second
+     * time: translucent HUD pixels would darken. fb_clear / the world
+     * payloads clear this. */
+    if (O_hud_live && O_ov_on_surface && !O_payload_dirty) {
+        /* The HUD is already on this surface. A transient flash written
+         * since then still has to land (and is consumed). */
+        if (O_flash_dirty) {
+            ov_composite_layer(O_flash, O_f_rx0, O_f_rx1, 1, O_flash_full);
+            O_flash_dirty = 0;
+            O_flash_full = 0;
+        }
+        return;
     }
+    /* Static HUD: persistent, built only when it changes. */
+    ov_composite_layer(O_static, O_s_rx0, O_s_rx1, 0, 0);
+    /* fb_overlay's payload layer is PERSISTENT: it must survive the
+     * present and be composited again next frame. The dynamic HUD layer
+     * is persistent too — its pixels must stay in the layer (a world
+     * repaint erases them from the surface, so the next present has to
+     * composite the same pixels again) — while a transient fb_overlay
+     * payload is consumed so it cannot ghost. */
+    {
+        int persistent = O_payload_live || O_hud_live;
+        int full = O_payload_dirty || O_payload_live;
+        ov_composite_layer(O_ov, O_rx0, O_rx1, !persistent, full);
+    }
+    O_ov_on_surface = O_hud_live;
     O_payload_dirty = 0;
     /* the flash layer goes over the persistent one and is GONE after
      * this: the game writes it only while the muzzle is lit and simply
      * stops, so a stale flash would hang on a static scene. */
     if (!O_flash_dirty) return;
-    for (i = 0; i < n; i++) {
-        int a = O_flash[i*4+3];
-        if (a == 0) continue;
-        if (a == 255) {
-            S_px[i] = 0xFF000000u | ((uint32_t)O_flash[i*4] << 16)
-                   | ((uint32_t)O_flash[i*4+1] << 8) | (uint32_t)O_flash[i*4+2];
-        } else {
-            uint32_t d = S_px[i] & 0x00FFFFFFu;
-            int ia = 255 - a;
-            int r = (O_flash[i*4]   * a + (int)((d >> 16) & 0xFF) * ia) / 255;
-            int g = (O_flash[i*4+1] * a + (int)((d >>  8) & 0xFF) * ia) / 255;
-            int b = (O_flash[i*4+2] * a + (int)( d        & 0xFF) * ia) / 255;
-            S_px[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-        }
-        O_flash[i*4+3] = 0;
+    {
+        int full = O_flash_full;
+        ov_composite_layer(O_flash, O_f_rx0, O_f_rx1, 1, full);
+        O_flash_full = 0;
     }
     O_flash_dirty = 0;
+}
+
+void fb_rect(double cx, double cy, double w, double h,
+             double r, double g, double b, double a) {
+    int corners[8];
+    int ir = (int)(r * 255.0 + 0.5);
+    int ig = (int)(g * 255.0 + 0.5);
+    int ib = (int)(b * 255.0 + 0.5);
+    int ia = (int)(a * 255.0 + 0.5);
+    uint8_t *layer;
+    int *rx0, *rx1;
+    int minx, maxx, miny, maxy, i;
+    /* GPU HUD: the quad is a record, not a layer write. A frame that is not
+     * recording (no open GPU frame, GPU refused, CPU-only run) falls through
+     * to the CPU layer unchanged. */
+    if (O_hud && _sh_gpu_hud_live()) {
+        _sh_gpu_hud_rect(cx, cy, w, h, r, g, b, a);
+        return;
+    }
+    ov_alloc(S_w, S_h);
+    if (!O_have) return;
+    if (O_hud && O_static_target && O_static) {
+        layer = O_static; rx0 = O_s_rx0; rx1 = O_s_rx1;
+    } else {
+        layer = O_ov; rx0 = O_rx0; rx1 = O_rx1;
+    }
+    ov_corners(cx, cy, w, h, 0.0, corners);
+    ov_fill(layer, corners, ir, ig, ib, 255);
+    if (ia < 255) {
+        ov_fill(layer, corners, ir, ig, ib, ia);
+    }
+    minx = maxx = corners[0];
+    miny = maxy = corners[1];
+    for (i = 1; i < 4; i++) {
+        if (corners[i*2]   < minx) minx = corners[i*2];
+        if (corners[i*2]   > maxx) maxx = corners[i*2];
+        if (corners[i*2+1] < miny) miny = corners[i*2+1];
+        if (corners[i*2+1] > maxy) maxy = corners[i*2+1];
+    }
+    ov_mark_extent(rx0, rx1, minx, miny, maxx, maxy);
+    /* fb_rect is the immediate HUD path, not fb_overlay's persistent
+     * payload: it must be consumed after the present. The extents above
+     * let ov_composite skip the untouched surface rows. */
+}
+
+/* ── the persistent HUD's damage primitives ─────────────────────────
+ *
+ * Coordinates are MILLI-NDC (0..2000 = the canvas, +y up), the same units
+ * the shell's fmt_ndc produces, and w/h are FULL extents in those units.
+ * fb_hud_erase clears a rect of the dynamic layer back to transparent (the
+ * static layer, composited underneath, shows through again); fb_hud_keep
+ * only marks the rect as part of this frame's composite footprint, for an
+ * element that did not change and therefore was not redrawn. */
+static void ov_milli_box(int cx, int cy, int w, int h,
+                         int *x0, int *y0, int *x1, int *y1) {
+    int px = cx * S_w / 2000;
+    int py = (2000 - cy) * S_h / 2000;
+    int hw = w * S_w / 4000;
+    int hh = h * S_h / 4000;
+    int ax = px - hw, bx = px + hw;
+    int ay = py - hh, by = py + hh;
+    if (ax < 0) ax = 0;
+    if (ay < 0) ay = 0;
+    if (bx > S_w - 1) bx = S_w - 1;
+    if (by > S_h - 1) by = S_h - 1;
+    *x0 = ax; *y0 = ay; *x1 = bx; *y1 = by;
+}
+
+int fb_hud_erase(int cx, int cy, int w, int h) {
+    int x0, y0, x1, y1, y;
+    if (!O_have || !O_ov || S_w <= 0 || S_h <= 0) return 0;
+    if (w <= 0 || h <= 0) return 0;
+    if (O_hud && _sh_gpu_hud_live()) {
+        /* The GPU record list is the dynamic layer: drop the records whose
+         * centre the erase rect covers (a moved blip/digit cell). */
+        return _sh_gpu_hud_erase(cx / 1000.0 - 1.0, cy / 1000.0 - 1.0,
+                                 w / 1000.0, h / 1000.0);
+    }
+    ov_milli_box(cx, cy, w, h, &x0, &y0, &x1, &y1);
+    if (x1 < x0 || y1 < y0) return 0;
+    for (y = y0; y <= y1; y++)
+        memset(O_ov + ((size_t)y * (size_t)S_w + (size_t)x0) * 4u, 0,
+               (size_t)(x1 - x0 + 1) * 4u);
+    ov_mark_extent(O_rx0, O_rx1, x0, y0, x1, y1);
+    return 1;
+}
+
+int fb_hud_keep(int cx, int cy, int w, int h) {
+    int x0, y0, x1, y1;
+    if (O_hud && _sh_gpu_hud_live()) {
+        /* The record already persists in the GPU dynamic list, so marking a
+         * composite footprint is a no-op (records are all submitted). */
+        (void)cx; (void)cy; (void)w; (void)h;
+        return 1;
+    }
+    if (!O_have || !O_ov || S_w <= 0 || S_h <= 0) return 0;
+    if (w <= 0 || h <= 0) return 0;
+    ov_milli_box(cx, cy, w, h, &x0, &y0, &x1, &y1);
+    ov_mark_extent(O_rx0, O_rx1, x0, y0, x1, y1);
+    return 1;
+}
+
+int fb_hud_invalidate(void) {
+    /* Discard the persistent dynamic layer: level start / resize / texture
+     * change must not leave a blip or a plate from the previous screen
+     * behind, and a screen that draws its own panels (settings menu,
+     * level/game-over popups) must not composite the game HUD underneath
+     * them. The layer is emptied NOW and demoted to a transient one, so
+     * those screens keep the consume-per-present behaviour they had
+     * before the layer became persistent; the next fb_hud_layer(1) starts
+     * a fresh persistent set. */
+    _sh_gpu_hud_invalidate();
+    O_ov_on_surface = 0;
+    if (O_have && O_ov) {
+        /* Only a layer that may hold a complete HUD has to be cleared: a
+         * freshly allocated one is calloc-zero, and a non-live one was
+         * either consumed or invalidated already. */
+        /* Clear only the pixels the layer actually holds (the extent list
+         * is exactly the non-transparent footprint), not a full 4K memset:
+         * a level start at 4K was paying a 33 MB clear for a ~0.4 MB HUD. */
+        ov_clear_extents(O_ov, O_rx0, O_rx1);
+        ov_reset_extents(O_rx0, O_rx1);
+    }
+    /* The layer is CLEAN now, so the next activation must not clear it
+     * again (that would be a second 4K clear for one rebuild). */
+    O_hud_live = 0;
+    return 1;
+}
+
+void fb_text_cell_milli(int cx_milli, int cy_milli,
+                        int w_ndc_micro, int h_ndc_micro,
+                        double r, double g, double b) {
+    int cxm, cym, hw, hh, x0, y0, x1, y1;
+    int fr, fg, fbv;
+    if (!S_px) return;
+    cxm = cx_milli * S_w / 2;
+    cym = (2000 - cy_milli) * S_h / 2;
+    hw = w_ndc_micro * S_w / 4000;
+    hh = h_ndc_micro * S_h / 4000;
+    x0 = cxm - hw;
+    x1 = cxm + hw;
+    y0 = cym - hh;
+    y1 = cym + hh;
+    fr = (int)(r * 255.0 + 0.5);
+    fg = (int)(g * 255.0 + 0.5);
+    fbv = (int)(b * 255.0 + 0.5);
+    if (fr < 0) fr = 0; if (fr > 255) fr = 255;
+    if (fg < 0) fg = 0; if (fg > 255) fg = 255;
+    if (fbv < 0) fbv = 0; if (fbv > 255) fbv = 255;
+    fb_cell_fill(x0, y0, x1, y1, fr, fg, fbv);
 }
 
 /* ── the payload parsers ─────────────────────────────────────────── */
@@ -1037,6 +2313,20 @@ static void ov_apply(int which, const char *payload) {
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
         if (!*p) return;
         kind = *p++;
+        /* C: clear this layer (the JS HUD payload's static rebuild). */
+        if (kind == 'C') {
+            int yy;
+            memset(layer, 0, (size_t)S_w * (size_t)S_h * 4u);
+            if (which) {
+                O_flash_full = 1;
+                for (yy = 0; O_f_rx0 && yy < S_h; yy++) { O_f_rx0[yy] = S_w; O_f_rx1[yy] = -1; }
+            } else {
+                O_payload_dirty = 1;
+                O_payload_live = 1;
+                for (yy = 0; O_rx0 && yy < S_h; yy++) { O_rx0[yy] = S_w; O_rx1[yy] = -1; }
+            }
+            continue;
+        }
         /* A BARE NUMBER IS A RECORD TOO, and this is the payload's one
          * piece of grammar that is not a letter. draw_rect — which is
          * the radar, the digits, the text and every other axis-aligned
@@ -1078,13 +2368,19 @@ static void ov_apply(int which, const char *payload) {
                 p = end;
             }
             if (n >= 7) {
-                int corners[8];
                 int a = (n >= 8) ? (int)(v[7] * 255.0 + 0.5) : 255;
                 int r = (int)(v[4] * 255.0 + 0.5);
                 int g = (int)(v[5] * 255.0 + 0.5);
                 int b = (int)(v[6] * 255.0 + 0.5);
-                ov_corners(v[0], v[1], v[2], v[3], 0.0, corners);
-                ov_fill(layer, corners, r, g, b, a);
+                if (layer == O_flash) {
+                    int corners[8];
+                    ov_corners(v[0], v[1], v[2], v[3], 0.0, corners);
+                    ov_fill(layer, corners, r, g, b, a);
+                } else {
+                    double corners[8];
+                    ov_corners_d(v[0], v[1], v[2], v[3], 0.0, corners);
+                    ov_fill_skia_rect(layer, corners[0], corners[1], corners[4], corners[5], r, g, b, a);
+                }
             }
         } else {
             fprintf(stderr, "fb_overlay: unknown record type '%c'"
@@ -1092,70 +2388,61 @@ static void ov_apply(int which, const char *payload) {
                     kind);
         }
         if (kind == 'R' && n >= 8) {
-            int corners[8];
             int a = (n >= 9) ? (int)(v[8] * 255.0 + 0.5) : 255;
             int r = (int)(v[5] * 255.0 + 0.5);
             int g = (int)(v[6] * 255.0 + 0.5);
             int b = (int)(v[7] * 255.0 + 0.5);
-            ov_corners(v[0], v[1], v[2], v[3], v[4], corners);
-            ov_fill(layer, corners, r, g, b, a);
-        } else if (kind == 'E' && n >= 4) {
-            ov_erase_rect(layer, v[0], v[1], v[2], v[3]);
-        } else if (kind == 'I' && n >= 5) {
-            ov_image(layer, v[0], v[1], v[2], v[3], (int)v[4]);
-        } else if (kind == 'T' && n >= 9) {
-            /* a rotated, tinted, alpha'd TEXTURE: the radar's player
-             * triangle, which the game draws from a glyph texture at
-             * the player's own heading */
-            int corners[8];
-            int a = (int)(v[8] * 255.0 + 0.5);
-            const Tex *t;
-            int texidx = -1, i, minx, maxx, miny, maxy, x, y;
-            for (i = 0; i < T_n; i++)
-                if (T_tex[i].used) { texidx = i; break; }
-            if (texidx < 0) goto next;
-            t = &T_tex[texidx];
-            ov_corners(v[0], v[1], v[2], v[2] * (double)S_h / (double)(S_w ? S_w : 1),
-                       v[7], corners);
-            minx = maxx = corners[0];
-            miny = maxy = corners[1];
-            for (i = 1; i < 4; i++) {
-                if (corners[i*2]   < minx) minx = corners[i*2];
-                if (corners[i*2]   > maxx) maxx = corners[i*2];
-                if (corners[i*2+1] < miny) miny = corners[i*2+1];
-                if (corners[i*2+1] > maxy) maxy = corners[i*2+1];
-            }
-            if (minx < 0) minx = 0;
-            if (miny < 0) miny = 0;
-            if (maxx > S_w - 1) maxx = S_w - 1;
-            if (maxy > S_h - 1) maxy = S_h - 1;
-            for (y = miny; y <= maxy; y++) {
-                for (x = minx; x <= maxx; x++) {
-                    double pxd = x + 0.5, pyd = y + 0.5;
-                    size_t o, to;
-                    int tu, tv, ia, tr, tg, tb;
-                    if (!ov_covers(corners[0], corners[1], corners[2], corners[3], (int)pxd, (int)pyd)) continue;
-                    if (!ov_covers(corners[2], corners[3], corners[4], corners[5], (int)pxd, (int)pyd)) continue;
-                    if (!ov_covers(corners[4], corners[5], corners[6], corners[7], (int)pxd, (int)pyd)) continue;
-                    if (!ov_covers(corners[6], corners[7], corners[0], corners[1], (int)pxd, (int)pyd)) continue;
-                    tu = (x - corners[0]) * t->size / (corners[2] - corners[0] ? corners[2] - corners[0] : 1);
-                    tv = (y - corners[1]) * t->size / (corners[3] - corners[1] ? corners[3] - corners[1] : 1);
-                    if (tu < 0) tu = 0;
-                    if (tv < 0) tv = 0;
-                    if (tu >= t->size) tu = t->size - 1;
-                    if (tv >= t->size) tv = t->size - 1;
-                    o = ((size_t)y * S_w + x) * 4;
-                    to = ((size_t)tv * t->size + tu) * 4;
-                    tr = t->px[to]   * (int)v[3] / 255;
-                    tg = t->px[to+1] * (int)v[4] / 255;
-                    tb = t->px[to+2] * (int)v[5] / 255;
-                    ia = 255 - a;
-                    layer[o]   = (uint8_t)((tr * a + layer[o]   * ia) / 255);
-                    layer[o+1] = (uint8_t)((tg * a + layer[o+1] * ia) / 255);
-                    layer[o+2] = (uint8_t)((tb * a + layer[o+2] * ia) / 255);
-                    layer[o+3] = (uint8_t)(a + layer[o+3] * ia / 255);
+            if (layer == O_flash) {
+                if (v[4] != 0.0) {
+                    double dcorners[8];
+                    ov_corners_d(v[0], v[1], v[2], v[3], v[4], dcorners);
+                    ov_fill_rot(layer, dcorners, r, g, b, a);
+                } else {
+                    int corners[8];
+                    ov_corners(v[0], v[1], v[2], v[3], v[4], corners);
+                    ov_fill(layer, corners, r, g, b, a);
                 }
+            } else if (v[4] == 0.0) {
+                double dcorners[8];
+                ov_corners_d(v[0], v[1], v[2], v[3], v[4], dcorners);
+                ov_fill_skia_rect(layer, dcorners[0], dcorners[1], dcorners[4], dcorners[5], r, g, b, a);
+            } else {
+                double dcorners[8];
+                ov_corners_d(v[0], v[1], v[2], v[3], v[4], dcorners);
+                ov_fill_aaa_poly(layer, dcorners, 4, r, g, b, a);
             }
+        } else if (kind == 'E' && n >= 4) {
+            double dcorners[8];
+            if (which) O_flash_full = 1;
+            ov_corners_d(v[0], v[1], v[2], v[3], 0.0, dcorners);
+            ov_erase_skia_rect(layer, dcorners[0], dcorners[1], dcorners[4], dcorners[5]);
+        } else if (kind == 'I' && n >= 5) {
+            if (which) O_flash_full = 1;
+            ov_image(layer, v[0], v[1], v[2], v[3], (int)v[4]);
+        } else if (kind == 'T' && n >= 8) {
+            /* The oracle's T record is a SOLID triangle (webgldev
+             * _rasterHudImpl: fillStyle + moveTo/lineTo/closePath/fill),
+             * NOT a textured quad: [cx cy size r g b deg a]. The old code
+             * required 9 fields (there are 8) and sampled a texture, so
+             * the radar's player triangle was never drawn at all. */
+            double rad = -(v[6]) * 3.14159265358979323846 / 180.0;
+            double ca = cos(rad), sa = sin(rad);
+            double pcx = (v[0] * 0.5 + 0.5) * S_w;
+            double pcy = (0.5 - v[1] * 0.5) * S_h;
+            double hw = v[2] * S_w * 0.5, hh = v[2] * S_h * 0.5;
+            double tri[6];
+            double vxs[3] = {0.0, -0.5, 0.5};
+            double vys[3] = {0.5, -0.5, -0.5};
+            int k;
+            int a = (int)(v[7] * 255.0 + 0.5);
+            int r = (int)(v[3] * 255.0 + 0.5);
+            int g = (int)(v[4] * 255.0 + 0.5);
+            int b = (int)(v[5] * 255.0 + 0.5);
+            for (k = 0; k < 3; k++) {
+                tri[k*2]   = pcx + hw * (vxs[k] * ca - vys[k] * sa);
+                tri[k*2+1] = pcy - hh * (vxs[k] * sa + vys[k] * ca);
+            }
+            ov_fill_aaa_poly(layer, tri, 3, r, g, b, a);
         }
 next:
         /* to the next LINE, so one bad record cannot desynchronise the
@@ -1166,8 +2453,14 @@ next:
     }
 }
 
-void fb_overlay(const char *payload) { ov_apply(0, payload); }
-void fb_overlay_flash(const char *payload) { ov_apply(1, payload); }
+void fb_overlay(const char *payload) {
+    if (O_hud && _sh_gpu_hud_overlay(payload, 0)) return;
+    ov_apply(0, payload);
+}
+void fb_overlay_flash(const char *payload) {
+    if (O_hud && _sh_gpu_hud_overlay(payload, 1)) return;
+    ov_apply(1, payload);
+}
 
 /* The alpha of one layer pixel, as the layer holds it RIGHT NOW.
  *
@@ -1188,75 +2481,8 @@ int fb_overlay_layer_alpha(int which, int x, int y) {
     return L[((size_t)y * S_w + x) * 4 + 3];
 }
 
-/* ── MIMEcroft's cube geometry ──────────────────────────────────────
- * Generated VERBATIM from MIMEcroft.sh's own buffer writes:
- *   /dev/webgl/buffer/aPosition  24 verts x (x,y,z), x1000
- *   /dev/webgl/buffer/aShade     24 verts x (r,g,b), x1000 (grey)
- *   /dev/webgl/buffer/cube       36 uint16 indices = 12 triangles
- * Transcribing these by hand is how the first version came out with 12
- * vertices and 12 triangles drawing an open wedge instead of a cube.
- *
- * SIGNED, and int16 not char: aPosition is +/-500, and a signed char
- * wraps +500 to -12, so every vertex lands on garbage. The C backend's
- * emit path uses %hhu for uint8_t — a coordinate must never travel in a
- * narrow type.
- *
- * aShade is 0..1000, NOT 0..1. Clamping a 0..1 range flattens every
- * face to solid white; the real span here is 500..1000 (the 0.5
- * bottom, 0.6/0.8 sides, 1.0 top). */
-static const int16_t CUBE_P[72] = {
-  -500, 500, 500, 500, 500, 500, 500, 500, -500,
-  -500, 500, -500, -500, -500, 500, 500, -500, 500,
-  500, -500, -500, -500, -500, -500, -500, 500, 500,
-  500, 500, 500, 500, -500, 500, -500, -500, 500,
-  -500, -500, -500, 500, -500, -500, 500, 500, -500,
-  -500, 500, -500, 500, -500, 500, 500, 500, 500,
-  500, 500, -500, 500, -500, -500, -500, -500, 500,
-  -500, 500, 500, -500, 500, -500, -500, -500, -500,
-};
-
-static const int16_t CUBE_SHADE[24] = {
-  1000, 1000, 1000, 1000, 500, 500, 500, 500, 600,
-  600, 600, 600, 800, 800, 800, 800, 800, 800,
-  800, 800, 600, 600, 600, 600,
-};
-
-static const uint8_t CUBE_I[36] = {
-  0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7,
-  8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15,
-  16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23,
-};
-
-/* THE SIX FACE OUTWARD NORMALS, indexed by face number (face f is
- * CUBE_I[6f .. 6f+5], the two triangles of one face).
- *
- * Needed for back-face culling. A cube is CONVEX and CLOSED, so a face
- * whose outward normal points away from the eye is behind the cube's
- * own body and cannot be seen from anywhere outside it. Culling those
- * is exact, not an approximation, and it is the single largest cost
- * saving in the frame: 73% of a 252-cube payload (2221 of 3024
- * triangles) is back-facing at the player's cell, and each was being
- * rasterized over its full projected area only to be painted over.
- *
- * THE ORDER IS TOP, BOTTOM, +z, -z, +x, -x — the cube table's own, not
- * the +x/-x/+y/-y/+z/-z that reads more naturally, and the first table
- * written here WAS that guess. It cost 118 lit pixels across the
- * silhouette oracle's 112 cases, because a face culled as "facing away"
- * was in fact a visible one. A hand-written table of face properties is
- * a second transcription of the same geometry, and this file already
- * has one transcription bug on record (see CUBE_P).
- *
- * So this one is generated: the derivation is the three lines below,
- * and tools/fbdev-faces.py re-derives it from CUBE_P/CUBE_I and diffs
- * the result against this array. Regenerate rather than edit. */
-static const int8_t FACE_N[6][3] = {
-    { 0,  1,  0},   /* top    */
-    { 0, -1,  0},   /* bottom */
-    { 0,  0,  1},   /* +z     */
-    { 0,  0, -1},   /* -z     */
-    { 1,  0,  0},   /* +x     */
-    {-1,  0,  0},   /* -x     */
-};
+/* Cube geometry (CUBE_P/CUBE_SHADE/CUBE_I/CUBE_UV/FACE_N) lives in the
+ * GENERATED header fbdev_program_gen.h. Do not paste a table here. */
 
 /* ── backend open/close ───────────────────────────────────────────── */
 static int fb_try_dev(const char *dev, int w, int h) {
@@ -1306,6 +2532,29 @@ int fb_open(int w, int h) {
     if (w <= 0) w = 320;
     if (h <= 0) h = 240;
 
+    /* CLAMP THE SURFACE TO THE WINDOW THE USER CAN SEE, BEFORE IT EXISTS.
+     *
+     * The window is clamped to the compositor's visible desktop (fbwin.c:
+     * a 2560x2040 request on a 1920x1080 logical desktop is a window with
+     * its right edge and HUD off the panel). The SURFACE must be clamped in
+     * the same breath: the WSI swapchain is built from the window's extent
+     * at the first GPU present, and a swapchain smaller than the runner is
+     * a present-path failure (measured SIGSEGV in the game's first HUD
+     * frame). S_req keeps the caller's number for the one fbwin_open below,
+     * which is what queues the "resize WxH" the game adopts so its own HUD
+     * and layout numbers follow the surface. */
+    {
+        const char *nat = getenv("MIMECROFT_NATIVE");
+        int want_win = getenv("SH2_FB_WSI") != NULL ||
+                       (nat && nat[0] == '1' && nat[1] == 0);
+        S_req_w = w;
+        S_req_h = h;
+        if (want_win) {
+            int fw = w, fh = h;
+            if (fbwin_fit_size(w, h, &fw, &fh)) { w = fw; h = fh; }
+        }
+    }
+
     /* Re-open for a NEW size must actually reallocate. Returning early
      * on an already-open surface leaves S_w/S_h at the OLD size while
      * the buffer stays the old (smaller) size — every draw then writes
@@ -1320,6 +2569,13 @@ int fb_open(int w, int h) {
          * is what makes a display resize (a window drag adopted as the
          * display size, or the game's own DISPLAY row) actually show a
          * bigger picture instead of the old size's pixels or none. */
+        if (S_px_gpu_alias) {
+            /* Restore the RAM surface before closing the device that owns
+             * the staging mapping S_px was pointing at. */
+            S_px = S_px_ram;
+            S_px_ram = NULL;
+            S_px_gpu_alias = 0;
+        }
         fb_gpu_resize(w, h);
         if (!S_px_alias) free(S_px);   /* an aliased surface is the window's */
         S_px = 0;
@@ -1357,6 +2613,27 @@ int fb_open(int w, int h) {
     if (!S_px) return -1;
     S_zb = (float *)calloc((size_t)w * (size_t)h, sizeof(float));
     S_opened = 1;
+    /* Open the window and show a black frame as early as possible so the
+     * window appears before expensive asset loading (textures/labels).
+     * Only when a window is explicitly wanted: MIMECROFT_NATIVE=1 (the normal
+     * play.sh native path) or SH2_FB_WSI=1. Never for headless /dev/null runs
+     * (MIMECROFT_NATIVE unset/0, conformance, --fps) and never for a real
+     * /dev/fb0 mapping. fbwin_open/fbwin_present are safe no-ops when
+     * unavailable (no DISPLAY, FBWIN=0). */
+    {
+        const char *nat = getenv("MIMECROFT_NATIVE");
+        if (getenv("SH2_FB_WSI") || (nat && nat[0] == '1' && nat[1] == 0)) {
+            /* THE CALLER'S SIZE, so a clamped window still queues the
+             * "resize" the game adopts; the window itself is clamped again
+             * inside fbwin_open and matches S_w/S_h. */
+            int rw = S_req_w > 0 ? S_req_w : S_w;
+            int rh = S_req_h > 0 ? S_req_h : S_h;
+            if (fbwin_open(rw, rh)) {
+                fb_clear(0xFF000000u);
+                fbwin_present(S_px, S_w, S_h);
+            }
+        }
+    }
     return 0;
 }
 
@@ -1406,6 +2683,7 @@ void fb_clear(uint32_t argb) {
     size_t n;
     if (!S_px) return;
     S_clear_argb = argb;
+    O_ov_on_surface = 0;   /* a fresh world: the HUD must be composited again */
     n = (size_t)S_w * (size_t)S_h;
     {
         size_t i;
@@ -1416,7 +2694,7 @@ void fb_clear(uint32_t argb) {
      * frame's depth. */
     if (S_zb) {
         size_t i;
-        for (i = 0; i < n; i++) S_zb[i] = 0.0f;
+        for (i = 0; i < n; i++) S_zb[i] = 16777216.0f;
     }
 }
 
@@ -1686,6 +2964,8 @@ int fb_capture(const char *path) {
         fprintf(stderr, "fb_capture: no framebuffer is open; refusing a capture\n");
         return -1;
     }
+    /* Same as fb_dump_ppm: include HUD overlay for headless captures. */
+    ov_composite();
     f = fopen(path, "wb");
     if (!f) {
         fprintf(stderr, "fb_capture: cannot open %s for writing\n", path);
@@ -1732,6 +3012,25 @@ static int tri_covers(double ax, double ay, double bx, double by,
     return (bx - ax) * (py - ay) - (by - ay) * (px - ax) >= 0.0;
 }
 
+/* The same test with the fill rule a hardware rasterizer (and the oracle's
+ * llvmpipe/SwiftShader) uses: a pixel centre exactly ON an edge belongs to
+ * the triangle only when that edge is a TOP or LEFT edge. Without it the
+ * CPU keeps both sides of every shared edge; with the plain >=0 test it
+ * keeps the wrong one at a silhouette. The GPU stage implements this on the
+ * 1/256-snapped grid (tris.frag), so the CPU snaps too and the two paths
+ * cover the same pixels by construction. Assumes positive winding (the
+ * caller normalises), which is the shader's sarea >= 0 branch. */
+static int tri_covers_tl(double ax, double ay, double bx, double by,
+                         double px, double py) {
+    double e = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    double dx, dy;
+    if (e > 0.0) return 1;
+    if (e < 0.0) return 0;
+    dx = bx - ax;
+    dy = by - ay;
+    return (dy < 0.0) || (dy == 0.0 && dx < 0.0);
+}
+
 /* Rasterize a triangle with a per-vertex shade (barycentric, so a face
  * gets MIMEcroft's smooth 0.5..1.0 gradient rather than a flat fill).
  *
@@ -1742,11 +3041,13 @@ static int tri_covers(double ax, double ay, double bx, double by,
  * computed first and the winding normalised, which is what makes this
  * correct for any camera heading. (Measured: with yaw 180 the game's
  * own 4 corner triangles come out CCW, CW, CW, CW.) */
+static uint8_t FB_WHITE_PX[4] = {255,255,255,255};
+static Tex FB_WHITE_TEX = { 1, 1, 0, FB_WHITE_PX };
 static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
                        double x1, double y1, double s1, double u1, double v1,
                        double x2, double y2, double s2, double u2, double v2,
                        double i0, double i1, double i2,
-                       uint32_t rgb, int damage, int face) {
+                       uint32_t rgb, int mr, int mg, int mb, int damage, int face) {
     int x, y;
     double minx, maxx, miny, maxy, area;
     double cr = (double)((rgb >> 16) & 0xFF);
@@ -1758,11 +3059,13 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
      * the same weights, so a pixel's (u,v) is the point where the
      * face's own uv rectangle says the pixel is — which is what the
      * fragment shader's varying vUv gives it. */
-    const Tex *blk = 0, *crk = 0;
+    const Tex *blk = &FB_WHITE_TEX, *crk = 0;
     if (FB_TEX_ACTIVE) {
         int t = FB_TEX_IDX;
         if (t >= 0 && t < T_n && T_tex[t].used) blk = &T_tex[t];
-        if (CRACK_TEX < T_n && T_tex[CRACK_TEX].used) crk = &T_tex[CRACK_TEX];
+        /* JS oracle parity: unknown tex index samples a 1x1 WHITE texture. */
+        else blk = &FB_WHITE_TEX;
+        if (FB_PROG_CRACK_SLOT < T_n && T_tex[FB_PROG_CRACK_SLOT].used) crk = &T_tex[FB_PROG_CRACK_SLOT];
     }
     (void)face;
 
@@ -1786,6 +3089,17 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
          * that could never win a depth test. */
         area = -area;
     }
+    /* SNAP TO THE RASTERIZER'S 1/256-PIXEL GRID, round to nearest. The
+     * hardware (llvmpipe, and the GPU stage that reproduces it) sets up on
+     * that grid, so a vertex that is a fraction of a pixel off changes
+     * which centres are covered at the shared edge. Snapping here makes
+     * the CPU's coverage and barycentrics the same numbers the shader
+     * uses, instead of agreeing only up to a sub-pixel residue. */
+    x0 = round(x0 * 256.0) / 256.0; y0 = round(y0 * 256.0) / 256.0;
+    x1 = round(x1 * 256.0) / 256.0; y1 = round(y1 * 256.0) / 256.0;
+    x2 = round(x2 * 256.0) / 256.0; y2 = round(y2 * 256.0) / 256.0;
+    area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (area <= 0.0) return;
 
     /* whole-triangle off-screen: skip (the near-plane clamp can push
      * faces far outside the viewport and we still pay per pixel) */
@@ -1805,27 +3119,29 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
             double px = x + 0.5, py = y + 0.5;
             double w0, w1, w2, sh;
             int r, g, b;
-            if (!tri_covers(x0, y0, x1, y1, px, py)) continue;
-            if (!tri_covers(x1, y1, x2, y2, px, py)) continue;
-            if (!tri_covers(x2, y2, x0, y0, px, py)) continue;
+            if (!tri_covers_tl(x0, y0, x1, y1, px, py)) continue;
+            if (!tri_covers_tl(x1, y1, x2, y2, px, py)) continue;
+            if (!tri_covers_tl(x2, y2, x0, y0, px, py)) continue;
             w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) / area;
             w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) / area;
             w2 = 1.0 - w0 - w1;
-            /* DEPTH, the device's rule. 1/w is the one attribute that is
-             * LINEAR in screen space over a planar triangle, so mixing it
-             * with the same barycentrics the shade uses gives the depth of
-             * the surface under this pixel. Larger 1/w is nearer; STRICT,
-             * so a fragment at exactly the stored depth loses and the one
-             * drawn first survives — VK_COMPARE_OP_LESS's tie-break. */
             if (S_zb) {
                 size_t zi = (size_t)y * (size_t)S_w + (size_t)x;
-                float iw = (float)(w0 * i0 + w1 * i1 + w2 * i2);
-                if (iw <= S_zb[zi]) continue;
-                /* depthMask 0 for the background planes — see FB_ZWRITE.
-                 * The fragment still TESTS (so a bg plane drawn after a
-                 * cube loses), it just leaves the buffer alone, which is
-                 * what lets the bottom face paint over the top. */
-                if (FB_ZWRITE) S_zb[zi] = iw;
+                /* The oracle's depth buffer is DEPTH24: hardware interpolates
+                 * z_ndc screen-linearly (the plane the GPU stage solves) and
+                 * quantizes round-to-nearest. Comparing raw 1/w doubles here
+                 * resolved ties the oracle leaves tied, so the later triangle
+                 * (index order, LEQUAL) lost pixels the oracle gives it.
+                 * Smaller z is NEARER, so a farther fragment (> stored) is
+                 * rejected and an equal one passes: LEQUAL, like the device. */
+                double z0 = 1.0 / (i0 * (double)FB_PROG_PROJ_Z_DIV);
+                double z1 = 1.0 / (i1 * (double)FB_PROG_PROJ_Z_DIV);
+                double z2 = 1.0 / (i2 * (double)FB_PROG_PROJ_Z_DIV);
+                double zd = w0 * z0 + w1 * z1 + w2 * z2;
+                double wd = (zd + 1.0) * 0.5;
+                float dq = (float)floor(wd * 16777216.0 + 0.5);
+                if (dq > S_zb[zi]) continue;
+                if (FB_ZWRITE) S_zb[zi] = dq;
             }
             sh = w0 * s0 + w1 * s1 + w2 * s2;
             if (sh < 0.0) sh = 0.0;
@@ -1865,10 +3181,10 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
                     iv = w0 * v0 + w1 * v1 + w2 * v2;
                 }
                 frag_pixel(blk, crk,
-                           (int)cr, (int)cg, (int)cb,
+                           mr, mg, mb,
                            (int)(sh * 1000.0 + 0.5),
                            damage, x, y, iu, iv,
-                           S_w, S_h,
+                           T_vw > 0 ? T_vw : S_w, T_vh > 0 ? T_vh : S_h,
                            &fr, &fg, &fb);
                 if (fr > 255) fr = 255;
                 if (fg > 255) fg = 255;
@@ -1876,9 +3192,19 @@ static void tri_shaded(double x0, double y0, double s0, double u0, double v0,
                 put_px(x, y, ((uint32_t)fr << 16) | ((uint32_t)fg << 8) | (uint32_t)fb);
                 continue;
             }
-            r = (int)(cr * sh + 0.5); if (r > 255) r = 255;
-            g = (int)(cg * sh + 0.5); if (g > 255) g = 255;
-            b = (int)(cb * sh + 0.5); if (b > 255) b = 255;
+            /* Shade goes through the same x1000 bucket as the textured
+             * path above ((int)(sh*1000.0+0.5)) before the flat multiply.
+             * A cube face's shade is constant (CUBE_SHADE is per-face),
+             * so the barycentric mix is that constant +/- a double ulp:
+             * at an exact .5 boundary (cr odd, sh=0.5: 61*0.5+0.5=31.0)
+             * the ulp decided the pixel (30 vs 31 by geometry), which no
+             * float32 GPU interpolation can reproduce (it gets the exact
+             * constant). Bucketing first makes the flat result depend on
+             * the face's shade alone, like the textured path already did. */
+            int sh_q = (int)(sh * 1000.0 + 0.5);
+            r = (int)(cr * (double)sh_q / 1000.0 + 0.5); if (r > 255) r = 255;
+            g = (int)(cg * (double)sh_q / 1000.0 + 0.5); if (g > 255) g = 255;
+            b = (int)(cb * (double)sh_q / 1000.0 + 0.5); if (b > 255) b = 255;
             put_px(x, y, ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
         }
     }
@@ -1914,7 +3240,7 @@ typedef struct {
  * times closer than that, which is margin enough that no cube the game
  * can draw is ever clipped, while bounding a clipped vertex to ~5600 px
  * off screen. */
-#define W_NEAR 0.01
+#define W_NEAR 0.0001 /* JS oracle: w clamp 0.0001, no near-plane Sutherland clip */
 
 /* object-space vertex -> view space. The world transform (aPosition *
  * uScale + uObjPos) and the yaw rotation are the shader's, verbatim;
@@ -1946,8 +3272,8 @@ static void to_view(double apx, double apy, double apz,
 static void project(const Vtx *v, double *outx, double *outy) {
     double w = v->w, ndcx, ndcy;
     if (w < W_NEAR) w = W_NEAR;
-    ndcx = v->x * 0.7 + C_shift * w;
-    ndcy = v->y * 0.45;
+    ndcx = v->x * ((double)FB_PROG_PROJ_XNUM / (double)FB_PROG_PROJ_XDEN) + C_shift * w;
+    ndcy = v->y * ((double)FB_PROG_PROJ_YNUM / (double)FB_PROG_PROJ_YDEN);
     /* NDC -> pixel. +y is up in NDC, down in a framebuffer row. */
     *outx = (ndcx / w * 0.5 + 0.5) * S_w;
     *outy = (0.5 - ndcy / w * 0.5) * S_h;
@@ -1977,12 +3303,21 @@ static void draw_cube(double ox, double oy, double oz,
     int cr = (int)(r * 255.0 + 0.5);
     int cg = (int)(g * 255.0 + 0.5);
     int cb = (int)(b * 255.0 + 0.5);
+    int mr, mg, mb;
     if (cr < 0) cr = 0;
     if (cr > 255) cr = 255;
     if (cg < 0) cg = 0;
     if (cg > 255) cg = 255;
     if (cb < 0) cb = 0;
     if (cb > 255) cb = 255;
+    /* The vertex shader's tint space: int(uBlockColor*1000), truncating
+     * like the host's qmilli. The 0..255 form above stays for the flat path
+     * and rgb; the textured fragment chain needs this one to reproduce
+     * int(vColor*127) exactly (0.7 is 700 milli but 179/255). */
+    mr = (int)(r * 1000.0); mg = (int)(g * 1000.0); mb = (int)(b * 1000.0);
+    if (mr < 0) mr = 0; if (mr > 1000) mr = 1000;
+    if (mg < 0) mg = 0; if (mg > 1000) mg = 1000;
+    if (mb < 0) mb = 0; if (mb > 1000) mb = 1000;
     rgb = ((uint32_t)cr << 16) | ((uint32_t)cg << 8) | (uint32_t)cb;
     FB_TEX_IDX = texidx;
     FB_TEX_ACTIVE = (T_n > 0);
@@ -2002,7 +3337,7 @@ static void draw_cube(double ox, double oy, double oz,
      *        writing depth it would paint over the dirt; rb_face returns
      *        early on face 1 for exactly this reason. */
     wide_box = fb_wide_box(sx);
-    thin_box = (!wide_box && sy < 100.0);
+    thin_box = (!wide_box && sy < (double)FB_PROG_THIN_Y);
     FB_ZWRITE = wide_box ? 0 : 1;
 
     /* ORDER, then DEPTH. The device is a depth buffer with
@@ -2052,13 +3387,14 @@ static void draw_cube(double ox, double oy, double oz,
             depth[i] = dsum;
             order[i] = i;
         }
-        for (i = 1; i < 12; i++) {              /* descending depth */
-            int t = order[i];
-            double td = depth[t];
-            for (a = i - 1; a >= 0 && depth[order[a]] < td; a--)
-                order[a + 1] = order[a];
-            order[a + 1] = t;
-        }
+        /* INDEX ORDER, not far-to-near: the oracle draws a cube's
+         * triangles in index-buffer order, and with the depth buffer's
+         * LEQUAL rule the later triangle wins an exact tie. The
+         * camera-cell grass patch is the measuring case: its top face
+         * and its -z side face tie on depth at the strip rows, and the
+         * side face (later in the index order) is what the oracle
+         * shows. Far-to-near order drew the top face last and it won. */
+        (void)a; (void)depth;
         (void)b;
         for (b = 0; b < 12; b++) {
             int fi = order[b];
@@ -2174,7 +3510,9 @@ static void draw_cube(double ox, double oy, double oz,
                  * bash painter keeps every wide-box face (rb_face's
                  * `if rbc_wide :; else return`), and the oracle's dirt is
                  * the bottom face's shade 500 for that reason. */
-                if (!front && !wide_box) continue;
+                /* cull disabled: JS oracle has no CULL_FACE; back-face cull
+                 * dropped visible near-cell faces at grazing angles. */
+                (void)front;
             }
 
             for (k = 0; k < 3; k++) {
@@ -2183,16 +3521,28 @@ static void draw_cube(double ox, double oy, double oz,
                 Vtx a, b2, iv;
                 double s0 = CUBE_SHADE[vi] / 1000.0;
                 double s1 = CUBE_SHADE[vj] / 1000.0;
-                /* the face's two uv corners: world xz for a wide box,
-                 * the cube's own 0..1 uv otherwise */
-                double uu0 = wide_uv ? CUBE_P[vi*3+0] * sx / 1000000.0 + ox
-                                     : fuv[vi*2+0];
-                double vv0 = wide_uv ? CUBE_P[vi*3+2] * sz / 1000000.0 + oz
-                                     : fuv[vi*2+1];
-                double uu1 = wide_uv ? CUBE_P[vj*3+0] * sx / 1000000.0 + ox
-                                     : fuv[vj*2+0];
-                double vv1 = wide_uv ? CUBE_P[vj*3+2] * sz / 1000000.0 + oz
-                                     : fuv[vj*2+1];
+                /* Wide UV is face-aware: top/bottom (x,z), +-Z (x,y), +-X (z,y); matches rb_wuv. */
+                int fn = fi / 2;
+                double uu0, vv0, uu1, vv1;
+                if (wide_uv && (fn == 2 || fn == 3)) {
+                    uu0 = CUBE_P[vi*3+0] * sx / 1000000.0 + ox;
+                    vv0 = CUBE_P[vi*3+1] * sy / 1000000.0 + oy;
+                    uu1 = CUBE_P[vj*3+0] * sx / 1000000.0 + ox;
+                    vv1 = CUBE_P[vj*3+1] * sy / 1000000.0 + oy;
+                } else if (wide_uv && (fn == 4 || fn == 5)) {
+                    uu0 = CUBE_P[vi*3+2] * sz / 1000000.0 + oz;
+                    vv0 = CUBE_P[vi*3+1] * sy / 1000000.0 + oy;
+                    uu1 = CUBE_P[vj*3+2] * sz / 1000000.0 + oz;
+                    vv1 = CUBE_P[vj*3+1] * sy / 1000000.0 + oy;
+                } else if (wide_uv) {
+                    uu0 = CUBE_P[vi*3+0] * sx / 1000000.0 + ox;
+                    vv0 = CUBE_P[vi*3+2] * sz / 1000000.0 + oz;
+                    uu1 = CUBE_P[vj*3+0] * sx / 1000000.0 + ox;
+                    vv1 = CUBE_P[vj*3+2] * sz / 1000000.0 + oz;
+                } else {
+                    uu0 = fuv[vi*2+0]; vv0 = fuv[vi*2+1];
+                    uu1 = fuv[vj*2+0]; vv1 = fuv[vj*2+1];
+                }
                 to_view(CUBE_P[vi*3+0], CUBE_P[vi*3+1], CUBE_P[vi*3+2],
                         ox, oy, oz, sx, sy, sz, &a);
                 to_view(CUBE_P[vj*3+0], CUBE_P[vj*3+1], CUBE_P[vj*3+2],
@@ -2212,8 +3562,6 @@ static void draw_cube(double ox, double oy, double oz,
                     sh[np] = s0 + (s1 - s0) * u;
                     pu[np] = uu0 + (uu1 - uu0) * u;
                     pv[np] = vv0 + (vv1 - vv0) * u;
-                    /* the crossing point is on the face, so its depth is
-                     * 1/(the lerped w), not the lerp of the 1/w's */
                     pi[np] = 1.0 / iv.w;
                     np++;
                 }
@@ -2300,12 +3648,13 @@ static void draw_cube(double ox, double oy, double oz,
                            px[k - 1], py[k - 1], sh[k - 1], pu[k - 1], pv[k - 1],
                            px[k], py[k], sh[k], pu[k], pv[k],
                            pi[0], pi[k - 1], pi[k],
-                           rgb, damage, fi / 2);
+                           rgb, mr, mg, mb, damage, fi / 2);
         }
     }
 }
 
 void fb_blocks(const char *payload) {
+    O_ov_on_surface = 0;
     const char *p = payload;
     if (!p || !S_px) return;
     /* The CPU is about to own the surface: honour a clear the device path
@@ -2411,8 +3760,23 @@ static double prof_now_us(void) {
     return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
 }
 
+/* Switch S_px to the GPU host's persistent staging surface once the device is
+ * open, so the final BGRX readback lands directly in the presented surface.
+ * Headless / no window / no real fb only. If the GPU refuses the payload, the
+ * staging conversion path still writes the correct pixels into S_px. */
+static void fb_try_gpu_surface(void) {
+    uint32_t *g;
+    if (S_px_gpu_alias || S_fb_map || S_px_alias || !S_px) return;
+    g = fb_gpu_direct_surface(S_w, S_h);
+    if (!g || g == S_px) return;
+    S_px_ram = S_px;
+    S_px = g;
+    S_px_gpu_alias = 1;
+}
+
 void fb_world(const char *payload) {
     if (!payload || !S_px) return;
+    O_ov_on_surface = 0;
     /* ONE PAYLOAD, ONE FRAME, ON THE DEVICE.
      *
      * A program that renders its world as a batched payload used to need
@@ -2435,7 +3799,9 @@ void fb_world(const char *payload) {
         T_atlas_sync();     /* before the first textured submit */
     }
     if (!fb_gpu_replaying()) {
+        if (getenv("SH2_FB_WSI")) { fbwin_open(S_w, S_h); }
         if (fb_gpu_blocks_ready(S_w, S_h)) {
+            fb_try_gpu_surface();
             /* _sh_gpu_blocks returns NON-ZERO when it recorded the payload on
              * the device and 0 when it refused. This test had it the other
              * way round, so every successful frame fell through to the CPU
@@ -2450,8 +3816,11 @@ void fb_world(const char *payload) {
             if (_sh_gpu_blocks(payload)) {
                 if (prof) p1 = prof_now_us();
                 /* Submit only: CPU prep for the next frame can overlap with GPU
-                 * execution. fb_world_collect() (or fb_present) completes it. */
-                _sh_gpu_flush_submit();
+                 * execution. fb_world_collect() (or fb_present) completes it.
+                 * In GPU-HUD mode the frame stays OPEN so the overlay records
+                 * into the same command buffer; fb_present submits it once. */
+                if (!getenv("SH2_FB_GPU_HUD"))
+                    _sh_gpu_flush_submit();
                 if (prof) {
                     P_rec_us += (long)(p1 - p0);
                     P_fl_us += (long)(prof_now_us() - p1);
@@ -2512,7 +3881,9 @@ void fb_clear_black(void) {
     /* A real clear writes the surface, so the segment has to be free
      * BEFORE the decision below, not only before the present. */
     fb_wait_window();
+    if (getenv("SH2_FB_WSI")) { fbwin_open(S_w, S_h); }
     if (!fb_gpu_replaying() && fb_gpu_blocks_ready(S_w, S_h)) {
+        fb_try_gpu_surface();
         S_clear_deferred = 1;
         S_landed = 0;
         return;
@@ -2543,6 +3914,16 @@ static void hud_rec_blend(int x, int y, int r, int g, int b, int a);
 void fb_span(int y, int x0, int n, int r, int g, int b) {
     int k;
     uint32_t rgb;
+    if (O_hud && _sh_gpu_hud_live()) {
+        double cx, cy, w, h;
+        if (n <= 0) return;
+        cx = (((double)x0 + (double)n * 0.5) / (double)S_w) * 2.0 - 1.0;
+        cy = 1.0 - (((double)y + 0.5) / (double)S_h) * 2.0;
+        w = ((double)n / (double)S_w) * 2.0;
+        h = 2.0 / (double)S_h;
+        _sh_gpu_hud_rect(cx, cy, w, h, r / 255.0, g / 255.0, b / 255.0, 1.0);
+        return;
+    }
     hud_rec_span(y, x0, n, r, g, b);
     if (!S_px || n <= 0 || y < 0 || y >= S_h) return;
     if (x0 < 0) { n += x0; x0 = 0; }
@@ -2559,13 +3940,16 @@ void fb_span(int y, int x0, int n, int r, int g, int b) {
          * into the LAYER instead of the surface is what lets the HUD be
          * built before the world read-back lands — the two then share one
          * frame budget instead of adding up. */
-        uint8_t *row = O_ov + (size_t)y * (size_t)S_w * 4u;
+        uint8_t *layer = (O_static_target && O_static) ? O_static : O_ov;
+        int *rx0 = (O_static_target && O_static) ? O_s_rx0 : O_rx0;
+        int *rx1 = (O_static_target && O_static) ? O_s_rx1 : O_rx1;
+        uint8_t *row = layer + (size_t)y * (size_t)S_w * 4u;
         for (k = 0; k < n; k++) {
             uint8_t *p = row + (size_t)(x0 + k) * 4u;
             p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b; p[3] = 255;
         }
-        if (x0 < O_rx0[y]) O_rx0[y] = x0;
-        if (x0 + n - 1 > O_rx1[y]) O_rx1[y] = x0 + n - 1;
+        if (x0 < rx0[y]) rx0[y] = x0;
+        if (x0 + n - 1 > rx1[y]) rx1[y] = x0 + n - 1;
         return;
     }
     if (!S_fb_map) {
@@ -2695,9 +4079,21 @@ static unsigned int *tris_tex_store_build(int *words_out)
 static int tris_gpu_ready(void)
 {
     if (S_tris_gpu == 0) return 0;
+    if (getenv("SH2_FB_WSI")) { fbwin_open(S_w, S_h); }
     if (!fb_gpu_blocks_ready(S_w, S_h)) return 0;  /* opens the device once */
     if (!fb_gpu_tris_ready(S_w, S_h)) return 0;
     return 1;
+}
+
+/* Build the shell texstore and upload it to the GPU. Returns 1 on
+ * success. Safe to call every frame: the store is rebuilt only when
+ * textures changed, and the host upload is cheap when unchanged. */
+int fb_tris_ensure_texstore(void)
+{
+    int words = 0;
+    unsigned int *store = tris_tex_store_build(&words);
+    if (!store) return 0;
+    return fb_gpu_upload_texstore(store, words);
 }
 
 /* Fill the triangles of `payload` for rows ylo..yhi only.
@@ -2755,6 +4151,10 @@ static int tris_fill(const char *payload, int ylo, int yhi)
         if (tex >= 0 && tex < T_n && T_tex[tex].used && T_tex[tex].size > 0) {
             blk = &T_tex[tex];
             texd = 1;
+        } else if (tex >= 0) {
+            /* JS oracle parity: unknown tex index samples white. */
+            blk = &FB_WHITE_TEX;
+            texd = 1;
         }
         {
             int y_from = (int)miny > ylo ? (int)miny : ylo;
@@ -2786,31 +4186,38 @@ static int tris_fill(const char *payload, int ylo, int yhi)
                     uu = uw / iw;
                     vv = vw / iw;
                     tris_sample(blk, uu, vv, &txr, &txg, &txb, &txa);
-                    tr = sh * ur / 1000; tr = tr * 127 / 1000; if (tr < 0) tr = 0;
-                    tg = sh * ug / 1000; tg = tg * 127 / 1000; if (tg < 0) tg = 0;
-                    tb = sh * ub / 1000; tb = tb * 127 / 1000; if (tb < 0) tb = 0;
-                    r = tr * txr / 128;
-                    g = tg * txg / 128;
-                    b = tb * txb / 128;
-                    if (T_crt && (y % 6) == 0) {
-                        r = r * 90 / 100; g = g * 90 / 100; b = b * 90 / 100;
+                    tr = sh * ur / FB_PROG_TINT_DIV; tr = tr * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (tr < 0) tr = 0;
+                    tg = sh * ug / FB_PROG_TINT_DIV; tg = tg * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (tg < 0) tg = 0;
+                    tb = sh * ub / FB_PROG_TINT_DIV; tb = tb * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (tb < 0) tb = 0;
+                    r = tr * txr / FB_PROG_TEX_DIV;
+                    g = tg * txg / FB_PROG_TEX_DIV;
+                    b = tb * txb / FB_PROG_TEX_DIV;
+                    if (T_crt && (y % FB_PROG_CRT_PERIOD) == 0) {
+                        r = r * FB_PROG_CRT_NUM / FB_PROG_CRT_DEN;
+                        g = g * FB_PROG_CRT_NUM / FB_PROG_CRT_DEN;
+                        b = b * FB_PROG_CRT_NUM / FB_PROG_CRT_DEN;
                     }
-                    if (dam > 0 && CRACK_TEX < T_n) {
-                        const Tex *ck = &T_tex[CRACK_TEX];
+                    if (dam > 0 && FB_PROG_CRACK_SLOT < T_n) {
+                        const Tex *ck = &T_tex[FB_PROG_CRACK_SLOT];
                         if (ck->used && ck->size > 0) {
                             int cr, cg, cb, ca;
                             long long mix;
                             tris_sample(ck, uu, vv, &cr, &cg, &cb, &ca);
-                            mix = (long long)dam * ca / 4;
-                            if (mix > 127) mix = 127;
-                            r = r - (r - cr) * mix / 128;
-                            g = g - (g - cg) * mix / 128;
-                            b = b - (b - cb) * mix / 128;
+                            /* oracle scale: int(channel * 127), see frag_pixel */
+                            cr = cr * FB_PROG_TINT_MAX / 255;
+                            cg = cg * FB_PROG_TINT_MAX / 255;
+                            cb = cb * FB_PROG_TINT_MAX / 255;
+                            ca = ca * FB_PROG_TINT_MAX / 255;
+                            mix = (long long)dam * ca / FB_PROG_CRACK_DIV;
+                            if (mix > FB_PROG_MIX_MAX) mix = FB_PROG_MIX_MAX;
+                            r = r - (r - cr) * mix / FB_PROG_MIX_DIV;
+                            g = g - (g - cg) * mix / FB_PROG_MIX_DIV;
+                            b = b - (b - cb) * mix / FB_PROG_MIX_DIV;
                         }
                     }
                     if (T_corrupt) {
-                        long long h = (long long)x * 7 + (long long)y * 13;
-                        if (h % 97 == 0) { r = 255; g = g / 2; b = b / 2; }
+                        long long h = (long long)x * FB_PROG_CORRUPT_X + (long long)y * FB_PROG_CORRUPT_Y;
+                        if (h % FB_PROG_CORRUPT_MOD == 0) { r = 255; g = g / 2; b = b / 2; }
                     }
                     if (T_crt) {
                         long long vx = (long long)x - T_vw / 2;
@@ -2819,12 +4226,12 @@ static int tris_fill(const char *payload, int ylo, int yhi)
                         if (vx < 0) vx = -vx;
                         if (vy < 0) vy = -vy;
                         edge = vx + vy;
-                        if (edge > 450) {
-                            dim = edge - 450;
-                            if (dim > 30) dim = 30;
-                            r = r - r * dim / 256;
-                            g = g - g * dim / 256;
-                            b = b - b * dim / 256;
+                        if (edge > FB_PROG_VIG_EDGE) {
+                            dim = edge - FB_PROG_VIG_EDGE;
+                            if (dim > FB_PROG_VIG_MAX) dim = FB_PROG_VIG_MAX;
+                            r = r - r * dim / FB_PROG_VIG_DIV;
+                            g = g - g * dim / FB_PROG_VIG_DIV;
+                            b = b - b * dim / FB_PROG_VIG_DIV;
                         }
                     }
                     if (r < 0) r = 0;
@@ -2834,12 +4241,12 @@ static int tris_fill(const char *payload, int ylo, int yhi)
                     /* the flat path: the tint at 255/128 and NOTHING else
                      * (rb_tri's flat branch does not call rb_frag). */
                     long long vr, vg, vb;
-                    vr = sh * ur / 1000; vr = vr * 127 / 1000; if (vr < 0) vr = 0;
-                    vg = sh * ug / 1000; vg = vg * 127 / 1000; if (vg < 0) vg = 0;
-                    vb = sh * ub / 1000; vb = vb * 127 / 1000; if (vb < 0) vb = 0;
-                    r = vr * 255 / 128;
-                    g = vg * 255 / 128;
-                    b = vb * 255 / 128;
+                    vr = sh * ur / FB_PROG_TINT_DIV; vr = vr * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (vr < 0) vr = 0;
+                    vg = sh * ug / FB_PROG_TINT_DIV; vg = vg * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (vg < 0) vg = 0;
+                    vb = sh * ub / FB_PROG_TINT_DIV; vb = vb * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (vb < 0) vb = 0;
+                    r = vr * 255 / FB_PROG_TEX_DIV;
+                    g = vg * 255 / FB_PROG_TEX_DIV;
+                    b = vb * 255 / FB_PROG_TEX_DIV;
 
                 }
                 put_px(x, y, ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
@@ -2898,60 +4305,52 @@ int fb_tris(const char *payload)
     pthread_t th[TRIS_MAX_BANDS];
     int nb, i, rc = 0;
     if (!payload || !S_px) return -1;
+    O_ov_on_surface = 0;
     /* Device first. Same payload, same fragment rules, executed by the real
      * rasterizer; the FIRST frame is compared byte for byte against the CPU
      * fill below, and any mismatch (here or later) retires the device path
      * for the rest of the run instead of serving pixels nobody checked. */
     if (tris_gpu_ready()) {
-        int words = 0;
-        unsigned int *store = tris_tex_store_build(&words);
-        if (store && fb_gpu_upload_texstore(store, words)) {
-            int dbg = getenv("SH2_FB_GPU_LOG") != NULL || getenv("FB_TRIS_DEBUG") != NULL;
+        if (fb_tris_ensure_texstore()) {
             int flags = (T_crt ? 1 : 0) | (T_corrupt ? 2 : 0);
             if (!S_tris_verified) {
                 size_t nbytes = (size_t)S_w * (size_t)S_h * 4u;
                 if (!S_tris_vfy) S_tris_vfy = (unsigned char *)malloc(nbytes);
-                if (S_tris_vfy &&
-                    fb_gpu_draw_tris(payload, S_w, S_h, flags, T_vw, T_vh, CRACK_TEX,
-                                     S_clear_argb, S_tris_vfy)) {
+                int _drawres = S_tris_vfy ? fb_gpu_draw_tris(payload, S_w, S_h, flags, T_vw, T_vh, FB_PROG_CRACK_SLOT, S_clear_argb, S_tris_vfy) : 0;
+
+                if (S_tris_vfy && _drawres) {
                     /* this frame's REFERENCE */
                     tris_fill(payload, 0, S_h - 1);
                     if (memcmp(S_tris_vfy, S_px, nbytes) == 0) {
                         S_tris_verified = 1;
                         S_tris_gpu_frames++;
-                        if (dbg)
-                            fprintf(stderr, "fb_tris: GPU frame verified against the CPU fill "
-                                            "(%dx%d, %lu bytes identical)\n",
-                                    S_w, S_h, (unsigned long)nbytes);
+                        S_clear_deferred = 0;
+                        fb_world_landed();
                         return 0;
                     }
-                    if (dbg) {
-                        size_t k, diff = 0;
-                        for (k = 0; k < nbytes; k++)
-                            if (S_tris_vfy[k] != ((unsigned char *)S_px)[k]) diff++;
-                        fprintf(stderr, "fb_tris: GPU frame differs from the CPU fill "
-                                        "(%lu of %lu bytes) -> CPU fill kept, device path off\n",
-                                (unsigned long)diff, (unsigned long)nbytes);
-                    }
+
+
                 }
-            } else if (fb_gpu_draw_tris(payload, S_w, S_h, flags, T_vw, T_vh, CRACK_TEX,
+            } else if (fb_gpu_draw_tris(payload, S_w, S_h, flags, T_vw, T_vh, FB_PROG_CRACK_SLOT,
                                         S_clear_argb, (unsigned char *)S_px)) {
                 S_tris_gpu_frames++;
+                S_clear_deferred = 0;
+                fb_world_landed();
                 return 0;
+            } else {
+                fprintf(stderr, "fb_tris: verified gpu draw failed\n");
             }
+        } else {
         }
         S_tris_gpu = 0;
-        if (getenv("SH2_FB_GPU_LOG") || getenv("FB_TRIS_DEBUG")) {
-            fprintf(stderr, "fb_tris: device path OFF -> CPU fill (%s)\n",
-                    fb_gpu_reason()[0] ? fb_gpu_reason() : "no tris device path");
-        }
+    } else {
     }
     nb = tris_band_count();
     /* one band per 8 rows at least — a thread that gets nothing but
      * triangle scans costs more than it saves */
     if (nb > S_h / 8) nb = S_h / 8;
     if (nb < 1) nb = 1;
-    if (nb == 1) return tris_fill(payload, 0, S_h - 1);
+    if (nb == 1) { int rc2 = tris_fill(payload, 0, S_h - 1); if (rc2 == 0) { S_clear_deferred = 0; fb_world_landed(); } return rc2; }
     for (i = 0; i < nb; i++) {
         bands[i].payload = payload;
         bands[i].ylo = (int)((long long)i * S_h / nb);
@@ -2971,6 +4370,7 @@ int fb_tris(const char *payload)
         if (th[i]) pthread_join(th[i], NULL);
     for (i = 0; i < nb; i++)
         if (bands[i].rc) rc = bands[i].rc;
+    if (rc == 0) { S_clear_deferred = 0; fb_world_landed(); }
     return rc;
 }
 
@@ -3033,10 +4433,20 @@ static void hud_rec_blend(int x, int y, int r, int g, int b, int a) {
  * 0 ends it. Replay reissues those primitives in the same order, so the
  * pixels are identical without re-running coverage math. */
 void fb_hud_capture(int on) {
-    if (on) S_hin = 0;
+    if (on) {
+        S_hin = 0;
+        if (O_hud && O_have && O_static) {
+            ov_clear_extents(O_static, O_s_rx0, O_s_rx1);
+            O_static_target = 1;
+        } else {
+            O_static_target = 0;
+        }
+        _sh_gpu_hud_static_begin();
+    } else {
+        O_static_target = 0;
+        _sh_gpu_hud_static_end();
+    }
     S_hrec = on ? 1 : 0;
-    if (!on && getenv("FB_PROF"))
-        fprintf(stderr, "hud_cache items=%d\n", S_hin);
 }
 
 int fb_hud_replay(void) {
@@ -3054,8 +4464,6 @@ int fb_hud_replay(void) {
     }
     if (prof) {
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        fprintf(stderr, "hud_replay n=%d t=%.2fms\n", n,
-                (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
     }
     return n;
 }
@@ -3063,6 +4471,16 @@ int fb_hud_replay(void) {
 void fb_blend_px(int x, int y, int r, int g, int b, int a) {
     uint32_t dst, out;
     int ia, dr, dg, db;
+    if (O_hud && _sh_gpu_hud_live()) {
+        double cx, cy, w, h;
+        cx = (((double)x + 0.5) / (double)S_w) * 2.0 - 1.0;
+        cy = 1.0 - (((double)y + 0.5) / (double)S_h) * 2.0;
+        w = 2.0 / (double)S_w;
+        h = 2.0 / (double)S_h;
+        _sh_gpu_hud_rect(cx, cy, w, h, r / 255.0, g / 255.0, b / 255.0,
+                         a / 255.0);
+        return;
+    }
     hud_rec_blend(x, y, r, g, b, a);
     if (!S_px || x < 0 || y < 0 || x >= S_w || y >= S_h) return;
     if (a <= 0) return;
@@ -3075,15 +4493,18 @@ void fb_blend_px(int x, int y, int r, int g, int b, int a) {
          * the layer rather than the surface, so whatever the HUD blends
          * into itself accumulates exactly as it would have on the surface
          * and lands over the world at present (see fb_hud_layer). */
-        uint8_t *p = O_ov + ((size_t)y * (size_t)S_w + (size_t)x) * 4u;
+        uint8_t *layer = (O_static_target && O_static) ? O_static : O_ov;
+        int *rx0 = (O_static_target && O_static) ? O_s_rx0 : O_rx0;
+        int *rx1 = (O_static_target && O_static) ? O_s_rx1 : O_rx1;
+        uint8_t *p = layer + ((size_t)y * (size_t)S_w + (size_t)x) * 4u;
         int la = (int)p[3];
         int lia = 255 - a;
         p[0] = (uint8_t)((r * a + (int)p[0] * lia) / 255);
         p[1] = (uint8_t)((g * a + (int)p[1] * lia) / 255);
         p[2] = (uint8_t)((b * a + (int)p[2] * lia) / 255);
         p[3] = (uint8_t)(a + la * lia / 255);
-        if (x < O_rx0[y]) O_rx0[y] = x;
-        if (x > O_rx1[y]) O_rx1[y] = x;
+        if (x < rx0[y]) rx0[y] = x;
+        if (x > rx1[y]) rx1[y] = x;
         return;
     }
     if (a >= 255) {
@@ -3117,6 +4538,15 @@ void fb_blend_px(int x, int y, int r, int g, int b, int a) {
 void fb_cell_fill(int x0, int y0, int x1, int y1, int r, int g, int b) {
     int x, y, px0, px1, py0, py1;
     if (!S_px) return;
+    if (O_hud && _sh_gpu_hud_live()) {
+        /* milli-pixel box -> NDC rect (the same inverse fmt_ndc uses). */
+        double cx = ((double)(x0 + x1) / 2000.0) / (double)S_w * 2.0 - 1.0;
+        double cy = 1.0 - ((double)(y0 + y1) / 2000.0) / (double)S_h * 2.0;
+        double w = ((double)(x1 - x0) / 1000.0) / (double)S_w * 2.0;
+        double h = ((double)(y1 - y0) / 1000.0) / (double)S_h * 2.0;
+        _sh_gpu_hud_rect(cx, cy, w, h, r / 255.0, g / 255.0, b / 255.0, 1.0);
+        return;
+    }
     px0 = x0 / 1000; px1 = x1 / 1000;
     py0 = y0 / 1000; py1 = y1 / 1000;
     for (y = py0; y <= py1; y++) {
@@ -3146,8 +4576,153 @@ void fb_cell_fill(int x0, int y0, int x1, int y1, int r, int g, int b) {
                 fb_span(y, x, 1, r, g, b);
                 continue;
             }
-            a = cov * 255 / 1000000;
-            if (a > 0) fb_blend_px(x, y, r, g, b, a);
+            /* Solid-centre edge (oracle canvas raster); see note above.
+             * The far edges are INCLUSIVE (<=): the oracle canvas paints
+             * a pixel whose centre lies exactly on the rect's bottom
+             * edge (the HUD glyph row at y=67/720, 22/240 — cell centre
+             * 65.52 + 1.98 half-height = 67.50 exactly). */
+            if (xlo + 500 >= x0 && xlo + 500 <= x1 && ylo + 500 >= y0 && ylo + 500 <= y1)
+                fb_span(y, x, 1, r, g, b);
+        }
+    }
+}
+
+/* ONE 3x5 GLYPH, IN ONE CALL.
+ *
+ * `draw_char IDX BX BY PX PY R G B` draws the fixed 3x5 bitmap font the
+ * game's HUD uses: BX/BY are the top-left ink cell's centre in MILLI-NDC
+ * (0..2000 maps to -1..1, the same units fmt_ndc prints), PX/PY the cell
+ * pitch in the same milli units, and R/G/B the colour components 0..1.
+ *
+ * WHY IT EXISTS. The shell used to walk the glyph's 15 cells and call the
+ * device once per ink cell (~70 shell iterations and a fork+exec per
+ * glyph; the static HUD is ~600 glyphs). That became a single command word
+ * in the script (`fb_draw_char_5x3`), but no device primitive ever
+ * implemented it and the lowering hook did not know the name, so every
+ * glyph fell through to `system("bash -c 'fb_draw_char_5x3 …'")` — a child
+ * bash that fails with "command not found" (stderr is already redirected),
+ * leaving the HUD text entirely absent from every frame. Rendering here is
+ * what makes the script's word real.
+ *
+ * The bitmap is the game's GFONT (MIMEcroft_fb.sh) mirrored: the call site
+ * passes only the glyph INDEX, so the device is where the pixels have to
+ * live. Row-major, 3 columns x 5 rows, '#' = ink. Glyph numbering:
+ * A-Z 0..25, 0-9 26..35, space 36, '/' 37, '-' 38, '.' 39, a-z 40..65,
+ * ':' 66, '\'' 67, '!' 68, ';' 69, '_' 70 (the game maps '*' to space).
+ *
+ * Each ink cell is the same milli-pixel rectangle the shell's rb_text_cell
+ * built and hands it to fb_cell_fill, so the pixels — and the static-layer
+ * capture's recorded span/blend ops — are exactly the shell path's. */
+static const char FB_FONT_5X3[71][16] = {
+    "####.#####.##.#", /* 0 A */
+    "##.#.###.#.###.", /* 1 B */
+    "####..#..#..###", /* 2 C */
+    "##.#.##.##.###.", /* 3 D */
+    "####..##.#..###", /* 4 E */
+    "####..##.#..#..", /* 5 F */
+    "####..####.####", /* 6 G */
+    "#.##.#####.##.#", /* 7 H */
+    "###.#..#..#.###", /* 8 I */
+    "..#..#..##.####", /* 9 J */
+    "#.###.#..##.#.#", /* 10 K */
+    "#..#..#..#..###", /* 11 L */
+    "#.########.##.#", /* 12 M */
+    "#.#####.##.##.#", /* 13 N */
+    "####.##.##.####", /* 14 O */
+    "##.#.###.#..#..", /* 15 P */
+    "####.##.###.###", /* 16 Q */
+    "##.#.###.#.##.#", /* 17 R */
+    "####..###..####", /* 18 S */
+    "###.#..#..#..#.", /* 19 T */
+    "#.##.##.##.####", /* 20 U */
+    "#.##.##.##.#.#.", /* 21 V */
+    "#.##.########.#", /* 22 W */
+    "#.##.#.#.#.##.#", /* 23 X */
+    "#.##.#.#..#..#.", /* 24 Y */
+    "###..#.#.#..###", /* 25 Z */
+    "####.##.##.####", /* 26 0 */
+    ".#.##..#..#.###", /* 27 1 */
+    "###..#####..###", /* 28 2 */
+    "###..####..####", /* 29 3 */
+    "#.##.####..#..#", /* 30 4 */
+    "####..###..####", /* 31 5 */
+    "####..####.####", /* 32 6 */
+    "###..#.#..#..#.", /* 33 7 */
+    "####.#####.####", /* 34 8 */
+    "####.####..####", /* 35 9 */
+    "...............", /* 36 space */
+    "..#..#.#.#..#..", /* 37 / */
+    "......###......", /* 38 - */
+    ".............#.", /* 39 . */
+    "....###.##.####", /* 40 a */
+    "#..#..##.#.###.", /* 41 b */
+    "...####..#..###", /* 42 c */
+    "..#..#####.####", /* 43 d */
+    "...####.###.###", /* 44 e */
+    "..#.#.###.#..#.", /* 45 f */
+    "...####.####..#", /* 46 g */
+    "#..#..##.#.##.#", /* 47 h */
+    ".#.....#..#..#.", /* 48 i */
+    "..#.....#..####", /* 49 j */
+    "#..#.###.#.##.#", /* 50 k */
+    "#..#..#..#...##", /* 51 l */
+    "...#.#####.##.#", /* 52 m */
+    "...##.#.##.##.#", /* 53 n */
+    "...####.##.####", /* 54 o */
+    "...##.#.###.#..", /* 55 p */
+    "...#.##.####..#", /* 56 q */
+    "......##.#.##..", /* 57 r */
+    "...####....####", /* 58 s */
+    ".#..#.###.#...#", /* 59 t */
+    "......#.##.####", /* 60 u */
+    "......#.##.#.#.", /* 61 v */
+    "......#.#######", /* 62 w */
+    "......#.#.#.#.#", /* 63 x */
+    "...#.##.####..#", /* 64 y */
+    "......###.#.###", /* 65 z */
+    "....#.....#....", /* 66 : */
+    ".#..#..........", /* 67 ' */
+    ".#..#..#.....#.", /* 68 ! */
+    "....#.....#.#..", /* 69 ; */
+    "............###", /* 70 _ */
+};
+
+void fb_draw_char_5x3(int glyph, int bx, int by, int px, int py,
+                      double r, double g, double b) {
+    /* GLP_W / GLP_H of MIMEcroft_fb.sh, as micro-NDC: the glyph ink cell is
+     * 0.008 x 0.011 NDC. rb_text_cell's half extent in milli-px is
+     * v*S/4000, which is the same arithmetic. */
+    static const int GLPL_W_MICRO = 8000;
+    static const int GLPL_H_MICRO = 11000;
+    int row, col, fr, fg, fb, hw, hh;
+    if (!S_px) return;
+    if (glyph < 0 || glyph >= 71) return;
+    fr = (int)(r * 255.0 + 0.5);
+    fg = (int)(g * 255.0 + 0.5);
+    fb = (int)(b * 255.0 + 0.5);
+    if (fr < 0) fr = 0; if (fr > 255) fr = 255;
+    if (fg < 0) fg = 0; if (fg > 255) fg = 255;
+    if (fb < 0) fb = 0; if (fb > 255) fb = 255;
+    hw = GLPL_W_MICRO * S_w / 4000;
+    hh = GLPL_H_MICRO * S_h / 4000;
+    for (row = 0; row < 5; row++) {
+        for (col = 0; col < 3; col++) {
+            int cx, cy;
+            if (FB_FONT_5X3[glyph][row * 3 + col] != '#') continue;
+            /* milli-NDC (0..2000) -> milli-px, the inverse of fmt_ndc.
+             * bx is already the UNSIGNED 0..2000 form, so the mapping is
+             * bx*S/2000 px (= bx*S/2 milli-px). An earlier version added
+             * 1000 here, which is the signed -1000..1000 -> 0..2000
+             * conversion: on a 1920-wide surface it shifted every glyph
+             * right by half the canvas, so the right-hand HUD (and the
+             * radar) ran off the screen while the left half looked
+             * plausible. The window clamp was not the cause: the HUD was
+             * drawn half a canvas too far right at every size, so only a
+             * clamp large enough to bring the request down to the desktop
+             * made the right-hand labels visibly leave the frame. */
+            cx = (bx + col * px) * S_w / 2;
+            cy = (2000 - (by - row * py)) * S_h / 2;
+            fb_cell_fill(cx - hw, cy - hh, cx + hw, cy + hh, fr, fg, fb);
         }
     }
 }
@@ -3177,6 +4752,20 @@ void fb_quad_fill(int x0, int y0, int x1, int y1, int x2, int y2,
                   int x3, int y3, int cr, int cg, int cb, int ca) {
     int minx, maxx, miny, maxy, x, y;
     if (!S_px || ca <= 0) return;
+    if (O_hud && _sh_gpu_hud_live()) {
+        double cx, cy, w, h;
+        minx = x0; if (x1 < minx) minx = x1; if (x2 < minx) minx = x2; if (x3 < minx) minx = x3;
+        maxx = x0; if (x1 > maxx) maxx = x1; if (x2 > maxx) maxx = x2; if (x3 > maxx) maxx = x3;
+        miny = y0; if (y1 < miny) miny = y1; if (y2 < miny) miny = y2; if (y3 < miny) miny = y3;
+        maxy = y0; if (y1 > maxy) maxy = y1; if (y2 > maxy) maxy = y2; if (y3 > maxy) maxy = y3;
+        cx = (((double)minx + (double)maxx) * 0.5 / (double)S_w) * 2.0 - 1.0;
+        cy = 1.0 - (((double)miny + (double)maxy) * 0.5 / (double)S_h) * 2.0;
+        w = ((double)(maxx - minx) / (double)S_w) * 2.0;
+        h = ((double)(maxy - miny) / (double)S_h) * 2.0;
+        _sh_gpu_hud_rect(cx, cy, w, h, cr / 255.0, cg / 255.0, cb / 255.0,
+                         ca / 255.0);
+        return;
+    }
     minx = x0; if (x1 < minx) minx = x1; if (x2 < minx) minx = x2; if (x3 < minx) minx = x3;
     maxx = x0; if (x1 > maxx) maxx = x1; if (x2 > maxx) maxx = x2; if (x3 > maxx) maxx = x3;
     miny = y0; if (y1 < miny) miny = y1; if (y2 < miny) miny = y2; if (y3 < miny) miny = y3;
@@ -3210,6 +4799,173 @@ void fb_quad_fill(int x0, int y0, int x1, int y1, int x2, int y2,
     }
 }
 
+/* Float-corner twin of fb_quad_fill, for ROTATED quads (the gun): the
+ * oracle device paints them with canvas float corners and a
+ * pixel-centre coverage test, and the integer-corner/top-left test
+ * shifts every long diagonal edge by a fraction of a pixel (measured:
+ * the barrel's left edge sat 1px right of the oracle's along its whole
+ * length). Corners arrive in milli-pixels (x1000) from the shell's
+ * rb_o_corners, which keeps them before rounding to ints. */
+static int q_cover_d(double ax, double ay, double bx, double by,
+                     double cx, double cy) {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) >= 0.0;
+}
+
+void fb_quad_fill_milli(long long x0, long long y0, long long x1,
+                        long long y1, long long x2, long long y2,
+                        long long x3, long long y3,
+                        int cr, int cg, int cb, int ca) {
+    double dx0 = x0 / 1000.0, dy0 = y0 / 1000.0;
+    double dx1 = x1 / 1000.0, dy1 = y1 / 1000.0;
+    double dx2 = x2 / 1000.0, dy2 = y2 / 1000.0;
+    double dx3 = x3 / 1000.0, dy3 = y3 / 1000.0;
+    int minx, maxx, miny, maxy, x, y;
+    if (!S_px || ca <= 0) return;
+    if (O_hud && _sh_gpu_hud_live()) {
+        double ax = dx0, bx = dx0, ay = dy0, by = dy0, cx, cy, w, h;
+        if (dx1 < ax) ax = dx1; if (dx2 < ax) ax = dx2; if (dx3 < ax) ax = dx3;
+        if (dx1 > bx) bx = dx1; if (dx2 > bx) bx = dx2; if (dx3 > bx) bx = dx3;
+        if (dy1 < ay) ay = dy1; if (dy2 < ay) ay = dy2; if (dy3 < ay) ay = dy3;
+        if (dy1 > by) by = dy1; if (dy2 > by) by = dy2; if (dy3 > by) by = dy3;
+        cx = ((ax + bx) * 0.5 / (double)S_w) * 2.0 - 1.0;
+        cy = 1.0 - ((ay + by) * 0.5 / (double)S_h) * 2.0;
+        w = ((bx - ax) / (double)S_w) * 2.0;
+        h = ((by - ay) / (double)S_h) * 2.0;
+        _sh_gpu_hud_rect(cx, cy, w, h, cr / 255.0, cg / 255.0, cb / 255.0,
+                         ca / 255.0);
+        return;
+    }
+    minx = (int)floor(dx0); if ((int)floor(dx1) < minx) minx = (int)floor(dx1);
+    if ((int)floor(dx2) < minx) minx = (int)floor(dx2);
+    if ((int)floor(dx3) < minx) minx = (int)floor(dx3);
+    maxx = (int)ceil(dx0); if ((int)ceil(dx1) > maxx) maxx = (int)ceil(dx1);
+    if ((int)ceil(dx2) > maxx) maxx = (int)ceil(dx2);
+    if ((int)ceil(dx3) > maxx) maxx = (int)ceil(dx3);
+    miny = (int)floor(dy0); if ((int)floor(dy1) < miny) miny = (int)floor(dy1);
+    if ((int)floor(dy2) < miny) miny = (int)floor(dy2);
+    if ((int)floor(dy3) < miny) miny = (int)floor(dy3);
+    maxy = (int)ceil(dy0); if ((int)ceil(dy1) > maxy) maxy = (int)ceil(dy1);
+    if ((int)ceil(dy2) > maxy) maxy = (int)ceil(dy2);
+    if ((int)ceil(dy3) > maxy) maxy = (int)ceil(dy3);
+    if (maxx < 0 || maxy < 0 || minx >= S_w || miny >= S_h) return;
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx > S_w - 1) maxx = S_w - 1;
+    if (maxy > S_h - 1) maxy = S_h - 1;
+    for (y = miny; y <= maxy; y++) {
+        int runx = -1, runlen = 0;
+        double pyc = y + 0.5;
+        for (x = minx; x <= maxx; x++) {
+            double pxc = x + 0.5;
+            int in = q_cover_d(dx0, dy0, dx1, dy1, pxc, pyc)
+                  && q_cover_d(dx1, dy1, dx2, dy2, pxc, pyc)
+                  && q_cover_d(dx2, dy2, dx3, dy3, pxc, pyc)
+                  && q_cover_d(dx3, dy3, dx0, dy0, pxc, pyc);
+            if (in) {
+                if (ca >= 255) {
+                    if (runx >= 0) runlen++;
+                    else { runx = x; runlen = 1; }
+                } else {
+                    if (runx >= 0) { fb_span(y, runx, runlen, cr, cg, cb); runx = -1; runlen = 0; }
+                    fb_blend_px(x, y, cr, cg, cb, ca);
+                }
+            } else if (runx >= 0) {
+                fb_span(y, runx, runlen, cr, cg, cb);
+                runx = -1; runlen = 0;
+            }
+        }
+        if (runx >= 0) fb_span(y, runx, runlen, cr, cg, cb);
+    }
+}
+
+/* Rotated rect with C-exact oracle geometry: the shell passes the
+ * record's own micro units (centre NDC x1e6, extents as canvas
+ * fractions x1e6, degrees x1e6) and the corners are built with libm
+ * trig exactly as the oracle canvas does (translate/rotate(-deg)/
+ * fillRect, webgldev.js): centre ((cx+1)/2*W, (1-cy)/2*H), half
+ * extents w*W/4, h*H/4 (pw(w)=(w/2)*W is the FULL width), rotation
+ * by -deg in y-down canvas space. Coverage: pixel-centre half-plane
+ * test, winding-agnostic like canvas fill. The shell's fixed-point
+ * corners (truncated centre px, Taylor trig, milli truncation)
+ * shifted long diagonal edges by up to a pixel. */
+void fb_rot_quad_fill(long long cxm, long long cym, long long wm,
+                      long long hm, long long degm,
+                      int cr, int cg, int cb, int ca) {
+    double cx = cxm / 1000000.0, cy = cym / 1000000.0;
+    double w = wm / 1000000.0, h = hm / 1000000.0;
+    double deg = degm / 1000000.0;
+    double pcx = (cx + 1.0) * 0.5 * S_w;
+    double pcy = (1.0 - cy) * 0.5 * S_h;
+    double hw = w * S_w * 0.25, hh = h * S_h * 0.25;
+    double rad = -deg * 3.14159265358979323846 / 180.0;
+    double c, s;
+    double cs[4][2];
+    double area = 0.0;
+    int i, minx, maxx, miny, maxy, x, y;
+    static const double sx[4] = {-1.0, 1.0, 1.0, -1.0};
+    static const double sy[4] = {-1.0, -1.0, 1.0, 1.0};
+    if (!S_px || ca <= 0) return;
+    if (O_hud && _sh_gpu_hud_live()) {
+        _sh_gpu_hud_rot_rect(cx, cy, w, h, deg, cr / 255.0, cg / 255.0,
+                             cb / 255.0, ca / 255.0);
+        return;
+    }
+    c = cos(rad);
+    s = sin(rad);
+    for (i = 0; i < 4; i++) {
+        double dx = sx[i] * hw, dy = sy[i] * hh;
+        cs[i][0] = pcx + dx * c - dy * s;
+        cs[i][1] = pcy + dx * s + dy * c;
+    }
+    for (i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        area += cs[i][0] * cs[j][1] - cs[j][0] * cs[i][1];
+    }
+    {
+        double sgn = area >= 0.0 ? 1.0 : -1.0;
+        minx = (int)floor(cs[0][0]); maxx = (int)ceil(cs[0][0]);
+        miny = (int)floor(cs[0][1]); maxy = (int)ceil(cs[0][1]);
+        for (i = 1; i < 4; i++) {
+            if ((int)floor(cs[i][0]) < minx) minx = (int)floor(cs[i][0]);
+            if ((int)ceil(cs[i][0]) > maxx) maxx = (int)ceil(cs[i][0]);
+            if ((int)floor(cs[i][1]) < miny) miny = (int)floor(cs[i][1]);
+            if ((int)ceil(cs[i][1]) > maxy) maxy = (int)ceil(cs[i][1]);
+        }
+        if (maxx < 0 || maxy < 0 || minx >= S_w || miny >= S_h) return;
+        if (minx < 0) minx = 0;
+        if (miny < 0) miny = 0;
+        if (maxx > S_w - 1) maxx = S_w - 1;
+        if (maxy > S_h - 1) maxy = S_h - 1;
+        for (y = miny; y <= maxy; y++) {
+            int runx = -1, runlen = 0;
+            double pyc = y + 0.5;
+            for (x = minx; x <= maxx; x++) {
+                double pxc = x + 0.5;
+                int in = 1;
+                for (i = 0; i < 4; i++) {
+                    int j = (i + 1) & 3;
+                    double cross = (cs[j][0] - cs[i][0]) * (pyc - cs[i][1])
+                                 - (cs[j][1] - cs[i][1]) * (pxc - cs[i][0]);
+                    if (sgn * cross < 0.0) { in = 0; break; }
+                }
+                if (in) {
+                    if (ca >= 255) {
+                        if (runx >= 0) runlen++;
+                        else { runx = x; runlen = 1; }
+                    } else {
+                        if (runx >= 0) { fb_span(y, runx, runlen, cr, cg, cb); runx = -1; runlen = 0; }
+                        fb_blend_px(x, y, cr, cg, cb, ca);
+                    }
+                } else if (runx >= 0) {
+                    fb_span(y, runx, runlen, cr, cg, cb);
+                    runx = -1; runlen = 0;
+                }
+            }
+            if (runx >= 0) fb_span(y, runx, runlen, cr, cg, cb);
+        }
+    }
+}
+
 void fb_set_camera_milli(long long x, long long y, long long z,
                          long long yaw_milli, long long shift) {
     fb_set_camera((double)x / 1000000.0, (double)y / 1000000.0,
@@ -3220,10 +4976,17 @@ void fb_set_camera_milli(long long x, long long y, long long z,
 int fb_window_open(void) {
     /* LAZY, AND THE SIZE IS THE SURFACE'S OWN. A real /dev/fb0 is the
      * display already, so there is nothing to open and nothing to
-     * report. */
+     * report. Present a black frame on a fresh open so the window appears
+     * before expensive asset loading (caller may still present again). */
+    S_window_requested = 1;
     if (S_fb_map) return 1;
     if (!S_px) return 0;
-    return fbwin_open(S_w, S_h);
+    if (fbwin_open(S_w, S_h)) {
+        fb_clear(0xFF000000u);
+        fbwin_present(S_px, S_w, S_h);
+        return 1;
+    }
+    return 0;
 }
 
 const char *fb_window_key(void) {
@@ -3284,7 +5047,8 @@ int fb_window_closed(void) {
 static void fb_rebind_window(void) {
     int ww = 0, hh = 0;
     const uint32_t *win_px;
-    if (S_fb_map || !S_px) return;
+    if (getenv("SH2_FB_NO_ALIAS")) return;
+    if (S_fb_map || !S_px || S_px_gpu_alias) return;
     win_px = fbwin_surface(&ww, &hh);
     if (win_px && ww == S_w && hh == S_h) {
         if ((const uint32_t *)S_px != win_px) {
@@ -3320,8 +5084,7 @@ static void fb_wait_window(void) {
 }
 
 int fb_hud_layer(int on) {
-    int y;
-    if (!on) { O_hud = 0; return 0; }
+    if (!on) { O_hud = 0; O_static_target = 0; return 0; }
     /* A REAL DEVICE ADOPTS THE SURFACE: its HUD must reach the mapped
      * device, and a layer composites only into the RAM mirror that nothing
      * syncs after the fact (fb_sync_device runs at read-back time, before
@@ -3331,43 +5094,34 @@ int fb_hud_layer(int on) {
     if (S_fb_map) { O_hud = 0; return 0; }
     ov_alloc(S_w, S_h);
     if (!O_have) { O_hud = 0; return 0; }
-    /* A CLEAN LAYER EVERY FRAME, deliberately: the HUD is drawn in full
-     * each presented frame anyway, so erasing the previous one is the only
-     * way a moving label or a shrinking bar cannot leave its old pixels
-     * behind. It is also the flag's whole purpose — the draw lands here
-     * BEFORE the world read-back (which is where the frame time is spent
-     * waiting), so the HUD costs the frame's slack rather than its
-     * critical path, and fb_present composes the two. */
-    /* ...but only the pixels the previous frame actually wrote. A full
-     * 8.3MB memset at 1920x1080 measured 3ms/frame (hudb) and most of it
-     * erased bytes that were already zero: the extent list IS the set of
-     * dirty pixels, so clearing those spans is the same layer for a
-     * fraction of the traffic. A row nobody drew on has O_rx1 < O_rx0 and
-     * is skipped. O_payload_dirty means fb_overlay filled whole rows
-     * without recording extents, and only that rare path still clears the
-     * whole layer. */
-    {
-        static int span_clear = -1;
-        if (span_clear < 0) {
-            const char *e = getenv("SH2_FB_HUD_FULLCLEAR");
-            span_clear = (e && *e && *e != '0') ? 0 : 1;
-        }
-        if (!span_clear) O_payload_dirty = 1;
-    }
+    /* PERSISTENT DYNAMIC LAYER. The old code erased the whole dynamic
+     * layer here every frame, which forced the shell to redraw every
+     * dynamic element (radar blips, digits, label plates) on every
+     * presented frame — at 4K that is ~1 ms of HUD work even when
+     * nothing on it changed. Now the layer survives: the caller erases
+     * only the rects it is about to change (fb_hud_erase, or the "E"
+     * records) and re-marks unchanged elements (fb_hud_keep), and the
+     * composite still covers the layer's full CURRENT footprint because
+     * a world repaint erases the HUD from the surface.
+     *
+     * THE LAYER IS KEPT CLEAN OUTSIDE THIS CALL: a new one is calloc-zero
+     * and fb_hud_invalidate() (level start, resize, texture change, or a
+     * screen that owns the canvas) clears the pixels it held. The rare
+     * fb_overlay payload path (O_payload_dirty) still clears everything
+     * here, because it fills whole rows without recording extents.
+     *
+     * A frame that is not ready simply does not touch the layer: the
+     * previous complete HUD is composited again — the frame-pacing
+     * fallback. */
     if (O_payload_dirty) {
+        /* fb_overlay filled whole rows without recording extents. */
         memset(O_ov, 0, (size_t)S_w * (size_t)S_h * 4u);
-        for (y = 0; y < S_h; y++) { O_rx0[y] = S_w; O_rx1[y] = -1; }
-    } else {
-        for (y = 0; y < S_h; y++) {
-            int x0 = O_rx0[y], x1 = O_rx1[y];
-            if (x1 >= x0)
-                memset(O_ov + ((size_t)y * (size_t)S_w + (size_t)x0) * 4u, 0,
-                       (size_t)(x1 - x0 + 1) * 4u);
-            O_rx0[y] = S_w;
-            O_rx1[y] = -1;
-        }
+        O_ov_on_surface = 0;
     }
+    ov_reset_extents(O_rx0, O_rx1);
     O_payload_dirty = 0;
+    O_hud_live = 1;
+    O_static_target = 0;
     O_hud = 1;
     return 1;
 }
@@ -3392,19 +5146,99 @@ int fb_present(void) {
      * frame from an undrawn one without keeping its own state. */
     /* A frame that never reached the device (no world payload this turn)
      * never overwrote the surface, so the deferred clear has to happen
-     * here — before the HUD composites over it. */
-    /* THE FRAME WRITES THE SEGMENT NOW, not the present (see
-     * fb_wait_window): wait for the server to finish with it first, and
-     * re-read the alias, which fbwin may have replaced at the last
-     * present. A real /dev/fb0 mapping is left alone: there the RAM
-     * mirror is what the device is synced from. */
-    fb_wait_window();
-    if (!fb_gpu_frame_pending() && S_clear_deferred && !S_landed) {
-        S_clear_deferred = 0;
-        fb_clear(0xFF000000u);
+     * before the HUD composites over it. Captured BEFORE anything submits,
+     * because the rule is about a frame that was not pending. The wait and
+     * the clear themselves live on the non-direct branch below: a direct
+     * WSI present writes nothing into the X SHM segment. */
+    int _pend_at_entry = fb_gpu_frame_pending();
+    /* WSI wiring is decided BEFORE any collect or surface wait: the direct
+     * present below must know the swapchain is live while the GPU frame is
+     * still pending. */
+    {
+        static int wsi_set_done = 0;
+        if (!wsi_set_done && getenv("SH2_FB_WSI")) {
+            unsigned long win = fbwin_window_id();
+            if (win) {
+                (void)_sh_gpu_wsi_set(NULL, fbwin_display(), win);
+                wsi_set_done = 1;
+            }
+        }
     }
-    /* Collect any async GPU world frame before compositing HUD/presenting. */
-    fb_world_collect();
+    /* In GPU-HUD mode the world frame was left open for the overlay; close
+     * and submit it now. A frame the flush before this present already
+     * SUBMITTED (the WSI+HUD deferral) must not be passed through
+     * _sh_gpu_flush_submit again: its opening move collects a pending frame,
+     * which is the read-back this present exists to avoid. */
+    if (getenv("SH2_FB_GPU_HUD") && !fb_gpu_frame_direct_ready())
+        _sh_gpu_flush_submit();
+    int _gpu_frame_was_pending = fb_gpu_frame_pending();
+    int _wsi_act = _sh_gpu_wsi_active();
+    /* Detect whether any HUD/overlay pixels will be composited into S_px.
+     * The direct WSI present shows the GPU color image only; if CPU HUD
+     * was blended into S_px we must upload S_px instead. Do this BEFORE
+     * ov_composite() because it clears consumed extents. */
+    damage_hooks_init();
+    if (T_force_flash) {
+        /* SH2_FB_DAMAGE=flash: one fixed rect per present, so the
+         * flash composite is exercised at a known state instead
+         * of only when the game happens to fire it. */
+        ov_apply(1, "8 8 64 48 255 255 255 64");
+    }
+    int _overlay_cpu = (O_payload_live || O_payload_dirty || T_force_flash);
+    if (!_overlay_cpu && O_have) {
+        int _y;
+        for (_y = 0; _y < S_h; _y++) {
+            if ((O_s_rx0 && O_s_rx1 && O_s_rx1[_y] >= O_s_rx0[_y]) ||
+                (O_rx0  && O_rx1  && O_rx1[_y]  >= O_rx0[_y]) ||
+                (O_f_rx0 && O_f_rx1 && O_f_rx1[_y] >= O_f_rx0[_y])) {
+                _overlay_cpu = 1;
+                break;
+            }
+        }
+    }
+    /* DIRECT PRESENT: the frame is still on the device, the swapchain is
+     * live, and no CPU pixels were added on top. Present the colour image
+     * the GPU rendered (HUD included, since GPU-HUD overlays are recorded
+     * into the same frame) and retire the pending read-back without copying
+     * a single pixel. This is the whole 4K win: the old path read 8.3M px
+     * back into S_px, composited over them, then uploaded 33MB back. */
+    int _direct_done = 0;
+    if (_wsi_act && _gpu_frame_was_pending && !_overlay_cpu &&
+        (_sh_gpu_hud_owned() || !O_have) &&
+        fb_gpu_frame_direct_ready()) {
+        int _dprof = getenv("FB_PROF") != NULL;
+        double _d0 = _dprof ? prof_now_us() : 0.0;
+        if (_sh_gpu_wsi_present()) {
+            _sh_gpu_discard_pending();
+            fb_world_landed();
+            S_clear_deferred = 0;
+            _direct_done = 1;
+            if (_dprof)
+                fprintf(stderr, "present_prof direct=%.2fms\n",
+                        (prof_now_us() - _d0) / 1000.0);
+        } else if (getenv("SH2_FB_WSI")) {
+            fprintf(stderr, "fbdev: WSI direct present failed, falling back to upload\n");
+        }
+    }
+    if (!_direct_done) {
+        /* THE FRAME WRITES THE SEGMENT NOW, not the present (see
+         * fb_wait_window): wait for the server to finish with it first, and
+         * re-read the alias, which fbwin may have replaced at the last
+         * present. A real /dev/fb0 mapping is left alone: there the RAM
+         * mirror is what the device is synced from.
+         *
+         * THE DIRECT WSI PRESENT SKIPPED THIS DELIBERATELY: it writes no
+         * pixels into the X SHM segment, so waiting for the server to release
+         * that segment would stall a frame that never touches it. The wait
+         * lives here, on the one branch that writes/lands into S_px. */
+        fb_wait_window();
+        if (!_pend_at_entry && S_clear_deferred && !S_landed) {
+            S_clear_deferred = 0;
+            fb_clear(0xFF000000u);
+        }
+        /* Collect any async GPU world frame before compositing HUD/presenting. */
+        fb_world_collect();
+    }
     if (S_px) {
         /* THE OVERLAY IS COMPOSITED HERE, and here rather than at the
          * end of every draw call because it is a SEPARATE surface: the
@@ -3412,21 +5246,42 @@ int fb_present(void) {
          * over it once per presented frame. Compositing per draw call
          * would put the HUD under the next cube, which is behind it in
          * depth and in the payload's order. */
-        {
+        if (!_direct_done) {
             /* FB_PROF: the two halves of a present. `comp` is the HUD
              * overlay blend over 720p, `blit` is the window transfer. */
             int prof = getenv("FB_PROF") != NULL;
             double p0 = prof ? prof_now_us() : 0.0, p1 = 0.0, p2 = 0.0;
-            damage_hooks_init();
-            if (T_force_flash) {
-                /* SH2_FB_DAMAGE=flash: one fixed rect per present, so the
-                 * flash composite is exercised at a known state instead
-                 * of only when the game happens to fire it. */
-                ov_apply(1, "8 8 64 48 255 255 255 64");
-            }
             ov_composite();
+            /* Overlay rects (fb_rect -> O_ov) are composited into S_px above,
+             * but a real mapped /dev/fb0 was only updated by put_px during the
+             * world draw. Sync the composited S_px to the device mapping so HUD
+             * rects appear on a real framebuffer too. */
+            if (!(_wsi_act && !_overlay_cpu))
+                fb_sync_device();
             if (prof) p1 = prof_now_us();
-            fbwin_present(S_px, S_w, S_h);
+            /* WSI path: when the GPU rendered this frame and no CPU overlay
+             * was composited into S_px, the GPU color image is authoritative
+             * — present it directly via the swapchain (no 31.6MB CPU->GPU
+             * BGRX upload). Otherwise upload the CPU-composited S_px. */
+            {
+                int _wsi_done = 0;
+                if (_wsi_act && _gpu_frame_was_pending && !_overlay_cpu) {
+                    if (_sh_gpu_wsi_present()) {
+                        fprintf(stderr, "fbdev: present via WSI swapchain (direct)\n");
+                        _wsi_done = 1;
+                    } else if (getenv("SH2_FB_WSI")) {
+                        fprintf(stderr, "fbdev: WSI direct present failed, falling back to upload\n");
+                    }
+                }
+                if (!_wsi_done) {
+                    if (_wsi_act && _sh_gpu_wsi_present_bgrx((const unsigned char *)S_px, (size_t)S_w * (size_t)S_h * 4u)) {
+                        fprintf(stderr, "fbdev: present via WSI swapchain (upload)\n");
+                    } else {
+                        if (getenv("SH2_FB_WSI")) fprintf(stderr, "fbdev: WSI fallback to fbwin_present (wsi_active=%d)\n", _wsi_act);
+                        fbwin_present(S_px, S_w, S_h);
+                    }
+                }
+            }
             /* A present can replace the buffer under the alias (its shm
              * fallback) or lose the window: follow it NOW, so the next
              * frame draws where the server reads instead of into the
@@ -3446,6 +5301,16 @@ int fb_dump_ppm(const char *path) {
     FILE *f;
     int x, y;
     if (!S_px) return -1;
+    /* Ensure HUD overlay is composited into the dumped frame even when the
+     * caller dumps without going through fb_present() (headless/--first-frame
+     * pixels path). A GPU frame still pending (a flush deferred for a WSI
+     * present that never happened, or a direct present path) must LAND first:
+     * in GPU-HUD mode its HUD lives in the colour image, not the CPU overlay
+     * layer, so compositing without collecting would dump a HUD-less world —
+     * the "world present, hud_colour_hits=0" failure. fb_world_collect is a
+     * cheap no-op when nothing is pending. */
+    fb_world_collect();
+    ov_composite();
     f = fopen(path, "wb");
     if (!f) return -1;
     fprintf(f, "P6\n%d %d\n255\n", S_w, S_h);

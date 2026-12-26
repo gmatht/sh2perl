@@ -292,6 +292,16 @@ struct FbwinApi {
     int      (*XResizeWindow)(XDisplay, XID, unsigned int, unsigned int);
     int      (*XDisplayWidth)(XDisplay, int);
     int      (*XDisplayHeight)(XDisplay, int);
+    /* Root-property and resource reads, for the HiDPI scale probe below: the
+     * compositor's scale is not something Xlib has an entry point for, so it
+     * is inferred from the EWMH logical desktop size, the Xft.dpi resource
+     * and the (older) Xwayland global-scale property. All three are plain
+     * protocol reads; no XRandR, no headers. */
+    int      (*XGetWindowProperty)(XDisplay, XID, unsigned long, long, long,
+                                   int, unsigned long, unsigned long *, int *,
+                                   unsigned long *, unsigned long *,
+                                   unsigned char **);
+    char    *(*XResourceManagerString)(XDisplay);
     int      (*XUnmapWindow)(XDisplay, XID);
     int      (*XDestroyWindow)(XDisplay, XID);
     int      (*XSelectInput)(XDisplay, XID, long);
@@ -354,8 +364,50 @@ static unsigned long  X_del;
 static XGC            X_gc;
 static XImage         X_img;
 static unsigned char *X_data;
+static unsigned char *X_data_buf[2];
+static int X_nbuf = 1;
+static int X_cur = 0;
 static int            X_data_owned;   /* the data buffer is OURS, not Xlib's */
 static int            X_w, X_h;         /* the IMAGE, i.e. the game surface */
+/* THE COMPOSITOR'S HiDPI SCALE, READ BUT NOT APPLIED TO THE WINDOW.
+ *
+ * A rootless Xwayland client is told the PHYSICAL screen (a 4K output at
+ * scale 2 gives X a 3840x2160 root), but the compositor draws the client's
+ * X pixels at the output scale: an X window is LOGICAL pixels and is
+ * upscaled to the panel. Xwayland 24.x removed the client-side override
+ * (`_XWAYLAND_GLOBAL_OUTPUT_SCALE` on a window is no longer read), and an X
+ * window's buffer is always scale 1, so a windowed X client CANNOT present
+ * a physical-resolution buffer at a smaller logical size — there is no
+ * protocol for it. What this file can do, and does:
+ *
+ *   - A request for the whole screen takes the EWMH-fullscreen path below.
+ *     The compositor answers fullscreen with the output's DEVICE pixels
+ *     (measured: 3840x2160 for a 1920x1080 logical request at scale 2), so
+ *     a 4K request is presented 1:1 at 4K — the size the caller asked for
+ *     and the size the WSI surface reports.
+ *   - A smaller window keeps the caller's size, which is LOGICAL on such a
+ *     display: it appears at the size it would on a 1x screen (the
+ *     compositor upscales the pixels). Reshaping it to physical/scale was
+ *     tried and rejected: the WSI surface extent must equal the runner's
+ *     render size or the GPU present path is handed a swapchain of a
+ *     different size, so a window shrunken behind the caller's back is a
+ *     crash, not a fix.
+ *
+ * The scale is therefore DETECTED and reported (FBWIN_TRACE) rather than
+ * applied, and the fullscreen decision uses the root window — the extent
+ * the compositor will actually give a fullscreen client. X_scale is 1 on an
+ * unscaled display and on anything that publishes no scale. */
+static int            X_scale = 1;
+static int            X_logical_w, X_logical_h; /* compositor's desktop, logical */
+/* The caller's own request when it had to be clamped to the desktop: a
+ * present before the caller acts on the "resize" message still arrives at
+ * this size and is sampled down into the window (x_pack_scaled). */
+static int            X_intent_w, X_intent_h;
+
+/* (defined below, next to the scale probe) */
+static void x_fit_desktop(int *w, int *h);
+static int  x_fullscreen_ok(int w, int h);
+
 /* THE WINDOW'S CLIENT SIZE, which is allowed to differ from X_w/X_h: the
  * window manager can resize the window between two frames, and that arrives
  * as a ConfigureNotify. It is recorded here, announced to the game as
@@ -397,8 +449,8 @@ static int                           S_tried;
 static int                           S_ok;
 static int                           X_shm_on;
 static int                           X_shm_ev;       /* ShmCompletion base */
-static int                           X_shm_inflight;
-static struct XShmSegmentInfoPublic  X_shm;
+static int                           X_shm_inflight; /* index of in-flight buffer, -1 none */
+static struct XShmSegmentInfoPublic  X_shm[2];
 
 /* ── dlopen ─────────────────────────────────────────────────────────
  *
@@ -454,6 +506,8 @@ static int x_resolve(void) {
     XGET(XResizeWindow,       "XResizeWindow");
     XGET(XDisplayWidth,       "XDisplayWidth");
     XGET(XDisplayHeight,      "XDisplayHeight");
+    XGET(XGetWindowProperty,  "XGetWindowProperty");
+    XGET(XResourceManagerString, "XResourceManagerString");
     XGET(XUnmapWindow,        "XUnmapWindow");
     XGET(XDestroyWindow,      "XDestroyWindow");
     XGET(XSelectInput,        "XSelectInput");
@@ -648,21 +702,38 @@ static int x_make_image(int w, int h) {
 /* Drop the shm image and give X_data back to nobody: the caller either
  * makes a plain image next (the fallback) or is closing. */
 static void x_shm_release(void) {
+    int b;
     if (X_shm_on && X_dpy) {
-        S.XShmDetach(X_dpy, &X_shm);
+        for (b = 0; b < X_nbuf; b++) {
+            if (X_shm[b].shmaddr) {
+                S.XShmDetach(X_dpy, &X_shm[b]);
+            }
+        }
         X.XSync(X_dpy, 0);
-        if (X_shm.shmaddr) { shmdt(X_shm.shmaddr); X_shm.shmaddr = 0; }
+        for (b = 0; b < X_nbuf; b++) {
+            if (X_shm[b].shmaddr) { shmdt(X_shm[b].shmaddr); X_shm[b].shmaddr = 0; }
+            if (X_shm[b].shmid >= 0) { shmctl(X_shm[b].shmid, IPC_RMID, 0); X_shm[b].shmid = -1; }
+            X_data_buf[b] = 0;
+        }
         X_shm_on = 0;
-    } else if (X_shm.shmaddr) {
-        /* attach failed after the mapping: the mapping is still ours */
-        shmdt(X_shm.shmaddr);
-        X_shm.shmaddr = 0;
+    } else {
+        for (b = 0; b < X_nbuf; b++) {
+            if (X_shm[b].shmaddr) {
+                /* attach failed after the mapping: the mapping is still ours */
+                shmdt(X_shm[b].shmaddr);
+                X_shm[b].shmaddr = 0;
+                if (X_shm[b].shmid >= 0) { shmctl(X_shm[b].shmid, IPC_RMID, 0); X_shm[b].shmid = -1; }
+                X_data_buf[b] = 0;
+            }
+        }
     }
-    X_shm_inflight = 0;
+    X_shm_inflight = -1;
     X_shm_ev = 0;
     if (X_img) { X.XFree(X_img); X_img = 0; }
     X_data = 0;
     X_data_owned = 0;
+    X_nbuf = 1;
+    X_cur = 0;
 }
 
 static int x_make_shm_image(int w, int h) {
@@ -682,53 +753,67 @@ static int x_make_shm_image(int w, int h) {
      * not fit would be abandoned here rather than presenting sheared. */
     need = (size_t)w * 4u * (size_t)h;
     if (need == 0) return 0;
-    memset(&X_shm, 0, sizeof X_shm);
-    X_shm.shmid = shmget(IPC_PRIVATE, need, IPC_CREAT | 0600);
-    if (X_shm.shmid < 0) return 0;
-    X_shm.shmaddr = (char *)shmat(X_shm.shmid, 0, 0);
-    if (!X_shm.shmaddr || X_shm.shmaddr == (char *)-1) {
-        X_shm.shmaddr = 0;
-        shmctl(X_shm.shmid, IPC_RMID, 0);
-        return 0;
+    /* Allocate up to two shared segments so the next frame can be recorded
+     * into one while the server is still reading the other. A failure to
+     * get the second keeps the single-buffer path (with its wait). */
+    X_nbuf = 0;
+    X_cur = 0;
+    for (X_nbuf = 0; X_nbuf < 2; X_nbuf++) {
+        memset(&X_shm[X_nbuf], 0, sizeof X_shm[X_nbuf]);
+        X_shm[X_nbuf].shmid = shmget(IPC_PRIVATE, need, IPC_CREAT | 0600);
+        if (X_shm[X_nbuf].shmid < 0) break;
+        X_shm[X_nbuf].shmaddr = (char *)shmat(X_shm[X_nbuf].shmid, 0, 0);
+        if (!X_shm[X_nbuf].shmaddr || X_shm[X_nbuf].shmaddr == (char *)-1) {
+            X_shm[X_nbuf].shmaddr = 0;
+            shmctl(X_shm[X_nbuf].shmid, IPC_RMID, 0);
+            X_shm[X_nbuf].shmid = -1;
+            break;
+        }
+        X_data_buf[X_nbuf] = (unsigned char *)X_shm[X_nbuf].shmaddr;
+        if (X_nbuf == 0) {
+            X_img = S.XShmCreateImage(X_dpy, X.XDefaultVisual(X_dpy, X_screen),
+                                      (unsigned int)depth, 2 /* ZPixmap */,
+                                      X_shm[0].shmaddr, &X_shm[0],
+                                      (unsigned int)w, (unsigned int)h);
+            if (!X_img) { x_shm_release(); return 0; }
+            im = (struct XImagePublic *)X_img;
+            if (im->bytes_per_line <= 0 ||
+                (size_t)im->bytes_per_line * (size_t)h > need) {
+                fprintf(stderr, "fbwin: shm image stride %d does not fit %zu bytes\n",
+                        im->bytes_per_line, need);
+                x_shm_release();
+                return 0;
+            }
+        }
     }
-
-    X_img = S.XShmCreateImage(X_dpy, X.XDefaultVisual(X_dpy, X_screen),
-                              (unsigned int)depth, 2 /* ZPixmap */,
-                              X_shm.shmaddr, &X_shm,
-                              (unsigned int)w, (unsigned int)h);
-    if (!X_img) { x_shm_release(); shmctl(X_shm.shmid, IPC_RMID, 0); return 0; }
-    im = (struct XImagePublic *)X_img;
-    if (im->bytes_per_line <= 0 ||
-        (size_t)im->bytes_per_line * (size_t)h > need) {
-        fprintf(stderr, "fbwin: shm image stride %d does not fit %zu bytes\n",
-                im->bytes_per_line, need);
-        x_shm_release();
-        shmctl(X_shm.shmid, IPC_RMID, 0);
-        return 0;
-    }
+    if (X_nbuf < 1) return 0;
 
     err0 = X_err_count;
-    if (!S.XShmAttach(X_dpy, &X_shm)) {
-        x_shm_release();
-        shmctl(X_shm.shmid, IPC_RMID, 0);
-        return 0;
-    }
-    X.XSync(X_dpy, 0);
-    if (X_err_count != err0) {
-        /* the server refused the segment (BadAccess on a remote display is
-         * the common one): detach, drop it, and blit with XPutImage */
-        S.XShmDetach(X_dpy, &X_shm);
+    for (X_cur = 0; X_cur < X_nbuf; X_cur++) {
+        if (!S.XShmAttach(X_dpy, &X_shm[X_cur])) {
+            x_shm_release();
+            return 0;
+        }
         X.XSync(X_dpy, 0);
-        x_shm_release();
-        shmctl(X_shm.shmid, IPC_RMID, 0);
-        return 0;
+        if (X_err_count != err0) {
+            /* the server refused the segment */
+            S.XShmDetach(X_dpy, &X_shm[X_cur]);
+            X.XSync(X_dpy, 0);
+            x_shm_release();
+            return 0;
+        }
+        shmctl(X_shm[X_cur].shmid, IPC_RMID, 0);
+        X_shm[X_cur].shmid = -1;
     }
-    shmctl(X_shm.shmid, IPC_RMID, 0);
+    X_cur = 0;
 
     X_shm_ev = S.XShmGetEventBase(X_dpy);
     X_shm_on = 1;
-    X_shm_inflight = 0;
+    X_shm_inflight = -1;
     X_data_owned = 0;    /* shmaddr is unmapped by shmdt, not free() */
+    X_data = X_data_buf[0];
+    im = (struct XImagePublic *)X_img;
+    im->data = (char *)X_data;
     x_image_layout();
     return 1;
 #else
@@ -833,9 +918,8 @@ static int x_key_name(KeySym ks, char *out) {
  * keypress is precisely the bug this device has already had. */
 static void x_event(FbwinEvent *ev) {
     if (X_shm_ev && ev->type == X_shm_ev) {
-        /* ShmCompletion: the server is done reading the segment, so the
-         * next frame may be packed into it. */
-        X_shm_inflight = 0;
+        /* ShmCompletion: the server is done reading the in-flight segment. */
+        X_shm_inflight = -1;
         return;
     }
     if (ev->type == FBWIN_EXPOSE) {
@@ -864,6 +948,29 @@ static void x_event(FbwinEvent *ev) {
          * bigger window is a bigger display, not a stretched small one. */
         int nw = ev->xconfigure.width;
         int nh = ev->xconfigure.height;
+        /* A CLIENT AREA LARGER THAN THE VISIBLE DESKTOP IS NOT A BIGGER
+         * DISPLAY. The window manager may allow one (measured: a 2559x2040
+         * client at +639+41 on a 1900-odd-pixel-wide logical desktop, so the
+         * right edge and the HUD were off the panel), so a configure that
+         * exceeds the desktop is answered with a request for the fitting
+         * size. The configure THAT produces is the size that settles and is
+         * announced to the game; this one is not. */
+        if (nw > 0 && nh > 0 && X_logical_w > 0 && X_logical_h > 0 &&
+            (nw > X_logical_w || nh > X_logical_h) &&
+            !x_fullscreen_ok(nw, nh)) {
+            int fw = nw, fh = nh;
+            x_fit_desktop(&fw, &fh);
+            if (fw != nw || fh != nh) {
+                if (getenv("FBWIN_TRACE"))
+                    fprintf(stderr, "fbwin: configure %dx%d exceeds desktop %dx%d -> %dx%d\n",
+                            nw, nh, X_logical_w, X_logical_h, fw, fh);
+                if (X.XResizeWindow)
+                    X.XResizeWindow(X_dpy, X_win, (unsigned int)fw, (unsigned int)fh);
+                X.XFlush(X_dpy);
+                nw = fw;
+                nh = fh;
+            }
+        }
         if (getenv("FBWIN_TRACE")) {
             fprintf(stderr, "fbwin: configure %dx%d at %d,%d (img %dx%d geom %dx%d)\n",
                     nw, nh, ev->xconfigure.x, ev->xconfigure.y,
@@ -958,7 +1065,10 @@ static int x_drain(char *out, int cap) {
  * server was reading it, which is a torn picture and not an error. */
 static int x_shm_settle(void) {
     int syncs = 0;
-    while (X_shm_inflight) {
+    /* With two buffers the current draw buffer is never the in-flight one,
+     * so there is nothing to wait for before packing it. */
+    if (X_shm_inflight < 0 || X_shm_inflight != X_cur) return 1;
+    while (X_shm_inflight == X_cur) {
         FbwinEvent ev;
         if (X.XPending(X_dpy)) {
             X.XNextEvent(X_dpy, &ev);
@@ -968,7 +1078,7 @@ static int x_shm_settle(void) {
         if (syncs++) break;
         X.XSync(X_dpy, 0);
     }
-    if (!X_shm_inflight) return 1;
+    if (X_shm_inflight != X_cur) return 1;
     fprintf(stderr, "fbwin: mit-shm completion missing; falling back to XPutImage\n");
     x_shm_release();
     if (!x_make_image(X_w, X_h)) { X_open = 0; return 0; }
@@ -1025,14 +1135,269 @@ void fbwin_wait_idle(void) {
 #define FBWIN_MIN_W 64
 #define FBWIN_MIN_H 48
 
-/* Is this client size the whole screen? The undecorated, pinned-at-0,0,
- * EWMH-fullscreen treatment below is for exactly that case and nothing else;
- * every other size is a normal decorated window, which is what makes it
- * resizable by hand. */
+/* ── the compositor's HiDPI scale ─────────────────────────────────────
+ *
+ * THERE IS NO Xlib CALL THAT ANSWERS THIS. A rootless Xwayland client is
+ * told the PHYSICAL screen size and the compositor scales the client's
+ * pixels up on the way to the panel, so the X side looks identical at
+ * scale 1 and scale 2. What the session does publish is:
+ *
+ *   _NET_DESKTOP_GEOMETRY   the EWMH desktop size in LOGICAL pixels
+ *                           (1920x1080 at scale 2 on a 4K output, while
+ *                           the root window is 3840x2160)
+ *   Xft.dpi                 the session's DPI resource (192 at scale 2,
+ *                           96 at scale 1) — KWin updates it when the
+ *                           output scale changes
+ *   _XWAYLAND_GLOBAL_OUTPUT_SCALE
+ *                           the OLD Xwayland global-scale property; new
+ *                           Xwayland (24.x) no longer reads it, but other
+ *                           compositors still publish it, so it is
+ *                           consulted, never required
+ *
+ * The root/logical ratio is the primary probe because it is an integer the
+ * compositor maintains, not a DPI convention. Everything is optional: no
+ * property, no resource, no Xft.dpi means scale 1, which is exactly the
+ * behaviour of every previous build. FBWIN_SCALE overrides all of it (a
+ * test knob, and the escape hatch for a compositor that publishes none).
+ */
+static int x_root_cardinals(const char *name, long *out, int max) {
+    unsigned long a, type = 0, after = 0, n = 0;
+    int fmt = 0, rc;
+    unsigned char *prop = 0;
+    if (!X.XGetWindowProperty || !X.XRootWindow) return 0;
+    a = X.XInternAtom(X_dpy, name, 0);
+    if (!a) return 0;
+    rc = X.XGetWindowProperty(X_dpy, X.XRootWindow(X_dpy, X_screen), a,
+                              0, (long)max, 0 /*False*/,
+                              6u /* XA_CARDINAL */, &type, &fmt, &n, &after,
+                              &prop);
+    if (rc != 0 || !prop) { if (prop) X.XFree(prop); return 0; }
+    if (fmt != 32 || n == 0) { X.XFree(prop); return 0; }
+    {
+        long *v = (long *)prop;
+        unsigned long i;
+        int got = 0;
+        for (i = 0; i < n && (int)i < max; i++) out[i] = v[i];
+        got = (int)(n < (unsigned long)max ? n : (unsigned long)max);
+        X.XFree(prop);
+        return got;
+    }
+}
+
+/* Xft.dpi out of the RESOURCE_MANAGER string, or 0 when it is not there. */
+static int x_xft_dpi(void) {
+    const char *s;
+    if (!X.XResourceManagerString) return 0;
+    s = X.XResourceManagerString(X_dpy);
+    if (!s) return 0;
+    for (;;) {
+        const char *p = strstr(s, "Xft.dpi");
+        if (!p) return 0;
+        p += 7;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != ':') { s = p; continue; }
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p < '0' || *p > '9') return 0;
+        return atoi(p);
+    }
+}
+
+/* Sane bounds: a compositor scale outside this range is a bad read, not a
+ * display. 1 is the identity this file has always assumed. */
+#define FBWIN_SCALE_MAX 8
+
+static int x_detect_scale(int *logical_w, int *logical_h) {
+    const char *ov = getenv("FBWIN_SCALE");
+    long g[2];
+    int s = 1, lw = 0, lh = 0, have_logical = 0;
+
+    if (ov && *ov) {
+        double d = atof(ov);
+        if (d >= 1.0 && d <= (double)FBWIN_SCALE_MAX) s = (int)(d + 0.5);
+    }
+    if (X.XDisplayWidth && X.XDisplayHeight) {
+        lw = X.XDisplayWidth(X_dpy, X_screen);
+        lh = X.XDisplayHeight(X_dpy, X_screen);
+    }
+    /* The EWMH logical desktop is authoritative when it is present: the
+     * ratio to the root window IS the compositor scale. */
+    if (!(ov && *ov) && x_root_cardinals("_NET_DESKTOP_GEOMETRY", g, 2) == 2 &&
+        g[0] > 0 && g[1] > 0) {
+        int sx = (lw > 0) ? (lw + (int)g[0] / 2) / (int)g[0] : 1;
+        int sy = (lh > 0) ? (lh + (int)g[1] / 2) / (int)g[1] : 1;
+        if (sx >= 1 && sx <= FBWIN_SCALE_MAX && sx == sy) {
+            s = sx;
+            lw = (int)g[0];
+            lh = (int)g[1];
+            have_logical = 1;
+        }
+    }
+    if (!(ov && *ov) && s == 1) {
+        if (x_root_cardinals("_XWAYLAND_GLOBAL_OUTPUT_SCALE", g, 1) == 1 &&
+            g[0] >= 1 && g[0] <= FBWIN_SCALE_MAX)
+            s = (int)g[0];
+    }
+    if (!(ov && *ov) && s == 1) {
+        int dpi = x_xft_dpi();
+        if (dpi >= 96 && dpi <= 96 * FBWIN_SCALE_MAX) {
+            int q = (dpi + 48) / 96;
+            if (q > 1 && q <= FBWIN_SCALE_MAX) s = q;
+        }
+    }
+    /* Without _NET_DESKTOP_GEOMETRY the only screen size on hand is the root
+     * window's, which is PHYSICAL: divide it by the scale to get the logical
+     * desktop the window has to fit into. With the property, lw/lh are
+     * already logical and must not be divided a second time. */
+    if (!have_logical && s > 1 && lw > 0 && lh > 0) {
+        *logical_w = (lw + s - 1) / s;
+        *logical_h = (lh + s - 1) / s;
+    } else {
+        *logical_w = lw;
+        *logical_h = lh;
+    }
+    return s;
+}
+
+/* Is this client size the whole screen? The undecorated, pinned-at-0,0
+ * treatment below is for exactly that case and nothing else; every other
+ * size is a normal decorated window, which is what makes it resizable by
+ * hand.
+ *
+ * TWO EXTENTS MEAN "THE WHOLE SCREEN" ON A SCALED COMPOSITOR, and they are
+ * not interchangeable:
+ *
+ *   x_screen_sized          the ROOT window's size — the extent Xwayland
+ *                           will hand a fullscreen client. On a 4K panel at
+ *                           scale 2 the root is 3840x2160 even though the
+ *                           desktop is logically 1920x1080, so a 3840x2160
+ *                           request is the EWMH-fullscreen case and is
+ *                           presented 1:1 at 4K.
+ *   x_logical_screen_sized  the EWMH desktop size (root / scale). A
+ *                           1920x1080 request on that panel covers the
+ *                           screen in LOGICAL pixels and takes the
+ *                           undecorated/0,0 treatment, but NOT EWMH
+ *                           fullscreen: fullscreen would return a
+ *                           3840x2160 client area, a surface extent the
+ *                           caller's 1920x1080 render size does not match
+ *                           (and the GPU present path's swapchain is the
+ *                           surface extent). */
 static int x_screen_sized(int w, int h) {
     if (!X.XDisplayWidth || !X.XDisplayHeight) return 0;
     return w == X.XDisplayWidth(X_dpy, X_screen) &&
            h == X.XDisplayHeight(X_dpy, X_screen);
+}
+
+static int x_logical_screen_sized(int w, int h) {
+    if (X_logical_w <= 0 || X_logical_h <= 0) return 0;
+    /* The logical desktop is only a separate thing when it differs from the
+     * root. Integer or fractional scale, the comparison is the same: the
+     * logical area is what the user sees. */
+    if (X.XDisplayWidth &&
+        X_logical_w == X.XDisplayWidth(X_dpy, X_screen) &&
+        X.XDisplayHeight &&
+        X_logical_h == X.XDisplayHeight(X_dpy, X_screen)) return 0;
+    return w == X_logical_w && h == X_logical_h;
+}
+
+/* IS A ROOT-SIZED REQUEST THE NATIVE-FULLSCREEN CASE?
+ *
+ * EWMH fullscreen on a scale-2 compositor comes back at the panel's DEVICE
+ * pixels, so a request equal to the root is presented 1:1 and must be left
+ * alone. On a FRACTIONAL scale the integer probe cannot tell the factor
+ * (1.45 looks like 1), and a root-sized request there is LOGICAL pixels —
+ * bigger than the screen. So the exception is taken only when the scale is
+ * an integer >= 2, or when the root and the logical desktop are the same
+ * (scale 1, the identity this file has always had). */
+static int x_fullscreen_ok(int w, int h) {
+    if (!x_screen_sized(w, h)) return 0;
+    if (X_scale >= 2) return 1;
+    return X_logical_w > 0 && X_logical_h > 0 &&
+           X_logical_w == w && X_logical_h == h;
+}
+
+/* CLAMP A WINDOW SIZE TO WHAT THE USER CAN ACTUALLY SEE.
+ *
+ * A window manager is under no obligation to keep a managed window inside
+ * the screen — measured on the real desktop: a 2560x2040 request on a
+ * 2784x1566 output at scale 1.45 (1900-odd LOGICAL pixels wide) came back
+ * as a 2559x2040 client at +639+41, so the right third of the picture and
+ * the HUD beside it were off the panel. The visible area in X pixels is the
+ * EWMH logical desktop; a client area bigger than that is not a bigger
+ * display, it is a display whose edges the user cannot reach.
+ *
+ * The clamp is applied at open, on a game-requested resize, and on a
+ * ConfigureNotify (a window manager that maximises past the desktop gets
+ * the same answer). The size the window ADOPTS is what the game is told
+ * through the ordinary "resize WxH" message, so the image, the WSI surface
+ * extent and the render size stay one number.
+ *
+ * No logical desktop known (no EWMH property and no integer scale) leaves
+ * the request alone: guessing there is how a deliberate large window on a
+ * multi-monitor root would get cut down. */
+static void x_fit_desktop(int *w, int *h) {
+    if (!w || !h || *w <= 0 || *h <= 0) return;
+    if (X_logical_w > 0 && *w > X_logical_w) *w = X_logical_w;
+    if (X_logical_h > 0 && *h > X_logical_h) *h = X_logical_h;
+    if (*w < 8) *w = 8;
+    if (*h < 8) *h = 8;
+}
+
+/* ── the clamp, askable BEFORE a surface is allocated ──────────────────
+ *
+ * fbdev allocates its pixel surface at open, and the WSI swapchain is
+ * created from the WINDOW's extent at the first GPU present. If the window
+ * is clamped but the surface is not, those two sizes differ for the frames
+ * before the game acts on the resize message — and a swapchain smaller than
+ * the render size is a present-path failure (measured: a SIGSEGV in the
+ * game's first HUD+WSI present; the same mismatch survives in a bare
+ * world-only loop, so it is not a safe window to design around).
+ *
+ * So the surface is clamped with the window: fbdev asks this BEFORE it
+ * calloc's its pixels, and the runner is the clamped size from frame one.
+ * The requested size is what fbwin_open is still told (it is the size the
+ * GAME believes), which is what queues the "resize WxH" the game adopts.
+ *
+ * Returns 1 when the size changed. It opens and closes its own X
+ * connection: at this point no window exists yet, and doing it here keeps
+ * fbwin_open's single-connection design intact. */
+int fbwin_fit_size(int w, int h, int *ow, int *oh) {
+    XDisplay dpy;
+    int s = 1, lw = 0, lh = 0, rw = 0, rh = 0;
+    if (ow) *ow = w;
+    if (oh) *oh = h;
+    if (w <= 0 || h <= 0) return 0;
+    if (!x_resolve()) return 0;
+    dpy = X.XOpenDisplay(0);
+    if (!dpy) return 0;
+    {
+        XDisplay save_dpy = X_dpy;
+        int save_screen = X_screen;
+        X_dpy = dpy;
+        X_screen = X.XDefaultScreen(dpy, 0);
+        s = x_detect_scale(&lw, &lh);
+        if (X.XDisplayWidth) rw = X.XDisplayWidth(dpy, X_screen);
+        if (X.XDisplayHeight) rh = X.XDisplayHeight(dpy, X_screen);
+        X_dpy = save_dpy;
+        X_screen = save_screen;
+    }
+    X.XCloseDisplay(dpy);
+    (void)s;
+    if (lw <= 0 || lh <= 0) return 0;
+    /* a root-sized request on an integer-scaled (or unscaled) display is the
+     * native-fullscreen case and is meant to fill the panel */
+    if (rw > 0 && rh > 0 && w == rw && h == rh &&
+        (s >= 2 || (lw == rw && lh == rh))) return 0;
+    {
+        int ow0 = w, oh0 = h;
+        if (w > lw) w = lw;
+        if (h > lh) h = lh;
+        if (w < 8) w = 8;
+        if (h < 8) h = 8;
+        if (ow) *ow = w;
+        if (oh) *oh = h;
+        return (w != ow0 || h != oh0);
+    }
 }
 
 static void x_set_wm_props(int w, int h) {
@@ -1046,7 +1411,6 @@ static void x_set_wm_props(int w, int h) {
 
     {
         long sh[18];
-        (void)w; (void)h;
         memset(sh, 0, sizeof sh);
         /* PMinSize ONLY — NO PMaxSize. A maximum equal to the current size
          * (what this said) is a window the window manager will not let
@@ -1055,10 +1419,17 @@ static void x_set_wm_props(int w, int h) {
          * owner cannot find again, and the game's own surface clamp starts at
          * 8x8 anyway. PBaseSize is deliberately NOT set — with no base, ICCCM
          * gives increments from 0, so a size read back is the client size
-         * rather than one offset by the minimum. */
+         * rather than one offset by the minimum.
+         *
+         * THE FLOOR MUST NOT EXCEED THE WINDOW. A 64x48 floor on a window
+         * asked for at 32x24 is a window manager OBLIGED to make it larger,
+         * and the WSI surface then reports the floor instead of the render
+         * size ("swapchain extent 64x48 != runner 32x24") — a size mismatch
+         * with nothing to do with scaling. The floor is clamped to the
+         * window being opened so it can never disagree with the surface. */
         sh[0] = 16L;                /* PMinSize */
-        sh[5] = FBWIN_MIN_W;        /* min_width */
-        sh[6] = FBWIN_MIN_H;        /* min_height */
+        sh[5] = (w > 0 && w < FBWIN_MIN_W) ? w : FBWIN_MIN_W;
+        sh[6] = (h > 0 && h < FBWIN_MIN_H) ? h : FBWIN_MIN_H;
         X.XChangeProperty(X_dpy, X_win,
                           X.XInternAtom(X_dpy, "WM_NORMAL_HINTS", 0),
                           41u /* WM_SIZE_HINTS */, 32, 0,
@@ -1095,7 +1466,7 @@ static void x_set_wm_props(int w, int h) {
 
 int fbwin_open(int w, int h) {
     const char *want = getenv("FBWIN");
-    int full;
+    int full, full_native;
     if (want && want[0] == '0') return 0;   /* explicitly windowless */
     if (w <= 0) w = 320;
     if (h <= 0) h = 240;
@@ -1109,17 +1480,52 @@ int fbwin_open(int w, int h) {
     X_dpy = X.XOpenDisplay(0);
     if (!X_dpy) return 0;                  /* no DISPLAY, or refused */
     X_screen = X.XDefaultScreen(X_dpy, 0);
-    X_w = w;
-    X_h = h;
-    /* The window opens at the surface size, and nothing is pending: every
-     * resize this file announces from here on is a CHANGE from this one. */
+    /* WHAT THE COMPOSITOR WILL SCALE, AND THE AREA THE USER CAN SEE. The
+     * scale itself is not applied to the window (an X11 window's buffer is
+     * scale 1; see the note on X_scale), but X_logical_w/h is the visible
+     * client area and is the ceiling for a window that must stay on screen
+     * (x_fit_desktop). */
+    X_scale = x_detect_scale(&X_logical_w, &X_logical_h);
+    X_msg[0] = 0;
+    {
+        int cw = w, ch = h;
+        /* A ROOT-SIZED REQUEST IS THE FULLSCREEN CASE, not an oversized one:
+         * it is presented at the panel's device pixels (see x_screen_sized),
+         * so it must not be clamped to the logical desktop. Everything else
+         * is clamped so no window can hang off the visible area. */
+        if (!x_fullscreen_ok(w, h)) x_fit_desktop(&cw, &ch);
+        /* The size the window adopts is the size the caller must render.
+         * When the request had to be clamped, the caller does not know yet:
+         * the resize message below is the handshake that tells it, exactly
+         * as a dragged edge would. X_intent keeps the caller's number so a
+         * present before it has acted can still be shown (sampled down)
+         * instead of being dropped in silence. */
+        X_w = cw;
+        X_h = ch;
+        if (cw != w || ch != h) {
+            X_intent_w = w;
+            X_intent_h = h;
+            snprintf(X_msg, sizeof X_msg, "resize %dx%d", cw, ch);
+            if (getenv("FBWIN_TRACE"))
+                fprintf(stderr, "fbwin: clamped %dx%d -> %dx%d (desktop %dx%d, scale %d)\n",
+                        w, h, cw, ch, X_logical_w, X_logical_h, X_scale);
+        } else {
+            X_intent_w = cw;
+            X_intent_h = ch;
+        }
+    }
+    w = X_w;
+    h = X_h;
+    /* The window opens at the adopted extent, and nothing is pending except
+     * the clamp announcement: every resize this file announces from here on
+     * is a CHANGE from this one. */
     X_geom_w = w; X_geom_h = h;
     X_pen_w = X_seen_w = X_ann_w = w;
     X_pen_h = X_seen_h = X_ann_h = h;
-    X_msg[0] = 0;
     X_quit = 0;
     X_err_count = 0;
-    full = x_screen_sized(w, h);
+    full_native = x_fullscreen_ok(w, h);
+    full = full_native || x_logical_screen_sized(w, h);
 
     /* OVERRIDE_REDIRECT: a game window is not a document.
      *
@@ -1222,7 +1628,11 @@ int fbwin_open(int w, int h) {
     X.XStoreName(X_dpy, X_win, "MIMEcroft (fb0)");
     /* WM_CLASS / WM_NORMAL_HINTS / WM_HINTS / _NET_WM_WINDOW_TYPE /
      * _NET_WM_PID, so the manager treats this as a normal application
-     * window and never resizes the picture (see x_set_wm_props). */
+     * window and never resizes the picture (see x_set_wm_props). The
+     * minimum-size hint is taken from the WINDOW's size, and clamped to it:
+     * a 64x48 floor on a 32x24 window is a window manager OBLIGED to make
+     * it larger (the surface extent then disagrees with the render size —
+     * the "swapchain extent 64x48 != runner 32x24" report). */
     x_set_wm_props(w, h);
 
     /* ASK to be told about a close, so the window manager's close
@@ -1235,18 +1645,6 @@ int fbwin_open(int w, int h) {
     /* KeyPressMask (1<<0) | ExposureMask (1<<15) |
      * StructureNotifyMask (1<<17) | FocusChangeMask (1<<21) */
     X.XSelectInput(X_dpy, X_win, 1L | (1L << 15) | (1L << 17) | (1L << 21));
-
-    /* the pixels: shared memory when this display supports it, a private
-     * buffer copied per frame otherwise. The pack and the blit are the
-     * same code either way — only where X_data lives and how it is sent
-     * differ — so a fallback changes the cost of a present, never the
-     * picture. */
-    if (!x_make_shm_image(w, h) && !x_make_image(w, h)) {
-        fbwin_close();
-        return 0;
-    }
-    X_gc = X.XCreateGC(X_dpy, X_win, 0, 0);
-    if (!X_gc) { fbwin_close(); return 0; }
 
     /* UNDECORATED ONLY AT FULL SCREEN (_MOTIF_WM_HINTS decorations=0). The
      * client must sit at absolute 0,0 with a 1920x1080 client area, and a
@@ -1312,7 +1710,7 @@ int fbwin_open(int w, int h) {
      * sits 28px higher. The window stays MANAGED, so a close still arrives
      * as Unmap/WM_DELETE and fb_window_closed() ends the run as before.
      * A WM without EWMH ignores the property and the move below applies. */
-    if (full) {
+    if (full_native) {
         unsigned long st = X.XInternAtom(X_dpy, "_NET_WM_STATE", 0);
         unsigned long fs = X.XInternAtom(X_dpy, "_NET_WM_STATE_FULLSCREEN", 0);
         if (st && fs)
@@ -1321,17 +1719,32 @@ int fbwin_open(int w, int h) {
                               (const unsigned char *)&fs, 1);
     }
     X.XFlush(X_dpy);
+    /* the pixels: shared memory when this display supports it, a private
+     * buffer copied per frame otherwise. The pack and the blit are the
+     * same code either way — only where X_data lives and how it is sent
+     * differ — so a fallback changes the cost of a present, never the
+     * picture. */
+    if (!x_make_shm_image(w, h) && !x_make_image(w, h)) {
+        fbwin_close();
+        return 0;
+    }
+    X_gc = X.XCreateGC(X_dpy, X_win, 0, 0);
+    if (!X_gc) { fbwin_close(); return 0; }
+
     X_open = 1;
     X_dirty = 1;
     if (getenv("FBWIN_TRACE"))
-        fprintf(stderr, "fbwin: stride=%d bpp=%d msb=%d shifts r=%d g=%d b=%d\n",
-                X_stride, X_bpp, X_msb, X_rsh, X_gsh, X_bsh);
+        fprintf(stderr, "fbwin: stride=%d bpp=%d msb=%d shifts r=%d g=%d b=%d"
+                        " scale=%d logical=%dx%d\n",
+                X_stride, X_bpp, X_msb, X_rsh, X_gsh, X_bsh,
+                X_scale, X_logical_w, X_logical_h);
     /* One line, once per window: which of the two blits this run is using.
      * A "did the fast path actually engage" question that can only be
      * answered by reading the pixels is the kind of thing that gets
      * answered by assuming it did. */
-    fprintf(stderr, "fbwin: present %dx%d via %s\n", w, h,
-            X_shm_on ? "MIT-SHM" : "XPutImage");
+    if (getenv("FBWIN_TRACE"))
+        fprintf(stderr, "fbwin: present %dx%d via %s (compositor scale %d)\n",
+                X_w, X_h, X_shm_on ? "MIT-SHM" : "XPutImage", X_scale);
     return 1;
 }
 
@@ -1340,6 +1753,8 @@ int fbwin_open_p(void) { return X_open; }
 void fbwin_sync(void) { if (X_open) X.XSync(X_dpy, 0); }
 
 unsigned long fbwin_window_id(void) { return (unsigned long)X_win; }
+
+void *fbwin_display(void) { return (void *)X_dpy; }
 
 int fbwin_quit_p(void) { return X_quit; }
 
@@ -1352,8 +1767,7 @@ int fbwin_last_error(void) { return X_last_error; }
  * the window exists. fbdev aliases its surface onto it so a frame is drawn
  * once: the read-back and the HUD composite land in the very bytes the
  * server is about to read, instead of being copied there afterwards. */
-const uint32_t *fbwin_surface(int *w, int *h) {
-    if (!X_open || !X_data) return 0;
+const uint32_t *fbwin_surface(int *w, int *h) {    if (!X_open || !X_data) return 0;
     if (w) *w = X_w;
     if (h) *h = X_h;
     return (const uint32_t *)X_data;
@@ -1374,7 +1788,31 @@ const uint32_t *fbwin_surface(int *w, int *h) {
  * the caller (fbwin_present returns 0), never packed from stale pixels.
  */
 static int x_resize_surface(int w, int h) {
+    int adopt, clamped = 0;
     if (!X_open || w <= 0 || h <= 0) return 0;
+    /* ADOPTING A WINDOW-DRIVEN SIZE (a drag, a maximise, the clamp message
+     * this file sent) must not be clamped again or divided again: the
+     * window is already that size and that is the truth being adopted. A
+     * NEW request (the game's own DISPLAY row) is clamped to the visible
+     * desktop, and the caller is told the size it actually got. */
+    adopt = (w == X_geom_w && h == X_geom_h);
+    if (!adopt) {
+        int cw = w, ch = h;
+        if (!x_fullscreen_ok(w, h)) x_fit_desktop(&cw, &ch);
+        if (cw != w || ch != h) {
+            X_intent_w = w;
+            X_intent_h = h;
+            if (getenv("FBWIN_TRACE"))
+                fprintf(stderr, "fbwin: clamped %dx%d -> %dx%d (desktop %dx%d, scale %d)\n",
+                        w, h, cw, ch, X_logical_w, X_logical_h, X_scale);
+            w = cw;
+            h = ch;
+            clamped = 1;
+        } else {
+            X_intent_w = w;
+            X_intent_h = h;
+        }
+    }
     if (X_shm_on) {
         /* The server may still be reading the segment: wait for it to say
          * otherwise before detaching, exactly as a present does. */
@@ -1401,9 +1839,16 @@ static int x_resize_surface(int w, int h) {
         X.XFlush(X_dpy);
     }
     /* The requested size is the announced size: the game knows it, and a
-     * ConfigureNotify confirming it must not become a message back. */
+     * ConfigureNotify confirming it must not become a message back. When
+     * the request was CLAMPED the game does not know yet, so the clamped
+     * size is queued for it now — the same one-slot message a drag uses. */
     X_pen_w = X_seen_w = X_ann_w = w;
     X_pen_h = X_seen_h = X_ann_h = h;
+    if (clamped) {
+        snprintf(X_msg, sizeof X_msg, "resize %dx%d", w, h);
+        if (getenv("FBWIN_TRACE"))
+            fprintf(stderr, "fbwin: %s (clamped)\n", X_msg);
+    }
     if (!x_make_shm_image(w, h) && !x_make_image(w, h)) {
         X_open = 0;
         return 0;
@@ -1412,6 +1857,58 @@ static int x_resize_surface(int w, int h) {
     if (getenv("FBWIN_TRACE"))
         fprintf(stderr, "fbwin: window %dx%d (display resized)\n", w, h);
     return 1;
+}
+
+/* SAMPLE THE CALLER'S FRAME INTO THE IMAGE, for the clamp transient only.
+ *
+ * The window was clamped to the visible desktop while the caller is still
+ * rendering the larger size it asked for (it learns the new size from the
+ * queued "resize" message). Dropping those frames would leave the window
+ * black for a caller that does not read fbwin_msg, so the frame is sampled
+ * down instead. Nearest-neighbour on purpose: this runs for one or two
+ * frames, and a box filter would cost a full pass over the surface for a
+ * picture that is about to be redrawn at the right size. The layout branch
+ * is the same one the full pack uses, so 16-bit and byte-swapped visuals
+ * land correctly here too.
+ */
+static void x_pack_scaled(const uint32_t *argb, int w, int h) {
+    int dw = X_w, dh = X_h, bps = X_bpp / 8;
+    int x, y;
+    if (!X_data || dw <= 0 || dh <= 0 || w <= 0 || h <= 0) return;
+    for (y = 0; y < dh; y++) {
+        int sy = (int)((long)y * h / dh);
+        unsigned char *row = X_data + (size_t)y * (size_t)X_stride;
+        for (x = 0; x < dw; x++) {
+            int sx = (int)((long)x * w / dw);
+            uint32_t p = argb[(size_t)sy * (size_t)w + (size_t)sx];
+            uint32_t v = (((p >> 16) & 0xFFu) << X_rsh)
+                       | (((p >>  8) & 0xFFu) << X_gsh)
+                       | (( p        & 0xFFu) << X_bsh);
+            if (bps == 4) {
+                unsigned char *q = row + (size_t)x * 4;
+                if (X_msb) {
+                    q[0] = (unsigned char)((v >> 24) & 0xFF);
+                    q[1] = (unsigned char)((v >> 16) & 0xFF);
+                    q[2] = (unsigned char)((v >>  8) & 0xFF);
+                    q[3] = (unsigned char)(v        & 0xFF);
+                } else {
+                    q[0] = (unsigned char)(v        & 0xFF);
+                    q[1] = (unsigned char)((v >>  8) & 0xFF);
+                    q[2] = (unsigned char)((v >> 16) & 0xFF);
+                    q[3] = (unsigned char)((v >> 24) & 0xFF);
+                }
+            } else {
+                unsigned char *q = row + (size_t)x * 2;
+                if (X_msb) {
+                    q[0] = (unsigned char)((v >> 8) & 0xFF);
+                    q[1] = (unsigned char)(v & 0xFF);
+                } else {
+                    q[0] = (unsigned char)(v & 0xFF);
+                    q[1] = (unsigned char)((v >> 8) & 0xFF);
+                }
+            }
+        }
+    }
 }
 
 int fbwin_present(const uint32_t *argb, int w, int h) {
@@ -1435,7 +1932,8 @@ int fbwin_present(const uint32_t *argb, int w, int h) {
      * new buffer. Blitting the old one would pack from freed or unmapped
      * memory — the torn frame and the SIGSEGV this file already pays a settle
      * to avoid. */
-    if (w != X_w || h != X_h) {
+    if ((w != X_w || h != X_h) &&
+        !(w == X_intent_w && h == X_intent_h && w > X_w)) {
         (void)x_resize_surface(w, h);
         return 0;
     }
@@ -1465,6 +1963,18 @@ int fbwin_present(const uint32_t *argb, int w, int h) {
      * composite straight into it; copying it onto itself would be an
      * 8.3MB pass at 1920x1080 (measured ~1ms) that changes nothing. */
     if ((const void *)argb == (const void *)X_data) goto packed;
+    /* THE CLAMP TRANSIENT: the caller is still rendering the size it asked
+     * for while the window was clamped to the desktop. Show it sampled down
+     * rather than dropping it; the queued resize makes the next frame
+     * native. */
+    if (w != X_w || h != X_h) {
+        if (w == X_intent_w && h == X_intent_h && w > X_w) {
+            x_pack_scaled(argb, w, h);
+            goto packed;
+        }
+        (void)x_resize_surface(w, h);
+        return 0;
+    }
     /* THE DIRTY FLAG DOES NOT GATE THE BLIT, and this line is the second
      * of the three bugs that made this window not work. It used to read
      *
@@ -1575,14 +2085,24 @@ int fbwin_present(const uint32_t *argb, int w, int h) {
     }
 packed:
     if (X_shm_on) {
-        /* send_event = True: the completion event is what makes the NEXT
-         * frame's pack safe (see x_shm_settle). */
+        struct XImagePublic *im2 = (struct XImagePublic *)X_img;
+        if (im2) im2->data = (char *)X_data;
+        /* send_event = True: completion marks X_cur in flight. The NEXT
+         * frame draws into the other buffer, so no wait is needed. The
+         * extent is taken from the IMAGE rather than from the caller: the
+         * image is what the segment was sized and laid out for, so the
+         * server can never be told to read past its end. */
         S.XShmPutImage(X_dpy, X_win, X_gc, X_img, 0, 0, 0, 0,
-                       (unsigned int)w, (unsigned int)h, 1);
-        X_shm_inflight = 1;
+                       (unsigned int)X_w, (unsigned int)X_h, 1);
+        X_shm_inflight = X_cur;
+        /* switch to the other buffer for the next frame */
+        if (X_nbuf > 1) {
+            X_cur = (X_cur + 1) % X_nbuf;
+            X_data = X_data_buf[X_cur];
+        }
     } else {
         X.XPutImage(X_dpy, X_win, X_gc, X_img, 0, 0, 0, 0,
-                    (unsigned int)w, (unsigned int)h);
+                    (unsigned int)X_w, (unsigned int)X_h);
     }
     X.XFlush(X_dpy);
     return 1;
@@ -1638,12 +2158,21 @@ void fbwin_close(void) {
         /* The segment must be DETACHED, not just freed: it is shared with
          * the server, and an attached segment outlives this process. */
         if (X_shm_on) {
-            S.XShmDetach(X_dpy, &X_shm);
+            int b;
+            for (b = 0; b < X_nbuf; b++) {
+                if (X_shm[b].shmaddr) {
+                    S.XShmDetach(X_dpy, &X_shm[b]);
+                }
+            }
             X.XSync(X_dpy, 0);
-            if (X_shm.shmaddr) { shmdt(X_shm.shmaddr); X_shm.shmaddr = 0; }
+            for (b = 0; b < X_nbuf; b++) {
+                if (X_shm[b].shmaddr) { shmdt(X_shm[b].shmaddr); X_shm[b].shmaddr = 0; }
+                if (X_shm[b].shmid >= 0) { shmctl(X_shm[b].shmid, IPC_RMID, 0); X_shm[b].shmid = -1; }
+                X_data_buf[b] = 0;
+            }
             X_shm_on = 0;
         }
-        X_shm_inflight = 0;
+        X_shm_inflight = -1;
         if (X_img) { X.XFree(X_img); X_img = 0; }
         /* XFree only returns the STRUCTURE. The pixels are ours when we
          * allocated them (the normal case, see x_make_image), so the
@@ -1664,5 +2193,6 @@ void fbwin_close(void) {
     X_pen_w = X_pen_h = 0;
     X_seen_w = X_seen_h = 0;
     X_ann_w = X_ann_h = 0;
+    X_intent_w = X_intent_h = 0;
     X_msg[0] = 0;
 }

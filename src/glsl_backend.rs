@@ -1357,6 +1357,23 @@ impl Render {
     }
 
     fn render_fn(&mut self, name: &str, body: &[IrStmt]) {
+        // Shader-exactness pragmas (`#@shader exact|approx=…`): the driver
+        // installs the accepted region hints only under GPU lowering, so an
+        // unmarked program renders byte-identically.
+        if let Some((mode, verdict)) = crate::shir_passes::shader_exact::region_hint(name) {
+            use crate::shir_passes::shader_exact::{Mode, Verdict};
+            match (&mode, &verdict) {
+                (Mode::Exact, Verdict::Exact(sem)) => self.emit(&format!(
+                    "/* @shader exact: {} — bash integer semantics; the CPU fixed-point path is the exact reference */",
+                    sem.as_str()
+                )),
+                (Mode::Approx, Verdict::Approx { precision, .. }) => self.emit(&format!(
+                    "/* @shader approx={}: approximate shader math; not bit-exact to the CPU path */",
+                    precision.as_str()
+                )),
+                _ => {}
+            }
+        }
         self.emit(&format!("void {}() {{", self.ident(name)));
         self.depth += 1;
         let saved = self.in_fn;

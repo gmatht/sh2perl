@@ -268,6 +268,7 @@ pub mod escape_classes; // per-var STORE requirement census (feeds escape/hoist 
 pub mod for_recovery; // counter-while → native For recovery
 pub mod fuse_fill_consume; // fill+consume loop fusion with RHS forwarding
 pub mod function_purity; // function-level side-effect classes by call-graph fixpoint
+pub mod hud_threadable; // pure HUD producers (fb_rect/fb_overlay/… only, no shared state)
 pub mod i32_provable;
 pub mod f32_narrow; // binary32-exact float verdicts (cdef-float proofs)
 pub mod const_capture_fold;
@@ -443,6 +444,7 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         ("escape-classes", escape_classes::transform),
         ("for-recovery", for_recovery::transform),
         ("function-purity", function_purity::transform),
+        ("hud-threadable", hud_threadable::transform),
         ("i32-provable", i32_provable::transform),
         ("f32-narrow", f32_narrow::transform),
         ("text-ops", text_ops::transform),
@@ -599,11 +601,29 @@ pub fn apply(stmts: &mut Vec<IrStmt>) -> bool {
     crate::shir::clear_fn_end_live();
     let enabled = enabled_names();
     let mut changed = false;
+    // Per-transform timing (SH2_TIMING=1). Diagnostic only: it changes no
+    // output and never short-circuits a pass.
+    let timing = std::env::var_os("SH2_TIMING").is_some();
+    let mut timings: Vec<(&'static str, f64)> = Vec::new();
     for (name, tf) in all() {
         if enabled.as_ref().map_or(true, |e| e.iter().any(|n| n == name))
             && transform_applies(name)
         {
-            changed |= tf(stmts);
+            if timing {
+                let t = std::time::Instant::now();
+                changed |= tf(stmts);
+                timings.push((name, t.elapsed().as_secs_f64()));
+            } else {
+                changed |= tf(stmts);
+            }
+        }
+    }
+    if timing {
+        timings.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let total: f64 = timings.iter().map(|(_, s)| *s).sum();
+        eprintln!("sh2: timing: transforms total {total:.3}s over {} passes", timings.len());
+        for (name, s) in timings.iter().filter(|(_, s)| *s >= 0.002) {
+            eprintln!("sh2: timing:   transform {name} {s:.3}s");
         }
     }
     // A `/dev/fb0` write no transform lowered is REFUSED by the backend
@@ -655,6 +675,7 @@ pub fn reset_verdicts() {
     i32_provable::clear_verdicts();
     sync_ok_loops::clear_verdicts();
     function_purity::clear_verdicts();
+    hud_threadable::clear_verdicts();
     escape_classes::clear_verdicts();
     background_decide::clear_verdicts();
     string_accumulator::clear_verdicts();

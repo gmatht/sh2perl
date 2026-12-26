@@ -39,6 +39,7 @@
 #define FB_GPU_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 /* Probe/init the GPU path for an offscreen surface of w*h. Returns 1 when the
  * host is open and its offscreen render is ready, 0 on refusal/unavailable
@@ -50,11 +51,27 @@ int fb_gpu_try_init(int w, int h);
 /* 1 once the host is open and drawing offscreen frames for this process. */
 int fb_gpu_active(void);
 
+/* WSI wiring (opt-in, SH2_FB_WSI=1): hand the X11 display/window to the
+ * host so it can create a swapchain present surface. The host may not
+ * implement it (old libbash_o4.so) - returns 0 and _sh_gpu_wsi_active()
+ * stays 0, so the CPU present path is kept. */
+int _sh_gpu_wsi_set(void *h, void *disp, unsigned long win);
+/* 1 once the host has a WSI swapchain present surface active. */
+int _sh_gpu_wsi_active(void);
+/* Present via WSI swapchain when active. Returns 1 on success. */
+int _sh_gpu_wsi_present(void);
+/* Upload CPU-composited BGRX and present via WSI. Returns 1 on success. */
+int _sh_gpu_wsi_present_bgrx(const unsigned char *src, unsigned long len);
+
 /* 1 once the host is open for a payload handed over through fb_blocks. This
  * is the runtime-side equivalent of the compiler's device-site split: a
  * program that renders its world as an `fb_blocks` payload reaches the GPU
  * without a transform. Initialises on first use; a refusal stays a refusal. */
 int fb_gpu_blocks_ready(int w, int h);
+
+/* Persistent host-visible staging surface (BGRX, final fb0 orientation) for a
+ * zero-copy landing, or NULL when the open host cannot provide one. */
+uint32_t *fb_gpu_direct_surface(int w, int h);
 
 /* 1 while fb_gpu is building its CPU reference frame by calling fb_blocks,
  * so fb_blocks' own GPU routing does not recurse. */
@@ -100,6 +117,13 @@ int _sh_gpu_tris(const char *payload);
  * the stage then drew its 4x4 grey default and the gate refused the frame).
  * Staging keeps the copy; the first submit after host_open uploads it. */
 void fb_gpu_stage_atlas(const void *rgba, int nlayers, int size);
+/* The same, plus WHICH SLOTS ARE TEXTURED (one byte per game slot,
+ * FB_TEX_MAX long; 1 = textured, 0 = flat). The CPU draws an untextured
+ * slot flat (tint*shade, 0..255 scale); the GPU stage needs tx=-1 for
+ * those records to take the same branch. NULL mask = "all textured"
+ * (the pre-mask behaviour, kept for callers that stage without a table). */
+void fb_gpu_stage_atlas_ex(const void *rgba, int nlayers, int size,
+                           const unsigned char *used_mask, int mask_len);
 int fb_gpu_set_uniforms(int crt_on, int corrupt_on, int view_w, int view_h);
 
 /* Log readback/fallback counters to SH2_FB_GPU_LOG (file). */
@@ -163,19 +187,50 @@ int _sh_gpu_flush(void);
 int _sh_gpu_flush_submit(void);
 int _sh_gpu_flush_collect(void);
 int fb_gpu_frame_pending(void);
+/* 1 when a pending frame was submitted to the device and its colour image
+ * can be presented directly by the WSI swapchain (no CPU read-back). */
+int fb_gpu_frame_direct_ready(void);
+/* Retire a pending frame the WSI swapchain has already presented. */
+void _sh_gpu_discard_pending(void);
+int fb_gpu_async_tris_pending(void);
 /* The CPU firewall for the HUD overlay primitives. The emitter renders
  *   ((_sh_gpu_overlay(payload)) ? (void)0 : (void)(fb_overlay(payload)))
  *   ((_sh_gpu_overlay_flash(payload)) ? (void)0 : (void)(fb_overlay_flash(payload)))
  * so the CPU overlay ALWAYS runs exactly when the GPU path declines the
- * site. The overlay mini-language (R/E/I/T records) is owned by fbdev.c's
- * ov_apply and composites at fb_present; there is no GPU overlay draw path
- * in this runtime, so these always decline and the CPU layer wins — the
- * HUD is byte-identical to a CPU-only run, and the frame still exists.
- * Stays on the blocking-CPU path on purpose: a GPU overlay would require
- * a new dispatch the device does not have, and the HUD is small relative
- * to the world draw, so the correct move is to keep it on the CPU layer. */
+ * site. With SH2_FB_GPU_HUD the payload is parsed into the frame's GPU HUD
+ * record set (one host overlay pass at close); otherwise it declines and the
+ * CPU layer wins.
+ *
+ * _sh_gpu_overlay_flash differs in ONE way, because the transient flash has
+ * no second chance: it normalizes the game's leading field-count token
+ * (`8 cx cy w h deg r g b a` -> `R …`, which fbdev.c's parser cannot read;
+ * see fb_gpu.c) and, when the GPU record path is not live, draws the flash
+ * on the CPU layer ITSELF and returns 1. The emitted split therefore never
+ * replays the raw text, and the flash is either a GPU transient (submitted
+ * last, on top, cleared once per frame) or the CPU flash layer — never
+ * missing. */
 int _sh_gpu_overlay(const char *payload);
 int _sh_gpu_overlay_flash(const char *payload);
+
+/* Immediate HUD primitives as GPU records (SH2_FB_GPU_HUD + an open GPU
+ * frame). fbdev.c routes fb_rect / fb_cell_fill / fb_span / fb_blend_px /
+ * fb_quad_fill / fb_rot_quad_fill / fb_hud_erase here instead of writing the
+ * CPU overlay layer, so fb_present sees no CPU overlay and can present the
+ * GPU colour image directly. All are no-ops returning 0 when the record path
+ * is not live. */
+int  _sh_gpu_hud_live(void);
+/* 1 when this frame's HUD was submitted as GPU records (so the colour image
+ * already carries the composited HUD and fb_present may present it directly). */
+int  _sh_gpu_hud_owned(void);
+void _sh_gpu_hud_rect(double cx, double cy, double w, double h,
+                      double r, double g, double b, double a);
+void _sh_gpu_hud_rot_rect(double cx, double cy, double w, double h, double deg,
+                          double r, double g, double b, double a);
+int  _sh_gpu_hud_erase(double cx, double cy, double w, double h);
+int  _sh_gpu_hud_overlay(const char *payload, int flash);
+void _sh_gpu_hud_static_begin(void);
+void _sh_gpu_hud_static_end(void);
+void _sh_gpu_hud_invalidate(void);
 /* Frames the device has LANDED (read-back pixels presented), cumulative.
  * One more after a collect means the GPU really resolved that frame; an
  * unchanged count means the CPU frame was kept (refusal or parity

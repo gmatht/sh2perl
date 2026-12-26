@@ -47,9 +47,11 @@
 #ifndef FBSOUND_H
 #define FBSOUND_H
 
-/* How long fb_note's oscillators live, in seconds. A game blip is tens
- * of milliseconds; the tail exists so a decaying note is not cut off
- * mid-envelope, and the mixer reaps finished voices on its own. */
+/* The sound device's queue depth and its oscillator voice cap. Sounds
+ * are mixed one at a time by a playback thread; at most this many can
+ * be queued, and a burst beyond the one-second backlog also drops the
+ * OLDEST voice so a sound triggered now is not heard seconds late.
+ * The name is kept for callers of the old synchronous device. */
 #define FB_SOUND_VOICES 16
 
 /* One oscillator blip: `note` is a name like "C3" or "F#4" and `secs`
@@ -73,9 +75,11 @@ int fb_sound_ready(void);
  * first used. Diagnostics only; a game must not branch on it. */
 int fb_sound_count(void);
 
-/* How many voices are currently sounding. A game that wants a
- * concurrency cap (or a test that wants to wait for silence) asks
- * here. */
+/* How many voices are queued or currently sounding. A game that wants
+ * a concurrency cap (or a test that wants to wait for silence) asks
+ * here. Playback is asynchronous, so this is non-zero from the moment
+ * a sound is QUEUED until the device has finished it, not only while
+ * the write is in progress. */
 int fb_sound_active(void);
 
 /* A NOTE NAME'S FREQUENCY, in Hz, with `*ok` set non-zero when the

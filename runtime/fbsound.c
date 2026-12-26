@@ -28,6 +28,12 @@
  * a sound card would be a device whose failure mode is "nothing
  * happens", which is the worst one to debug.
  *
+ * PLAYBACK IS ASYNCHRONOUS. Both primitives queue the buffer and return;
+ * a playback thread does the blocking snd_pcm_writei and a bounded
+ * backlog (one second, oldest dropped) absorbs bursts. The reason is
+ * measured rather than stylistic: the blocking write on the game thread
+ * cost a whole frame per sound (see the queue note below).
+ *
  * No VLAs, no nested functions, no C99-in-preprocessor tricks: this
  * compiles clean under both cc -Wall -Wextra and tcc, like the rest of
  * the fb runtime.
@@ -41,6 +47,9 @@
 #include <math.h>
 #include <dlfcn.h>
 #include <ctype.h>
+#include <errno.h>
+#include <time.h>
+#include <pthread.h>
 
 /* ── the lazily-loaded ALSA ────────────────────────────────────────
  * Only the handful of entry points this device uses. Declaring them
@@ -53,6 +62,7 @@ typedef struct {
     int  (*snd_pcm_prepare)(void *);
     int  (*snd_pcm_writei)(void *, const void *, unsigned long);
     int  (*snd_pcm_drain)(void *);
+    int  (*snd_pcm_set_params)(void *, int, int, unsigned, unsigned, int, unsigned);
 } alsa_t;
 
 #define SND_PCM_STREAM_PLAYBACK 0
@@ -63,8 +73,51 @@ static alsa_t      S_a;
 static void       *S_pcm = 0;
 static int         S_tried = 0;
 static int         S_ready = 0;
-static int         S_count = 0;
-static int         S_active = 0;
+
+/* ── the play queue ───────────────────────────────────────────────
+ * THE GAME MUST NOT WAIT FOR THE SOUND. snd_pcm_writei on a real card
+ * blocks until the device has room for the buffer; with the small
+ * period sizes a game device uses, a 150 ms blip blocks the calling
+ * thread for most of 150 ms. That thread is the one drawing the frame,
+ * so a sound cost the game its whole frame period — the bug this
+ * queue exists to remove.
+ *
+ * A dedicated playback thread does the blocking work. fb_note and
+ * fb_samples only hand over an owned PCM buffer: a malloc, a few queue
+ * indices and a condvar signal. The API, the waveform, the rate and the
+ * sequential (one sound at a time) ordering are unchanged; only WHICH
+ * thread waits is different.
+ *
+ * THE BACKLOG IS CAPPED AND THE OLDEST VOICE IS DROPPED. A game that
+ * asks for sounds faster than the card plays them would otherwise
+ * accumulate seconds of stale blips, every one of them heard long
+ * after the event that caused it. Dropping the oldest keeps the queue
+ * in the present: a sound triggered now is heard now (after at most
+ * the cap), and a sound too old to matter is the one lost. The cap is
+ * one second of audio — enough for the game's multi-note licks, far
+ * below the several seconds a backlog could otherwise reach.
+ *
+ * Everything below is guarded by Q_lock. The playback thread NEVER
+ * holds it across a blocking ALSA call, so a fork's prepare handler
+ * (see s_fork_prepare) cannot wait on the audio device. */
+#define FB_Q_VOICES   FB_SOUND_VOICES  /* header: 16 */
+#define FB_Q_SECONDS  1.0
+
+typedef struct {
+    int16_t *pcm;   /* owned by the queue, freed after playback or drop */
+    int      n;     /* frames */
+    int      rate;  /* Hz, for the backlog's duration accounting */
+} fb_voice;
+
+static pthread_mutex_t Q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  Q_wake = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  Q_idle = PTHREAD_COND_INITIALIZER;
+static fb_voice Q[FB_Q_VOICES];
+static int      Q_head = 0, Q_tail = 0, Q_len = 0;
+static double   Q_secs = 0.0;   /* queued audio, seconds */
+static int      S_started = 0;  /* the playback thread exists */
+static int      S_count = 0;    /* attempts on an open device */
+static int      S_active = 0;   /* queued or sounding voices */
 
 /* The open flags, spelled out rather than included, so a box with no
  * ALSA headers still compiles. ALSA_OPEN_PCM = 0x100000 | 0x1 = 1048577;
@@ -88,9 +141,22 @@ static int s_open(void) {
     S_a.snd_pcm_prepare  = (int (*)(void *))dlsym(S_lib, "snd_pcm_prepare");
     S_a.snd_pcm_writei   = (int (*)(void *, const void *, unsigned long))dlsym(S_lib, "snd_pcm_writei");
     S_a.snd_pcm_drain    = (int (*)(void *))dlsym(S_lib, "snd_pcm_drain");
+    S_a.snd_pcm_set_params = (int (*)(void *, int, int, unsigned, unsigned, int, unsigned))dlsym(S_lib, "snd_pcm_set_params");
     if (!S_a.snd_pcm_open || !S_a.snd_pcm_close || !S_a.snd_pcm_writei)
         return 0;
     if (S_a.snd_pcm_open(&S_pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) {
+        S_pcm = 0;
+        return 0;
+    }
+    /* A PCM must be configured before writei: with no hw_params the write
+     * fails with -EINVAL, the queue still counts the attempt, and the game
+     * believes it played a sound that never reached the device. set_params
+     * picks S16_LE, interleaved, mono, 22050 Hz with soft resampling, so
+     * the device (or its plug layer) accepts every voice uniformly. */
+    if (S_a.snd_pcm_set_params &&
+        S_a.snd_pcm_set_params(S_pcm, 2 /* S16_LE */, 3 /* RW_INTERLEAVED */,
+                               1, 22050, 1, 100000) < 0) {
+        S_a.snd_pcm_close(S_pcm);
         S_pcm = 0;
         return 0;
     }
@@ -100,26 +166,190 @@ static int s_open(void) {
 
 int fb_sound_ready(void) { return s_open(); }
 
-/* An attempt is counted only when there IS a device to attempt on, and
- * whether or not the write landed.
- *
- * The "only when" is the half that matters and it was the half I got
- * wrong first. Counting unconditionally made a machine with no sound
- * card report every blip the game asked for, which is a count of
- * nothing: the counter then cannot distinguish "the game is silent"
- * from "this box cannot make a noise", and those are exactly the two
- * things a person debugging a silent game needs told apart.
- *
- * The "whether or not the write landed" is the other half. A card that
- * is present but whose PCM rejects every write is a real state, and a
- * counter that only moved on success made it indistinguishable from a
- * game that asked for no sounds at all. */
-static int s_attempted(int played) {
-    if (S_ready) S_count++;
-    return played;
+/* ── the playback thread ──────────────────────────────────────────
+ * It waits for a voice, takes it off the queue, releases the lock and
+ * does the blocking ALSA work with no lock held. The lock is held only
+ * for queue bookkeeping and the counter, so fb_note/fb_samples never
+ * wait on the device. */
+static int s_pcm_play(const int16_t *pcm, int n, int rate) {
+    int frames;
+    (void)rate;   /* the device resamples on write; the rate is its business */
+    if (!S_pcm) return 0;
+    if (S_a.snd_pcm_prepare) (void)S_a.snd_pcm_prepare(S_pcm);
+    frames = S_a.snd_pcm_writei(S_pcm, pcm, (unsigned long)n);
+    if (frames < 0 && S_a.snd_pcm_prepare) {
+        /* One prepare-and-retry, exactly as before: a PCM left
+         * prepared-but-drained (a game plays sounds minutes apart) or
+         * woken from suspend rejects the write with -EPIPE. A retry
+         * LOOP here would be a hang, and this thread stalling is still
+         * better than the game stalling — but a stuck worker must not
+         * wedge the queue, so the drop is deliberate. */
+        (void)S_a.snd_pcm_prepare(S_pcm);
+        frames = S_a.snd_pcm_writei(S_pcm, pcm, (unsigned long)n);
+    }
+    if (getenv("SH2_SOUND_DEBUG"))
+        fprintf(stderr, "fbsound: writei rc=%d (n=%d)\n", frames, n);
+    if (frames > 0) {
+        /* DRAIN BEFORE THE NEXT PREPARE. prepare() resets the stream
+         * and discards whatever the hardware has not consumed, so a
+         * queue of back-to-back voices would clip each one's tail at
+         * the next voice's start. drain() is what turns the write into
+         * "this voice has been heard", and it is safe here precisely
+         * because it is not the game thread that waits. */
+        if (S_a.snd_pcm_drain) (void)S_a.snd_pcm_drain(S_pcm);
+        return 1;
+    }
+    return 0;
 }
-int fb_sound_count(void) { return S_count; }
-int fb_sound_active(void) { return S_active; }
+
+/* Wait for silence, at most `secs`. Used at exit: a blip triggered on
+ * the last frame should still be heard, but a wedged card must not hold
+ * the process open. */
+static void s_wait_idle(double secs) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)secs;
+    ts.tv_nsec += (long)((secs - (double)(time_t)secs) * 1e9);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&Q_lock);
+    while (S_active > 0) {
+        if (pthread_cond_timedwait(&Q_idle, &Q_lock, &ts) == ETIMEDOUT) break;
+    }
+    pthread_mutex_unlock(&Q_lock);
+}
+
+static void s_flush_at_exit(void) {
+    s_wait_idle(2.0);
+}
+
+static void *s_player(void *arg) {
+    (void)arg;
+    for (;;) {
+        fb_voice v;
+        pthread_mutex_lock(&Q_lock);
+        while (Q_len == 0)
+            pthread_cond_wait(&Q_wake, &Q_lock);
+        v = Q[Q_head];
+        Q_head = (Q_head + 1) % FB_Q_VOICES;
+        Q_len--;
+        Q_secs -= (double)v.n / (double)v.rate;
+        if (Q_secs < 0.0) Q_secs = 0.0;
+        pthread_mutex_unlock(&Q_lock);
+
+        (void)s_pcm_play(v.pcm, v.n, v.rate);
+        free(v.pcm);
+
+        pthread_mutex_lock(&Q_lock);
+        S_active--;
+        if (S_active <= 0) { S_active = 0; pthread_cond_broadcast(&Q_idle); }
+        pthread_mutex_unlock(&Q_lock);
+    }
+    return 0;
+}
+
+/* A fork must not inherit a locked queue. The transpiled background-job
+ * form forks a COPY of the program (not an exec), so a child that later
+ * calls the sound device would otherwise block forever on a mutex whose
+ * owner does not exist in the child. The child also inherits no playback
+ * thread, so it starts its own on the first sound. */
+static void s_fork_prepare(void) { pthread_mutex_lock(&Q_lock); }
+static void s_fork_parent(void)  { pthread_mutex_unlock(&Q_lock); }
+static void s_fork_child(void) {
+    int i;
+    for (i = 0; i < Q_len; i++)
+        free(Q[(Q_head + i) % FB_Q_VOICES].pcm);
+    Q_head = Q_tail = Q_len = 0;
+    Q_secs = 0.0;
+    S_active = 0;
+    S_started = 0;
+    /* The child has one thread and it is this one; reinitialise rather
+     * than unlock a mutex the child cannot own. */
+    pthread_mutex_init(&Q_lock, 0);
+    pthread_cond_init(&Q_wake, 0);
+    pthread_cond_init(&Q_idle, 0);
+}
+
+/* Queue an owned PCM buffer. On success (1) the queue owns the buffer;
+ * on 0 the buffer is still the caller's. Returns 0 when there is no
+ * device, or when the playback thread could not be started (in which
+ * case there is nothing that could ever play it).
+ *
+ * THE ATTEMPT IS COUNTED HERE, on an open device, whether or not the
+ * playback thread's write eventually lands. That preserves the old
+ * counter's contract: it answers "did the game ask for a sound on a
+ * machine that can make one", not "did the hardware succeed". */
+static int s_enqueue(int16_t *pcm, int n, int rate) {
+    double dur;
+    int i, started = 0, rc = 1;
+    if (!s_open()) return 0;
+    dur = (double)n / (double)rate;
+
+    pthread_mutex_lock(&Q_lock);
+    S_count++;   /* an attempt on an open device */
+
+    /* Bound the backlog. Drop OLDEST first: the newest sound is the one
+     * the player is reacting to. */
+    while (Q_len > 0 &&
+           (Q_len >= FB_Q_VOICES || Q_secs + dur > FB_Q_SECONDS)) {
+        fb_voice old = Q[Q_head];
+        Q_head = (Q_head + 1) % FB_Q_VOICES;
+        Q_len--;
+        Q_secs -= (double)old.n / (double)old.rate;
+        S_active--;
+        free(old.pcm);
+    }
+    if (Q_secs < 0.0) Q_secs = 0.0;
+
+    i = Q_tail;
+    Q[i].pcm = pcm;
+    Q[i].n = n;
+    Q[i].rate = rate;
+    Q_tail = (Q_tail + 1) % FB_Q_VOICES;
+    Q_len++;
+    Q_secs += dur;
+    S_active++;
+
+    if (!S_started) {
+        pthread_t th;
+        if (pthread_create(&th, 0, s_player, 0) == 0) {
+            pthread_detach(th);
+            S_started = 1;
+            started = 1;
+        } else {
+            /* No thread means no asynchronous playback; do not leave a
+             * voice in a queue nobody drains. The buffer is NOT freed
+             * here: the caller still owns it on a 0 return. */
+            Q_len--;
+            Q_tail = (Q_tail + FB_Q_VOICES - 1) % FB_Q_VOICES;
+            Q_secs -= dur;
+            if (Q_secs < 0.0) Q_secs = 0.0;
+            S_active--;
+            rc = 0;
+        }
+    }
+    if (started) {
+        pthread_atfork(s_fork_prepare, s_fork_parent, s_fork_child);
+        atexit(s_flush_at_exit);
+    }
+    if (rc) pthread_cond_signal(&Q_wake);
+    pthread_mutex_unlock(&Q_lock);
+    return rc;
+}
+
+int fb_sound_count(void) {
+    int n;
+    pthread_mutex_lock(&Q_lock);
+    n = S_count;
+    pthread_mutex_unlock(&Q_lock);
+    return n;
+}
+int fb_sound_active(void) {
+    int n;
+    pthread_mutex_lock(&Q_lock);
+    n = S_active;
+    pthread_mutex_unlock(&Q_lock);
+    return n;
+}
 
 /* ── note name → frequency ────────────────────────────────────────
  * The game's own table (src/fs/audiodev.js noteToFreq), transcribed:
@@ -166,53 +396,17 @@ double fb_note_freq(const char *name, int *ok) {
     }
 }
 
-/* Play a mono int16 buffer at `rate` Hz.
- *
- * THE WRITE IS THE PACING, so it is a BLOCKING write of the whole
- * buffer: a 50 ms blip is one 50 ms write, and the game's frame budget
- * absorbs it the way it absorbs any other small cost. A non-blocking
- * write followed by a poll would either drop the tail or need a thread
- * to exist at all.
- *
- * PREPARE IS CALLED BEFORE EACH WRITE, which is the recovery for a PCM
- * that has gone to EPIPE — an underrun, or a device that was suspended
- * between two frames. A game is the worst case for this: it plays
- * sounds minutes apart, and a PCM left in a prepared-but-drained state
- * (or woken from suspend between two blips) rejects the write with
- * -EPIPE forever if nothing prepares it. One prepare-and-retry, and
- * then the sound is DROPPED: a retry loop here is a hang, and a silent
- * frame is a better outcome than a frozen game.
- *
- * ── WHAT IS AND IS NOT VERIFIED HERE ──────────────────────────────
- * This host has /dev/snd/timer and no card, so everything above the
- * snd_pcm_writei call is exercised and everything below it is not. A
- * null ALSA device (type null) opens, and then every write and every
- * prepare returns -5/EPIPE, so even that cannot stand in for a card.
- * What IS measured: the note table, the payload parse, the refusals,
- * the counter, and that a missing card costs one dlopen and one failed
- * open rather than a crash.
- *
- * What is NOT measured: that a real card produces audible sound. The
- * alternative was to claim it works, and a claim like that is worth
- * nothing. The write path is the standard ALSA sequence — open the
- * playback stream, prepare, write — and if it is wrong on real hardware
- * the failure is loud (no sound), immediate, and in one function. */
-static int s_play_i16(const int16_t *pcm, int n, int rate) {
-    (void)rate;   /* the device resamples on write; the rate is its business */
-    int frames;
-    if (!s_open()) return 0;
-    if (S_a.snd_pcm_prepare) (void)S_a.snd_pcm_prepare(S_pcm);
-    frames = S_a.snd_pcm_writei(S_pcm, pcm, (unsigned long)n);
-    if (frames < 0 && S_a.snd_pcm_prepare) {
-        (void)S_a.snd_pcm_prepare(S_pcm);
-        frames = S_a.snd_pcm_writei(S_pcm, pcm, (unsigned long)n);
-    }
-    if (frames > 0) {
-        S_active++;
-        return 1;
-    }
-    return 0;
-}
+/* ── where the old synchronous write went ─────────────────────────
+ * s_play_i16 used to live here and did the blocking snd_pcm_writei on
+ * the GAME thread. That is exactly the stall this file now removes:
+ * measured on a device model with hardware pacing, one 150 ms blip
+ * cost the caller 150 ms, i.e. the whole frame budget and then some.
+ * The same ALSA sequence (prepare, write, one prepare-and-retry on
+ * -EPIPE) now runs on the playback thread in s_pcm_play above, with a
+ * drain so back-to-back voices are not clipped when the next prepare
+ * resets the stream. The synthesis, the parse and the public API are
+ * untouched; fb_note/fb_samples only queue.
+ */
 
 int fb_note(const char *note, double secs) {
     double freq;
@@ -244,8 +438,8 @@ int fb_note(const char *note, double secs) {
         if (s < -32768) s = -32768;
         pcm[i] = (int16_t)s;
     }
-    i = s_attempted(s_play_i16(pcm, n, rate));
-    free(pcm);
+    i = s_enqueue(pcm, n, rate);
+    if (!i) free(pcm);   /* enqueue owns the buffer on success */
     return i;
 }
 
@@ -367,7 +561,7 @@ int fb_samples(const char *payload) {
         p = end;
         pcm[i] = (int16_t)fb_sample_clamp(v);
     }
-    i = s_attempted(s_play_i16(pcm, n, rate));
-    free(pcm);
+    i = s_enqueue(pcm, n, rate);
+    if (!i) free(pcm);   /* enqueue owns the buffer on success */
     return i;
 }

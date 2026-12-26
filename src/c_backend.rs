@@ -216,6 +216,10 @@ pub struct Render {
     /// shell function names defined in the program (Function stmts) —
     /// calls to these render as `name();` instead of a sh2.* stub.
     functions: BTreeSet<String>,
+    /// Pure HUD producers (`hud-threadable`). Empty unless
+    /// `SH2_HUD_THREAD=1` at render time, so with the flag unset the
+    /// emitted C is byte-identical to the pre-analysis output.
+    hud_only: BTreeSet<String>,
     /// take-field fusion sites (reader fn name → shape): a call to a
     /// function whose body is exactly `x=${s%%D*}; strip_fn()` — where
     /// the stripper consumes `s` one char at a time until the same
@@ -10984,12 +10988,50 @@ fn expand_static_evals(stmts: &mut Vec<IrStmt>, depth: usize) {
 
 pub fn shir_to_c(prog: &IrProgram) -> String { shir_to_c_named(prog, None) }
 
+/// Env-gated phase timing for the C renderer (`SH2_TIMING=1`). Diagnostic
+/// only: it changes no output and is not part of any cache key.
+pub(crate) struct BackendTimers {
+    on: bool,
+    last: std::time::Instant,
+    start: std::time::Instant,
+}
+
+impl BackendTimers {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        BackendTimers {
+            on: std::env::var_os("SH2_TIMING").is_some(),
+            last: now,
+            start: now,
+        }
+    }
+    fn mark(&mut self, name: &str) {
+        if self.on {
+            let now = std::time::Instant::now();
+            let d = now.duration_since(self.last).as_secs_f64();
+            if d >= 0.005 {
+                eprintln!("sh2: timing:   cbackend/{name} {d:.3}s");
+            }
+            self.last = now;
+        }
+    }
+    fn total(&self, name: &str) {
+        if self.on {
+            eprintln!(
+                "sh2: timing:   cbackend total ({name}) {:.3}s",
+                self.start.elapsed().as_secs_f64()
+            );
+        }
+    }
+}
+
 /// [`shir_to_c`] with the SOURCE FILE attached to an fbdev-frame refusal, so
 /// the emitted `#error` names `file:line` and not just the line the write is
 /// on. Callers that only hold the IR (tests, the A1 round-trip) use
 /// `shir_to_c` and get the line-only spelling.
 pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     let mut prog = prog.clone();
+    let mut __bt = BackendTimers::new();
     // STATIC `eval` INLINING, HERE and not at render time. A literal
     // `eval '<text>'` denotes the statements of `<text>` and nothing else,
     // so expanding it up front is a no-op for the program's meaning — but
@@ -11005,6 +11047,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // makes the eval'd assignments ordinary statements, so one census (and
     // one read-routing rule) serves both.
     expand_static_evals(&mut prog.stmts, 0);
+    __bt.mark("static-eval");
     if std::env::var("SH2_DBG_VARS").is_ok() {
         pdebug!("DBG shir_to_c entry stmts={} t0={}", prog.stmts.len(),
             match prog.stmts.first() { Some(IrStmt::Assign{..}) => "Assign", Some(IrStmt::Expr(_)) => "Expr", _ => "?" });
@@ -11112,6 +11155,15 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // modify the map, and they deliberately run after this point, so a
     // consumer that must see the UNSEEDED map takes the clone taken here.
     let mut ranges = crate::shir::analyze_var_ranges(&prog);
+    // The UNSEEDED map, kept for the three analyses below that used to
+    // re-derive it (`analyze_string_lengths`, `compute_nonzero_vars`, the
+    // list-profile census). Each of those is a full-program fixpoint over
+    // the same program state, so sharing the map here removes three
+    // redundant walks with byte-identical results (the consumers read
+    // exactly this map — see each `*_with_ranges` doc). The seeding passes
+    // mutate `ranges` AFTER this point, so the snapshot must be taken here.
+    let ranges_for_reuse = ranges.clone();
+    __bt.mark("var_ranges");
     // NOTE: `analyze_string_lengths` deliberately SELF-DERIVES its ranges
     // rather than taking the map below. Passing it the shared map was tried
     // and is WRONG: the length analysis feeds `var_lengths`, which the
@@ -11120,7 +11172,14 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // arguments from `snprintf("%s %s %s %s %s", …)` (a real miscompile, not
     // a formatting shift). Do not "optimise" this back to the with-ranges
     // variant. The redundant fixpoint is the price of that ordering.
-    prog.var_lengths = crate::shir::analyze_string_lengths(&prog);
+    //
+    // The map handed over here is the UNSEEDED one taken a few lines above
+    // (`ranges_for_reuse`), i.e. exactly what `analyze_string_lengths` would
+    // derive for itself; the failed experiment passed the SEEDED map, so its
+    // trip bounds differed. Sharing the unseeded snapshot removes the second
+    // full-program fixpoint with byte-identical results.
+    prog.var_lengths = crate::shir::analyze_string_lengths_with_ranges(&prog, &ranges_for_reuse);
+    __bt.mark("string_lengths");
     // Bounds supplement: the core walk misses Declare-inits (`local
     // x=1`) and every `${NAME=word}` write (an expression-side
     // side-effect) — without them `char x[1]` + the write arm's
@@ -11146,6 +11205,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
         }
     }
     prog.var_lifetimes = crate::shir_passes::lifetime::analyze_var_lifetimes(&prog);
+    __bt.mark("lifetimes+storage+const");
     prog.var_storage = crate::shir::select_storage_classes(&prog);
     prog.var_const = crate::shir::analyze_var_const(&prog);
     // `printf -v NAME fmt …` is a WRITE of formatted text, and
@@ -11162,11 +11222,11 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // NONZERO-DIVISOR proof (shared shIR analysis): a var whose proven
     // range excludes 0 in every scope that mentions it — the mpz div/mod
     // emit drops the `mpz_sgn==0` guard for such divisors.
-    // NOTE: `compute_nonzero_vars` re-derives the range map internally
-    // (a redundant full-program fixpoint). The with-ranges variant that
-    // reuses the map computed just above lives in uncommitted churn;
-    // restore the reuse (and a `ranges_for_reuse` copy) once it lands.
-    crate::shir::set_nonzero_vars(crate::shir::compute_nonzero_vars(&prog));
+    // The unseeded range map computed above is passed in
+    // (`compute_nonzero_vars_with_ranges`), so the proof no longer re-derives
+    // a whole-program fixpoint — it is the same map it would have built.
+    crate::shir::set_nonzero_vars(crate::shir::compute_nonzero_vars_with_ranges(&prog, &ranges_for_reuse));
+    __bt.mark("nonzero");
     seed_loop_var_ranges(&prog.stmts, &mut ranges);
     // isqrt-idiom bound temps (`int(n**0.5)` hoists): the arith-text
     // Call has no range, so seed the `_sh_isqrt` result range ([0,
@@ -11232,7 +11292,22 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
         }
     }
     let widths = effective_widths(&prog, &ranges);
+    __bt.mark("widths");
     let mut r = Render::default();
+    // SH2_HUD_THREAD=1: classify the pure HUD producers and record their
+    // call sites on the runtime's double-buffered HUD record list (see
+    // `hud_record_wrap`). DEFAULTS OFF — with the flag unset no verdict is
+    // computed and the emitted C is unchanged.
+    if std::env::var_os("SH2_HUD_THREAD").is_some() {
+        r.hud_only = crate::transforms::hud_threadable::hud_only_names(&prog.stmts);
+        if std::env::var_os("SH2_DEBUG_HUD").is_some() {
+            eprintln!(
+                "HUD-THREAD: {} HUD-only function(s): {}",
+                r.hud_only.len(),
+                r.hud_only.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
     // SH2_PROFILE=1: probe emission (default OFF — the A/B firewall).
     // SH2_PROFILE_IN: advisory consumption, loaded independently so a
     // profile can be both taken and consumed in one build.
@@ -11301,11 +11376,12 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     r.array_return_arrays = analyze_array_return_fns(&prog);
     r.array_return_fns = r.array_return_arrays.keys().cloned().collect();
     // list-container profiles (advisory verdicts; vec selection below)
-    // NOTE: `verdicts` re-derives the range map internally (measured at
-    // **1.49 s** on MIMEcroft_fb.sh for a map already in hand). The
-    // with-ranges variant that takes the map computed above lives in
-    // uncommitted churn; restore it once it lands.
-    r.list_verdicts = crate::shir_passes::list_profile::verdicts(&prog);
+    // The census used to re-derive the whole-program range map internally
+    // (measured at **1.49 s** on MIMEcroft_fb.sh for a map already in hand);
+    // `verdicts_with_ranges` takes the UNSEEDED snapshot computed above.
+    r.list_verdicts =
+        crate::shir_passes::list_profile::verdicts_with_ranges(&prog, ranges_for_reuse.clone());
+    __bt.mark("render_setup(bigint/vec/caps)");
     if !r.lifted_fns.is_empty() {
         // the lifted fns' return values live in the _sh_* runtime
     }
@@ -11313,6 +11389,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // reads). Set before rendering: decls need it, and need_gmp must
     // be settled before emit_runtime runs.
     r.bigint_vars = crate::shir::analyze_bigint_vars(&prog);
+    __bt.mark("bigint_vars");
     // SH2_PROFILE_WIDE (instrumented-build only): home the detected
     // growers in GMP so the wide probe measures the true magnitude.
     // Without it the probe reads a wrapped `long long` and the bucket
@@ -11406,6 +11483,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
         let mut pos_defs = r.lifted_fns.clone();
         pos_defs.extend(r.void_fns.iter().map(|(k, v)| (k.clone(), *v)));
         r.pos_const = scan_pos_const(&prog.stmts, &pos_defs, shadowed);
+    __bt.mark("vec/caps/posconst");
     }
     // Range-loop re-fold: the frontend lowers `for i in range(...)` to
     // `i = lo; while (i < hi) { body; i++ }` (the While form keeps the
@@ -11415,6 +11493,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // hi; i++)`). Runs after the analyses (they see the While form) and
     // before program() (mark_cstyle_for_vars sees the cstyleFor Call).
     fold_range_for(&mut prog.stmts);
+    __bt.mark("caps/acc/small-int");
     for sub in &mut prog.subs {
         fold_range_for(&mut sub.body);
     }
@@ -11440,6 +11519,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // the final layout; the render arm consults the map. Runs on the
     // top-level statements (where shell Function nodes live).
     r.take_fields = collect_take_fields(&prog, &r.bigint_vars);
+    __bt.mark("take_fields/acc");
     // String-accumulator length mirror — the C hook for the shared
     // string-accumulator analysis. `acc_vars_tree` proves each loop's
     // write surface (direct names only: for-vars, split targets and
@@ -11476,14 +11556,43 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
         // literal (over-broad on purpose: `echo "eval"` refuses the
         // widening too — a refusal only loses tracking, never
         // soundness).
+        // STREAMING form of the same test: format ONE statement at a time
+        // into a reused buffer and stop at the first marker. The markers are
+        // all intra-statement (`Str("...")` / `func: "..."` of a single
+        // node), so a per-statement search is exactly the whole-program
+        // Debug blob's answer — but it does not format the entire 1 MB IR
+        // (measured ~7% of the whole transpile, every one of those
+        // instructions spent building text nobody looks at when the first
+        // `Str(".")` appears in the first few statements).
         let store_ok = {
-            let blob = format!("{:?} {:?}", prog.stmts, prog.subs);
-            !(blob.contains("Str(\"eval\"")
-                || blob.contains("Str(\"source\"")
-                || blob.contains("Str(\".\")")
-                || blob.contains("Str(\"!\"")
-                || blob.contains("func: \"eval\"")
-                || blob.contains("func: \"source\""))
+            const MARKS: [&str; 6] = [
+                "Str(\"eval\"",
+                "Str(\"source\"",
+                "Str(\".\")",
+                "Str(\"!\"",
+                "func: \"eval\"",
+                "func: \"source\"",
+            ];
+            let mut buf = String::new();
+            let mut found = false;
+            let mut scan = |st: &crate::ir::IrStmt| {
+                if found {
+                    return;
+                }
+                buf.clear();
+                use std::fmt::Write as _;
+                let _ = write!(buf, "{:?}", st);
+                found = MARKS.iter().any(|m| buf.contains(m));
+            };
+            for st in prog.stmts.iter() {
+                scan(st);
+            }
+            for sub in prog.subs.iter() {
+                for st in sub.body.iter() {
+                    scan(st);
+                }
+            }
+            !found
         };
         for v in cands {
             if std::env::var_os("SH2_DBG_ACC").is_some() {
@@ -11595,8 +11704,12 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // blanket-1024 the program) must see the originals. Renderers that
     // do not know the node never see it either (C-backend-local pass).
     fuse_inline_prog(&mut prog, &r.bigint_vars);
+    __bt.mark("prepasses(fold_range_for..fuse_inline)");
+    let __t_prog = std::time::Instant::now();
     r.program(&prog);
+    { let d = __t_prog.elapsed().as_secs_f64(); if __bt.on { eprintln!("sh2: timing:   cbackend/program() {d:.3}s"); } }
         r.trim_sh_runtime();
+    __bt.mark("post:trim_sh_runtime");
     // drop discarded `, _sh_rc == N` comma tails BEFORE the dead-rc
     // strip so the removed reads can cascade (item 39)
         r.trim_discarded_rc_cmp();
@@ -11606,11 +11719,13 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // helper, no fn-call status), the stores are unobservable dead
     // code — strip them and the definition.
         r.strip_dead_rc();
+    __bt.mark("post:strip_dead_rc");
     // fold `T v = 0; ... v = K;` (K constant) into `T v = K;` — the
     // zero-init is dead when the first store is an unconditional
     // constant on the straight-line path (runs after strip_dead_rc so
     // dead `$?` stores are gone before the between-scan reads lines).
         r.fold_init_store();
+    __bt.mark("post:fold_init_store");
     // drop `1;`-style constant statements (strip_dead_rc residue)
         r.drop_const_stmts();
     // `(exit(X), 0);` statement → `exit(X);` (BASHC_OPT item 21)
@@ -11620,6 +11735,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
         r.drop_live_comma_tail();
     // pipeline-result double-eval bind (BASHC_OPT item 65)
         r.bind_pipeline_once();
+    __bt.mark("post:rc-and-binds");
     // `} else {` + `}` (empty else) → `}` (BASHC_OPT item 46;
     // runs after the rc strip, which empties dead-rc-only elses)
         r.drop_empty_else();
@@ -11640,6 +11756,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // converts itself). Only when the snprintf value is call-free
     // (dropping must not lose a side effect).
         r.drop_dead_num_temps();
+    __bt.mark("post:line-rewrites");
     // the discarded-value echo collapsed to `(printf(...));` /
     // `(fputs(...));` — drop OUR comma-expr wrapper parens (safe: these
     // prefixes are never a cast/declaration at statement position).
@@ -12042,6 +12159,7 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
     // <stdlib.h> alive.
         r.trim_main_prologue();
         r.trim_includes();
+    __bt.mark("post:splices+trims");
     // A stripped runtime block can leave blank-line runs — keep at most
     // two (the C convention between declarations/functions).
     let mut blanks = 0usize;
@@ -12074,6 +12192,8 @@ pub fn shir_to_c_named(prog: &IrProgram, source: Option<&str>) -> String {
             .collect::<Vec<_>>()
             .join("\n");
     }
+    __bt.mark("postpasses");
+    __bt.total("shir_to_c_named");
     r.out.join("\n")
 }
 
@@ -25145,6 +25265,45 @@ fn param_copy_alias(
         }
     }
 
+    /// Record a statement-position call to a PURE HUD PRODUCER on the
+    /// runtime's double-buffered HUD list (`hud-threadable` analysis).
+    ///
+    /// Emitted ONLY when `SH2_HUD_THREAD=1` selected a non-empty
+    /// `hud_only` set at render time, so the default build's C is unchanged
+    /// and no call to the (separately owned) runtime API appears unless
+    /// asked for. The emitted sequence is the record-buffer contract:
+    ///
+    /// ```c
+    /// ({ fb_hud_acquire();   /* fold the previous committed list */
+    ///    fb_hud_back();      /* start recording into the back buffer */
+    ///    (void)(<call>);     /* the HUD producer's fb_* emissions */
+    ///    fb_hud_commit();    /* publish the finished list */
+    ///    _sh_rc == 0; })
+    /// ```
+    ///
+    /// The runtime entries are themselves no-ops unless the runtime's
+    /// `SH2_FB_HUD_THREAD` is set, so this transpiler flag changes only
+    /// the generated C. A call from INSIDE another HUD-only function is
+    /// not wrapped again: its emissions land in the same back set, which
+    /// is what nesting means. The runtime owns thread placement; this
+    /// transform only makes the producer's output recordable as a unit.
+    fn hud_record_wrap(&self, cmd: &str, call: String) -> String {
+        if !self.hud_only.contains(cmd) {
+            return call;
+        }
+        let inside_hud = self
+            .current_fn
+            .as_deref()
+            .map(|f| self.hud_only.contains(f))
+            .unwrap_or(false);
+        if inside_hud {
+            return call;
+        }
+        format!(
+            "({{ fb_hud_acquire(); fb_hud_back(); (void)({call}); fb_hud_commit(); _sh_rc == 0; }})"
+        )
+    }
+
     /// The `exec` command dispatch (expr position — returns a C expr).
     fn exec_call(&mut self, args: &[IrExpr]) -> String {
         let Some(cmd) = Self::str_arg(args, 0) else {
@@ -26014,7 +26173,7 @@ fn param_copy_alias(
                 // Under the positional-const proof NO callee reads
                 // positionals — the swap is unobservable, omitted.
                 let n = words.len() + 1;
-                if let Some(&arity) = self.lifted_fns.get(&cmd) {
+                let _hud_call = if let Some(&arity) = self.lifted_fns.get(&cmd) {
                     // LIFTED fn: plain C call with the args as params
                     let native = self.native_num_fns.contains(&cmd);
                     let mut a: Vec<String> = Vec::new();
@@ -26097,7 +26256,8 @@ fn param_copy_alias(
                         self.c_ident(&cmd),
                         self.temp_seq - 1
                     )
-                }
+                };
+                self.hud_record_wrap(&cmd, _hud_call)
             }
             _ => {
                 if let Some(fb) = self.fb_call_opt(&cmd, &args) {
@@ -26232,12 +26392,36 @@ fn param_copy_alias(
             // colour. The shell's coverage loop is ~70 iterations a cell
             // and the static HUD is ~600 cells (measured 8-9 ms/frame).
             "fb_cell_fill" => Some(&['i', 'i', 'i', 'i', 'i', 'i', 'i']),
+            // a WHOLE 3x5 glyph in one call (index + milli-NDC base/pitch +
+            // colour): the game draws ~600 glyphs a frame, and per-cell
+            // calls are 15 of these each. Without this entry the name is an
+            // unknown command and lowers to `system("bash -c 'fb_draw_char_5x3
+            // …'")`, a child bash that fails with "command not found" — the
+            // HUD text then does not exist in any frame (measured: a dumped
+            // first frame with hud_colour_hits=0), which is how this was found.
+            "fb_draw_char_5x3" => Some(&['i', 'i', 'i', 'i', 'i', 'd', 'd', 'd']),
+            // an axis-aligned HUD rect in NDC (cx, cy, w, h, r, g, b, a): the
+            // radar cells and panels. Same class of gap: the device has
+            // fb_rect (runtime/fbdev.c) but the name was never registered.
+            "fb_rect" => Some(&['d', 'd', 'd', 'd', 'd', 'd', 'd', 'd']),
+            // a ROTATED HUD rect from the record's micro units (centre,
+            // extents, degrees x1e6 + colour): the gun and the radar's
+            // turning triangle. fb_quad_fill above is its unrotated twin.
+            "fb_rot_quad_fill" => Some(&['l', 'l', 'l', 'l', 'l', 'i', 'i', 'i', 'i']),
             // the static HUD layer: record its fills once, replay them a frame
             "fb_hud_capture" => Some(&['i']),
             "fb_hud_replay" => Some(&[]),
             // the HUD's own layer: build it before the world read-back, and
             // fb_present composites it over the world (runtime/fbdev.h)
             "fb_hud_layer" => Some(&['i']),
+            // the persistent dynamic HUD layer's damage primitives
+            // (milli-NDC cx, cy, full w, h): erase a moved element's old
+            // rect, or re-mark an unchanged one for this frame's composite
+            // footprint. fb_hud_invalidate discards the layer on a level
+            // start / resize / texture change.
+            "fb_hud_erase" => Some(&['i', 'i', 'i', 'i']),
+            "fb_hud_keep" => Some(&['i', 'i', 'i', 'i']),
+            "fb_hud_invalidate" => Some(&[]),
             "fb_set_camera_milli" => Some(&['i', 'i', 'i', 'i', 'i']),
             "fb_clear_black" => Some(&[]),
             "fb_present" => Some(&[]),                 // no args
@@ -26313,6 +26497,9 @@ fn param_copy_alias(
                 | "fb_blend_px"
                 | "fb_quad_fill"
                 | "fb_cell_fill"
+                | "fb_draw_char_5x3"
+                | "fb_rect"
+                | "fb_rot_quad_fill"
                 | "fb_hud_capture"
                 | "fb_set_camera"
                 | "fb_set_camera_milli"
@@ -40643,7 +40830,90 @@ struct LiftScan {
     /// (‘_p1’ undeclared), and `echo $(($1+1)) | tr` compiled but the
     /// child saw an empty `$1` and printed 1 where bash prints 6. A
     /// positional read under `child` therefore vetoes the lift.
+    ///
+    /// `exec`/`builtin` args enter this state only for commands that really
+    /// hoist a site (`_sh_site_N`) — see `lift_args_stay_inline`. A
+    /// natively-rendered builtin (`echo "$1"`) keeps the enclosing
+    /// function's context, so its positional stays in scope and the void
+    /// lift survives.
     child: bool,
+}
+
+/// Does this `exec`/`builtin` render INLINE in the calling C function, with
+/// no hoisted `_sh_site_N(void)` helper? Only then may its args keep reading
+/// the enclosing lifted function's `_pN` params.
+///
+/// Two conditions, both necessary:
+///   * the command is one the renderer lowers in place — its words go
+///     through `value_c`/the native echo path, never into a site body.
+///     `printf`, `type`, `mkdir`, `touch`, `rmdir` and `rm` are
+///     deliberately ABSENT: each has a `shell_exec` fallback for some word
+///     shapes, so admitting them could re-open the dangling-`_pN` hole.
+///   * every word is a shape the native echo renders in place (mirrors
+///     `echo_native_ok`): a `split`/`captureWords`/`pipeline` word, a
+///     malformed `!` expansion or a `$N`-in-arith-text quirk forces the
+///     child-shell site, which cannot see `_pN`.
+///
+/// Everything else (every external command) is scanned as child context and
+/// a positional read there refuses the lift — the MIMEcroft `_p6…_p1`
+/// failure mode.
+fn lift_args_stay_inline(cmd: Option<&str>, args: &[IrExpr]) -> bool {
+    let Some(cmd) = cmd else { return false };
+    if !matches!(
+        cmd,
+        "echo"
+            | "cd"
+            | "exit"
+            | ":"
+            | "true"
+            | "false"
+            | "local"
+            | "declare"
+            | "typeset"
+            | "export"
+            | "readonly"
+            | "unset"
+    ) {
+        return false;
+    }
+    match args.get(1) {
+        Some(IrExpr::Array(items)) => items.iter().all(lift_word_inline),
+        // no word list (or a non-array second arg): nothing to hoist
+        _ => true,
+    }
+}
+
+/// A word the native (inline) path can render without falling back to a
+/// child-shell site. Mirrors `Render::echo_native_ok`, which is the gate the
+/// echo arm itself applies before calling `shell_exec`.
+fn lift_word_inline(w: &IrExpr) -> bool {
+    if Render::is_malformed_bang(w) || Render::has_arith_quirk(w) {
+        return false;
+    }
+    match w {
+        IrExpr::Str(..)
+        | IrExpr::Int(..)
+        | IrExpr::Var(..)
+        | IrExpr::Ident(..)
+        | IrExpr::Arith(..)
+        | IrExpr::BinOp { .. }
+        | IrExpr::Bool(..)
+        | IrExpr::Index { .. }
+        | IrExpr::Capture { .. } => true,
+        IrExpr::Interpolate(parts) => parts.iter().all(|p| match p {
+            InterpPart::Lit(_) => true,
+            InterpPart::Expr(x) => match x.as_ref() {
+                IrExpr::Call { func, .. } => {
+                    !matches!(func.as_str(), "split" | "captureWords")
+                }
+                _ => true,
+            },
+        }),
+        IrExpr::Call { func, .. } => {
+            !matches!(func.as_str(), "split" | "captureWords" | "pipeline")
+        }
+        _ => false,
+    }
 }
 
 fn lift_scan_expr(e: &IrExpr, spawn: bool, fname: &str, st: &mut LiftScan) {
@@ -40749,14 +41019,37 @@ fn lift_scan_expr(e: &IrExpr, spawn: bool, fname: &str, st: &mut LiftScan) {
                     // set -- renumbers the positionals
                     st.bad = true;
                 }
-                if let Some(c) = cmd {
+                if let Some(ref c) = cmd {
                     if c == fname {
                         st.self_call = true;
                     }
                 }
+                // External-command args are rendered into a hoisted
+                // `_sh_site_N(void)` helper: a `_pN` positional param
+                // of the enclosing lifted function is out of scope
+                // there (the same missing-`_p1` problem as pipeline
+                // child-bash text). The shape was measured on
+                // MIMEcroft's `fb_texture $1 "$2" … $6 $7`
+                // (rb_tex_load), `fb_draw_char_5x3 … $6 $7 $8`
+                // (draw_char) and `cat "$1"` (rb_tsv_wav): a site body
+                // that names `_p6`…`_p1` is a dangling identifier at
+                // file scope. Scan those args as child so a positional
+                // refuses the lift rather than emit such a ref.
+                //
+                // Only commands the renderer lowers INLINE (no site) keep
+                // the enclosing function as their context: there `_pN` IS
+                // in scope, so `echo "$1"` must stay liftable (it is the
+                // plain stdout writer of a void lift — see
+                // `void_lift_allows_echo`). The rule is therefore
+                // per-command + per-word, not blanket.
+                let saved = st.child;
+                if !lift_args_stay_inline(cmd.as_deref(), args) {
+                    st.child = true;
+                }
                 for a in args {
                     lift_scan_expr(a, spawn, fname, st);
                 }
+                st.child = saved;
             }
             "param" => {
                 // the slice form: param("slice", "@", off, len)
@@ -52008,6 +52301,24 @@ mod tests {
         ];
         let got = scan_void_lifts(&stmts);
         assert_eq!(got.get("ve"), Some(&1), "echo body lifts: {got:?}");
+    }
+
+    #[test]
+    fn void_lift_refuses_external_cmd_positional() {
+        // `cat "$1"` hoists a `_sh_site_N` helper whose body names `_p1`,
+        // which is not in scope there (measured on MIMEcroft's rb_tsv_wav).
+        // The child-context rule must still veto the lift for EXTERNAL
+        // commands; only the natively-rendered builtins keep `_pN` in scope.
+        let body = vec![void_bare_call("cat", vec![void_var("1")])];
+        let stmts = vec![
+            void_fn_def("vcat", body),
+            void_bare_call("vcat", vec![void_str("hi")]),
+        ];
+        let got = scan_void_lifts(&stmts);
+        assert!(
+            !got.contains_key("vcat"),
+            "external command + positional must not lift: {got:?}"
+        );
     }
 
     #[test]

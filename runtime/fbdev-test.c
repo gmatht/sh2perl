@@ -430,14 +430,14 @@ static void t_frag(void) {
      * "four different colours" it claimed to have were four copies of
      * the same colour. A test texture that cannot distinguish a uv bug
      * is a test texture that passes on a broken rasterizer. */
-    const char *blk_r = "0   255  0    0";
-    const char *blk_g = "0   0    255  0";
-    const char *blk_b = "0   0    0    255";
+    const char *blk_r = "0 255 0 0";
+    const char *blk_g = "0 0 255 0";
+    const char *blk_b = "0 0 0 255";
     /* The crack: OPAQUE in the top row, TRANSPARENT in the bottom, so
      * the damage mix has something to actually change, and the change
      * depends on the uv. */
-    const char *crk_r = "0   0   0   0";
-    const char *crk_g = "0   0   0   0";
+    const char *crk_r = "0 0 0 0";
+    const char *crk_g = "0 0 0 0";
     /* The alpha is 200, NOT 255, and that is the point of it.
      *
      * At 255 the damage mix `damage*ca/4` is clamped to 127 for every
@@ -448,7 +448,7 @@ static void t_frag(void) {
      * test that only ever samples alpha=255 is testing the one value
      * where the divide cannot be seen. 200 puts ca/4 and ca/2 in
      * different places and the arithmetic becomes observable. */
-    const char *crk_a = "200 200 0   0";
+    const char *crk_a = "200 200 0 0";
 
     /* --- the spec, handed to the oracle as JSON so both sides are
      *     asked the SAME question. --- */

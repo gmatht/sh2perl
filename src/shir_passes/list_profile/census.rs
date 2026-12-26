@@ -103,6 +103,16 @@ pub struct Census {
 
 pub fn census(prog: &IrProgram) -> Census {
     let ranges = crate::shir::analyze_var_ranges(prog);
+    census_with_ranges(prog, ranges)
+}
+
+/// [`census`] with the whole-program range map supplied by the caller
+/// (identical verdicts whenever it IS `shir::analyze_var_ranges(prog)`;
+/// the C backend already holds that map and need not re-derive it).
+pub fn census_with_ranges(
+    prog: &IrProgram,
+    ranges: std::collections::HashMap<String, (i128, i128)>,
+) -> Census {
     let ctx = TripCtx { ranges };
     // defined functions: Function stmts (no params: positionals) + subs
     let mut defined: HashSet<String> = HashSet::new();

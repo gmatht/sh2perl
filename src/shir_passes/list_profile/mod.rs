@@ -37,7 +37,20 @@ pub struct ListVerdict {
 
 /// Full analysis → structured verdicts by list name.
 pub fn verdicts(prog: &IrProgram) -> BTreeMap<String, ListVerdict> {
-    let c = census(prog);
+    verdicts_from(census(prog))
+}
+
+/// [`verdicts`] with the census supplied — or with the whole-program range
+/// map, so a caller that already ran `shir::analyze_var_ranges` does not pay
+/// for a second fixpoint (identical verdicts whenever the map IS that one).
+pub fn verdicts_with_ranges(
+    prog: &IrProgram,
+    ranges: std::collections::HashMap<String, (i128, i128)>,
+) -> BTreeMap<String, ListVerdict> {
+    verdicts_from(census::census_with_ranges(prog, ranges))
+}
+
+fn verdicts_from(c: Census) -> BTreeMap<String, ListVerdict> {
     c.lists
         .iter()
         .map(|(name, info)| {

@@ -17,6 +17,7 @@ geometry the C file actually uses and compares.
   fbdev-faces.py <fbdev.c>            check; exit 1 on a mismatch
   fbdev-faces.py <fbdev.c> --print    also print the table to paste
 """
+import os
 import re
 import sys
 
@@ -79,6 +80,14 @@ def main():
         return 2
     path = sys.argv[1]
     src = open(path).read()
+    # The cube tables are GENERATED into fbdev_program_gen.h (from
+    # bash-o4/MIMEcroft_fb.sh via otranspiler); follow the include when the
+    # requested file is the C runtime itself.
+    m = re.search(r'#include\s+"([^"]*fbdev_program_gen\.h)"', src)
+    if m:
+        gen = os.path.join(os.path.dirname(path), m.group(1))
+        if os.path.isfile(gen):
+            src += "\n" + open(gen).read()
     p, idx = tables(src)
     want = derive(p, idx)
     if sorted(want) != sorted(AXES):

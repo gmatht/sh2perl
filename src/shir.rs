@@ -8083,15 +8083,29 @@ pub fn ast_to_ir_raw(commands: &[Command]) -> IrProgram {
 /// (None); a loop-accumulated `s="$s$x"` grows past the cap each
 /// iteration and flips to None (the cap guarantees termination).
 pub fn analyze_string_lengths(prog: &IrProgram) -> Vec<(String, Option<u64>)> {
+    // ranges of the loop counters (whole-program, joined) — the length
+    // analysis consults them for while-loop trip bounds
+    let ranges = analyze_var_ranges(prog);
+    analyze_string_lengths_with_ranges(prog, &ranges)
+}
+
+/// [`analyze_string_lengths`] with the WHOLE-PROGRAM range map supplied by
+/// the caller. The result is identical to the self-deriving form whenever
+/// `ranges` IS `analyze_var_ranges(prog)` (the only input the analysis
+/// reads), so the C backend — which already holds that map — does not pay
+/// for a second full-program range fixpoint. Passing a map derived from a
+/// DIFFERENT program state is wrong (see the ordering note in
+/// `c_backend::shir_to_c_named`).
+pub fn analyze_string_lengths_with_ranges(
+    prog: &IrProgram,
+    ranges: &HashMap<String, (i128, i128)>,
+) -> Vec<(String, Option<u64>)> {
     const CAP: u64 = 1024; // a false bound from an unbounded loop is worse than none
     const ITER_LIMIT: usize = 1024;
     const MAX_DEPTH: u32 = 512; // an over-deep AST -> conservative unbounded (None)
     use crate::ir::{InterpPart, IrExpr, IrStmt};
     use std::collections::{BTreeMap, BTreeSet};
 
-    // ranges of the loop counters (whole-program, joined) — the length
-    // analysis consults them for while-loop trip bounds
-    let ranges = analyze_var_ranges(prog);
 
     // collect the assignment targets + RHS exprs, with the max number of
     // executions (the product of the enclosing loop trips; Some(1) at top
@@ -8229,7 +8243,7 @@ pub fn analyze_string_lengths(prog: &IrProgram) -> Vec<(String, Option<u64>)> {
             }
         }
     }
-    walk(&prog.stmts, &mut assigns, Some(1), &ranges);
+    walk(&prog.stmts, &mut assigns, Some(1), ranges);
 
     /// The max iterations of a loop whose cond pins a counter var
     /// (`[ $i -lt 100 ]`): entry bound from the whole-program ranges (a
@@ -10577,6 +10591,19 @@ pub fn bounded_nonzero_var(name: &str) -> bool {
 /// the mpz (GMP) paths — also exact. A wrapping i64 divisor site must
 /// NOT consult this (its guard stays).
 pub fn compute_nonzero_vars(prog: &IrProgram) -> HashSet<String> {
+    let top_ranges = analyze_var_ranges(prog);
+    compute_nonzero_vars_with_ranges(prog, &top_ranges)
+}
+
+/// [`compute_nonzero_vars`] with the top-level range map supplied by the
+/// caller (the only whole-program range derivation it performs). Identical
+/// verdicts whenever `top_ranges` IS `analyze_var_ranges(prog)`; the C
+/// backend already holds that map, so the nonzero proof no longer re-walks
+/// the whole program a second time.
+pub fn compute_nonzero_vars_with_ranges(
+    prog: &IrProgram,
+    top_ranges: &HashMap<String, (i128, i128)>,
+) -> HashSet<String> {
     use std::collections::HashMap;
 
     type State = HashMap<String, Option<(i128, i128)>>;
@@ -10743,9 +10770,9 @@ pub fn compute_nonzero_vars(prog: &IrProgram) -> HashSet<String> {
     // per-scope (nonzero, mentions, ranges)
     let mut scopes: Vec<(HashSet<String>, HashSet<String>, HashMap<String, (i128, i128)>)> =
         Vec::new();
-    let top_state: State = analyze_var_ranges(prog)
-        .into_iter()
-        .map(|(n, r)| (n, Some(r)))
+    let top_state: State = top_ranges
+        .iter()
+        .map(|(n, r)| (n.clone(), Some(*r)))
         .collect();
     let mut top_mentions = HashSet::new();
     mention_names(&prog.stmts, &mut top_mentions);
@@ -10825,10 +10852,45 @@ pub fn compute_nonzero_vars(prog: &IrProgram) -> HashSet<String> {
     flat
 }
 
+/// `SH2_RANGE_STATS=1`: how many statement visits the range fixpoint makes
+/// (the cost model for any future optimization of `walk_stmt_ranges`).
+pub fn range_walk_count() -> u64 {
+    RANGE_WALKS.with(|c| c.get())
+}
+thread_local! {
+    static RANGE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RANGE_CLONES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RANGE_CLONE_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RANGE_LOOP_ITERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A counted state clone — the range walker's cost is dominated by these,
+/// so `SH2_RANGE_STATS=1` reports how many (and how large) they are.
+fn state_clone(s: &HashMap<String, Range>) -> HashMap<String, Range> {
+    RANGE_CLONES.with(|c| c.set(c.get() + 1));
+    RANGE_CLONE_ENTRIES.with(|c| c.set(c.get() + s.len() as u64));
+    s.clone()
+}
+
 pub fn analyze_var_ranges(prog: &IrProgram) -> HashMap<String, (i128, i128)> {
+    let stats = std::env::var_os("SH2_RANGE_STATS").is_some();
+    let t0 = std::time::Instant::now();
+    let before = range_walk_count();
     let mut state: HashMap<String, Option<(i128, i128)>> = HashMap::new();
     for s in &prog.stmts {
         walk_stmt_ranges(s, &mut state, true);
+    }
+    if stats {
+        eprintln!(
+            "sh2: stats: analyze_var_ranges {:.3}s, {} stmt visits, {} vars, \
+{} state clones ({} entries), {} loop iterations",
+            t0.elapsed().as_secs_f64(),
+            range_walk_count() - before,
+            state.len(),
+            RANGE_CLONES.with(|c| c.get()),
+            RANGE_CLONE_ENTRIES.with(|c| c.get()),
+            RANGE_LOOP_ITERS.with(|c| c.get()),
+        );
     }
     state
         .into_iter()
@@ -17885,7 +17947,8 @@ fn loop_fixpoint(
     bound: Option<(String, Cmp, i128)>,
     trip_hint: Option<u64>,
 ) {
-    let pre = state.clone();
+    // The carried set is derived from the BODY alone, so the (expensive)
+    // state copy comes after the "nothing can change" early return.
     let mut carried: HashSet<String> = HashSet::new();
     for s in body {
         collect_assigned(s, &mut carried);
@@ -17896,12 +17959,18 @@ fn loop_fixpoint(
     if carried.is_empty() {
         return; // the loop cannot change any variable's range
     }
+    let pre = state_clone(state);
     // entry ranges, flattened, for range-bounded step operands
-    // (non-carried vars are loop-invariant, so pre-state is exact)
-    let exact_pre: HashMap<String, (i128, i128)> = pre
-        .iter()
-        .filter_map(|(n, r)| r.map(|r| (n.clone(), r)))
-        .collect();
+    // (non-carried vars are loop-invariant, so pre-state is exact). Only the
+    // trip-count probe reads it, so it is built only when a trip count can
+    // exist at all (a cond bound or a For iterable's item hint).
+    let exact_pre: HashMap<String, (i128, i128)> = if bound.is_some() || trip_hint.is_some() {
+        pre.iter()
+            .filter_map(|(n, r)| r.map(|r| (n.clone(), r)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     // the cond variable's entry range (for the trip count)
     let (cond_var, cmp, n) = match &bound {
@@ -17928,9 +17997,10 @@ fn loop_fixpoint(
     .or(trip_hint);
 
     // entry-invariant state (widening + caps)
-    let mut ls = pre.clone();
+    let mut ls = state_clone(&pre);
     for _ in 0..FIXPOINT_ITER_LIMIT {
-        let mut ns = ls.clone();
+        RANGE_LOOP_ITERS.with(|c| c.set(c.get() + 1));
+        let mut ns = state_clone(&ls);
         for s in body {
             walk_stmt_ranges(s, &mut ns, false);
         }
@@ -18044,6 +18114,7 @@ fn bind(state: &mut HashMap<String, Range>, name: String, r: Range, join_binds: 
 /// merge joins explicitly, so whole-life coverage across iterations is
 /// kept there.
 fn walk_stmt_ranges(s: &IrStmt, state: &mut HashMap<String, Range>, join_binds: bool) {
+    RANGE_WALKS.with(|c| c.set(c.get() + 1));
     match s {
         IrStmt::Ext(n) => { for c in crate::shir_nodes::ExtNode::children(&**n) { walk_stmt_ranges(c, state, join_binds); } }
         IrStmt::Label(_) | IrStmt::Goto(_) => {}
@@ -18142,34 +18213,78 @@ fn walk_stmt_ranges(s: &IrStmt, state: &mut HashMap<String, Range>, join_binds: 
             elsifs,
             else_,
         } => {
-            let mut s1 = state.clone();
-            for s in then {
-                walk_stmt_ranges(s, &mut s1, join_binds);
-            }
-            let mut s2 = state.clone();
-            for (_, b) in elsifs {
-                for s in b {
+            // ONE state copy instead of two (the dominant cost of this
+            // analysis: a fresh ~1.7k-entry HashMap per `if`, and MIMEcroft
+            // has thousands). Exact, not an approximation — the ELSE side is
+            // walked directly in `state`:
+            //
+            //   s2 (old second copy) started as a clone of the pre-state and
+            //   only ever widened it, so "walk the else side in `state`" is
+            //   the same map. The old merge then was
+            //     merged[k in s1]        = join(s1[k], s2[k])
+            //     merged[k in s2 \ s1]   = join(s2[k], pre[k]) == s2[k]
+            //   (s2 ⊇ pre because every write joins), i.e. the pre-state
+            //   copy is only needed for the *then* side — which is the one
+            //   copy kept here. Keys the then-branch introduces are joined
+            //   with `None` (the pre-state has no entry), so a var whose only
+            //   writes are inside an arm still gets NO range proof, exactly
+            //   as before (`join(x, None) == None`).
+            //
+            // Fixpoint rounds (`join_binds == false`) with an else arm keep
+            // the original two-copy form: their overwrite semantics can
+            // NARROW a key below its pre-value, and only a pre-state copy can
+            // then restore the union.
+            let no_else = elsifs.is_empty() && else_.is_empty();
+            if join_binds || no_else {
+                let mut s1 = state_clone(state);
+                for s in then {
+                    walk_stmt_ranges(s, &mut s1, join_binds);
+                }
+                if !no_else {
+                    for (_, b) in elsifs {
+                        for s in b {
+                            walk_stmt_ranges(s, state, join_binds);
+                        }
+                    }
+                    for s in else_ {
+                        walk_stmt_ranges(s, state, join_binds);
+                    }
+                }
+                // join the then side into `state` (keys only on the else
+                // side already carry the union: they were widened from the
+                // pre-state in place).
+                for (k, v) in s1 {
+                    let w = state.get(&k).copied().flatten();
+                    state.insert(k, join(v, w));
+                }
+            } else {
+                // Fixpoint round with an else arm: the original shape.
+                let mut s1 = state_clone(state);
+                for s in then {
+                    walk_stmt_ranges(s, &mut s1, join_binds);
+                }
+                let mut s2 = state_clone(state);
+                for (_, b) in elsifs {
+                    for s in b {
+                        walk_stmt_ranges(s, &mut s2, join_binds);
+                    }
+                }
+                for s in else_ {
                     walk_stmt_ranges(s, &mut s2, join_binds);
                 }
-            }
-            for s in else_ {
-                walk_stmt_ranges(s, &mut s2, join_binds);
-            }
-            // meet (join): a var's range after the if is the union of what
-            // each branch (or the pre-state, when a branch didn't assign it)
-            // produced.
-            let mut merged: HashMap<String, Range> = HashMap::new();
-            for (k, v) in s1 {
-                let w = s2.get(&k).copied().flatten();
-                merged.insert(k, join(v, w));
-            }
-            for (k, v) in s2 {
-                if !merged.contains_key(&k) {
-                    let j = join(v, state.get(&k).copied().flatten());
-                    merged.insert(k, j);
+                let mut merged: HashMap<String, Range> = HashMap::new();
+                for (k, v) in s1 {
+                    let w = s2.get(&k).copied().flatten();
+                    merged.insert(k, join(v, w));
                 }
+                for (k, v) in s2 {
+                    if !merged.contains_key(&k) {
+                        let j = join(v, state.get(&k).copied().flatten());
+                        merged.insert(k, j);
+                    }
+                }
+                *state = merged;
             }
-            *state = merged;
         }
         IrStmt::While { cond, body } => {
             // `$VAR` bound operands resolve against the pre-loop state (a

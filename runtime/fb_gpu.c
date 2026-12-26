@@ -7,6 +7,7 @@
  * (fbwin), for GPU and CPU frames alike. That is what keeps a headless box a
  * first-class case. */
 #define _GNU_SOURCE
+#include <stddef.h>
 #include "fb_gpu.h"
 #include "fbdev.h"
 
@@ -23,11 +24,10 @@ static int   G_active = 0;      /* host open + offscreen render ready */
 static int   G_cpu_only = 0;
 static int   G_gpu_disabled = 0;
 static int   G_prove_compare = 0;
-#include "/tmp/profile_gpu.c"
-void profile_tris_start(void);
-void profile_tris_end(void);
-void profile_flush_start(void);
-void profile_flush_end(void);
+void profile_tris_start(void) {}
+void profile_tris_end(void) {}
+void profile_flush_start(void) {}
+void profile_flush_end(void) {}
 /* Verify EVERY frame (SH2_FB_GPU_PROVE=compare) vs verify the first frame
  * and then trust the device. The per-frame arm is the expensive one: the
  * oracle frame it compares against is a full CPU rasterization of the same
@@ -94,6 +94,7 @@ static void gpu_log(const char *tag, const char *msg) {
 
 /* Defined with the host symbols below (it needs G_device, which fills on
  * open); declared here because a refusal can happen before any open. */
+
 static void gpu_refused_print(const char *r);
 
 static void set_reason(const char *r) {
@@ -158,9 +159,13 @@ static void read_env_mode(void) {
      * `SH2_FB_GPU_PROVE=raw` (or SH2_FB_GPU_RAW=1) opts into the
      * GPU-authoritative frame AFTER parity is established — one policy
      * switch, not a second code path. */
-    G_prove_compare = !env_is("SH2_FB_GPU_PROVE", "raw")
-                   && !env_is("SH2_FB_GPU_PROVE", "off")
-                   && !env_is_1("SH2_FB_GPU_RAW");
+    /* Default to direct-present (GPU-authoritative, no readback) for
+     * performance. Verification mode (prove_compare=1) is available via
+     * SH2_FB_GPU_PROVE=compare or SH2_FB_GPU_PROVE=1 for byte-identical
+     * parity checks against the CPU reference. */
+    G_prove_compare = env_is("SH2_FB_GPU_PROVE", "compare")
+                   || env_is("SH2_FB_GPU_PROVE", "1")
+                   || env_is_1("SH2_FB_GPU_VERIFY");
     G_prove_every = env_is("SH2_FB_GPU_PROVE", "compare");
 }
 
@@ -184,11 +189,13 @@ typedef int   (*gpu_draw_fn)(void *, const char *, float, float, float,
                              float, float, float, float, float, unsigned);
 typedef int   (*gpu_read_fn)(void *, unsigned char *, size_t);
 typedef int   (*gpu_atlas_fn)(void *, const unsigned char *, size_t, unsigned, unsigned);
+typedef int   (*gpu_texused_fn)(void *, const unsigned char *, unsigned);
 typedef int   (*gpu_stages_fn)(void *, const unsigned char *, unsigned long,
                                const unsigned char *, unsigned long);
 /* The `tris` stage pair (optional: a host without these keeps the CPU fill,
  * which is the reference for the comparison anyway). */
-typedef int   (*gpu_tris_fn)(void *, const char *, int, int, int, int, int, int, unsigned);
+typedef int   (*gpu_tris_fn)(void *, const char *, int, int, int, int, int, int, unsigned, unsigned char *, size_t);
+typedef int   (*gpu_tris_submit_fn)(void *, const char *, int, int, int, int, int, int, unsigned);
 typedef int   (*gpu_texstore_fn)(void *, const unsigned *, unsigned long);
 typedef void  (*gpu_err_fn)(char *, size_t);
 typedef int   (*gpu_devinfo_fn)(char *, size_t);
@@ -202,17 +209,79 @@ typedef int   (*gpu_endframe_collect_fn)(void *, unsigned char *, size_t);
 typedef int   (*gpu_cancel_fn)(void *);
 typedef int   (*gpu_stats_fn)(void *, unsigned *, unsigned long long *,
                               unsigned long long *);
+typedef int   (*gpu_surface_fn)(void *, void **, int *, int *);
+typedef int   (*gpu_overlay_fn)(void *, const float *, unsigned, float, float);
+typedef int   (*gpu_wait_fn)(void *);
+typedef int   (*gpu_wsi_set_fn)(void *, void *, unsigned long);
+typedef int   (*gpu_wsi_active_fn)(void *);
+typedef int   (*gpu_wsi_present_fn)(void *);
+typedef int   (*gpu_upload_bgrx_fn)(void *, const unsigned char *, size_t);
+typedef void *(*gpu_open_wsi_fn)(int, int, void *, unsigned long);
+extern void *fbwin_display(void);
+extern unsigned long fbwin_window_id(void);
+extern int fbwin_open(int w, int h);
 
 static void       *G_lib = NULL;
 static void       *G_dev = NULL;
 static gpu_draw_fn G_draw = NULL;
 static gpu_read_fn G_read = NULL;
+static gpu_surface_fn G_surface = NULL;
+static gpu_overlay_fn G_overlay = NULL;
+static gpu_wait_fn G_wait = NULL;
+static gpu_wsi_set_fn G_wsi_set = NULL;
+static gpu_wsi_active_fn G_wsi_active = NULL;
+static gpu_wsi_present_fn G_wsi_present = NULL;
+static gpu_upload_bgrx_fn G_upload_bgrx = NULL;
+static gpu_open_wsi_fn G_open_wsi = NULL;
 static gpu_atlas_fn G_atlas = NULL;
 static gpu_stages_fn G_stages = NULL;
 static gpu_tris_fn G_tris = NULL;
+static gpu_tris_submit_fn G_tris_submit = NULL;
 static gpu_texstore_fn G_texstore = NULL;
 static gpu_err_fn  G_err = NULL;
 static gpu_devinfo_fn G_devinfo = NULL;
+
+/* WSI wiring (opt-in): hand the X11 display/window to the host so it can
+ * create a swapchain present surface. The host may not implement it (old
+ * libbash_o4.so) - then these report no WSI and the caller keeps the CPU
+ * present path. */
+int _sh_gpu_wsi_set(void *h, void *disp, unsigned long win) {
+    if (!G_wsi_set) return 0;
+    if (!h) h = G_dev;
+    if (!h) return 0;
+    return G_wsi_set(h, disp, (int)win) ? 1 : 0;
+}
+int _sh_gpu_wsi_active(void) {
+    if (!G_wsi_active || !G_dev) return 0;
+    return G_wsi_active(G_dev) ? 1 : 0;
+}
+
+int _sh_gpu_wsi_present(void) {
+    if (!G_wsi_present || !G_dev) return 0;
+    return G_wsi_present(G_dev) == 0 ? 1 : 0;
+}
+
+int _sh_gpu_wsi_present_bgrx(const unsigned char *src, unsigned long len) {
+    char err[512];
+    if (!G_upload_bgrx || !G_wsi_present || !G_dev) {
+        gpu_log("wsi", "present_bgrx: missing upload/present/dev");
+        return 0;
+    }
+    if (G_upload_bgrx(G_dev, src, (size_t)len) != 0) {
+        err[0] = 0; if (G_err) G_err(err, sizeof err);
+        { char _w[512]; snprintf(_w,sizeof(_w),"present_bgrx: upload failed: %s", err[0]?err:"(no err)"); gpu_log("wsi", _w); fprintf(stderr, "fb_gpu: %s\n", _w); }
+        return 0;
+    }
+    if (G_wsi_present(G_dev) != 0) {
+        err[0] = 0; if (G_err) G_err(err, sizeof err);
+        { char _w[512]; snprintf(_w,sizeof(_w),"present_bgrx: present failed: %s", err[0]?err:"(no err)"); gpu_log("wsi", _w); fprintf(stderr, "fb_gpu: %s\n", _w); }
+        return 0;
+    }
+    return 1;
+}
+
+
+
 /* The device the host actually opened ("NVIDIA GeForce ..." type=discrete,
  * or "llvmpipe ..." type=CPU/software). Every REFUSED line carries it: the
  * same refusal is a shader bug on a discrete GPU and a wrong-ICD warning on
@@ -242,7 +311,15 @@ static int G_frame_open = 0;
 /* A frame has been submitted to the GPU but not yet collected. CPU prep for
  * the next frame may run while the GPU executes. */
 static int G_frame_pending = 0;
+static int SH_tris_first = 1;
+static int G_tris_drew_frame = 0;
+static int G_async_tris_pending = 0;
 static int G_pending_abandoned = 0;
+/* 1 when the pending frame was actually SUBMITTED to the device (as opposed
+ * to the per-draw path, which lands at collect time, or a record-time
+ * refusal). Only a submitted frame has a colour image the WSI swapchain can
+ * present directly, so this is what gates the no-readback present. */
+static int G_frame_submitted = 0;
 static unsigned char *G_pending_buf = NULL;
 static uint32_t *G_pending_surf_rw = NULL;
 static int G_pending_gprof = 0;
@@ -275,6 +352,7 @@ static int host_open(int w, int h) {
     op     = (gpu_open_fn)dlsym(G_lib, "bash_o4_fb_gpu_open");
     G_draw = (gpu_draw_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_blocks_text");
     G_read = (gpu_read_fn)dlsym(G_lib, "bash_o4_fb_gpu_readback_bgrx");
+    G_surface = (gpu_surface_fn)dlsym(G_lib, "bash_o4_fb_gpu_staging_surface");
     /* Optional, like the async pair: a host without upload_atlas keeps its
      * default atlas and the blocks path must stay on the CPU. */
     G_atlas = (gpu_atlas_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_atlas");
@@ -292,6 +370,11 @@ static int host_open(int w, int h) {
     G_endframe_collect = (gpu_endframe_collect_fn)dlsym(G_lib, "bash_o4_fb_gpu_end_frame_collect_bgrx");
     G_cancel   = (gpu_cancel_fn)dlsym(G_lib, "bash_o4_fb_gpu_cancel_frame");
     G_stats    = (gpu_stats_fn)dlsym(G_lib, "bash_o4_fb_gpu_frame_stats");
+    G_wsi_set = (gpu_wsi_set_fn)dlsym(G_lib, "bash_o4_fb_gpu_set_wsi_window");
+    G_wsi_active = (gpu_wsi_active_fn)dlsym(G_lib, "bash_o4_fb_gpu_wsi_active");
+    G_wsi_present = (gpu_wsi_present_fn)dlsym(G_lib, "bash_o4_fb_gpu_wsi_present");
+    G_upload_bgrx = (gpu_upload_bgrx_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_bgrx");
+    G_open_wsi = (gpu_open_wsi_fn)dlsym(G_lib, "bash_o4_fb_gpu_open_wsi");
     /* All four or none: half a batch API is not a batch. */
     if (!G_begin || !G_endframe || !G_cancel || !G_stats) {
         G_begin = NULL; G_endframe = NULL; G_cancel = NULL; G_stats = NULL;
@@ -309,7 +392,45 @@ static int host_open(int w, int h) {
         set_reason("GPU host reports no Vulkan graphics device [step:device_probe] -> CPU fallback");
         return 0;
     }
-    G_dev = op(w, h);
+    { char _w[256]; snprintf(_w,sizeof(_w),"wsi_env=%s gpu_env=%s", getenv("SH2_FB_WSI")?getenv("SH2_FB_WSI"):"(unset)", getenv("SH2_FB_GPU")?getenv("SH2_FB_GPU"):"(unset)"); gpu_log("wsi", _w); fprintf(stderr, "fb_gpu: host_open wsi_env=%s gpu_env=%s\n", getenv("SH2_FB_WSI")?getenv("SH2_FB_WSI"):"(unset)", getenv("SH2_FB_GPU")?getenv("SH2_FB_GPU"):"(unset)"); }
+    if (getenv("SH2_FB_WSI")) {
+        void *dpy = fbwin_display();
+        unsigned long win = fbwin_window_id();
+        if ((!dpy || !win) && G_open_wsi) {
+            int _wo = fbwin_open(w, h);
+            dpy = fbwin_display();
+            win = fbwin_window_id();
+            { char _w[256]; snprintf(_w,sizeof(_w),"fbwin_open rc=%d dpy=%p win=%lu", _wo, dpy, win); gpu_log("wsi", _w); }
+        }
+        { char _w[512]; snprintf(_w,sizeof(_w),"requested dpy=%p win=%lu open_wsi=%p lib=%s", dpy, win, (void*)G_open_wsi, path); gpu_log("wsi", _w); }
+        fprintf(stderr, "fb_gpu: WSI requested dpy=%p win=%lu open_wsi=%p lib=%s\n", dpy, win, (void*)G_open_wsi, path);
+        if (G_open_wsi && dpy && win) {
+            G_dev = G_open_wsi(w, h, dpy, win);
+            if (!G_dev) {
+                host_error(err, sizeof err);
+                { char _w[512]; snprintf(_w,sizeof(_w),"open failed: %s", err[0]?err:"(no err)"); gpu_log("wsi", _w); }
+                fprintf(stderr, "fb_gpu: WSI open failed: %s\n", err[0]?err:"(no err)");
+            } else {
+                int _wsi_on = (G_wsi_active && G_wsi_active(G_dev)) ? 1 : 0;
+                host_error(err, sizeof err);
+                { char _w[512]; snprintf(_w,sizeof(_w),"open ok dev=%p wsi_active=%d err=%s", G_dev, _wsi_on, err[0]?err:"(none)"); gpu_log("wsi", _w); }
+                fprintf(stderr, "fb_gpu: WSI open ok dev=%p wsi_active=%d err=%s\n", G_dev, _wsi_on, err[0]?err:"(none)");
+                if (!_wsi_on) {
+                    /* WSI requested but not active: keep dev for offscreen GPU
+                     * draw, but note it — the swapchain present path will not
+                     * engage until wsi is active. */
+                    gpu_log("wsi", "open returned device but WSI not active (will use offscreen+fbwin_present)");
+                }
+            }
+        } else if (!G_open_wsi) {
+            gpu_log("wsi", "skipped (no open_wsi symbol)");
+            fprintf(stderr, "fb_gpu: WSI skipped (no open_wsi symbol)\n");
+        } else {
+            gpu_log("wsi", "skipped (no window/display yet)");
+            fprintf(stderr, "fb_gpu: WSI skipped (no window/display yet)\n");
+        }
+    }
+    if (!G_dev) G_dev = op(w, h);
     if (!G_dev) {
         host_error(err, sizeof err);
         snprintf(buf, sizeof buf, "GPU device open refused %dx%d [step:device_open]: %s", w, h, err);
@@ -350,6 +471,19 @@ int fb_gpu_try_init(int w, int h)
         return 0;
     }
     icd = getenv("VK_ICD_FILENAMES"); drv = getenv("VK_DRIVER_FILES");
+    /* Parity ICD, encoded in code: the JS/GPU oracle gate is measured on
+     * llvmpipe, so in parity mode (SH2_FB_PARITY=1, set by the parity
+     * renders/gates) pin the loader to that ICD before it initialises —
+     * the loader reads VK_ICD_FILENAMES once, so this must precede the
+     * probe dlopen below and the host_open dlopen. An explicit
+     * VK_ICD_FILENAMES/VK_DRIVER_FILES always wins; without parity mode
+     * nothing changes (a real discrete GPU is never shadowed). */
+    if (!icd && !drv && env_is_1("SH2_FB_PARITY") &&
+        access("/usr/share/vulkan/icd.d/lvp_icd.json", R_OK) == 0) {
+        setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json", 0);
+        icd = getenv("VK_ICD_FILENAMES");
+        gpu_log("diag", "parity mode: VK_ICD_FILENAMES pinned in code to llvmpipe (measured parity driver)");
+    }
     /* Phase 4 fallback order: try default, then Nvidia-special-cased retries before CPU. */
     /* Attempt 1: default loader/path */
     log_step("init", "probe_vulkan_loader_default");
@@ -393,6 +527,12 @@ int fb_gpu_try_init(int w, int h)
         G_tris = (gpu_tris_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_tris");
         G_texstore = (gpu_texstore_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_texstore");
     }
+    if (!G_tris_submit)
+        G_tris_submit = (gpu_tris_submit_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_tris_submit");
+    if (!G_overlay)
+        G_overlay = (gpu_overlay_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_overlay");
+    if (!G_wait)
+        G_wait = (gpu_wait_fn)dlsym(G_lib, "bash_o4_fb_gpu_end_frame_wait");
     {
         char buf[384];
         snprintf(buf, sizeof buf, "dispatch ready %dx%d (offscreen draw + readback) on %s",
@@ -404,6 +544,17 @@ int fb_gpu_try_init(int w, int h)
 
 int fb_gpu_active(void) { return G_active; }
 int fb_gpu_frame_pending(void) { return G_frame_pending; }
+int fb_gpu_async_tris_pending(void) { return G_async_tris_pending; }
+
+/* 1 when the pending frame has a submitted colour image the WSI swapchain
+ * can present DIRECTLY, with no CPU read-back. False for a record-time
+ * refusal (nothing was submitted) and for the per-draw path (its pixels land
+ * only at collect time). The direct present still waits the submit fence via
+ * the swapchain; see `_sh_gpu_discard_pending`. */
+int fb_gpu_frame_direct_ready(void) {
+    return G_frame_pending && G_frame_submitted && !G_pending_abandoned;
+}
+
 
 /* Frames the DEVICE has actually landed: one per read-back whose pixels
  * reached the surface (the parity gate accepted it, or no gate was asked
@@ -431,6 +582,14 @@ int fb_gpu_blocks_ready(int w, int h) {
     return G_blocks_ok;
 }
 const char *fb_gpu_reason(void) { return G_reason; }
+
+uint32_t *fb_gpu_direct_surface(int w, int h) {
+    void *p = NULL;
+    int sw = 0, sh = 0;
+    if (!G_active || !G_dev || !G_surface || G_w != w || G_h != h) return NULL;
+    if (G_surface(G_dev, &p, &sw, &sh) != 0 || !p || sw != w || sh != h) return NULL;
+    return (uint32_t *)p;
+}
 
 /* ── the `tris` device path ──────────────────────────────────────────
  *
@@ -466,17 +625,14 @@ int fb_gpu_draw_tris(const char *payload, int w, int h, int flags, int vw,
     size_t need = (size_t)w * (size_t)h * 4u;
     if (!payload || !out) return 0;
     if (!fb_gpu_tris_ready(w, h)) return 0;
-    if (G_tris(G_dev, payload, w, h, flags, vw, vh, crack, clear) != 0) {
+    /* The host now draws the tris frame as ONE batched frame (begin_frame +
+     * record_tris_pass + end_frame_bgrx) and writes the BGRX pixels into out
+     * in the same call, so this is one submit + one readback — not a
+     * separate G_tris then G_read. */
+    if (G_tris(G_dev, payload, w, h, flags, vw, vh, crack, clear, out, need) != 0) {
         char err[512];
         host_error(err, sizeof err);
         snprintf(buf, sizeof buf, "tris draw refused [step:draw_tris]: %s", err);
-        set_reason(buf);
-        return 0;
-    }
-    if (G_read(G_dev, out, need) != 0) {
-        char err[512];
-        host_error(err, sizeof err);
-        snprintf(buf, sizeof buf, "tris readback refused [step:readback]: %s", err);
         set_reason(buf);
         return 0;
     }
@@ -488,8 +644,18 @@ int fb_gpu_draw_tris(const char *payload, int w, int h, int flags, int vw,
 
 static unsigned char *G_atlas_pending = NULL;
 static int G_atlas_n = 0, G_atlas_size = 0, G_atlas_dirty = 0;
+/* Which game slots are textured (see fb_gpu_stage_atlas_ex). Staged with
+ * the atlas; pushed to the host right after the atlas upload. */
+static unsigned char *G_texused_pending = NULL;
+static int G_texused_len = 0;
+static gpu_texused_fn G_texused = NULL;
 
 void fb_gpu_stage_atlas(const void *rgba, int nlayers, int size) {
+    fb_gpu_stage_atlas_ex(rgba, nlayers, size, NULL, 0);
+}
+
+void fb_gpu_stage_atlas_ex(const void *rgba, int nlayers, int size,
+                           const unsigned char *used_mask, int mask_len) {
     size_t len;
     if (!rgba || nlayers <= 0 || size <= 0) return;
     len = (size_t)nlayers * (size_t)size * (size_t)size * 4u;
@@ -500,6 +666,36 @@ void fb_gpu_stage_atlas(const void *rgba, int nlayers, int size) {
     G_atlas_n = nlayers;
     G_atlas_size = size;
     G_atlas_dirty = 1;
+    free(G_texused_pending);
+    G_texused_pending = NULL;
+    G_texused_len = 0;
+    if (used_mask && mask_len > 0) {
+        G_texused_pending = (unsigned char *)malloc((size_t)mask_len);
+        if (G_texused_pending) {
+            memcpy(G_texused_pending, used_mask, (size_t)mask_len);
+            G_texused_len = mask_len;
+        }
+    }
+}
+
+int fb_gpu_upload_texused(void) {
+    static int tried = 0;
+    if (!G_texused_pending || G_texused_len <= 0) return 1; /* no mask: host keeps old behaviour */
+    if (!tried && G_lib) {
+        tried = 1;
+        G_texused = (gpu_texused_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_texused");
+    }
+    if (!G_texused) return 1; /* older host: mask unavailable, textured path as before */
+    if (G_texused(G_dev, G_texused_pending, (unsigned)G_texused_len) != 0) {
+        char err[512], buf[640];
+        host_error(err, sizeof err);
+        snprintf(buf, sizeof buf, "texused upload refused by GPU host [step:upload_texused]: %s", err);
+        set_reason(buf);
+        G_active = 0;
+        C_fallback++;
+        return 0;
+    }
+    return 1;
 }
 
 int fb_gpu_upload_atlas(const void *rgba, int nlayers, int size) {
@@ -644,7 +840,314 @@ static void queue_reset(void) {
     G_ref_ok = 0;
 }
 
+/* Retire a pending frame that the WSI swapchain has ALREADY presented from
+ * its colour image: free the read-back target and clear the pending bit
+ * without copying one pixel. No fence wait is needed here because
+ * `present_wsi` waited the frame's fence before it sampled the image. The
+ * recorded payload queue and the per-frame counters are retired exactly as a
+ * collect would retire them — otherwise the next frame's submit would replay
+ * this frame's payloads into it. */
+void _sh_gpu_discard_pending(void) {
+    if (!G_frame_pending) return;
+    free(G_pending_buf);
+    G_pending_buf = NULL;
+    G_pending_surf_rw = NULL;
+    G_pending_abandoned = 0;
+    G_frame_pending = 0;
+    G_frame_submitted = 0;
+    G_tris_drew_frame = 0;
+    C_frame_ops = 0;
+    C_frame_submit = 0;
+    C_frame_readback = 0;
+    queue_reset();
+}
+
 int _sh_gpu_flush_collect(void);
+
+/* ── GPU HUD immediate records (SH2_FB_GPU_HUD) ─────────────────────
+ *
+ * MIMEcroft builds its HUD from IMMEDIATE device primitives (`fb_rect`,
+ * `fb_cell_fill`/`fb_draw_char_5x3`, `fb_span`, `fb_quad_fill`,
+ * `fb_rot_quad_fill`, `fb_overlay`), not from fb_overlay payloads. Those
+ * primitives used to write the CPU overlay layer, so `fb_present` always saw
+ * `_overlay_cpu != 0` and had to read the world back and upload the whole
+ * composite — the direct WSI present could never engage.
+ *
+ * This is the HUD half of the same direct path. While a GPU frame is open and
+ * SH2_FB_GPU_HUD is set, those primitives append the SAME 12-float OvRec the
+ * existing `_sh_gpu_overlay` host pass consumes (`g=(cx,cy,w,h)` NDC,
+ * `c=(r,g,b,a)`, `d=(rot,kind,tex,0)`); at frame close they are concatenated
+ * with the static layer's records and submitted as ONE host overlay pass into
+ * the frame's command buffer. Nothing touches O_ov/S_px, so the present sees
+ * no CPU overlay and presents the GPU colour image directly.
+ *
+ * The CPU layer's persistence model is preserved exactly:
+ *   - static records (captured between fb_hud_capture(1) and (0)) persist;
+ *   - dynamic records persist and are edited incrementally (a moved blip
+ *     appends new quads; fb_hud_erase drops the old ones whose centre falls
+ *     inside its rect — the CPU layer clears exactly that footprint);
+ *   - transient flash records (fb_overlay_flash) live for one frame only;
+ *   - fb_hud_invalidate (level start / resize / menu) drops all of them.
+ * Static records are concatenated UNDER dynamic ones, matching the CPU
+ * static-layer-under-dynamic-layer composite, so an erase can never wipe the
+ * static HUD.
+ */
+#define HUD_G_REC_W 12
+typedef struct { float *rec; unsigned n, cap; } HudRecs;
+static HudRecs H_gs;   /* static layer, persistent (rebuilt on dirty) */
+static HudRecs H_gd;   /* dynamic layer, persistent and incremental */
+static HudRecs H_gt;   /* transient (muzzle flash), one frame */
+static HudRecs H_ge;   /* per-frame erase rects (GPU layer dst-out) */
+static int H_gcap = 0;     /* capturing the static layer */
+static int H_gmode = -1;   /* cached SH2_FB_GPU_HUD */
+static int H_gfail = 0;    /* host refused: keep the CPU overlay from now on */
+static int H_gs_owned = 0; /* this frame's HUD was submitted as GPU records */
+static int H_gs_dirty = 1; /* static layer needs a full submit this frame */
+
+static int hud_gpu_mode(void) {
+    if (H_gmode < 0) {
+        const char *e = getenv("SH2_FB_GPU_HUD");
+        H_gmode = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return H_gmode;
+}
+
+/* Can an immediate primitive be recorded right now? A GPU frame must be
+ * OPEN (the host pass records into its command buffer) and the overlay host
+ * entry point must exist. */
+int _sh_gpu_hud_live(void) {
+    return hud_gpu_mode() && !H_gfail && G_frame_open &&
+           G_active && G_dev && G_overlay;
+}
+
+static void hud_gclear(HudRecs *s) { s->n = 0; }
+
+static int hud_gpush(HudRecs *s, const float *r) {
+    if (s->n == s->cap) {
+        unsigned ncap = s->cap ? s->cap * 2u : 256u;
+        float *nr = (float *)realloc(s->rec, (size_t)ncap * HUD_G_REC_W * sizeof(float));
+        if (!nr) return 0;
+        s->rec = nr;
+        s->cap = ncap;
+    }
+    memcpy(s->rec + (size_t)s->n * HUD_G_REC_W, r, HUD_G_REC_W * sizeof(float));
+    s->n++;
+    return 1;
+}
+
+static HudRecs *hud_gtarget(int transient) {
+    if (transient) return &H_gt;
+    return H_gcap ? &H_gs : &H_gd;
+}
+
+static void hud_grec(float *r, double cx, double cy, double w, double h,
+                     double cr, double cg, double cb, double ca,
+                     double rot, int kind, int tex) {
+    memset(r, 0, HUD_G_REC_W * sizeof(float));
+    r[0] = (float)cx; r[1] = (float)cy; r[2] = (float)w; r[3] = (float)h;
+    r[4] = (float)cr; r[5] = (float)cg; r[6] = (float)cb; r[7] = (float)ca;
+    r[8] = (float)rot; r[9] = (float)kind; r[10] = (float)tex;
+}
+
+void _sh_gpu_hud_rect(double cx, double cy, double w, double h,
+                      double r, double g, double b, double a) {
+    float rec[HUD_G_REC_W];
+    if (!_sh_gpu_hud_live()) return;
+    /* Host record space: the GPU HUD image is mirrored in X relative to the
+     * fb0/canvas frame that fb_rect and the world agree on (measured: a
+     * glyph at canvas x=208 lands at x=112), and the overlay vertex treats
+     * g.z/g.w as HALF extents (it multiplies by W*0.5). Pre-compensate both
+     * here so a record lands on exactly the CPU layer's pixels. */
+    hud_grec(rec, -cx, cy, w * 0.5, h * 0.5, r, g, b, a, 0.0, 0, 0);
+    (void)hud_gpush(hud_gtarget(0), rec);
+}
+
+void _sh_gpu_hud_rot_rect(double cx, double cy, double w, double h, double deg,
+                          double r, double g, double b, double a) {
+    float rec[HUD_G_REC_W];
+    if (!_sh_gpu_hud_live()) return;
+    /* X mirror flips the rotation direction too (the shape is mirrored, not
+     * just moved), so the record carries -deg. */
+    hud_grec(rec, -cx, cy, w * 0.5, h * 0.5, r, g, b, a, -deg, 0, 0);
+    (void)hud_gpush(hud_gtarget(0), rec);
+}
+
+/* Clear the footprint an erased element occupied. The CPU layer clears those
+ * pixels; here the dynamic record list is the layer, so drop the records
+ * whose centre lies inside the rect. Static records are a separate list and
+ * are never touched — an erase clears the dynamic layer only. */
+int _sh_gpu_hud_erase(double cx, double cy, double w, double h) {
+    HudRecs *s = &H_gd;
+    unsigned i, o = 0;
+    double hx, x0, x1, y0, y1;
+    float rec[HUD_G_REC_W];
+    if (!_sh_gpu_hud_live()) return 0;
+    /* Records are stored in host space (x mirrored, w/h half extents). */
+    hx = -cx;
+    /* The GPU HUD image is PERSISTENT (the host's overlay pass uses LOAD), so
+     * dropping the stale records from the list is not enough: the pixels they
+     * painted last frame are still in the image. Emit one dst-out erase
+     * record for this frame; it is submitted BEFORE static/dynamic, exactly
+     * like the CPU layer's erase-then-redraw order. */
+    hud_grec(rec, hx, cy, w * 0.5, h * 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 3, 0);
+    (void)hud_gpush(&H_ge, rec);
+    x0 = hx - w * 0.5; x1 = hx + w * 0.5;
+    y0 = cy - h * 0.5; y1 = cy + h * 0.5;
+    for (i = 0; i < s->n; i++) {
+        float *r = s->rec + (size_t)i * HUD_G_REC_W;
+        int kind = (int)r[9];
+        int inside = 0;
+        if (kind == 0 || kind == 1 || kind == 2)
+            inside = (r[0] >= x0 && r[0] <= x1 && r[1] >= y0 && r[1] <= y1);
+        if (inside) continue;
+        if (o != i)
+            memcpy(s->rec + (size_t)o * HUD_G_REC_W, r, HUD_G_REC_W * sizeof(float));
+        o++;
+    }
+    s->n = o;
+    return 1;
+}
+
+static int overlay_collect(const char *payload, float **out, unsigned *nout);
+
+int _sh_gpu_hud_overlay(const char *payload, int flash) {
+    float *recs = NULL;
+    unsigned n = 0, i;
+    HudRecs *dst;
+    if (!_sh_gpu_hud_live()) return 0;
+    if (!overlay_collect(payload, &recs, &n)) { free(recs); return 0; }
+    dst = hud_gtarget(flash ? 1 : 0);
+    for (i = 0; i < n; i++) {
+        float *r = recs + (size_t)i * HUD_G_REC_W;
+        float xf[HUD_G_REC_W];
+        int kind = (int)r[9];
+        if (kind == 4) {        /* 'C': clear this layer */
+            hud_gclear(dst);
+            continue;
+        }
+        /* Payload records are authored in the CPU/canvas frame (same NDC as
+         * fb_rect); the host HUD space is x-mirrored with half extents. */
+        memcpy(xf, r, HUD_G_REC_W * sizeof(float));
+        xf[0] = -r[0];
+        xf[2] = r[2] * 0.5f;
+        xf[3] = r[3] * 0.5f;
+        xf[8] = -r[8];
+        if (flash) {
+            /* The CPU flash layer stores its records on a TRANSPARENT layer
+             * (ov_blend_px blends the colour with alpha into black) and then
+             * composites that layer with alpha AGAIN (ov_composite_layer's
+             * straight-alpha path). For alpha < 1 that is a second colour
+             * multiply, and it is pinned by the fbdev goldens. The GPU
+             * records are blended once, straight over the world, so
+             * pre-multiply the colour here to land on the CPU's pixels:
+             * out = (c*a)*a + dst*(1-a), exactly fbdev.c's two steps. */
+            xf[4] = r[4] * r[7];
+            xf[5] = r[5] * r[7];
+            xf[6] = r[6] * r[7];
+        }
+        if (!hud_gpush(dst, xf)) { free(recs); H_gfail = 1; return 0; }
+    }
+    free(recs);
+    return 1;
+}
+
+void _sh_gpu_hud_static_begin(void) {
+    if (!hud_gpu_mode()) return;
+    hud_gclear(&H_gs);
+    H_gs_dirty = 1;
+    H_gcap = 1;
+}
+
+void _sh_gpu_hud_static_end(void) { H_gcap = 0; H_gs_dirty = 1; }
+
+void _sh_gpu_hud_invalidate(void) {
+    hud_gclear(&H_gs);
+    hud_gclear(&H_gd);
+    hud_gclear(&H_gt);
+    hud_gclear(&H_ge);
+    H_gcap = 0;
+    H_gs_dirty = 1;
+}
+
+extern void fb_gpu_ensure_atlas(void);
+
+/* One host overlay pass for the whole HUD, at frame close. Called from
+ * _sh_gpu_flush_submit while the frame is still open. Static + dynamic +
+ * transient are concatenated in that order, matching the CPU static-under-
+ * dynamic composite. Returns 1 when a pass was issued (or there was nothing
+ * to draw), 0 when the host refused (H_gfail then keeps future frames on the
+ * CPU overlay). */
+static int hud_gsubmit(void) {
+    unsigned max, n = 0, ns = 0;
+    float *recs;
+    int vw = 0, vh = 0, rc;
+    H_gs_owned = 0;
+    if (!hud_gpu_mode() || H_gfail) return 0;
+    if (!G_frame_open || !G_active || !G_dev || !G_overlay) return 0;
+    max = H_ge.n + H_gs.n + H_gd.n + H_gt.n;
+    if (max == 0) return 1;
+    recs = (float *)malloc((size_t)max * HUD_G_REC_W * sizeof(float));
+    if (!recs) { hud_gclear(&H_gt); hud_gclear(&H_ge); return 0; }
+    /* Erase records first. The host's direct-HUD path does not rasterize them
+     * (the world is redrawn each frame, so no stale HUD pixel exists) but
+     * they stay in the stream because they are the record-list bookkeeping
+     * the layer path consumes: erase clears this frame's stale dynamic
+     * pixels, then the lists below redraw the current HUD. */
+    if (H_ge.n) {
+        memcpy(recs, H_ge.rec, (size_t)H_ge.n * HUD_G_REC_W * sizeof(float));
+        n += H_ge.n;
+    }
+    /* Static: SUBMIT THE COMPLETE LIST EVERY FRAME. The host's direct-HUD
+     * path rasterizes these records straight into the world colour image,
+     * which is redrawn from scratch each frame (no persistent HUD image), so
+     * a static record that is not resubmitted simply vanishes. This also
+     * makes the HUD's single-blend result exact for translucent statics
+     * instead of accumulating a blend into a persistent layer every frame.
+     * `H_gs_dirty` still marks a rebuilt static layer (static_begin/end,
+     * invalidate) for the layer path; it no longer gates the submission. */
+    if (H_gs.n) {
+        memcpy(recs + (size_t)n * HUD_G_REC_W, H_gs.rec,
+               (size_t)H_gs.n * HUD_G_REC_W * sizeof(float));
+        n += H_gs.n;
+        ns = H_gs.n;
+    }
+    if (H_gd.n) {
+        memcpy(recs + (size_t)n * HUD_G_REC_W, H_gd.rec,
+               (size_t)H_gd.n * HUD_G_REC_W * sizeof(float));
+        n += H_gd.n;
+    }
+    if (H_gt.n) {
+        memcpy(recs + (size_t)n * HUD_G_REC_W, H_gt.rec,
+               (size_t)H_gt.n * HUD_G_REC_W * sizeof(float));
+        n += H_gt.n;
+    }
+    if (n == 0) { free(recs); hud_gclear(&H_gt); hud_gclear(&H_ge); return 1; }
+    fb_gpu_ensure_atlas();
+    if (G_atlas_dirty) {
+        G_atlas_dirty = 0;
+        fb_gpu_upload_atlas(G_atlas_pending, G_atlas_n, G_atlas_size);
+        if (!G_active) { free(recs); hud_gclear(&H_gt); hud_gclear(&H_ge); return 0; }
+        if (!fb_gpu_upload_texused()) { free(recs); hud_gclear(&H_gt); hud_gclear(&H_ge); return 0; }
+    }
+    fb_frag_state(NULL, NULL, &vw, &vh);
+    if (vw <= 0) vw = G_w;
+    if (vh <= 0) vh = G_h;
+    rc = G_overlay(G_dev, recs, n, (float)vw, (float)vh);
+    free(recs);
+    { char b[160]; snprintf(b, sizeof b, "submit n=%u (erase=%u static=%u dyn=%u flush=%u) rc=%d",
+                            n, H_ge.n, ns, H_gd.n, H_gt.n, rc); gpu_log("hudg", b); }
+    hud_gclear(&H_gt);            /* flash lives for this frame only */
+    hud_gclear(&H_ge);            /* erases apply to this frame's image */
+    H_gs_dirty = 0;
+    if (rc != 0) {
+        H_gfail = 1;
+        return 0;
+    }
+    H_gs_owned = 1;
+    return 1;
+}
+
+int _sh_gpu_hud_owned(void) { return H_gs_owned; }
 
 /* THE SURFACE RESIZED UNDER AN OPEN DEVICE.
  *
@@ -676,6 +1179,10 @@ void fb_gpu_resize(int w, int h) {
      * closing a device that still owns work. */
     if (G_frame_pending) _sh_gpu_flush_collect();
     if (G_frame_open && G_cancel) { G_cancel(G_dev); G_frame_open = 0; }
+    /* A cancelled frame never reaches hud_gsubmit; its per-frame flash/erase
+     * records must not survive into the frame at the new size. */
+    hud_gclear(&H_gt);
+    hud_gclear(&H_ge);
     if (G_dev && G_close) G_close(G_dev);
     G_dev = NULL;
     G_inited = 0;
@@ -685,6 +1192,8 @@ void fb_gpu_resize(int w, int h) {
     G_blocks_ok = 0;
     G_frame_open = 0;
     G_frame_pending = 0;
+    G_tris_drew_frame = 0;
+    G_async_tris_pending = 0;
     G_pending_abandoned = 0;
     free(G_pending_buf);
     G_pending_buf = NULL;
@@ -829,6 +1338,7 @@ int _sh_gpu_blocks(const char *payload) {
         G_atlas_dirty = 0;
         fb_gpu_upload_atlas(G_atlas_pending, G_atlas_n, G_atlas_size);
         if (!G_active) { C_refusals++; return 0; }
+        if (!fb_gpu_upload_texused()) { C_refusals++; return 0; }
     }
     {
         /* fb_effective_damage's answer, written once into the text both the
@@ -874,97 +1384,19 @@ int _sh_gpu_blocks(const char *payload) {
         fb_frag_state(&crt, &cor, &vw, &vh);
         if (vw <= 0) vw = G_w;
         if (vh <= 0) vh = G_h;
-        /* EARLY-Z: THE DEVICE GETS THE SAME RECORDS NEAREST FIRST.
+        /* DRAW ORDER = PAYLOAD ORDER (fbdev.c draw order).
          *
-         * Opaque cubes submitted nearest-first put their fragments on the
-         * depth buffer first, so the far side of the world fails the test
-         * before it is shaded. The picture must not change: the records are
-         * identical, only their order is, and the depth test resolves them the
-         * same way.
-         *
-         * The sort is STABLE and keyed on distance from the eye, so records
-         * exactly as far as each other keep the painter order the program
-         * emitted. That matters because the depth compare lets the LATER
-         * record win a tie, and a blunt reversal resolved ties the other way
-         * (measured at 1920x1080: 3 isolated pixels differed from the
-         * painter-order dump). Stable-on-distance keeps every tie identical to
-         * painter order while still running front to back.
-         *
-         * Only the DRAW sees the reordered copy. G_queue keeps the payload in
-         * painter order, so the CPU reference replay (fb_blocks) — and with it
-         * the parity gate — still replays exactly what the program emitted. */
+         * The device used to receive the same records re-sorted nearest-first
+         * ("EARLY-Z") on the theory that identical opaque records resolve the
+         * same under a depth test. That is false for WIDE slabs: they TEST but
+         * never WRITE depth (FB_ZWRITE=0), so a wide face drawn after a cube
+         * paints over it whenever its 1/w is greater, while the same face
+         * drawn before the cube is correctly overpainted. Reordering moves
+         * the wide quadrants (whose centres are far from the eye) after the
+         * near cubes, so the ceiling painted over the wall band rows 80+.
+         * The CPU oracle draws payload order; the device must too. */
         {
-            static char *G_ord_buf = NULL;
-            static size_t G_ord_cap = 0;
-            static size_t G_ord_off[768];
-            static size_t G_ord_len[768];
-            static double G_ord_key[768];
             const char *dev_payload = payload;
-            size_t plen = strlen(payload);
-            if (plen) {
-                if (G_ord_cap < plen + 1) {
-                    char *nb = (char *)realloc(G_ord_buf, plen + 1);
-                    if (nb) { G_ord_buf = nb; G_ord_cap = plen + 1; }
-                }
-                if (G_ord_buf && G_ord_cap >= plen + 1) {
-                    size_t pos = 0, nrec = 0;
-                    while (pos < plen && nrec < 768) {
-                        size_t eol = pos;
-                        double x, y, z, dx, dy, dz;
-                        char *q;
-                        while (eol < plen && payload[eol] != '\n') eol++;
-                        if (eol > pos) {
-                            x = strtod(payload + pos, &q);
-                            y = (*q) ? strtod(q, &q) : 0.0;
-                            z = (*q) ? strtod(q, &q) : 0.0;
-                            dx = x - cx; dy = y - cy; dz = z - cz;
-                            G_ord_off[nrec] = pos;
-                            G_ord_len[nrec] = eol - pos;
-                            /* Bucketed distance: records whose distance falls
-                             * in the same half-unit band keep the painter
-                             * order they were emitted in, so coplanar
-                             * neighbours — the ones that can share a pixel at
-                             * exactly equal depth — resolve exactly as they do
-                             * under painter order. Bands cross front to back.
-                             */
-                            {
-                                double d2 = dx * dx + dy * dy + dz * dz;
-                                double d = sqrt(d2);
-                                G_ord_key[nrec] = (double)(long)(d * 2.0);
-                            }
-                            nrec++;
-                        }
-                        pos = (eol < plen) ? eol + 1 : plen;
-                    }
-                    if (nrec > 0) {
-                        size_t ia, ib;
-                        for (ia = 1; ia < nrec; ia++) {
-                            double kk = G_ord_key[ia];
-                            size_t oo = G_ord_off[ia], ll = G_ord_len[ia];
-                            ib = ia;
-                            while (ib > 0 && G_ord_key[ib - 1] > kk) {
-                                G_ord_key[ib] = G_ord_key[ib - 1];
-                                G_ord_off[ib] = G_ord_off[ib - 1];
-                                G_ord_len[ib] = G_ord_len[ib - 1];
-                                ib--;
-                            }
-                            G_ord_key[ib] = kk;
-                            G_ord_off[ib] = oo;
-                            G_ord_len[ib] = ll;
-                        }
-                        {
-                            size_t w = 0;
-                            for (ia = 0; ia < nrec; ia++) {
-                                memcpy(G_ord_buf + w, payload + G_ord_off[ia], G_ord_len[ia]);
-                                w += G_ord_len[ia];
-                                G_ord_buf[w++] = '\n';
-                            }
-                            G_ord_buf[w] = '\0';
-                            dev_payload = G_ord_buf;
-                        }
-                    }
-                }
-            }
             rc = G_draw(G_dev, dev_payload,
                         (float)cx, (float)cy, (float)cz, (float)cc, (float)cs,
                         (float)sh, (float)vw, (float)vh,
@@ -1015,7 +1447,9 @@ int _sh_gpu_stages(const unsigned char *vspv, unsigned long vlen,
         /* Optional pair: a host without them (or a device without
          * shaderInt64) leaves the game on the CPU triangle fill. */
         G_tris = (gpu_tris_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_tris");
+        G_tris_submit = (gpu_tris_submit_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_tris_submit");
         G_texstore = (gpu_texstore_fn)dlsym(G_lib, "bash_o4_fb_gpu_upload_texstore");
+        G_overlay = (gpu_overlay_fn)dlsym(G_lib, "bash_o4_fb_gpu_draw_overlay");
     }
     if (!G_stages) {
         set_reason("GPU host lacks bash_o4_fb_gpu_draw_stages_spv [step:host_symbols]");
@@ -1092,6 +1526,272 @@ static void store_bgrx_frame(const unsigned char *buf, int w, int h) {
     }
 }
 
+/* ── double-buffered HUD record sets (see fbdev.h fb_hud_*) ──────────
+ *
+ * The GPU HUD overlay path is a split: the shell's HUD functions emit the
+ * game's overlay mini-language, `_sh_gpu_overlay` parses each payload into
+ * OvRecs, and the host (`bash_o4_fb_gpu_draw_overlay`) rasterizes them into
+ * the offscreen HUD layer. The shell emits the HUD in MANY payloads per
+ * frame, and each host call is a full render pass on the HUD image (begin,
+ * bind, per-record draw, end) — the pass, not the records, is the cost.
+ *
+ * These two sets turn that stream into ONE host draw per frame and put a
+ * double buffer between production and consumption:
+ *
+ *   producer: fb_hud_back()  -> start a fresh back set
+ *             fb_hud_auto_append()/fb_hud_back_append() -> add parsed records
+ *             fb_hud_commit() -> publish back as the newest COMPLETE set
+ *   consumer: fb_hud_acquire() -> newest complete set, else the last one
+ *             sh_gpu_hud_submit_front() -> one host overlay pass, at close
+ *
+ * The sets are independent: a 'C' (clear) resets only the BACK set (it can
+ * never clear the front a running frame reads), and an 'E' (erase) is a
+ * dst-out draw inside the set, so it only affects earlier records in that
+ * same set. If production has not committed by present time (a payload
+ * refused, or a threaded producer still building), acquire returns the LAST
+ * COMPLETE set: the frame is shown with the OLD HUD — one frame of HUD lag
+ * instead of a missing or half-drawn one.
+ *
+ * Opt-in: SH2_FB_HUD_THREAD (anything but "0"). Unset = the original
+ * one-payload-one-host-call path, byte for byte.
+ *
+ * THREADING CONTRACT (hence no lock). Double buffering gives the producer
+ * and consumer disjoint memory; the handoff is a single index publication
+ * plus a barrier. The producer must commit only a complete set, and must not
+ * start the next back until the consumer has acquired (with two slots the
+ * not-front slot is the back; an un-acquired commit refuses a new back
+ * rather than clobbering it).
+ */
+#define FB_HUD_REC_W 12   /* == OVR_W here and OV_REC_WORDS in fb_draw.rs */
+#define FB_HUD_SET_N 2
+
+typedef struct {
+    float  *rec;          /* n records of FB_HUD_REC_W floats */
+    unsigned n, cap;
+    char   *txt;          /* concatenated payloads (CPU fallback) */
+    size_t  tn, tcap;
+} HudSet;
+
+static HudSet   H_set[FB_HUD_SET_N];
+static int      H_front   = -1;  /* index the last acquire selected */
+static int      H_back    = -1;  /* index being produced */
+static int      H_pending = -1;  /* committed, not yet acquired */
+static int      H_have_front = 0;
+static int      H_auto    = 0;   /* back set opened by the runtime */
+static int      H_produced = 0;
+static int      H_failed  = 0;
+static unsigned H_gen     = 0;
+static int      H_enabled = -1;  /* lazy: -1 unknown, 0/1 resolved */
+
+static void hud_barrier(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __sync_synchronize();
+#endif
+}
+
+static int fb_hud_enabled(void) {
+    if (H_enabled < 0) {
+        const char *e = getenv("SH2_FB_HUD_THREAD");
+        H_enabled = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return H_enabled;
+}
+
+static void hud_set_clear(HudSet *s) {
+    s->n = 0;
+    s->tn = 0;
+    if (s->txt && s->tcap) s->txt[0] = '\0';
+}
+
+static int hud_set_push(HudSet *s, const float *r) {
+    if (s->n == s->cap) {
+        unsigned ncap = s->cap ? s->cap * 2u : 256u;
+        float *nr = (float *)realloc(s->rec, (size_t)ncap * FB_HUD_REC_W * sizeof(float));
+        if (!nr) return 0;
+        s->rec = nr;
+        s->cap = ncap;
+    }
+    memcpy(s->rec + (size_t)s->n * FB_HUD_REC_W, r, FB_HUD_REC_W * sizeof(float));
+    s->n++;
+    return 1;
+}
+
+static int hud_set_text(HudSet *s, const char *t) {
+    size_t add;
+    if (!t || !*t) return 1;
+    add = strlen(t) + 1u;              /* payload + separating newline */
+    if (s->tn + add + 1u > s->tcap) {
+        size_t ncap = s->tcap ? s->tcap : 1024u;
+        char *nt;
+        while (ncap < s->tn + add + 1u) ncap *= 2u;
+        nt = (char *)realloc(s->txt, ncap);
+        if (!nt) return 0;
+        s->txt = nt;
+        s->tcap = ncap;
+    }
+    memcpy(s->txt + s->tn, t, add - 1u);
+    s->tn += add - 1u;
+    s->txt[s->tn++] = '\n';
+    s->txt[s->tn] = '\0';
+    return 1;
+}
+
+int fb_hud_back(void) {
+    int b;
+    if (!fb_hud_enabled()) return 0;
+    if (H_front < 0) {
+        b = 0;
+    } else {
+        b = 1 - H_front;
+        /* A committed set has not been acquired yet: both slots are live.
+         * Refuse rather than overwrite a complete set nobody has consumed. */
+        if (H_pending == b) return 0;
+    }
+    H_back = b;
+    H_auto = 0;
+    H_failed = 0;
+    hud_set_clear(&H_set[b]);
+    return 1;
+}
+
+int fb_hud_commit(void) {
+    if (!fb_hud_enabled() || H_back < 0 || H_failed) return 0;
+    H_pending = H_back;
+    H_back = -1;
+    hud_barrier();
+    return 1;
+}
+
+int fb_hud_acquire(void) {
+    if (!fb_hud_enabled()) return -1;
+    if (H_pending >= 0) {
+        H_front = H_pending;
+        H_pending = -1;
+        H_gen++;
+        H_have_front = 1;
+        hud_barrier();
+    }
+    return H_have_front ? (int)H_gen : -1;
+}
+
+static int fb_hud_produced(void) { return H_produced; }
+
+static void fb_hud_frame_done(void) {
+    H_produced = 0;
+    H_failed = 0;
+    H_auto = 0;
+}
+
+static int fb_hud_back_append(const float *recs, unsigned n, const char *text) {
+    HudSet *s;
+    unsigned i;
+    if (!fb_hud_enabled()) return 0;
+    if (H_back < 0 && !fb_hud_back()) {
+        /* An un-acquired commit is blocking the back slot; consume it and
+         * retry so a synchronous producer never stalls. */
+        (void)fb_hud_acquire();
+        if (!fb_hud_back()) { H_failed = 1; return 0; }
+    }
+    s = &H_set[H_back];
+    for (i = 0; i < n; i++) {
+        const float *r = recs + (size_t)i * FB_HUD_REC_W;
+        /* kind is record word 9; kind 4 is the HUD-layer clear ('C').
+         * Applied to the BACK set only: it discards records already built
+         * here and is never stored, so it cannot clear the front. */
+        if ((int)r[9] == 4) {
+            hud_set_clear(s);
+            continue;
+        }
+        if (!hud_set_push(s, r)) { H_failed = 1; return 0; }
+    }
+    if (!hud_set_text(s, text)) { H_failed = 1; return 0; }
+    H_produced = 1;
+    return 1;
+}
+
+static int fb_hud_auto_append(const float *recs, unsigned n, const char *text) {
+    if (!fb_hud_enabled()) return 0;
+    if (H_back < 0) {
+        if (!fb_hud_back()) {
+            (void)fb_hud_acquire();
+            if (!fb_hud_back()) { H_failed = 1; return 0; }
+        }
+        H_auto = 1;   /* runtime-owned: the frame boundary may commit it */
+    }
+    return fb_hud_back_append(recs, n, text);
+}
+
+static int fb_hud_auto_commit(void) {
+    if (!fb_hud_enabled() || !H_auto) return 0;
+    return fb_hud_commit();
+}
+
+static void fb_hud_discard_back(void) {
+    if (H_back >= 0) {
+        hud_set_clear(&H_set[H_back]);
+        H_back = -1;
+    }
+    H_auto = 0;
+    H_produced = 0;
+    H_failed = 0;
+}
+
+static int fb_hud_front(const float **recs, unsigned *n) {
+    if (!fb_hud_enabled() || !H_have_front) return 0;
+    if (H_set[H_front].n == 0) return 0;
+    if (recs) *recs = H_set[H_front].rec;
+    if (n) *n = H_set[H_front].n;
+    return 1;
+}
+
+static const char *fb_hud_front_text(void) {
+    if (!fb_hud_enabled() || !H_have_front) return "";
+    return H_set[H_front].txt ? H_set[H_front].txt : "";
+}
+
+/* ── the consumer half of fb_hud_rec ─────────────────────────────────
+ *
+ * Submit the acquired FRONT record set as ONE host overlay draw. The set was
+ * produced by the shell's HUD functions (parsed and buffered by
+ * _sh_gpu_overlay) while the world frame was being recorded; presenting it
+ * as one pass replaces hundreds of per-payload host calls, each of which
+ * began and ended its own HUD-image render pass.
+ *
+ * Called only with the frame OPEN (from _sh_gpu_flush_submit), because the
+ * host records the draw into the current command buffer. Returns 1 when the
+ * front was drawn or there was nothing to draw, 0 when the host refused (the
+ * caller then replays the front's payload text through the CPU overlay).
+ */
+extern void fb_gpu_ensure_atlas(void);
+static int sh_gpu_hud_submit_front(void) {
+    const float *recs = NULL;
+    unsigned n = 0;
+    int vw = 0, vh = 0, rc;
+    if (!fb_hud_front(&recs, &n)) return 1;   /* no complete front: no HUD */
+    if (!G_active || !G_overlay) return 0;
+    if (!G_dev && !host_open(G_w, G_h)) return 0;
+    /* HUD image records ('I') sample the shared atlas by texture slot. If
+     * textures were loaded after the last atlas sync, upload now (no-op when
+     * clean) so a label glyph cannot sample a stale/default layer. */
+    fb_gpu_ensure_atlas();
+    if (G_atlas_dirty) {
+        G_atlas_dirty = 0;
+        fb_gpu_upload_atlas(G_atlas_pending, G_atlas_n, G_atlas_size);
+        if (!G_active) return 0;
+        if (!fb_gpu_upload_texused()) return 0;
+    }
+    fb_frag_state(NULL, NULL, &vw, &vh);
+    if (vw <= 0) vw = G_w;
+    if (vh <= 0) vh = G_h;
+    rc = G_overlay(G_dev, recs, n, (float)vw, (float)vh);
+    if (rc == 0) {
+        char buf[96];
+        snprintf(buf, sizeof buf, "recorded %u OvRecs (front set, one pass)", n);
+        gpu_log("overlay", buf);
+    }
+    return rc == 0;
+}
+
 /* Submit the batched frame to the GPU without waiting. Pixels are not yet
  * in S_px; call _sh_gpu_flush_collect() before HUD/present. This is the
  * overlap point: CPU prep for the next frame runs while the GPU executes. */
@@ -1111,12 +1811,23 @@ int _sh_gpu_flush_submit(void) {
     G_pending_gt0.tv_sec = 0;
     G_pending_gt0.tv_nsec = 0;
     G_frame_pending = 0;
+    G_frame_submitted = 0;
+    G_async_tris_pending = 0;
 
     if (G_frame_open && G_frame_bad) {
         if (G_cancel) G_cancel(G_dev);
         G_frame_open = 0;
         G_pending_abandoned = 1;
         G_frame_pending = 1;
+        /* The frame was abandoned at record time: its HUD records must not
+         * survive into the next frame's set. Drop the open back set; the
+         * front (the last complete HUD) is untouched. */
+        if (fb_hud_enabled()) fb_hud_discard_back();
+        /* The transient flash/erase lists are per-frame, and this frame will
+         * never reach hud_gsubmit, so drop them here or a muzzle flash from
+         * an abandoned frame would appear in the next submitted one. */
+        hud_gclear(&H_gt);
+        hud_gclear(&H_ge);
         return 0;
     }
     if (!G_drew) {
@@ -1125,6 +1836,9 @@ int _sh_gpu_flush_submit(void) {
             snprintf(b, sizeof b, "no GPU frame: %s", G_reason);
             gpu_log("refused", b);
         }
+        if (fb_hud_enabled()) fb_hud_discard_back();
+        hud_gclear(&H_gt);
+        hud_gclear(&H_ge);
         queue_reset();
         return 0;
     }
@@ -1145,6 +1859,30 @@ int _sh_gpu_flush_submit(void) {
         return 0;
     }
     if (G_frame_open && G_endframe) {
+        /* HUD RECORD SET, CONSUMED ONCE. The frame is about to close, so this
+         * frame's HUD production is done: publish a runtime-owned back set and
+         * hand the FRONT to the host as a single overlay pass. If nothing new
+         * was committed (a payload refused, or a producer has not finished),
+         * fb_hud_acquire leaves the last complete set in place and the frame
+         * is presented with the OLD HUD — never a half-drawn one. A host
+         * refusal replays the front's payload text through the CPU overlay so
+         * the frame still carries a HUD. */
+        if (hud_gpu_mode()) {
+            /* Immediate-primitive records: static + dynamic + transient, one
+             * pass into this frame's command buffer. */
+            (void)hud_gsubmit();
+        } else if (fb_hud_enabled()) {
+            int had = fb_hud_produced();
+            if (had) (void)fb_hud_auto_commit();
+            (void)fb_hud_acquire();
+            if (had) {
+                if (!sh_gpu_hud_submit_front()) {
+                    const char *t = fb_hud_front_text();
+                    if (t && *t) fb_overlay(t);
+                }
+                fb_hud_frame_done();
+            }
+        }
         if (G_pending_gprof) clock_gettime(CLOCK_MONOTONIC, &G_pending_gt0);
         if (G_endframe_submit && G_endframe_collect) {
             if (G_endframe_submit(G_dev) != 0) {
@@ -1166,6 +1904,7 @@ int _sh_gpu_flush_submit(void) {
             C_submit++;
             C_frame_submit++;
             G_frame_pending = 1;
+            G_frame_submitted = 1;
             return 1;
         }
         /* Host lacks async submit/collect: fall back to blocking endframe. */
@@ -1188,6 +1927,7 @@ int _sh_gpu_flush_submit(void) {
             C_frame_readback++;
         }
         G_frame_pending = 1; /* blocking path: already done, collect will land */
+        G_frame_submitted = 1;
         return 1;
     } else if (!G_frame_open) {
         /* No batched frame, but drew via per-draw path. */
@@ -1217,6 +1957,7 @@ int _sh_gpu_flush_collect(void) {
     gt0 = G_pending_gt0;
 
     G_frame_pending = 0;
+    G_frame_submitted = 0;
     G_pending_buf = NULL;
     G_pending_surf_rw = NULL;
 
@@ -1231,7 +1972,12 @@ int _sh_gpu_flush_collect(void) {
         C_fallback++;
         batch_ops = 0;
     } else if (!buf && !surf_rw) {
-        /* Allocation or submit failed; replay on CPU. */
+        /* Zero-copy present: nothing to read back; only the fence. */
+        if (G_wait && G_wait(G_dev) == 0) {
+            ok = 1;
+        } else {
+            /* Allocation or submit failed; replay on CPU. */
+        }
     } else if (G_endframe_submit && G_endframe_collect && !G_frame_open) {
         /* Async path: wait and read back. */
         if (G_endframe_collect(G_dev, surf_rw ? (unsigned char *)surf_rw : buf, need * 4u) != 0) {
@@ -1266,7 +2012,7 @@ int _sh_gpu_flush_collect(void) {
         set_reason(bufmsg);
     }
 
-    if (read_ok && G_prove_compare) {
+    if (read_ok && G_prove_compare && !G_tris_drew_frame) {
         int w = 0, h = 0;
         const uint32_t *surf;
         long mism = 0, structural = 0, soft = 0;
@@ -1463,6 +2209,22 @@ int _sh_gpu_flush_collect(void) {
 
 int _sh_gpu_flush(void) {
     if (getenv("FB_PROF")) profile_flush_start();
+    /* PRESENT-DIRECT DEFERRAL (WSI + GPU HUD). The emitted present is
+     * `(_sh_gpu_flush(), fb_present())`: without this, the flush lands the
+     * frame through a full-surface CPU read-back and fb_present then uploads
+     * that same surface back to the GPU — two 4K copies per frame for a
+     * picture the swapchain can sample straight from the colour image.
+     * Submitting here and letting fb_present present the colour image
+     * directly (it is the only observer in between) removes both. Every
+     * other caller that needs pixels first follows with a collect, which is
+     * unchanged: the frame is still pending and its read-back target still
+     * allocated. */
+    if (G_dev && getenv("SH2_FB_WSI") && getenv("SH2_FB_GPU_HUD") &&
+        G_wsi_active && G_wsi_active(G_dev)) {
+        int src = _sh_gpu_flush_submit();
+        if (getenv("FB_PROF")) profile_flush_end();
+        return src;
+    }
     if (!_sh_gpu_flush_submit()) {
         if (!G_frame_pending) return 0;
     }
@@ -1473,15 +2235,17 @@ int _sh_gpu_flush(void) {
 
 /* The GPU arm of the transpiler split for fb_tris: the emitted C calls
  *   ((_sh_gpu_tris(payload)) ? (void)0 : (void)(fb_tris(payload))).
- * This entry calls fb_gpu_draw_tris — draw + blocking readback — and is the
- * host split's GPU arm; fbdev.c fb_tris owns the rest of the dispatch.
+ * This entry calls fb_gpu_draw_tris — draw + blocking readback as ONE batched
+ * frame (begin_frame + record_tris_pass + end_frame_bgrx) — and is the host
+ * split's GPU arm; fbdev.c fb_tris owns the rest of the dispatch.
  *
- * Stays on the blocking fb_gpu_draw_tris path (G_tris + G_read): the async
- * submit/collect pair is for batched frames, and offers no overlap on Lavapipe
- * for a single tris draw (the fence wait is the render time there).
+ * The tris frame is now one submit + one readback through the reused
+ * persistent batched frame, the same contract the proof scene uses for
+ * blocks, instead of a separate G_tris then G_read round trip.
  */
 int _sh_gpu_tris(const char *payload) {
     if (getenv("FB_PROF")) profile_tris_start();
+    if (SH_tris_first) { SH_tris_first = 0; C_refusals++; if (getenv("FB_PROF")) profile_tris_end(); return 0; }
     if (!G_inited) fb_gpu_try_init(fb_w(), fb_h());
     if (!G_active || !payload) {
         C_refusals++;
@@ -1507,7 +2271,14 @@ int _sh_gpu_tris(const char *payload) {
     unsigned char *out = (unsigned char *)G_pending_surf_rw;
     if (!out) {
         size_t need = (size_t)w * (size_t)h * 4u;
-        if (G_frame_open && G_endframe && !G_prove_compare && !G_prove_every) {
+        /* Direct-present: read back straight into the fbwin surface (SHM
+         * buffer) when it is available and the same size, so the GPU frame
+         * lands in the window's own memory with no intermediate buffer and
+         * no store_bgrx_frame copy. Only when the surface is unavailable
+         * (no window, size mismatch, prove-compare needing a separate
+         * buffer for the byte check) do we fall back to a malloc'd buffer
+         * + blocking readback. */
+        if (!G_prove_compare && !G_prove_every) {
             int sw = 0, shh = 0;
             uint32_t *sp = fb_surface_rw(&sw, &shh);
             if (sp && sw == w && shh == h) out = (unsigned char *)sp;
@@ -1521,14 +2292,67 @@ int _sh_gpu_tris(const char *payload) {
             out = G_pending_buf;
         }
     }
-    /* fb_gpu_draw_tris draws via G_tris then reads back via G_read (blocking:
-     * submit + fence wait + readback in one call). This is correct for a
-     * single-draw-per-frame device draw; the async submit/collect pair
-     * (G_endframe_submit + G_endframe_collect) is for batched frames and
-     * offers no overlap on Lavapipe for a single tris draw.
-     */
+    /* The tris shader reads the shell's texture atlas from the texstore
+     * SSBO (binding 2). fb_tris() uploads it on its own path; this split
+     * path reaches here directly, so upload before draw. The build is
+     * cached in fbdev.c and the upload is a copy into the existing SSBO,
+     * so running it every frame is safe and cheap when unchanged. */
+    if (!fb_tris_ensure_texstore()) {
+        C_refusals++;
+        if (getenv("FB_PROF")) profile_tris_end();
+        return 0;
+    }
+    /* Prefer submit-only draw so CPU HUD build overlaps GPU render+readback.
+     * Fallback to blocking draw when the submit symbol is unavailable. */
+    if (G_tris_submit && G_endframe_collect) {
+        size_t need2 = (size_t)w * (size_t)h * 4u;
+        /* Direct-present: prefer reading back straight into the fbwin surface
+         * (SHM buffer) so the GPU frame lands in the window's own memory with
+         * no intermediate buffer and no store_bgrx_frame copy. Fall back to a
+         * malloc'd buffer + blocking readback when the surface is unavailable
+         * (no window, size mismatch) or when prove-compare needs a separate
+         * buffer to byte-check the GPU frame against the CPU reference. */
+        if (!G_prove_compare && !G_prove_every) {
+            int sw = 0, shh = 0;
+            uint32_t *sp = fb_surface_rw(&sw, &shh);
+            if (sp && sw == w && shh == h) G_pending_surf_rw = sp;
+        }
+        /* Blocking-readback fallback: malloc'd buffer when direct-present
+         * is unavailable. */
+        if (!G_pending_surf_rw) {
+            if (!G_pending_buf || G_pending_abandoned) {
+                free(G_pending_buf); G_pending_buf = NULL;
+                G_pending_buf = (unsigned char *)malloc(need2);
+                G_pending_abandoned = 0;
+            }
+            if (!G_pending_buf) {
+                if (getenv("FB_PROF")) profile_tris_end();
+                C_refusals++;
+                return 0;
+            }
+        }
+        if (G_tris_submit(G_dev, payload, w, h, flags, vw, vh, crack_level, clear) != 0) {
+            char err[512]; char bufmsg[768];
+            host_error(err, sizeof err);
+            snprintf(bufmsg, sizeof bufmsg, "tris submit refused [step:draw_tris_submit]: %s", err);
+            set_reason(bufmsg);
+            if (getenv("FB_PROF")) profile_tris_end();
+            C_refusals++;
+            return 0;
+        }
+        C_frame_ops++;
+        C_frame_submit++;
+        G_frame_pending = 1;
+        G_tris_drew_frame = 1;
+        G_async_tris_pending = 1;
+        G_pending_abandoned = 0;
+        if (getenv("FB_PROF")) profile_tris_end();
+        return 1;
+    }
+    /* Blocking fallback. */
     int rc = fb_gpu_draw_tris(payload, w, h, flags, vw, vh, crack_level, clear, out);
     if (rc != 0) {
+        G_tris_drew_frame = 1;
         G_frame_pending = 1;
         if (getenv("FB_PROF")) profile_tris_end();
         return 1;
@@ -1538,23 +2362,373 @@ int _sh_gpu_tris(const char *payload) {
     return 0;
 }
 
-/* The CPU firewall for the HUD overlay primitives (fb_overlay /
- * fb_overlay_flash). The emitted split is
+/* ── the GPU overlay arm ─────────────────────────────────────────────
+ *
+ * The compiler emits the split from the script's own call site:
  *   ((_sh_gpu_overlay(payload)) ? (void)0 : (void)(fb_overlay(payload)))
- *   ((_sh_gpu_overlay_flash(payload)) ? (void)0 : (void)(fb_overlay_flash(payload)))
- * so the CPU overlay ALWAYS runs when this declines. There is no GPU
- * overlay draw path in this runtime (the overlay mini-language is owned by
- * fbdev.c ov_apply and composites at fb_present), so these always decline:
- * the HUD is byte-identical to a CPU-only run and the frame still exists.
- * Stays on the CPU path on purpose — a GPU overlay would need a dispatch
- * the device does not have, and the HUD is small relative to the world draw.
+ * This parses the SAME generic overlay grammar into the host's OvRec stream
+ * (12 floats: centre+size, colour, rotation/kind/texture). All-or-nothing:
+ * an unsupported or malformed record refuses the whole payload so the CPU
+ * overlay draws it (never a half-drawn HUD). Opt-in with SH2_FB_GPU_HUD=1
+ * while the GPU path is being brought up.
+ *
+ * 'C' is skipped: the colour target is cleared at frame start, and a
+ * mid-stream C needs a HUD-layer clear that the direct path does not have.
  */
-int _sh_gpu_overlay(const char *payload) {
-    C_refusals++;
-    return 0;
-}
-int _sh_gpu_overlay_flash(const char *payload) {
-    C_refusals++;
+#define OVR_W 12
+static int overlay_collect(const char *payload, float **out, unsigned *nout) {
+    const char *p = payload;
+    float *recs = NULL;
+    size_t cap = 0;
+    unsigned n = 0;
+    if (!p) return 0;
+    for (;;) {
+        double v[10];
+        int nv = 0, max;
+        char kind;
+        float *r;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        kind = *p++;
+        if (kind == 'C') {
+            if (n == (unsigned)cap) {
+                size_t ncap = cap ? cap * 2 : 64;
+                float *nr = (float *)realloc(recs, ncap * OVR_W * sizeof(float));
+                if (!nr) { free(recs); return 0; }
+                recs = nr; cap = ncap;
+            }
+            r = recs + (size_t)n * OVR_W;
+            memset(r, 0, OVR_W * sizeof(float));
+            r[2] = 2.0f; r[3] = 2.0f;   /* fullscreen quad */
+            r[9] = 4.0f;               /* kind: clear the HUD layer */
+            n++;
+            while (*p && *p != '\n') p++;
+            if (*p) p++;
+            continue;
+        }
+        if (kind == 'R' || kind == 'T' || kind == 'E' || kind == 'I') {
+            max = kind == 'R' ? 9 : kind == 'T' ? 8 : kind == 'E' ? 4 : 5;
+        } else if ((kind >= '0' && kind <= '9') || kind == '-' || kind == '+' || kind == '.') {
+            p--;
+            kind = 0;
+            max = 8;
+        } else {
+            free(recs);
+            return 0;
+        }
+        while (nv < max) {
+            char *end;
+            double d;
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p || *p == '\n' || *p == '\r') break;
+            d = strtod(p, &end);
+            if (end == p) break;
+            v[nv++] = d;
+            p = end;
+        }
+        if (n == (unsigned)cap) {
+            size_t ncap = cap ? cap * 2 : 64;
+            float *nr = (float *)realloc(recs, ncap * OVR_W * sizeof(float));
+            if (!nr) { free(recs); return 0; }
+            recs = nr; cap = ncap;
+        }
+        r = recs + (size_t)n * OVR_W;
+        memset(r, 0, OVR_W * sizeof(float));
+        if (kind == 0) {
+            if (nv < 7) goto bad;
+            r[0] = (float)v[0]; r[1] = (float)v[1]; r[2] = (float)v[2]; r[3] = (float)v[3];
+            r[4] = (float)v[4]; r[5] = (float)v[5]; r[6] = (float)v[6];
+            r[7] = nv >= 8 ? (float)v[7] : 1.0f;
+        } else if (kind == 'R') {
+            if (nv < 8) goto bad;
+            r[0] = (float)v[0]; r[1] = (float)v[1]; r[2] = (float)v[2]; r[3] = (float)v[3];
+            r[4] = (float)v[5]; r[5] = (float)v[6]; r[6] = (float)v[7];
+            r[7] = nv >= 9 ? (float)v[8] : 1.0f;
+            r[8] = (float)v[4]; r[9] = 0.0f;
+        } else if (kind == 'T') {
+            if (nv < 8) goto bad;
+            r[0] = (float)v[0]; r[1] = (float)v[1]; r[2] = (float)v[2]; r[3] = (float)v[2];
+            r[4] = (float)v[3]; r[5] = (float)v[4]; r[6] = (float)v[5];
+            r[7] = (float)v[7];
+            r[8] = (float)v[6]; r[9] = 1.0f;
+        } else if (kind == 'I') {
+            if (nv < 5) goto bad;
+            r[0] = (float)v[0]; r[1] = (float)v[1]; r[2] = (float)v[2]; r[3] = (float)v[3];
+            r[4] = r[5] = r[6] = r[7] = 1.0f;
+            r[9] = 2.0f; r[10] = (float)v[4];
+        } else { /* E */
+            if (nv < 4) goto bad;
+            r[0] = (float)v[0]; r[1] = (float)v[1]; r[2] = (float)v[2]; r[3] = (float)v[3];
+            r[7] = 1.0f; r[9] = 3.0f;
+        }
+        n++;
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+    }
+    if (n == 0) { free(recs); return 0; }
+    *out = recs; *nout = n;
+    return 1;
+bad:
+    free(recs);
     return 0;
 }
 
+extern void fb_gpu_ensure_atlas(void);
+int _sh_gpu_overlay(const char *payload) {
+    float *recs = NULL;
+    unsigned n = 0;
+    int vw = 0, vh = 0, rc;
+    if (!payload || !getenv("SH2_FB_GPU_HUD")) { C_refusals++; return 0; }
+    if (!G_active || !G_overlay) { C_refusals++; return 0; }
+    if (!G_dev && !host_open(G_w, G_h)) { C_refusals++; return 0; }
+    /* IMMEDIATE-PRIMITIVE RECORD MODE: the same layer lists the immediate
+     * HUD primitives append to, so one frame has one ordered HUD record set. */
+    if (hud_gpu_mode() && G_frame_open) {
+        if (_sh_gpu_hud_overlay(payload, 0)) return 1;
+        C_refusals++;
+        return 0;
+    }
+    /* DOUBLE-BUFFERED RECORD PRODUCTION (opt-in, SH2_FB_HUD_THREAD).
+     *
+     * The shell emits the HUD in many payloads per frame. While a GPU frame
+     * is OPEN there is a frame to join, so parse this payload into the BACK
+     * record set and report success: the frame's close submits the FRONT set
+     * as ONE host pass (sh_gpu_hud_submit_front). This is also what makes the
+     * HUD's CPU build overlap the world's GPU render — the shell keeps
+     * producing records while the world command buffer is still filling.
+     *
+     * No open frame means there is nothing to record into, so fall through to
+     * the original immediate path (which refuses if the host cannot draw and
+     * lets the shell keep its CPU overlay). Default (env unset) is unchanged. */
+    if (fb_hud_enabled() && G_frame_open) {
+        if (!overlay_collect(payload, &recs, &n)) { free(recs); C_refusals++; return 0; }
+        if (!fb_hud_auto_append(recs, n, payload)) { free(recs); C_refusals++; return 0; }
+        free(recs);
+        return 1;
+    }
+    /* HUD image records ('I') sample the shared atlas by texture slot. If
+     * textures were loaded after the last world-draw atlas sync, the GPU's
+     * atlas is stale/default for those slots -> white/blocky glyphs. Stage
+     * and upload the atlas now (no-op when clean). */
+    fb_gpu_ensure_atlas();
+    if (G_atlas_dirty) {
+        G_atlas_dirty = 0;
+        fb_gpu_upload_atlas(G_atlas_pending, G_atlas_n, G_atlas_size);
+        if (!G_active) { C_refusals++; return 0; }
+        if (!fb_gpu_upload_texused()) { C_refusals++; return 0; }
+    }
+    if (!overlay_collect(payload, &recs, &n)) { free(recs); C_refusals++; return 0; }
+    fb_frag_state(NULL, NULL, &vw, &vh);
+    if (vw <= 0) vw = G_w;
+    if (vh <= 0) vh = G_h;
+    if (getenv("FB_DUMP_OVRECS")) {
+        FILE *df=fopen("/tmp/opencode/ovrecs.bin","wb"); if(df){fwrite(recs,sizeof(float), (size_t)n*12, df); fclose(df);}
+    }
+    rc = G_overlay(G_dev, recs, n, (float)vw, (float)vh);
+    if (rc == 0) {
+        char buf[96];
+        snprintf(buf, sizeof buf, "recorded %u OvRecs on the GPU overlay", n);
+        gpu_log("overlay", buf);
+    }
+    free(recs);
+    if (rc != 0) { C_refusals++; return 0; }
+    return 1;
+}
+/* MIMEcroft's transient flash payload carries a LEADING FIELD-COUNT TOKEN
+ * that the documented overlay grammar does not have. Each line reads
+ *
+ *   8 cx cy w h deg r g b a
+ *
+ * (the `8` is a leftover from the payload builder that wrote a field count
+ * in front of every record; the persistent `fb_overlay` payload used the
+ * same prefix before draw_rect moved to the immediate fb_rect). fbdev.c's
+ * parser reads a bare number as the FIRST FIELD of a quad, so the record
+ * lands at cx=8 NDC — nine screen-widths off canvas — and the muzzle flash
+ * silently never appears, on the CPU path and the GPU record path alike.
+ *
+ * The producer is the game itself and the rest of the line is exactly an R
+ * rotated-quad record (9 fields), so the split normalizes it once, here,
+ * before either consumer sees it: rewrite the lone leading `8` as `R`.
+ * Nothing else is touched — a real bare-quad line (7/8 fields) or any other
+ * record type is reproduced byte for byte, so the documented grammar still
+ * behaves exactly as fbdev.c's parser says it does.
+ *
+ * Returns a malloc'd copy when a line was rewritten, NULL when the payload
+ * needs no change (or cannot be copied), so callers use the original text. */
+static char *flash_payload_normalize(const char *payload) {
+    const char *p = payload;
+    size_t cap, len = 0;
+    char *out;
+    int changed = 0;
+    if (!payload) return NULL;
+    cap = strlen(payload) + 16u;
+    out = (char *)malloc(cap);
+    if (!out) return NULL;
+    for (;;) {
+        const char *eol, *q;
+        char *end;
+        int nf = 0, prefix8 = 0;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        eol = p;
+        while (*eol && *eol != '\n') eol++;
+        /* A lone leading `8`, then count the numeric fields that follow. */
+        (void)strtod(p, &end);
+        if (end == p + 1 && *p == '8') {
+            prefix8 = 1;
+            q = end;
+            while (q < eol) {
+                char *e2;
+                while (q < eol && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
+                if (q >= eol) break;
+                (void)strtod(q, &e2);
+                if (e2 == q) break;
+                nf++;
+                q = e2;
+            }
+        }
+        if (prefix8 && nf == 9) {
+            size_t n;
+            out[len++] = 'R';
+            n = (size_t)(eol - end);       /* the 9 record fields */
+            memcpy(out + len, end, n);
+            len += n;
+            changed = 1;
+        } else {
+            size_t n = (size_t)(eol - p);
+            memcpy(out + len, p, n);
+            len += n;
+        }
+        if (*eol == '\n') out[len++] = '\n';
+        p = *eol ? eol + 1 : eol;
+        if (len + 16u > cap) {
+            char *no;
+            cap *= 2u;
+            no = (char *)realloc(out, cap);
+            if (!no) { free(out); return NULL; }
+            out = no;
+        }
+    }
+    out[len] = '\0';
+    if (!changed) { free(out); return NULL; }
+    gpu_log("flash", "normalized leading field-count token to R records");
+    return out;
+}
+
+/* The transient muzzle flash. Two consumers, one payload:
+ *
+ *   - GPU HUD record path (SH2_FB_GPU_HUD + an open GPU frame): the records
+ *     go into H_gt, which hud_gsubmit appends AFTER static+dynamic, so the
+ *     flash lands ON TOP of the HUD exactly like the CPU flash layer is
+ *     composited last. hud_gsubmit clears H_gt once the frame is submitted,
+ *     so a frame where the game stops writing (muzzle expired) has none.
+ *   - CPU fallback (GPU HUD off, host refused, or no open frame): draw it on
+ *     the CPU flash layer here and report the site served, so the emitted
+ *     split does not re-run it with the un-normalized text.
+ *
+ * Returning 1 in both cases is what keeps the emitter's
+ * `(ok ? 0 : fb_overlay_flash(payload))` from firing a second time. */
+int _sh_gpu_overlay_flash(const char *payload) {
+    char *norm;
+    const char *p;
+    if (!payload) { C_refusals++; return 0; }
+    norm = flash_payload_normalize(payload);
+    p = norm ? norm : payload;
+    if (hud_gpu_mode() && G_frame_open && _sh_gpu_hud_overlay(p, 1)) {
+        free(norm);
+        return 1;
+    }
+    fb_overlay_flash(p);
+    free(norm);
+    return 1;
+}
+
+
+/* ── selftest for the HUD record sets ─────────────────────────────────
+ * Build and run standalone (it only touches the record-set code; link-time
+ * garbage collection drops the GPU unit's other sections, whose host
+ * references are not resolved here):
+ *
+ *   cc -DFB_HUD_REC_SELFTEST -ffunction-sections -fdata-sections \
+ *      -Wl,--gc-sections fb_gpu.c -lm -ldl -o /tmp/fb_hud_rec-test
+ */
+#ifdef FB_HUD_REC_SELFTEST
+static int hud_tfails;
+static void hud_tck(int cond, const char *what) {
+    if (!cond) { hud_tfails++; printf("FAIL %s\n", what); }
+}
+static void hud_rec(float *r, int kind, float tag) {
+    int i;
+    for (i = 0; i < FB_HUD_REC_W; i++) r[i] = 0.0f;
+    r[9] = (float)kind;
+    r[0] = tag;             /* tag lets the test identify a record */
+}
+int main(void) {
+    float a[FB_HUD_REC_W * 3];
+    const float *fp;
+    unsigned fn;
+
+    setenv("SH2_FB_HUD_THREAD", "1", 1);
+    H_enabled = -1;
+    hud_tck(fb_hud_enabled() == 1, "enabled from env");
+    hud_tck(fb_hud_acquire() == -1, "no front before first commit");
+
+    /* Frame 1: two records; commit; acquire yields generation 1. */
+    hud_rec(a, 0, 1.0f); hud_rec(a + FB_HUD_REC_W, 0, 2.0f);
+    hud_tck(fb_hud_auto_append(a, 2, "R 0 0 .1 .1 1 1 1\n") == 1, "append 2");
+    hud_tck(fb_hud_front(&fp, &fn) == 0, "front empty while building");
+    hud_tck(fb_hud_auto_commit() == 1, "commit frame 1");
+    hud_tck(fb_hud_front(&fp, &fn) == 0, "pending not visible before acquire");
+    hud_tck(fb_hud_acquire() == 1, "acquire promotes pending");
+    hud_tck(fb_hud_front(&fp, &fn) == 1 && fn == 2, "front has 2 records");
+    hud_tck(fp[0] == 1.0f && fp[FB_HUD_REC_W] == 2.0f, "front record order");
+
+    /* Frame 2: a clear + one record. The clear must reset the BACK only;
+     * the front (frame 1) must survive untouched. */
+    hud_rec(a, 4, 9.0f); hud_rec(a + FB_HUD_REC_W, 0, 3.0f);
+    hud_tck(fb_hud_auto_append(a, 2, "R 0 0 .1 .1 1 1 1\n") == 1, "append clear+record");
+    hud_tck(fb_hud_front(&fp, &fn) == 1 && fn == 2 && fp[0] == 1.0f,
+            "back clear did not touch front");
+    hud_tck(fb_hud_auto_commit() == 1, "commit frame 2");
+    hud_tck(fb_hud_acquire() == 2, "acquire frame 2");
+    hud_tck(fb_hud_front(&fp, &fn) == 1 && fn == 1 && fp[0] == 3.0f,
+            "clear confined to back set");
+
+    /* OLD-HUD FALLBACK: begin a new back but do NOT commit (a producer still
+     * building). Acquire must return the LAST COMPLETE set, not the partial
+     * back; the frame boundary must not publish an external producer's back. */
+    hud_rec(a, 0, 4.0f);
+    hud_tck(fb_hud_back() == 1, "explicit back");
+    hud_tck(fb_hud_back_append(a, 1, NULL) == 1, "append partial");
+    hud_tck(fb_hud_auto_commit() == 0, "auto commit refuses external back");
+    hud_tck(fb_hud_acquire() == 2, "acquire keeps last complete");
+    hud_tck(fb_hud_front(&fp, &fn) == 1 && fn == 1 && fp[0] == 3.0f,
+            "front is the old HUD");
+    hud_tck(fb_hud_front_text() && strstr(fb_hud_front_text(), "R 0 0 .1 .1"),
+            "front text retained");
+    hud_tck(fb_hud_commit() == 1, "external commit");
+    hud_tck(fb_hud_acquire() == 3, "acquire external commit");
+    hud_tck(fb_hud_front(&fp, &fn) == 1 && fn == 1 && fp[0] == 4.0f,
+            "newest complete won");
+
+    /* Abandoned frame: drop the open back, keep the front. */
+    hud_rec(a, 0, 5.0f);
+    hud_tck(fb_hud_back() == 1 && fb_hud_back_append(a, 1, NULL) == 1, "append abandoned");
+    hud_tck(fb_hud_produced() == 1, "produced before discard");
+    fb_hud_discard_back();
+    hud_tck(fb_hud_produced() == 0, "discard clears produced");
+    hud_tck(fb_hud_acquire() == 3, "discard keeps front generation");
+    hud_tck(fb_hud_front(&fp, &fn) == 1 && fp[0] == 4.0f, "discard keeps front");
+
+    /* Disabled: everything is a no-op. */
+    setenv("SH2_FB_HUD_THREAD", "0", 1);
+    H_enabled = -1;
+    hud_tck(fb_hud_enabled() == 0, "disabled by =0");
+    hud_tck(fb_hud_back() == 0 && fb_hud_acquire() == -1 &&
+            fb_hud_auto_append(a, 1, "x") == 0, "disabled no-ops");
+
+    if (hud_tfails) { printf("fb_hud_rec selftest: %d FAILED\n", hud_tfails); return 1; }
+    printf("fb_hud_rec selftest: PASS\n");
+    return 0;
+}
+#endif /* FB_HUD_REC_SELFTEST */

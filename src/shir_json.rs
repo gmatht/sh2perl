@@ -27,25 +27,44 @@ pub fn shir_to_shir_json(prog: &IrProgram) -> String {
     // caller (the C frontend) already populated them from its own type
     // analysis (the shell lift's verdicts don't apply to a C-produced
     // IR).
+    let stats = std::env::var_os("SH2_TIMING").is_some();
+    let ph = |name: &str, t: std::time::Instant| {
+        if stats {
+            eprintln!("sh2: timing:   a1json/{name} {:.3}s", t.elapsed().as_secs_f64());
+        }
+    };
+    let t0 = std::time::Instant::now();
     let mut prog = prog.clone();
+    ph("clone", t0);
+    let mut t = std::time::Instant::now();
     if prog.var_types.is_empty() {
         prog.var_types = crate::shir::analyze_var_types(&prog);
     }
+    ph("var_types", t);
+    t = std::time::Instant::now();
     if prog.var_lengths.is_empty() {
         prog.var_lengths = crate::shir::analyze_string_lengths(&prog);
     }
+    ph("string_lengths", t);
+    t = std::time::Instant::now();
     if prog.var_const.is_empty() {
         prog.var_const = crate::shir::analyze_var_const(&prog);
     }
+    ph("var_const", t);
+    t = std::time::Instant::now();
     if prog.var_lifetimes.is_empty() {
         prog.var_lifetimes = crate::shir_passes::lifetime::analyze_var_lifetimes(&prog);
     }
+    ph("lifetimes", t);
+    t = std::time::Instant::now();
     if prog.var_nospace.is_empty() {
         prog.var_nospace = crate::shir::analyze_var_nospace(&prog);
     }
     if prog.var_bash_env.is_empty() {
         prog.var_bash_env = crate::shir::analyze_var_bash_env(&prog);
     }
+    ph("nospace+bash_env", t);
+    t = std::time::Instant::now();
     // A1 `Ident` arith reads (core request zsh-sh-go-20260813-155123):
     // in-body arith reads of a NUMERIC-LIFTED `for` loop variable are
     // exported as `{"type":"Ident","name":…}` — the estree renderer
@@ -58,9 +77,13 @@ pub fn shir_to_shir_json(prog: &IrProgram) -> String {
     let numeric = crate::shir::numeric_lift_vars(&prog);
     let (string, _ascii) = crate::shir::string_lift_vars(&prog, &numeric);
     let (num, str) = crate::shir::analyze_loop_var_refs(&prog, &numeric, &string);
+    ph("lift_verdicts", t);
+    t = std::time::Instant::now();
     let lifted: std::collections::HashSet<String> =
         num.union(&str).cloned().collect();
     rewrite_loop_var_idents(&mut prog.stmts, &lifted);
+    ph("rewrite_idents", t);
+    t = std::time::Instant::now();
     // shIR markup: mark loops provably run at least once (`"runs": true`)
     // so every backend consuming the A1 contract knows the body always
     // runs (the estree backend uses it to skip its ran/last tracking).
@@ -76,7 +99,11 @@ pub fn shir_to_shir_json(prog: &IrProgram) -> String {
     for sub in prog.subs.iter_mut() {
         crate::transforms::builtin::transform(&mut sub.body);
     }
-    program_json(&prog, CONTRACT_VERSION).to_string()
+    ph("builtin", t);
+    t = std::time::Instant::now();
+    let out = program_json(&prog, CONTRACT_VERSION).to_string();
+    ph("json_build+to_string", t);
+    out
 }
 
 /// "Raw" export for the frontend/optimizer boundary (plan §2.3):

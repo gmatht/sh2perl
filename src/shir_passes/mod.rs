@@ -85,6 +85,11 @@ pub mod pattern;
 /// mutates nothing and no transform registry entry exists (there is no IR
 /// change to gate); the driver reads the verdicts for `--check`.
 pub mod gpu_lift;
+/// Shader exactness contract: `#@shader exact|approx=…|fallback=cpu`
+/// source pragmas (block-scoped, lexically inherited), the default policy,
+/// device-capability resolution, and the `--shader-report` diagnostic.
+/// Analysis-only; the GLSL renderer reads the accepted hints.
+pub mod shader_exact;
 pub mod restructure;
 /// Frontend numeric typing: the A2 `Int` verdicts as a set (see the module doc).
 pub mod frontend_types;

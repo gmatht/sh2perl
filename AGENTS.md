@@ -43,6 +43,22 @@ self-contained).
   (`ENOENT`, `EISDIR`, ...).
 - Roadmap: the workspace plan (PLAN.md) is the authority.
 
+## MIMEcroft runtime data is generated
+
+`runtime/fbdev_program_gen.h` is generated from
+`bash-o4/MIMEcroft_fb.sh` through otranspiler by
+`bash-o4/tools/gen_cube_tables.py`. It carries the cube tables and the
+fragment/projection parameters. It is a build artifact, not committed
+source: `bash-o4/build.rs` regenerates it before compiling, so a clean
+checkout builds without a manual step. Do not edit it, and do not paste its
+values into `fbdev.c`, Rust or GLSL by hand. The fixed shaders in
+`bash-o4/src/fb_frag.rs` and the oracle/tris GLSL in `bash-o4/src/fb_spv/`
+also consume generated values. At generation time the oracle/tris GLSL is
+rendered from `MIMEcroft_fb.sh` through otranspiler by the same generator;
+SPIR-V is then compiled from that GLSL by `cargo test --test fb_spv_regen`,
+not emitted by the bash script at runtime. Change the bash script, then run
+the generator from the workspace root; `--check` must pass.
+
 ## Guardrails (learned the hard way)
 
 - The IR refactor must be **strictly output-preserving** — run the corpus

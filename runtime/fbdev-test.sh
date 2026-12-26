@@ -18,6 +18,17 @@ export FBWIN=off
 
 rc=0
 
+# fbdev_program_gen.h is a generated build artifact. On a clean checkout
+# create it from the bash script before anything reads it (the generator
+# falls back to parsing the script when bash-O4 is not built yet).
+GEN=../../bash-o4/tools/gen_cube_tables.py
+if [ ! -f fbdev_program_gen.h ] && [ -f "$GEN" ]; then
+    if ! python3 "$GEN"; then
+        echo "fbdev-test: cannot generate fbdev_program_gen.h" >&2
+        exit 1
+    fi
+fi
+
 # FACE_N (the back-face-cull normals) is a second statement about the
 # cube geometry CUBE_P/CUBE_I already carry, and a wrong one removes
 # VISIBLE faces rather than drawing bad ones — the silhouette oracle
@@ -33,6 +44,10 @@ if ! tools/fbdev-frame-diff.sh; then rc=1; fi
 
 for CC in cc tcc; do
     echo "== $CC =="
+    if ! command -v "$CC" >/dev/null 2>&1; then
+        echo "  SKIP: $CC is not installed"
+        continue
+    fi
     rm -f /tmp/fbdev-test-$CC
     # shellcheck disable=SC2086
     # fbwin.c is on the line because fbdev.c now CALLS it: fb_present
