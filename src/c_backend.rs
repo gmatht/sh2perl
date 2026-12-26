@@ -11228,8 +11228,16 @@ impl Render {
                 } else if *op == "/" || *op == "%" {
                     // Strength-reduce power-of-2 divisors: % 2^k -> & (2^k-1),
                     // / 2^k -> >> k. Eliminates ~30-cycle div (1-cycle and/shift).
+                    // Sound ONLY for a provably non-negative dividend: for
+                    // negative v the mask disagrees with signed `%` in
+                    // comparisons (`v % 2 == 1` is false at v=-1, mask true)
+                    // and `>>` floors where `/` truncates. Without the proof
+                    // the signed path below stays exact.
                     if let crate::ir::ArithAst::Num(d) = rhs.as_ref() {
-                        if *d > 0 && (*d & (*d - 1)) == 0 {
+                        if *d > 0
+                            && (*d & (*d - 1)) == 0
+                            && self.arith_proven_nonneg(lhs)
+                        {
                             if *op == "%" {
                                 let mask = *d - 1;
                                 return format!("((unsigned long long)({l}) & {mask}ull)");
@@ -39304,8 +39312,15 @@ mod tests {
         let mut prog = empty_prog(vec![assign("v", cast(A::Num(1))), assign("v", rhs)]);
         prog.var_types = vec![("v".to_string(), crate::ir::IrType::Int)];
         let c = shir_to_c(&prog);
+        // The contract is the NATIVE store and no GMP division chain.
+        // The exact operator spelling is not the contract: `28 / 2` and
+        // its sound strength reduction `28 >> 1` are the same value, and
+        // the reduction fires because 28 is a proven non-negative constant.
         assert!(
-            c.contains("mpz_set_si(v, (long long)((unsigned long long)(28) / (unsigned long long)(2)))"),
+            c.contains("mpz_set_si(v, ((unsigned long long)(28) >> 1u))")
+                || c.contains(
+                    "mpz_set_si(v, (long long)((unsigned long long)(28) / (unsigned long long)(2)))"
+                ),
             "division bigint store not native:\n{c}"
         );
         assert!(
@@ -43937,8 +43952,12 @@ mod tests {
         // _sh_xstrdup explicitly (fail-stop, never NULL-on-OOM that
         // flows to a print guard as empty output) — no bare strdup
         // calls, no macro hiding the check. A capture+echo program has
-        // strdup sites; pure arithmetic has none.
-        let src = "x=$(echo hi); echo \"$x\"";
+        // strdup sites; pure arithmetic has none. The capture must be
+        // DYNAMIC (`$(echo $y)`): a constant `$(echo hi)` now folds to a
+        // literal in const-capture-fold, which correctly leaves the C
+        // backend with no strdup sites at all — the no-site case is
+        // covered by src2 below.
+        let src = "x=$(echo $y); echo \"$x\"";
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = crate::shir::ast_to_ir(&cmds);
         let out = shir_to_c(&prog);

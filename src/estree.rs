@@ -6960,7 +6960,14 @@ mod tests {
         // the capture value (the runtime capture always yields a string) —
         // no store round-trip. A pure echo capture lowers all the way to a
         // native join; other captures keep the await sh2.capture call.
-        let json3 = to_json("x=$(echo hi)");
+        //
+        // `x` MUST BE READ for the capture to survive: a write to a var that
+        // is never read is dead code and is correctly eliminated (an empty
+        // body), so the bare `x=$(echo hi)` form can never contain an
+        // AssignmentExpression and asserting one there pins nothing. Reading
+        // it back (`y=$x`) is what makes the lifted write observable, and it
+        // is the shape the corpus actually exercises.
+        let json3 = to_json("x=$(echo hi)\ny=$x\necho $y");
         assert!(json3.contains("\"type\":\"AssignmentExpression\""));
         // the pure echo capture folds to a single literal (the join of one
         // literal arg is the literal itself — no runtime join machinery)
@@ -7511,20 +7518,23 @@ greet");
     }
 
     #[test]
-    fn nested_param_default_chain_lowers_to_getvar_ternaries() {
+    fn nested_param_default_chain_lowers_to_store_read_ternaries() {
         // ${var:-${default:-${fallback:-$(echo "computed")}}} — the
         // nested chain: the runtime's expandWord would spawn bash for
-        // the $(echo) cmdsub; the native is a getVar ternary chain (one
-        // per level, `_g`-scratched) with the literal echo default. No
-        // param call, no spawn.
+        // the $(echo) cmdsub; the native is a `_g`-scratched ternary
+        // chain of store reads, one per level, with the literal echo
+        // default. No param call, no spawn.
         let json = to_json("echo \"${var:-${default:-${fallback:-$(echo \"computed\")}}}\"");
-        // the never-written `var` level reads through the runtime getVar
-        // dispatch ONCE (the `_g`-scratched primary — the DCE-safety
-        // fallback: the optimizer may have eliminated the only write while
-        // preserving the param read, so a folded "" primary would be
-        // unsound); the nested default levels read via the native store
-        // read (env-fallback property reads — no getVar dispatch)
-        assert_eq!(json.matches("\"name\":\"getVar\"").count(), 1);
+        // every plain-ident level — the never-written `var` primary
+        // included — reads through store_var_read_no_fold's native
+        // `sh2.vars.n ?? process.env.n ?? ''` into the `_g` scratch: the
+        // runtime getVar's exact plain-name decision inlined (the env
+        // fallback is what keeps it DCE-safe — never the "" fold, which
+        // parameter-expansion-nested.sh proved unsound for nested reads).
+        // Eligible plain names keep no getVar dispatch call at all.
+        assert_eq!(json.matches("\"name\":\"getVar\"").count(), 0, "{json}");
+        assert_eq!(json.matches("\"name\":\"env\"").count(), 3, "every level keeps the env fallback: {json}");
+        assert!(json.contains("\"name\":\"_g\""));
         assert!(json.contains("computed"));
         assert!(!json.contains("\"name\":\"param\""));
         assert!(!json.contains("unsupported"));
@@ -7537,10 +7547,10 @@ greet");
         assert!(!json2.contains("\"name\":\"param\""));
         // a ${NAME} plain-ref default lowers to the native store read too
         let json3 = to_json("echo ${MOUNTPOINT:-${NAME}}");
-        // the never-written MOUNTPOINT level reads through the same
-        // DCE-safety getVar fallback (once); the live NAME level reads
-        // natively
-        assert_eq!(json3.matches("\"name\":\"getVar\"").count(), 1);
+        // both levels — never-written MOUNTPOINT and live NAME — are
+        // eligible plain idents, so both read natively (store_var_read_no_fold,
+        // env fallback kept; no getVar dispatch call)
+        assert_eq!(json3.matches("\"name\":\"getVar\"").count(), 0, "{json3}");
         assert!(!json3.contains("\"name\":\"param\""));
     }
 

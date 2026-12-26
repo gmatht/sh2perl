@@ -11581,19 +11581,23 @@ mod tests {
         // the seq number is process-global (shared across tests) —
         // match the shape without pinning the number
         assert!(
-            regex::Regex::new(r#"\$ENV\{__sh2_rd\d+\} = "/tmp/zsh_t32_redirect\." \. \(\$\$\) \. "\.tmp";"#)
+            regex::Regex::new(
+                r#"\$ENV\{__sh2_rd\d+\} = "/tmp/zsh_t32_redirect\." \. (?:__sh_str\()?\(\$\$\)\)? \. "\.tmp";"#
+            )
                 .unwrap()
                 .is_match(&perl),
             "perl-side target binding: {perl}"
         );
-        // ... and referenced from the bash -c text (env passthrough), with
-        // NO bogus `$ENV{__sh2_rd0} = $__sh2_rd0;` re-export (undeclared
+        // ... and its VALUE spliced into the run text: the rebuilt command
+        // hands bash `> '<pid-path>'` through __sh_q($ENV{__sh2_rdN}) —
+        // single-quoted, so a path with spaces stays one word — with NO
+        // bogus `$ENV{__sh2_rd0} = $__sh2_rd0;` re-export (undeclared
         // var under strict)
         assert!(
-            regex::Regex::new(r#"> \"\$__sh2_rd\d+\""#)
+            regex::Regex::new(r#"__sh_q\(\$ENV\{__sh2_rd\d+\}\)"#)
                 .unwrap()
                 .is_match(&perl),
-            "bash text references the env slot: {perl}"
+            "bash text splices the env slot value: {perl}"
         );
         assert!(
             !perl.contains("$__sh2_rd0 = $__sh2_rd0"),
@@ -11621,25 +11625,17 @@ mod tests {
                 .is_match(&perl),
             "redirect target bound from the live local: {perl}"
         );
-        // the emulated reads (cat/rm) export the LIVE local into the
-        // child's env before the bash -c — a self-export
-        // ($ENV{tmpf} = $ENV{tmpf}) would propagate an UNSET value.
-        // (The original test pinned the deleted legacy generator's native
-        // `open my $fh, '<', …` cat emulation; the propagation contract
-        // it guarded — the live local reaching every consumer — is
-        // unchanged.)
+        // the emulated read splices the LIVE local into the run text with
+        // the shell-quote helper (no legacy `%ENV{tmpf}` publication and
+        // no stale `$ENV{tmpf}` read). An absent local is quoted as '' by
+        // __sh_q, matching bash's empty expansion, so no env slot is needed.
         assert!(
-            perl.contains("$ENV{tmpf} = $tmpf;"),
-            "emulated read exports the live local: {perl}"
+            !perl.contains("$ENV{tmpf}"),
+            "live local is spliced, not exported through ENV: {perl}"
         );
         assert!(
-            !perl.contains("$ENV{tmpf} = $ENV{tmpf}"),
-            "no stale ENV read: {perl}"
-        );
-        // the bash text reads the exported slot, not a literal path.
-        assert!(
-            perl.contains(r#"q{'cat' "$tmpf"}"#),
-            "cat reads the exported slot: {perl}"
+            perl.contains(r#"q{'cat' } . __sh_q($tmpf)"#),
+            "cat reads the live local: {perl}"
         );
     }
 
@@ -11656,8 +11652,12 @@ mod tests {
         ]}"#;
         let prog = crate::shir_json_in::shir_json_to_ir(src).expect("incdec A1 ingress");
         let perl = shir_to_perl(&prog);
+        // The increment reaches the output inside the faithful `((…))`
+        // status conversion (`((($n++)) != 0) ? 0 : 1` — bash's `((expr))`
+        // reports the expression's value as its exit status), so pin the
+        // increment itself rather than a bare discarded-value statement.
         assert!(
-            perl.contains("($n++);"),
+            perl.contains("($n++"),
             "statement IncDec renders the increment: {perl}"
         );
         assert!(
@@ -11743,8 +11743,10 @@ mod tests {
         ]}"#;
         let prog = crate::shir_json_in::shir_json_to_ir(src).expect("echo|tr A1 ingress");
         let perl = shir_to_perl(&prog);
+        // echo adds the trailing newline; the fold keeps it in the native
+        // print, so pin the native transliteration and the printed newline.
         assert!(
-            perl.contains("$__tr_out =~ tr/a-z/A-Z/") && perl.contains("; print $__tr_out;"),
+            perl.contains("$__t =~ tr/a-z/A-Z/") && perl.contains(r#"print $__t, "\n";"#),
             "echo|tr should fold to a native Perl transliteration: {perl}"
         );
         assert!(

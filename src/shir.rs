@@ -57062,10 +57062,13 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
     }
 
     /// A literal before a brace on a SEPARATE source word stays a separate
-    /// argv word: `mkdir -p a/{x,y}` is `-p a/x a/y`, never `-pa/x`.
+    /// argv word: `echo -p a/{x,y}` is `-p a/x a/y`, never `-pa/x`.
+    /// (`mkdir -p` now lowers natively to File::Path::make_path, so `-p`
+    /// no longer appears in its output; echo keeps argv native and pins
+    /// the same word-separation contract.)
     #[test]
     fn brace_prefix_does_not_glue_a_separate_word() {
-        let src = "mkdir -p a/{x,y}\n";
+        let src = "echo -p a/{x,y}\n";
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = ast_to_ir(&cmds);
         let perl = crate::ir::shir_to_perl(&prog);
