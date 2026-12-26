@@ -59,7 +59,7 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 | 37 | `lane_private.rs` | 62 | — | 9 MAPPED tests (`acc_written_in_chain_vetoes`, `call_in_chain_vetoes`, `cast_wrapped_collatz_classifies`, …) | 7 rows (`lane_private.acc_write_recording`, `lane_private.cast_peel`, …) | `lane_private.rs:62:40` |
 | 38 | `lifetime.rs` | 73 | — | 13 MAPPED tests (`arith_assign_is_def`, `arrow_body_after_expr_span`, `declare_counts_as_def`, …) | — | `lifetime.rs:73:40` |
 | 39 | `list_folds.rs` | 12 | — | 6 MAPPED tests (`empty_expansion_is_refused`, `echo_arg_fans_out`, `glob_magic_pattern_is_kept`, …) | — | `list_folds.rs:12:40` |
-| 40 | `loop_int_lift.rs` | 23 | — | 6 MAPPED tests (`lifts_int_typed_loop`, `lifts_when_the_body_is_arithmetic`, `refuses_leading_zero_and_non_decimal`, …); 3 UNMIRRORED | 4 rows (`loop_int_lift.leading_zero`, `loop_int_lift.lifted_value_off_by_one`, …) | `loop_int_lift.rs:23:40` |
+| 40 | `loop_int_lift.rs` | 115 | — | 6 MAPPED tests (`lifts_int_typed_loop`, `lifts_when_the_body_is_arithmetic`, `refuses_leading_zero_and_non_decimal`, …); 3 UNMIRRORED | 4 rows (`loop_int_lift.leading_zero`, `loop_int_lift.lifted_value_off_by_one`, …) | `loop_int_lift.rs:115:40` |
 | 41 | `loop_opt.rs` | 21 | — | 8 MAPPED tests (`invariant_arith_hoists_counter_arith_stays`, `clobbered_target_blocks_hoist`, `counter_dependent_derived_blocks_only_itself`, …) | `loop_opt.hoist_disabled` | `loop_opt.rs:21:40` |
 | 42 | `maskable.rs` | 89 | — | 6 MAPPED tests (`bare_is_inf`, `const_dividends`, `linear_threshold_math`, …); 1 UNMIRRORED | — | `maskable.rs:89:200` |
 | 43 | `method_lowerings.rs` | 29 | — | — (12 UNMIRRORED) | — | `method_lowerings.rs:29:40` |
@@ -105,7 +105,7 @@ must go red; **gate entry** = the `MODELS` entry (`file.rs:count:rlimit`).
 ## Totals
 
 - registered (synced) law models: **81**
-- verified obligations asserted by the gate: **2358**
+- verified obligations asserted by the gate: **2450**
 - source tests executed as pins: **612** MAPPED (distinct tests)
 - pins with no isolating source test: **73** UNMIRRORED
 - mutation rows over synced models: **82**

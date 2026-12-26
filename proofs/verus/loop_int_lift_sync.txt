@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: loop_int_lift
-# source sha: loop_int_lift=19a0f53c35d6  proof sha: 6988022240d8
+# source sha: loop_int_lift=5e4b63faa374  proof sha: 7fbf864937dc
 
 [pins]
 pin pin_all_canonical_lifts -> test lifts_int_typed_loop: MAPPED
@@ -29,7 +29,7 @@ guard invariant eval_agrees: PRESENT
 guard law premise !stmt_text_reads(body, var): PRESENT
 
 [counts]
-proof-fns: 18
+proof-fns: 74
 pins: 12
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

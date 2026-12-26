@@ -11984,47 +11984,55 @@ shown non-vacuous by breaking its guard (red), then restoring the source.
   arm both lift. A rewritten statement neither merges with nor drops its
   neighbours.
 
-### `loop_int_lift.rs` (23 verified) — the canonical text
+### `loop_int_lift.rs` (115 verified) — full-fidelity text→int lift
 
-- `canonical_int` refuses `""`, refuses a non-ASCII-digit character (`1:`),
-  and accepts `0`. The empty and non-digit cases are guarded twice (a length
-  check, then the parse), so the red mutation breaks the length/digit guard
-  together with the parse.
-- **The law.** `lift_sound`: for every canonical element `s`, every `k` with
-  `k == canonical_value(s)`, and every body with no text read of the loop
-  variable, `eval(body, var := Text(s)) == eval(body, var := Int(k))`. The
-  model keeps both views of a value (`num`, `txt`), so the body guard is
-  load-bearing: where the body reads the variable as text the two views
-  differ and no rewrite is sound. `lift_iter_sound` lifts the law to a whole
-  literal list.
-- **Negative control (measured 2026-12-12).** `no_leading_zero` weakened to
-  `true` (`"007"` accepted): `verification results:: 19 verified, 3 errors`,
-  failing `lift_elem(.. [0,7]) == None`, `pin_leading_zero_refused` and
-  `pin_lift_fires`. Restored byte-identically; `22 verified, 0 errors`.
-- **Mutation rows (2026-12-12).** Two source guards now have a row in
-  `harness/pin-mutations.tsv`, and each turns its own test red on a real
-  build:
-  - `loop_int_lift.leading_zero` — the leading-zero refusal
-    (`digits.starts_with('0')` → `'9'`) reddens
-    `refuses_leading_zero_and_non_decimal`.
-  - `loop_int_lift.text_read_guard` — the body guard dropped
-    (`&& !stmts_read_as_text(body, var)`) reddens
-    `refuses_when_the_body_uses_the_var_as_text`.
-  Both rows were run with `pin-mutation-sweep.sh --only`, which reports
-  `1 red, 0 vacuous, 0 broken`. The ledger cap moved down with them: 742 →
-  739.
-- **Executed witness (2026-12-13).** `pin_lift_keeps_value_live` is the
-  twelfth pin and the first GENERATED one: `pin_specs/loop_int_lift.json`
-  names the witness, a `loop_int_lift` family in `gen_pin_tests.py` builds
-  `for i in 1 2 3; do : $(( i + 1 )); done` as `IrStmt`s, and the generated
-  `src/transforms/loop_int_lift_pin_tests.rs` calls the REAL
-  `transform_with_types` with the INT verdict. It asserts `changed`, the
-  elements `Int(1) Int(2) Int(3)`, the body kept, and the lifted int still
-  LIVE in `i + 1`. The manifest row is generated (`MAPPED`) and its `exec`
-  row is `PASS`; 12/12 pins pass. Anti-vacuity: sweep row
-  `loop_int_lift.lifted_value_off_by_one` (the lift emits `v + 1`) reddens
-  this test and restores the source byte-identically. Baseline 22 → 23
-  verified (`loop_int_lift.rs:23:40`).
+    verus --triggers-mode silent --rlimit 40 proofs/verus/loop_int_lift.rs
+    -> verification results:: 115 verified, 0 errors
+
+`transforms/loop_int_lift.rs` rewrites a `for` loop over a literal list of
+canonical decimal strings to `Int` elements when the caller's INT verdict
+names the loop variable and the body never reads it as text. The model is
+now a full-fidelity mirror of that transform, not a shadow body language:
+
+- **Inputs and refusals.** `canonical_int` over byte strings models every
+  source branch: optional `-`, non-empty ASCII digits, leading zero refused
+  except `"0"`, i64 range, and `"-0"` refused. `mentions_var` models the
+  `$i` / `${i` / bare-spelling checks; `expr_reads_as_text` and
+  `stmts_read_as_text` cover every live `IrExpr`/`IrStmt` arm, including the
+  fail-closed `Ext` and unknown-statement arms.
+- **Traversal.** `lift_stmts` / `lift_stmt` mirror the recursive walk: the
+  For arm (verdict + body guard + all-or-nothing list rewrite), ForInit,
+  While, DoWhile, If (with elsifs), Case, Try, Function/Block/Subshell/
+  Background, Redirect and Pipeline all recurse; leaf statements are
+  unchanged (`lift_non_for_leaf_unchanged`); `lift_does_not_enter_expr_closures`
+  records that expression closures are not traversed by the source; the
+  `changed` flag is exact (`lift_stmts_no_change_unchanged`,
+  `lift_changes_set_changed`); empty INT verdicts return the input unchanged
+  (`transform_empty_noop`).
+- **Laws.** `lift_items_some_iff_ok` and `lift_items_values` show the list
+  rewrite fires exactly on all-canonical lists and emits each element's
+  integer value in order (`lift_items_refuses_bad` for one bad element).
+  `lift_stmt_for_arm` gives the For arm output and changed bit.
+  `lift_for_semantics` combines the transform result with the semantic law
+  `lift_sound` over the real AST guard: for every canonical spelling `s` and
+  its value `k`, a body that passes `stmts_read_as_text` observes the same
+  value under `Val::Text(s)` and `Val::Int(k)` (`stmt_agrees` / `eval_agrees`).
+- **Fidelity pins.** All 12 pin names are kept: 9 MAPPED and executed in the
+  manifest (including the generated `pin_lift_keeps_value_live`, which drives
+  the real transform on `for i in 1 2 3; do : $(( i + 1 )); done`), 3
+  UNMIRRORED by design (`"0"`, `""`, abstract digit > 9).
+- **Negative control (measured 2026-12-27).** Model mutant row
+  `drop_negation` drops `!` from the For arm's body guard
+  (`&& !stmts_read_as_text(body, var)` → `&& stmts_read_as_text(body, var)`):
+  `114 verified, 1 error` in `lift_stmt_for_arm` (proof sha
+  `7fbf864937dc…`). The source-side mutation rows
+  `loop_int_lift.leading_zero`, `loop_int_lift.text_read_guard` and
+  `loop_int_lift.lifted_value_off_by_one` still break their named tests and
+  restore the source byte-identically.
+- **Scope.** Walked fields only; the caller's verdict set construction and
+  backend consumers are premises/outside the model; `OtherExpr`/`OtherStmt`
+  are the conservative fail-closed shapes (the source's statement `_` arm
+  and a future expression node).
 
 ### `strip.rs` (38 verified) — the continue splice
 
