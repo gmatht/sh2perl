@@ -18149,6 +18149,9 @@ mod tests {
 
     #[test]
     fn const_string_test_folds_only_with_size_opt() {
+        let _szg = crate::shir::SIZE_OPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // `[ "a" = "a" ]` is decidable at render time: the constant RHS
         // cannot carry glob metachars, so the sh2 `=`-fallback pattern
         // machinery must not fire — no __sh_glob_like/__sh_fnmatch.
@@ -18185,6 +18188,9 @@ mod tests {
 
     #[test]
     fn glob_rhs_keeps_the_runtime_probe() {
+        let _szg = crate::shir::SIZE_OPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // A metachar-bearing RHS still needs the glob fallback, and a
         // VARIABLE rhs is only decidable at runtime — both keep the probe
         // (the sh2 evalTest contract; the go-sh frontend lowers
@@ -18199,6 +18205,9 @@ mod tests {
 
     #[test]
     fn status_wrapper_stripped_in_condition_position() {
+        let _szg = crate::shir::SIZE_OPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // the `{ let __b = E; __SH_RC.store(..); __b }` wrapper exists to
         // land the test's status in `$?`; an `if` resets __SH_RC itself,
         // so in condition position the store is dead and the wrapper goes.
@@ -19255,6 +19264,10 @@ mod tests {
     /// `-Og` ones this rule is about, then restore it.
     #[test]
     fn literal_literal_ops_are_widened() {
+        let _szg = crate::shir::SIZE_OPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::shir::set_size_opt(false);
         // NOTE: `-Os` is a process-global other tests flip, and the
         // literal-only subtree below FOLDS under it. Both accepted shapes
         // therefore carry the suffix — the invariant pinned is that a

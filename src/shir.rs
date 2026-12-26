@@ -117,6 +117,11 @@ pub fn size_opt_enabled() -> bool {
     SIZE_OPT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Serializes every test that flips [`SIZE_OPT`], because cargo runs tests
+/// on parallel threads and the flag is process-global.
+#[cfg(test)]
+pub(crate) static SIZE_OPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `-Oz`: golf for output SIZE. `-Os` plus a renderer text pass that
 /// strips what humans need but compilers don't: full-line `//`
 /// comments, indentation/blank lines, and long renderer-owned
