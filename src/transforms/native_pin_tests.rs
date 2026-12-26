@@ -1019,6 +1019,50 @@ fn pin_dollar_question_word_stays_literal() {
     let _ = &stmt;
 }
 
+/// Manifest row: `pin pin_ne_blank_lines_are_printed` in shir_native_perl_emit_sync.txt.
+/// A blank record is printed once per record: the old fold skipped every empty line when the input ended in a newline; Perl prints the prefix for a blank line too
+#[test]
+fn pin_ne_blank_lines_are_printed() {
+    let mut st = sf_pipe("a\n\nb\n", "perl", &["-ne", "chomp; print \"P $_\\n\""]);
+    assert!(native_perl_ne_stmt(&mut st), "the perl -ne fold must fire");
+    let text = sf_text(&st);
+    let (got, status) = sf_print(&text);
+    assert_eq!(text, "P a\nP \nP b\n");
+    let (bsh, bst) = sf_sh("printf 'a\\n\\nb\\n' | perl -ne 'chomp; print \"P $_\\n\"'");
+    assert_eq!(bsh, got, "bash agrees with the fold");
+    assert_eq!(bst, status);
+}
+
+/// Manifest row: `pin pin_ne_non_chomp_keeps_newline` in shir_native_perl_emit_sync.txt.
+/// Without chomp, Perl's $_ keeps the record newline, so the handler prints one extra newline per terminated record; the old fold wrongly treated this as the chomp form
+#[test]
+fn pin_ne_non_chomp_keeps_newline() {
+    let mut st = sf_pipe("a\nb\n", "perl", &["-ne", "print \"P $_\\n\""]);
+    assert!(native_perl_ne_stmt(&mut st), "the perl -ne fold must fire");
+    let text = sf_text(&st);
+    let (got, status) = sf_print(&text);
+    assert_eq!(text, "P a\n\nP b\n\n");
+    let (bsh, bst) = sf_sh("printf 'a\\nb\\n' | perl -ne 'print \"P $_\\n\"'");
+    assert_eq!(bsh, got, "bash agrees with the fold");
+    assert_eq!(bst, status);
+}
+
+/// Manifest row: `pin pin_ne_prefix_dollar_refused` in shir_native_perl_emit_sync.txt.
+/// A $ in the prefix would interpolate in Perl; perl_print_prefix refuses it, so the fold keeps the shell-out
+#[test]
+fn pin_ne_prefix_dollar_refused() {
+    let mut st = sf_pipe("a\n", "perl", &["-ne", "print \"$x $_\\n\""]);
+    assert!(!native_perl_ne_stmt(&mut st), "this handler must keep the shell-out");
+}
+
+/// Manifest row: `pin pin_ne_bad_suffix_refused` in shir_native_perl_emit_sync.txt.
+/// Text after $_ (an identifier suffix) would change Perl's print; perl_print_prefix refuses it, so the fold keeps the shell-out
+#[test]
+fn pin_ne_bad_suffix_refused() {
+    let mut st = sf_pipe("a\n", "perl", &["-ne", "print \"P $_x\\n\""]);
+    assert!(!native_perl_ne_stmt(&mut st), "this handler must keep the shell-out");
+}
+
 /// Manifest row: `pin pin_xargs_appends_one_word` in shir_native_pipelines_sync.txt.
 /// the join is A, B, CONTENT; the fold then writes the slurped word's own newline AND one more, so the emitted Perl prints a trailing blank line bash does not (found by this test)
 #[test]

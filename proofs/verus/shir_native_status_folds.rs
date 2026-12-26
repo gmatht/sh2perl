@@ -45,7 +45,7 @@
 //        path (where both are 0) and for the DIRECTORY case that makes `-r`
 //        load-bearing; the missing-path divergence is pinned and measured.
 //
-//  ── the laws as landed (71 verified, 0 errors) ─────────────────────────
+//  ── the laws as landed (73 verified, 0 errors) ─────────────────────────
 //
 //    let_value_law                        the emitted expression == bash `let`
 //    let_status_agrees_when_nonzero       status preserved off the zero result
@@ -59,6 +59,9 @@
 //    subshell_status_law_when_eval_succeeds  the fold's 0 is bash's 0 on success
 //    perl_e_law                           the ARGV the code sees is bash's
 //    perl_ne_law                          per-line bytes, both handler forms
+//                                         (chomp vs plain; blank lines kept)
+//    chomp_changes_terminated_bytes        the two handler forms differ
+//    blank_lines_are_kept                  empty records are printed
 //    bash_script_law                      the Arg lines and the `$#` count
 //    sort_keeps_every_line                sort is a permutation (either flag)
 //
@@ -833,74 +836,137 @@ pub proof fn env_reading_code_is_refused(mentions_env: bool)
 // ───────────────────────────────────────────────────────── §8  `perl -ne` ─
 //
 // `native_perl_ne_stmt` (1933): `echo LIT | perl -ne 'print "P $_\n"'` (or
-// `'chomp; print …'`) becomes a native print of P + each line.
+// `'chomp; print …'`) becomes a native print of P + each line. The model
+// states the corrected per-line bytes: `chomp;` emits prefix + line + "\n";
+// without `chomp;` the record's own newline stays in `$_`, so a terminated
+// record emits prefix + line + "\n\n"; a final unterminated record emits one
+// "\n" either way; blank lines are printed, not skipped.
 
-/// The PASS: for each input line, the prefix, the line, and a newline. A
-/// `chomp;` handler drops the line's own newline first, so the emitted text is
-/// the same either way (the source's `push('\n')` after every line).
-pub open spec fn pass_ne(lines: Seq<Seq<int>>, prefix: Seq<int>, chomp: bool) -> Seq<Seq<int>>
+/// The PASS: one element per input line. `terminated` says the last line ended
+/// in a newline; without `chomp;` a terminated line emits its own newline plus
+/// the print's newline.
+pub open spec fn pass_ne_t(
+    lines: Seq<Seq<int>>,
+    prefix: Seq<int>,
+    chomp: bool,
+    terminated: bool,
+) -> Seq<Seq<int>>
     decreases lines.len(),
 {
     if lines.len() == 0 {
         Seq::empty()
+    } else if lines.len() == 1 {
+        if !chomp && terminated {
+            seq![prefix + lines[0] + seq![10, 10]]
+        } else {
+            seq![prefix + lines[0] + seq![10]]
+        }
     } else {
-        seq![prefix + lines[0] + seq![10]] + pass_ne(
-            lines.subrange(1, lines.len() as int),
-            prefix,
-            chomp,
-        )
+        if !chomp {
+            seq![prefix + lines[0] + seq![10, 10]]
+                + pass_ne_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated)
+        } else {
+            seq![prefix + lines[0] + seq![10]]
+                + pass_ne_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated)
+        }
     }
 }
 
-/// The SHELL: `$_` carries the line WITH its newline; `print "P $_"` would
-/// print `P` + line + newline (one per line), and `chomp; print "P $_\n"`
-/// prints `P` + line + newline too — the two handlers agree on the bytes,
-/// which is exactly why the fold can handle both.
-pub open spec fn bash_ne(lines: Seq<Seq<int>>, prefix: Seq<int>, chomp: bool) -> Seq<Seq<int>>
+pub open spec fn pass_ne(lines: Seq<Seq<int>>, prefix: Seq<int>, chomp: bool) -> Seq<Seq<int>> {
+    pass_ne_t(lines, prefix, chomp, true)
+}
+
+/// The SHELL: `$_` carries the line WITH its newline; `chomp;` drops it, and
+/// `print "P $_\n"` adds the handler's literal newline. Without `chomp;` the
+/// record newline stays, so a terminated line prints one extra newline; a
+/// final unterminated record has no newline to keep or drop.
+pub open spec fn bash_ne_t(
+    lines: Seq<Seq<int>>,
+    prefix: Seq<int>,
+    chomp: bool,
+    terminated: bool,
+) -> Seq<Seq<int>>
     decreases lines.len(),
 {
     if lines.len() == 0 {
         Seq::empty()
-    } else if chomp {
-        seq![prefix + lines[0] + seq![10]] + bash_ne(
-            lines.subrange(1, lines.len() as int),
-            prefix,
-            chomp,
-        )
+    } else if lines.len() == 1 {
+        if !chomp && terminated {
+            seq![prefix + (lines[0] + seq![10]) + seq![10]]
+        } else {
+            seq![prefix + lines[0] + seq![10]]
+        }
     } else {
-        // `$_` already ends in a newline: prefix + $_ + "\n"
-        seq![prefix + lines[0] + seq![10]] + bash_ne(
-            lines.subrange(1, lines.len() as int),
-            prefix,
-            chomp,
-        )
+        let dollar = if chomp { lines[0] } else { lines[0] + seq![10] };
+        seq![prefix + dollar + seq![10]]
+            + bash_ne_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated)
     }
 }
 
-/// **The law**: the fold's per-line output is bash's, for both handler forms.
+pub open spec fn bash_ne(lines: Seq<Seq<int>>, prefix: Seq<int>, chomp: bool) -> Seq<Seq<int>> {
+    bash_ne_t(lines, prefix, chomp, true)
+}
+
+/// **The law**: the fold's per-line output is Perl's, for both handler forms:
+/// `chomp;` and plain differ by the record newline on every terminated line,
+/// and a final unterminated line is the same on both sides.
+pub proof fn perl_ne_law_t(
+    lines: Seq<Seq<int>>,
+    prefix: Seq<int>,
+    chomp: bool,
+    terminated: bool,
+)
+    ensures
+        pass_ne_t(lines, prefix, chomp, terminated)
+            == bash_ne_t(lines, prefix, chomp, terminated),
+    decreases lines.len(),
+{
+    if lines.len() == 0 {
+    } else if lines.len() == 1 {
+        if !chomp && terminated {
+            assert(prefix + lines[0] + seq![10, 10]
+                == prefix + (lines[0] + seq![10]) + seq![10]);
+        }
+    } else {
+        perl_ne_law_t(lines.subrange(1, lines.len() as int), prefix, chomp, terminated);
+        if !chomp {
+            assert(prefix + lines[0] + seq![10, 10]
+                == prefix + (lines[0] + seq![10]) + seq![10]);
+        }
+    }
+}
+
 pub proof fn perl_ne_law(lines: Seq<Seq<int>>, prefix: Seq<int>, chomp: bool)
     ensures
         pass_ne(lines, prefix, chomp) == bash_ne(lines, prefix, chomp),
-    decreases lines.len(),
 {
-    if lines.len() == 0 {
-    } else {
-        perl_ne_law(lines.subrange(1, lines.len() as int), prefix, chomp);
-    }
+    perl_ne_law_t(lines, prefix, chomp, true);
 }
 
-/// The `chomp;` recognition is what the fold keys on; the model records that
-/// the two handler forms produce the same bytes (so recognising both is sound
-/// rather than a guess).
-pub proof fn chomp_does_not_change_the_bytes(lines: Seq<Seq<int>>, prefix: Seq<int>)
+/// The `chomp;` recognition is load-bearing: without it a terminated line
+/// prints the extra record newline, so the two handler forms DIFFER (the old
+/// model wrongly said they agreed; fixed 2026-12-25).
+pub proof fn chomp_changes_terminated_bytes()
     ensures
-        bash_ne(lines, prefix, true) == bash_ne(lines, prefix, false),
-    decreases lines.len(),
+        bash_ne(seq![seq![104, 105]], seq![62, 32], true)
+            == seq![seq![62, 32, 104, 105, 10]],
+        bash_ne(seq![seq![104, 105]], seq![62, 32], false)
+            == seq![seq![62, 32, 104, 105, 10, 10]],
 {
-    if lines.len() == 0 {
-    } else {
-        chomp_does_not_change_the_bytes(lines.subrange(1, lines.len() as int), prefix);
-    }
+    assert(bash_ne(seq![seq![104, 105]], seq![62, 32], true)
+        == seq![seq![62, 32, 104, 105, 10]]) by (compute);
+    assert(bash_ne(seq![seq![104, 105]], seq![62, 32], false)
+        == seq![seq![62, 32, 104, 105, 10, 10]]) by (compute);
+}
+
+/// A blank line (and an unterminated final line) is still printed: no skip.
+pub proof fn blank_lines_are_kept()
+    ensures
+        pass_ne(seq![seq![], seq![97]], seq![80], true)
+            == seq![seq![80, 10], seq![80, 97, 10]],
+{
+    assert(pass_ne(seq![seq![], seq![97]], seq![80], true)
+        == seq![seq![80, 10], seq![80, 97, 10]]) by (compute);
 }
 
 /// A non-trivial prefix is what makes the fold's output differ from the input:

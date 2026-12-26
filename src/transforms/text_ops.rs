@@ -1553,9 +1553,16 @@ fn join_echo_args(args: &[IrExpr]) -> Option<IrExpr> {
 // ── cut ──────────────────────────────────────────────────────────────
 
 fn try_lower_cut(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
-    let args_str: Vec<&str> = args.iter().filter_map(|a| {
-        if let IrExpr::Str(s, _) = a { Some(s.as_str()) } else { None }
-    }).collect();
+    // Every argument must be a literal string: a dynamic word cannot be
+    // checked for -d/-f/-s here, so it refuses instead of being dropped.
+    let mut args_str: Vec<&str> = Vec::with_capacity(args.len());
+    for a in args {
+        if let IrExpr::Str(s, _) = a {
+            args_str.push(s.as_str());
+        } else {
+            return None;
+        }
+    }
 
     let mut delimiter = ",".to_string();
     let mut fields_str = "";
@@ -3332,14 +3339,19 @@ fn try_lower_param_op(args: &[IrExpr], arrays: &std::collections::HashSet<String
 
 /// `echo X | grep -q P` → StringContains(X, P) — the substring test.
 fn try_lower_grep(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
-    // Only the grep -q P (quiet substring test) shape.
-    let strs: Vec<&str> = args.iter().filter_map(|a| match a {
-        IrExpr::Str(s, _) => Some(s.as_str()),
-        IrExpr::Interpolate(p) if p.len() == 1 => {
-            if let InterpPart::Lit(s) = &p[0] { Some(s.as_str()) } else { None }
+    // Only the grep -q P (quiet substring test) shape. Every argument must
+    // be a literal string: a dynamic word cannot be checked here, so it
+    // refuses instead of being dropped.
+    let mut strs: Vec<&str> = Vec::with_capacity(args.len());
+    for a in args {
+        match a {
+            IrExpr::Str(s, _) => strs.push(s.as_str()),
+            IrExpr::Interpolate(p) if p.len() == 1 => {
+                if let InterpPart::Lit(s) = &p[0] { strs.push(s.as_str()); } else { return None; }
+            }
+            _ => return None,
         }
-        _ => None,
-    }).collect();
+    }
     // args like ["-q", "wor"] → quiet + literal pattern
     if strs.len() == 2 && strs[0] == "-q" {
         let pattern = IrExpr::Str(strs[1].to_string(), StrStyle::DoubleQuoted);

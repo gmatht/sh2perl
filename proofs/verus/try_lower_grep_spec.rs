@@ -3,21 +3,17 @@
 // `try_lower_grep` decides whether a `grep ARGS` stage lowers to the
 // `StringContains` node. It accepts only the quiet literal substring test:
 //
-//   - the source collects the literal-string arguments with a `filter_map`:
-//     an `IrExpr::Str` is kept, and an `IrExpr::Interpolate` with exactly one
-//     `InterpPart::Lit` is kept; every other argument is DROPPED from the
-//     list, not refused.
-//   - the collected list must have exactly two elements and the first must
+//   - EVERY argument must be a literal string: `IrExpr::Str`, or an
+//     `IrExpr::Interpolate` with exactly one `InterpPart::Lit`. Any other
+//     argument refuses at once (a dynamic word cannot be checked here; it
+//     used to be dropped by `filter_map`, so `grep -q $x pat` wrongly
+//     lowered).
+//   - the argument list must have exactly two elements and the first must
 //     be `-q`; the second is the literal pattern.
 //   - the `StringContains` node must be offered (`offered("StringContains")`).
 //
 // Accepted, the result is `StringContains { text, pattern }`; the model
 // returns `Some(true)` for that one node shape.
-//
-// A source quirk follows from `filter_map` and is pinned: a non-literal
-// argument between two literal ones is dropped, so `grep -q $x pat` still
-// presents the two literal strings `-q` and `pat` and is accepted. The
-// model keeps that behaviour exactly; it is not a proof of intent.
 //
 // NOT MODELLED: the distinction between `IrExpr::Str` and a single-literal
 // `IrExpr::Interpolate` (both arrive as `Some(s)`), the IR extraction beyond
@@ -30,18 +26,14 @@ use vstd::prelude::*;
 
 verus! {
 
-/// The source's `filter_map(...).collect()`: the literal strings in argument
-/// order, with non-literal arguments dropped.
-pub open spec fn filtered(args: Seq<Option<Seq<char>>>, i: int) -> Seq<Seq<char>>
+/// Every argument is a literal string (the source's per-argument check).
+pub open spec fn all_literal(args: Seq<Option<Seq<char>>>, i: int) -> bool
     decreases (args.len() - i) as nat,
 {
     if i >= args.len() {
-        Seq::empty()
+        true
     } else {
-        match args[i] {
-            Some(s) => seq![s].add(filtered(args, i + 1)),
-            None => filtered(args, i + 1),
-        }
+        args[i].is_some() && all_literal(args, i + 1)
     }
 }
 
@@ -52,8 +44,9 @@ pub open spec fn try_lower_grep_spec(
     args: Seq<Option<Seq<char>>>,
     offered: bool,
 ) -> Option<bool> {
-    let strs: Seq<Seq<char>> = filtered(args, 0);
-    if strs.len() == 2 && strs[0] == seq!['-', 'q'] {
+    if !all_literal(args, 0) {
+        None
+    } else if args.len() == 2 && args[0] == Some(seq!['-', 'q']) {
         if offered {
             Some(true)
         } else {
@@ -87,23 +80,36 @@ pub proof fn accepted_shape(
 {
 }
 
-/// Anything accepted has exactly two literal arguments after the
-/// `filter_map`, and the first is `-q`.
+/// Anything accepted has only literal arguments, exactly two of them, and
+/// the first is `-q`.
 pub proof fn accepted_is_q_pair(
     args: Seq<Option<Seq<char>>>,
     offered: bool,
 )
     ensures
         try_lower_grep_spec(args, offered).is_some()
-            ==> filtered(args, 0).len() == 2
-                && filtered(args, 0)[0] == seq!['-', 'q'],
+            ==> all_literal(args, 0)
+                && args.len() == 2
+                && args[0] == Some(seq!['-', 'q']),
+{
+}
+
+/// Any non-literal argument refuses the command.
+pub proof fn non_literal_refuses(
+    args: Seq<Option<Seq<char>>>,
+    offered: bool,
+)
+    requires
+        !all_literal(args, 0),
+    ensures
+        try_lower_grep_spec(args, offered).is_none(),
 {
 }
 
 // ── pins: accepted shapes ─────────────────────────────────────────────
 
 pub proof fn accepted_pins() {
-    reveal_with_fuel(filtered, 12);
+    reveal_with_fuel(all_literal, 12);
 
     // The quiet literal substring test.
     assert(try_lower_grep_spec(
@@ -120,47 +126,46 @@ pub proof fn accepted_pins() {
     assert(try_lower_grep_spec(
         seq![Some(seq!['-', 'q']), Some(seq!['-', 'x'])], true)
         == Some(true));
-
-    // Quirk: `filter_map` drops non-literal arguments, so a non-literal
-    // middle argument leaves the two literal strings `-q` and `pat`.
-    assert(try_lower_grep_spec(
-        seq![Some(seq!['-', 'q']), None, Some(seq!['w', 'o', 'r'])], true)
-        == Some(true));
 }
 
 // ── pins: refusals keep the original command ──────────────────────────
 
 pub proof fn refusal_pins() {
-    reveal_with_fuel(filtered, 12);
+    reveal_with_fuel(all_literal, 12);
 
     // No arguments, a lone flag, or a lone pattern all refuse.
     assert(try_lower_grep_spec(seq![], true).is_none());
     assert(try_lower_grep_spec(seq![Some(seq!['-', 'q'])], true).is_none());
     assert(try_lower_grep_spec(seq![Some(seq!['w', 'o', 'r'])], true).is_none());
 
-    // A third literal argument (a file operand, or another flag) refuses:
-    // `filter_map` keeps it, so the collected list is not exactly two.
+    // A third literal argument (a file operand, or another flag) refuses.
     assert(try_lower_grep_spec(
         seq![Some(seq!['-', 'q']), Some(seq!['w']), Some(seq!['f'])], true)
         .is_none());
 
-    // The first collected literal must be `-q`, and only `-q`.
+    // The first literal must be `-q`, and only `-q`.
     assert(try_lower_grep_spec(
         seq![Some(seq!['-', 'i']), Some(seq!['w', 'o', 'r'])], true)
         .is_none());
     let qi: Seq<Option<Seq<char>>> = seq![
         Some(seq!['-', 'q', 'i']), Some(seq!['w', 'o', 'r'])];
-    assert(filtered(qi, 0) == seq![seq!['-', 'q', 'i'], seq!['w', 'o', 'r']]);
-    assert(filtered(qi, 0).len() == 2);
-    assert(filtered(qi, 0)[0].len() == 3);
+    assert(qi.len() == 2);
+    assert(qi[0] == Some(seq!['-', 'q', 'i']));
+    assert(seq!['-', 'q', 'i'].len() == 3);
+    assert(seq!['-', 'q'].len() == 2);
+    assert(qi[0] != Some(seq!['-', 'q']));
     assert(try_lower_grep_spec(qi, true).is_none());
 
-    // A non-literal pattern leaves one literal string, so it refuses.
+    // A non-literal pattern refuses, and a non-literal argument in the
+    // middle refuses even though the literal words are `-q` and `wor`.
     assert(try_lower_grep_spec(
         seq![Some(seq!['-', 'q']), None], true)
         .is_none());
+    assert(try_lower_grep_spec(
+        seq![Some(seq!['-', 'q']), None, Some(seq!['w', 'o', 'r'])], true)
+        .is_none());
 
-    // A non-literal first argument leaves one literal string (or none).
+    // A non-literal first argument refuses.
     assert(try_lower_grep_spec(
         seq![None, Some(seq!['w', 'o', 'r'])], true)
         .is_none());

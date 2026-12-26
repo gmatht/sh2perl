@@ -16857,8 +16857,7 @@ pub fn analyze_big_i53(prog: &IrProgram) -> HashSet<String> {
             // and stays plain Number instead of leaking BigInt into
             // mixed arithmetic.
             (*lo < -SAFE_NUMBER || *hi > SAFE_NUMBER)
-                && *lo != INT_DOMAIN.0
-                && *hi != INT_DOMAIN.1
+                && !(*lo == INT_DOMAIN.0 && *hi == INT_DOMAIN.1)
         })
         .map(|(n, _)| n.clone())
         .collect();
@@ -22743,12 +22742,28 @@ fn arith_to_estree(a: &ArithAst) -> Expr {
                     }),
                 }
             } else if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=") {
-                // bash comparisons yield 0/1; JS yields booleans
+                // bash comparisons yield 0/1; JS yields booleans.
+                // BigInt widening: when one side carries an Int64/UInt64
+                // Cast, widen the other side via arith_bigint_safe_operand so
+                // a direct-Var store read becomes BigInt(read || 0) (exact)
+                // instead of the rounding Number(read) || 0.
+                let lhs_cast = arith_has_cast(lhs);
+                let rhs_cast = arith_has_cast(rhs);
+                let lhs_e = if rhs_cast {
+                    arith_bigint_safe_operand(lhs)
+                } else {
+                    arith_to_estree(lhs)
+                };
+                let rhs_e = if lhs_cast {
+                    arith_bigint_safe_operand(rhs)
+                } else {
+                    arith_to_estree(rhs)
+                };
                 Expr::ConditionalExpression {
                     test: Box::new(Expr::BinaryExpression {
                         operator: op.to_string(),
-                        left: Box::new(arith_to_estree(lhs)),
-                        right: Box::new(arith_to_estree(rhs)),
+                        left: Box::new(lhs_e),
+                        right: Box::new(rhs_e),
                     }),
                     consequent: Box::new(Expr::Literal {
                         value: serde_json::Value::from(1),

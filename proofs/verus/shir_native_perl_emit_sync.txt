@@ -1,9 +1,13 @@
 # verus-sync-coverage manifest: shir_native_perl_emit
-# source sha: shir_native_stmt=73ce7c16b682  proof sha: 848416c2cb31
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: 8e7aa717ad37
 
 [pins]
 pin pin_dollar_question_word_stays_literal -> test pin_dollar_question_word_stays_literal: MAPPED
 pin pin_first_argument_is_first -> test pin_first_argument_is_first: MAPPED
+pin pin_ne_bad_suffix_refused -> test pin_ne_bad_suffix_refused: MAPPED
+pin pin_ne_blank_lines_are_printed -> test pin_ne_blank_lines_are_printed: MAPPED
+pin pin_ne_non_chomp_keeps_newline -> test pin_ne_non_chomp_keeps_newline: MAPPED
+pin pin_ne_prefix_dollar_refused -> test pin_ne_prefix_dollar_refused: MAPPED
 pin pin_unknown_escape_is_refused -> test pin_unknown_escape_is_refused: MAPPED
 
 [guards]
@@ -15,12 +19,13 @@ guard law decode_table_preserves_perl: PRESENT
 guard law refusal_is_conservative (an undefined escape is the character): PRESENT
 guard law code_is_emitted_verbatim (the CODE is not re-quoted): PRESENT
 guard source-side refusal: a non-literal argument keeps the shell-out: STATED
-guard native_perl_ne_stmt line model + its blank-line defect: OUT OF MODEL (recorded in the README)
+guard law ne_prefix_scan_no_sigil (accepted -ne prefix has no variable sigil): PRESENT
+guard law perl_ne_law (per-line bytes == Perl: blank lines kept, chomp vs plain, unterminated last): PRESENT
 guard renderer, parser, Perl runtime @ARGV and program behaviour: OUT OF MODEL
 
 [counts]
-proof-fns: 19
-pins: 3
+proof-fns: 27
+pins: 7
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -33,4 +38,8 @@ pins: 3
 # all suites built; per-test verdicts below
 exec pin_dollar_question_word_stays_literal (pin_dollar_question_word_stays_literal): PASS
 exec pin_first_argument_is_first (pin_first_argument_is_first): PASS
+exec pin_ne_bad_suffix_refused (pin_ne_bad_suffix_refused): PASS
+exec pin_ne_blank_lines_are_printed (pin_ne_blank_lines_are_printed): PASS
+exec pin_ne_non_chomp_keeps_newline (pin_ne_non_chomp_keeps_newline): PASS
+exec pin_ne_prefix_dollar_refused (pin_ne_prefix_dollar_refused): PASS
 exec pin_unknown_escape_is_refused (pin_unknown_escape_is_refused): PASS

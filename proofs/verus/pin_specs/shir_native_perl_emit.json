@@ -48,6 +48,52 @@
       "expect": "@ARGV = (\"a\\$?b\");",
       "bash": "perl -e 'print scalar(@ARGV)' 'a$?b'",
       "note": "The $?-crossing pin on the fold's own word: in a$?b the $ is escaped so Perl cannot interpolate its own last-child status, and the emitted prelude parses back to the same word"
+    },
+    {
+      "pin": "pin_ne_blank_lines_are_printed",
+      "kind": "perl_ne",
+      "input": "a\n\nb\n",
+      "words": [
+        "-ne",
+        "chomp; print \"P $_\\n\""
+      ],
+      "expect": "P a\nP \nP b\n",
+      "bash": "printf 'a\\n\\nb\\n' | perl -ne 'chomp; print \"P $_\\n\"'",
+      "note": "A blank record is printed once per record: the old fold skipped every empty line when the input ended in a newline; Perl prints the prefix for a blank line too"
+    },
+    {
+      "pin": "pin_ne_non_chomp_keeps_newline",
+      "kind": "perl_ne",
+      "input": "a\nb\n",
+      "words": [
+        "-ne",
+        "print \"P $_\\n\""
+      ],
+      "expect": "P a\n\nP b\n\n",
+      "bash": "printf 'a\\nb\\n' | perl -ne 'print \"P $_\\n\"'",
+      "note": "Without chomp, Perl's $_ keeps the record newline, so the handler prints one extra newline per terminated record; the old fold wrongly treated this as the chomp form"
+    },
+    {
+      "pin": "pin_ne_prefix_dollar_refused",
+      "kind": "perl_ne",
+      "input": "a\n",
+      "words": [
+        "-ne",
+        "print \"$x $_\\n\""
+      ],
+      "expect": null,
+      "note": "A $ in the prefix would interpolate in Perl; perl_print_prefix refuses it, so the fold keeps the shell-out"
+    },
+    {
+      "pin": "pin_ne_bad_suffix_refused",
+      "kind": "perl_ne",
+      "input": "a\n",
+      "words": [
+        "-ne",
+        "print \"P $_x\\n\""
+      ],
+      "expect": null,
+      "note": "Text after $_ (an identifier suffix) would change Perl's print; perl_print_prefix refuses it, so the fold keeps the shell-out"
     }
   ]
 }

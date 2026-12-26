@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: lane_private
-# source sha: lane_private=f1a9397e4761  proof sha: 87844edae458
+# source sha: lane_private=f1a9397e4761  proof sha: 32b78bad2131
 
 [pins]
 pin pin_acc_in_chain_vetoes -> test acc_written_in_chain_vetoes: MAPPED
@@ -23,7 +23,7 @@ guard law classify_sound: PRESENT
 guard law acc_is_never_chain_written: PRESENT
 
 [counts]
-proof-fns: 12
+proof-fns: 61
 pins: 9
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

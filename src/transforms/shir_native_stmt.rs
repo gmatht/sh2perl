@@ -2088,15 +2088,29 @@ fn native_perl_ne_stmt(st: &mut IrStmt) -> bool {
     if flag != "-ne" { return false; }
     // Recognize `print "PREFIX $_\n"` and `chomp; print "PREFIX $_\n"`.
     let code = code.trim();
-    let print_part = code.strip_prefix("chomp; ").unwrap_or(code);
+    let (print_part, chomp) = match code.strip_prefix("chomp; ") {
+        Some(rest) => (rest, true),
+        None => (code, false),
+    };
     let Some(inner) = print_part.strip_prefix("print ") else { return false; };
     let Some(prefix) = perl_print_prefix(inner) else { return false; };
     let mut out = String::new();
-    for line in input.split('\n') {
-        if line.is_empty() && input.ends_with('\n') { continue; }
-        out.push_str(&prefix);
-        out.push_str(line);
-        out.push('\n');
+    if !input.is_empty() {
+        let terminated = input.ends_with('\n');
+        let body = input.strip_suffix('\n').unwrap_or(&input);
+        let lines: Vec<&str> = body.split('\n').collect();
+        let last = lines.len() - 1;
+        for (i, line) in lines.iter().enumerate() {
+            out.push_str(&prefix);
+            out.push_str(line);
+            out.push('\n');
+            // Without `chomp`, Perl's `$_` still ends in the record's newline,
+            // so `print "PREFIX $_\n"` writes one more newline. The final
+            // record has no newline when the input is unterminated.
+            if !chomp && !(i == last && !terminated) {
+                out.push('\n');
+            }
+        }
     }
     *st = IrStmt::Block(vec![
         IrStmt::Output {
@@ -2110,28 +2124,39 @@ fn native_perl_ne_stmt(st: &mut IrStmt) -> bool {
 }
 
 /// Extract the literal prefix from a perl `print "PREFIX $_\n"` argument.
+/// The handler must be a double-quoted string of decodable literal prefix
+/// characters followed by `$_`, the two-byte escape `\n` and the closing
+/// quote (surrounding whitespace and one trailing `;` are ignored). A `$` or
+/// `@` in the prefix would interpolate in Perl, and any text after `$_` other
+/// than that closing newline escape would change what Perl prints, so both
+/// refuse the fold.
 fn perl_print_prefix(inner: &str) -> Option<String> {
     let inner = inner.trim();
     let inner = inner.strip_suffix(';').unwrap_or(inner).trim();
-    // Expect `"PREFIX $_\n"` — a double-quoted string ending in `$_`.
-    let inner = inner.strip_prefix('"')?;
-    let end = inner.rfind("$_")?;
-    let prefix = &inner[..end];
-    // The prefix must be a plain literal (no escapes we can't decode).
+    let mut chars = inner.strip_prefix('"')?.chars();
     let mut out = String::new();
-    let mut chars = prefix.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' { out.push(c); continue; }
+    loop {
         match chars.next()? {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            _ => return None,
+            '$' => {
+                if chars.next()? != '_' { return None; }
+                if chars.next()? != '\\' { return None; }
+                if chars.next()? != 'n' { return None; }
+                if chars.next()? != '"' { return None; }
+                if chars.next().is_some() { return None; }
+                return Some(out);
+            }
+            '@' | '"' => return None,
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                _ => return None,
+            },
+            c => out.push(c),
         }
     }
-    Some(out)
 }
 
 /// Lower `bash <script> <args>` where `<script>` is a known simple

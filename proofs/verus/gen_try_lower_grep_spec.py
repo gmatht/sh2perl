@@ -3,16 +3,17 @@
 
 The proof `try_lower_grep_spec.rs` specifies the REAL
 `sh2perl/src/transforms/text_ops.rs::try_lower_grep`: which `grep` shapes
-it accepts (exactly two collected literal arguments, the first `-q`, and an
-offered `StringContains`) and which it refuses (any other collected count
-or first word, and an unoffered `StringContains`).
+it accepts (all arguments literal, exactly two of them, the first `-q`,
+and an offered `StringContains`) and which it refuses (any non-literal
+argument, any other count or first word, and an unoffered `StringContains`).
 
 This script re-extracts `try_lower_grep` from the SOURCE and checks that the
 shapes and order the proof relies on are still present:
 
-  * the literal extraction (`IrExpr::Str` and no other string arm),
-  * the single-literal `Interpolate` arm (`InterpPart::Lit`),
-  * the collected list (`}).collect();`),
+  * the literal-argument buffer (`Vec::with_capacity(args.len())`),
+  * the literal extraction (`IrExpr::Str` and the single-literal
+    `Interpolate` arm),
+  * the non-literal refusal (`_ => return None,`),
   * the two-argument, first `-q` shape (`if strs.len() == 2 &&
     strs[0] == "-q" {`),
   * the `StringContains {` node,
@@ -34,10 +35,11 @@ PROOF = pathlib.Path(__file__).resolve().parent / "try_lower_grep_spec.rs"
 
 # The refusal/acceptance anchors, as (label, whitespace-ignored source text).
 ANCHORS = [
-    ("literal extraction", "IrExpr::Str(s, _) => Some(s.as_str()),"),
+    ("literal buffer", "let mut strs: Vec<&str> = Vec::with_capacity(args.len());"),
+    ("literal extraction", "IrExpr::Str(s, _) => strs.push(s.as_str()),"),
     ("interpolate single", "IrExpr::Interpolate(p) if p.len() == 1 => {"),
-    ("interpolate literal", "if let InterpPart::Lit(s) = &p[0] { Some(s.as_str()) } else { None }"),
-    ("collect", "}).collect();"),
+    ("interpolate literal", "if let InterpPart::Lit(s) = &p[0] { strs.push(s.as_str()); } else { return None; }"),
+    ("non-literal refusal", "_ => return None,"),
     ("two args guard", 'if strs.len() == 2 && strs[0] == "-q" {'),
     ("contains node", "StringContains {"),
     ("offered filter", '.filter(|_| offered("StringContains"));'),
@@ -45,10 +47,11 @@ ANCHORS = [
 ]
 
 ORDER = [
+    "literal buffer",
     "literal extraction",
     "interpolate single",
     "interpolate literal",
-    "collect",
+    "non-literal refusal",
     "two args guard",
     "contains node",
     "offered filter",
@@ -94,11 +97,12 @@ def check_source(body: str) -> list:
 def spec_fragments() -> list:
     """Spec fragments the proof must contain, one per source rule."""
     return [
-        "pub open spec fn filtered(",
+        "pub open spec fn all_literal(",
         "pub open spec fn try_lower_grep_spec(",
         "pub proof fn accepted_means_ok(",
         "pub proof fn accepted_shape(",
         "pub proof fn accepted_is_q_pair(",
+        "pub proof fn non_literal_refuses(",
         "pub proof fn accepted_pins(",
         "pub proof fn refusal_pins(",
     ]

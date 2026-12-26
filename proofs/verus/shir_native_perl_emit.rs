@@ -50,19 +50,25 @@
 //    perl_quote_leaves_no_live_dollar  the ESCAPING direction: no emitted body
 //                              carries a `$` Perl would interpolate, for EVERY
 //                              word (independent of the parser)
+//    ne_prefix_scan_no_sigil   every accepted `-ne` prefix is sigil-free
+//    perl_ne_law               the `-ne` fold's bytes == Perl's per-line bytes
+//                              for every input/prefix/handler form (blank lines
+//                              kept, chomp vs plain, unterminated last record)
 //
 //  ── what is NOT proved here ─────────────────────────────────────────────
 //
-//  * `perl -ne`'s per-line print (`native_perl_ne_stmt`) is NOT a quoting law:
-//    it emits computed OUTPUT, and its law is a line model. It is deliberately
-//    out of this file. RECORDED, NOT PROVED, and found while writing this: the
-//    fold's loop skips every EMPTY line when the input ends with a newline
-//    (`if line.is_empty() && input.ends_with('\n') { continue; }`), while Perl
-//    prints the prefix for a blank line too — so `printf '\n\n' | perl -ne
-//    'print "P $_\n"'` keeps the shell-out only because the producer must be a
-//    literal `echo`/`printf`; for a literal input containing a blank line the
-//    fold would emit one line too few. That is a defect in the fold, not in
-//    this model, and fixing it is not this stage's business.
+//  * `perl -ne`'s per-line print (`native_perl_ne_stmt`) is a line model, not
+//    a quoting law; §6 proves it. While writing it, three defects were found
+//    and fixed in the fold (2026-12-25): the loop skipped every EMPTY line
+//    when the input ended with a newline (Perl prints the prefix for a blank
+//    line too), it treated `print "P $_\n"` (no `chomp;`) as if `chomp;` had
+//    run (Perl keeps the record newline, so the handler prints one more), and
+//    `perl_print_prefix` ignored text after `$_` (e.g. `$_x` or no closing
+//    newline escape) and passed `$`/`@` in the prefix through to Perl's
+//    interpolator. The fixed fold refuses those handlers, distinguishes chomp
+//    from plain, and drops only the split artifact of the final newline; §6's
+//    `perl_ne_law` states the byte equality with Perl's `-ne` loop, blank
+//    lines and unterminated last records included.
 //  * `native_bash_script` computes an argument-demo script's output from
 //    literal args; it emits no quoted Perl source either, so it is out of model
 //    here (its law is that script's output, a different obligation).
@@ -563,6 +569,271 @@ pub proof fn refusal_is_conservative()
 pub proof fn pin_unknown_escape_is_refused()
     ensures fold_dec('q') == None,
 {}
+
+// ──────────────────────────────── §6  the `-ne` fold (`native_perl_ne_stmt`) ──
+//
+// `native_perl_ne_stmt` lowers a literal `echo/printf LIT | perl -ne CODE`
+// pipeline to a native `Output` when CODE is `print "PREFIX $_\n"` or
+// `chomp; print "PREFIX $_\n"`. The handler parser (`perl_print_prefix`, §5's
+// escape table `fold_dec`) accepts only a decodable literal prefix followed by
+// `$_`, the two-byte escape `\n` and the closing quote; a `$`/`@` in the
+// prefix would interpolate in Perl, and trailing text after `$_` would change
+// what Perl prints, so both refuse the fold. The line law states that, for
+// every input, the bytes the fold emits equal the bytes Perl's `-ne` loop
+// with that handler prints: blank records are printed, `chomp;` drops the
+// record newline, without `chomp;` the record newline stays and the print's
+// own newline is added, and a final unterminated record contributes exactly
+// one newline.
+
+/// Scan the handler body after its opening quote, mirroring `perl_print_prefix`:
+/// decodable literal prefix characters until `$_`, then the two-byte escape
+/// `\n` and the closing quote, and nothing after it. A `$` or `@` prefix and a
+/// raw `"` refuse, as does an undefined escape (`fold_dec` is the accepted
+/// table, proved against Perl in §5).
+pub open spec fn ne_prefix_scan(s: Seq<char>) -> Option<Seq<char>>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        None
+    } else if s[0] == '$' {
+        if s.len() == 5 && s[1] == '_' && s[2] == '\\' && s[3] == 'n' && s[4] == '"' {
+            Some(Seq::empty())
+        } else {
+            None
+        }
+    } else if s[0] == '@' || s[0] == '"' {
+        None
+    } else if s[0] == '\\' {
+        if s.len() < 2 {
+            None
+        } else {
+            match fold_dec(s[1]) {
+                Some(c) => match ne_prefix_scan(s.subrange(2, s.len() as int)) {
+                    Some(r) => Some(seq![c].add(r)),
+                    None => None,
+                },
+                None => None,
+            }
+        }
+    } else {
+        match ne_prefix_scan(s.drop_first()) {
+            Some(r) => Some(seq![s[0]].add(r)),
+            None => None,
+        }
+    }
+}
+
+/// A literal string with no variable sigil: Perl reads it as its characters.
+pub open spec fn no_sigil(s: Seq<char>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> s[i] != '$' && s[i] != '@'
+}
+
+/// Every accepted prefix is sigil-free, so Perl cannot interpolate any part
+/// of it; the only `$` in the handler is the `$_` marker.
+pub proof fn ne_prefix_scan_no_sigil(s: Seq<char>, p: Seq<char>)
+    requires ne_prefix_scan(s) == Some(p),
+    ensures no_sigil(p),
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        assert(false);
+    } else if s[0] == '$' {
+        assert(p == Seq::empty());
+    } else if s[0] == '@' || s[0] == '"' {
+        assert(false);
+    } else if s[0] == '\\' {
+        if s.len() < 2 {
+            assert(false);
+        } else {
+            assert(s.subrange(2, s.len() as int).len() == s.len() - 2);
+            match fold_dec(s[1]) {
+                Some(c) => match ne_prefix_scan(s.subrange(2, s.len() as int)) {
+                    Some(r) => {
+                        ne_prefix_scan_no_sigil(s.subrange(2, s.len() as int), r);
+                        assert(c != '$' && c != '@');
+                        assert(p == seq![c].add(r));
+                        assert forall|i: int| 0 <= i < p.len() implies p[i] != '$' && p[i] != '@' by {
+                            if i == 0 {
+                                assert(p[0] == c);
+                            } else {
+                                assert(p[i] == r[i - 1]);
+                                assert(0 <= i - 1 < r.len());
+                            }
+                        }
+                    },
+                    None => assert(false),
+                },
+                None => assert(false),
+            }
+        }
+    } else {
+        match ne_prefix_scan(s.drop_first()) {
+            Some(r) => {
+                ne_prefix_scan_no_sigil(s.drop_first(), r);
+                assert(p == seq![s[0]].add(r));
+                assert(s[0] != '$' && s[0] != '@');
+                assert forall|i: int| 0 <= i < p.len() implies p[i] != '$' && p[i] != '@' by {
+                    if i == 0 {
+                        assert(p[0] == s[0]);
+                    } else {
+                        assert(p[i] == r[i - 1]);
+                        assert(0 <= i - 1 < r.len());
+                    }
+                }
+            },
+            None => assert(false),
+        }
+    }
+}
+
+/// Index of the first newline in `s`, or `s.len()` if there is none.
+pub open spec fn first_nl(s: Seq<char>) -> int
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        0
+    } else if s[0] == '\n' {
+        0
+    } else {
+        1 + first_nl(s.drop_first())
+    }
+}
+
+pub proof fn first_nl_bound(s: Seq<char>)
+    ensures 0 <= first_nl(s) <= s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 && s[0] != '\n' {
+        first_nl_bound(s.drop_first());
+    }
+}
+
+pub proof fn first_nl_char(s: Seq<char>)
+    requires first_nl(s) < s.len(),
+    ensures s[first_nl(s)] == '\n',
+    decreases s.len(),
+{
+    first_nl_bound(s);
+    if s.len() == 0 {
+        assert(false);
+    } else if s[0] == '\n' {
+    } else {
+        first_nl_char(s.drop_first());
+        first_nl_bound(s.drop_first());
+        assert(first_nl(s) == 1 + first_nl(s.drop_first()));
+        assert(0 <= first_nl(s) - 1 < s.drop_first().len());
+        assert(s.drop_first()[first_nl(s) - 1] == s[first_nl(s)]);
+    }
+}
+
+/// The PASS: one record at a time, the prefix, the record content and a
+/// newline; without `chomp` a terminated record keeps its own newline too.
+/// This mirrors the corrected source loop (split at `\n`, drop only the
+/// split artifact of a final newline, never skip a blank record).
+pub open spec fn pass_ne(s: Seq<char>, prefix: Seq<char>, chomp: bool) -> Seq<char>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else {
+        let i = first_nl(s);
+        if 0 <= i && i < s.len() {
+            prefix.add(s.subrange(0, i)).add(seq!['\n'])
+                .add(if chomp { Seq::empty() } else { seq!['\n'] })
+                .add(pass_ne(s.subrange(i + 1, s.len() as int), prefix, chomp))
+        } else {
+            prefix.add(s).add(seq!['\n'])
+        }
+    }
+}
+
+/// The SHELL: Perl's `-ne` loop hands each record (newline included) to the
+/// handler as `$_`. `chomp` removes the trailing newline; `print "P $_\n"`
+/// then adds its literal newline. A final unterminated record has no newline
+/// to drop and gets exactly one newline from the `print`.
+pub open spec fn perl_ne(s: Seq<char>, prefix: Seq<char>, chomp: bool) -> Seq<char>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else {
+        let i = first_nl(s);
+        if 0 <= i && i < s.len() {
+            let content = s.subrange(0, i);
+            let record = s.subrange(0, i + 1);
+            let dollar = if chomp { content } else { record };
+            prefix.add(dollar).add(seq!['\n'])
+                .add(perl_ne(s.subrange(i + 1, s.len() as int), prefix, chomp))
+        } else {
+            prefix.add(s).add(seq!['\n'])
+        }
+    }
+}
+
+/// **The `-ne` line law**: the fold's bytes equal Perl's for every input,
+/// prefix and handler form. Blank records are printed (the old skip is
+/// refuted by the law's blank-line instance), `chomp` and plain differ by the
+/// record newline, and the final unterminated record gets one newline.
+pub proof fn perl_ne_law(s: Seq<char>, prefix: Seq<char>, chomp: bool)
+    ensures pass_ne(s, prefix, chomp) == perl_ne(s, prefix, chomp),
+    decreases s.len(),
+{
+    first_nl_bound(s);
+    if s.len() > 0 {
+        let i = first_nl(s);
+        if 0 <= i && i < s.len() {
+            first_nl_char(s);
+            assert(s.subrange(i + 1, s.len() as int).len() < s.len());
+            perl_ne_law(s.subrange(i + 1, s.len() as int), prefix, chomp);
+            let content = s.subrange(0, i);
+            let record = s.subrange(0, i + 1);
+            assert(record == content.add(seq!['\n']));
+            if chomp {
+                assert(prefix.add(content).add(seq!['\n']).add(Seq::empty())
+                    == prefix.add(content).add(seq!['\n']));
+            } else {
+                assert(prefix.add(content).add(seq!['\n']).add(seq!['\n'])
+                    == prefix.add(record).add(seq!['\n']));
+            }
+        }
+    }
+}
+
+/// A blank line between records (and the final empty line) is printed once
+/// per record: the earlier fold's skip of every empty line is refuted here.
+pub proof fn pin_ne_blank_lines_are_printed()
+    ensures
+        pass_ne(seq!['a', '\n', '\n', 'b', '\n'], seq!['P', ' '], true)
+            == seq!['P', ' ', 'a', '\n', 'P', ' ', '\n', 'P', ' ', 'b', '\n'],
+{
+    assert(pass_ne(seq!['a', '\n', '\n', 'b', '\n'], seq!['P', ' '], true)
+        == seq!['P', ' ', 'a', '\n', 'P', ' ', '\n', 'P', ' ', 'b', '\n']) by (compute);
+}
+
+/// Without `chomp`, Perl keeps the record newline in `$_`, so the handler
+/// prints one extra newline per terminated record.
+pub proof fn pin_ne_non_chomp_keeps_newline()
+    ensures
+        pass_ne(seq!['a', '\n', 'b', '\n'], seq!['P', ' '], false)
+            == seq!['P', ' ', 'a', '\n', '\n', 'P', ' ', 'b', '\n', '\n'],
+{
+    assert(pass_ne(seq!['a', '\n', 'b', '\n'], seq!['P', ' '], false)
+        == seq!['P', ' ', 'a', '\n', '\n', 'P', ' ', 'b', '\n', '\n']) by (compute);
+}
+
+/// A `$` in the prefix would interpolate in Perl: the scanner refuses it.
+pub proof fn pin_ne_prefix_dollar_refused()
+    ensures ne_prefix_scan(seq!['$', 'x', ' ', '$', '_', '\\', 'n', '"']) == None,
+{
+}
+
+/// Text after `$_` (an identifier suffix here) would change Perl's print:
+/// the scanner refuses it.
+pub proof fn pin_ne_bad_suffix_refused()
+    ensures ne_prefix_scan(seq!['P', ' ', '$', '_', 'x', '\\', 'n', '"']) == None,
+{
+    assert(ne_prefix_scan(seq!['P', ' ', '$', '_', 'x', '\\', 'n', '"']) == None) by (compute);
+}
 
 } // verus!
 

@@ -3,15 +3,16 @@
 
 The proof `try_lower_cut_spec.rs` specifies the REAL
 `sh2perl/src/transforms/text_ops.rs::try_lower_cut`: which `cut` shapes it
-accepts (literal `-d X` / `-dX`, `-f X` / `-fX`, `-s`, a non-empty field
-spec that `parse_field_spec` accepts, an optional last `-o X` / `-oX`) and
-which it refuses (no field spec, `-c`, `-b`, any `--...` word, and a
-refused or empty field selection).
+accepts (every argument literal, `-d X` / `-dX`, `-f X` / `-fX`, `-s`, a
+non-empty field spec that `parse_field_spec` accepts, an optional last
+`-o X` / `-oX`) and which it refuses (any non-literal argument, no field
+spec, `-c`, `-b`, any `--...` word, and a refused or empty field selection).
 
 This script re-extracts `try_lower_cut` from the SOURCE and checks that the
 shapes and order the proof relies on are still present:
 
-  * the literal extraction (`IrExpr::Str` only),
+  * the literal-argument buffer (`Vec::with_capacity(args.len())`),
+  * the literal extraction (`IrExpr::Str`) and the non-literal refusal,
   * the delimiter / field-spec / suppress initial values,
   * the scan loop and its `-d`, `-f`, `-s` branches (attached and separate
     operands),
@@ -37,7 +38,10 @@ PROOF = pathlib.Path(__file__).resolve().parent / "try_lower_cut_spec.rs"
 
 # The refusal/acceptance anchors, as (label, whitespace-ignored source text).
 ANCHORS = [
-    ("literal extraction", "if let IrExpr::Str(s, _) = a { Some(s.as_str()) } else { None }"),
+    ("literal buffer", "let mut args_str: Vec<&str> = Vec::with_capacity(args.len());"),
+    ("literal extraction", "if let IrExpr::Str(s, _) = a {"),
+    ("literal push", "args_str.push(s.as_str());"),
+    ("non-literal refusal", "} else { return None; }"),
     ("delimiter default", 'let mut delimiter = ",".to_string();'),
     ("fields init", 'let mut fields_str = "";'),
     ("suppress init", "let mut suppress = false;"),
@@ -102,6 +106,8 @@ def check_source(body: str) -> list:
 def spec_fragments() -> list:
     """Spec fragments the proof must contain, one per source rule."""
     return [
+        "pub open spec fn all_literal(",
+        "pub open spec fn lits_of(",
         "pub open spec fn strip_prefix_d(",
         "pub open spec fn strip_prefix_f(",
         "pub open spec fn strip_prefix_o(",
@@ -111,7 +117,9 @@ def spec_fragments() -> list:
         "pub open spec fn last_output_delim(",
         "pub open spec fn try_lower_cut_spec(",
         "pub proof fn accepted_means_ok(",
+        "pub proof fn accepted_args_are_literal(",
         "pub proof fn accepted_shape(",
+        "pub proof fn non_literal_refuses(",
         "pub proof fn unsupported_refuses(",
         "pub proof fn accepted_pins(",
         "pub proof fn refusal_pins(",

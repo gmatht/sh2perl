@@ -10116,10 +10116,10 @@ the REDIRECT, since `command` with no arguments would itself succeed.
   requires at least one spec, since a zero-spec `redirect` Call is not a parse
   product.
 
-### Cluster G (part 4) — the status-only and identity folds (71 obligations, 23 executed pins)
+### Cluster G (part 4) — the status-only and identity folds (73 obligations, 23 executed pins)
 
     verus --triggers-mode silent --rlimit 40 proofs/verus/shir_native_status_folds.rs
-    -> verification results:: 71 verified, 0 errors
+    -> verification results:: 73 verified, 0 errors
 
 The remaining ten folds of cluster G, each with the pass's own construction
 (`pass_*`) against a semantic side written from what bash does (`bash_*`):
@@ -10146,9 +10146,21 @@ through a function neither side implements by calling the other.
   call (`x |= native_trap_stmt(st);`) on a `/tmp` copy makes it report
   `DEFINED-BUT-UNDISPATCHED native_trap_stmt` and exit 1. This is the failure a
   per-fold law cannot see.
+- **The `perl -ne` line law, corrected (2026-12-25).** The earlier §8 model
+  claimed `chomp;` and the plain handler form print identical bytes; that is
+  false: without `chomp`, `$_` keeps the record newline. The model now has
+  `pass_ne_t`/`bash_ne_t` parameterised by `chomp` and `terminated`;
+  `perl_ne_law_t`/`perl_ne_law` proves per-line bytes equal Perl for every
+  input, prefix and handler form (blank lines printed, `chomp;` vs plain differ
+  by the record newline, final unterminated record gets one newline);
+  `chomp_changes_terminated_bytes` proves the two forms differ on `a\n`
+  (`P a\n` vs `P a\n\n`); `blank_lines_are_kept` and the retained
+  `the_prefix_is_kept` pin the cases the old model got wrong. The existing
+  `pin_perl_ne_prefix` still verifies; the manifest was regenerated and the gate
+  entry is `shir_native_status_folds.rs:73:40`.
 - **Registration (tranche 34).** This model now has a SYNCS line in
   `harness/verus-gate.sh` and a generated manifest. Gate entry
-  `shir_native_status_folds.rs:71:40`. The 23 pins are MAPPED to the generated
+  `shir_native_status_folds.rs:73:40`. The 23 pins are MAPPED to the generated
   tests of the same name in `src/transforms/native_pin_tests.rs` (found through
   the `#[path]` module the source declares), and the gate RUNS them: 23 `[exec]`
   rows, all PASS. One guard per fold ties the model to the live source: the
@@ -10156,8 +10168,8 @@ through a function neither side implements by calling the other.
   arm, the `rm` recursive requirement, the subshell `/dev/null` discard, and the
   sort flag table. Manifest byte-identical on a second run; the ledger stays at
   37 covered / 742 uncovered (these rows were already in the ledger).
-- **Mutants** (sha `aca094fcdc97`, each on a `/tmp` copy, source untouched,
-  proof sha re-checked): `++` emitting `-` 70v/1e; an over-broad `typeset` join
+- **Mutants** (measured on the 71-obligation revision, sha `aca094fcdc97`, each
+  on a `/tmp` copy, source untouched, proof sha re-checked): `++` emitting `-` 70v/1e; an over-broad `typeset` join
   70v/1e; the `rm` one-path guard dropped 70v/1e; and eight mutants refuted at
   simplification — `-l` treated as plain, an `exit` part refusing the fold, the
   `-r` guard always true, subshell status 1, a dropped ARGV word, a dropped
@@ -10182,9 +10194,9 @@ through a function neither side implements by calling the other.
   `sort`/`perl -ne` folds emit `StrStyle::Raw` output whose quoting is the legacy
   generator's (the pin runs the same bytes through the renderer's quoting arm).
 
-### Cluster G* — the Perl-emission quoting law (23 obligations, 3 model-level pins)
+### Cluster G* — the Perl-emission quoting law and the `-ne` line law (35 obligations, 7 model-level pins)
 
-    proofs/verus/shir_native_perl_emit.rs      (23 verified, 0 errors)
+    proofs/verus/shir_native_perl_emit.rs      (35 verified, 0 errors)
     proofs/verus/shir_native_perl_emit_sync.txt
 
 `native_perl_e_stmt` lowers `perl -e CODE ARGS…` by emitting
@@ -10209,8 +10221,10 @@ shell's order and count), `decode_table_preserves_perl` (every escape the fold
 accepts, Perl reads the same way), `refusal_is_conservative` (every escape the
 fold refuses, Perl reads as the character itself — so the refusal costs a fold,
 never correctness: this is why `perl_print_prefix` may refuse `\q`), and
-`code_is_emitted_verbatim`, and `dollar_question_crosses_literally` (below).
-Pins `pin_first_argument_is_first` and `pin_unknown_escape_is_refused`.
+`code_is_emitted_verbatim`, `ne_prefix_scan_no_sigil` and `perl_ne_law` (both
+below), and `dollar_question_crosses_literally` (below).
+Pins `pin_first_argument_is_first`, `pin_unknown_escape_is_refused` and the four
+`-ne` pins below (seven in all, all MAPPED and executed).
 
 **The `$?`-crossing law (added 2026-12-12).** `dollar_question_crosses_literally`
 states the case the plan named: a shell word carrying the two literal characters
@@ -10251,7 +10265,7 @@ text cannot be read as live status — exactly the `$?` reading the shell stage
 relies on, now universal rather than one pair.
 
 The file goes 19 → **23 verified, 0 errors** (`verus --triggers-mode silent
---rlimit 40 shir_native_perl_emit.rs`). Gate entry `shir_native_perl_emit.rs:23:40`.
+--rlimit 40 shir_native_perl_emit.rs`). Gate entry `shir_native_perl_emit.rs:35:40`.
 The regenerated manifest is byte-identical on a second run (19 proof-fns, 3
 pins, all MAPPED, 0 UNMIRRORED).
 
@@ -10306,14 +10320,40 @@ source-move audit is recorded here: the move changed four chunks of
 `native_perl_e_stmt`, `perl_quote`, `native_perl_ne_stmt`,
 `perl_print_prefix` — was byte-identical across it.
 
-**Recorded, not proved, not fixed.** `native_perl_ne_stmt` is not a quoting
-fold — it emits computed output — and its line loop skips EVERY empty line when
-the input ends with a newline (`if line.is_empty() && input.ends_with('\n')`),
-while Perl prints the prefix once per line, blank ones included. A literal
-producer such as `printf '\n\n'` would therefore fold to one line too few.
-Its law is a line model and this stage does not claim it; the defect is left as
-recorded. `native_bash_script` computes an argument-demo script's output from
-literal args and emits no quoted Perl text, so it is out of this file too.
+**The `-ne` line law (added 2026-12-25).** `native_perl_ne_stmt` lowers
+`echo/printf LIT | perl -ne CODE` when CODE is `print "PREFIX $_\n"` or
+`chomp; print "PREFIX $_\n"`. Its `perl_print_prefix` was rewritten to scan a
+literal prefix and accept only a decodable prefix with no `$`/`@`/raw `"`
+followed by `$_\n"` and nothing else; it refuses a prefix `$` (which would
+interpolate in Perl) and trailing text such as `$_x`. Three source defects were
+fixed while proving the law: the old loop skipped every blank line when the
+input ended with `\n`, treated the non-chomp handler as chomp (dropping the
+record newline), and ignored text after `$_` (while letting `$`/`@` through in
+the prefix). The model (§6) is `ne_prefix_scan` beside `perl_print_prefix`, with
+`ne_prefix_scan_no_sigil` (an accepted prefix contains no `$`), `first_nl`,
+`pass_ne` (the corrected fold) and `perl_ne` (Perl's `-ne` loop written
+independently); `perl_ne_law` proves them equal for every input, prefix and
+handler form: blank records are printed, `chomp;` and plain differ by the
+record newline on terminated records, and a final unterminated record gets one
+newline. Pins `pin_ne_blank_lines_are_printed`,
+`pin_ne_non_chomp_keeps_newline`, `pin_ne_prefix_dollar_refused` and
+`pin_ne_bad_suffix_refused` (the last two reject bad handlers with
+`ne_prefix_scan(...) == None`) are MAPPED to generated tests in
+`native_pin_tests.rs` and execute PASS; the two byte pins compare against
+`perl -ne` under bash as the oracle. The file goes 23 → **35 verified, 0
+errors**; gate entry `shir_native_perl_emit.rs:35:40`; regenerated manifest
+27 proof-fns, 7 pins, all MAPPED/executed, 0 UNMIRRORED.
+
+**Negative control (measured 2026-12-25).** Removing the non-chomp record
+newline from `pass_ne` (`.add(if chomp { Seq::empty() } else { seq!['\n'] })` →
+`.add(Seq::empty())`) in a `/tmp` copy fails the pin's own `by (compute)` assert
+(`expression simplifies to … which evaluates to false`, line 820); with that
+pin neutralised, the same mutant reports `verification results:: 34 verified, 1
+errors` at `perl_ne_law`'s postcondition. The real file stays at 35 verified,
+0 errors (the mutant exists only in `/tmp`).
+
+`native_bash_script` computes an argument-demo script's output from literal
+args and emits no quoted Perl text, so it is out of this file too.
 
 ### The refusal half — `refusal_identity.rs` (15 verified, 1 model-level pin)
 
@@ -11568,7 +11608,7 @@ Thirty UNMIRRORED rows in five models now name a test. Three rows stay
 UNMIRRORED, each with a stated reason. Every mapped test was shown
 non-vacuous by breaking its guard once (red), then restoring the source.
 
-### `lane_private.rs` (13 verified, gate `lane_private.rs:13:40`) — the lane-nest verdict
+### `lane_private.rs` (62 verified, gate `lane_private.rs:62:40`) — the lane-nest verdict
 
 - **Theorem.** `classify_sound`: a `Some(SeqChain)` verdict implies the facts
   the device consumer needs — every chain-written name is defined by the init
@@ -11576,7 +11616,14 @@ non-vacuous by breaking its guard once (red), then restoring the source.
   the previous one), the tail accumulates a private var, and the acc is clean.
   `classify_nonempty` adds that a covered write set still writes something.
   Tranche 22 added `acc_is_never_chain_written`: writes ⊆ inits and acc ∉ inits
-  together imply the acc is never chain-written.
+  together imply the acc is never chain-written. The model now carries the
+  extended `classifiable_full` gate (the source's full veto set plus the
+  non-empty write set) and law family over it (`full_gate_*`,
+  `classify_rejects_*`, `classify_depends_on_the_body`, monotonicity under
+  covered appends / fresh-init prepend / init trim); `full_gate_rejects_undef_write`
+  is the new law: a body whose chain writes a name the inits do not define is
+  rejected under the full gate even when the tail var and acc are fine. The 9
+  fidelity pins are kept and mapped.
 - **Negative control.** Model side: dropping `writes_covered` from
   `classifiable` gives 11 verified, 2 errors (`classify_sound` and
   `pin_uninit_write_vetoes` fail); the file was restored byte-identically

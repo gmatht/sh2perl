@@ -2571,11 +2571,50 @@ def emit_record_pin(pin: dict) -> list[str]:
 
 def emit_perl_emit_pin(pin: dict) -> list[str]:
     """Dispatch a perl_emit pin to the emitter its kind names: `perl_e` for
-    the native_perl_e_stmt fold, `perl_prefix` for perl_print_prefix."""
+    the native_perl_e_stmt fold, `perl_prefix` for perl_print_prefix, `perl_ne`
+    for the native_perl_ne_stmt line fold."""
     kind = pin.get("kind")
     if kind == "perl_prefix":
         return emit_perl_prefix_pin(pin)
+    if kind == "perl_ne":
+        return emit_perl_ne_pin(pin)
     return emit_perl_e_pin(pin)
+
+
+def emit_perl_ne_pin(pin: dict) -> list[str]:
+    """One perl_emit `-ne` pin: run the REAL native_perl_ne_stmt fold on a
+    literal `printf` producer and check the emitted Output text (or refusal),
+    with bash as the independent side when the pin names a shell command."""
+    name = pin["pin"]
+    words = pin["words"]
+    arg_rs = ", ".join(lit(w) for w in words)
+    out = [
+        "",
+        "/// Manifest row: `pin %s` in shir_native_perl_emit_sync.txt." % name,
+        "/// " + pin["note"],
+        "#[test]",
+        "fn %s() {" % name,
+        '    let mut st = sf_pipe(%s, "perl", &[%s]);' % (lit(pin["input"]), arg_rs),
+    ]
+    if pin.get("expect") is not None:
+        out += [
+            '    assert!(native_perl_ne_stmt(&mut st), "the perl -ne fold must fire");',
+            "    let text = sf_text(&st);",
+            "    let (got, status) = sf_print(&text);",
+            "    assert_eq!(text, %s);" % lit(pin["expect"]),
+        ]
+        if "bash" in pin:
+            out += [
+                "    let (bsh, bst) = sf_sh(%s);" % lit(pin["bash"]),
+                '    assert_eq!(bsh, got, "bash agrees with the fold");',
+                "    assert_eq!(bst, status);",
+            ]
+    else:
+        out += [
+            '    assert!(!native_perl_ne_stmt(&mut st), "this handler must keep the shell-out");',
+        ]
+    out.append("}")
+    return out
 
 
 def emit_perl_e_pin(pin: dict) -> list[str]:
