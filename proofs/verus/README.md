@@ -1014,6 +1014,42 @@ required spec, general law and pin name. The gate runs it in the GUARDS loop.
 `decode_tr_escapes` are also proved in `text_ops_decisions_spec.rs`, and
 `expand_tr_set` in `expand_tr_set_spec.rs`.
 
+## try_lower_yes_head_spec.rs — the `yes`/`head` repeat decision (15)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_yes_head_spec.rs
+    -> verification results:: 15 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_yes_head` and `head_count`,
+lowering `yes X | head ARGS` to `RepeatStr { text: "X\n", count: K }`.
+
+Accepted: stage 1 is one `exec`/`builtin` `yes` call with
+`[Str("yes"), Array(argv)]`; the first yes argument is a literal `Str` or a
+one-part literal `Interpolate` (extra yes args are ignored, pinned); and
+`head_count` finds `-n K`, `-c K` or attached `-K` across literal head args
+(non-`Str` args skipped), with `offered("RepeatStr")` true. Refusals pin
+bare `yes`, a non-literal yes arg, missing/unparseable count, non-`Str` head
+args, i64 overflow, and any stage-shape, command or shell-function
+mismatch. The proof pins the known quirks: `-c` is treated as a line count,
+negative counts are accepted (`-n -5`, attached `--3`), and `-1x` is
+skipped. General laws are `accepted_requires_guards`,
+`accepted_requires_yes_arg`, `accepted_requires_head_count`,
+`accepted_shape`, `unoffered_refuses`, `bare_yes_refuses`,
+`extra_yes_args_ignored` and `non_literal_yes_arg_refuses`; accepted and
+quirk pins are computed in `accepted_pins` and `quirk_pins`.
+
+**Drift.** `gen_try_lower_yes_head_spec.py` re-extracts
+`try_lower_yes_head` and `head_count` from the live source and checks the
+stage shape, yes-argument branches, `head_count` literal filter and count
+scan, `RepeatStr` construction, offered filter and final `None` in order,
+plus the required spec fragments.
+
+**Not modelled.** IR extraction beyond the command/argument shapes, node
+construction, and runtime execution. `head_count` is also proved in
+`text_ops_decisions_spec.rs`.
+
 ## try_lower_sed_spec.rs — the `sed` substitution decision and its `g`/`i` flags (13)
 
 ```
@@ -12973,3 +13009,121 @@ it in the GUARDS loop.
 classification, the JSON `groups`/`range` extraction and `str::parse::<i64>`
 of the range endpoints, the `RepeatStr` node construction, and the manifest
 verdict (the `offered` input).
+
+## try_lower_param_op_spec.rs — the scalar `param` operation decision (23)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_param_op_spec.rs
+    -> verification results:: 23 verified, 0 errors
+```
+
+**What is proved.** The decision of the real
+`sh2perl/src/transforms/text_ops.rs::try_lower_param_op` and
+`param_var_read`: it accepts `${var,,}` / `${var^^}` when
+`offered("CaseTransform")` holds, and `${var:N:M}` when the base name is not
+in the array census, both operands parse as non-negative `i64`, and
+`offered("SubStrExtract")` holds. Extra arguments past the needed ones are
+ignored (pinned). Refusals pin fewer than two args, non-literal op or
+variable, unknown ops, array bases, negative/invalid/overflowing operands,
+and unoffered nodes. The proof also pins that `${var^}` and `${var,}`
+refuse despite the stale doc comment.
+
+**Drift.** `gen_try_lower_param_op_spec.py` re-extracts the arity guard,
+literal checks, op match arms, array-base split, `parse::<i64>` and
+non-negative checks, offered filters and final `None` in order, plus the
+required spec fragments.
+
+**Not modelled.** IR extraction beyond literal-or-None, node construction,
+and runtime semantics.
+
+## lower_text_cmd_spec.rs — the text-command guard matrix (10)
+
+```
+    verus --triggers-mode silent --rlimit 40 lower_text_cmd_spec.rs
+    -> verification results:: 10 verified, 0 errors
+```
+
+**What is proved.** The guard matrix of
+`sh2perl/src/transforms/text_ops.rs::lower_text_cmd`: `cut` and `sed`
+require a single-line literal (`is_literal && is_str && !has_newline`);
+`tr`, `head` and `tail` require `trailing_newline`; `grep` requires
+`!stmt_level`; `wc`, `xargs`, `sort` and `uniq` have no such guard; `xargs`
+receives `is_literal`, not `single_line_literal`; unknown commands refuse.
+General laws state the guard implications and that unknown commands never
+lower; pins cover each guard edge and refusal.
+
+**Drift.** `gen_lower_text_cmd_spec.py` re-extracts the
+`single_line_literal` definition and every dispatch arm guard and name in
+order from the source, plus the required spec fragments.
+
+**Not modelled.** Per-command helper semantics (their verdicts are inputs)
+and node construction.
+
+## try_lower_chain_spec.rs — the multi-stage pipeline folding decision (23)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_chain_spec.rs
+    -> verification results:: 23 verified, 0 errors
+```
+
+**What is proved.** The decision of `try_lower_chain` with `stage_cmd`,
+`stage_keeps_text` and `sed_is_line_structured`: fewer than two stages
+refuses; two stages delegate; three or more require a text source, a valid
+stage command shape, the intermediate allowlist (`tr`, `sed`, `sort`,
+`uniq`, `head`, `tail`, `cut`, `xargs`), and a successful final helper.
+Only the last stage gets `stmt_level`; intermediate results reset
+`is_literal` to false. `line_structured` is true for `sort`/`uniq` or a
+line-structured `sed`. Pins include `sed -n`, `s/a/b/p`, `wc`/`grep` in the
+middle, and stage-shape/helper refusals.
+
+**Drift.** `gen_try_lower_chain_spec.py` re-extracts the source anchors and
+ordering, plus the required spec fragments.
+
+**Not modelled.** IR extraction, per-command helper semantics, and node
+construction.
+
+## capture_trim_one_newline_spec.rs — the RepeatStr capture newline fold (8)
+
+```
+    verus --triggers-mode silent --rlimit 40 capture_trim_one_newline_spec.rs
+    -> verification results:: 8 verified, 0 errors
+```
+
+**What is proved.** `capture_trim_one_newline` folds a `RepeatStr` capture
+only when the unit is a literal ending in `\n` and the count is an
+`IrExpr::Int(k)` with `k >= 0`. The result is the unit repeated `k - 1`
+times followed by the unit without its final newline, and empty for `k = 0`.
+Pins cover `k = 0`, `k = 1`, `k = 3`, plus refusal for another tag, a
+non-literal or newline-less unit, a non-Int count and a negative count; the
+length law is proved for `k >= 1`.
+
+**Drift.** `gen_capture_trim_one_newline_spec.py` re-extracts the node
+unpack, tag check, literal/newline checks, Int/count guard, loop and return
+in order, plus the required spec fragments.
+
+**Not modelled.** IR extraction beyond literal-or-None and node/runtime
+execution.
+
+## try_lower_cat_pipe_spec.rs — the `cat` pipe streaming decisions (9)
+
+```
+    verus --triggers-mode silent --rlimit 40 try_lower_cat_pipe_spec.rs
+    -> verification results:: 9 verified, 0 errors
+```
+
+**What is proved.** `try_lower_cat_pipe` and `streaming_line_count`:
+`cat F | wc -l` is accepted only for one literal non-dash `cat` arg and an
+exact literal `-l`, with `offered("ForEachLine")` required through
+`streaming_line_count`; single-literal interpolate paths refuse (pinned).
+`cat F | cut ...` is accepted when `try_lower_cut` accepts its args. The
+asymmetry is pinned: the `cut` branch does not check
+`offered("ForEachLine")` itself.
+
+**Drift.** `gen_try_lower_cat_pipe_spec.py` re-extracts stage-1
+destructuring, name/arity/dash guard, the wc branch shape and `-l` literal,
+the offered check, the cut branch call, branch order and final `None`, plus
+the required spec fragments.
+
+**Not modelled.** IR extraction beyond command shapes, `try_lower_cut`'s
+own decision (input boolean; proved in `try_lower_cut_spec.rs`), and node
+construction.

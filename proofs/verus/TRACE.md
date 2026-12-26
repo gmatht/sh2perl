@@ -149,6 +149,7 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `c_vbuf.rs` — `c_vbuf.rs:39:40`
 - `c_width_store.rs` — `c_width_store.rs:20:40`
 - `c_write_arm.rs` — `c_write_arm.rs:17:40`
+- `capture_trim_one_newline_spec.rs` — `capture_trim_one_newline_spec.rs:8:40`
 - `cat_read.rs` — `cat_read.rs:18:40`
 - `dead_fn_elim.rs` — `dead_fn_elim.rs:25:40`
 - `definedor_hoist.rs` — `definedor_hoist.rs:9:40`
@@ -165,6 +166,7 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `i32_emit.rs` — `i32_emit.rs:20:40`
 - `inline_pure_fns.rs` — `inline_pure_fns.rs:15:40`
 - `loop_return_lift.rs` — `loop_return_lift.rs:22:40`
+- `lower_text_cmd_spec.rs` — `lower_text_cmd_spec.rs:10:40`
 - `merge_init_assignments.rs` — `merge_init_assignments.rs:15:40`
 - `optimize_fold.rs` — `optimize_fold.rs:23:40`
 - `optimize_stmts.rs` — `optimize_stmts.rs:8:40`
@@ -192,11 +194,14 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `text_ops_decisions_spec.rs` — `text_ops_decisions_spec.rs:17:40`
 - `text_ops_field_spec.rs` — `text_ops_field_spec.rs:24:40`
 - `text_ops_planner.rs` — `text_ops_planner.rs:11:40`
+- `try_lower_cat_pipe_spec.rs` — `try_lower_cat_pipe_spec.rs:9:40`
+- `try_lower_chain_spec.rs` — `try_lower_chain_spec.rs:23:40`
 - `try_lower_cut_spec.rs` — `try_lower_cut_spec.rs:13:40`
 - `try_lower_getvar_len_spec.rs` — `try_lower_getvar_len_spec.rs:6:40`
 - `try_lower_grep_spec.rs` — `try_lower_grep_spec.rs:8:40`
 - `try_lower_head_tail_spec.rs` — `try_lower_head_tail_spec.rs:8:40`
 - `try_lower_param_len_spec.rs` — `try_lower_param_len_spec.rs:6:40`
+- `try_lower_param_op_spec.rs` — `try_lower_param_op_spec.rs:23:40`
 - `try_lower_printf_repeat_spec.rs` — `try_lower_printf_repeat_spec.rs:7:40`
 - `try_lower_sed_spec.rs` — `try_lower_sed_spec.rs:13:40`
 - `try_lower_sort_spec.rs` — `try_lower_sort_spec.rs:9:40`
@@ -204,4 +209,5 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `try_lower_uniq_spec.rs` — `try_lower_uniq_spec.rs:7:40`
 - `try_lower_wc_spec.rs` — `try_lower_wc_spec.rs:7:40`
 - `try_lower_xargs_spec.rs` — `try_lower_xargs_spec.rs:10:40`
+- `try_lower_yes_head_spec.rs` — `try_lower_yes_head_spec.rs:15:40`
 - `word_boundary.rs` — `word_boundary.rs:14:40`
