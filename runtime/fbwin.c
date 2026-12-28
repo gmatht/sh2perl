@@ -1024,8 +1024,7 @@ static void x_msg_settle(void) {
     if (X_pen_w == X_seen_w && X_pen_h == X_seen_h &&
         X_pen_w > 0 && X_pen_h > 0 &&
         (X_pen_w != X_ann_w || X_pen_h != X_ann_h) &&
-        (X_pen_w != X_w || X_pen_h != X_h) &&
-        !x_screen_sized(X_pen_w, X_pen_h)) {
+        (X_pen_w != X_w || X_pen_h != X_h)) {
         snprintf(X_msg, sizeof X_msg, "resize %dx%d", X_pen_w, X_pen_h);
         X_ann_w = X_pen_w;
         X_ann_h = X_pen_h;
