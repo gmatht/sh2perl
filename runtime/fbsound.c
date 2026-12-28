@@ -100,8 +100,8 @@ static int         S_ready = 0;
  * Everything below is guarded by Q_lock. The playback thread NEVER
  * holds it across a blocking ALSA call, so a fork's prepare handler
  * (see s_fork_prepare) cannot wait on the audio device. */
-#define FB_Q_VOICES   FB_SOUND_VOICES  /* header: 16 */
-#define FB_Q_SECONDS  1.0
+#define FB_Q_VOICES   (FB_SOUND_VOICES * 4)  /* header: 16 -> 64 */
+#define FB_Q_SECONDS  4.0
 
 typedef struct {
     int16_t *pcm;   /* owned by the queue, freed after playback or drop */
@@ -287,16 +287,11 @@ static int s_enqueue(int16_t *pcm, int n, int rate) {
     pthread_mutex_lock(&Q_lock);
     S_count++;   /* an attempt on an open device */
 
-    /* Bound the backlog. Drop OLDEST first: the newest sound is the one
-     * the player is reacting to. */
-    while (Q_len > 0 &&
-           (Q_len >= FB_Q_VOICES || Q_secs + dur > FB_Q_SECONDS)) {
-        fb_voice old = Q[Q_head];
-        Q_head = (Q_head + 1) % FB_Q_VOICES;
-        Q_len--;
-        Q_secs -= (double)old.n / (double)old.rate;
-        S_active--;
-        free(old.pcm);
+    /* Bound the backlog. Drop NEWEST (incoming) under bursts so earlier
+     * queued sounds are preserved instead of being evicted. */
+    if (Q_len >= FB_Q_VOICES || Q_secs + dur > FB_Q_SECONDS) {
+        pthread_mutex_unlock(&Q_lock);
+        return 0;
     }
     if (Q_secs < 0.0) Q_secs = 0.0;
 
