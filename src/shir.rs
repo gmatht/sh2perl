@@ -8111,13 +8111,21 @@ pub fn analyze_string_lengths_with_ranges(
     // executions (the product of the enclosing loop trips; Some(1) at top
     // level; None when any enclosing loop is unbounded)
     let mut assigns: Vec<(String, &IrExpr, Option<u64>)> = Vec::new();
+    // A nested write with an operator we cannot bound (`+=`, `&&=`, any
+    // compound form) makes the var unbounded: its result is longer than the
+    // RHS alone, and this analysis must never UNDER-estimate a buffer.
+    let mut unbounded: BTreeSet<String> = BTreeSet::new();
     fn walk<'a>(
         stmts: &'a [IrStmt],
         assigns: &mut Vec<(String, &'a IrExpr, Option<u64>)>,
+        unbounded: &mut BTreeSet<String>,
         trip: Option<u64>,
         ranges: &HashMap<String, (i128, i128)>,
     ) {
         for st in stmts {
+            // Nested `x=$v` in an `&&`/`||` list (and any other expression
+            // position) is an `assign(...)` CALL, not an `IrStmt::Assign`.
+            stmt_expr_assigns(st, assigns, unbounded, trip, ranges);
             match st {
                 IrStmt::Assign { targets, expr, .. } => {
                     for t in targets {
@@ -8186,15 +8194,15 @@ pub fn analyze_string_lengths_with_ranges(
                     else_,
                     ..
                 } => {
-                    walk(then, assigns, trip, ranges);
+                    walk(then, assigns, unbounded, trip, ranges);
                     for (_, arm) in elsifs {
-                        walk(arm, assigns, trip, ranges);
+                        walk(arm, assigns, unbounded, trip, ranges);
                     }
-                    walk(else_, assigns, trip, ranges);
+                    walk(else_, assigns, unbounded, trip, ranges);
                 }
                 IrStmt::While { cond, body } => {
                     let t = trip_from_bound(cond_bound(cond), body, ranges);
-                    walk(body, assigns, mul_trip(trip, t), ranges);
+                    walk(body, assigns, unbounded, mul_trip(trip, t), ranges);
                 }
                 IrStmt::DoWhile { body, cond, until } => {
                     let b = cond_bound(cond);
@@ -8204,16 +8212,16 @@ pub fn analyze_string_lengths_with_ranges(
                         b
                     };
                     let t = trip_from_bound(b, body, ranges);
-                    walk(body, assigns, mul_trip(trip, t), ranges);
+                    walk(body, assigns, unbounded, mul_trip(trip, t), ranges);
                 }
                 IrStmt::For { iter, body, .. } => {
                     let t = for_iter_trip(iter);
-                    walk(body, assigns, mul_trip(trip, t), ranges);
+                    walk(body, assigns, unbounded, mul_trip(trip, t), ranges);
                 }
                 IrStmt::Subshell(body)
                 | IrStmt::Background(body)
                 | IrStmt::Block(body)
-                | IrStmt::Redirect { inner: body, .. } => walk(body, assigns, trip, ranges),
+                | IrStmt::Redirect { inner: body, .. } => walk(body, assigns, unbounded, trip, ranges),
                 // `case` arms are assignments too. Missing them left a
                 // variable whose ONLY visible write was a short literal
                 // (rbx_rv=255 in the clamp arm) with a 4-byte buffer, and
@@ -8222,28 +8230,206 @@ pub fn analyze_string_lengths_with_ranges(
                 // 13 where the plane says 130.
                 IrStmt::Case { clauses, .. } => {
                     for c in clauses {
-                        walk(&c.body, assigns, trip, ranges);
+                        walk(&c.body, assigns, unbounded, trip, ranges);
                     }
                 }
-                IrStmt::Function { body, .. } => walk(body, assigns, trip, ranges),
+                IrStmt::Function { body, .. } => walk(body, assigns, unbounded, trip, ranges),
                 IrStmt::Try {
                     body,
                     excepts,
                     else_body,
                     finally_body,
                 } => {
-                    walk(body, assigns, trip, ranges);
+                    walk(body, assigns, unbounded, trip, ranges);
                     for e in excepts {
-                        walk(&e.body, assigns, trip, ranges);
+                        walk(&e.body, assigns, unbounded, trip, ranges);
                     }
-                    walk(else_body, assigns, trip, ranges);
-                    walk(finally_body, assigns, trip, ranges);
+                    walk(else_body, assigns, unbounded, trip, ranges);
+                    walk(finally_body, assigns, unbounded, trip, ranges);
                 }
                 _ => {}
             }
         }
     }
-    walk(&prog.stmts, &mut assigns, Some(1), ranges);
+    walk(&prog.stmts, &mut assigns, &mut unbounded, Some(1), ranges);
+
+    /// Nested writes: `x=$v` inside an `&&`/`||` list (or any expression
+    /// position) lowers to `Call{func:"assign"}` (or `setVar`), NOT to an
+    /// `IrStmt::Assign`. The statement walk above therefore saw only the
+    /// other writes to `x` — often just `x=""` — and bounded the buffer at
+    /// `char x[1]`; the C store then overflowed the FORTIFY-enabled build
+    /// (`pending_key`, "ArrowUp"). Recurse through EVERY expression and
+    /// collect those writes as ordinary assignments. An operator we cannot
+    /// bound makes the name unbounded (never a short buffer).
+    fn expr_assigns<'a>(
+        e: &'a IrExpr,
+        assigns: &mut Vec<(String, &'a IrExpr, Option<u64>)>,
+        unbounded: &mut BTreeSet<String>,
+        trip: Option<u64>,
+        ranges: &HashMap<String, (i128, i128)>,
+    ) {
+        match e {
+            IrExpr::Call { func, args } => {
+                if func == "assign" {
+                    if let [IrExpr::Str(name, _), IrExpr::Str(op, _), value] = args.as_slice() {
+                        if op == "=" {
+                            assigns.push((name.clone(), value, trip));
+                        } else {
+                            unbounded.insert(name.clone());
+                        }
+                    }
+                } else if func == "setVar" {
+                    if let [IrExpr::Str(name, _), value] = args.as_slice() {
+                        assigns.push((name.clone(), value, trip));
+                    }
+                }
+                for a in args {
+                    expr_assigns(a, assigns, unbounded, trip, ranges);
+                }
+            }
+            IrExpr::BinOp { lhs, rhs, .. } => {
+                expr_assigns(lhs, assigns, unbounded, trip, ranges);
+                expr_assigns(rhs, assigns, unbounded, trip, ranges);
+            }
+            IrExpr::Index { key, .. } => expr_assigns(key, assigns, unbounded, trip, ranges),
+            IrExpr::MethodCall { obj, args, .. } => {
+                expr_assigns(obj, assigns, unbounded, trip, ranges);
+                for a in args {
+                    expr_assigns(a, assigns, unbounded, trip, ranges);
+                }
+            }
+            IrExpr::Ternary {
+                cond, then, else_, ..
+            } => {
+                expr_assigns(cond, assigns, unbounded, trip, ranges);
+                expr_assigns(then, assigns, unbounded, trip, ranges);
+                expr_assigns(else_, assigns, unbounded, trip, ranges);
+            }
+            IrExpr::DefinedOr { expr, default, .. } => {
+                expr_assigns(expr, assigns, unbounded, trip, ranges);
+                expr_assigns(default, assigns, unbounded, trip, ranges);
+            }
+            IrExpr::Interpolate(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr(x) = p {
+                        expr_assigns(x, assigns, unbounded, trip, ranges);
+                    }
+                }
+            }
+            IrExpr::Capture { expr, .. } => expr_assigns(expr, assigns, unbounded, trip, ranges),
+            IrExpr::Arrow(stmts) => walk(stmts, assigns, unbounded, trip, ranges),
+            IrExpr::Array(items) => {
+                for x in items {
+                    expr_assigns(x, assigns, unbounded, trip, ranges);
+                }
+            }
+            IrExpr::ArrayComp {
+                iter, elem, cond, ..
+            } => {
+                expr_assigns(iter, assigns, unbounded, trip, ranges);
+                expr_assigns(elem, assigns, unbounded, trip, ranges);
+                if let Some(c) = cond {
+                    expr_assigns(c, assigns, unbounded, trip, ranges);
+                }
+            }
+            IrExpr::Lambda { body, .. } => walk(body, assigns, unbounded, trip, ranges),
+            IrExpr::Object(fields) => {
+                for (_, x) in fields {
+                    expr_assigns(x, assigns, unbounded, trip, ranges);
+                }
+            }
+            IrExpr::Splice(inner) => expr_assigns(inner, assigns, unbounded, trip, ranges),
+            IrExpr::Ext(n) => {
+                for c in crate::shir_nodes::ExtExpr::children(&**n) {
+                    expr_assigns(c, assigns, unbounded, trip, ranges);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every top-level expression of one statement, for `expr_assigns`.
+    /// Statement LISTS are left to `walk` (which recurses them once).
+    fn stmt_expr_assigns<'a>(
+        st: &'a IrStmt,
+        assigns: &mut Vec<(String, &'a IrExpr, Option<u64>)>,
+        unbounded: &mut BTreeSet<String>,
+        trip: Option<u64>,
+        ranges: &HashMap<String, (i128, i128)>,
+    ) {
+        match st {
+            IrStmt::Assign { targets, expr, .. } => {
+                expr_assigns(expr, assigns, unbounded, trip, ranges);
+                for t in targets {
+                    for ix in &t.indices {
+                        expr_assigns(ix, assigns, unbounded, trip, ranges);
+                    }
+                }
+            }
+            IrStmt::Expr(e) => expr_assigns(e, assigns, unbounded, trip, ranges),
+            IrStmt::Output { value, .. } => expr_assigns(value, assigns, unbounded, trip, ranges),
+            IrStmt::WriteFile { path, content, .. } => {
+                expr_assigns(path, assigns, unbounded, trip, ranges);
+                expr_assigns(content, assigns, unbounded, trip, ranges);
+            }
+            IrStmt::Declare { init: Some(init), .. } => {
+                expr_assigns(init, assigns, unbounded, trip, ranges)
+            }
+            IrStmt::DeclareArray { elements, .. } => {
+                for e in elements {
+                    expr_assigns(e, assigns, unbounded, trip, ranges);
+                }
+            }
+            IrStmt::If { cond, .. } => expr_assigns(cond, assigns, unbounded, trip, ranges),
+            IrStmt::While { cond, .. } => expr_assigns(cond, assigns, unbounded, trip, ranges),
+            IrStmt::DoWhile { cond, .. } => expr_assigns(cond, assigns, unbounded, trip, ranges),
+            IrStmt::For { iter, .. } => expr_assigns(iter, assigns, unbounded, trip, ranges),
+            IrStmt::ForInit { cond, .. } => expr_assigns(cond, assigns, unbounded, trip, ranges),
+            IrStmt::Die { expr, .. } | IrStmt::Warn { expr, .. } => {
+                expr_assigns(expr, assigns, unbounded, trip, ranges)
+            }
+            IrStmt::Exec {
+                cmd,
+                args,
+                redirects,
+                env,
+                ..
+            } => {
+                expr_assigns(cmd, assigns, unbounded, trip, ranges);
+                for a in args {
+                    expr_assigns(a, assigns, unbounded, trip, ranges);
+                }
+                for r in redirects {
+                    expr_assigns(r, assigns, unbounded, trip, ranges);
+                }
+                for (_, v) in env {
+                    expr_assigns(v, assigns, unbounded, trip, ranges);
+                }
+            }
+            IrStmt::Return(Some(e)) | IrStmt::Exit(Some(e)) | IrStmt::SetChildError(e) => {
+                expr_assigns(e, assigns, unbounded, trip, ranges)
+            }
+            IrStmt::Case { discriminant, .. } => {
+                expr_assigns(discriminant, assigns, unbounded, trip, ranges)
+            }
+            IrStmt::Redirect { redirects, .. } => {
+                for r in redirects {
+                    expr_assigns(&r.target, assigns, unbounded, trip, ranges);
+                }
+            }
+            IrStmt::Select { clauses } => {
+                for c in clauses {
+                    if let Some(e) = &c.ch {
+                        expr_assigns(e, assigns, unbounded, trip, ranges);
+                    }
+                    if let Some(e) = &c.value {
+                        expr_assigns(e, assigns, unbounded, trip, ranges);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     /// The max iterations of a loop whose cond pins a counter var
     /// (`[ $i -lt 100 ]`): entry bound from the whole-program ranges (a
@@ -8272,9 +8458,16 @@ pub fn analyze_string_lengths_with_ranges(
         }
     }
 
-    let names: BTreeSet<String> = assigns.iter().map(|(n, _, _)| n.clone()).collect();
+    let mut names: BTreeSet<String> = assigns.iter().map(|(n, _, _)| n.clone()).collect();
+    names.extend(unbounded.iter().cloned());
     let mut lens: BTreeMap<String, Option<u64>> =
         names.iter().map(|n| (n.clone(), Some(0))).collect();
+    // A compound nested write (`+=`) is at least as long as base + RHS: no
+    // static bound. Set it before the fixpoints (they skip None) and again
+    // after (an ordinary `x=...` must not resurrect a shorter bound).
+    for n in &unbounded {
+        lens.insert(n.clone(), None);
+    }
 
     fn expr_len(
         e: &IrExpr,
@@ -8859,6 +9052,9 @@ pub fn analyze_string_lengths_with_ranges(
         if !changed {
             break;
         }
+    }
+    for n in &unbounded {
+        lens.insert(n.clone(), None);
     }
     lens.into_iter().collect()
 }
@@ -10606,7 +10802,7 @@ pub fn compute_nonzero_vars_with_ranges(
 ) -> HashSet<String> {
     use std::collections::HashMap;
 
-    type State = HashMap<String, Option<(i128, i128)>>;
+    type State = RangeMap;
 
     // every var name the scope ASSIGNS or arith-reads (the collision
     // guard — a name mentioned with no range verdict is unprovable)
@@ -10762,7 +10958,7 @@ pub fn compute_nonzero_vars_with_ranges(
         state
             .into_iter()
             .filter_map(|(n, r)| {
-                r.filter(|(lo, hi)| *lo > 0 || *hi < 0).map(|_| n)
+                r.filter(|(lo, hi)| *lo > 0 || *hi < 0).map(|_| n.to_string())
             })
             .collect()
     }
@@ -10772,14 +10968,14 @@ pub fn compute_nonzero_vars_with_ranges(
         Vec::new();
     let top_state: State = top_ranges
         .iter()
-        .map(|(n, r)| (n.clone(), Some(*r)))
+        .map(|(n, r)| (range_name(n), Some(*r)))
         .collect();
     let mut top_mentions = HashSet::new();
     mention_names(&prog.stmts, &mut top_mentions);
     let top_nz = scope_nonzero(top_state.clone());
     let top_ranges: HashMap<String, (i128, i128)> = top_state
         .into_iter()
-        .filter_map(|(n, r)| r.map(|r| (n, r)))
+        .filter_map(|(n, r)| r.map(|r| (n.to_string(), r)))
         .collect();
     scopes.push((top_nz, top_mentions, top_ranges));
     let mut fn_bodies: Vec<&Vec<IrStmt>> = Vec::new();
@@ -10801,7 +10997,7 @@ pub fn compute_nonzero_vars_with_ranges(
         mention_names(body, &mut mentions);
         let ranges: HashMap<String, (i128, i128)> = state
             .into_iter()
-            .filter_map(|(n, r)| r.map(|r| (n, r)))
+            .filter_map(|(n, r)| r.map(|r| (n.to_string(), r)))
             .collect();
         scopes.push((nz, mentions, ranges));
     }
@@ -10866,7 +11062,7 @@ thread_local! {
 
 /// A counted state clone — the range walker's cost is dominated by these,
 /// so `SH2_RANGE_STATS=1` reports how many (and how large) they are.
-fn state_clone(s: &HashMap<String, Range>) -> HashMap<String, Range> {
+fn state_clone(s: &RangeMap) -> RangeMap {
     RANGE_CLONES.with(|c| c.set(c.get() + 1));
     RANGE_CLONE_ENTRIES.with(|c| c.set(c.get() + s.len() as u64));
     s.clone()
@@ -10876,7 +11072,8 @@ pub fn analyze_var_ranges(prog: &IrProgram) -> HashMap<String, (i128, i128)> {
     let stats = std::env::var_os("SH2_RANGE_STATS").is_some();
     let t0 = std::time::Instant::now();
     let before = range_walk_count();
-    let mut state: HashMap<String, Option<(i128, i128)>> = HashMap::new();
+    clear_range_names();
+    let mut state: RangeMap = RangeMap::new();
     for s in &prog.stmts {
         walk_stmt_ranges(s, &mut state, true);
     }
@@ -10894,7 +11091,7 @@ pub fn analyze_var_ranges(prog: &IrProgram) -> HashMap<String, (i128, i128)> {
     }
     state
         .into_iter()
-        .filter_map(|(n, r)| r.map(|r| (n, r)))
+        .filter_map(|(n, r)| r.map(|r| (n.to_string(), r)))
         .collect()
 }
 
@@ -11765,14 +11962,13 @@ pub fn analyze_use_safety(prog: &crate::ir::IrProgram) -> std::collections::Hash
 pub fn analyze_var_ranges_stmts(
     stmts: &[crate::ir::IrStmt],
 ) -> std::collections::HashMap<String, (i128, i128)> {
-    let mut state: std::collections::HashMap<String, Option<(i128, i128)>> =
-        std::collections::HashMap::new();
+    let mut state: RangeMap = RangeMap::new();
     for s in stmts {
         walk_stmt_ranges(s, &mut state, true);
     }
     state
         .into_iter()
-        .filter_map(|(n, r)| r.map(|r| (n, r)))
+        .filter_map(|(n, r)| r.map(|r| (n.to_string(), r)))
         .collect()
 }
 
@@ -16290,17 +16486,16 @@ pub fn analyze_var_ranges_with_assumes(
     stmts: &[crate::ir::IrStmt],
     assumes: &std::collections::HashMap<String, (i128, i128)>,
 ) -> std::collections::HashMap<String, (i128, i128)> {
-    let mut state: std::collections::HashMap<String, Option<(i128, i128)>> =
-        std::collections::HashMap::new();
+    let mut state: RangeMap = RangeMap::new();
     for (n, r) in assumes {
-        state.insert(n.clone(), Some(*r));
+        state.insert(range_name(n), Some(*r));
     }
     for s in stmts {
         walk_stmt_ranges(s, &mut state, true);
     }
     state
         .into_iter()
-        .filter_map(|(n, r)| r.map(|r| (n, r)))
+        .filter_map(|(n, r)| r.map(|r| (n.to_string(), r)))
         .collect()
 }
 
@@ -16325,6 +16520,39 @@ pub fn range_width_name(lo: i128, hi: i128) -> &'static str {
 }
 
 type Range = Option<(i128, i128)>;
+
+/// Interned variable name for the range-walk state.
+///
+/// The walker's dominant cost is `state_clone` at every `if`/loop (measured:
+/// 8158 clones of a ~1.7k-entry map over 9.2M entries on MIMEcroft). With
+/// `String` keys every clone re-allocated every name; an `Rc<str>` key makes
+/// a clone a table copy plus a refcount bump, with no per-key allocation and
+/// therefore no observable change to the analysis. Names are interned once
+/// per analysis run (`RANGE_NAMES`); the pool is cleared at each entry point
+/// so a long-lived process does not accumulate them.
+type RangeName = std::rc::Rc<str>;
+type RangeMap = std::collections::HashMap<RangeName, Range>;
+
+thread_local! {
+    static RANGE_NAMES: std::cell::RefCell<std::collections::HashMap<String, RangeName>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn range_name(name: &str) -> RangeName {
+    RANGE_NAMES.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(rc) = pool.get(name) {
+            return rc.clone();
+        }
+        let rc: RangeName = std::rc::Rc::from(name);
+        pool.insert(name.to_string(), rc.clone());
+        rc
+    })
+}
+
+fn clear_range_names() {
+    RANGE_NAMES.with(|pool| pool.borrow_mut().clear());
+}
 
 /// The exact-integer JS Number bound: values provably inside ±2^53 are
 /// safe as JS Numbers (the default bash lowering); anything that can
@@ -17404,7 +17632,7 @@ fn cond_bound(cond: &IrExpr) -> Option<(String, Cmp, i128)> {
 /// re-reads it every iteration), is NOT resolved — conservative.
 fn cond_bound_resolved(
     cond: &IrExpr,
-    pre: &HashMap<String, Range>,
+    pre: &RangeMap,
     carried: &HashSet<String>,
 ) -> Option<(String, Cmp, i128)> {
     // `$VAR` (test form) / `VAR` (let form) → the constant value, when
@@ -17524,7 +17752,7 @@ fn cond_bound_resolved(
                     if carried.contains(n) {
                         return None;
                     }
-                    match pre.get(n).copied().flatten() {
+                    match pre.get(n.as_str()).copied().flatten() {
                         Some((lo, hi)) if lo == hi => Some(lo),
                         _ => None,
                     }
@@ -17574,7 +17802,7 @@ fn cond_bound_resolved(
                         if carried.contains(n) {
                             return None;
                         }
-                        match pre.get(n).copied().flatten() {
+                        match pre.get(n.as_str()).copied().flatten() {
                             Some((lo, hi)) if lo == hi => Some(lo),
                             _ => None,
                         }
@@ -17941,7 +18169,7 @@ const FIXPOINT_ITER_LIMIT: usize = 1024;
 /// evaluated from the entry invariant — the loop may never run, and the
 /// final write may overshoot the bound by a step).
 fn loop_fixpoint(
-    state: &mut HashMap<String, Range>,
+    state: &mut RangeMap,
     body: &[IrStmt],
     skip_var: Option<&str>,
     bound: Option<(String, Cmp, i128)>,
@@ -17966,7 +18194,7 @@ fn loop_fixpoint(
     // exist at all (a cond bound or a For iterable's item hint).
     let exact_pre: HashMap<String, (i128, i128)> = if bound.is_some() || trip_hint.is_some() {
         pre.iter()
-            .filter_map(|(n, r)| r.map(|r| (n.clone(), r)))
+            .filter_map(|(n, r)| r.map(|r| (n.to_string(), r)))
             .collect()
     } else {
         HashMap::new()
@@ -17979,7 +18207,7 @@ fn loop_fixpoint(
     };
     let cond_pre = cond_var
         .as_ref()
-        .and_then(|v| pre.get(v).copied().flatten());
+        .and_then(|v| pre.get(v.as_str()).copied().flatten());
 
     // trip: how many times can the loop run? Requires the cond var to be
     // a provable counter with a known entry lower bound — or an explicit
@@ -18007,13 +18235,13 @@ fn loop_fixpoint(
         if let Some(sk) = skip_var {
             // the for-loop variable is re-set from the item list
             if let Some(r) = pre.get(sk).copied().flatten() {
-                ns.insert(sk.to_string(), Some(r));
+                ns.insert(range_name(sk), Some(r));
             }
         }
         let mut changed = false;
         for v in &carried {
-            let before = ls.get(v).copied().flatten();
-            let after = ns.get(v).copied().flatten();
+            let before = ls.get(v.as_str()).copied().flatten();
+            let after = ns.get(v.as_str()).copied().flatten();
             let mut joined = join(after, before);
             // widening: a bound that moved outward becomes the frontend
             // integer domain's extreme (bash: ±i64 — sound, since values
@@ -18033,8 +18261,8 @@ fn loop_fixpoint(
             if let (Some(t), Some(r)) = (trip, joined) {
                 if let Some((_, max_step)) = body_step_bounds(body, v, &exact_pre, &carried) {
                     let t = t.saturating_mul(max_step as u64);
-                    let lo0 = pre.get(v).copied().flatten().map_or(INT_DOMAIN.0, |r| r.0);
-                    let hi0 = pre.get(v).copied().flatten().map_or(INT_DOMAIN.1, |r| r.1);
+                    let lo0 = pre.get(v.as_str()).copied().flatten().map_or(INT_DOMAIN.0, |r| r.0);
+                    let hi0 = pre.get(v.as_str()).copied().flatten().map_or(INT_DOMAIN.1, |r| r.1);
                     // increasing counter: v ≤ pre_lo + trip·step
                     let cap_hi = lo0.saturating_add(t as i128);
                     // decreasing counter: v ≥ pre_hi − trip·step
@@ -18043,7 +18271,7 @@ fn loop_fixpoint(
                 }
             }
             if joined != before {
-                ls.insert(v.clone(), joined);
+                ls.insert(range_name(v), joined);
                 changed = true;
             }
         }
@@ -18058,7 +18286,7 @@ fn loop_fixpoint(
         // insert the invariant even when it is None — a carried var whose
         // entry range is unknown stays unknown after the loop (the single
         // write from `pre` alone would be unsound)
-        post.insert(v.clone(), ls.get(v).copied().flatten());
+        post.insert(range_name(v), ls.get(v.as_str()).copied().flatten());
     }
     // NOTE: overwrite (not join) here — the re-walk must preserve the
     // fixpoint's narrowing (modulo caps, entry invariants); joining would
@@ -18071,9 +18299,9 @@ fn loop_fixpoint(
     }
     // join the pre-loop values back (the loop may never run)
     for v in &carried {
-        let a = post.get(v).copied().flatten();
-        let b = pre.get(v).copied().flatten();
-        post.insert(v.clone(), join(a, b));
+        let a = post.get(v.as_str()).copied().flatten();
+        let b = pre.get(v.as_str()).copied().flatten();
+        post.insert(range_name(v), join(a, b));
     }
     // the for-loop variable: the item range (bash re-sets it per
     // iteration; an empty list keeps the pre-loop value). Join (not
@@ -18081,7 +18309,7 @@ fn loop_fixpoint(
     if let Some(sk) = skip_var {
         if let Some(r) = pre.get(sk).copied().flatten() {
             let cur = post.get(sk).copied().flatten();
-            post.insert(sk.to_string(), join(Some(r), cur));
+            post.insert(range_name(sk), join(Some(r), cur));
         }
     }
     *state = post;
@@ -18094,15 +18322,15 @@ fn loop_fixpoint(
 /// life. Last-write-wins emits a C type that wraps or raises on the
 /// earlier values (py2cy.js `put()` rule, same hazard); `join` with
 /// unknown stays unknown.
-fn bind(state: &mut HashMap<String, Range>, name: String, r: Range, join_binds: bool) {
+fn bind(state: &mut RangeMap, name: String, r: Range, join_binds: bool) {
     if join_binds {
-        let next = match state.get(&name) {
+        let next = match state.get(name.as_str()) {
             Some(prev) => join(*prev, r),
             None => r,
         };
-        state.insert(name, next);
+        state.insert(range_name(&name), next);
     } else {
-        state.insert(name, r);
+        state.insert(range_name(&name), r);
     }
 }
 
@@ -18113,7 +18341,7 @@ fn bind(state: &mut HashMap<String, Range>, name: String, r: Range, join_binds: 
 /// (modulo caps, entry invariants) converge across rounds; the round
 /// merge joins explicitly, so whole-life coverage across iterations is
 /// kept there.
-fn walk_stmt_ranges(s: &IrStmt, state: &mut HashMap<String, Range>, join_binds: bool) {
+fn walk_stmt_ranges(s: &IrStmt, state: &mut RangeMap, join_binds: bool) {
     RANGE_WALKS.with(|c| c.set(c.get() + 1));
     match s {
         IrStmt::Ext(n) => { for c in crate::shir_nodes::ExtNode::children(&**n) { walk_stmt_ranges(c, state, join_binds); } }
@@ -18254,7 +18482,7 @@ fn walk_stmt_ranges(s: &IrStmt, state: &mut HashMap<String, Range>, join_binds: 
                 // side already carry the union: they were widened from the
                 // pre-state in place).
                 for (k, v) in s1 {
-                    let w = state.get(&k).copied().flatten();
+                    let w = state.get(k.as_ref()).copied().flatten();
                     state.insert(k, join(v, w));
                 }
             } else {
@@ -18272,14 +18500,14 @@ fn walk_stmt_ranges(s: &IrStmt, state: &mut HashMap<String, Range>, join_binds: 
                 for s in else_ {
                     walk_stmt_ranges(s, &mut s2, join_binds);
                 }
-                let mut merged: HashMap<String, Range> = HashMap::new();
+                let mut merged: RangeMap = HashMap::new();
                 for (k, v) in s1 {
-                    let w = s2.get(&k).copied().flatten();
+                    let w = s2.get(k.as_ref()).copied().flatten();
                     merged.insert(k, join(v, w));
                 }
                 for (k, v) in s2 {
                     if !merged.contains_key(&k) {
-                        let j = join(v, state.get(&k).copied().flatten());
+                        let j = join(v, state.get(k.as_ref()).copied().flatten());
                         merged.insert(k, j);
                     }
                 }
@@ -18368,7 +18596,7 @@ fn walk_stmt_ranges(s: &IrStmt, state: &mut HashMap<String, Range>, join_binds: 
             }
             let mut post = state.clone();
             for (k, v) in pre {
-                post.insert(k.clone(), join(v, post.get(&k).copied().flatten()));
+                post.insert(k.clone(), join(v, post.get(k.as_ref()).copied().flatten()));
             }
             *state = post;
         }
@@ -18460,7 +18688,7 @@ pub(crate) fn collect_assigned(s: &IrStmt, out: &mut HashSet<String>) {
     }
 }
 
-fn ir_range(e: &IrExpr, state: &HashMap<String, Range>) -> Range {
+fn ir_range(e: &IrExpr, state: &RangeMap) -> Range {
     match e {
         IrExpr::Int(i) => Some((*i as i128, *i as i128)),
         // variables are strings; a literal that parses as an integer in
@@ -18472,9 +18700,9 @@ fn ir_range(e: &IrExpr, state: &HashMap<String, Range>) -> Range {
             .ok()
             .map(|n| (n, n))
             .filter(|&r| in_domain(r)),
-        IrExpr::Var(n, _) => state.get(n).copied().flatten(),
+        IrExpr::Var(n, _) => state.get(n.as_str()).copied().flatten(),
         IrExpr::Call { func, args } if func == "getVar" => match args.as_slice() {
-            [IrExpr::Str(n, _)] => state.get(n).copied().flatten(),
+            [IrExpr::Str(n, _)] => state.get(n.as_str()).copied().flatten(),
             _ => None,
         },
         // the runtime `assign(name, op, v)` form: v+=k shifts the range,
@@ -18482,7 +18710,7 @@ fn ir_range(e: &IrExpr, state: &HashMap<String, Range>) -> Range {
         IrExpr::Call { func, args } if func == "assign" => match args.as_slice() {
             [IrExpr::Str(n, _), IrExpr::Str(op, _), e] if op == "+=" => {
                 let k = ir_range(e, state)?;
-                let shifted = match state.get(n).copied().flatten() {
+                let shifted = match state.get(n.as_str()).copied().flatten() {
                     Some((lo, hi)) => Some((lo.checked_add(k.0)?, hi.checked_add(k.1)?)),
                     None => Some(k),
                 };
@@ -18560,12 +18788,12 @@ fn pow_i128(b: i128, e: i128) -> Option<i128> {
 /// The exact wrapped interval of `x op y` over range operands whose true
 /// interval is [lo, hi] (all ops: + - * are monotone in each endpoint;
 /// the wrapped interval is exact when it contains no fold point).
-fn arith_range(a: &ArithAst, state: &HashMap<String, Range>) -> Range {
+fn arith_range(a: &ArithAst, state: &RangeMap) -> Range {
     match a {
         ArithAst::Num(i) => Some((*i as i128, *i as i128)),
-        ArithAst::Var(n) => state.get(n).copied().flatten(),
+        ArithAst::Var(n) => state.get(n.as_str()).copied().flatten(),
         // a lifted binding read (A1 Ident) — same state lookup as Var
-        ArithAst::Ident(n) => state.get(n).copied().flatten(),
+        ArithAst::Ident(n) => state.get(n.as_str()).copied().flatten(),
         ArithAst::Bin { op, lhs, rhs } => {
             let (l, r) = (arith_range(lhs, state)?, arith_range(rhs, state)?);
             let (l0, l1, r0, r1) = (l.0, l.1, r.0, r.1);
@@ -18775,15 +19003,15 @@ fn arith_range(a: &ArithAst, state: &HashMap<String, Range>) -> Range {
             match op.as_str() {
                 "=" => Some(r),
                 "+=" => {
-                    let (lo, hi) = state.get(var).copied().flatten()?;
+                    let (lo, hi) = state.get(var.as_str()).copied().flatten()?;
                     Some(wrap_interval(lo + r.0, hi + r.1))
                 }
                 "-=" => {
-                    let (lo, hi) = state.get(var).copied().flatten()?;
+                    let (lo, hi) = state.get(var.as_str()).copied().flatten()?;
                     Some(wrap_interval(lo - r.1, hi - r.0))
                 }
                 "*=" => {
-                    let (lo, hi) = state.get(var).copied().flatten()?;
+                    let (lo, hi) = state.get(var.as_str()).copied().flatten()?;
                     let ps = [lo * r.0, lo * r.1, hi * r.0, hi * r.1];
                     Some(wrap_interval(*ps.iter().min()?, *ps.iter().max()?))
                 }
@@ -18794,7 +19022,7 @@ fn arith_range(a: &ArithAst, state: &HashMap<String, Range>) -> Range {
         // new one (prefix); the var's own post-state is always new (the
         // caller's [`arith_stmt_writes`] applies it)
         ArithAst::IncDec { var, delta, prefix } => {
-            let (lo, hi) = state.get(var).copied().flatten()?;
+            let (lo, hi) = state.get(var.as_str()).copied().flatten()?;
             if *prefix {
                 Some(wrap_interval(lo + *delta as i128, hi + *delta as i128))
             } else {
@@ -18829,20 +19057,20 @@ fn arith_range(a: &ArithAst, state: &HashMap<String, Range>) -> Range {
 /// may read a var an inner write changes, but the common shapes are
 /// sequential). The expression's own VALUE is arith_range's job; this is
 /// the var's post-statement state.
-fn arith_stmt_writes(a: &ArithAst, state: &mut HashMap<String, Range>, join_binds: bool) {    match a {
+fn arith_stmt_writes(a: &ArithAst, state: &mut RangeMap, join_binds: bool) {    match a {
         ArithAst::Assign { var, op, rhs } => {
             let r = arith_range(rhs, state);
             let next: Range = match op.as_str() {
                 "=" => r,
-                "+=" => match (state.get(var).copied().flatten(), r) {
+                "+=" => match (state.get(var.as_str()).copied().flatten(), r) {
                     (Some((lo, hi)), Some(r)) => Some(wrap_interval(lo + r.0, hi + r.1)),
                     _ => None,
                 },
-                "-=" => match (state.get(var).copied().flatten(), r) {
+                "-=" => match (state.get(var.as_str()).copied().flatten(), r) {
                     (Some((lo, hi)), Some(r)) => Some(wrap_interval(lo - r.1, hi - r.0)),
                     _ => None,
                 },
-                "*=" => match (state.get(var).copied().flatten(), r) {
+                "*=" => match (state.get(var.as_str()).copied().flatten(), r) {
                     (Some((lo, hi)), Some(r)) => {
                         let ps = [lo * r.0, lo * r.1, hi * r.0, hi * r.1];
                         Some(wrap_interval(
@@ -18862,7 +19090,7 @@ fn arith_stmt_writes(a: &ArithAst, state: &mut HashMap<String, Range>, join_bind
             arith_stmt_writes(rhs, state, join_binds);
         }
         ArithAst::IncDec { var, delta, .. } => {
-            let next = match state.get(var).copied().flatten() {
+            let next = match state.get(var.as_str()).copied().flatten() {
                 Some((lo, hi)) => Some(wrap_interval(lo + *delta as i128, hi + *delta as i128)),
                 None => None,
             };
@@ -70147,6 +70375,83 @@ mod length_analysis_tests {
         let r = lens_of("i=0\nwhile [ $i -lt 3 ]; do x=$(echo abc); i=$((i+1)); done");
         let single = lens_of("x=$(echo abc)");
         assert_eq!(r.get("x"), single.get("x"), "loop overwrite == one write");
+    }
+
+    #[test]
+    fn and_list_assignment_is_collected_and_unbounded() {
+        // `x=$v` inside an `&&` list is an `assign(...)` CALL in the IR.
+        // Before the expression walk it was invisible: `x=""` was the only
+        // write, so x got a 1-byte buffer and the C store aborted under
+        // _FORTIFY_SOURCE. The RHS here is a command-line parameter, i.e.
+        // runtime text => NO static bound (not zero, not "unproven").
+        let r = lens_of("x=\"\"\nv=\"$1\"\n[ -n \"$v\" ] && x=\"$v\"\nprintf '%s' \"$x\"");
+        assert_eq!(r.get("x"), Some(&None), "&& assignment RHS is unbounded");
+        assert_eq!(r.get("v"), Some(&None), "positional parameter is unbounded");
+        // A literal RHS in the same position contributes its real length.
+        let lit = lens_of("x=\"\"\n[ -n \"$1\" ] && x=hello");
+        assert_eq!(lit.get("x"), Some(&Some(5)));
+        // `|| x=...` is the same Call shape.
+        let or = lens_of("x=\"\"\n[ -n \"$1\" ] || x=\"$1\"");
+        assert_eq!(or.get("x"), Some(&None));
+        // A compound nested write cannot be bounded by its RHS alone.
+        let plus = lens_of("x=\"\"\n[ -n \"$1\" ] && x+=\"$1\"");
+        assert_eq!(plus.get("x"), Some(&None));
+    }
+
+    #[test]
+    fn and_list_assignment_emits_a_safe_buffer_and_runs() {
+        let src = "x=\"\"\nv=\"$1\"\n[ -n \"$v\" ] && x=\"$v\"\nprintf '%s' \"$x\"\n";
+        let cmds = crate::Parser::new(src).parse().expect("parse");
+        let prog = ast_to_ir(&cmds);
+        let c = crate::c_backend::shir_to_c(&prog);
+        assert!(
+            !c.contains("char x[1]"),
+            "a runtime-length && assignment must not get a 1-byte buffer"
+        );
+        assert!(
+            !c.contains("strcpy(x,"),
+            "the store into x must not be a fixed-buffer copy"
+        );
+
+        // End-to-end: build the generated C and run it with a non-empty
+        // value. Skip only when this host has no C compiler (the shape
+        // assertions above already ran).
+        use std::process::Command;
+        if Command::new("cc").arg("--version").output().is_err() {
+            eprintln!("skip runtime half: no cc");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sh2-and-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let cpath = dir.join("prog.c");
+        let exe = dir.join("prog");
+        std::fs::write(&cpath, &c).expect("write C");
+        let built = Command::new("cc")
+            .args(["-O2", "-D_FORTIFY_SOURCE=2"])
+            .arg(&cpath)
+            .arg("-o")
+            .arg(&exe)
+            .arg("-lm")
+            .output()
+            .expect("run cc");
+        assert!(
+            built.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let run = Command::new(&exe)
+            .arg("ArrowUp")
+            .output()
+            .expect("run generated program");
+        assert!(
+            run.status.success(),
+            "generated program aborted: {:?}\n{}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "ArrowUp");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
