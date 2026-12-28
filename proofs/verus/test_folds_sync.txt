@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: test_folds
-# source sha: test_simplification=e26b3bbf701e  proof sha: f84ad5289d6b
+# source sha: test_simplification=5d69b622f4bf  proof sha: f84ad5289d6b
 
 [pins]
 pin pin_false_ops -> test self_comparisons_of_false_ops_fold_false: MAPPED

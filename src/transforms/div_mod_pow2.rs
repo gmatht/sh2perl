@@ -60,6 +60,11 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{ArithAst, IrStmt};
 
 /// Verdicts keyed by (fn-name, stmt index) — mirrors i32-provable.
@@ -107,6 +112,10 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
 }
 
 /// Does this expression contain a pow2 non-negative div/mod anywhere?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_contains_shiftable(*e),
+    decreases *e,
+))]
 fn contains_shiftable_divmod(e: &crate::ir::IrExpr) -> bool {
     match e {
         crate::ir::IrExpr::Arith(a, _) => arith_any_shiftable(a),
@@ -117,11 +126,15 @@ fn contains_shiftable_divmod(e: &crate::ir::IrExpr) -> bool {
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_shiftable_at(*a),
+    decreases *a,
+))]
 fn arith_any_shiftable(a: &ArithAst) -> bool {
     match a {
         ArithAst::Bin { op, lhs, rhs } => {
             // The guard, as a type: no NonNeg witness => no verdict.
-            let this = (matches!(op.as_str(), "/" | "%"))
+            let this = (op.as_str() == "/" || op.as_str() == "%")
                 && pow2(rhs)
                 && prove_non_neg(lhs).is_some();
             this || arith_any_shiftable(lhs) || arith_any_shiftable(rhs)
@@ -141,8 +154,8 @@ fn arith_any_shiftable(a: &ArithAst) -> bool {
 /// edit cannot add a shift verdict without going through the proof. The
 /// doc comment's "a false-positive would change `-3/2`" is this type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NonNeg {
-    _private: (),
+pub(crate) struct NonNeg {
+    pub(crate) _private: (),
 }
 
 /// The only producer of [`NonNeg`]: a literal `Num >= 0`, or a `+`/`*`
@@ -151,10 +164,14 @@ struct NonNeg {
 /// negatives), `12 / 2 ** 8` is refused (exponent, not a literal pow2).
 /// Never widen this without a corresponding negative test: widening is
 /// the only way this pass can become unsound.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r.is_some() == crate::spec_nonneg(*a),
+    decreases *a,
+))]
 fn prove_non_neg(a: &ArithAst) -> Option<NonNeg> {
     match a {
         ArithAst::Num(n) if *n >= 0 => Some(NonNeg { _private: () }),
-        ArithAst::Bin { op, lhs, rhs } if matches!(op.as_str(), "+" | "*") => {
+        ArithAst::Bin { op, lhs, rhs } if op.as_str() == "+" || op.as_str() == "*" => {
             // Both operands must be proven independently: one NonNeg is
             // not evidence for the pair, and `*(-1, -12)` must not pass.
             let _l = prove_non_neg(lhs)?;
@@ -166,9 +183,12 @@ fn prove_non_neg(a: &ArithAst) -> Option<NonNeg> {
 }
 
 /// divisor is an exact power of two (Num(2^n), n in 1..=30)
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_pow2(*a),
+))]
 fn pow2(a: &ArithAst) -> bool {
     match a {
-        ArithAst::Num(n) if *n > 1 => (*n & (*n - 1)) == 0 && *n < (1 << 31),
+        ArithAst::Num(n) if *n > 1 => (*n & (*n - 1)) == 0 && *n < (1i64 << 31),
         _ => false,
     }
 }

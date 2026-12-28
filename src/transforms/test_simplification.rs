@@ -25,6 +25,11 @@
 //! `transforms.rs` (SH2_TRANSFORMS gated). Prereq: const-condition-
 //! elim (consumes the emitted `Bool`).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{BinOpKind, IrExpr, IrStmt};
 
 /// Apply the transform. Returns whether anything changed.
@@ -65,45 +70,185 @@ fn stmt_pass(st: &mut IrStmt) -> bool {
     }
 }
 
-/// Rewrite a self-comparison `test` cond to a `Bool`; recurse into And/Or.
-fn expr_pass(e: &mut IrExpr) -> bool {
-    match e {
-        IrExpr::BinOp { op: BinOpKind::And | BinOpKind::Or, lhs, rhs } => {
-            expr_pass(lhs) | expr_pass(rhs)
-        }
-        IrExpr::Call { func, args } if func == "test" => {
-            if let Some(IrExpr::Str(s, _)) = args.first() {
-                if let Some(b) = self_compare(s) {
-                    *e = IrExpr::Bool(b);
-                    return true;
-                }
-            }
-            false
-        }
-        _ => false,
+/// Whitespace split, factored out so the proof can name the std behaviour.
+/// Verus does not model `str::split_whitespace`, so its body is trusted.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r@.len() == crate::spec_split_ws(s@).len(),
+        forall|j: int| 0 <= j < r@.len() ==> r@[j]@ == crate::spec_split_ws(s@)[j],
+))]
+fn split_ws(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for w in s.split_whitespace() {
+        out.push(w);
     }
+    out
+}
+
+/// Does `w` contain `ch`? (Same as `str::contains(char)`, as a char scan.)
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_has_char(w@, ch),
+))]
+fn has_char(w: &str, ch: char) -> bool {
+    let cs: Vec<char> = w.chars().collect();
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == w@,
+        forall|j: int| 0 <= j < i ==> cs@[j] != ch,
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        if cs[i] == ch {
+            #[cfg(verus_only)]
+            proof! {
+                assert(cs@[i as int] == ch);
+                assert(crate::spec_has_char(w@, ch));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 0 <= j < w@.len() implies w@[j] != ch by {
+            assert(0 <= j < cs@.len());
+        };
+        assert(!crate::spec_has_char(w@, ch));
+    }
+    false
 }
 
 /// `"$a -eq $a"` / `"$a = $a"` → Some(truth); `None` if not a self-comparison.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some(b) => crate::spec_self_compare(s@) == Some(b),
+        None => crate::spec_self_compare(s@) is None,
+    },
+))]
 fn self_compare(s: &str) -> Option<bool> {
-    let words: Vec<&str> = s.split_whitespace().collect();
+    let words: Vec<&str> = split_ws(s);
     let (a, op, b) = match words.as_slice() {
-        [a, op, b] => (a, op, b),
+        [a, op, b] => (*a, *op, *b),
         _ => return None,
     };
     if a != b {
         return None; // not a self-comparison
     }
-    if a.contains('(') || a.contains(')') {
+    if has_char(a, '(') || has_char(a, ')') {
         return None; // a compound expression — leave it
     }
-    let result = match *op {
-        "-eq" | "-le" | "-ge" | "=" | "==" => true,
-        "-ne" | "-lt" | "-gt" | "!=" => false,
-        _ => return None,
+    let result = if op == "-eq" || op == "-le" || op == "-ge" || op == "=" || op == "==" {
+        true
+    } else if op == "-ne" || op == "-lt" || op == "-gt" || op == "!=" {
+        false
+    } else {
+        return None;
     };
     Some(result)
 }
+
+/// Rewrite a self-comparison `test` cond to a `Bool`; recurse into And/Or.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        *final(e) == crate::spec_expr_pass(*old(e)).0,
+        r == crate::spec_expr_pass(*old(e)).1,
+))]
+fn expr_pass(e: &mut IrExpr) -> bool {
+    let (new_e, changed) = expr_pass_pure(e);
+    if changed {
+        *e = new_e;
+    }
+    changed
+}
+
+/// Pure half of `expr_pass`: return the rewritten expression and a change flag.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r.0 == crate::spec_expr_pass(*e).0,
+        r.1 == crate::spec_expr_pass(*e).1,
+        !r.1 ==> r.0 == *e,
+    decreases *e,
+))]
+fn expr_pass_pure(e: &IrExpr) -> (IrExpr, bool) {
+    match e {
+        IrExpr::BinOp { op, lhs, rhs } => match op {
+            BinOpKind::And | BinOpKind::Or => {
+                let (l, cl) = expr_pass_pure(lhs);
+                let (r, cr) = expr_pass_pure(rhs);
+                if cl || cr {
+                    let new_e = IrExpr::BinOp {
+                        lhs: Box::new(l),
+                        op: op.clone(),
+                        rhs: Box::new(r),
+                    };
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(crate::spec_expr_pass(*e) == (new_e, true));
+                    }
+                    (new_e, true)
+                } else {
+                    let orig = e.clone();
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(l == **lhs);
+                        assert(r == **rhs);
+                        assert(orig == *e);
+                        assert(crate::spec_expr_pass(*e) == (orig, false));
+                    }
+                    (orig, false)
+                }
+            }
+            _ => {
+                let orig = e.clone();
+                #[cfg(verus_only)]
+                proof! {
+                    assert(orig == *e);
+                    assert(crate::spec_expr_pass(*e) == (orig, false));
+                }
+                (orig, false)
+            }
+        },
+        IrExpr::Call { func, args } => {
+            if func.as_str() == "test" && args.len() > 0 {
+                match &args[0] {
+                    IrExpr::Str(s, _) => {
+                        if let Some(b) = self_compare(s.as_str()) {
+                            #[cfg(verus_only)]
+                            proof! {
+                                assert(func@ == "test"@);
+                                assert(args@.len() > 0);
+                                assert(crate::spec_first_str(args@) == Some(s@));
+                                assert(crate::spec_expr_pass(*e) == (IrExpr::Bool(b), true));
+                            }
+                            return (IrExpr::Bool(b), true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let orig = e.clone();
+            #[cfg(verus_only)]
+            proof! {
+                assert(orig == *e);
+                assert(crate::spec_expr_pass(*e) == (orig, false));
+            }
+            (orig, false)
+        }
+        _ => {
+            let orig = e.clone();
+            #[cfg(verus_only)]
+            proof! {
+                assert(orig == *e);
+                assert(crate::spec_expr_pass(*e) == (orig, false));
+            }
+            (orig, false)
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

@@ -19,8 +19,14 @@
 //! Every variant takes the existing rendered operand strings; this module
 //! decides only which flag means which test.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 /// The six file predicates python can spell natively.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_only), derive(Debug, Clone, Copy, PartialEq, Eq))]
+#[cfg_attr(verus_only, derive(Clone, Copy))]
 pub enum FsPredicate {
     /// `-nt` — the left operand is newer (or the right one is missing).
     Newer,
@@ -38,19 +44,31 @@ pub enum FsPredicate {
 
 /// Map a `test` flag to its predicate. `None` means "not one of these six"
 /// (the caller keeps whatever fallback it had).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_parse(flag@),
+))]
 pub fn parse(flag: &str) -> Option<FsPredicate> {
-    Some(match flag {
-        "-nt" => FsPredicate::Newer,
-        "-ot" => FsPredicate::Older,
-        "-ef" => FsPredicate::SameFile,
-        "-O" => FsPredicate::OwnedByUid,
-        "-G" => FsPredicate::OwnedByGid,
-        "-N" => FsPredicate::ModifiedSinceRead,
-        _ => return None,
-    })
+    if flag == "-nt" {
+        Some(FsPredicate::Newer)
+    } else if flag == "-ot" {
+        Some(FsPredicate::Older)
+    } else if flag == "-ef" {
+        Some(FsPredicate::SameFile)
+    } else if flag == "-O" {
+        Some(FsPredicate::OwnedByUid)
+    } else if flag == "-G" {
+        Some(FsPredicate::OwnedByGid)
+    } else if flag == "-N" {
+        Some(FsPredicate::ModifiedSinceRead)
+    } else {
+        None
+    }
 }
 
 /// Does this predicate consume two operands (`a OP b`) rather than one?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_binary(p),
+))]
 pub fn is_binary(p: FsPredicate) -> bool {
     matches!(p, FsPredicate::Newer | FsPredicate::Older | FsPredicate::SameFile)
 }

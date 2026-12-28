@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: ternary_desugar
-# source sha: ternary_desugar=74b00198beb3  proof sha: 95b32c3b94de
+# source sha: ternary_desugar=59cef56a49da  proof sha: 95b32c3b94de
 
 [pins]
 pin pin_arithstr_becomes_arith -> test a_non_test_string_condition_becomes_an_arith_call: MAPPED

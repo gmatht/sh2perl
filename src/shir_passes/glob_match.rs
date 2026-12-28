@@ -42,27 +42,62 @@
 //! any run / one character (including `/`), a bracket expression is a
 //! character set, and an unmatched `[` is a literal.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::IrProgram;
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_contains_char(s@, ch),
+))]
+fn contains_char(s: &str, ch: char) -> bool {
+    s.contains(ch)
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_contains_str(s@, needle@),
+))]
+fn contains_str(s: &str, needle: &str) -> bool {
+    s.contains(needle)
+}
 
 /// Does `pat` mean the same thing to `fnmatch.fnmatchcase` as it does to a
 /// shell, given that `extglob` and `nocasematch` are off?
 ///
 /// Conservative: every construct the runtime matcher would rewrite is
 /// rejected, so `false` only means "keep the dispatcher".
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_fnmatch_equivalent(pat@),
+))]
 pub fn fnmatch_equivalent(pat: &str) -> bool {
-    !(pat.contains('\\')
-        || pat.contains("$'")
-        || pat.contains('\0')
-        || pat.contains("[^")
-        || pat.contains("[:"))
+    !(contains_char(pat, '\\')
+        || contains_str(pat, "$'")
+        || contains_char(pat, '\0')
+        || contains_str(pat, "[^")
+        || contains_str(pat, "[:"))
 }
 
 /// Can `pat` be handed to `fnmatch.fnmatchcase` in a program where
 /// [`program_changes_shopt`] is false?
 ///
 /// This is the one predicate a consumer calls at a pattern site.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_can_lower(pat@, program_changes_shopt),
+))]
 pub fn can_lower(pat: &str, program_changes_shopt: bool) -> bool {
     !program_changes_shopt && fnmatch_equivalent(pat)
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r@ == crate::spec_program_debug(*prog),
+))]
+fn program_debug(prog: &IrProgram) -> String {
+    format!("{prog:?}")
 }
 
 /// Does anything in `prog` change a `shopt` option?
@@ -74,14 +109,20 @@ pub fn can_lower(pat: &str, program_changes_shopt: bool) -> bool {
 /// device `loop_range::sole_loop_counters` uses: every call spells its callee
 /// name in the text, and the only possible error is a *false positive* (a
 /// string literal containing `shopt`), which merely declines the lowering.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_program_changes_shopt(*prog),
+))]
 pub fn program_changes_shopt(prog: &IrProgram) -> bool {
-    changes_shopt_in(&format!("{prog:?}"))
+    changes_shopt_in(&program_debug(prog))
 }
 
 /// The text half of [`program_changes_shopt`], so the rule is testable
 /// without building a program.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_changes_shopt_in(debug@),
+))]
 pub fn changes_shopt_in(debug: &str) -> bool {
-    debug.contains("\"shopt\"")
+    contains_str(debug, "\"shopt\"")
 }
 
 #[cfg(test)]

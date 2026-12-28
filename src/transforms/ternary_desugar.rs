@@ -26,141 +26,712 @@
 //! java,zig,c,js}` arms (drop-in file; wired next to strip_cfor /
 //! restructure_goto_only). Semantics: bash `[ ... ]` status protocol per
 //! segment is preserved because each renderer's existing `test`
-//！ lowering implements it.
+//! lowering implements it.
 
-use crate::ir::{IrExpr, IrProgram, IrStmt};
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
 
+use crate::ir::{IrExpr, IrProgram, IrStmt, IrSub};
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_contains_str(s@, needle@),
+))]
+fn contains_str(s: &str, needle: &str) -> bool {
+    s.contains(needle)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        crate::spec_walk_stmts_ok(old(prog).stmts@, crate::spec_fuel(), final(prog).stmts@),
+        crate::spec_walk_subs_ok(old(prog).subs@, crate::spec_fuel(), final(prog).subs@),
+        r == (crate::spec_changed_stmts(old(prog).stmts@, crate::spec_fuel())
+              || crate::spec_changed_subs(old(prog).subs@, crate::spec_fuel())),
+))]
 pub fn transform_program(prog: &mut IrProgram) -> bool {
-    let mut changed = false;
-    for st in prog.stmts.iter_mut() {
-        changed |= walk_stmt(st);
-    }
-    for sub in prog.subs.iter_mut() {
-        for st in sub.body.iter_mut() {
-            changed |= walk_stmt(st);
-        }
-    }
-    changed
+    let (new_stmts, c1) = walk_stmts_pure(&prog.stmts, usize::MAX);
+    let (new_subs, c2) = walk_subs_pure(&prog.subs, usize::MAX);
+    prog.stmts = new_stmts;
+    prog.subs = new_subs;
+    c1 || c2
 }
 
-fn walk_stmt(st: &mut IrStmt) -> bool {
-    let mut changed = false;
-    match st {
-        IrStmt::If { cond, then, elsifs, else_, .. } => {
-            changed |= walk_expr(cond);
-            for b in then.iter_mut() { changed |= walk_stmt(b); }
-            for (_, b) in elsifs.iter_mut() { for x in b.iter_mut() { changed |= walk_stmt(x); } }
-            for b in else_.iter_mut() { changed |= walk_stmt(b); }
-        }
-        IrStmt::Assign { expr, .. } => changed |= walk_expr(expr),
-        IrStmt::Expr(e) => changed |= walk_expr(e),
-        IrStmt::Output { value, .. } => changed |= walk_expr(value),
-        IrStmt::Return(Some(e)) | IrStmt::Exit(Some(e)) => changed |= walk_expr(e),
-        IrStmt::While { cond, body, .. } | IrStmt::DoWhile { cond, body, .. } => {
-            changed |= walk_expr(cond);
-            for b in body.iter_mut() { changed |= walk_stmt(b); }
-        }
-        IrStmt::Block(body)
-        | IrStmt::Function { body, .. }
-        | IrStmt::Subshell(body)
-        | IrStmt::Background(body) => {
-            for b in body.iter_mut() { changed |= walk_stmt(b); }
-        }
-        _ => {}
-    }
-    changed
-}
-
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_test_string(s@),
+))]
 fn is_test_string(s: &str) -> bool {
-    [" -eq ", " -ne ", " -gt ", " -ge ", " -lt ", " -le ", " = ", " != "]
-        .iter()
-        .any(|op| s.contains(op))
+    contains_str(s, " -eq ")
+        || contains_str(s, " -ne ")
+        || contains_str(s, " -gt ")
+        || contains_str(s, " -ge ")
+        || contains_str(s, " -lt ")
+        || contains_str(s, " -le ")
+        || contains_str(s, " = ")
+        || contains_str(s, " != ")
 }
 
 /// The single argument of a Call expr (for test/testArith/arith conds).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_cond_args(*cond),
+))]
 fn cond_args_clone(cond: &IrExpr) -> IrExpr {
     match cond {
-        IrExpr::Call { args, .. } => args.first().cloned().unwrap_or(IrExpr::Bool(false)),
+        IrExpr::Call { args, .. } => {
+            if args.len() > 0 {
+                args[0].clone()
+            } else {
+                IrExpr::Bool(false)
+            }
+        }
         _ => IrExpr::Bool(false),
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        match r {
+            Some(c) => crate::spec_ternary_applies(*cond)
+                && crate::spec_cond_ok(*cond, c),
+            None => !crate::spec_ternary_applies(*cond),
+        },
+))]
+fn ternary_cond(cond: &IrExpr) -> Option<IrExpr> {
+    match cond {
+        IrExpr::Str(c, _) => {
+            if is_test_string(c) {
+                let out = IrExpr::Call {
+                    func: "test".to_string(),
+                    args: vec![cond.clone()],
+                };
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::spec_ternary_applies(*cond));
+                    assert(crate::spec_cond_ok(*cond, out));
+                }
+                Some(out)
+            } else {
+                let out = IrExpr::Call {
+                    func: "arith".to_string(),
+                    args: vec![cond.clone()],
+                };
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::spec_ternary_applies(*cond));
+                    assert(crate::spec_cond_ok(*cond, out));
+                }
+                Some(out)
+            }
+        }
+        IrExpr::Call { func: cf, .. } => {
+            if cf.as_str() == "test" || cf.as_str() == "arith"
+                || cf.as_str() == "testArith"
+            {
+                if cf.as_str() == "testArith" {
+                    // normalize to the universally-rendered arith
+                    let out = IrExpr::Call {
+                        func: "arith".to_string(),
+                        args: vec![cond_args_clone(cond)],
+                    };
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(cf@ == "testArith"@);
+                        assert(crate::spec_ternary_applies(*cond));
+                        assert(crate::spec_cond_ok(*cond, out));
+                    }
+                    Some(out)
+                } else {
+                    let out = cond.clone();
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(cf@ == "test"@ || cf@ == "arith"@);
+                        assert(crate::spec_ternary_applies(*cond));
+                        assert(crate::spec_cond_ok(*cond, out));
+                    }
+                    Some(out)
+                }
+            } else {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(!crate::spec_ternary_applies(*cond));
+                }
+                None
+            }
+        }
+        _ => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::spec_ternary_applies(*cond));
+            }
+            None
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        crate::spec_walk_expr_ok(*old(e), crate::spec_fuel(), *final(e)),
+        r == crate::spec_changed_expr(*old(e), crate::spec_fuel()),
+))]
 fn walk_expr(e: &mut IrExpr) -> bool {
-    let mut changed = false;
+    let (new_e, changed) = walk_expr_pure(e, usize::MAX);
+    *e = new_e;
+    changed
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures
+        crate::spec_walk_expr_ok(*e, fuel, r.0),
+        r.1 == crate::spec_changed_expr(*e, fuel),
+    decreases fuel,
+))]
+fn walk_expr_pure(e: &IrExpr, fuel: usize) -> (IrExpr, bool) {
+    if fuel < 3 {
+        let out = e.clone();
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_walk_expr_ok(*e, fuel, out));
+            assert(!crate::spec_changed_expr(*e, fuel));
+        }
+        return (out, false);
+    }
     match e {
         IrExpr::Call { func, args } => {
             // ternary/testArith checks BEFORE descending (a nested
             // testArith cond must be rewritten as part of the ternary,
             // not pre-rewritten to arith)
-            if func == "ternary" {
+            // guard: func == "ternary"
+            if func.as_str() == "ternary" {
                 if let [cond, then, else_] = args.as_slice() {
-                    let cond2: Option<IrExpr> = match cond {
-                        IrExpr::Str(c, _) => {
-                            if is_test_string(c) {
-                                Some(IrExpr::Call { func: "test".to_string(), args: vec![cond.clone()] })
-                            } else {
-                                Some(IrExpr::Call { func: "arith".to_string(), args: vec![cond.clone()] })
-                            }
-                        }
-                        IrExpr::Call { func: cf, .. }
-                            if cf == "test" || cf == "arith" || cf == "testArith" =>
-                        {
-                            if cf == "testArith" {
-                                // normalize to the universally-rendered arith
-                                Some(IrExpr::Call { func: "arith".to_string(), args: vec![cond_args_clone(cond)] })
-                            } else {
-                                Some(cond.clone())
-                            }
-                        }
-                        _ => None,
-                    };
+                    let cond2 = ternary_cond(cond);
                     if let Some(cnd) = cond2 {
-                        *e = IrExpr::Ternary {
-                            cond: Box::new(cnd),
+                        let out = IrExpr::Ternary {
+                            cond: Box::new(cnd.clone()),
                             then: Box::new(then.clone()),
                             else_: Box::new(else_.clone()),
                         };
-                        return true;
+                        #[cfg(verus_only)]
+                        proof! {
+                            assert(args@.len() == 3);
+                            assert(args@[0] == *cond);
+                            assert(args@[1] == *then);
+                            assert(args@[2] == *else_);
+                            assert(crate::spec_ternary_applies(*cond));
+                            assert(crate::spec_cond_ok(*cond, cnd));
+                            assert(crate::spec_ternary_ok(*cond, *then, *else_, out));
+                            assert(crate::spec_ternary_ok(args@[0], args@[1], args@[2], out));
+                            assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                            assert(crate::spec_changed_expr(*e, fuel));
+                        }
+                        return (out, true);
+                    } else {
+                        let (new_args, changed) = walk_exprs_pure(args, fuel - 1);
+                        let out = IrExpr::Call {
+                            func: func.clone(),
+                            args: new_args,
+                        };
+                        #[cfg(verus_only)]
+                        proof! {
+                            assert(args@.len() == 3);
+                            assert(args@[0] == *cond);
+                            assert(!crate::spec_ternary_applies(*cond));
+                            assert(!crate::spec_ternary_applies(args@[0]));
+                            assert(!(func@ == "ternary"@ && args@.len() == 3
+                                && crate::spec_ternary_applies(args@[0])));
+                            assert(crate::spec_walk_exprs_ok(
+                                args@, (fuel - 1) as usize, new_args@));
+                            assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                            assert(changed == crate::spec_changed_expr(*e, fuel));
+                        }
+                        return (out, changed);
                     }
                 }
             }
-            if func == "testArith" {
+            // guard: func == "testArith"
+            if func.as_str() == "testArith" {
                 if let [IrExpr::Str(_, _)] = args.as_slice() {
                     let a = args[0].clone();
-                    *e = IrExpr::Call { func: "arith".to_string(), args: vec![a] };
-                    return true;
+                    let out = IrExpr::Call {
+                        func: "arith".to_string(),
+                        args: vec![a],
+                    };
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                        assert(crate::spec_changed_expr(*e, fuel));
+                    }
+                    return (out, true);
                 }
             }
-            for a in args.iter_mut() {
-                changed |= walk_expr(a);
+            let (new_args, changed) = walk_exprs_pure(args, fuel - 1);
+            let out = IrExpr::Call {
+                func: func.clone(),
+                args: new_args,
+            };
+            #[cfg(verus_only)]
+            proof! {
+                assert(!(func@ == "ternary"@ && args@.len() == 3));
+                assert(!crate::spec_testarith_case(func@, args@));
+                assert(crate::spec_walk_exprs_ok(
+                    args@, (fuel - 1) as usize, new_args@));
+                assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                assert(changed == crate::spec_changed_expr(*e, fuel));
             }
+            (out, changed)
         }
-        IrExpr::BinOp { lhs, rhs, .. } => {
-            changed |= walk_expr(lhs);
-            changed |= walk_expr(rhs);
+        IrExpr::BinOp { lhs, op, rhs } => {
+            let (nl, c1) = walk_expr_pure(lhs, fuel - 1);
+            let (nr, c2) = walk_expr_pure(rhs, fuel - 1);
+            let out = IrExpr::BinOp {
+                lhs: Box::new(nl),
+                op: op.clone(),
+                rhs: Box::new(nr),
+            };
+            let changed = c1 || c2;
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                assert(changed == crate::spec_changed_expr(*e, fuel));
+            }
+            (out, changed)
         }
         IrExpr::Ternary { cond, then, else_ } => {
-            changed |= walk_expr(cond);
-            changed |= walk_expr(then);
-            changed |= walk_expr(else_);
+            let (nc, c1) = walk_expr_pure(cond, fuel - 1);
+            let (nt, c2) = walk_expr_pure(then, fuel - 1);
+            let (ne, c3) = walk_expr_pure(else_, fuel - 1);
+            let out = IrExpr::Ternary {
+                cond: Box::new(nc),
+                then: Box::new(nt),
+                else_: Box::new(ne),
+            };
+            let changed = c1 || c2 || c3;
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                assert(changed == crate::spec_changed_expr(*e, fuel));
+            }
+            (out, changed)
         }
         IrExpr::Interpolate(parts) => {
-            for p in parts.iter_mut() {
-                if let crate::ir::InterpPart::Expr(x) = p {
-                    changed |= walk_expr(x);
-                }
+            let (np, c) = walk_parts_pure(parts, fuel - 1);
+            let out = IrExpr::Interpolate(np);
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                assert(c == crate::spec_changed_expr(*e, fuel));
             }
+            (out, c)
         }
         IrExpr::Array(items) => {
-            for i in items.iter_mut() {
-                changed |= walk_expr(i);
+            let (ni, c) = walk_exprs_pure(items, fuel - 1);
+            let out = IrExpr::Array(ni);
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                assert(c == crate::spec_changed_expr(*e, fuel));
             }
+            (out, c)
         }
-        IrExpr::Capture { expr, .. } => changed |= walk_expr(expr),
-        IrExpr::Index { key, .. } => changed |= walk_expr(key),
-        _ => {}
+        IrExpr::Capture { expr, native } => {
+            let (ne, c) = walk_expr_pure(expr, fuel - 1);
+            let out = IrExpr::Capture {
+                expr: Box::new(ne),
+                native: *native,
+            };
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                assert(c == crate::spec_changed_expr(*e, fuel));
+            }
+            (out, c)
+        }
+        IrExpr::Index { var, key } => {
+            let (nk, c) = walk_expr_pure(key, fuel - 1);
+            let out = IrExpr::Index {
+                var: var.clone(),
+                key: Box::new(nk),
+            };
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                assert(c == crate::spec_changed_expr(*e, fuel));
+            }
+            (out, c)
+        }
+        other => {
+            let out = other.clone();
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_expr_ok(*e, fuel, out));
+                assert(!crate::spec_changed_expr(*e, fuel));
+            }
+            (out, false)
+        }
     }
-    changed
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 2,
+    ensures
+        crate::spec_walk_exprs_ok(items@, fuel, r.0@),
+        r.1 == crate::spec_changed_exprs(items@, fuel),
+    decreases fuel,
+))]
+fn walk_exprs_pure(items: &Vec<IrExpr>, fuel: usize) -> (Vec<IrExpr>, bool) {
+    let mut out: Vec<IrExpr> = Vec::new();
+    let mut changed = false;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= items@.len(),
+        fuel >= 2,
+        out@.len() == i,
+        changed == crate::spec_changed_exprs_prefix(items@, fuel, i as int),
+        forall|j: int| 0 <= j < i
+            ==> crate::spec_walk_expr_ok(items@[j], (fuel - 1) as usize, out@[j]),
+        decreases items@.len() - i,
+    ))]
+    while i < items.len() {
+        let (ne, c) = walk_expr_pure(&items[i], fuel - 1);
+        out.push(ne);
+        changed = changed || c;
+        i += 1;
+    }
+    (out, changed)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 2,
+    ensures
+        crate::spec_walk_parts_ok(parts@, fuel, r.0@),
+        r.1 == crate::spec_changed_parts(parts@, fuel),
+    decreases fuel,
+))]
+fn walk_parts_pure(parts: &Vec<crate::ir::InterpPart>, fuel: usize) -> (Vec<crate::ir::InterpPart>, bool) {
+    let mut out: Vec<crate::ir::InterpPart> = Vec::new();
+    let mut changed = false;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= parts@.len(),
+        fuel >= 2,
+        out@.len() == i,
+        changed == crate::spec_changed_parts_prefix(parts@, fuel, i as int),
+        forall|j: int| 0 <= j < i
+            ==> #[trigger] parts@[j] == parts@[j] && (match parts@[j] {
+                crate::ir::InterpPart::Lit(_) => out@[j] == parts@[j],
+                crate::ir::InterpPart::Expr(x) => match out@[j] {
+                    crate::ir::InterpPart::Expr(ox) => crate::spec_walk_expr_ok(
+                        *x, (fuel - 1) as usize, *ox),
+                    _ => false,
+                },
+            }),
+        decreases parts@.len() - i,
+    ))]
+    while i < parts.len() {
+        let v = match &parts[i] {
+            crate::ir::InterpPart::Lit(_) => parts[i].clone(),
+            crate::ir::InterpPart::Expr(x) => {
+                let (nx, c) = walk_expr_pure(x, fuel - 1);
+                changed = changed || c;
+                crate::ir::InterpPart::Expr(Box::new(nx))
+            }
+        };
+        out.push(v);
+        i += 1;
+    }
+    (out, changed)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures
+        crate::spec_walk_stmt_ok(*s, fuel, r.0),
+        r.1 == crate::spec_changed_stmt(*s, fuel),
+    decreases fuel,
+))]
+fn walk_stmt_pure(s: &IrStmt, fuel: usize) -> (IrStmt, bool) {
+    if fuel < 3 {
+        let out = s.clone();
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+            assert(!crate::spec_changed_stmt(*s, fuel));
+        }
+        return (out, false);
+    }
+    match s {
+        IrStmt::If { cond, then, elsifs, else_ } => {
+            let (ncond, c1) = walk_expr_pure(cond, fuel - 1);
+            let (nthen, c2) = walk_stmts_pure(then, fuel - 1);
+            let (nelsifs, c3) = walk_elsifs_pure(elsifs, fuel - 1);
+            let (nelse, c4) = walk_stmts_pure(else_, fuel - 1);
+            let out = IrStmt::If {
+                cond: ncond,
+                then: nthen,
+                elsifs: nelsifs,
+                else_: nelse,
+            };
+            let changed = c1 || c2 || c3 || c4;
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(changed == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, changed)
+        }
+        IrStmt::Assign { expr, .. } => {
+            let (ne, c) = walk_expr_pure(expr, fuel - 1);
+            let mut out = s.clone();
+            if let IrStmt::Assign { expr: oe, .. } = &mut out {
+                *oe = ne;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        IrStmt::Expr(e) => {
+            let (ne, c) = walk_expr_pure(e, fuel - 1);
+            let out = IrStmt::Expr(ne);
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        IrStmt::Output { value, .. } => {
+            let (nv, c) = walk_expr_pure(value, fuel - 1);
+            let mut out = s.clone();
+            if let IrStmt::Output { value: ov, .. } = &mut out {
+                *ov = nv;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        IrStmt::Return(Some(e)) => {
+            let (ne, c) = walk_expr_pure(e, fuel - 1);
+            let out = IrStmt::Return(Some(ne));
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        IrStmt::Exit(Some(e)) => {
+            let (ne, c) = walk_expr_pure(e, fuel - 1);
+            let out = IrStmt::Exit(Some(ne));
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        IrStmt::While { cond, body } => {
+            let (nc, c1) = walk_expr_pure(cond, fuel - 1);
+            let (nb, c2) = walk_stmts_pure(body, fuel - 1);
+            let out = IrStmt::While { cond: nc, body: nb };
+            let changed = c1 || c2;
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(changed == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, changed)
+        }
+        IrStmt::DoWhile { cond, body, until } => {
+            let (nc, c1) = walk_expr_pure(cond, fuel - 1);
+            let (nb, c2) = walk_stmts_pure(body, fuel - 1);
+            let out = IrStmt::DoWhile {
+                cond: nc,
+                body: nb,
+                until: *until,
+            };
+            let changed = c1 || c2;
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(changed == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, changed)
+        }
+        IrStmt::Block(body) => {
+            let (nb, c) = walk_stmts_pure(body, fuel - 1);
+            let out = IrStmt::Block(nb);
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        IrStmt::Function { body, .. } => {
+            let (nb, c) = walk_stmts_pure(body, fuel - 1);
+            let mut out = s.clone();
+            if let IrStmt::Function { body: ob, .. } = &mut out {
+                *ob = nb;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        IrStmt::Subshell(body) => {
+            let (nb, c) = walk_stmts_pure(body, fuel - 1);
+            let out = IrStmt::Subshell(nb);
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        IrStmt::Background(body) => {
+            let (nb, c) = walk_stmts_pure(body, fuel - 1);
+            let out = IrStmt::Background(nb);
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(c == crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, c)
+        }
+        other => {
+            let out = other.clone();
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_walk_stmt_ok(*s, fuel, out));
+                assert(!crate::spec_changed_stmt(*s, fuel));
+            }
+            (out, false)
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures
+        crate::spec_walk_stmts_ok(stmts@, fuel, r.0@),
+        r.1 == crate::spec_changed_stmts(stmts@, fuel),
+    decreases fuel,
+))]
+fn walk_stmts_pure(stmts: &Vec<IrStmt>, fuel: usize) -> (Vec<IrStmt>, bool) {
+    if fuel < 2 {
+        let out = stmts.clone();
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_walk_stmts_ok(stmts@, fuel, out@));
+            assert(!crate::spec_changed_stmts(stmts@, fuel));
+        }
+        return (out, false);
+    }
+    let mut out: Vec<IrStmt> = Vec::new();
+    let mut changed = false;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= stmts@.len(),
+        fuel >= 2,
+        out@.len() == i,
+        changed == crate::spec_changed_stmts_prefix(stmts@, fuel, i as int),
+        forall|j: int| 0 <= j < i
+            ==> crate::spec_walk_stmt_ok(stmts@[j], (fuel - 1) as usize, out@[j]),
+        decreases stmts@.len() - i,
+    ))]
+    while i < stmts.len() {
+        let (ns, c) = walk_stmt_pure(&stmts[i], fuel - 1);
+        out.push(ns);
+        changed = changed || c;
+        i += 1;
+    }
+    (out, changed)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 2,
+    ensures
+        crate::spec_walk_elsifs_ok(elsifs@, fuel, r.0@),
+        r.1 == crate::spec_changed_elsifs(elsifs@, fuel),
+    decreases fuel,
+))]
+fn walk_elsifs_pure(
+    elsifs: &Vec<(IrExpr, Vec<IrStmt>)>,
+    fuel: usize,
+) -> (Vec<(IrExpr, Vec<IrStmt>)>, bool) {
+    let mut out: Vec<(IrExpr, Vec<IrStmt>)> = Vec::new();
+    let mut changed = false;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= elsifs@.len(),
+        fuel >= 2,
+        out@.len() == i,
+        changed == crate::spec_changed_elsifs_prefix(elsifs@, fuel, i as int),
+        forall|j: int| 0 <= j < i
+            ==> crate::spec_walk_elsif_ok(elsifs@[j], fuel, out@[j]),
+        decreases elsifs@.len() - i,
+    ))]
+    while i < elsifs.len() {
+        let (nc, c1) = walk_expr_pure(&elsifs[i].0, fuel - 1);
+        let (nb, c2) = walk_stmts_pure(&elsifs[i].1, fuel - 1);
+        out.push((nc, nb));
+        changed = changed || c1 || c2;
+        i += 1;
+    }
+    (out, changed)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures
+        crate::spec_walk_subs_ok(subs@, fuel, r.0@),
+        r.1 == crate::spec_changed_subs(subs@, fuel),
+    decreases fuel,
+))]
+fn walk_subs_pure(subs: &Vec<IrSub>, fuel: usize) -> (Vec<IrSub>, bool) {
+    if fuel < 2 {
+        let out = subs.clone();
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_walk_subs_ok(subs@, fuel, out@));
+            assert(!crate::spec_changed_subs(subs@, fuel));
+        }
+        return (out, false);
+    }
+    let mut out: Vec<IrSub> = Vec::new();
+    let mut changed = false;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= subs@.len(),
+        fuel >= 2,
+        out@.len() == i,
+        changed == crate::spec_changed_subs_prefix(subs@, fuel, i as int),
+        forall|j: int| 0 <= j < i
+            ==> out@[j].name == subs@[j].name
+            && out@[j].params@ == subs@[j].params@
+            && out@[j].param_defaults@ == subs@[j].param_defaults@
+            && crate::spec_walk_stmts_ok(
+                subs@[j].body@, (fuel - 1) as usize, out@[j].body@),
+        decreases subs@.len() - i,
+    ))]
+    while i < subs.len() {
+        let mut sub = subs[i].clone();
+        let (body, c) = walk_stmts_pure(&sub.body, fuel - 1);
+        sub.body = body;
+        out.push(sub);
+        changed = changed || c;
+        i += 1;
+    }
+    (out, changed)
 }
 
 #[cfg(test)]
