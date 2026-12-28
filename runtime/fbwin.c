@@ -1024,7 +1024,8 @@ static void x_msg_settle(void) {
     if (X_pen_w == X_seen_w && X_pen_h == X_seen_h &&
         X_pen_w > 0 && X_pen_h > 0 &&
         (X_pen_w != X_ann_w || X_pen_h != X_ann_h) &&
-        (X_pen_w != X_w || X_pen_h != X_h)) {
+        (X_pen_w != X_w || X_pen_h != X_h) &&
+        !x_screen_sized(X_pen_w, X_pen_h)) {
         snprintf(X_msg, sizeof X_msg, "resize %dx%d", X_pen_w, X_pen_h);
         X_ann_w = X_pen_w;
         X_ann_h = X_pen_h;
@@ -1435,11 +1436,9 @@ static void x_set_wm_props(int w, int h) {
          * size ("swapchain extent 64x48 != runner 32x24") — a size mismatch
          * with nothing to do with scaling. The floor is clamped to the
          * window being opened so it can never disagree with the surface. */
-        sh[0] = 16L | 32L;         /* PMinSize | PMaxSize */
+        sh[0] = 16L;                /* PMinSize */
         sh[5] = (w > 0 && w < FBWIN_MIN_W) ? w : FBWIN_MIN_W;
         sh[6] = (h > 0 && h < FBWIN_MIN_H) ? h : FBWIN_MIN_H;
-        sh[7] = (w > 0) ? w : FBWIN_MIN_W;   /* PMaxSize width */
-        sh[8] = (h > 0) ? h : FBWIN_MIN_H;   /* PMaxSize height */
         X.XChangeProperty(X_dpy, X_win,
                           X.XInternAtom(X_dpy, "WM_NORMAL_HINTS", 0),
                           41u /* WM_SIZE_HINTS */, 32, 0,
