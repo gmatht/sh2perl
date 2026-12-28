@@ -11966,10 +11966,11 @@ pub fn analyze_var_ranges_stmts(
     for s in stmts {
         walk_stmt_ranges(s, &mut state, true);
     }
-    state
+    let result: HashMap<String, (i128, i128)> = state
         .into_iter()
         .filter_map(|(n, r)| r.map(|r| (n.to_string(), r)))
-        .collect()
+        .collect();
+    result
 }
 
 /// Names assigned in `stmts`. `descend_fn` includes nested Function
@@ -16493,10 +16494,11 @@ pub fn analyze_var_ranges_with_assumes(
     for s in stmts {
         walk_stmt_ranges(s, &mut state, true);
     }
-    state
+    let result: HashMap<String, (i128, i128)> = state
         .into_iter()
         .filter_map(|(n, r)| r.map(|r| (n.to_string(), r)))
-        .collect()
+        .collect();
+    result
 }
 
 pub fn range_width_name(lo: i128, hi: i128) -> &'static str {
@@ -18574,31 +18576,39 @@ fn walk_stmt_ranges(s: &IrStmt, state: &mut RangeMap, join_binds: bool) {
             else_body,
             finally_body,
         } => {
-            // An exception can exit at any point of the try body, so the
-            // observable post-state is a join of the pre-state and the
-            // walked state; the sub-lists are walked sequentially (an
-            // over-approximation — range analysis feeds --true64/
-            // string-length verdicts, where widening is safe).
-            let pre = state.clone();
-            for s in body {
-                walk_stmt_ranges(s, state, join_binds);
-            }
-            for e in excepts {
-                for s in &e.body {
+            if excepts.is_empty() && else_body.is_empty() && finally_body.is_empty() {
+                // No handlers: just walk the body, no state join needed.
+                for s in body {
                     walk_stmt_ranges(s, state, join_binds);
                 }
+            } else {
+                // An exception can exit at any point of the try body, so the
+                // observable post-state is a join of the pre-state and the
+                // walked state; the sub-lists are walked sequentially (an
+                // over-approximation — range analysis feeds --true64/
+                // string-length verdicts, where widening is safe).
+                let pre = state.clone();
+                for s in body {
+                    walk_stmt_ranges(s, state, join_binds);
+                }
+                for e in excepts {
+                    for s in &e.body {
+                        walk_stmt_ranges(s, state, join_binds);
+                    }
+                }
+                for s in else_body {
+                    walk_stmt_ranges(s, state, join_binds);
+                }
+                for s in finally_body {
+                    walk_stmt_ranges(s, state, join_binds);
+                }
+                let mut post = state.clone();
+                for (k, v) in pre {
+                    let prev = post.get(&k).copied().flatten();
+                    post.insert(k, join(v, prev));
+                }
+                *state = post;
             }
-            for s in else_body {
-                walk_stmt_ranges(s, state, join_binds);
-            }
-            for s in finally_body {
-                walk_stmt_ranges(s, state, join_binds);
-            }
-            let mut post = state.clone();
-            for (k, v) in pre {
-                post.insert(k.clone(), join(v, post.get(k.as_ref()).copied().flatten()));
-            }
-            *state = post;
         }
         // Function bodies: walk them so function-local vars get ranges
         // (the global map over-approximates across functions — safe).
