@@ -35,6 +35,11 @@
 //! copy-propagation (turn const vars into literals first). The pass
 //! rebuilds statement lists, so it nests cleanly into any body.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{BinOpKind, IrExpr, IrStmt};
 
 /// Apply the transform. Returns whether anything changed.
@@ -136,14 +141,107 @@ fn pass(stmts: Vec<IrStmt>) -> (Vec<IrStmt>, bool) {
     (out, changed)
 }
 
+/// Trim leading/trailing whitespace (std `str::trim`).
+///
+/// Kept as a separate helper so the proof can name the std behaviour once:
+/// its contract is the spec `spec_trim`, and the body is trusted
+/// (`external_body`) because Verus does not model `str::trim`.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r@ == crate::spec_trim(s@),
+))]
+fn trim_test(s: &str) -> &str {
+    s.trim()
+}
+
+/// Split on whitespace runs, dropping leading/trailing whitespace (std
+/// `str::split_whitespace`). Trusted (`external_body`) for the same reason.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r@.len() == crate::spec_split_ws(s@).len(),
+        forall|j: int| 0 <= j < r@.len() ==> r@[j]@ == crate::spec_split_ws(s@)[j],
+))]
+fn split_ws(s: &str) -> Vec<&str> {
+    s.split_whitespace().collect()
+}
+
+/// `s.parse::<i64>().ok()`. Trusted (`external_body`): its contract is the
+/// decimal-integer spec `spec_parse_i64`.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Some <==> crate::spec_parse_i64(s@) is Some,
+        r is Some ==> r->Some_0 as int == crate::spec_parse_i64(s@)->Some_0,
+))]
+fn parse_i64_opt(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok()
+}
+
+/// Does `w` contain `ch`? (std `str::contains(char)` over the chars.)
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_has_char(w@, ch),
+))]
+fn has_char(w: &str, ch: char) -> bool {
+    let cs: Vec<char> = w.chars().collect();
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == w@,
+        forall|j: int| 0 <= j < i ==> cs@[j] != ch,
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        if cs[i] == ch {
+            #[cfg(verus_only)]
+            proof! {
+                assert(cs@[i as int] == ch);
+                assert(crate::spec_has_char(w@, ch));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 0 <= j < w@.len() implies w@[j] != ch by {
+            assert(0 <= j < cs@.len());
+        };
+        assert(!crate::spec_has_char(w@, ch));
+    }
+    false
+}
+
 /// Evaluate a condition to a constant; `None` = not (provably) constant.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some(b) => crate::spec_eval_cond(*e) == Some(b),
+        None => crate::spec_eval_cond(*e) is None,
+    },
+))]
 fn eval_cond(e: &IrExpr) -> Option<bool> {
     match e {
         IrExpr::Bool(b) => Some(*b),
         IrExpr::Int(n) => Some(*n != 0),
-        IrExpr::Call { func, args } if func == "test" => eval_test(args.first()?),
+        IrExpr::Call { func, args } => {
+            if func.as_str() != "test" {
+                return None;
+            }
+            if args.len() == 0 {
+                return None;
+            }
+            eval_test(&args[0])
+        }
         IrExpr::BinOp { op, lhs, rhs } => {
-            let (a, b) = (const_i64(lhs)?, const_i64(rhs)?);
+            let a = match const_i64(lhs) {
+                Some(v) => v,
+                None => return None,
+            };
+            let b = match const_i64(rhs) {
+                Some(v) => v,
+                None => return None,
+            };
             match op {
                 BinOpKind::Lt => Some(a < b),
                 BinOpKind::Le => Some(a <= b),
@@ -160,45 +258,69 @@ fn eval_cond(e: &IrExpr) -> Option<bool> {
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some(v) => crate::spec_const_i64(*e) == Some(v as int),
+        None => crate::spec_const_i64(*e) is None,
+    },
+))]
 fn const_i64(e: &IrExpr) -> Option<i64> {
     match e {
         IrExpr::Int(n) => Some(*n),
-        IrExpr::Str(s, _) => s.trim().parse::<i64>().ok(),
+        IrExpr::Str(s, _) => parse_i64_opt(trim_test(s)),
         _ => None,
     }
 }
 
 /// Evaluate an all-literal `test` string: `"1 -eq 1"`, `"-n foo"`, … Only
 /// fires on literal operands — a `$var` in the string is refused.
-fn eval_test(s: &IrExpr) -> Option<bool> {
-    let s = match s {
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_eval_test_expr(*e),
+))]
+fn eval_test(e: &IrExpr) -> Option<bool> {
+    let s = match e {
         IrExpr::Str(s, _) => s,
         _ => return None,
     };
-    let s = s.trim();
-    let words: Vec<&str> = s.split_whitespace().collect();
-    match words.as_slice() {
-        [a, op, b] => {
-            // a `$var` ANYWHERE in an operand (quoted or bare) makes the
-            // test non-constant — `"$x"` starts with a quote, so the
-            // old starts_with('$') check missed it and evaluated
-            // `-z "$never_set2"` as the literal `-z \"\"$never_set2\"\"`
-            // (non-empty → false), eliminating the if (unset-var-empty-
-            // string-test regression).
-            if a.contains('$') || b.contains('$') {
-                return None; // a variable — not constant
-            }
-            let (x, y) = (a.parse::<i64>().ok()?, b.parse::<i64>().ok()?);
-            Some(match *op {
-                "-eq" => x == y,
-                "-ne" => x != y,
-                "-lt" => x < y,
-                "-le" => x <= y,
-                "-gt" => x > y,
-                "-ge" => x >= y,
-                _ => return None,
-            })
+    let s = trim_test(s);
+    let words: Vec<&str> = split_ws(s);
+    if words.len() == 3 {
+        let a = words[0];
+        let op = words[1];
+        let b = words[2];
+        // a `$var` ANYWHERE in an operand (quoted or bare) makes the
+        // test non-constant — `"$x"` starts with a quote, so the
+        // old starts_with('$') check missed it and evaluated
+        // `-z "$never_set2"` as the literal `-z \"\"$never_set2\"\"`
+        // (non-empty → false), eliminating the if (unset-var-empty-
+        // string-test regression).
+        if has_char(a, '$') || has_char(b, '$') {
+            return None; // a variable — not constant
         }
+        let x = match parse_i64_opt(a) {
+            Some(v) => v,
+            None => return None,
+        };
+        let y = match parse_i64_opt(b) {
+            Some(v) => v,
+            None => return None,
+        };
+        if op == "-eq" {
+            Some(x == y)
+        } else if op == "-ne" {
+            Some(x != y)
+        } else if op == "-lt" {
+            Some(x < y)
+        } else if op == "-le" {
+            Some(x <= y)
+        } else if op == "-gt" {
+            Some(x > y)
+        } else if op == "-ge" {
+            Some(x >= y)
+        } else {
+            None
+        }
+    } else if words.len() == 2 && words[0] == "-n" && is_bare_literal(words[1]) {
         // `-n`/`-z` only on a BARE literal word. A QUOTED word (
         // `-z "$var"`, `-n ""`) is NOT literal: the quotes are part of
         // the raw test string, a `"$var"` expansion is a variable (unset
@@ -206,16 +328,21 @@ fn eval_test(s: &IrExpr) -> Option<bool> {
         // `-n ""` / `-z ""` are empty-ARG semantics ("-n" on an empty
         // arg is false, "-z" is true) — the inverse of the bare-word
         // reading. Only `-z foo` / `-n bar` (no quotes, no `$`) fold.
-        ["-n", w] if is_bare_literal(w) => Some(!w.is_empty()),
-        ["-z", w] if is_bare_literal(w) => Some(w.is_empty()),
-        _ => None,
+        Some(!words[1].is_empty())
+    } else if words.len() == 2 && words[0] == "-z" && is_bare_literal(words[1]) {
+        Some(words[1].is_empty())
+    } else {
+        None
     }
 }
 
 /// A likely single literal word: no `$` (a variable reference) and no
 /// quote characters (a quoted empty string or quoted var).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_bare_literal(w@),
+))]
 fn is_bare_literal(w: &str) -> bool {
-    !w.contains('$') && !w.contains('"') && !w.contains('\'')
+    !has_char(w, '$') && !has_char(w, '"') && !has_char(w, '\'')
 }
 
 #[cfg(test)]
