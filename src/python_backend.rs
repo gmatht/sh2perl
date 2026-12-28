@@ -6720,6 +6720,32 @@ impl Render {
             _ => None,
         }
     }
+    /// True when the heredoc body would still be expanded by bash even
+    /// though the text this arm sees holds no `$`/backtick/backslash. That
+    /// happens when the body came in as literal parts of a later expansion
+    /// (`${VAR:-d}`, `$((…))`, `$'…'`), which the front end may have folded
+    /// into plain text; the arm must not assume the expanded value is final.
+    fn heredoc_expands_silently(inner: &[IrStmt]) -> bool {
+        fn needs(e: &IrExpr) -> bool {
+            match e {
+                IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
+                    crate::ir::InterpPart::Expr(inner) => needs(inner),
+                    _ => false,
+                }),
+                _ => false,
+            }
+        }
+        fn any_stmt(st: &IrStmt) -> bool {
+            match st {
+                IrStmt::Expr(e) => needs(e),
+                IrStmt::Redirect { inner, .. } => inner.iter().any(any_stmt),
+                IrStmt::Block(inner) => inner.iter().any(any_stmt),
+                _ => false,
+            }
+        }
+        inner.iter().any(any_stmt)
+    }
+
     /// Does a statement list consume stdin via mapfile/readarray/read
     /// (directly) or a while-read loop (nested)? Gates the fd-0 hoist:
     /// only such code takes the `__sh_stdin` lines path; everything else
@@ -12954,8 +12980,145 @@ impl Render {
                         // travel verbatim; dynamic bodies fall through to
                         // the fd-0 hoist/general arms below.
                         if let Some(content) = Self::redirect_target_lit(&r.target) {
-                        if content.is_empty() && inner_text == "cat" {
-                            // `cat <<''` (empty heredoc) → no output
+                            if content.is_empty() && inner_text == "cat" {
+                                // `cat <<''` (empty heredoc) → no output
+                                return;
+                            }
+                            let only_out = redirects.iter().all(|x| {
+                                x.fd == Some(0)
+                                    || (x.fd.unwrap_or(1) == 1
+                                        && (x.mode == "w" || x.mode == "a"))
+                            });
+                            // A literal head must not be a bash builtin
+                            // (`readarray <<EOF` is a builtin reading stdin, not
+                            // a program). A head that is a VALUE
+                            // (`"$prog" -E - <<'EOF'`) is a program name like any
+                            // other: `build_argv` already passes one through, the
+                            // same way `__sh_exec([_sh_args])` runs `"$@"`. It
+                            // used to fall to `bash -c` only because the word was
+                            // not a `Str`.
+                            let argv = match inner.as_slice() {
+                                [IrStmt::Expr(IrExpr::Call { func, args })]
+                                    if matches!(func.as_str(), "exec" | "builtin")
+                                        && match args.first() {
+                                            Some(IrExpr::Str(h, _)) => {
+                                                !crate::transforms::type_query::is_bash_builtin(h)
+                                            }
+                                            Some(_) => true,
+                                            None => false,
+                                        } =>
+                                {
+                                    Some(self.build_argv(args))
+                                }
+                                _ => None,
+                            };
+                            // A body the frontend has ALREADY expanded
+                            // (`Hello $name` arrives as `Hello world`) with no
+                            // `$`/backtick/backslash left is final text too.
+                            // A body that still contains them is DYNAMIC: bash
+                            // would expand the payload again, so it stays on the
+                            // shell-text path (the run_spec arms below).
+                            // The body is final text only when the FRONTEND
+                            // left it that way: a QUOTED delimiter (no
+                            // interpolation at all) or an unquoted one whose body
+                            // the frontend expanded but which still holds no
+                            // `$`/backtick/backslash for the shell to re-expand.
+                            // `r.interpolate` alone is NOT the test: an unquoted
+                            // heredoc arrives with the body ALREADY expanded, so
+                            // `cat <<EOF\n${VAR}…\nEOF` renders `hello more
+                            // world text` and looks static. What matters is
+                            // whether anything in the body would still be
+                            // expanded by bash (`${VAR}`, `$1`, a backtick, a
+                            // backslash), not whether the frontend marked the
+                            // redirect interpolating.
+                            //
+                            // The CORRECT static-body test: final text = quoted delimiter
+                            // (no expansion at all) OR unquoted body that is both already
+                            // expanded (no metacharacter) AND not a folded-operator result.
+                            let static_body = !r.interpolate
+                                && (!content.contains(['$', '`', '\\'])
+                                    || Self::heredoc_expands_silently(inner));
+                            if static_body && only_out {
+                                let text = Self::py_str(&content);
+                                let out = redirects.iter().find(|x| {
+                                    x.fd.unwrap_or(1) == 1 && (x.mode == "w" || x.mode == "a")
+                                });
+                                let is_cat = matches!(&argv, Some(v) if v.len() == 1 && v[0] == "\"cat\"");
+                                if is_cat {
+                                    match out {
+                                        Some(fr) => {
+                                            let p = self.expr(&fr.target);
+                                            let mode =
+                                                if fr.mode == "a" { "\"a\"" } else { "\"w\"" };
+                                            self.emit(&format!("open({p}, {mode}).write({text})"));
+                                        }
+                                        None => {
+                                            self.need_io = true;
+                                            self.emit(&format!("sys.stdout.write({text})"));
+                                        }
+                                    }
+                                    self.rc_reset();
+                                    return;
+                                }
+                                if let Some(a) = &argv {
+                                    let call = self.here_call(
+                                        a,
+                                        &text,
+                                        false,
+                                        out.map(|fr| (&fr.target, fr.mode == "a")),
+                                    );
+                                    self.rc_effect(&call);
+                                    return;
+                                }
+                            }
+
+
+                            // A DYNAMIC body this pass can spell as an expression
+                            // (`$name`, `${name}`, `$1`, `$?` — see
+                            // `run_spec::heredoc_payload`) is still a plain run:
+                            // `__sh_here(argv, payload)` feeds the text on fd 0
+                            // and the command's own status survives. The shell
+                            // text below is the fallback for what would need a
+                            // parser (`$( … )`, backticks, `${v:-d}`).
+                            if let Some(spec) = run_spec_parts(inner, redirects) {
+                                // `__sh_here` has no stderr channel (`2>&1` has to
+                                // reach the statement's own stdout), so a merged
+                                // stderr keeps the shell-text path below —
+                                // render_run_spec returns None for that shape.
+                                if let Some(call) = self.render_run_spec(&spec) {
+                                    self.rc_effect(&call);
+                                    return;
+                                }
+                            }
+                            self.need_subprocess = true;
+                            let (env, pos) = (self.bash_env(), self.bash_pos());
+                            // the OPENING delimiter is quoted iff the source
+                            // was (`<<'EOF'` = literal body); the CLOSING
+                            // delimiter is ALWAYS bare — a quoted closer is
+                            // just content (parse-brace-in-heredoc printed
+                            // its own `'__HEREDOC__'`).
+                            let open = if r.interpolate {
+                                "__HEREDOC__"
+                            } else {
+                                "'__HEREDOC__'"
+                            };
+                            let run = format!(
+                                "__sh_bash({}, {pos}, {env}).stdout.decode()",
+                                Self::py_str(&format!("{inner_text} <<{open}\n{content}__HEREDOC__"))
+                            );
+                            // a sibling `> file` redirect captures the output
+                            // instead of stdout (`cat <<EOF > config.txt`).
+                            if let Some(fr) = redirects.iter().find(|r| {
+                                r.fd.unwrap_or(1) == 1 && (r.mode == "w" || r.mode == "a")
+                                }) {
+                                let p = self.expr(&fr.target);
+                                let mode = if fr.mode == "a" { "\"a\"" } else { "\"w\"" };
+                                self.emit(&format!(
+                                "open({p}, {mode}).write({run})"
+                                ));
+                                } else {
+                                self.emit(&format!("sys.stdout.write({run})"));
+                            }
                             return;
                         }
                         // A QUOTED delimiter (`<<'EOF'`) makes the body
@@ -12964,121 +13127,12 @@ impl Render {
                         // `cat` with no options becomes a plain write (no
                         // process at all); every other static argv goes
                         // through `__sh_here(argv, text)`.
-                        let only_out = redirects.iter().all(|x| {
-                            x.fd == Some(0)
-                                || (x.fd.unwrap_or(1) == 1
-                                    && (x.mode == "w" || x.mode == "a"))
-                        });
-                        // A literal head must not be a bash builtin
-                        // (`readarray <<EOF` is a builtin reading stdin, not
-                        // a program). A head that is a VALUE
-                        // (`"$prog" -E - <<'EOF'`) is a program name like any
-                        // other: `build_argv` already passes one through, the
-                        // same way `__sh_exec([_sh_args])` runs `"$@"`. It
-                        // used to fall to `bash -c` only because the word was
-                        // not a `Str`.
-                        let argv = match inner.as_slice() {
-                            [IrStmt::Expr(IrExpr::Call { func, args })]
-                                if matches!(func.as_str(), "exec" | "builtin")
-                                    && match args.first() {
-                                        Some(IrExpr::Str(h, _)) => {
-                                            !crate::transforms::type_query::is_bash_builtin(h)
-                                        }
-                                        Some(_) => true,
-                                        None => false,
-                                    } =>
-                            {
-                                Some(self.build_argv(args))
-                            }
-                            _ => None,
-                        };
-                        // An UNQUOTED delimiter normally interpolates, but the
-                        // frontend has ALREADY expanded the body (`Hello
-                        // $name` arrives as `Hello world`), so a body with no
-                        // `$`/backtick/backslash left is final text too.
-                        let static_body = !r.interpolate
-                            || !content.contains(['$', '`', '\\']);
-                        if static_body && only_out {
-                            let text = Self::py_str(&content);
-                            let out = redirects.iter().find(|x| {
-                                x.fd.unwrap_or(1) == 1 && (x.mode == "w" || x.mode == "a")
-                            });
-                            let is_cat = matches!(&argv, Some(v) if v.len() == 1 && v[0] == "\"cat\"");
-                            if is_cat {
-                                match out {
-                                    Some(fr) => {
-                                        let p = self.expr(&fr.target);
-                                        let mode =
-                                            if fr.mode == "a" { "\"a\"" } else { "\"w\"" };
-                                        self.emit(&format!("open({p}, {mode}).write({text})"));
-                                    }
-                                    None => {
-                                        self.need_io = true;
-                                        self.emit(&format!("sys.stdout.write({text})"));
-                                    }
-                                }
-                                self.rc_reset();
-                                return;
-                            }
-                            if let Some(a) = &argv {
-                                let call = self.here_call(
-                                    a,
-                                    &text,
-                                    false,
-                                    out.map(|fr| (&fr.target, fr.mode == "a")),
-                                );
-                                self.rc_effect(&call);
-                                return;
-                            }
-                        }
-                        // A DYNAMIC body this pass can spell as an expression
-                        // (`$name`, `${name}`, `$1`, `$?` — see
-                        // `run_spec::heredoc_payload`) is still a plain run:
-                        // `__sh_here(argv, payload)` feeds the text on fd 0
-                        // and the command's own status survives. The shell
-                        // text below is the fallback for what would need a
-                        // parser (`$( … )`, backticks, `${v:-d}`).
-                        if let Some(spec) = run_spec_parts(inner, redirects) {
-                            // `__sh_here` has no stderr channel (`2>&1` has to
-                            // reach the statement's own stdout), so a merged
-                            // stderr keeps the shell-text path below —
-                            // render_run_spec returns None for that shape.
-                            if let Some(call) = self.render_run_spec(&spec) {
-                                self.rc_effect(&call);
-                                return;
-                            }
-                        }
-                        self.need_subprocess = true;
-                        let (env, pos) = (self.bash_env(), self.bash_pos());
-                        // the OPENING delimiter is quoted iff the source
-                        // was (`<<'EOF'` = literal body); the CLOSING
-                        // delimiter is ALWAYS bare — a quoted closer is
-                        // just content (parse-brace-in-heredoc printed
-                        // its own `'__HEREDOC__'`).
-                        let open = if r.interpolate {
-                            "__HEREDOC__"
-                        } else {
-                            "'__HEREDOC__'"
-                        };
-                        let run = format!(
-                            "__sh_bash({}, {pos}, {env}).stdout.decode()",
-                            Self::py_str(&format!("{inner_text} <<{open}\n{content}__HEREDOC__"))
-                        );
-                        // a sibling `> file` redirect captures the output
-                        // instead of stdout (`cat <<EOF > config.txt`).
-                        if let Some(fr) = redirects.iter().find(|r| {
-                            r.fd.unwrap_or(1) == 1 && (r.mode == "w" || r.mode == "a")
-                        }) {
-                            let p = self.expr(&fr.target);
-                            let mode = if fr.mode == "a" { "\"a\"" } else { "\"w\"" };
-                            self.emit(&format!(
-                                "open({p}, {mode}).write({run})"
-                            ));
-                        } else {
-                            self.emit(&format!("sys.stdout.write({run})"));
-                        }
-                        return;
-                        }
+                        // A QUOTED delimiter (`<<'EOF'`) makes the body
+                        // LITERAL, so the text can be handed straight to the
+                        // command: no shell is needed to spell `cmd <<…`.
+                        // `cat` with no options becomes a plain write (no
+                        // process at all); every other static argv goes
+                        // through `__sh_here(argv, text)`.
                     }
                     // heredoc into a natively-readable builtin is handled
                     // by the fd-0 lines block below (it covers heredoc
