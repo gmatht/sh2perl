@@ -21,6 +21,11 @@
 //!
 //! REFUSE > GUESS: only adjacent `Declare` + `Assign` pairs are touched.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{IrExpr, IrStmt};
 
 /// Apply the transform recursively to every statement list.
@@ -29,51 +34,92 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     for st in stmts.iter_mut() {
         changed |= recurse(st);
     }
-    let mut i = 0;
-    while i + 1 < stmts.len() {
-        let (name, default) = match &stmts[i] {
-            IrStmt::Declare {
-                vars,
-                init: Some(init),
-                ..
-            } if vars.len() == 1 && is_literal(init) => (vars[0].name.clone(), init.clone()),
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let rhs = match &stmts[i + 1] {
-            IrStmt::Assign {
-                targets,
-                expr,
-                asm: None,
-            } if targets.len() == 1
-                && targets[0].var == name
+    changed |= merge_adjacent(stmts);
+    changed
+}
+
+/// Fold adjacent declaration/assignment pairs in one statement list.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        final(stmts)@ == crate::spec_run(old(stmts)@, 0),
+        r == (final(stmts)@.len() < old(stmts)@.len()),
+        !r ==> final(stmts)@ == old(stmts)@,
+))]
+fn merge_adjacent(stmts: &mut Vec<IrStmt>) -> bool {
+    let mut k = 0;
+    let mut changed = false;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= k <= stmts@.len(),
+        stmts@.len() <= old(stmts)@.len(),
+        crate::spec_run(stmts@, k as int) == crate::spec_run(old(stmts)@, 0),
+        changed == (stmts@.len() < old(stmts)@.len()),
+        !changed ==> stmts@ == old(stmts)@,
+        decreases stmts@.len() - k as int,
+    ))]
+    while k < stmts.len() && k + 1 < stmts.len() {
+        let mergeable = match (&stmts[k], &stmts[k + 1]) {
+            (
+                IrStmt::Declare {
+                    vars,
+                    init: Some(init),
+                    ..
+                },
+                IrStmt::Assign {
+                    targets,
+                    expr,
+                    asm: None,
+                },
+            ) if vars.len() == 1
+                && is_literal(init)
+                && targets.len() == 1
+                && targets[0].var == vars[0].name
                 && targets[0].indices.is_empty()
                 && pure(expr)
-                && !reads_var(expr, &name) =>
+                && !reads_var(expr, &vars[0].name) =>
             {
-                expr.clone()
+                true
             }
-            _ => {
-                i += 1;
-                continue;
-            }
+            _ => false,
         };
-        // `default` is intentionally retained only as the declaration's
-        // shape marker while matching; the real first value replaces it.
-        let _ = default;
-        if let IrStmt::Declare { init, .. } = &mut stmts[i] {
-            *init = Some(rhs);
+        if mergeable {
+            merge_step(stmts, k);
+            changed = true;
+        } else {
+            k += 1;
         }
-        stmts.remove(i + 1);
-        changed = true;
-        // Re-check the same index: a later pass may have exposed another
-        // adjacent declaration/assignment pair after this removal.
     }
     changed
 }
 
+/// Fold the adjacent pair at `k`: set the declaration's init to the
+/// assignment RHS and remove the assignment. The caller has already checked
+/// the pair shape.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires
+        k < usize::MAX,
+        crate::spec_mergeable(old(stmts)@, k as int),
+    ensures final(stmts)@ == crate::spec_merge_step(old(stmts)@, k as int),
+))]
+fn merge_step(stmts: &mut Vec<IrStmt>, k: usize) {
+    let removed = stmts.remove(k + 1);
+    let rhs = match removed {
+        IrStmt::Assign { expr, .. } => expr,
+        _ => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(false);
+            }
+            return;
+        }
+    };
+    if let IrStmt::Declare { init, .. } = &mut stmts[k] {
+        *init = Some(rhs);
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_literal(*e),
+))]
 fn is_literal(e: &IrExpr) -> bool {
     matches!(e, IrExpr::Int(_) | IrExpr::Str(_, _) | IrExpr::Bool(_))
 }
@@ -81,7 +127,24 @@ fn is_literal(e: &IrExpr) -> bool {
 /// Backend-neutral purity subset. Variable reads are harmless here because
 /// the two original statements are adjacent and the assignment remains at
 /// the same evaluation point relative to all other statements.
+///
+/// The walk carries an explicit fuel budget for Verus termination: the
+/// wrappers pass `usize::MAX`, which no realizable expression can exhaust
+/// (recursion depth is bounded by the stack). At a fuel cutoff the walk
+/// conservatively refuses (purity false, reads false).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_pure(*e),
+))]
 fn pure(e: &IrExpr) -> bool {
+    pure_f(e, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_pure_f(*e, fuel),
+    decreases fuel,
+))]
+fn pure_f(e: &IrExpr, fuel: usize) -> bool {
     match e {
         IrExpr::Int(_)
         | IrExpr::Str(_, _)
@@ -89,36 +152,249 @@ fn pure(e: &IrExpr) -> bool {
         | IrExpr::Ident(_)
         | IrExpr::Bool(_)
         | IrExpr::Json(_) => true,
-        IrExpr::BinOp { lhs, rhs, .. } => pure(lhs) && pure(rhs),
-        IrExpr::Ternary { cond, then, else_ } => pure(cond) && pure(then) && pure(else_),
-        IrExpr::DefinedOr { expr, default } => pure(expr) && pure(default),
-        IrExpr::Interpolate(parts) => parts.iter().all(|p| match p {
-            crate::ir::InterpPart::Lit(_) => true,
-            crate::ir::InterpPart::Expr(x) => pure(x),
-        }),
-        IrExpr::Array(items) => items.iter().all(|x| pure(x)),
+        IrExpr::BinOp { lhs, rhs, .. } => {
+            if fuel < 2 {
+                false
+            } else {
+                pure_f(lhs, fuel - 1) && pure_f(rhs, fuel - 1)
+            }
+        }
+        IrExpr::Ternary { cond, then, else_ } => {
+            if fuel < 2 {
+                false
+            } else {
+                pure_f(cond, fuel - 1) && pure_f(then, fuel - 1) && pure_f(else_, fuel - 1)
+            }
+        }
+        IrExpr::DefinedOr { expr, default } => {
+            if fuel < 2 {
+                false
+            } else {
+                pure_f(expr, fuel - 1) && pure_f(default, fuel - 1)
+            }
+        }
+        IrExpr::Interpolate(parts) => {
+            if fuel < 2 {
+                false
+            } else {
+                pure_parts_f(parts, fuel - 1)
+            }
+        }
+        IrExpr::Array(items) => {
+            if fuel < 2 {
+                false
+            } else {
+                pure_items_f(items, fuel - 1)
+            }
+        }
         // Calls, captures, redirects, arithmetic evaluators, and raw host
         // expressions can observe status or throw, so keep the pair intact.
         _ => false,
     }
 }
 
-fn reads_var(e: &IrExpr, name: &str) -> bool {
-    match e {
-        IrExpr::Var(v, _) | IrExpr::Ident(v) => v == name,
-        IrExpr::Index { var, key } => var == name || reads_var(key, name),
-        IrExpr::BinOp { lhs, rhs, .. } => reads_var(lhs, name) || reads_var(rhs, name),
-        IrExpr::Ternary { cond, then, else_ } => {
-            reads_var(cond, name) || reads_var(then, name) || reads_var(else_, name)
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_pure_parts(parts@, fuel),
+    decreases fuel,
+))]
+fn pure_parts_f(parts: &Vec<crate::ir::InterpPart>, fuel: usize) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= parts@.len(),
+        fuel >= 1,
+        forall|j: int| 0 <= j < i ==> (crate::spec_pure_part(parts@[j], (fuel - 1) as usize)),
+        decreases parts@.len() - i,
+    ))]
+    while i < parts.len() {
+        if !pure_part_f(&parts[i], fuel - 1) {
+            return false;
         }
-        IrExpr::DefinedOr { expr, default } => reads_var(expr, name) || reads_var(default, name),
-        IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
-            crate::ir::InterpPart::Lit(_) => false,
-            crate::ir::InterpPart::Expr(x) => reads_var(x, name),
-        }),
-        IrExpr::Array(items) => items.iter().any(|x| reads_var(x, name)),
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_pure_part(*p, fuel),
+    decreases fuel,
+))]
+fn pure_part_f(p: &crate::ir::InterpPart, fuel: usize) -> bool {
+    match p {
+        crate::ir::InterpPart::Lit(_) => true,
+        crate::ir::InterpPart::Expr(x) => {
+            if fuel < 2 {
+                false
+            } else {
+                pure_f(x, fuel - 1)
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_pure_items(items@, fuel),
+    decreases fuel,
+))]
+fn pure_items_f(items: &Vec<IrExpr>, fuel: usize) -> bool {
+    if fuel < 2 {
+        #[cfg(verus_only)]
+        proof! {
+            if items@.len() > 0 {
+                assert(!crate::spec_pure_f(items@[0], 0usize));
+            }
+        }
+        return items.is_empty();
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= items@.len(),
+        fuel >= 2,
+        forall|j: int| 0 <= j < i ==> (crate::spec_pure_f(items@[j], (fuel - 1) as usize)),
+        decreases items@.len() - i,
+    ))]
+    while i < items.len() {
+        if !pure_f(&items[i], fuel - 1) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_reads_var(*e, name@),
+))]
+fn reads_var(e: &IrExpr, name: &str) -> bool {
+    reads_var_f(e, name, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_reads_f(*e, name@, fuel),
+    decreases fuel,
+))]
+fn reads_var_f(e: &IrExpr, name: &str, fuel: usize) -> bool {
+    match e {
+        IrExpr::Var(v, _) | IrExpr::Ident(v) => v.as_str() == name,
+        IrExpr::Index { var, key } => {
+            var.as_str() == name
+                || (if fuel < 2 {
+                    false
+                } else {
+                    reads_var_f(key, name, fuel - 1)
+                })
+        }
+        IrExpr::BinOp { lhs, rhs, .. } => {
+            if fuel < 2 {
+                false
+            } else {
+                reads_var_f(lhs, name, fuel - 1) || reads_var_f(rhs, name, fuel - 1)
+            }
+        }
+        IrExpr::Ternary { cond, then, else_ } => {
+            if fuel < 2 {
+                false
+            } else {
+                reads_var_f(cond, name, fuel - 1)
+                    || reads_var_f(then, name, fuel - 1)
+                    || reads_var_f(else_, name, fuel - 1)
+            }
+        }
+        IrExpr::DefinedOr { expr, default } => {
+            if fuel < 2 {
+                false
+            } else {
+                reads_var_f(expr, name, fuel - 1) || reads_var_f(default, name, fuel - 1)
+            }
+        }
+        IrExpr::Interpolate(parts) => {
+            if fuel < 2 {
+                false
+            } else {
+                reads_parts_f(parts, name, fuel - 1)
+            }
+        }
+        IrExpr::Array(items) => {
+            if fuel < 2 {
+                false
+            } else {
+                reads_items_f(items, name, fuel - 1)
+            }
+        }
         _ => false,
     }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_reads_parts(parts@, name@, fuel),
+    decreases fuel,
+))]
+fn reads_parts_f(parts: &Vec<crate::ir::InterpPart>, name: &str, fuel: usize) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= parts@.len(),
+        fuel >= 1,
+        forall|j: int| 0 <= j < i ==> !(crate::spec_reads_part(parts@[j], name@, (fuel - 1) as usize)),
+        decreases parts@.len() - i,
+    ))]
+    while i < parts.len() {
+        if reads_part_f(&parts[i], name, fuel - 1) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_reads_part(*p, name@, fuel),
+    decreases fuel,
+))]
+fn reads_part_f(p: &crate::ir::InterpPart, name: &str, fuel: usize) -> bool {
+    match p {
+        crate::ir::InterpPart::Lit(_) => false,
+        crate::ir::InterpPart::Expr(x) => {
+            if fuel < 2 {
+                false
+            } else {
+                reads_var_f(x, name, fuel - 1)
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_reads_items(items@, name@, fuel),
+    decreases fuel,
+))]
+fn reads_items_f(items: &Vec<IrExpr>, name: &str, fuel: usize) -> bool {
+    if fuel < 2 {
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|j: int| 0 <= j < items@.len()
+                implies !(crate::spec_reads_f(items@[j], name@, 0usize)) by {
+            };
+        }
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= items@.len(),
+        fuel >= 2,
+        forall|j: int| 0 <= j < i ==> !(crate::spec_reads_f(items@[j], name@, (fuel - 1) as usize)),
+        decreases items@.len() - i,
+    ))]
+    while i < items.len() {
+        if reads_var_f(&items[i], name, fuel - 1) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn recurse(st: &mut IrStmt) -> bool {

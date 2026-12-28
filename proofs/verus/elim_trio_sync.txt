@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: elim_trio
-# source sha: const_condition_elim=bd8c40d3c3a3 unreachable_after_exit=deaa467b4b41 merge_init_assignments=6490d1721aff  proof sha: 553b87ab8b91
+# source sha: const_condition_elim=5ae958bfd997 unreachable_after_exit=deaa467b4b41 merge_init_assignments=4ffe15221833  proof sha: 553b87ab8b91
 
 [pins]
 pin pin_cce_dowhile_once -> test a_false_dowhile_becomes_its_body: MAPPED
