@@ -1283,9 +1283,17 @@ static int x_detect_scale(int *logical_w, int *logical_h) {
  *                           (and the GPU present path's swapchain is the
  *                           surface extent). */
 static int x_screen_sized(int w, int h) {
+    int sw, sh;
     if (!X.XDisplayWidth || !X.XDisplayHeight) return 0;
-    return w == X.XDisplayWidth(X_dpy, X_screen) &&
-           h == X.XDisplayHeight(X_dpy, X_screen);
+    sw = X.XDisplayWidth(X_dpy, X_screen);
+    sh = X.XDisplayHeight(X_dpy, X_screen);
+    /* KWin (and other compositors) may hand us a window a few pixels
+     * short of the full screen extent once decorations/title bars are
+     * accounted for. Treat such near-fullscreen sizes as screen-sized so
+     * we do not spuriously trigger a full texture regeneration. */
+    if (w < sw - 200 || h < sh - 200) return 0;
+    if (w > sw + 10 || h > sh + 10) return 0;
+    return 1;
 }
 
 static int x_logical_screen_sized(int w, int h) {
