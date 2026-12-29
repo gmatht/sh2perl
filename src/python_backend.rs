@@ -141,6 +141,11 @@ pub struct Render {
     need_substr: bool,
     /// fork-based process substitution (`__sh_ps_spawn`).
     need_ps_spawn: bool,
+    /// Render `producer > __ps_tmpN` synchronously into the temp file.
+    /// Used only inside a `ps_redirect_effect` chain, whose producers
+    /// are finite: the fork/FIFO helper is ~40 lines of preamble that a
+    /// finite writer does not need.
+    ps_sync_tmp: bool,
     /// `$N` inside arithmetic (`__sh_pnum`).
     need_pnum: bool,
     /// needs `import glob` + `__sh_glob` (sentinel-tagged glob words)
@@ -1840,6 +1845,16 @@ impl Render {
         let Some(IrExpr::Arrow(body)) = args.first() else {
             return None;
         };
+        // Process substitution in a chain (`diff <(a) <(b) || echo …`):
+        // the transform wraps the whole sequence in
+        // `redirect(and(seq, rm), specs)`. Render the sequence natively —
+        // temp captures, producer redirects, the consumer command — and
+        // keep the `rm` cleanup on success as the transform's `and`
+        // intends (012/042/083). Every statement must render without a
+        // shell re-entry, else the bash-text fallback stays.
+        if let Some(v) = self.ps_redirect_effect(args) {
+            return Some(v);
+        }
         // Only the single-assignment shape needs the statement lowering; a
         // richer body (a process-substitution `and` of captures, say) keeps
         // the VALUE form `sh2_redirect(…)` that the redirect renderer
@@ -1873,6 +1888,157 @@ impl Render {
             self.stmt(st);
         }
         Some("(__sh_rc == 0)".to_string())
+    }
+
+    /// `redirect(and(seq, cleanup), specs)` — the process-substitution
+    /// compound the transform builds for `diff <(p) <(p) || echo …`.
+    /// Renders `seq` natively, runs `cleanup` only when `seq` succeeded,
+    /// and leaves the final command's status in `__sh_rc` for the
+    /// enclosing `&&`/`||` truth test. Refuses anything else: a redirect
+    /// other than `2>/dev/null`, a body without a `__ps_tmp` capture, or
+    /// any statement whose rendering would shell out or stub.
+    fn ps_redirect_effect(&mut self, args: &[IrExpr]) -> Option<String> {
+        let [IrExpr::Arrow(body), specs @ ..] = args else {
+            return None;
+        };
+        let mut flat: Vec<&IrExpr> = Vec::new();
+        for sp in specs {
+            match sp {
+                IrExpr::Array(items) => flat.extend(items.iter()),
+                other => flat.push(other),
+            }
+        }
+        for sp in &flat {
+            let IrExpr::Object(props) = sp else {
+                return None;
+            };
+            let (mut fd, mut mode, mut target) = (None, None, None);
+            for (k, v) in props {
+                match k.as_str() {
+                    "fd" => match v {
+                        IrExpr::Int(n) => fd = Some(*n),
+                        _ => return None,
+                    },
+                    "mode" => match v {
+                        IrExpr::Str(m, _) => mode = Some(m.clone()),
+                        _ => return None,
+                    },
+                    "target" => target = Some(v.clone()),
+                    _ => {}
+                }
+            }
+            let discard = fd == Some(2)
+                && mode.as_deref() == Some("w")
+                && matches!(target, Some(IrExpr::Str(t, _)) if t == "/dev/null");
+            if !discard {
+                return None;
+            }
+        }
+        let [IrStmt::Expr(IrExpr::Call { func, args: cargs })] = body.as_slice() else {
+            return None;
+        };
+        let is_and = match func.as_str() {
+            "and" => true,
+            "or" => false,
+            _ => return None,
+        };
+        let [IrExpr::Arrow(seq), IrExpr::Arrow(arm)] = cargs.as_slice() else {
+            return None;
+        };
+        // Only the process-substitution shape: a temporary capture leads
+        // the sequence (a plain `n=$(…) && cmd` stays on its old path).
+        let has_ps_tmp = seq.iter().any(|st| match st {
+            IrStmt::Assign { targets, .. } => {
+                targets.iter().any(|t| t.var.starts_with("__ps_tmp"))
+            }
+            _ => false,
+        });
+        if !has_ps_tmp {
+            return None;
+        }
+        // Render both arms into scratch with the status register forced
+        // live, so the `if __sh_rc …` test reads the real last status.
+        let saved_out = std::mem::replace(&mut self.out, Vec::new());
+        let saved_live = self.rc_live_stmt.clone();
+        let saved_body_live = self.rc_body_live;
+        let saved_fold = self.rc_fold;
+        let saved_cur = self.cur_stmt;
+        let saved_zero = self.rc_zero;
+        let saved_base = self.rc_base_depth;
+        let saved_sync = self.ps_sync_tmp;
+        self.ps_sync_tmp = true;
+        self.cur_stmt = None;
+        self.rc_body_live = true;
+        self.rc_fold = false;
+        self.rc_base_depth = self.depth;
+        for s in seq {
+            self.stmt(s);
+        }
+        self.ps_sync_tmp = saved_sync;
+        if is_and {
+            self.emit("if __sh_rc == 0:");
+        } else {
+            self.emit("if __sh_rc != 0:");
+        }
+        self.depth += 1;
+        for s in arm {
+            self.stmt(s);
+        }
+        self.depth -= 1;
+        let lines = std::mem::replace(&mut self.out, saved_out);
+        self.rc_live_stmt = saved_live;
+        self.rc_body_live = saved_body_live;
+        self.rc_fold = saved_fold;
+        self.cur_stmt = saved_cur;
+        self.rc_zero = saved_zero;
+        self.rc_base_depth = saved_base;
+        let shelled = lines.iter().any(|l| {
+            let t = l.trim_start();
+            !t.starts_with('#')
+                && (t.contains("__sh_bash")
+                    || t.contains("sh2_")
+                    || t.contains("[\"bash\"")
+                    || t.contains("TODO(unsupported)"))
+        });
+        if shelled {
+            return None;
+        }
+        self.out.extend(lines);
+        Some("(__sh_rc == 0)".to_string())
+    }
+
+    /// Statement-position `diff <(p) <(p) 2>/dev/null || echo …`: the
+    /// process-substitution compound runs as native statements, then the
+    /// `||`/`&&` arm runs under its status. Doing this before the value
+    /// path keeps `self.expr` from probing the redirect Call as a value
+    /// (which registered the `sh2.redirect` stub and left a TODO).
+    fn ps_redirect_chain_stmt(
+        &mut self,
+        op: &crate::ir::BinOpKind,
+        lhs: &IrExpr,
+        rhs: &IrExpr,
+    ) -> bool {
+        if !matches!(op, crate::ir::BinOpKind::And | crate::ir::BinOpKind::Or) {
+            return false;
+        }
+        let IrExpr::Call { func, args } = lhs else {
+            return false;
+        };
+        if func != "redirect" {
+            return false;
+        }
+        let Some(eff) = self.ps_redirect_effect(args) else {
+            return false;
+        };
+        if matches!(op, crate::ir::BinOpKind::Or) {
+            self.emit(&format!("if not ({eff}):"));
+        } else {
+            self.emit(&format!("if {eff}:"));
+        }
+        self.depth += 1;
+        self.stmt(&IrStmt::Expr(rhs.clone()));
+        self.depth -= 1;
+        true
     }
 
     fn stage_dialect(&self, body: &[IrStmt]) -> Option<Vec<IrStmt>> {
@@ -11813,6 +11979,14 @@ impl Render {
         }
         match s {
             IrStmt::Expr(e) => {
+                // `diff <(p) <(p) 2>/dev/null || echo …`: a
+                // process-substitution compound in a chain is statements,
+                // not a value — lower it before `expr` probes the Call.
+                if let IrExpr::BinOp { op, lhs, rhs } = e {
+                    if self.ps_redirect_chain_stmt(op, lhs, rhs) {
+                        return;
+                    }
+                }
                 // statement-position arith: `i++` / `x += n` (the C-style
                 // frontends' loop steps) render natively — python has no
                 // expression-assignment, so the Expr(Arith) form must
@@ -13948,7 +14122,7 @@ impl Render {
                 // producer runs CONCURRENTLY into a FIFO, like bash's
                 // /dev/fd path (see __sh_ps_spawn).
                 if let IrExpr::Var(name, _) = &r.target {
-                    if name.starts_with("__ps_tmp") {
+                    if name.starts_with("__ps_tmp") && !self.ps_sync_tmp {
                         if let Some(src) = self.ps_body_source(inner) {
                             self.need_ps_spawn = true;
                             self.emit(&format!(
