@@ -57,6 +57,11 @@
 //! lives in the shared layer; the *storage decision* (`char**` → `long long[]`
 //! is sound because C's `atoll` is idempotent on the value) stays backend-owned.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{ArithAst, IrExpr, IrProgram, IrStmt, StrStyle};
 use std::collections::{HashMap, HashSet};
 
@@ -64,7 +69,7 @@ use std::collections::{HashMap, HashSet};
 /// a cell stays numeric-observed iff every one of its reads has a "served"
 /// consumption under the current fixpoint membership.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Use {
+pub enum Use {
     /// Inherently numeric context (`$(( ))` operand, subscript key, `-lt`).
     Num,
     /// Text observer (echo, interpolation, `=`/`-z` test, redirect, unknown).
@@ -167,27 +172,138 @@ impl NumericObserved {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some(s) => name.spec_bytes().len() > 0
+            && name.spec_bytes()[0] == b'$'
+            && s.spec_bytes() == name.spec_bytes().subrange(1, name.spec_bytes().len() as int),
+        None => !(name.spec_bytes().len() > 0 && name.spec_bytes()[0] == b'$'),
+    },
+))]
+fn strip_dollar(name: &str) -> Option<&str> {
+    name.strip_prefix('$')
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_digits(n.spec_bytes()),
+))]
+fn all_ascii_digits(n: &str) -> bool {
+    let b = n.as_bytes();
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= b.len(),
+        b@ == n.spec_bytes(),
+        forall|j: int| 0 <= j < i ==> crate::spec_is_digit_b(b@[j]),
+        decreases b.len() - i,
+    ))]
+    while i < b.len() {
+        let c = b[i];
+        if c < b'0' || c > b'9' {
+            #[cfg(verus_only)]
+            proof! {
+                assert(b@ == n.spec_bytes());
+                assert(0 <= i < b@.len());
+                assert(!crate::spec_is_digit_b(b@[i as int]));
+                assert(!crate::spec_all_digits(n.spec_bytes()));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == b@.len());
+        assert(b@ == n.spec_bytes());
+        assert forall|j: int| 0 <= j < n.spec_bytes().len()
+            implies crate::spec_is_digit_b(n.spec_bytes()[j]) by {
+            assert(j < i as int);
+        };
+    }
+    true
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some(k) => crate::spec_parse_usize(n.spec_bytes()) == Some(k as nat),
+        None => crate::spec_parse_usize(n.spec_bytes()).is_none(),
+    },
+))]
+fn parse_usize(n: &str) -> Option<usize> {
+    n.parse::<usize>().ok()
+}
+
 /// Positional-name → 0-based param-slot index (`$1` → slot 0, matching
 /// call-site argument position j). `$0` (program name) excluded.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_positional_idx(name.spec_bytes()),
+))]
 fn positional_idx(name: &str) -> Option<usize> {
-    let n = name.strip_prefix('$').unwrap_or(name);
-    if n.is_empty() || n == "0" || !n.bytes().all(|b| b.is_ascii_digit()) {
+    let n = match strip_dollar(name) {
+        Some(s) => s,
+        None => name,
+    };
+    #[cfg(verus_only)]
+    proof! {
+        assert(n.spec_bytes() == crate::spec_after_dollar(name.spec_bytes()));
+    }
+    let b = n.as_bytes();
+    if b.len() == 0 {
         return None;
     }
-    n.parse::<usize>().ok().and_then(|k| k.checked_sub(1))
+    if b.len() == 1 && b[0] == b'0' {
+        return None;
+    }
+    if !all_ascii_digits(n) {
+        return None;
+    }
+    let k = match parse_usize(n) {
+        Some(k) => k,
+        None => return None,
+    };
+    match k.checked_sub(1) {
+        Some(v) => Some(v),
+        None => None,
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_contains_str(s@, needle@),
+))]
+fn contains_str(s: &str, needle: &str) -> bool {
+    s.contains(needle)
 }
 
 /// Test text is numeric-only when it uses only integer comparison ops and no
 /// string/file operator. Mirrors the C backend's `test_refs` heuristic.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_test_is_numeric(text@),
+))]
 fn test_is_numeric(text: &str) -> bool {
-    const STR_OPS: [&str; 16] = [
-        " -z ", "-n ", " = ", " != ", "=~", "-f ", "-d ", "-e ", "-s ", "-r ", "-w ", "-x ", "-L ",
-        "-h ", "-v ", "-R ",
-    ];
-    let has_str = STR_OPS.iter().any(|op| text.contains(op));
-    let has_num = ["-lt", "-le ", "-gt", "-ge ", "-eq", "-ne "]
-        .iter()
-        .any(|op| text.contains(op));
+    let has_str = contains_str(text, " -z ")
+        || contains_str(text, "-n ")
+        || contains_str(text, " = ")
+        || contains_str(text, " != ")
+        || contains_str(text, "=~")
+        || contains_str(text, "-f ")
+        || contains_str(text, "-d ")
+        || contains_str(text, "-e ")
+        || contains_str(text, "-s ")
+        || contains_str(text, "-r ")
+        || contains_str(text, "-w ")
+        || contains_str(text, "-x ")
+        || contains_str(text, "-L ")
+        || contains_str(text, "-h ")
+        || contains_str(text, "-v ")
+        || contains_str(text, "-R ");
+    let has_num = contains_str(text, "-lt")
+        || contains_str(text, "-le ")
+        || contains_str(text, "-gt")
+        || contains_str(text, "-ge ")
+        || contains_str(text, "-eq")
+        || contains_str(text, "-ne ");
     !has_str && has_num
 }
 
@@ -322,14 +438,7 @@ impl Collector {
         if ident.is_empty() {
             return;
         }
-        let value_preserving = rest.is_empty()
-            || rest.starts_with(":-")
-            || rest.starts_with(":=")
-            || rest.starts_with(":+")
-            || rest.starts_with(":?")
-            || rest.starts_with('=')
-            || rest.starts_with('+')
-            || rest.starts_with('?');
+        let value_preserving = value_preserving_rest(rest);
         let sink2 = if is_len || !value_preserving {
             Use::Text
         } else {
@@ -1040,7 +1149,118 @@ pub fn analyze(prog: &IrProgram) -> NumericObserved {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_starts_with(s@, prefix@),
+))]
+fn starts_with_str(s: &str, prefix: &str) -> bool {
+    s.starts_with(prefix)
+}
+
+/// Is a modifier suffix value-preserving (`:-` `:=` `:+` `:?` `=` `+` `?`)?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_value_preserving_rest(rest@),
+))]
+fn value_preserving_rest(rest: &str) -> bool {
+    rest.is_empty()
+        || starts_with_str(rest, ":-")
+        || starts_with_str(rest, ":=")
+        || starts_with_str(rest, ":+")
+        || starts_with_str(rest, ":?")
+        || starts_with_str(rest, "=")
+        || starts_with_str(rest, "+")
+        || starts_with_str(rest, "?")
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_set_contains(set, name@),
+))]
+fn set_has(set: &HashSet<String>, name: &str) -> bool {
+    set.contains(name)
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_param_set_contains(set, f@, i),
+))]
+fn param_set_has(set: &HashSet<(String, usize)>, f: &str, i: usize) -> bool {
+    set.contains(&(f.to_string(), i))
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_map_get_slots(map, f@).is_some(),
+))]
+fn map_has_slots(map: &HashMap<String, Vec<usize>>, f: &str) -> bool {
+    map.contains_key(f)
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_get_slots(map, f@) == Some(r@),
+))]
+fn map_slots(map: &HashMap<String, Vec<usize>>, f: &str) -> Vec<usize> {
+    map.get(f).cloned().unwrap_or_default()
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_spread_served(f@, params, fn_slots),
+))]
+fn spread_served(
+    f: &str,
+    params: &HashSet<(String, usize)>,
+    fn_slots: &HashMap<String, Vec<usize>>,
+) -> bool {
+    if !map_has_slots(fn_slots, f) {
+        return true;
+    }
+    let slots = map_slots(fn_slots, f);
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= slots@.len(),
+        crate::spec_map_get_slots(fn_slots, f@) == Some(slots@),
+        forall|j: int| 0 <= j < i
+            ==> crate::spec_param_set_contains(params, f@, slots@[j]),
+        decreases slots@.len() - i,
+    ))]
+    while i < slots.len() {
+        let cur = slots[i];
+        if !param_set_has(params, f, cur) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_map_get_slots(fn_slots, f@) == Some(slots@));
+                assert(slots@[(i as int)] == cur);
+                assert(!crate::spec_param_set_contains(params, f@, cur));
+                assert(exists|j: int| 0 <= j < slots@.len()
+                    && !crate::spec_param_set_contains(params, f@, slots@[j])) by {
+                    assert(0 <= (i as int) && (i as int) < slots@.len());
+                };
+                crate::spread_served_unfold(f@, params, fn_slots, slots@);
+                assert(!(forall|j: int| 0 <= j < slots@.len()
+                    ==> crate::spec_param_set_contains(params, f@, slots@[j])));
+                assert(!crate::spec_spread_served(f@, params, fn_slots));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == slots@.len());
+        assert forall|j: int| 0 <= j < slots@.len()
+            implies crate::spec_param_set_contains(params, f@, slots@[j]) by {
+            assert(j < i as int);
+        };
+        assert(crate::spec_spread_served(f@, params, fn_slots));
+    }
+    true
+}
+
 /// Is a read's consumption "served" (numeric) under current membership?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_served(*u, scalars, params, arrays, fn_slots),
+))]
 fn served(
     u: &Use,
     scalars: &HashSet<String>,
@@ -1051,17 +1271,10 @@ fn served(
     match u {
         Use::Num => true,
         Use::Text => false,
-        Use::ToCell(v) => scalars.contains(v),
-        Use::ToParam(f, i) => params.contains(&(f.clone(), *i)),
-        Use::ToParamSpread(f) => fn_slots
-            .get(f)
-            .map(|slots| {
-                slots
-                    .iter()
-                    .all(|i| params.contains(&(f.clone(), *i)))
-            })
-            .unwrap_or(true),
-        Use::ToArray(a) => arrays.contains(a),
+        Use::ToCell(v) => set_has(scalars, v),
+        Use::ToParam(f, i) => param_set_has(params, f, *i),
+        Use::ToParamSpread(f) => spread_served(f, params, fn_slots),
+        Use::ToArray(a) => set_has(arrays, a),
     }
 }
 

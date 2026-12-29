@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: lifetime
-# source sha: lifetime=6ac452e6af4e  proof sha: e003e0e1270c
+# source sha: lifetime=f5e7bb9fc2f6  proof sha: e003e0e1270c
 
 [pins]
 pin pin_arith_assign_is_def -> test arith_assign_is_def: MAPPED

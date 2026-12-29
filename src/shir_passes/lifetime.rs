@@ -53,6 +53,11 @@
 //! `var_lengths` / `var_const`), so `--shir` JSON is byte-identical for
 //! the same input.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
@@ -130,6 +135,86 @@ pub fn analyze_var_lifetimes(prog: &IrProgram) -> Vec<(String, VarLifetime)> {
         .collect()
 }
 
+/// The first-access update for one touch: the minimum of the old first
+/// position (if any) and `pos`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == crate::spec_span_first(old, pos),
+        match old { Some(f) => r <= f, None => true },
+        r <= pos,
+))]
+fn span_first(old: Option<usize>, pos: usize) -> usize {
+    match old {
+        Some(f) => {
+            if pos < f {
+                pos
+            } else {
+                f
+            }
+        }
+        None => pos,
+    }
+}
+
+/// The last-access update for one touch: the maximum of the old last
+/// position (if any) and `pos`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == crate::spec_span_last(old, pos),
+        match old { Some(l) => r >= l, None => true },
+        r >= pos,
+))]
+fn span_last(old: Option<usize>, pos: usize) -> usize {
+    match old {
+        Some(l) => {
+            if pos > l {
+                pos
+            } else {
+                l
+            }
+        }
+        None => pos,
+    }
+}
+
+/// Classify a call name into the walk's dispatch table: 0 getVar,
+/// 1 setVar, 2 setArray/setArrayAppend, 3 define/fnCall, 4 subprocess
+/// boundary, 5 ordinary. The memory-seam calls are tested separately
+/// (before this table) in `walk_expr`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r as nat == crate::spec_call_class(func@),
+))]
+fn classify_call(func: &str) -> u8 {
+    if func == "getVar" {
+        0
+    } else if func == "setVar" {
+        1
+    } else if func == "setArray" || func == "setArrayAppend" {
+        2
+    } else if func == "define" || func == "fnCall" {
+        3
+    } else if func == "exec"
+        || func == "pipeline"
+        || func == "capture"
+        || func == "captureWords"
+        || func == "redirect"
+        || func == "subshell"
+        || func == "background"
+        || func == "forLoop"
+        || func == "whileLoop"
+        || func == "whileLoopSync"
+        || func == "cstyleFor"
+        || func == "cstyleForSync"
+        || func == "forIn"
+        || func == "forOf"
+        || func == "commandSubstitution"
+    {
+        4
+    } else {
+        5
+    }
+}
+
 /// Record one access (def or use) of a variable at the current position.
 fn access(
     name: &str,
@@ -143,26 +228,10 @@ fn access(
     // statements advance `pos` while the enclosing statement's later
     // expressions are still walked at its own `p`), so the span is the
     // min/max of every touch, never the insertion order.
-    match first.get_mut(name) {
-        Some(f) => {
-            if pos < *f {
-                *f = pos;
-            }
-        }
-        None => {
-            first.insert(name.to_string(), pos);
-        }
-    }
-    match last.get_mut(name) {
-        Some(l) => {
-            if pos > *l {
-                *l = pos;
-            }
-        }
-        None => {
-            last.insert(name.to_string(), pos);
-        }
-    }
+    let f = span_first(first.get(name).copied(), pos);
+    first.insert(name.to_string(), f);
+    let l = span_last(last.get(name).copied(), pos);
+    last.insert(name.to_string(), l);
     if in_closure {
         // a closure may outlive the scope where the var's buffer lives
         escapes.insert(name.to_string());
@@ -437,34 +506,34 @@ fn walk_expr(
             walk_expr(rhs, pos, first, last, escapes, in_closure);
         }
         IrExpr::Call { func, args } => {
-            match func.as_str() {
-                // addrOf and the memory seam hold runtime handles: a
-                // literal target is accessed and escapes local storage.
-                _ if is_mem_seam_call(func) => {
-                    if let Some(raw) = str_arg_at(args, 0) {
-                        let (full, base) = mem_seam_target(raw);
-                        for name in [base, full] {
-                            if name.is_empty() {
-                                continue;
-                            }
-                            access(name, pos, first, last, escapes, in_closure);
-                            escapes.insert(name.to_string());
+            // addrOf and the memory seam hold runtime handles: a
+            // literal target is accessed and escapes local storage.
+            if is_mem_seam_call(func) {
+                if let Some(raw) = str_arg_at(args, 0) {
+                    let (full, base) = mem_seam_target(raw);
+                    for name in [base, full] {
+                        if name.is_empty() {
+                            continue;
                         }
+                        access(name, pos, first, last, escapes, in_closure);
+                        escapes.insert(name.to_string());
                     }
-                    for a in args.iter().skip(1) {
-                        walk_expr(a, pos, first, last, escapes, in_closure);
-                    }
-                    return;
                 }
+                for a in args.iter().skip(1) {
+                    walk_expr(a, pos, first, last, escapes, in_closure);
+                }
+                return;
+            }
+            match classify_call(func.as_str()) {
                 // getVar("x") — a $x read
-                "getVar" => {
+                0 => {
                     if let Some(IrExpr::Str(name, _)) = args.first() {
                         access(name, pos, first, last, escapes, in_closure);
                         return;
                     }
                 }
                 // setVar("x", v) — a $x write
-                "setVar" => {
+                1 => {
                     if let Some(IrExpr::Str(name, _)) = args.first() {
                         access(name, pos, first, last, escapes, in_closure);
                     }
@@ -474,7 +543,7 @@ fn walk_expr(
                     return;
                 }
                 // setArray("a", [...]) — array write; the array is heap
-                "setArray" | "setArrayAppend" => {
+                2 => {
                     if let Some(IrExpr::Str(name, _)) = args.first() {
                         access(name, pos, first, last, escapes, in_closure);
                         escapes.insert(name.clone());
@@ -486,7 +555,7 @@ fn walk_expr(
                 }
                 // define(name, Arrow) — the arrow is a closure: vars
                 // accessed inside it escape
-                "define" | "fnCall" => {
+                3 => {
                     for a in args {
                         walk_expr(a, pos, first, last, escapes, in_closure);
                     }
@@ -499,21 +568,7 @@ fn walk_expr(
                     return;
                 }
                 // subprocess boundaries: uses only (kernel copies)
-                "exec"
-                | "pipeline"
-                | "capture"
-                | "captureWords"
-                | "redirect"
-                | "subshell"
-                | "background"
-                | "forLoop"
-                | "whileLoop"
-                | "whileLoopSync"
-                | "cstyleFor"
-                | "cstyleForSync"
-                | "forIn"
-                | "forOf"
-                | "commandSubstitution" => {
+                4 => {
                     for a in args {
                         walk_expr(a, pos, first, last, escapes, in_closure);
                     }

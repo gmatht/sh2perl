@@ -77,10 +77,16 @@
 //! by variable name, then position, so `--shir` JSON and the test harness
 //! see byte-identical output for the same input.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use std::collections::HashSet;
 
 use crate::ir::{
-    is_mem_seam_call, mem_seam_target, str_arg_at, ArithAst, IrExpr, IrProgram, IrStmt,
+    is_mem_seam_call, mem_seam_target, str_arg_at, ArithAst, IrCaseClause, IrExpr, IrProgram,
+    IrStmt, SelectClause,
 };
 use crate::shir_passes::PassContext;
 
@@ -267,7 +273,7 @@ fn analyze_stmt(
             // A trailing `else` (not an `elsif`) removes the skip path; an
             // `elsif` alone still leaves the skip-when-all-conditions-false
             // path, which is just the entry set.
-            let has_skip = else_.is_empty();
+            let has_skip = if_has_skip(else_.is_empty());
             *must_def = meet_branches(&branches, &must_def.clone(), has_skip);
             false
         }
@@ -285,7 +291,7 @@ fn analyze_stmt(
                 branches.push(body_md);
             }
             // A `*` default clause removes the skip path.
-            let has_skip = !clauses.iter().any(|cl| cl.patterns.iter().any(|p| p == "*"));
+            let has_skip = !case_clauses_have_default(clauses);
             *must_def = meet_branches(&branches, &entry, has_skip);
             false
         }
@@ -344,7 +350,7 @@ fn analyze_stmt(
                 branches.push(body_md);
             }
             // A `default` comm clause removes the skip path.
-            let has_skip = !clauses.iter().any(|cl| cl.comm == "default");
+            let has_skip = !select_clauses_have_default(clauses);
             *must_def = meet_branches(&branches, &entry, has_skip);
             false
         }
@@ -538,7 +544,7 @@ fn walk_expr_reads(
 ) {
     match e {
         IrExpr::Var(name, _) | IrExpr::Ident(name) => {
-            if !must_def.contains(name) {
+            if read_needs_report(must_def.contains(name)) {
                 report.push(UseBeforeDeclFinding {
                     var: name.clone(),
                     stmt_pos: pos,
@@ -546,7 +552,7 @@ fn walk_expr_reads(
             }
         }
         IrExpr::Index { var, key } => {
-            if !must_def.contains(var) {
+            if read_needs_report(must_def.contains(var)) {
                 report.push(UseBeforeDeclFinding {
                     var: var.clone(),
                     stmt_pos: pos,
@@ -564,13 +570,13 @@ fn walk_expr_reads(
             _ if is_mem_seam_call(func) => {
                 if let Some(raw) = str_arg_at(args, 0) {
                     let (full, base) = mem_seam_target(raw);
-                    if !base.is_empty() && !must_def.contains(base) {
+                    if !base.is_empty() && read_needs_report(must_def.contains(base)) {
                         report.push(UseBeforeDeclFinding {
                             var: base.to_string(),
                             stmt_pos: pos,
                         });
                     }
-                    if !full.is_empty() && full != base && !must_def.contains(full) {
+                    if !full.is_empty() && full != base && read_needs_report(must_def.contains(full)) {
                         report.push(UseBeforeDeclFinding {
                             var: full.to_string(),
                             stmt_pos: pos,
@@ -584,7 +590,7 @@ fn walk_expr_reads(
             // getVar("x") — a $x read
             "getVar" => {
                 if let Some(IrExpr::Str(name, _)) = args.first() {
-                    if !must_def.contains(name) {
+                    if read_needs_report(must_def.contains(name)) {
                         report.push(UseBeforeDeclFinding {
                             var: name.clone(),
                             stmt_pos: pos,
@@ -733,7 +739,7 @@ fn walk_arith_reads(
 ) {
     match a {
         ArithAst::Var(name) | ArithAst::Ident(name) => {
-            if !must_def.contains(name) {
+            if read_needs_report(must_def.contains(name)) {
                 report.push(UseBeforeDeclFinding {
                     var: name.clone(),
                     stmt_pos: pos,
@@ -741,7 +747,7 @@ fn walk_arith_reads(
             }
         }
         ArithAst::Index { var, key } => {
-            if !must_def.contains(var) {
+            if read_needs_report(must_def.contains(var)) {
                 report.push(UseBeforeDeclFinding {
                     var: var.clone(),
                     stmt_pos: pos,
@@ -769,7 +775,7 @@ fn walk_arith_reads(
         }
         ArithAst::IncDec { var, .. } => {
             // x++ / x-- : reads the old value, then writes.
-            if !must_def.contains(var) {
+            if read_needs_report(must_def.contains(var)) {
                 report.push(UseBeforeDeclFinding {
                     var: var.clone(),
                     stmt_pos: pos,
@@ -781,6 +787,105 @@ fn walk_arith_reads(
         ArithAst::Sizeof(_) => {}
         ArithAst::Cast { arg, .. } => walk_arith_reads(arg, pos, must_def, globals, report),
     }
+}
+
+/// The flag rule: report a read iff the variable is not must-defined.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_read_needs_report(defined),
+))]
+fn read_needs_report(defined: bool) -> bool {
+    !defined
+}
+
+/// An `if` has a skip path iff it has no trailing `else` block.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_if_has_skip(else_empty),
+))]
+fn if_has_skip(else_empty: bool) -> bool {
+    else_empty
+}
+
+/// A case pattern is the catch-all `*` default.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_pattern_is_default(p@),
+))]
+fn case_pattern_is_default(p: &str) -> bool {
+    p == "*"
+}
+
+/// Does one case clause carry a `*` default pattern?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_patterns_have_default(clause.patterns@),
+))]
+fn case_clause_has_default(clause: &IrCaseClause) -> bool {
+    let patterns = &clause.patterns;
+    let mut found = false;
+    let mut j = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= j <= patterns@.len(),
+        found == (exists|m: int| 0 <= m < j
+            && crate::spec_pattern_is_default(patterns@[m]@)),
+        decreases patterns@.len() - j,
+    ))]
+    while j < patterns.len() {
+        if case_pattern_is_default(&patterns[j]) {
+            found = true;
+        }
+        j += 1;
+    }
+    found
+}
+
+/// Does any case clause carry a `*` default pattern?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_clauses_have_default(clauses@),
+))]
+fn case_clauses_have_default(clauses: &[IrCaseClause]) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= clauses@.len(),
+        found == (exists|k: int| 0 <= k < i
+            && crate::spec_patterns_have_default(clauses@[k].patterns@)),
+        decreases clauses@.len() - i,
+    ))]
+    while i < clauses.len() {
+        if case_clause_has_default(&clauses[i]) {
+            found = true;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// A select clause is the `default` comm.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_comm_is_default(cl.comm@),
+))]
+fn select_clause_is_default(cl: &SelectClause) -> bool {
+    cl.comm.as_str() == "default"
+}
+
+/// Does any select clause carry the `default` comm?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_select_clauses_have_default(clauses@),
+))]
+fn select_clauses_have_default(clauses: &[SelectClause]) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= clauses@.len(),
+        found == (exists|k: int| 0 <= k < i
+            && crate::spec_comm_is_default(clauses@[k].comm@)),
+        decreases clauses@.len() - i,
+    ))]
+    while i < clauses.len() {
+        if select_clause_is_default(&clauses[i]) {
+            found = true;
+        }
+        i += 1;
+    }
+    found
 }
 
 /// Set intersection (the dataflow meet).

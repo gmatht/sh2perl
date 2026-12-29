@@ -61,6 +61,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{ArithAst, IrExpr, IrStmt};
 
 /// Vars proven binary32-exact (one compilation per process; reset by
@@ -102,7 +107,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
 /// CONVERT in an f32 op (never save it); `Unknown` operands stay double
 /// or wider (always save it); only `Float` operands participate.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Dom {
+pub enum Dom {
     Float,
     Int,
     Unknown,
@@ -112,32 +117,41 @@ enum Dom {
 /// binary32-exact (meaningful only for `Dom::Float`), and the constant
 /// fold (present only for literal-only subexpressions).
 #[derive(Clone)]
-struct FVal {
-    dom: Dom,
-    exact: bool,
-    cval: Option<f64>,
+pub struct FVal {
+    pub dom: Dom,
+    pub exact: bool,
+    pub cval: Option<f64>,
 }
 
-impl FVal {
-    fn unknown() -> Self {
-        FVal {
-            dom: Dom::Unknown,
-            exact: false,
-            cval: None,
-        }
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_is_unknown(r),
+))]
+fn fval_unknown() -> FVal {
+    FVal {
+        dom: Dom::Unknown,
+        exact: false,
+        cval: None,
     }
-    fn int_val() -> Self {
-        FVal {
-            dom: Dom::Int,
-            exact: false,
-            cval: None,
-        }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_is_int_val(r),
+))]
+fn fval_int_val() -> FVal {
+    FVal {
+        dom: Dom::Int,
+        exact: false,
+        cval: None,
     }
 }
 
 /// Binary32-exactness of one concrete double: finite and unchanged by
 /// the f32 round-trip. Non-finite (`inf`, `NaN` from `1e999`-style
 /// literals or overflow folds) is never exact — refuse.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_f32_exact(v),
+))]
 fn f32_exact(v: f64) -> bool {
     v.is_finite() && (v as f32) as f64 == v
 }
@@ -190,24 +204,81 @@ fn fold(op: &str, a: f64, b: f64) -> Option<f64> {
 /// proven exact; an Int operand converts, so it is exact exactly when
 /// its (constant) value survives f32 — small literals do, `16777217`
 /// does not, and unknown int expressions refuse. Unknown never is.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_operand_exact(*v),
+))]
 fn operand_exact(v: &FVal) -> bool {
     match v.dom {
         Dom::Float => v.exact,
-        Dom::Int => v.cval.map(f32_exact).unwrap_or(false),
+        Dom::Int => match v.cval {
+            Some(x) => f32_exact(x),
+            None => false,
+        },
         Dom::Unknown => false,
     }
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_zero(*v),
+))]
 fn is_zero(v: &FVal) -> bool {
     matches!(v.cval, Some(x) if x == 0.0)
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_one(*v),
+))]
 fn is_one(v: &FVal) -> bool {
     matches!(v.cval, Some(x) if x == 1.0 || x == -1.0)
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_one_or_zero(*v),
+))]
 fn is_one_or_zero(v: &FVal) -> bool {
     is_zero(v) || is_one(v)
+}
+
+/// The domain join of a binop: `Float` wins, then `Unknown`, else `Int`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_dom_kind(r) == crate::spec_combine_dom_kind(*lhs, *rhs),
+))]
+fn combine_dom(lhs: &FVal, rhs: &FVal) -> Dom {
+    if matches!(lhs.dom, Dom::Float) || matches!(rhs.dom, Dom::Float) {
+        Dom::Float
+    } else if matches!(lhs.dom, Dom::Unknown) || matches!(rhs.dom, Dom::Unknown) {
+        Dom::Unknown
+    } else {
+        Dom::Int
+    }
+}
+
+/// The exactness-preserving form table (`+0`/`-0`, `*±1`/`*±0`, `/±1`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_form_ok(op@, *lhs, *rhs),
+))]
+fn form_ok(op: &str, lhs: &FVal, rhs: &FVal) -> bool {
+    if op == "+" {
+        is_zero(lhs) || is_zero(rhs)
+    } else if op == "-" {
+        is_zero(rhs)
+    } else if op == "*" {
+        is_one_or_zero(lhs) || is_one_or_zero(rhs)
+    } else if op == "/" {
+        is_one(rhs)
+    } else {
+        false
+    }
+}
+
+/// Non-literal binop exactness: both operands exact and the form table accepts.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_combine_nonlit_exact(op@, *lhs, *rhs),
+))]
+fn combine_nonlit_exact(op: &str, lhs: &FVal, rhs: &FVal) -> bool {
+    operand_exact(lhs) && operand_exact(rhs) && form_ok(op, lhs, rhs)
 }
 
 /// Combine two operand lattices through one binop. Domain first (Float
@@ -219,13 +290,7 @@ fn is_one_or_zero(v: &FVal) -> bool {
 /// value; otherwise only the exactness-preserving forms (`+0`/`-0`,
 /// `*±1`, `*±0`, `/±1`) with exact operands.
 fn combine(op: &str, l: &FVal, r: &FVal) -> FVal {
-    let dom = if l.dom == Dom::Float || r.dom == Dom::Float {
-        Dom::Float
-    } else if l.dom == Dom::Unknown || r.dom == Dom::Unknown {
-        Dom::Unknown
-    } else {
-        Dom::Int
-    };
+    let dom = combine_dom(l, r);
     if dom != Dom::Float {
         return FVal {
             dom,
@@ -247,15 +312,7 @@ fn combine(op: &str, l: &FVal, r: &FVal) -> FVal {
             },
         };
     }
-    let exact = operand_exact(l)
-        && operand_exact(r)
-        && match op {
-            "+" => is_zero(l) || is_zero(r),
-            "-" => is_zero(r),
-            "*" => is_one_or_zero(l) || is_one_or_zero(r),
-            "/" => is_one(r),
-            _ => false, // `%`, `//`, `**` with operands: refuse
-        };
+    let exact = combine_nonlit_exact(op, l, r);
     FVal {
         dom: Dom::Float,
         exact,
@@ -287,9 +344,9 @@ fn var_fval(w: &str, env: &Env) -> FVal {
             cval: None,
         }
     } else if env.int_vars.contains(w) {
-        FVal::int_val()
+        fval_int_val()
     } else {
-        FVal::unknown()
+        fval_unknown()
     }
 }
 
@@ -347,7 +404,7 @@ fn eval_tree(t: &ArithAst, env: &Env) -> FVal {
         ArithAst::Var(w) | ArithAst::Ident(w) => var_fval(w, env),
         // An element read is unknown-domain (element types are the
         // list's business — see the renderer-obligation invariant).
-        ArithAst::Index { .. } => FVal::unknown(),
+        ArithAst::Index { .. } => fval_unknown(),
         ArithAst::Bin { op, lhs, rhs } => {
             combine(op.as_str(), &eval_tree(lhs, env), &eval_tree(rhs, env))
         }
@@ -360,17 +417,20 @@ fn eval_tree(t: &ArithAst, env: &Env) -> FVal {
                     dom: a.dom,
                 }
             } else {
-                FVal::unknown()
+                fval_unknown()
             }
         }
         ArithAst::Cond { then, else_, .. } => join(&eval_tree(then, env), &eval_tree(else_, env)),
         // Casts, sizeof, inline assigns: opaque — refuse.
-        _ => FVal::unknown(),
+        _ => fval_unknown(),
     }
 }
 
 /// Join two branch lattices (ternary/defined-or): float only when BOTH
 /// sides are float (a value that is sometimes int is not float-domain).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_join_ok(*a, *b, r),
+))]
 fn join(a: &FVal, b: &FVal) -> FVal {
     match (a.dom, b.dom) {
         (Dom::Float, Dom::Float) => FVal {
@@ -378,8 +438,8 @@ fn join(a: &FVal, b: &FVal) -> FVal {
             exact: a.exact && b.exact,
             cval: None,
         },
-        (Dom::Int, Dom::Int) => FVal::int_val(),
-        _ => FVal::unknown(),
+        (Dom::Int, Dom::Int) => fval_int_val(),
+        _ => fval_unknown(),
     }
 }
 
@@ -683,7 +743,7 @@ fn eval_sexpr(s: &SExpr, env: &Env) -> FVal {
             cval: Some(*f),
         },
         SExpr::Var(w) => var_fval(w, env),
-        SExpr::UnknownRead => FVal::unknown(),
+        SExpr::UnknownRead => fval_unknown(),
         SExpr::Neg(a) => {
             let v = eval_sexpr(a, env);
             FVal {
@@ -694,13 +754,13 @@ fn eval_sexpr(s: &SExpr, env: &Env) -> FVal {
         }
         SExpr::Bin(op, l, r) => combine(op.as_str(), &eval_sexpr(l, env), &eval_sexpr(r, env)),
         // `int(…)` is int-valued; `sqrt(…)` is float but never exact.
-        SExpr::IntCall(_) => FVal::int_val(),
+        SExpr::IntCall(_) => fval_int_val(),
         SExpr::Sqrt(_) => FVal {
             dom: Dom::Float,
             exact: false,
             cval: None,
         },
-        SExpr::Unknown => FVal::unknown(),
+        SExpr::Unknown => fval_unknown(),
     }
 }
 
@@ -745,13 +805,17 @@ fn scan_sexpr(s: &SExpr, env: &Env, drops: &mut Vec<String>) {
 /// any definition this pass cannot classify (unknown calls, arrays,
 /// captures, indexed stores, …) — it blocks float-domain membership
 /// (REFUSE > GUESS).
-enum Rhs {
+pub enum Rhs {
     Expr(IrExpr),
     Copy(String),
     Int,
     Other,
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_int_literal_str(s@),
+))]
 fn is_int_literal_str(s: &str) -> bool {
     let t = s.trim();
     let t = t
@@ -761,13 +825,22 @@ fn is_int_literal_str(s: &str) -> bool {
     !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit())
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_classify_rhs(*e, r),
+))]
 fn classify_rhs(e: &IrExpr) -> Rhs {
     match e {
-        IrExpr::Str(s, _) if is_int_literal_str(s) => Rhs::Int,
-        IrExpr::Call { func, args } if func == "getVar" => match args.first() {
-            Some(IrExpr::Str(w, _)) => Rhs::Copy(w.clone()),
-            _ => Rhs::Other,
-        },
+        IrExpr::Str(s, _) if is_int_literal_str(s.as_str()) => Rhs::Int,
+        IrExpr::Call { func, args } if func.as_str() == "getVar" => {
+            if args.is_empty() {
+                Rhs::Other
+            } else {
+                match &args[0] {
+                    IrExpr::Str(w, _) => Rhs::Copy(w.clone()),
+                    _ => Rhs::Other,
+                }
+            }
+        }
         IrExpr::Var(w, _) => Rhs::Copy(w.clone()),
         IrExpr::Arith(_, _)
         | IrExpr::Call { .. }
@@ -779,8 +852,8 @@ fn classify_rhs(e: &IrExpr) -> Rhs {
 
 fn eval_rhs(rhs: &Rhs, env: &Env) -> FVal {
     match rhs {
-        Rhs::Int => FVal::int_val(),
-        Rhs::Other => FVal::unknown(),
+        Rhs::Int => fval_int_val(),
+        Rhs::Other => fval_unknown(),
         Rhs::Copy(w) => {
             let v = var_fval(w, env);
             FVal {
@@ -795,11 +868,11 @@ fn eval_rhs(rhs: &Rhs, env: &Env) -> FVal {
 
 fn eval_expr(e: &IrExpr, env: &Env) -> FVal {
     match e {
-        IrExpr::Str(s, _) if is_int_literal_str(s) => FVal::int_val(),
+        IrExpr::Str(s, _) if is_int_literal_str(s) => fval_int_val(),
         IrExpr::Arith(t, _) => eval_tree(t, env),
         IrExpr::Call { func, args } if func == "arith" => match args.first() {
             Some(IrExpr::Str(s, _)) => eval_sexpr(&parse_arith_string(s), env),
-            _ => FVal::unknown(),
+            _ => fval_unknown(),
         },
         IrExpr::Call { func, args } if func == "getVar" => match args.first() {
             Some(IrExpr::Str(w, _)) => {
@@ -810,7 +883,7 @@ fn eval_expr(e: &IrExpr, env: &Env) -> FVal {
                     cval: None,
                 }
             }
-            _ => FVal::unknown(),
+            _ => fval_unknown(),
         },
         IrExpr::Var(w, _) => {
             let v = var_fval(w, env);
@@ -824,7 +897,7 @@ fn eval_expr(e: &IrExpr, env: &Env) -> FVal {
         IrExpr::DefinedOr { expr, default } => {
             join(&eval_expr(expr, env), &eval_expr(default, env))
         }
-        _ => FVal::unknown(),
+        _ => fval_unknown(),
     }
 }
 

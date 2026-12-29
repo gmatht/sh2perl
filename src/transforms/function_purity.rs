@@ -46,6 +46,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use crate::ir::{IrExpr, IrStmt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,7 +97,7 @@ pub fn classify(stmts: &[IrStmt]) -> HashMap<String, Purity> {
     loop {
         let mut changed = false;
         for (name, body) in bodies.iter() {
-            let p = body.iter().map(|s| stmt_purity(s, &v)).min().unwrap_or(Purity::Pure);
+            let p = purity_or_pure(body.iter().map(|s| stmt_purity(s, &v)).min());
             if v.get(name) != Some(&p) {
                 v.insert(name.clone(), p);
                 changed = true;
@@ -114,50 +117,87 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     false // analysis-only
 }
 
+// ---- pure decision helpers (proved in proofs/verus/function_purity_real.rs) --
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_purity(r)
+        == crate::spec_meet(crate::spec_purity(a), crate::spec_purity(b)),
+))]
+fn purity_meet(a: Purity, b: Purity) -> Purity {
+    match (a, b) {
+        (Purity::Impure, _) | (_, Purity::Impure) => Purity::Impure,
+        (Purity::Emulable, _) | (_, Purity::Emulable) => Purity::Emulable,
+        _ => Purity::Pure,
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_purity(r) == crate::spec_or_pure(opt),
+))]
+fn purity_or_pure(opt: Option<Purity>) -> Purity {
+    match opt {
+        Some(p) => p,
+        None => Purity::Pure,
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_purity(r) == crate::spec_or_impure(opt),
+))]
+fn purity_or_impure(opt: Option<Purity>) -> Purity {
+    match opt {
+        Some(p) => p,
+        None => Purity::Impure,
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_purity(r) == crate::spec_output_purity(crate::spec_purity(v)),
+))]
+fn output_purity(v: Purity) -> Purity {
+    match v {
+        Purity::Impure => Purity::Impure,
+        _ => Purity::Emulable,
+    }
+}
+
 fn stmt_purity(st: &IrStmt, callees: &HashMap<String, Purity>) -> Purity {
     match st {
         IrStmt::Assign { expr, .. } => expr_purity(expr, callees),
-        IrStmt::Declare { init, .. } => init
-            .as_ref()
-            .map(|i| expr_purity(i, callees))
-            .unwrap_or(Purity::Pure),
-        IrStmt::DeclareArray { elements, .. } => elements
-            .iter()
-            .map(|e| expr_purity(e, callees))
-            .min()
-            .unwrap_or(Purity::Pure),
+        IrStmt::Declare { init, .. } => purity_or_pure(
+            init.as_ref().map(|i| expr_purity(i, callees)),
+        ),
+        IrStmt::DeclareArray { elements, .. } => purity_or_pure(
+            elements.iter().map(|e| expr_purity(e, callees)).min(),
+        ),
         IrStmt::Expr(e) => expr_purity(e, callees),
         IrStmt::If { cond, then, elsifs, else_, .. } => {
             let mut p = expr_purity(cond, callees);
             for s in then {
-                p = p.min(stmt_purity(s, callees));
+                p = purity_meet(p, stmt_purity(s, callees));
             }
             for (c, b) in elsifs {
-                p = p.min(expr_purity(c, callees));
+                p = purity_meet(p, expr_purity(c, callees));
                 for s in b {
-                    p = p.min(stmt_purity(s, callees));
+                    p = purity_meet(p, stmt_purity(s, callees));
                 }
             }
             for s in else_ {
-                p = p.min(stmt_purity(s, callees));
+                p = purity_meet(p, stmt_purity(s, callees));
             }
             p
         }
         IrStmt::For { iter, body, .. } | IrStmt::While { cond: iter, body } => {
             let mut p = expr_purity(iter, callees);
             for s in body {
-                p = p.min(stmt_purity(s, callees));
+                p = purity_meet(p, stmt_purity(s, callees));
             }
             p
         }
         IrStmt::Output { value, .. } => {
             // an Output is EMULABLE (the value can be captured) but not
             // PURE (it emits bytes)
-            if expr_purity(value, callees) == Purity::Impure {
-                Purity::Impure
-            } else {
-                Purity::Emulable
-            }
+            output_purity(expr_purity(value, callees))
         }
         _ => Purity::Impure, // Exec/Pipeline/WriteFile/Capture/Background/… 
     }
@@ -166,30 +206,32 @@ fn stmt_purity(st: &IrStmt, callees: &HashMap<String, Purity>) -> Purity {
 fn expr_purity(e: &IrExpr, callees: &HashMap<String, Purity>) -> Purity {
     match e {
         IrExpr::Int(_) | IrExpr::Str(_, _) | IrExpr::Var(_, _) | IrExpr::Bool(_) | IrExpr::Range { .. } => Purity::Pure,
-        IrExpr::BinOp { lhs, rhs, .. } => expr_purity(lhs, callees).min(expr_purity(rhs, callees)),
+        IrExpr::BinOp { lhs, rhs, .. } => {
+            purity_meet(expr_purity(lhs, callees), expr_purity(rhs, callees))
+        }
         IrExpr::Call { func, args } => {
             // a builtin (arith/test/…) is pure; a shell function's
             // purity is the callee verdict (unknown → conservative
             // Impure)
-            let f = callees.get(func).copied().unwrap_or(Purity::Impure);
-            let a = args.iter().map(|a| expr_purity(a, callees)).min().unwrap_or(Purity::Pure);
-            f.min(a)
+            let f = purity_or_impure(callees.get(func).copied());
+            let a = purity_or_pure(args.iter().map(|a| expr_purity(a, callees)).min());
+            purity_meet(f, a)
         }
         IrExpr::Arith(_, _) => Purity::Pure,
-        IrExpr::Interpolate(parts) => parts
-            .iter()
-            .map(|p| match p {
-                crate::ir::InterpPart::Lit(_) => Purity::Pure,
-                crate::ir::InterpPart::Expr(x) => expr_purity(x, callees),
-            })
-            .min()
-            .unwrap_or(Purity::Pure),
+        IrExpr::Interpolate(parts) => purity_or_pure(
+            parts
+                .iter()
+                .map(|p| match p {
+                    crate::ir::InterpPart::Lit(_) => Purity::Pure,
+                    crate::ir::InterpPart::Expr(x) => expr_purity(x, callees),
+                })
+                .min(),
+        ),
         IrExpr::Index { key, .. } => expr_purity(key, callees),
-        IrExpr::Ternary { cond, then, else_, .. } => {
-            expr_purity(cond, callees)
-                .min(expr_purity(then, callees))
-                .min(expr_purity(else_, callees))
-        }
+        IrExpr::Ternary { cond, then, else_, .. } => purity_meet(
+            purity_meet(expr_purity(cond, callees), expr_purity(then, callees)),
+            expr_purity(else_, callees),
+        ),
         IrExpr::Capture { .. } | IrExpr::Arrow(_) | IrExpr::MethodCall { .. } => Purity::Impure,
         _ => Purity::Impure,
     }

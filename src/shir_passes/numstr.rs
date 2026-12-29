@@ -51,6 +51,11 @@
 // backend-specific parts, and a consumer that homes nothing natively can
 // pass empty sets (the pass then only proves value flow).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{InterpPart, IrExpr, IrProgram, IrStmt, IrType, StrStyle};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -193,6 +198,200 @@ fn str_arg(args: &[IrExpr], i: usize) -> Option<String> {
     }
 }
 
+/// The four special shell variables whose value is always canonical
+/// decimal text.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_special_name(n@),
+))]
+fn is_special_name(n: &str) -> bool {
+    n == "?" || n == "#" || n == "!" || n == "$"
+}
+
+/// Every character is an ASCII digit (the empty string counts as all
+/// digits here; callers that need non-empty test that separately).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_ascii_digits(s@),
+))]
+fn all_ascii_digits(s: &str) -> bool {
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        forall|j: int| 0 <= j < i ==> crate::spec_is_ascii_digit_char(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        let c = cs[i];
+        if !(c >= '0' && c <= '9') {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::spec_is_ascii_digit_char(cs@[i as int]));
+                assert(!crate::spec_all_ascii_digits(s@));
+            }
+            return false;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_is_ascii_digit_char(cs@[i as int]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 0 <= j < s@.len()
+            implies crate::spec_is_ascii_digit_char(s@[j]) by {
+            assert(0 <= j < cs@.len());
+        };
+        assert(crate::spec_all_ascii_digits(s@));
+    }
+    true
+}
+
+/// An optional leading `-` followed by canonical decimal digits (no
+/// leading zeros: `x="007"` must keep its exact string).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_canonical_decimal(s@),
+))]
+fn is_canonical_decimal(s: &str) -> bool {
+    let cs: Vec<char> = s.chars().collect();
+    let start: usize = if cs.len() > 0 && cs[0] == '-' { 1 } else { 0 };
+    #[cfg(verus_only)]
+    proof! {
+        assert(cs@ == s@);
+        assert(start == 1 ==> (cs@.len() > 0 && cs@[0] == '-'));
+        assert(crate::spec_canon_start(s@) == start as int);
+    }
+    if start >= cs.len() {
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_canon_start(s@) == start as int);
+            assert(s@.len() <= start as int);
+            assert(!crate::spec_is_canonical_decimal(s@));
+        }
+        return false;
+    }
+    let mut i = start;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        start <= i <= cs@.len(),
+        cs@ == s@,
+        crate::spec_canon_start(s@) == start as int,
+        start == 1 ==> (cs@.len() > 0 && cs@[0] == '-'),
+        forall|j: int| start <= j < i ==> crate::spec_is_ascii_digit_char(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        let c = cs[i];
+        if !(c >= '0' && c <= '9') {
+            #[cfg(verus_only)]
+            proof! {
+                assert(cs@[i as int] == c);
+                assert(start <= i < s@.len());
+                assert(!crate::spec_is_ascii_digit_char(cs@[i as int]));
+                assert(!(forall|j: int| start <= j < s@.len()
+                    ==> crate::spec_is_ascii_digit_char(s@[j]))) by {
+                    assert(s@[i as int] == c);
+                };
+                assert(!crate::spec_is_canonical_decimal(s@));
+            }
+            return false;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_is_ascii_digit_char(cs@[i as int]));
+        }
+        i += 1;
+    }
+    if cs.len() - start > 1 && cs[start] == '0' {
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_canon_start(s@) == start as int);
+            assert(s@[start as int] == '0');
+            assert(!crate::spec_is_canonical_decimal(s@));
+        }
+        return false;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert(crate::spec_canon_start(s@) == start as int);
+        assert forall|j: int| crate::spec_canon_start(s@) <= j < s@.len()
+            implies crate::spec_is_ascii_digit_char(s@[j]) by {
+            assert(start <= j < i);
+            assert(crate::spec_is_ascii_digit_char(cs@[j]));
+        };
+        assert(!(s@.len() - crate::spec_canon_start(s@) > 1
+            && s@[crate::spec_canon_start(s@)] == '0'));
+        assert(crate::spec_is_canonical_decimal(s@));
+    }
+    true
+}
+
+/// Declaration-word keywords understood by `record_decl_local`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_decl_keyword(head@),
+))]
+fn is_decl_keyword(head: &str) -> bool {
+    head == "local"
+        || head == "declare"
+        || head == "typeset"
+        || head == "readonly"
+        || head == "export"
+}
+
+/// A non-empty name made of ASCII alphanumerics and `_`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_valid_var_name(name@),
+))]
+fn valid_var_name(name: &str) -> bool {
+    let cs: Vec<char> = name.chars().collect();
+    if cs.len() == 0 {
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::spec_valid_var_name(name@));
+        }
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == name@,
+        forall|j: int| 0 <= j < i ==> crate::spec_is_name_char(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        let c = cs[i];
+        if !((c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_')
+        {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::spec_is_name_char(cs@[i as int]));
+                assert(!crate::spec_valid_var_name(name@));
+            }
+            return false;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_is_name_char(cs@[i as int]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 0 <= j < name@.len()
+            implies crate::spec_is_name_char(name@[j]) by {
+            assert(0 <= j < cs@.len());
+        };
+        assert(crate::spec_valid_var_name(name@));
+    }
+    true
+}
+
 /// Is this RHS int-valued (canonical decimal when stringified) under the
 /// given verdict sets? `cur` is the enclosing fn's name — a positional
 /// read (`getVar("N")`) keys on ITS OWN fn's param set.
@@ -207,20 +406,14 @@ pub fn expr_int(
         IrExpr::Int(_) | IrExpr::Arith(_, _) => true,
         // canonical decimal text (no leading zeros: `x="007"` must
         // keep its exact string)
-        IrExpr::Str(s, _) => {
-            let t = s.trim();
-            let d = t.strip_prefix('-').unwrap_or(t);
-            !d.is_empty()
-                && d.bytes().all(|c| c.is_ascii_digit())
-                && !(d.len() > 1 && d.starts_with('0'))
-        }
+        IrExpr::Str(s, _) => is_canonical_decimal(s.trim()),
         IrExpr::Var(n, _) | IrExpr::Ident(n) => {
-            ints.contains(n) || matches!(n.as_str(), "?" | "#" | "!" | "$")
+            ints.contains(n) || is_special_name(n.as_str())
         }
         IrExpr::Call { func, args } if func == "getVar" => {
             match str_arg(args, 0).as_deref() {
-                Some(n) if matches!(n, "?" | "#" | "!" | "$") => true,
-                Some(n) if n.bytes().all(|c| c.is_ascii_digit()) => params
+                Some(n) if is_special_name(n) => true,
+                Some(n) if all_ascii_digits(n) => params
                     .get(cur)
                     .is_some_and(|ps| ps.contains(&n.parse::<usize>().unwrap_or(0))),
                 Some(n) => ints.contains(n),
@@ -331,10 +524,7 @@ fn record_decl_local(e: &IrExpr, cur: &str, ctx: &mut Ctx) {
     };
     // The keyword is arg 0 (`builtin("local", […])`); `func` is the
     // call's own name (`builtin`/`exec`), not the declaration.
-    if !matches!(
-        head,
-        "local" | "declare" | "typeset" | "readonly" | "export"
-    ) {
+    if !is_decl_keyword(head) {
         return;
     }
     let items = match args.get(1) {
@@ -358,7 +548,7 @@ fn record_decl_local(e: &IrExpr, cur: &str, ctx: &mut Ctx) {
             Some((n, v)) => (n, Some(v)),
             None => (word, None),
         };
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !valid_var_name(name) {
             continue;
         }
         match value {
@@ -367,7 +557,7 @@ fn record_decl_local(e: &IrExpr, cur: &str, ctx: &mut Ctx) {
             Some(v) => {
                 let inner = v.trim_matches(|c| c == '{' || c == '}').trim();
                 if let Some(rest) = inner.strip_prefix('$') {
-                    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if !rest.is_empty() && all_ascii_digits(rest) {
                         assigns.entry(name.to_string()).or_default().push((
                             cur.to_string(),
                             IrExpr::Call {
