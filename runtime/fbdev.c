@@ -5155,12 +5155,17 @@ int fb_present(void) {
      * present below must know the swapchain is live while the GPU frame is
      * still pending. */
     {
-        static int wsi_set_done = 0;
-        if (!wsi_set_done && getenv("SH2_FB_WSI")) {
+        /* Re-key on the window id rather than a one-shot latch: the device
+         * (and its swapchain) is closed by fb_gpu_resize on every resize,
+         * and the re-opened device must be wired to the window again. The
+         * window is resized in place (fbwin_open), so the id is normally
+         * unchanged and this stays a no-op. */
+        static unsigned long wsi_win = 0;
+        if (getenv("SH2_FB_WSI")) {
             unsigned long win = fbwin_window_id();
-            if (win) {
+            if (win && win != wsi_win) {
                 (void)_sh_gpu_wsi_set(NULL, fbwin_display(), win);
-                wsi_set_done = 1;
+                wsi_win = win;
             }
         }
     }

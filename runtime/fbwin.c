@@ -1472,6 +1472,8 @@ static void x_set_wm_props(int w, int h) {
 
 /* ── public ───────────────────────────────────────────────────────── */
 
+static int x_resize_surface(int w, int h);   /* in-place resize, defined below */
+
 int fbwin_open(int w, int h) {
     const char *want = getenv("FBWIN");
     int full, full_native;
@@ -1480,7 +1482,18 @@ int fbwin_open(int w, int h) {
     if (h <= 0) h = 240;
 
     if (X_open && X_w == w && X_h == h) return 1;
-    if (X_open) fbwin_close();
+    if (X_open) {
+        /* RESIZE IN PLACE. Destroying and re-creating the window (the old
+         * path) unmaps it — it visibly disappears — and closes the
+         * Display*, while the WSI layer caches the Display and XID pair; the
+         * next swapchain then lands on a dead handle and presents nothing.
+         * x_resize_surface keeps the same window and connection. */
+        if (x_resize_surface(w, h)) {
+            x_set_wm_props(X_w, X_h);
+            return 1;
+        }
+        fbwin_close();                      /* only if the in-place path failed */
+    }
 
     if (!x_resolve()) return 0;            /* no libX11: RAM + PPM still work */
 
