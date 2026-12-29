@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: const_cmp_folds
-# source sha: const_str_cmp_fold=af524df6a29b  proof sha: d62ec0cde44d
+# source sha: const_str_cmp_fold=25d3f0f8cf5f  proof sha: d62ec0cde44d
 
 [pins]
 pin pin_command_style_refuses -> test refuses_command_style: MAPPED

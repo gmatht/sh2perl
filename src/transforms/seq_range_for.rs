@@ -37,6 +37,11 @@
 //! consumes the `Range` iterable; the Perl corpus path (AST generator)
 //! never sees this IR.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{IrExpr, IrStmt};
 
 /// JS doubles step integers exactly only up to 2^53; a counter past that
@@ -208,75 +213,131 @@ fn transform_expr(e: &mut IrExpr) -> bool {
 /// shape: `Array([captureWords(Arrow([Expr(exec("seq", args))]))])` — the
 /// `for i in $(seq …)` lowering (for-items array wrapping a single
 /// command-substitution item) — or the bare call. Nothing else matches.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_pair_i64(r) == crate::spec_seq_range_bounds(*iter),
+))]
 fn seq_range_bounds(iter: &IrExpr) -> Option<(i64, i64)> {
     let call = match iter {
-        IrExpr::Array(items) => match items.as_slice() {
-            [IrExpr::Call { .. }] => &items[0],
-            _ => return None,
-        },
+        IrExpr::Array(items) => {
+            if items.len() == 1 {
+                match &items[0] {
+                    IrExpr::Call { .. } => &items[0],
+                    _ => return None,
+                }
+            } else {
+                return None;
+            }
+        }
         IrExpr::Call { .. } => iter,
         _ => return None,
     };
     let IrExpr::Call { func, args } = call else {
         return None;
     };
-    if func != "captureWords" {
+    if func.as_str() != "captureWords" || args.len() != 1 {
         return None;
     }
     // exactly one statement in the capture: `exec("seq", args)`
-    let [IrExpr::Arrow(stmts)] = args.as_slice() else {
+    let IrExpr::Arrow(stmts) = &args[0] else {
         return None;
     };
-    let [IrStmt::Expr(IrExpr::Call { func: f2, args: a2 })] = stmts.as_slice() else {
+    if stmts.len() != 1 {
+        return None;
+    }
+    let IrStmt::Expr(e) = &stmts[0] else {
         return None;
     };
-    if f2 != "exec" {
+    let IrExpr::Call { func: f2, args: a2 } = e else {
+        return None;
+    };
+    if f2.as_str() != "exec" {
         return None;
     }
     // bare exec: name + arg array only (env/redirects disqualify)
-    let [IrExpr::Str(name, _), IrExpr::Array(seq_args)] = a2.as_slice() else {
-        return None;
-    };
-    if name != "seq" {
+    if a2.len() != 2 {
         return None;
     }
-    let vals: Vec<i64> = seq_args.iter().map(seq_arg_int).collect::<Option<_>>()?;
-    match vals.as_slice() {
-        // `seq LAST` — GNU seq starts at 1
-        [last] => bounds(1, *last),
-        // `seq FIRST LAST` — default step 1
-        [first, last] => bounds(*first, *last),
-        // 3-arg step forms (`seq A S B`), flags, >3 args: keep the
-        // runtime path (a step would need a stride the Range node lacks)
-        _ => None,
+    let (IrExpr::Str(name, _), IrExpr::Array(seq_args)) = (&a2[0], &a2[1]) else {
+        return None;
+    };
+    if name.as_str() != "seq" {
+        return None;
+    }
+    // `seq LAST` — GNU seq starts at 1; `seq FIRST LAST` — default
+    // step 1. 3-arg step forms (`seq A S B`), flags, >3 args: keep the
+    // runtime path (a step would need a stride the Range node lacks).
+    if seq_args.len() == 1 {
+        match seq_arg_int(&seq_args[0]) {
+            Some(last) => bounds(1, last),
+            None => None,
+        }
+    } else if seq_args.len() == 2 {
+        match (seq_arg_int(&seq_args[0]), seq_arg_int(&seq_args[1])) {
+            (Some(first), Some(last)) => bounds(first, last),
+            _ => None,
+        }
+    } else {
+        None
     }
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some((s, e)) => s == start && e == end
+            && crate::spec_abs_diff(start as int, end as int) <= 1000000,
+        None => crate::spec_abs_diff(start as int, end as int) > 1000000,
+    },
+))]
 fn bounds(start: i64, end: i64) -> Option<(i64, i64)> {
     let span = end.abs_diff(start);
     (span <= MAX_SPAN as u64).then_some((start, end))
+}
+
+/// Double-precision exactness gate: `|v| <= 2^53`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_int_in_range(v as int),
+))]
+fn seq_int_in_range(v: i64) -> bool {
+    v >= -9007199254740992i64 && v <= 9007199254740992i64
+}
+
+/// `s.parse::<i64>().ok()`. Trusted (`external_body`): its contract is
+/// the decimal-integer spec `spec_parse_i64`.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Some <==> crate::spec_parse_i64(s@) is Some,
+        r is Some ==> r->Some_0 as int == crate::spec_parse_i64(s@)->Some_0,
+))]
+fn parse_seq_literal(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok()
 }
 
 /// A seq argument must be a plain integer literal: no floats (locale
 /// formatting), no leading zeros (GNU seq pads `01 02 …`; bash
 /// arithmetic reads `010` as OCTAL 8), no flags, within double-precision
 /// exactness.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_opt_i64(r) == crate::spec_seq_arg_int(*a),
+))]
 fn seq_arg_int(a: &IrExpr) -> Option<i64> {
     let s = match a {
         IrExpr::Str(s, _) => s.as_str(),
         IrExpr::Int(i) => {
-            return (i.unsigned_abs() <= MAX_SAFE_INT as u64).then_some(*i);
+            return if seq_int_in_range(*i) { Some(*i) } else { None };
         }
         _ => return None,
     };
-    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+    let cs: Vec<char> = s.chars().collect();
+    if cs.len() == 0 || (cs.len() > 1 && cs[0] == '0') {
         return None;
     }
-    if s.starts_with('-') && s.len() > 2 && s.starts_with("-0") {
+    if cs.len() > 2 && cs[0] == '-' && cs[1] == '0' {
         return None; // -01: same octal/padding concern
     }
-    let v: i64 = s.parse().ok()?;
-    (v.unsigned_abs() <= MAX_SAFE_INT as u64).then_some(v)
+    let v: i64 = parse_seq_literal(s)?;
+    if seq_int_in_range(v) { Some(v) } else { None }
 }
 
 // ── body-write scan: a counter loop's `i++` re-reads the binding, so a

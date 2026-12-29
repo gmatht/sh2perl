@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: elseif_flatten
-# source sha: else_if_flatten=ab8665a8f522  proof sha: 8ac4f6770ca5
+# source sha: else_if_flatten=ecc337fb229b  proof sha: 8ac4f6770ca5
 
 [pins]
 pin pin_chain_flattens_fully -> test a_bare_nested_if_chain_flattens_fully: MAPPED

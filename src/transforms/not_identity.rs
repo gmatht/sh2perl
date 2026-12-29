@@ -58,17 +58,25 @@
 //! construction, shell-agnostic (any source language feeding the shared
 //! IR).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{BinOpKind, IrExpr, IrStmt};
+#[cfg(not(verus_only))]
 use std::cell::Cell;
 
 /// Which negation rule the traversal applies (module doc: the fold is
 /// renderer-agnostic, the flip is gated to rust).
+#[cfg(not(verus_only))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Fold,
     Flip,
 }
 
+#[cfg(not(verus_only))]
 thread_local! {
     // Thread-local (not a traversal parameter) so the ~60 recursive
     // `rewrite_*` sites stay rule-agnostic; `run`/`fold_not` set it for
@@ -77,9 +85,85 @@ thread_local! {
     static MODE: Cell<Mode> = const { Cell::new(Mode::Fold) };
 }
 
+/// Duplication-consistency of a `Not` node: its two operands are equal.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (*lhs == *rhs),
+))]
+fn same_expr(lhs: &IrExpr, rhs: &IrExpr) -> bool {
+    *lhs == *rhs
+}
+
+/// The comparison-flip table: the exact-complement partner for the six
+/// comparison operators; every other operator refuses.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_flip_op(*op),
+))]
+fn flip_op(op: &BinOpKind) -> Option<BinOpKind> {
+    match op {
+        BinOpKind::Eq => Some(BinOpKind::Ne),
+        BinOpKind::Ne => Some(BinOpKind::Eq),
+        BinOpKind::Lt => Some(BinOpKind::Ge),
+        BinOpKind::Gt => Some(BinOpKind::Le),
+        BinOpKind::Le => Some(BinOpKind::Gt),
+        BinOpKind::Ge => Some(BinOpKind::Lt),
+        _ => None,
+    }
+}
+
+/// True when the matched inner node is a duplicated-consistent `Not`,
+/// i.e. the double-negation rule `!(!x) -> x` applies.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_double_negation(*op, *lhs, *rhs),
+))]
+fn is_double_negation(op: &BinOpKind, lhs: &IrExpr, rhs: &IrExpr) -> bool {
+    *op == BinOpKind::Not && same_expr(lhs, rhs)
+}
+
+/// The single-node negation rewrite: `None` when no rule applies;
+/// otherwise the replacement expression (the caller still recurses on
+/// the replacement to unwind deeper nesting). `flip` selects the
+/// comparison-flip rule; otherwise the double-negation rule applies.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_negation_rewrite(*e, flip),
+))]
+fn negation_rewrite(e: &IrExpr, flip: bool) -> Option<IrExpr> {
+    let IrExpr::BinOp {
+        op: BinOpKind::Not,
+        lhs: ol,
+        rhs: or,
+    } = e
+    else {
+        return None;
+    };
+    if !same_expr(&**ol, &**or) {
+        // single-sided Not — construction bug, not ours to repair
+        return None;
+    }
+    let IrExpr::BinOp { op, lhs, rhs } = &**or else {
+        return None;
+    };
+    if flip {
+        // ¬(a OP b) → a (flip OP) b
+        let Some(new_op) = flip_op(op) else {
+            return None;
+        };
+        return Some(IrExpr::BinOp {
+            lhs: lhs.clone(),
+            op: new_op,
+            rhs: rhs.clone(),
+        });
+    }
+    // ¬(¬x) → x (only for a duplicated-consistent inner Not)
+    if !is_double_negation(op, &**lhs, &**rhs) {
+        return None;
+    }
+    Some((**rhs).clone())
+}
+
 /// Double-negation fold `!(!x)` → `x`. Every target (renderer-
 /// agnostic: `¬¬t(v) = t(v)` for any backend's truthiness). Returns
 /// whether anything changed.
+#[cfg(not(verus_only))]
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     run(stmts, Mode::Fold)
 }
@@ -88,10 +172,12 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
 /// separate name `not-identity-flip` so `transform_applies` can gate it
 /// to rust — Perl renders `Eq` as numeric `==` but `Ne` as string
 /// `ne`, so flipping there inverts the operand semantics (module doc).
+#[cfg(not(verus_only))]
 pub fn transform_flip(stmts: &mut Vec<IrStmt>) -> bool {
     run(stmts, Mode::Flip)
 }
 
+#[cfg(not(verus_only))]
 fn run(stmts: &mut Vec<IrStmt>, mode: Mode) -> bool {
     let prev = MODE.with(|m| m.replace(mode));
     let mut changed = false;
@@ -104,6 +190,7 @@ fn run(stmts: &mut Vec<IrStmt>, mode: Mode) -> bool {
 
 /// Both rules in sequence — the TEST helper (production runs one rule
 /// per registration via `run`, which sets `MODE`).
+#[cfg(not(verus_only))]
 fn fold_not(e: &mut IrExpr) -> bool {
     let prev = MODE.with(|m| m.replace(Mode::Fold));
     let a = fold_not_in(e);
@@ -118,57 +205,19 @@ fn fold_not(e: &mut IrExpr) -> bool {
 /// duplicated-consistent; for the double-negation rule the inner `Not`
 /// must be as well. Replaces the whole expression and recurses, so
 /// `!(!(!(!x)))` unwinds completely in one pass.
+#[cfg(not(verus_only))]
 fn fold_not_in(e: &mut IrExpr) -> bool {
     let mode = MODE.with(|m| m.get());
-    let IrExpr::BinOp {
-        op: BinOpKind::Not,
-        lhs: ol,
-        rhs: or,
-    } = e
-    else {
+    let Some(base) = negation_rewrite(e, mode == Mode::Flip) else {
         return false;
     };
-    if ol.as_ref() != or.as_ref() {
-        // single-sided Not — construction bug, not ours to repair
-        return false;
-    }
-    let IrExpr::BinOp { op, lhs, rhs } = or.as_ref() else {
-        return false;
-    };
-    if mode == Mode::Flip {
-        // ¬(a OP b) → a (flip OP) b
-        let flipped = match op {
-            BinOpKind::Eq => Some(BinOpKind::Ne),
-            BinOpKind::Ne => Some(BinOpKind::Eq),
-            BinOpKind::Lt => Some(BinOpKind::Ge),
-            BinOpKind::Gt => Some(BinOpKind::Le),
-            BinOpKind::Le => Some(BinOpKind::Gt),
-            BinOpKind::Ge => Some(BinOpKind::Lt),
-            _ => None,
-        };
-        let Some(new_op) = flipped else {
-            return false;
-        };
-        let base = IrExpr::BinOp {
-            lhs: lhs.clone(),
-            op: new_op,
-            rhs: rhs.clone(),
-        };
-        *e = base;
-        rewrite_expr(e);
-        return true;
-    }
-    // ¬(¬x) → x (only for a duplicated-consistent inner Not)
-    if *op != BinOpKind::Not || lhs.as_ref() != rhs.as_ref() {
-        return false;
-    }
-    let base = rhs.as_ref().clone();
     *e = base;
     // catch deeper nesting (`!(!(!x))` → `!x` needs one more turn)
     rewrite_expr(e);
     true
 }
 
+#[cfg(not(verus_only))]
 fn rewrite_stmt(st: &mut IrStmt) -> bool {
     match st {
         IrStmt::Ext(e) => {
@@ -394,6 +443,7 @@ fn rewrite_stmt(st: &mut IrStmt) -> bool {
     }
 }
 
+#[cfg(not(verus_only))]
 fn rewrite_expr(e: &mut IrExpr) -> bool {
     let mut changed = fold_not_in(e);
     match e {

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: seq_range
-# source sha: seq_range_for=4b6ac06e4d83  proof sha: ea1eccc79ec0
+# source sha: seq_range_for=9519cae8e5a3  proof sha: ea1eccc79ec0
 
 [pins]
 pin pin_body_write_disqualifies -> test body_write_disqualifies: MAPPED

@@ -50,9 +50,15 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{ArithAst, IrExpr, IrStmt};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_only), derive(Debug, Clone, Copy, PartialEq, Eq))]
+#[cfg_attr(verus_only, derive(Clone, Copy))]
 pub enum EscapeClass {
     Local,
     Store,
@@ -95,21 +101,14 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     // ── pass 2: classify ──────────────────────────────────────────
     let mut out = HashMap::new();
     for (name, scope_set) in scopes.iter() {
-        let multi_scope = scope_set.len() > 1 || (scope_set.len() == 1 && scope_set.contains(&None) && scope_set.iter().any(|s| s.is_some()));
+        let multi_scope = scope_set.len() > 1 || multi_scope_of(
+            scope_set.len(),
+            scope_set.contains(&None),
+            scope_set.iter().any(|s| s.is_some()),
+        );
         let is_array = arrays.contains(name);
-        let cls = if multi_scope {
-            EscapeClass::Store
-        } else if is_array {
-            if dynamic_key.contains(name) || whole_array.contains(name) {
-                EscapeClass::StoreArray
-            } else {
-                EscapeClass::NativeArray
-            }
-        } else if dynamic_key.contains(name) || whole_array.contains(name) {
-            EscapeClass::Store
-        } else {
-            EscapeClass::Local
-        };
+        let marked = dynamic_key.contains(name) || whole_array.contains(name);
+        let cls = class_of(multi_scope, is_array, marked);
         out.insert(name.clone(), cls);
     }
     VERDICTS.with(|c| *c.borrow_mut() = Some(out));
@@ -153,10 +152,8 @@ fn census_stmt(
                     touch(&t.var, &scope, scopes);
                 } else {
                     arrays.insert(t.var.clone());
-                    for k in &t.indices {
-                        if !literal_key(k) {
-                            dynamic_key.insert(t.var.clone());
-                        }
+                    if target_has_dynamic_key(&t.indices) {
+                        dynamic_key.insert(t.var.clone());
                     }
                 }
             }
@@ -311,10 +308,83 @@ fn touch(
     scopes.entry(name.to_string()).or_default().insert(scope.clone());
 }
 
+/// Is any index expression in the target list a non-literal key?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_indices_dynamic(indices@),
+))]
+fn target_has_dynamic_key(indices: &[IrExpr]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= indices@.len(),
+        forall|j: int| 0 <= j < i ==> crate::spec_literal_key(indices@[j]),
+        decreases indices@.len() - i,
+    ))]
+    while i < indices.len() {
+        let k = &indices[i];
+        if !literal_key(k) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_indices_dynamic(indices@));
+            }
+            return true;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_literal_key(indices@[i as int]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(!crate::spec_indices_dynamic(indices@)) by {
+            assert forall|j: int| 0 <= j < indices@.len()
+                implies crate::spec_literal_key(indices@[j]) by {
+            };
+        };
+    }
+    false
+}
+
+/// The `None`-plus-some-scope disjunct of the multi-scope criterion.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_multi_scope_extra(size as int, has_none, has_some),
+))]
+fn multi_scope_of(size: usize, has_none: bool, has_some: bool) -> bool {
+    size == 1 && has_none && has_some
+}
+
+/// The per-variable verdict from the census marks.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_class(r) == crate::spec_class_of(multi_scope, is_array, marked),
+))]
+fn class_of(multi_scope: bool, is_array: bool, marked: bool) -> EscapeClass {
+    if multi_scope {
+        EscapeClass::Store
+    } else if is_array {
+        if marked {
+            EscapeClass::StoreArray
+        } else {
+            EscapeClass::NativeArray
+        }
+    } else if marked {
+        EscapeClass::Store
+    } else {
+        EscapeClass::Local
+    }
+}
+
+/// A literal key is an integer literal expression.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_literal_key(*k),
+))]
 fn literal_key(k: &IrExpr) -> bool {
     matches!(k, IrExpr::Int(_))
 }
 
+/// A literal arithmetic key is a numeric literal node.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_literal_key_arith(*k),
+))]
 fn literal_key_arith(k: &ArithAst) -> bool {
     matches!(k, ArithAst::Num(_))
 }

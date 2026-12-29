@@ -2,7 +2,7 @@
 # RE-PINNED 2026-11-30: source re-baselined to live src/transforms/arith_identity.rs
 # (clean worktree == committed HEAD blob today); sibling proof
 # proofs/verus/arith_identity.rs still Verus 0.2026.10.18.7d82994 19 verified, 0 errors.
-# source sha: arith_identity=4a2c6d9e7de9a5e990148fb5cd6b5868f4d0970dfffe11220ab3e772c869b06c  proof sha: 218c628d5e56
+# source sha: arith_identity=808d36da46868d9610e7093f5eb9da94ff7c65b974524f66d3834ddf23537506  proof sha: 218c628d5e56
 
 [pins]
 pin simplify_sound -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)

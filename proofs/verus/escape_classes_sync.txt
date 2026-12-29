@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: escape_classes
-# source sha: escape_classes=541e3efde320  proof sha: 1b0b31d6d5d2
+# source sha: escape_classes=ee96bc04d8b2  proof sha: 1b0b31d6d5d2
 
 [pins]
 pin pin_acc_ok_matches_consumer -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)

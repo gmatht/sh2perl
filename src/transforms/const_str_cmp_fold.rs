@@ -17,7 +17,7 @@
 //!   the IR, so refusal is the only sound choice). `Eq(Int, Int)` /
 //!   `Ne(Int, Int)` fold unconditionally (exact integer equality is
 //!   also string equality on canonical int renderings). Mixed
-//!   Int/Str and every non-literal operand refuse: the renderer picks
+//!   mixed Int/Str and every non-literal operand refuse: the renderer picks
 //!   numeric vs string coercion per backend and the IR does not carry
 //!   that choice.
 //! scope: offered to all backends. Every renderer then sees a Bool:
@@ -56,9 +56,15 @@
 //! statics, idempotent, shell-agnostic (any source language feeding
 //! the shared IR compares frozen literals the same way).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{BinOpKind, IrExpr, IrStmt, StrStyle};
 
 /// Apply the transform. Returns whether anything changed.
+#[cfg(not(verus_only))]
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let mut c = false;
     for st in stmts.iter_mut() {
@@ -67,8 +73,10 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     c
 }
 
+#[cfg(not(verus_only))]
 fn stmt(st: &mut IrStmt) -> bool {
     match st {
+        #[cfg(not(verus_only))]
         IrStmt::Ext(e) => {
             let mut c = false;
             for s in e.children_mut() {
@@ -76,7 +84,10 @@ fn stmt(st: &mut IrStmt) -> bool {
             }
             c
         }
-        IrStmt::Output { value, .. } | IrStmt::WriteFile { content: value, .. } => expr(value),
+        #[cfg(verus_only)]
+        IrStmt::Ext(_) => false,
+        IrStmt::Output { value, .. } => expr(value),
+        IrStmt::WriteFile { content: value, .. } => expr(value),
         IrStmt::WriteFile { path, .. } => expr(path),
         IrStmt::Assign { targets, expr: e, .. } => {
             let mut c = expr(e);
@@ -154,11 +165,13 @@ fn stmt(st: &mut IrStmt) -> bool {
             }
             c
         }
-        IrStmt::Die { expr: e, .. }
-        | IrStmt::Warn { expr: e, .. }
-        | IrStmt::SetChildError(e) => expr(e),
-        IrStmt::Return(Some(e)) | IrStmt::Exit(Some(e)) => expr(e),
-        IrStmt::Return(None) | IrStmt::Exit(None) => false,
+        IrStmt::Die { expr: e, .. } => expr(e),
+        IrStmt::Warn { expr: e, .. } => expr(e),
+        IrStmt::SetChildError(e) => expr(e),
+        IrStmt::Return(Some(e)) => expr(e),
+        IrStmt::Exit(Some(e)) => expr(e),
+        IrStmt::Return(None) => false,
+        IrStmt::Exit(None) => false,
         IrStmt::Exec { cmd, args, redirects, env, .. } => {
             let mut c = expr(cmd);
             for a in args.iter_mut().chain(redirects.iter_mut()) {
@@ -209,7 +222,21 @@ fn stmt(st: &mut IrStmt) -> bool {
             }
             c
         }
-        IrStmt::Subshell(v) | IrStmt::Background(v) | IrStmt::Block(v) => {
+        IrStmt::Subshell(v) => {
+            let mut c = false;
+            for s in v.iter_mut() {
+                c |= stmt(s);
+            }
+            c
+        }
+        IrStmt::Background(v) => {
+            let mut c = false;
+            for s in v.iter_mut() {
+                c |= stmt(s);
+            }
+            c
+        }
+        IrStmt::Block(v) => {
             let mut c = false;
             for s in v.iter_mut() {
                 c |= stmt(s);
@@ -244,21 +271,27 @@ fn stmt(st: &mut IrStmt) -> bool {
             c
         }
         // no expression children
-        IrStmt::Continue
-        | IrStmt::Break
-        | IrStmt::Label(_)
-        | IrStmt::Goto(_)
-        | IrStmt::Require(_)
-        | IrStmt::RawText(_) => false,
+        IrStmt::Continue => false,
+        IrStmt::Break => false,
+        IrStmt::Label(_) => false,
+        IrStmt::Goto(_) => false,
+        IrStmt::Require(_) => false,
+        IrStmt::RawText(_) => false,
     }
 }
 
+#[cfg(not(verus_only))]
 fn expr(e: &mut IrExpr) -> bool {
     let mut c = fold(e);
     match e {
         IrExpr::Index { key, .. } => c |= expr(key),
         IrExpr::BinOp { lhs, rhs, .. } => c |= expr(lhs) | expr(rhs),
-        IrExpr::Call { args, .. } | IrExpr::Array(args) => {
+        IrExpr::Call { args, .. } => {
+            for a in args.iter_mut() {
+                c |= expr(a);
+            }
+        }
+        IrExpr::Array(args) => {
             for a in args.iter_mut() {
                 c |= expr(a);
             }
@@ -279,7 +312,12 @@ fn expr(e: &mut IrExpr) -> bool {
             }
         }
         IrExpr::Capture { expr: x, .. } => c |= expr(x),
-        IrExpr::Arrow(v) | IrExpr::Lambda { body: v, .. } => {
+        IrExpr::Arrow(v) => {
+            for s in v.iter_mut() {
+                c |= stmt(s);
+            }
+        }
+        IrExpr::Lambda { body: v, .. } => {
             for s in v.iter_mut() {
                 c |= stmt(s);
             }
@@ -296,6 +334,7 @@ fn expr(e: &mut IrExpr) -> bool {
                 c |= expr(x);
             }
         }
+        #[cfg(not(verus_only))]
         IrExpr::Ext(x) => {
             for x in x.children_mut() {
                 c |= expr(x);
@@ -310,89 +349,156 @@ fn expr(e: &mut IrExpr) -> bool {
 /// A plain quoting style: the frozen literal's bytes are its value
 /// (command/heredoc styles can carry re-evaluation semantics in some
 /// renderer — refuse those, module doc).
-fn plain_style(s: &StrStyle) -> bool {
-    matches!(s, StrStyle::SingleQuoted | StrStyle::DoubleQuoted)
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_plain_style(*s),
+))]
+fn plain_style<'a>(s: &'a StrStyle) -> bool {
+    match s {
+        StrStyle::SingleQuoted => true,
+        StrStyle::DoubleQuoted => true,
+        _ => false,
+    }
+}
+
+/// Is `ch` one of the pattern-position glob metacharacters?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_glob_meta(ch),
+))]
+fn is_glob_meta_char(ch: char) -> bool {
+    ch == '*' || ch == '?' || ch == '[' || ch == '\\'
 }
 
 /// The affix-strip-fold refusal set for the PATTERN (RHS) position:
 /// any glob metacharacter or escape — refusal > guess.
-fn has_glob_metachar(s: &str) -> bool {
-    s.contains(['*', '?', '[', '\\'])
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_has_glob_metachar(s@),
+))]
+fn has_glob_metachar<'a>(s: &'a str) -> bool {
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        forall|j: int| 0 <= j < i ==> !crate::spec_is_glob_meta(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        if is_glob_meta_char(cs[i]) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_is_glob_meta(cs@[i as int]));
+                assert(crate::spec_has_glob_metachar(s@));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 0 <= j < s@.len()
+            implies !crate::spec_is_glob_meta(s@[j]) by {
+            assert(0 <= j < cs@.len());
+        };
+        assert(!crate::spec_has_glob_metachar(s@));
+    }
+    false
+}
+
+/// Structural equality of two IR expressions (the single-sided Not guard).
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_same_expr(**a, **b),
+))]
+fn same_expr<'a, 'b>(a: &'a Box<IrExpr>, b: &'b Box<IrExpr>) -> bool {
+    #[cfg(not(verus_only))]
+    {
+        return a == b;
+    }
+    #[cfg(verus_only)]
+    {
+        let _ = (a, b);
+        unimplemented!()
+    }
 }
 
 /// Fold one node (bottom-up callers recurse after the fold).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        *final(e) == crate::spec_fold_out(*old(e)),
+        r == crate::spec_fold_changed(*old(e)),
+))]
 fn fold(e: &mut IrExpr) -> bool {
-    // `globMatch(value, pattern)` (case-lowering's engine-glob
-    // dispatch) with two frozen operands and a metacharacter-free
-    // pattern: the pattern matches exactly one string — itself — so
-    // the glob IS string equality. A metacharacter pattern refuses
-    // (runtime glob stays). Args order per case_lowering::glob_cond:
-    // [value, pattern].
-    //
-    // NOT folded here: `strHasPrefix`/`strHasSuffix`/`contains` —
-    // their literal-operand forms are decidable in principle, but the
-    // committed `grep_*_lifts_to_contains` tests pin those nodes as
-    // the test-lifting FEATURE's structure (refuse what other lanes
-    // have claimed; measured corpus gain was 0 sites anyway).
-    if let IrExpr::Call { func, args } = e {
-        if func == "globMatch" && args.len() == 2 {
-            let folded = match (&args[0], &args[1]) {
-                (IrExpr::Str(v, vs), IrExpr::Str(pat, ps))
-                    if plain_style(vs) && plain_style(ps) && !has_glob_metachar(pat) =>
-                {
-                    Some(v == pat)
+    let truth: Option<bool> = match &*e {
+        IrExpr::Call { func, args } => {
+            if func.as_str() == "globMatch" && args.len() == 2 {
+                match (&args[0], &args[1]) {
+                    (IrExpr::Str(v, vs), IrExpr::Str(pat, ps)) => {
+                        if plain_style(vs) && plain_style(ps) && !has_glob_metachar(pat) {
+                            Some(v.as_str() == pat.as_str())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
                 }
-                _ => None,
-            };
-            if let Some(truth) = folded {
-                *e = IrExpr::Bool(truth);
-                return true;
+            } else {
+                None
             }
         }
-        return false;
-    }
-    // The wrapped shape case-lowering's exact_cond builds directly
-    // (`Not(disc ne lit)`): flip+fold would need the rust-gated flip,
-    // but Bool never renders an operator — fold it for EVERY target.
-    if let IrExpr::BinOp { op: BinOpKind::Not, lhs, rhs } = e {
-        if lhs.as_ref() != rhs.as_ref() {
-            return false; // single-sided Not — construction bug
+        IrExpr::BinOp { op: BinOpKind::Not, lhs, rhs } => {
+            if !same_expr(lhs, rhs) {
+                None
+            } else if let IrExpr::BinOp { op: BinOpKind::Ne, lhs: i, rhs: r } = &**rhs {
+                match (&**i, &**r) {
+                    (IrExpr::Str(a, sa), IrExpr::Str(b, sb)) => {
+                        if plain_style(sa) && plain_style(sb) && !has_glob_metachar(b) {
+                            Some(a.as_str() == b.as_str())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
         }
-        if let IrExpr::BinOp { op: BinOpKind::Ne, lhs: i, rhs: r } = rhs.as_ref() {
-            if let (IrExpr::Str(a, sa), IrExpr::Str(b, sb)) = (i.as_ref(), r.as_ref()) {
-                if plain_style(sa)
-                    && plain_style(sb)
-                    && !has_glob_metachar(b)
-                {
-                    *e = IrExpr::Bool(a == b); // ¬(a ne b) ≡ a == b
-                    return true;
+        IrExpr::BinOp { op: BinOpKind::Eq, lhs, rhs } => match (&**lhs, &**rhs) {
+            (IrExpr::Str(a, sa), IrExpr::Str(b, sb)) => {
+                if plain_style(sa) && plain_style(sb) && !has_glob_metachar(b) {
+                    Some(a.as_str() == b.as_str())
+                } else {
+                    None
                 }
             }
-        }
-        return false;
-    }
-    let (op, l, r) = match e {
-        IrExpr::BinOp { op: op @ (BinOpKind::Eq | BinOpKind::Ne), lhs, rhs } => (op, lhs, rhs),
-        _ => return false,
-    };
-    let truth = match (l.as_ref(), r.as_ref()) {
-        (IrExpr::Str(a, sa), IrExpr::Str(b, sb)) => {
-            if !plain_style(sa) || !plain_style(sb) || has_glob_metachar(b) {
-                return false;
+            (IrExpr::Int(a), IrExpr::Int(b)) => Some(a == b),
+            _ => None,
+        },
+        IrExpr::BinOp { op: BinOpKind::Ne, lhs, rhs } => match (&**lhs, &**rhs) {
+            (IrExpr::Str(a, sa), IrExpr::Str(b, sb)) => {
+                if plain_style(sa) && plain_style(sb) && !has_glob_metachar(b) {
+                    Some(!(a.as_str() == b.as_str()))
+                } else {
+                    None
+                }
             }
-            let eq = a == b;
-            if matches!(op, BinOpKind::Eq) { eq } else { !eq }
-        }
-        (IrExpr::Int(a), IrExpr::Int(b)) => {
-            let eq = a == b;
-            if matches!(op, BinOpKind::Eq) { eq } else { !eq }
-        }
-        // mixed Int/Str and every non-literal operand: the coercion
-        // choice lives in the renderer — refuse (module doc).
-        _ => return false,
+            (IrExpr::Int(a), IrExpr::Int(b)) => Some(!(a == b)),
+            _ => None,
+        },
+        _ => None,
     };
-    *e = IrExpr::Bool(truth);
-    true
+    #[cfg(verus_only)]
+    proof! {
+        assert(truth == crate::spec_fold_result(*old(e)));
+    }
+    match truth {
+        Some(t) => {
+            *e = IrExpr::Bool(t);
+            true
+        }
+        None => false,
+    }
 }
 
 #[cfg(test)]

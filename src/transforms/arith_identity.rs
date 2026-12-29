@@ -76,7 +76,31 @@
 //! it replaces), so operand fate is preserved. Raw text would need
 //! nonempty-value proofs this layer cannot make — refuse > guess.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{ArithAst, InterpPart, IrExpr, IrStmt};
+
+/// Strip OCN whitespace from both ends and a leading `.`.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r@ == crate::spec_normalize_lang(l@),
+))]
+fn normalize_lang(l: &str) -> &str {
+    l.trim().trim_start_matches('.')
+}
+
+/// The shell family whose arithmetic is integer by construction.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_shell_arith_domain(l@),
+))]
+fn shell_arith_domain(l: &str) -> bool {
+    let l = normalize_lang(l);
+    l == "" || l == "sh" || l == "bash" || l == "dash" || l == "posix"
+        || l == "posix-sh" || l == "ksh"
+}
 
 /// Apply the transform. Returns whether anything changed.
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
@@ -100,13 +124,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
 pub fn int_domain() -> bool {
     match crate::shir::source_lang() {
         None => true,
-        Some(l) => {
-            let l = l.trim().trim_start_matches('.');
-            matches!(
-                l,
-                "" | "sh" | "bash" | "dash" | "posix" | "posix-sh" | "ksh"
-            )
-        }
+        Some(l) => shell_arith_domain(&l),
     }
 }
 
@@ -335,9 +353,9 @@ fn rewrite_stmt(st: &mut IrStmt) -> bool {
 fn rewrite_expr(e: &mut IrExpr) -> bool {
     match e {
         IrExpr::Arith(a, _) => {
-            let before = format!("{:?}", a);
+            let before = (**a).clone();
             simplify(a);
-            format!("{:?}", a) != before
+            **a != before
         }
         IrExpr::Index { key, .. } => rewrite_expr(key),
         IrExpr::BinOp { lhs, rhs, .. } => rewrite_expr(lhs) | rewrite_expr(rhs),
@@ -419,83 +437,140 @@ fn simplify(a: &mut ArithAst) {
 }
 
 fn simplify_in(a: &mut ArithAst, full: bool) {
+    let out = simplify_in_pure(a, full);
+    *a = out;
+}
+
+/// Numeric literal value of a tree node, if it is a `Num`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_num(r) == crate::spec_num_value(*a),
+))]
+fn as_num(a: &ArithAst) -> Option<i64> {
+    match a {
+        ArithAst::Num(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// Pure identity simplification of an Arith tree (`simplify_in` writes
+/// the result back into its argument).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_simplify_in(*a, full),
+    decreases *a,
+))]
+fn simplify_in_pure(a: &ArithAst, full: bool) -> ArithAst {
     match a {
         ArithAst::Bin { op, lhs, rhs } => {
-            simplify_in(lhs, full);
-            simplify_in(rhs, full);
-            let num = |x: &ArithAst| match x {
-                ArithAst::Num(n) => Some(*n),
-                _ => None,
+            let lhs2 = simplify_in_pure(lhs, full);
+            let rhs2 = simplify_in_pure(rhs, full);
+            let op_is_plus = op.as_str() == "+";
+            let op_is_minus = op.as_str() == "-";
+            let op_is_mul = op.as_str() == "*";
+            let op_is_div = op.as_str() == "/";
+            let lhs_zero = as_num(&lhs2) == Some(0);
+            let lhs_one = as_num(&lhs2) == Some(1);
+            let rhs_zero = as_num(&rhs2) == Some(0);
+            let rhs_one = as_num(&rhs2) == Some(1);
+            let rhs_pos = match as_num(&rhs2) {
+                Some(n) => n > 0,
+                None => false,
             };
-            match op.as_str() {
-                // `x + 0` / `0 + x`: operand-preserving, but `+0.0`
-                // erases a `-0.0` sign — integer domains only.
-                "+" if full => {
-                    if num(rhs) == Some(0) {
-                        *a = lhs.as_ref().clone();
-                    } else if num(lhs) == Some(0) {
-                        *a = rhs.as_ref().clone();
+            // `x + 0` / `0 + x`: operand-preserving, but `+0.0` erases
+            // a `-0.0` sign — integer domains only.
+            if op_is_plus && full {
+                if rhs_zero {
+                    lhs2
+                } else if lhs_zero {
+                    rhs2
+                } else {
+                    ArithAst::Bin {
+                        op: op.clone(),
+                        lhs: Box::new(lhs2),
+                        rhs: Box::new(rhs2),
                     }
                 }
+            } else if op_is_minus {
                 // `x - 0` → `x`: exact everywhere (IEEE rounds
                 // `x - +0.0` to `x`, -0 included; the operand's parse
                 // fate is unchanged in shell).
-                "-" => {
-                    if num(rhs) == Some(0) {
-                        *a = lhs.as_ref().clone();
+                if rhs_zero {
+                    lhs2
+                } else {
+                    ArithAst::Bin {
+                        op: op.clone(),
+                        lhs: Box::new(lhs2),
+                        rhs: Box::new(rhs2),
                     }
                 }
-                "*" => {
-                    if num(rhs) == Some(1) {
-                        *a = lhs.as_ref().clone();
-                    } else if num(lhs) == Some(1) {
-                        *a = rhs.as_ref().clone();
+            } else if op_is_mul {
+                if rhs_one {
+                    lhs2
+                } else if lhs_one {
+                    rhs2
+                } else {
+                    ArithAst::Bin {
+                        op: op.clone(),
+                        lhs: Box::new(lhs2),
+                        rhs: Box::new(rhs2),
                     }
                 }
-                "/" => {
-                    if num(rhs) == Some(1) {
-                        *a = lhs.as_ref().clone();
-                    } else if num(lhs) == Some(0)
-                        && matches!(num(rhs), Some(n) if n > 0)
-                        && arith_no_err(rhs)
-                    {
-                        // `0 / positive-literal` → `0` (exact in every
-                        // domain: `0 / positive` is `+0` from ints
-                        // through IEEE). A zero divisor (`0 / 0`) is
-                        // divide-by-zero (bash abort / NaN / SIGFPE —
-                        // never foldable), and a negative one flips
-                        // `-0.0` to `+0.0`; non-literals stay
-                        // (unprovable without var types at this layer).
-                        *a = ArithAst::Num(0);
+            } else if op_is_div {
+                if rhs_one {
+                    lhs2
+                } else if lhs_zero && rhs_pos && arith_no_err(&rhs2) {
+                    // `0 / positive-literal` → `0` (exact in every
+                    // domain: `0 / positive` is `+0` from ints
+                    // through IEEE). A zero divisor (`0 / 0`) is
+                    // divide-by-zero (bash abort / NaN / SIGFPE —
+                    // never foldable), and a negative one flips
+                    // `-0.0` to `+0.0`; non-literals stay
+                    // (unprovable without var types at this layer).
+                    ArithAst::Num(0)
+                } else {
+                    ArithAst::Bin {
+                        op: op.clone(),
+                        lhs: Box::new(lhs2),
+                        rhs: Box::new(rhs2),
                     }
                 }
+            } else {
                 // `%`, and the operand-ELIMINATING `*0`/`0*x`/`x-x`
                 // forms: never (see the module doc — replacing the
                 // operand drops its coercion/parse fate).
-                _ => {}
+                ArithAst::Bin {
+                    op: op.clone(),
+                    lhs: Box::new(lhs2),
+                    rhs: Box::new(rhs2),
+                }
             }
         }
-        ArithAst::Un { arg, .. } => simplify_in(arg, full),
+        ArithAst::Un { op, arg } => ArithAst::Un {
+            op: op.clone(),
+            arg: Box::new(simplify_in_pure(arg, full)),
+        },
         ArithAst::Cond {
             test,
             then,
             else_,
-            ..
-        } => {
-            simplify_in(test, full);
-            simplify_in(then, full);
-            simplify_in(else_, full);
-        }
-        _ => {}
+        } => ArithAst::Cond {
+            test: Box::new(simplify_in_pure(test, full)),
+            then: Box::new(simplify_in_pure(then, full)),
+            else_: Box::new(simplify_in_pure(else_, full)),
+        },
+        _ => a.clone(),
     }
 }
 
 /// True when the tree cannot raise a divide-by-zero (no `/`/`%`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arith_no_err(*a),
+    decreases *a,
+))]
 fn arith_no_err(a: &ArithAst) -> bool {
     match a {
         ArithAst::Num(_) | ArithAst::Var(_) => true,
         ArithAst::Bin { op, lhs, rhs } => {
-            !matches!(op.as_str(), "/" | "%") && arith_no_err(lhs) && arith_no_err(rhs)
+            op.as_str() != "/" && op.as_str() != "%" && arith_no_err(lhs) && arith_no_err(rhs)
         }
         ArithAst::Un { arg, .. } => arith_no_err(arg),
         ArithAst::Cond {

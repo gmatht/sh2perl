@@ -32,6 +32,11 @@
 //! Anything else (`else { if …; echo x; }`, a labelled body, a block) keeps
 //! its nesting: the extra statement means the `else` is not a pure chain.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::IrStmt;
 
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
@@ -57,28 +62,92 @@ fn walk(st: &mut IrStmt) -> bool {
     changed
 }
 
-/// Collapse `else { if … }` into the parent's `elsifs`, repeatedly, so a
-/// chain of any depth lands in one vector.
-fn flatten_chain(st: &mut IrStmt) -> bool {
-    let mut changed = false;
+/// True when `else_` is exactly one nested `If` with no `elsifs` of its own.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_flattenable_seq(else_@),
+))]
+fn else_is_flattenable(else_: &[IrStmt]) -> bool {
+    else_.len() == 1 && match &else_[0] {
+        IrStmt::If { elsifs, .. } => elsifs.is_empty(),
+        _ => false,
+    }
+}
+
+/// True when `st` is an `If` whose `else_` is a flattenable lone `If`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_flattenable_stmt(*s),
+))]
+fn stmt_is_flattenable(s: &IrStmt) -> bool {
+    match s {
+        IrStmt::If { else_, .. } => else_is_flattenable(else_),
+        _ => false,
+    }
+}
+
+/// Perform one `else { if … }` -> `elsif` step. Returns whether it fired.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == crate::spec_flattenable_stmt(*old(st)),
+        !r ==> *final(st) == *old(st),
+        r ==> crate::spec_step_stmt(*old(st), *final(st)),
+        r ==> crate::spec_count_v(crate::spec_view_stmt(*final(st)))
+            < crate::spec_count_v(crate::spec_view_stmt(*old(st))),
+        crate::spec_flatten_v(crate::spec_view_stmt(*final(st)))
+            == crate::spec_flatten_v(crate::spec_view_stmt(*old(st))),
+))]
+fn flatten_one(st: &mut IrStmt) -> bool {
     let IrStmt::If { elsifs, else_, .. } = st else {
         return false;
     };
-    loop {
-        let flatten = matches!(
-            else_.as_slice(),
-            [IrStmt::If { elsifs: inner_elsifs, .. }] if inner_elsifs.is_empty()
-        );
-        if !flatten {
-            break;
+    if !else_is_flattenable(else_) {
+        return false;
+    }
+    let nested = else_.remove(0);
+    let IrStmt::If { cond: c2, then: t2, elsifs: _e2, else_: el2 } = nested else {
+        return false;
+    };
+    elsifs.push((c2, t2));
+    *else_ = el2;
+    #[cfg(verus_only)]
+    proof! {
+        assert(crate::spec_step_stmt(*old(st), *st));
+        crate::lemma_step_stmt_ok(*old(st), *st);
+    }
+    true
+}
+
+/// Collapse `else { if … }` into the parent's `elsifs`, repeatedly, so a
+/// chain of any depth lands in one vector.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        crate::spec_view_stmt(*final(st))
+            == crate::spec_flatten_v(crate::spec_view_stmt(*old(st))),
+        r == (*final(st) != *old(st)),
+))]
+fn flatten_chain(st: &mut IrStmt) -> bool {
+    let mut changed = false;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        crate::spec_flatten_v(crate::spec_view_stmt(*st))
+            == crate::spec_flatten_v(crate::spec_view_stmt(*old(st))),
+        crate::spec_count_v(crate::spec_view_stmt(*st))
+            <= crate::spec_count_v(crate::spec_view_stmt(*old(st))),
+        changed == (crate::spec_count_v(crate::spec_view_stmt(*st))
+            < crate::spec_count_v(crate::spec_view_stmt(*old(st)))),
+        !changed ==> *st == *old(st),
+        decreases crate::spec_count_v(crate::spec_view_stmt(*st)),
+    ))]
+    while stmt_is_flattenable(st) {
+        let did = flatten_one(st);
+        #[cfg(verus_only)]
+        proof! {
+            assert(did);
         }
-        let nested = else_.remove(0);
-        let IrStmt::If { cond: c2, then: t2, elsifs: _e2, else_: el2 } = nested else {
-            unreachable!()
-        };
-        elsifs.push((c2, t2));
-        *else_ = el2;
         changed = true;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        crate::lemma_not_flattenable_step(crate::spec_view_stmt(*st));
+        crate::lemma_step_v_fixed(crate::spec_view_stmt(*st));
     }
     changed
 }
