@@ -1216,6 +1216,7 @@ fn command_redirect_with_a_dotted_variable_target_is_native() {
     );
 }
 
+
 /// `cat <<EOF 2>&1 >"$tmpf"`: the fd-2 dup does not change a static `cat`
 /// heredoc's output path — `cat` writes only the body, to fd 1 — so the
 /// statement is one native file write, not `bash -c` with `__HEREDOC__`.
@@ -1295,6 +1296,7 @@ fn a_status_block_binds_the_previous_status_without_a_shell() {
         !py.contains("__sh_bash(") && !py.contains("\"bash\", \"-c\""),
         "no shell re-entry when the branch is skipped:\n{py}"
     );
+}
 
 /// `while echo "checking..."; test -f f; do …` is a `;` list condition. Bash
 /// runs every condition command each iteration and takes the list's status
@@ -1379,6 +1381,8 @@ fn a_process_substitution_chain_is_native_and_follows_bash() {
             && !py.contains("[\"bash\", \"-c\"")
             && !py.contains("__sh_ps_spawn("),
         "no shell re-entry and no FIFO spawn for a finite producer:\n{py}"
+    );
+}
 
 /// M6: `${arr[@]:off:len}` inside a parameter-default word renders through
 /// the native `__sh_aslice` helper instead of replaying the expansion in
@@ -1406,6 +1410,8 @@ fn an_array_slice_parameter_expansion_is_native_and_follows_bash() {
     assert!(
         !py.contains("__sh_expand(") && !py.contains("__sh_bash("),
         "no shell replay for an array slice:\n{py}"
+    );
+}
 
 /// `$N`/`${N}` arithmetic templates (digits, whitespace and operators only)
 /// are evaluated natively: no bash child parses the template text, and the
