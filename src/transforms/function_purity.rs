@@ -145,10 +145,7 @@ fn purity_or_pure(opt: Option<Purity>) -> Purity {
     ensures crate::spec_purity(r) == crate::spec_or_impure(opt),
 ))]
 fn purity_or_impure(opt: Option<Purity>) -> Purity {
-    match opt {
-        Some(p) => p,
-        None => Purity::Impure,
-    }
+    opt.unwrap_or(Purity::Impure)
 }
 
 #[cfg_attr(verus_only, verus_spec(r =>

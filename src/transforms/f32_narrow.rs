@@ -210,10 +210,7 @@ fn fold(op: &str, a: f64, b: f64) -> Option<f64> {
 fn operand_exact(v: &FVal) -> bool {
     match v.dom {
         Dom::Float => v.exact,
-        Dom::Int => match v.cval {
-            Some(x) => f32_exact(x),
-            None => false,
-        },
+        Dom::Int => v.cval.map(f32_exact).unwrap_or(false),
         Dom::Unknown => false,
     }
 }
@@ -260,17 +257,12 @@ fn combine_dom(lhs: &FVal, rhs: &FVal) -> Dom {
     ensures r == crate::spec_form_ok(op@, *lhs, *rhs),
 ))]
 fn form_ok(op: &str, lhs: &FVal, rhs: &FVal) -> bool {
-    if op == "+" {
-        is_zero(lhs) || is_zero(rhs)
-    } else if op == "-" {
-        is_zero(rhs)
-    } else if op == "*" {
-        is_one_or_zero(lhs) || is_one_or_zero(rhs)
-    } else if op == "/" {
-        is_one(rhs)
-    } else {
-        false
-    }
+    let (l, r) = (lhs, rhs);
+    if op == "+" { is_zero(l) || is_zero(r) }
+    else if op == "-" { is_zero(r) }
+    else if op == "*" { is_one_or_zero(l) || is_one_or_zero(r) }
+    else if op == "/" { is_one(r) }
+    else { false }
 }
 
 /// Non-literal binop exactness: both operands exact and the form table accepts.
@@ -278,7 +270,9 @@ fn form_ok(op: &str, lhs: &FVal, rhs: &FVal) -> bool {
     ensures r == crate::spec_combine_nonlit_exact(op@, *lhs, *rhs),
 ))]
 fn combine_nonlit_exact(op: &str, lhs: &FVal, rhs: &FVal) -> bool {
-    operand_exact(lhs) && operand_exact(rhs) && form_ok(op, lhs, rhs)
+    let (l, r) = (lhs, rhs);
+    let exact = operand_exact(l) && operand_exact(r) && form_ok(op, l, r);
+    exact
 }
 
 /// Combine two operand lattices through one binop. Domain first (Float

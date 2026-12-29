@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: f32_narrow
-# source sha: f32_narrow=de8e65259baa  proof sha: c69b83459ca1
+# source sha: f32_narrow=b6bde7dfdb33  proof sha: c69b83459ca1
 
 [pins]
 pin pin_general_mul_not_form -> test dyadic_hazard_refuses: MAPPED

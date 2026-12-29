@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: function_purity
-# source sha: function_purity=0facc535a922  proof sha: 0b29a19253dd
+# source sha: function_purity=c2f579d1b251  proof sha: 0b29a19253dd
 
 [pins]
 pin pin_impure_arg_taints -> test a_capture_argument_taints_a_pure_call: MAPPED
