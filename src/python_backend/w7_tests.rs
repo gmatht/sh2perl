@@ -1069,3 +1069,34 @@ fn output_statement_positional_arithmetic_is_guarded() {
     );
 }
 
+/// A literal EXIT-trap cleanup (`echo "…"; rm -f /tmp/…_*`) is native code at
+/// exit: `print` plus `__sh_rm` over a glob, with no `__sh_bash` replay and no
+/// stray `None` statement. Bash and python3 must print the same output and
+/// leave the glob's files removed, in a temp directory.
+#[test]
+fn exit_trap_cleanup_is_native_and_follows_bash() {
+    let dir = std::env::temp_dir().join(format!("pyb_w7_trap_exit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("tmpdir");
+    let d = dir.display();
+    let src = format!(
+        "trap 'echo \"Cleaning up...\"; rm -f {d}/temp_*' EXIT\n\
+         echo \"Traps set up\"\n\
+         touch {d}/temp_1 {d}/temp_2\n"
+    );
+    let py = render_and_compare("trap_exit_cleanup", &src);
+    assert!(
+        py.contains("atexit.register(lambda: (print(\"Cleaning up...\"), __sh_rm([*__sh_glob("),
+        "the EXIT handler is a native print + rm over a glob:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.lines().any(|l| l.trim() == "None"),
+        "no shell re-entry or stray None for the handler:\n{py}"
+    );
+    assert!(
+        !dir.join("temp_1").exists() && !dir.join("temp_2").exists(),
+        "the glob operand removed the files at exit:\n{py}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
