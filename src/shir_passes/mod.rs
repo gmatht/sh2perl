@@ -102,6 +102,10 @@ pub mod run_spec;
 /// renderer's, because bash's missing-file rules are not `stat`'s.
 pub mod fs_predicate;
 pub mod param_default; // `${VAR:-$(cmd)}`: one literal substitution is a value (M6d)
+/// W7: a literal `trap '…' EXIT` handler (`echo "…"; rm -f /tmp/…_*`) is a
+/// plain Python cleanup, not a `bash -c` replay. The verdict lives here; the
+/// renderer spells the `atexit.register(lambda: …)` line.
+pub mod trap_exit;
 /// W7: may an ARGV child inherit the renderer's own environment, i.e. is
 /// `__sh_env()` (and the `__sh_names` map it consults) worth emitting at all?
 /// A program that marks no names for its children (`export`), reads no name

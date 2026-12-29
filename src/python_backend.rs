@@ -4878,6 +4878,51 @@ impl Render {
                                 .collect();
                             if words.len() >= 2 && words[1..].iter().any(|w| w == "EXIT") {
                                 if let Some(body) = words.first() {
+                                    // A literal cleanup handler (echo + rm -f) is
+                                    // native code at exit; anything else keeps
+                                    // the shell replay below.
+                                    if let Some(steps) = crate::shir_passes::trap_exit::parse_exit_handler(body) {
+                                        let mut exprs: Vec<String> = Vec::new();
+                                        for step in steps {
+                                            match step {
+                                                crate::shir_passes::trap_exit::TrapStep::Echo(text) => {
+                                                    exprs.push(format!("print({})", Self::py_str(&text)));
+                                                }
+                                                crate::shir_passes::trap_exit::TrapStep::Rm {
+                                                    recursive,
+                                                    force,
+                                                    paths,
+                                                } => {
+                                                    let mut ps: Vec<String> = Vec::new();
+                                                    for p in paths {
+                                                        if p.glob {
+                                                            self.need_glob = true;
+                                                            ps.push(format!(
+                                                                "*__sh_glob({})",
+                                                                Self::py_str(&p.text)
+                                                            ));
+                                                        } else {
+                                                            ps.push(Self::py_str(&p.text));
+                                                        }
+                                                    }
+                                                    exprs.push(format!(
+                                                        "__sh_rm([{}], {}, {})",
+                                                        ps.join(", "),
+                                                        if recursive { "True" } else { "False" },
+                                                        if force { "True" } else { "False" }
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        let call = if exprs.len() == 1 {
+                                            exprs.remove(0)
+                                        } else {
+                                            format!("({})", exprs.join(", "))
+                                        };
+                                        self.emit_import("import atexit");
+                                        self.emit(&format!("atexit.register(lambda: {call})"));
+                                        return "None".into();
+                                    }
                                     self.need_subprocess = true;
                                     self.need_sys = true;
                                     self.emit_import("import atexit");
@@ -11557,6 +11602,18 @@ impl Render {
     }
 
     fn stmt_inner(&mut self, s: &IrStmt) {
+        // `trap` emits its own registration (EXIT) or nothing (other signals)
+        // from `call`, which returns "None"; emit no bare `None` statement.
+        if let IrStmt::Expr(e @ IrExpr::Call { func, args }) = s {
+            if matches!(func.as_str(), "exec" | "builtin") {
+                if let Some(IrExpr::Str(cmd, _)) = args.first() {
+                    if cmd == "trap" {
+                        let _ = self.expr(e);
+                        return;
+                    }
+                }
+            }
+        }
         // A redirect-wrapped command in the Call dialect (`cmd 2>/dev/null`,
         // `cat <<EOF`, `n=$((…)) 2>/dev/null && …`) must become the real
         // Redirect STATEMENT, whose heredoc/stdin/file arms can render it.
