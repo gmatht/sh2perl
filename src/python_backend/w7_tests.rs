@@ -1069,3 +1069,28 @@ fn output_statement_positional_arithmetic_is_guarded() {
     );
 }
 
+
+/// `diff <(p) <(q) 2>/dev/null || echo …`: the process-substitution compound
+/// runs as native statements (the producer writes its temp file
+/// synchronously, the consumer is a plain `__sh_exec`), and the `||` arm runs
+/// under the consumer's status. No `__sh_bash`, no `bash -c`, no FIFO spawn
+/// helper for a finite producer.
+#[test]
+fn a_process_substitution_chain_is_native_and_follows_bash() {
+    let py = render_and_compare(
+        "procsub_chain",
+        "diff <(echo -e \"a\\nc\\nb\" | sort) <(echo -e \"a\\nb\\nd\" | sort) || echo \"Files differ\"\n\
+         diff <(echo one) <(echo one) && echo same\n\
+         diff <(echo a) <(echo b) 2>/dev/null || true\n",
+    );
+    assert!(
+        py.contains("__sh_exec([\"diff\"") && py.contains("if __sh_rc == 0:"),
+        "the consumer diff is a native run under the chain status:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(")
+            && !py.contains("[\"bash\", \"-c\"")
+            && !py.contains("__sh_ps_spawn("),
+        "no shell re-entry and no FIFO spawn for a finite producer:\n{py}"
+    );
+}
