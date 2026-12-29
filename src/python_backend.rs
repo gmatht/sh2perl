@@ -217,6 +217,11 @@ pub struct Render {
     /// emits `__sh_arith_dollar` (bash's TEXTUAL `$1` substitution inside
     /// an arithmetic expression, where an unset positional leaves `+ 0`)
     need_arith_dollar: bool,
+    /// emits the NATIVE `__sh_arith_dollar` body: textual positional
+    /// substitution and arithmetic evaluation in python, no `bash -c`.
+    /// Only for templates made of positionals, integers and operators;
+    /// any other text keeps the bash replay.
+    need_arith_dollar_native: bool,
     /// function definitions seen so far, for `typeset -f NAME`
     func_bodies: std::collections::HashMap<String, Vec<IrStmt>>,
     /// attributes a name was declared with (`typeset -ir x` → "ir"), for
@@ -1044,7 +1049,10 @@ impl Render {
         // substitution both wrap `__sh_bash`, so the group is emitted only
         // when one of them is referenced.
         ("__sh_ps_run", &["__sh_bash"]),
-        ("__sh_arith_dollar", &["__sh_bash"]),
+        // the native body has no deps; a fallback body needs `__sh_bash`,
+        // which the preamble adds explicitly when `need_arith_dollar_native`
+        // is false.
+        ("__sh_arith_dollar", &[]),
         ("__sh_cap", &[]),
         // `echo … > file` as a program run: the child env is the shell's.
         ("__sh_redirect_run", &["__sh_env"]),
@@ -2291,11 +2299,24 @@ impl Render {
             if func != "exec" && func != "builtin" {
                 return None;
             }
-            // a builtin is not a program (`echo -e` interprets escapes)
+            // a builtin is not a program (`echo -e` interprets escapes);
+            // `true`/`false` with no arguments are the one exception: the
+            // external commands of the same name have the same status and
+            // no output, so such a pipeline runs natively and can record
+            // PIPESTATUS.
             if matches!(args.first(), Some(IrExpr::Str(c, _))
                 if crate::transforms::type_query::is_bash_builtin(c))
             {
-                return None;
+                let plain_tf = match (args.first(), args.get(1)) {
+                    (Some(IrExpr::Str(c, _)), None) => c == "true" || c == "false",
+                    (Some(IrExpr::Str(c, _)), Some(IrExpr::Array(a))) => {
+                        (c == "true" || c == "false") && a.is_empty()
+                    }
+                    _ => false,
+                };
+                if !plain_tf {
+                    return None;
+                }
             }
             let argv = self.build_argv(args);
             if argv.is_empty() {
@@ -3437,6 +3458,44 @@ impl Render {
     /// True when an arithmetic source text reads a POSITIONAL parameter
     /// (`$1`, `${12}`) and nothing else that needs the python side
     /// (`$( … )` captures keep the native path — they are already lowered).
+    /// True when the arithmetic template can be evaluated natively by the
+    /// emitted `__sh_arith_dollar`: only positionals (`$N`, `${N}`),
+    /// integer digits, whitespace and arithmetic operators/parentheses.
+    /// Any identifier, capture, quote or other shell text keeps the bash
+    /// replay (refuse > guess).
+    fn arith_dollar_native_ok(text: &str) -> bool {
+        let b: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_digit() || c.is_whitespace() || "+-*/%()<>=!&|^~".contains(c) {
+                i += 1;
+                continue;
+            }
+            if c == '$' && i + 1 < b.len() && b[i + 1] == '{' {
+                let mut j = i + 2;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 2 && j < b.len() && b[j] == '}' {
+                    i = j + 1;
+                    continue;
+                }
+                return false;
+            }
+            if c == '$' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
     fn arith_mentions_positional(text: &str) -> bool {
         let b: Vec<char> = text.chars().collect();
         let mut i = 0;
@@ -6025,6 +6084,26 @@ impl Render {
                     // has no textual-substitution syntax edge and lowers
                     // natively (zsh-mathfunc factor shape `(int(sqrt($1))+1)`).
                     if args.len() == 1 && Self::arith_mentions_positional(raw) {
+                        if Self::arith_dollar_native_ok(raw) {
+                            // positionals + integers + operators only: the
+                            // native helper does the textual substitution and
+                            // arithmetic in python, so no bash child is
+                            // spawned (and the program keeps no `__sh_bash`
+                            // preamble for this alone).
+                            self.need_arith_dollar = true;
+                            self.need_arith_dollar_native = true;
+                            self.need_strict = true;
+                            let argv = if self.in_function > 0 {
+                                "list(_sh_args)"
+                            } else {
+                                "list(sys.argv[1:])"
+                            };
+                            self.need_sys = true;
+                            return format!(
+                                "__sh_arith_dollar({}, {argv})",
+                                Self::py_str(raw)
+                            );
+                        }
                         if let Some(py) = self.mathfunc_arith(raw) {
                             // A mathfunc expression that contains a positional
                             // must still reach bash for the empty-positional
@@ -14566,6 +14645,11 @@ impl Render {
         let subs_src = subs_out.join("\n");
         let mut used = Render::used_helpers(&body_src);
         used.extend(Render::used_helpers(&subs_src));
+        // the fallback `__sh_arith_dollar` body still shells out; the native
+        // body does not.
+        if self.need_arith_dollar && !self.need_arith_dollar_native {
+            used.insert("__sh_bash");
+        }
         // RUNTIME bodies may call subprocess helpers too (__sh_env in
         // arrow/block/redirect/pipeline/capture) — scan them as well or
         // the emitted def is missing when only a stub-triggered call uses it.
@@ -15375,8 +15459,20 @@ impl Render {
             self.emit("        __prev.close()");
             self.emit("    if __feeder is not None:");
             self.emit("        __feeder.join()");
-            self.emit("    for __q in __procs:");
-            self.emit("        __rc = __q.wait()");
+            if self.need_pipestatus {
+                // every stage's status, in order (bash's PIPESTATUS): the
+                // program reads it, so a natively-run pipeline has to fill
+                // it the way a `bash -c` pipeline did.
+                self.emit("    __sts = []");
+                self.emit("    for __q in __procs:");
+                self.emit("        __sts.append(__q.wait())");
+                self.emit("    if __sts:");
+                self.emit("        __rc = __sts[-1]");
+                self.emit("    globals()[\"PIPESTATUS\"] = __sts");
+            } else {
+                self.emit("    for __q in __procs:");
+                self.emit("        __rc = __q.wait()");
+            }
             if pipe_err || pipe_in {
                 self.emit("    for __f in __files:");
                 self.emit("        __f.close()");
@@ -15619,20 +15715,48 @@ impl Render {
             if self.need_arith_dollar {
                 // bash substitutes a positional into an arithmetic
                 // expression TEXTUALLY, so an unset `$1` disappears and
-                // leaves `+ 0` (0) or `* 100 +` (syntax error). The parsed
-                // tree cannot show that difference, so let bash evaluate
-                // the original text; a failed expansion yields "" like the
-                // failed `$( … )` it stands in for.
+                // leaves `+ 0` (0) or `* 100 +` (syntax error). A failed
+                // expansion raises __ShExpandError, like the strict path.
                 self.emit("def __sh_arith_dollar(text, argv=()):");
-                self.emit("    try:");
-                self.emit("        _r = __sh_bash('printf %s ' + chr(34) + '$(( ' + text + ' ))' + chr(34) + ' 2>/dev/null', tuple(argv))");
-                self.emit("    except OSError:");
-                self.emit("        return \"\"");
-                self.emit("    if _r.returncode != 0:");
-                // a failed `$(( ))` aborts the whole command, exactly like
-                // the strict-operand path (bash prints nothing, rc 1)
-                self.emit("        raise __ShExpandError()");
-                self.emit("    return _r.stdout.decode()");
+                if self.need_arith_dollar_native {
+                    // Native evaluation: substitute `$N`/`${N}` textually
+                    // with argv, then evaluate the arithmetic text with
+                    // python's eval under a namespace that resolves names
+                    // as bash shell variables (globals/environment, value
+                    // evaluated as arithmetic). `&&`/`||`/`!` are rewritten
+                    // to their python spellings; a syntax or evaluation
+                    // error is bash's failed expansion.
+                    self.emit("    import os, re");
+                    self.emit("    def __ev(t, depth=0):");
+                    self.emit("        if depth > 20:");
+                    self.emit("            raise __ShExpandError()");
+                    self.emit("        def __sub(m):");
+                    self.emit("            n = int(m.group(1) or m.group(2))");
+                    self.emit("            return str(argv[n - 1]) if len(argv) >= n else \"\"");
+                    self.emit("        t = re.sub(r\"\\$\\{(\\d+)\\}|\\$(\\d)\", __sub, t)");
+                    self.emit("        t = t.replace(\"&&\", \" and \").replace(\"||\", \" or \")");
+                    self.emit("        t = re.sub(r\"!(?!=)\", \" not \", t)");
+                    self.emit("        if not t.strip():");
+                    self.emit("            return 0");
+                    self.emit("        class __ns(dict):");
+                    self.emit("            def __missing__(self, k):");
+                    self.emit("                v = globals().get(k, os.environ.get(k, \"\"))");
+                    self.emit("                return __ev(str(v), depth + 1) if str(v).strip() else 0");
+                    self.emit("        try:");
+                    self.emit("            r = eval(t, __ns(__builtins__={}))");
+                    self.emit("        except Exception:");
+                    self.emit("            raise __ShExpandError()");
+                    self.emit("        return int(r) if isinstance(r, (bool, float)) else r");
+                    self.emit("    return str(__ev(text))");
+                } else {
+                    self.emit("    try:");
+                    self.emit("        _r = __sh_bash('printf %s ' + chr(34) + '$(( ' + text + ' ))' + chr(34) + ' 2>/dev/null', tuple(argv))");
+                    self.emit("    except OSError:");
+                    self.emit("        return \"\"");
+                    self.emit("    if _r.returncode != 0:");
+                    self.emit("        raise __ShExpandError()");
+                    self.emit("    return _r.stdout.decode()");
+                }
             }
             self.emit("def __sh_bash_in(text, pos, env, data):");
             self.emit("    import subprocess, shlex, sys, os");

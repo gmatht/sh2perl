@@ -1406,5 +1406,80 @@ fn an_array_slice_parameter_expansion_is_native_and_follows_bash() {
     assert!(
         !py.contains("__sh_expand(") && !py.contains("__sh_bash("),
         "no shell replay for an array slice:\n{py}"
+
+/// `$N`/`${N}` arithmetic templates (digits, whitespace and operators only)
+/// are evaluated natively: no bash child parses the template text, and the
+/// textual-substitution rules still hold (an unset `$1` disappears, so
+/// `$1 + 0` is `0` while `$1 * 100 +` is a failed expansion).
+#[test]
+fn positional_arithmetic_templates_are_native_and_follow_bash() {
+    let src = "n=$(($1 + 0)) 2>/dev/null && test \"$n\" = \"$1\"\n\
+               printf \"%s=[%s]\\n\" n \"${n:-}\"\n";
+    let py = render_and_compare("arith_pos_dollar", src);
+    assert!(
+        py.contains("__sh_arith_dollar(\"$1 + 0\"")
+            && py.contains("def __ev(t, depth=0):"),
+        "positional arithmetic uses the native dollar helper:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("__sh_bash_in("),
+        "no shell re-entry for a positional arithmetic template:\n{py}"
+    );
+}
+
+/// A positional arithmetic template inside a function (`$1 + $1` over a
+/// call in a loop) also renders natively and takes the call's arguments.
+#[test]
+fn positional_arithmetic_in_a_function_loop_is_native() {
+    let src = "f() { echo $(( $1 + $1 )); }\n\
+               i=0\n\
+               while [ $i -lt 5 ]; do\n\
+                 f $i\n\
+                 i=$(( i + 1 ))\n\
+               done\n";
+    let py = render_and_compare("arith_pos_loop", src);
+    assert!(
+        py.contains("__sh_arith_dollar(\" $1 + $1 \", list(_sh_args))"),
+        "the function template reads the call's positionals:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("__sh_bash_in("),
+        "no shell re-entry for a function positional template:\n{py}"
+    );
+}
+
+/// Two positionals in one template (`$1 * 100 + $2`) are substituted
+/// textually with the script's arguments; an empty expansion fails like
+/// bash's syntax error instead of evaluating garbage.
+#[test]
+fn two_positional_arithmetic_expansion_is_native() {
+    let src = "echo $(($1 * 100 + $2))\n\
+               printf \"%s=[%s]\\n\" n \"${n:-}\"\n";
+    let py = render_and_compare("arith_pos_two", src);
+    assert!(
+        py.contains("__sh_arith_dollar(\"$1 * 100 + $2\", list(sys.argv[1:]))"),
+        "both positionals ride the native helper:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("__sh_bash_in("),
+        "no shell re-entry for a two-positional template:\n{py}"
+    );
+}
+
+/// `false | true` runs through the native pipeline (both stages are plain
+/// `true`/`false`, which have the external commands' status and no output),
+/// so `PIPESTATUS` is filled from the real stage wait statuses.
+#[test]
+fn false_piped_to_true_records_pipestatus_natively() {
+    let src = "false | true\n\
+               echo \"ps=${PIPESTATUS[0]},${PIPESTATUS[1]}\"\n";
+    let py = render_and_compare("arith_pipestatus", src);
+    assert!(
+        py.contains("PIPESTATUS = __sts") && py.contains("__sh_pipe_in("),
+        "the native pipeline records its stage statuses:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("__sh_bash_in("),
+        "no shell re-entry for a plain true/false pipeline:\n{py}"
     );
 }
