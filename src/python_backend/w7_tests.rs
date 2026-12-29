@@ -1335,3 +1335,24 @@ fn a_multi_command_while_condition_is_native_and_follows_bash() {
     let _ = std::fs::remove_file(&present);
     let _ = std::fs::remove_dir_all(&base);
 }
+/// A stderr redirect to /dev/null on a native echo head (`echo … 2>/dev/null |
+/// head -1`) cannot change the head's stdout, so the head stays native and
+/// one plain consumer takes its bytes as stdin — no `__sh_bash(`, no shell
+/// text, and the pipeline status is still the consumer's.
+#[test]
+fn an_echo_head_with_a_stderr_redirect_feeds_one_native_stage() {
+    let src = "echo \"alpha beta\" 2>/dev/null | head -1\necho \"rc=$?\"\n";
+    let py = render_and_compare("echo_pipe1", src);
+    assert!(
+        py.contains("__sh_pipe1([\"head\", \"-1\"], "),
+        "the head feeds head -1 through one native run:\n{py}"
+    );
+    assert!(
+        !py.contains("def __sh_bash(")
+            && !py.contains("__sh_bash(")
+            && !py.contains("__sh_bash_in(")
+            && !py.contains("[\"bash\", \"-c\""),
+        "no shell re-entry for the pipeline:\n{py}"
+    );
+}
+

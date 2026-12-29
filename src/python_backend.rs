@@ -162,6 +162,8 @@ pub struct Render {
     need_cap_file: bool,
     /// a static pipeline's stages chained as real pipes (`__sh_pipe_in`).
     need_pipe_in: bool,
+    /// a native head feeding ONE plain stage (`__sh_pipe1`).
+    need_pipe1: bool,
     /// a `__sh_pipe_in` stage redirects fd 2 (`grep x 2>/dev/null | wc -l`).
     need_pipe_err: bool,
     /// a `__sh_pipe_in` pipeline's LAST stage writes a file (`… > out`).
@@ -2175,6 +2177,22 @@ impl Render {
             out.push(st);
         }
         Some(out)
+    }
+
+    /// Feed a native head's bytes through static rest stages. ONE plain
+    /// stage with no redirects is a single `subprocess.run(input=)`
+    /// (`__sh_pipe1`); more stages or per-stage redirects keep the real-pipe
+    /// helper (`__sh_pipe_in`).
+    fn pipeline_head_feed(&mut self, feed: &str, stages: &[PipeStage]) -> String {
+        self.need_subprocess = true;
+        if let [s] = stages {
+            if s.stdin.is_none() && s.stderr.is_none() && s.stdout.is_none() {
+                self.need_pipe1 = true;
+                return format!("__sh_pipe1([{}], {feed})", s.argv.join(", "));
+            }
+        }
+        self.need_pipe_in = true;
+        self.pipe_in_call(Some(feed), stages)
     }
 
     /// `__sh_pipe_in(text, [[argv…], …])`, carrying per-stage stderr files
@@ -6325,6 +6343,26 @@ impl Render {
         if rest.is_empty() {
             return None;
         }
+        // A stderr redirect to /dev/null on a native echo/printf head
+        // (`type x 2>/dev/null | head -1`): the builtin writes only stdout,
+        // so discarding fd 2 cannot change the bytes that feed the pipeline.
+        // Unwrap it so the head still renders natively; any other redirect
+        // (stdout, a real file, fd dups) keeps the shell path.
+        let unwrapped_head;
+        let head: &Vec<IrStmt> = match head.as_slice() {
+            [IrStmt::Redirect { inner, redirects }]
+                if !redirects.is_empty()
+                    && redirects.iter().all(|r| {
+                        r.fd == Some(2)
+                            && matches!(r.mode.as_str(), "w" | "a")
+                            && matches!(&r.target, IrExpr::Str(t, _) if t == "/dev/null")
+                    }) =>
+            {
+                unwrapped_head = inner.clone();
+                &unwrapped_head
+            }
+            _ => head,
+        };
         // `cat <<EOF | cmd`: the heredoc body IS the head's stdout, so feed
         // it straight through instead of buffering — a forked heredoc writes
         // to the process fd and `redirect_stdout` would never see it. Only a
@@ -7060,9 +7098,7 @@ impl Render {
             // python value) feed real pipes.
             if let Some((feed, _)) = self.pipeline_head_value(sv) {
                 if let Some(stages) = self.pipeline_static_stages(&sv[1..]) {
-                    self.need_pipe_in = true;
-                    self.need_subprocess = true;
-                    return Some(self.pipe_in_call(Some(&feed), &stages));
+                    return Some(self.pipeline_head_feed(&feed, &stages));
                 }
             }
         }
@@ -7224,8 +7260,8 @@ impl Render {
                 // every rest stage static? then the head's bytes feed real
                 // pipes and the shell is not needed at all
                 if let Some(stages) = self.pipeline_static_stages(&stage_vecs[1..]) {
-                    self.need_pipe_in = true;
-                    return Some(self.pipe_in_call(Some(&feed), &stages));
+                    let call = self.pipeline_head_feed(&feed, &stages);
+                    return Some(call);
                 }
                 return Some(format!(
                     "__sh_bash_in({}, {pos}, {env}, {feed})",
@@ -15132,6 +15168,20 @@ impl Render {
                 self.emit("        __out.close()");
             }
             self.emit("    return subprocess.CompletedProcess([], __rc, __cap)");
+            self.emit("");
+        }
+        if self.need_pipe1 {
+            // A native echo/printf head feeding ONE plain stage: the head's
+            // bytes are that program's stdin, so one subprocess replaces the
+            // shell and the real-pipe helper. Returns a CompletedProcess, the
+            // shape the pipeline call sites read (`.stdout`/`.returncode`).
+            self.emit("def __sh_pipe1(argv, text):");
+            self.emit("    import subprocess");
+            self.emit("    argv = [str(_x) for _a in argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
+            self.emit("    try:");
+            self.emit("        return subprocess.run(argv, input=str(text).encode(), stdout=subprocess.PIPE)");
+            self.emit("    except OSError:");
+            self.emit("        return subprocess.CompletedProcess(argv, 127, b\"\")");
             self.emit("");
         }
         if self.need_here {
