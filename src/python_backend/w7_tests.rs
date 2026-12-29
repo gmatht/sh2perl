@@ -1069,3 +1069,44 @@ fn output_statement_positional_arithmetic_is_guarded() {
     );
 }
 
+/// `$( (cat a; cat) 3>&- 5<&- </dev/null )` — a subshell group of plain
+/// commands is one `__sh_pipe_in` stage per command with their stdout
+/// concatenated. The fd-close redirects are no-ops, the shared input file
+/// rides `__ins`, and each `2>/dev/null` rides `__errs`.
+#[test]
+fn a_subshell_group_capture_runs_without_a_shell() {
+    let py = render_and_compare_files(
+        "subshell_group",
+        "r=$( (cat a.txt 2>/dev/null; cat 2>/dev/null) 3>&- 5<&- </dev/null )\necho \"[$r]\"\n",
+        &[("a.txt", "alpha\n")],
+    );
+    assert!(
+        py.contains("__sh_pipe_in(None, [[\"cat\", \"a.txt\"]], __errs=[open(\"/dev/null\", \"w\")], __ins=[\"/dev/null\"])")
+            && py.contains("__sh_pipe_in(None, [[\"cat\"]], __errs=[open(\"/dev/null\", \"w\")], __ins=[\"/dev/null\"])"),
+        "each group command is one native stage with its own redirects:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("[\"bash\", \"-c\""),
+        "a plain subshell group needs no shell:\n{py}"
+    );
+}
+
+/// `$( (echo sub) 3>&- | cat )` — a one-command subshell stage flattens to
+/// the plain command, so the echo head feeds `cat` through `__sh_pipe_in`
+/// instead of shell text `( 'echo' 'sub' ) | 'cat'`.
+#[test]
+fn a_subshell_pipeline_stage_lowers_natively() {
+    let py = render_and_compare(
+        "subshell_pipe",
+        "r=$( (echo sub) 3>&- | cat )\necho \"[$r]\"\n",
+    );
+    assert!(
+        py.contains("__sh_pipe_in((str(\"sub\") + chr(10)), [[\"cat\"]])"),
+        "the subshell stage is a native echo head feeding a real pipe:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("[\"bash\", \"-c\""),
+        "no shell re-entry for a one-command subshell stage:\n{py}"
+    );
+}
+
