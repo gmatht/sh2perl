@@ -979,18 +979,45 @@ test -N d_fs/old || echo not-modified-since-read\n\
     );
 }
 
-/// A redirect ON the test (`test "$A" -ef "$B" 2>/dev/null`) still passes
-/// through the literal `test` argv form (the fd table is preserved), and
-/// renders `os.path.samefile`.
+/// A redirect ON the test (`test "$A" -ef "$B" 2>/dev/null`) is native too:
+/// a discard-only stderr redirect has no effect on a predicate that writes
+/// nothing, so the `redirect` Call must not fall back to `sh2_redirect` /
+/// `__sh_cap(["bash", "-c", …])`. Covers the same file, different files and
+/// a missing operand, in `if` condition position (`parse-ef-test-operator`)
+/// and in an `||` chain, with bash and python3 compared.
 #[test]
-fn a_redirected_test_keeps_the_shell() {
-    let py = render_and_compare(
-        "fs_test_redirect",
-        "A=/x\nB=/y\ntest \"$A\" -ef \"$B\" 2>/dev/null || echo diff\n",
+fn a_redirected_test_is_native_and_follows_bash() {
+    let src = r#"d=$(mktemp -d)
+echo a > "$d/a"
+echo b > "$d/b"
+A="$d/a"
+B="$d/a"
+if test "$A" -ef "$B" 2>/dev/null; then echo "same file"; fi
+A="$d/a"
+B="$d/b"
+if test "$A" -ef "$B" 2>/dev/null; then echo "same file"; else echo "different"; fi
+A="$d/missing"
+B="$d/missing"
+if test "$A" -ef "$B" 2>/dev/null; then echo "same missing"; else echo "different missing"; fi
+A="$d/a"
+B="$d/missing"
+if test "$A" -ef "$B" 2>/dev/null; then echo "same with missing"; else echo "not same with missing"; fi
+test "$A" -ef "$B" 2>/dev/null || echo diff-chain
+rm -rf "$d"
+"#;
+    let py = render_and_compare("fs_test_redirect", src);
+    assert!(
+        py.contains("os.path.samefile("),
+        "the redirected -ef test is the native stat comparison:\n{py}"
     );
     assert!(
-        py.contains("__sh_cap([\"bash\", \"-c\""),
-        "the redirected test keeps the shell text:\n{py}"
+        !py.contains("__sh_bash(")
+            && !py.contains("__sh_cap([\"bash\", \"-c\""),
+        "no bash re-entry for a redirected test:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_redirect("),
+        "the redirected test no longer goes through sh2_redirect:\n{py}"
     );
 }
 
