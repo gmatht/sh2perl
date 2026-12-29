@@ -1269,3 +1269,30 @@ fn exit_trap_cleanup_is_native_and_follows_bash() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+/// `r=$(cmd) || { x=$?; }`: the `{ x=$?; }` branch is a native bind of the
+/// status register, not `__sh_cap(["bash", "-c", "x=\"${?}\""])`. Covers the
+/// branch running (a failing capture sets x) and the branch skipped.
+#[test]
+fn a_status_block_binds_the_previous_status_without_a_shell() {
+    let py = render_and_compare(
+        "status_block_fail",
+        "r=$(sh -c 'exit 3') || { x=$?; }\necho \"r=[$r]\"\nprintf 'x=[%s]\\n' \"${x:-unset}\"\n",
+    );
+    assert!(
+        py.contains("((x := __sh_rc) or True)"),
+        "the status block is a native bind:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("\"bash\", \"-c\""),
+        "no shell re-entry for the status block:\n{py}"
+    );
+    let py = render_and_compare(
+        "status_block_ok",
+        "r=$(echo \"hello\") || { x=$?; }\necho \"r=[$r]\"\nprintf 'x=[%s]\\n' \"${x:-unset}\"\n",
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("\"bash\", \"-c\""),
+        "no shell re-entry when the branch is skipped:\n{py}"
+    );
+}

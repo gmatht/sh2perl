@@ -4082,8 +4082,56 @@ impl Render {
         format!("sh2_{safe}({})", rendered.join(", "))
     }
 
+    /// `block(Arrow[Assign(name, getVar("?"))])` → `(name := __sh_rc) or True`.
+    /// A brace group whose only command binds the previous status is the
+    /// `||`/`&&` operand shape (`parse-dollar-paren-or`/`-pipe`); bash's
+    /// assignment always succeeds so the block's status is success (truthy).
+    /// Any other block shape returns None and keeps the runtime stub.
+    fn status_block(&mut self, args: &[IrExpr]) -> Option<String> {
+        let [IrExpr::Arrow(body)] = args else {
+            return None;
+        };
+        let [IrStmt::Assign { targets, expr, .. }] = body.as_slice() else {
+            return None;
+        };
+        let [target] = targets.as_slice() else {
+            return None;
+        };
+        if !Self::is_plain_name(&target.var) {
+            return None;
+        }
+        let reads_status = match expr {
+            IrExpr::Call { func, args } if func == "getVar" => matches!(
+                args.first(),
+                Some(IrExpr::Str(name, _)) if name == "?"
+            ),
+            IrExpr::Var(name, _) => name == "?",
+            _ => false,
+        };
+        if !reads_status {
+            return None;
+        }
+        self.need_rc = true;
+        // The block reads `__sh_rc` after the preceding capture; the
+        // per-statement liveness does not see a read inside a `||` operand's
+        // brace group, so keep the capture helper recording the status.
+        self.force_capture_rc = true;
+        let m = self.py_ident(&target.var);
+        self.written.insert(target.var.clone());
+        Some(format!("(({m} := __sh_rc) or True)"))
+    }
+
     fn call(&mut self, func: &str, args: &[IrExpr]) -> String {
         match func {
+            // `block(Arrow[Assign(x, $?)])`: a brace group binding the
+            // previous status (parse-dollar-paren-or/pipe). Native bind;
+            // every other block keeps the runtime stub.
+            "block" => {
+                if let Some(v) = self.status_block(args) {
+                    return v;
+                }
+                self.sh2_stub(func, args, func)
+            }
             // `echo "text" > file` is a program run with a fd table, not a
             // capture: see echo_redirect_run. This is the only `redirect`
             // shape lowered here — every other one keeps the runtime call.
