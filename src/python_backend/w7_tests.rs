@@ -851,18 +851,70 @@ fn a_parameter_default_command_is_a_capture() {
     );
 }
 
-/// A default that is NOT one literal run keeps the shell: `$(echo ~)` is
-/// bash's tilde rule behind a builtin, and a builtin is not a program.
+/// `${FOO:-$(echo ~)}` — `echo ~` is bash's tilde rule, not a program: the
+/// default is `$HOME` when set (even empty), else the passwd home directory.
+/// No `bash -c` round trip for a builtin value.
 #[test]
-fn a_parameter_default_builtin_keeps_the_shell() {
+fn a_parameter_default_echo_tilde_is_home_without_a_shell() {
     let py = render_and_compare(
-        "pd_builtin",
+        "pd_tilde",
         "echo \"home: ${FOO:-$(echo ~)}\"\n",
     );
     assert!(
-        py.contains("__sh_bash(\"echo $(echo ~)\""),
-        "the builtin default keeps the shell path:\n{py}"
+        py.contains("__sh_param_or(os.environ.get(\"FOO\", \"\"), os.environ.get(\"HOME\", os.path.expanduser(\"~\")))"),
+        "the default is the home directory, not a shell run:\n{py}"
     );
+    assert!(
+        !py.contains("__sh_bash("),
+        "no shell re-entry for the tilde default:\n{py}"
+    );
+}
+
+/// The tilde default follows bash for all three HOME states: set, set-empty
+/// (bash expands `~` to empty), and unset (bash falls back to the passwd
+/// entry, as does `os.path.expanduser("~")`).
+#[test]
+fn a_parameter_default_echo_tilde_follows_home_set_and_unset() {
+    let src = "echo \"home: ${FOO:-$(echo ~)}\"\n";
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    let prog = crate::shir::ast_to_ir(&cmds);
+    let py = shir_to_python(&prog);
+    let dir = std::env::temp_dir().join(format!("pyb_w7_pd_home_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmpdir");
+    let sh_path = dir.join("t.sh");
+    let py_path = dir.join("t.py");
+    std::fs::write(&sh_path, src).expect("write sh");
+    std::fs::write(&py_path, &py).expect("write py");
+    for case in ["set", "empty", "unset"] {
+        let mut sh = std::process::Command::new("bash");
+        sh.arg(&sh_path).env_remove("PWD");
+        let mut pyc = std::process::Command::new("python3");
+        pyc.arg(&py_path).env_remove("PWD");
+        match case {
+            "set" => {
+                sh.env("HOME", "/tmp/w7-home");
+                pyc.env("HOME", "/tmp/w7-home");
+            }
+            "empty" => {
+                sh.env("HOME", "");
+                pyc.env("HOME", "");
+            }
+            _ => {
+                sh.env_remove("HOME");
+                pyc.env_remove("HOME");
+            }
+        }
+        let so = sh.output().expect("bash");
+        let po = pyc.output().expect("python3");
+        assert_eq!(
+            String::from_utf8_lossy(&po.stdout),
+            String::from_utf8_lossy(&so.stdout),
+            "stdout differs for HOME {case}; py stderr:\n{}",
+            String::from_utf8_lossy(&po.stderr)
+        );
+        assert_eq!(po.status.code(), so.status.code(), "exit differs for HOME {case}");
+    }
 }
 
 /// `echo "text" > file` as an `&&` operand (018_grep_params): `/bin/echo` plus
