@@ -71,34 +71,140 @@ use crate::ir::{
 
 use super::{PassContext, Transform};
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 pub struct ScopedHoist;
 
 /// Is this expression a pure value — one whose evaluation cannot be
 /// observed to move? Literals, reads of other names, a quoted string whose
 /// every part is literal.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_pure_value(*e),
+))]
 fn pure_value(e: &IrExpr) -> bool {
     match e {
         IrExpr::Str(_, _) | IrExpr::Int(_) | IrExpr::Bool(_) => true,
         IrExpr::Var(_, _) | IrExpr::Ident(_) => true,
-        IrExpr::Interpolate(parts) => parts
-            .iter()
-            .all(|p| matches!(p, InterpPart::Lit(_))),
+        IrExpr::Interpolate(parts) => all_lit(parts),
         _ => false,
     }
 }
 
-fn ident_word(w: &str) -> bool {
-    let mut cs = w.chars();
-    match cs.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
+/// Every interpolation part is a literal (the all-literal test `pure_value`
+/// uses for a quoted string).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_lit(parts@),
+))]
+fn all_lit(parts: &[InterpPart]) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= parts@.len(),
+        forall|j: int| 0 <= j < i ==> crate::spec_is_lit(parts@[j]),
+        decreases parts@.len() - i,
+    ))]
+    while i < parts.len() {
+        match parts[i] {
+            InterpPart::Lit(_) => {}
+            _ => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(0 <= i < parts@.len());
+                    assert(!crate::spec_is_lit(parts@[i as int]));
+                    assert(!crate::spec_all_lit(parts@));
+                }
+                return false;
+            }
+        }
+        i += 1;
     }
-    cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    #[cfg(verus_only)]
+    proof! {
+        assert forall|j: int| 0 <= j < parts@.len()
+            implies crate::spec_is_lit(parts@[j]) by {
+            assert(j < i as int);
+        };
+        assert(crate::spec_all_lit(parts@));
+    }
+    true
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_ident_word(w.spec_bytes()),
+))]
+fn ident_word(w: &str) -> bool {
+    let b = w.as_bytes();
+    if b.len() == 0 {
+        return false;
+    }
+    let c = b[0];
+    if !(c >= b'a' && c <= b'z') && !(c >= b'A' && c <= b'Z') && c != b'_' {
+        #[cfg(verus_only)]
+        proof! {
+            assert(b@ == w.spec_bytes());
+            assert(!crate::spec_ident_start_b(b@[0]));
+        }
+        return false;
+    }
+    let mut i: usize = 1;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= b@.len(),
+        b@ == w.spec_bytes(),
+        forall|j: int| 1 <= j < i ==> crate::spec_ident_cont_b(b@[j]),
+        decreases b@.len() - i,
+    ))]
+    while i < b.len() {
+        let c = b[i];
+        if !(c >= b'a' && c <= b'z')
+            && !(c >= b'A' && c <= b'Z')
+            && !(c >= b'0' && c <= b'9')
+            && c != b'_'
+        {
+            #[cfg(verus_only)]
+            proof! {
+                assert(0 <= i < b@.len());
+                assert(!crate::spec_ident_cont_b(b@[i as int]));
+                assert(!crate::spec_ident_word(w.spec_bytes()));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == b@.len());
+        assert forall|j: int| 1 <= j < w.spec_bytes().len()
+            implies crate::spec_ident_cont_b(w.spec_bytes()[j]) by {
+            assert(j < i as int);
+        };
+    }
+    true
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_double_underscore(n.spec_bytes()),
+))]
+fn has_double_underscore(n: &str) -> bool {
+    let b = n.as_bytes();
+    b.len() >= 2 && b[0] == b'_' && b[1] == b'_'
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_first_upper_b(n.spec_bytes()),
+))]
+fn first_is_upper(n: &str) -> bool {
+    let b = n.as_bytes();
+    b.len() > 0 && b[0] >= b'A' && b[0] <= b'Z'
 }
 
 /// A name every renderer treats as a plain scalar shell variable.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_plain_name(n.spec_bytes()),
+))]
 fn plain_name(n: &str) -> bool {
-    ident_word(n) && !n.starts_with("__") && !n.chars().next().unwrap().is_ascii_uppercase()
+    ident_word(n) && !has_double_underscore(n) && !first_is_upper(n)
 }
 
 /// What this pass needs to know about one name in the whole program.

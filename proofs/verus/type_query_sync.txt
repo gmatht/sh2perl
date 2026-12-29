@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: type_query
-# source sha: type_query=c604b7b34746  proof sha: ce794a623926
+# source sha: type_query=ffb9ca3cab70  proof sha: ce794a623926
 
 [pins]
 pin pin_builtin_answers -> test type_of_true_builtin_answers: MAPPED

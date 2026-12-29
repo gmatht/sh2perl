@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: text_filter_lift
-# source sha: text_filter_lift=a32f1839db1f  proof sha: 785ea6d2488e
+# source sha: text_filter_lift=cf55f63a5fdf  proof sha: 785ea6d2488e
 
 [pins]
 pin pin_echo_n_flag -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)

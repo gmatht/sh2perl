@@ -13,6 +13,9 @@
 // A renderer that encounters an UNSTRIPPED ForInit refuses (REFUSE > GUESS)
 // — the pipeline runs this pass before every renderer, so reaching one
 // means a pipeline forgot the strip.
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use crate::ir::{IrExpr, IrProgram, IrStmt};
 
 pub fn strip_cfor(prog: &mut IrProgram) {
@@ -206,21 +209,47 @@ fn strip_expr(e: &mut IrExpr) {
 // but a continue inside a nested loop binds to that loop, not this for).
 // both the first-class Continue AND the legacy `Expr(Call(func:
 // "continue"))` form need the step spliced before them.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_continue(*st),
+))]
 fn is_continue(st: &IrStmt) -> bool {
     match st {
-        IrStmt::Continue => true,
-        IrStmt::Expr(crate::ir::IrExpr::Call { func, .. }) => func == "continue",
-        _ => false,
+        IrStmt::Continue => {
+            #[cfg(verus_only)]
+            proof! { assert(crate::spec_is_continue(*st)); }
+            true
+        }
+        IrStmt::Expr(crate::ir::IrExpr::Call { func, .. }) => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(func@ == "continue"@ ==> crate::spec_is_continue(*st));
+                assert(!(func@ == "continue"@) ==> !crate::spec_is_continue(*st));
+            }
+            func.as_str() == "continue"
+        }
+        _ => {
+            #[cfg(verus_only)]
+            proof! { assert(!crate::spec_is_continue(*st)); }
+            false
+        }
     }
+}
+
+/// The block spliced before a `continue`: the step followed by `Continue`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        IrStmt::Block(v) => v@ == crate::spec_continue_block(step@),
+        _ => false,
+    },
+))]
+fn continue_block(mut step: Vec<IrStmt>) -> IrStmt {
+    step.push(IrStmt::Continue);
+    IrStmt::Block(step)
 }
 
 fn splice_continue(st: IrStmt, step: Vec<IrStmt>) -> IrStmt {
     match st {
-        IrStmt::Continue if true => {
-            let mut seq = step;
-            seq.push(IrStmt::Continue);
-            IrStmt::Block(seq)
-        }
+        IrStmt::Continue if true => continue_block(step),
         IrStmt::If {
             cond,
             then,

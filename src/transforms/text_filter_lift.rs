@@ -50,6 +50,11 @@
 //! (bodies AND conditions, like `fs-lift`) and answers the backend manifest, so
 //! only a target that declares `TextFilter` ever receives the node.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{IrExpr, IrStmt, StrStyle};
 
 /// The node tag this lift produces (the manifest gate must carry it).
@@ -257,13 +262,101 @@ fn argv(stage: &[IrStmt]) -> Option<Vec<String>> {
 }
 
 /// A path or delimiter that can ride the `;`/`:`-separated op list unchanged.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_op_path_ok(s@),
+))]
 fn op_path_ok(s: &str) -> bool {
-    !s.is_empty() && !s.contains(';')
+    let cs: Vec<char> = s.chars().collect();
+    if cs.len() == 0 {
+        #[cfg(verus_only)]
+        proof! {
+            assert(s@.len() == 0);
+            assert(!crate::spec_op_path_ok(s@));
+        }
+        return false;
+    }
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        forall|j: int| 0 <= j < i ==> cs@[j] != ';',
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        if cs[i] == ';' {
+            #[cfg(verus_only)]
+            proof! {
+                assert(cs@[i as int] == ';');
+                assert(exists|j: int| 0 <= j < cs@.len() && cs@[j] == ';');
+                assert(!crate::spec_op_path_ok(s@));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 0 <= j < cs@.len()
+            implies cs@[j] != ';' by {};
+        assert(crate::spec_op_path_ok(s@));
+    }
+    true
+}
+
+/// Does every backslash in `s` begin one of `\n \t \r \\`?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_escapes_ok(s@),
+))]
+fn escape_ok(s: &str) -> bool {
+    let cs: Vec<char> = s.chars().collect();
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        crate::spec_escapes_ok(s@) == crate::spec_escapes_from(s@, i as int),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        if cs[i] == '\\' {
+            if i + 1 >= cs.len() {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(!crate::spec_escapes_from(s@, i as int));
+                    assert(!crate::spec_escapes_ok(s@));
+                }
+                return false;
+            }
+            let n = cs[i + 1];
+            if n == 'n' || n == 't' || n == 'r' || n == '\\' {
+                i += 2;
+            } else {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(!crate::spec_escapes_from(s@, i as int));
+                    assert(!crate::spec_escapes_ok(s@));
+                }
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert(crate::spec_escapes_from(s@, i as int));
+        assert(crate::spec_escapes_ok(s@));
+    }
+    true
 }
 
 /// Text escapes `echo -e` / `printf` interpret: `\n \t \r \\`. Any OTHER
 /// backslash escape is refused (its byte value is a C-quoting question).
 fn unescape(s: &str) -> Option<String> {
+    if !escape_ok(s) {
+        return None;
+    }
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -353,6 +446,149 @@ fn producer(cmd: &str, args: &[String]) -> Option<Prod> {
     }
 }
 
+/// One delimiter character, never `;`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_delim_ok(d@),
+))]
+fn delim_ok(d: &str) -> bool {
+    let cs: Vec<char> = d.chars().collect();
+    if cs.len() != 1 {
+        #[cfg(verus_only)]
+        proof! {
+            assert(d@.len() != 1);
+            assert(!crate::spec_delim_ok(d@));
+        }
+        return false;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(cs@ == d@);
+    }
+    cs[0] != ';'
+}
+
+/// The count argument of `head`/`tail`: `-N` or `-n N` with `N >= 1`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_opt_i64(r) == crate::spec_count_arg(args@),
+))]
+fn count_arg(args: &[String]) -> Option<i64> {
+    if args.len() == 1 {
+        #[cfg(verus_only)]
+        proof! {
+            assert(args@.len() == 1);
+            assert(args@[0]@ == args[0]@);
+        }
+        let a = &args[0];
+        let n = match parse_dash_count(a) {
+            Some(n) => n,
+            None => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::spec_map_opt_i64(None) == crate::spec_dash_num(a@));
+                    assert(crate::spec_count_arg(args@) == Option::None);
+                }
+                return None;
+            }
+        };
+        if n < 1 {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_map_opt_i64(Some(n)) == Option::Some(n as int));
+                assert(crate::spec_count_arg(args@) == Option::None);
+            }
+            None
+        } else {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_map_opt_i64(Some(n)) == crate::spec_count_arg(args@));
+            }
+            Some(n)
+        }
+    } else if args.len() == 2 && is_n_flag(&args[0]) {
+        #[cfg(verus_only)]
+        proof! {
+            assert(args@.len() == 2);
+            assert(args@[0]@ == args[0]@);
+            assert(args[0]@ == seq!['-', 'n']);
+            assert(args@[1]@ == args[1]@);
+        }
+        let num = &args[1];
+        if has_plus_prefix(num) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_count_arg(args@) == Option::None);
+            }
+            return None;
+        }
+        let n = match parse_plain_count(num) {
+            Some(n) => n,
+            None => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::spec_map_opt_i64(None) == crate::spec_parse_i64(num@));
+                    assert(crate::spec_count_arg(args@) == Option::None);
+                }
+                return None;
+            }
+        };
+        if n < 1 {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_map_opt_i64(Some(n)) == Option::Some(n as int));
+                assert(crate::spec_count_arg(args@) == Option::None);
+            }
+            None
+        } else {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_map_opt_i64(Some(n)) == crate::spec_count_arg(args@));
+            }
+            Some(n)
+        }
+    } else {
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_count_arg(args@) == Option::None);
+        }
+        None
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_opt_i64(r) == crate::spec_dash_num(s@),
+))]
+fn parse_dash_count(s: &str) -> Option<i64> {
+    match s.strip_prefix('-') {
+        Some(num) => num.parse().ok(),
+        None => None,
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_opt_i64(r) == crate::spec_parse_i64(s@),
+))]
+fn parse_plain_count(s: &str) -> Option<i64> {
+    s.parse().ok()
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (s@ == seq!['-', 'n']),
+))]
+fn is_n_flag(s: &String) -> bool {
+    s == "-n"
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_has_plus_prefix(s@),
+))]
+fn has_plus_prefix(s: &str) -> bool {
+    let cs: Vec<char> = s.chars().collect();
+    cs.len() > 0 && cs[0] == '+'
+}
+
 fn filter(cmd: &str, args: &[String]) -> Option<String> {
     match cmd {
         // `wc -l|-w|-c` with no operand (the operand forms print a total line
@@ -369,20 +605,7 @@ fn filter(cmd: &str, args: &[String]) -> Option<String> {
         // `head -N` / `head -n N`, N a positive integer; no `-c/-q/-v`, and a
         // second operand (the multi-file header form) is refused.
         "head" | "tail" => {
-            let n: i64 = match args {
-                [a] => match a.strip_prefix('-') {
-                    Some(num) => num.parse().ok()?,
-                    None => return None,
-                },
-                [flag, num] if flag == "-n" => match num.strip_prefix('+') {
-                    Some(_) => return None,
-                    None => num.parse().ok()?,
-                },
-                _ => return None,
-            };
-            if n < 1 {
-                return None;
-            }
+            let n = count_arg(args)?;
             Some(format!("{}:{n}", if cmd == "head" { "head" } else { "tail" }))
         }
         // `uniq` with no flag and no operand.
@@ -413,7 +636,7 @@ fn filter(cmd: &str, args: &[String]) -> Option<String> {
                 }
             }
             let d = delim?;
-            if d.chars().count() != 1 || d.contains(';') {
+            if !delim_ok(&d) {
                 return None;
             }
             Some(format!("cut:{d}:{}", fields?))

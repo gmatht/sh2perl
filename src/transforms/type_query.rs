@@ -23,6 +23,11 @@
 //! this transform again after that inlining. Any backend that inlines
 //! eval text can call it at its own equivalent point.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{IrExpr, IrStmt, StrStyle};
 
 /// True bash BUILTINS — for `type`'s answer only. Deliberately NOT the
@@ -48,8 +53,70 @@ const BASH_BUILTINS: &[&str] = &[
 /// Is `name` one of bash's own builtins? The single measured table (see
 /// `builtin_table_matches_compgen`), shared with the python backend's
 /// pipeline-head test: a builtin name must never be exec'd as a program.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_bash_builtin(name@),
+))]
 pub(crate) fn is_bash_builtin(name: &str) -> bool {
     BASH_BUILTINS.contains(&name)
+}
+
+/// Does the program define a function with this name? The explicit index
+/// loop has the same answer as `fns.iter().any(|f| f == name)` and makes
+/// the membership relation provable.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_in_function_list(fns@, name@),
+))]
+fn functions_contain(name: &str, fns: &[String]) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= fns@.len(),
+        forall|j: int| 0 <= j < i ==> fns@[j]@ != name@,
+        decreases fns@.len() - i,
+    ))]
+    while i < fns.len() {
+        if fns[i].as_str() == name {
+            #[cfg(verus_only)]
+            proof! {
+                assert(fns@[(i as int)]@ == name@);
+                assert(crate::spec_in_function_list(fns@, name@));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == fns@.len());
+        assert forall|j: int| 0 <= j < fns@.len()
+            implies fns@[j]@ != name@ by {
+            assert(j < i as int);
+        };
+        assert(!crate::spec_in_function_list(fns@, name@));
+    }
+    false
+}
+
+/// Answer one queried name: a program function first (it shadows a
+/// builtin of the same name), then the true-builtin table, else refuse
+/// (`None`). Extracted from `type_call_answer`'s per-word branch; the
+/// line text is unchanged.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some(_) => crate::spec_in_function_list(fns@, name@)
+            || crate::spec_bash_builtin(name@),
+        None => !crate::spec_in_function_list(fns@, name@)
+            && !crate::spec_bash_builtin(name@),
+    },
+))]
+fn answer_line(name: &str, fns: &[String]) -> Option<String> {
+    if functions_contain(name, fns) {
+        Some(format!("{name} is a function"))
+    } else if is_bash_builtin(name) {
+        Some(format!("{name} is a shell builtin"))
+    } else {
+        None
+    }
 }
 
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
@@ -238,13 +305,10 @@ fn type_call_answer(e: &IrExpr, fns: &[String]) -> Option<IrStmt> {
         if name.starts_with('-') {
             return None; // `type -t`/`-a` flag forms — not modelled
         }
-        if fns.iter().any(|f| f == name) {
-            lines.push(format!("{name} is a function"));
-        } else if BASH_BUILTINS.contains(&name.as_str()) {
-            lines.push(format!("{name} is a shell builtin"));
-        } else {
+        let Some(line) = answer_line(name.as_str(), fns) else {
             return None; // external/unknown — PATH is runtime state
-        }
+        };
+        lines.push(line);
     }
     Some(IrStmt::Expr(IrExpr::Call {
         func: "builtin".to_string(),

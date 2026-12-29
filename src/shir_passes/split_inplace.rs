@@ -56,14 +56,85 @@
 //! output with the target unset, which skips the transform). Additive
 //! contract: Split gains an optional_bool field defaulting to false.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{ArithAst, InterpPart, IrExpr, IrStmt};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// ASCII letter or `_` (the identifier start class).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_ident_start(c),
+))]
+fn is_ident_start(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+/// ASCII letter, digit, or `_` (the identifier continuation class).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_ident_cont(c),
+))]
+fn is_ident_cont(c: char) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+/// A plain identifier (no `$`, braces, or index syntax).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_ident(s@),
+))]
 fn is_ident(s: &str) -> bool {
-    s.chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    let cs: Vec<char> = s.chars().collect();
+    if cs.len() == 0 {
+        #[cfg(verus_only)]
+        proof! {
+            assert(s@.len() == 0);
+            assert(!crate::spec_is_ident(s@));
+        }
+        return false;
+    }
+    if !is_ident_start(cs[0]) {
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::spec_is_ident_start(s@[0]));
+            assert(!crate::spec_is_ident(s@));
+        }
+        return false;
+    }
+    let mut i = 1;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        forall|j: int| 1 <= j < i ==> crate::spec_is_ident_cont(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        if !is_ident_cont(cs[i]) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::spec_is_ident_cont(cs@[i as int]));
+                assert(!crate::spec_is_ident(s@));
+            }
+            return false;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_is_ident_cont(cs@[i as int]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 1 <= j < s@.len()
+            implies crate::spec_is_ident_cont(s@[j]) by {
+            assert(0 <= j < cs@.len());
+            assert(1 <= j < i);
+        };
+        assert(crate::spec_is_ident(s@));
+    }
+    true
 }
 
 /// Push every conservative READ candidate a piece of literal text
@@ -603,18 +674,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
             continue;
         }
         // the source arrives as getVar("y") OR Var("y")
-        let xv: String = match args.first() {
-            Some(IrExpr::Var(v, _)) | Some(IrExpr::Ident(v)) => v.clone(),
-            Some(IrExpr::Call { func, args: ca })
-                if func == "getVar" && matches!(ca.first(), Some(IrExpr::Str(_, _))) =>
-            {
-                match ca.first() {
-                    Some(IrExpr::Str(nm, _)) => nm.clone(),
-                    _ => continue,
-                }
-            }
-            _ => continue,
-        };
+        let Some(xv) = split_source_arg(args) else { continue };
         if !is_plain_mutable_name(&xv) {
             continue;
         }
@@ -647,15 +707,17 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
             || fn_read_names.contains(loopvar)
             || fn_wild;
         let words_outlive = !(later_x_write && later_word_read);
-        let ok = cnt_i == 1
-            && wrote_elsewhere
-            && !wrote_i
-            && !later
-            && words_outlive
-            && !fn_read_names.contains(&x)
-            && !fn_write_names.contains(&x)
-            && !fn_wild
-            && !exported.contains(&x);
+        let ok = split_inplace_eligible(
+            cnt_i,
+            wrote_elsewhere,
+            wrote_i,
+            later,
+            words_outlive,
+            fn_read_names.contains(&x),
+            fn_write_names.contains(&x),
+            fn_wild,
+            exported.contains(&x),
+        );
         if !ok {
             continue;
         }
@@ -672,6 +734,9 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     changed
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r@ == crate::spec_delim_from(args@),
+))]
 fn delim_from(args: &[IrExpr]) -> String {
     match args.get(1) {
         Some(IrExpr::Str(d, _)) => d.clone(),
@@ -679,8 +744,116 @@ fn delim_from(args: &[IrExpr]) -> String {
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_ident(x@),
+))]
 fn is_plain_mutable_name(x: &str) -> bool {
     is_ident(x)
+}
+
+/// The split source argument shape: `Var(y)`, `Ident(y)`, or
+/// `getVar("y")`. Anything else (literal, interpolation, composite) is
+/// ineligible.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some(s) => crate::spec_split_source_arg(args@) == Some(s@),
+        None => crate::spec_split_source_arg(args@).is_none(),
+    },
+))]
+fn split_source_arg(args: &[IrExpr]) -> Option<String> {
+    if args.len() == 0 {
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_split_source_arg(args@).is_none());
+        }
+        return None;
+    }
+    let first = &args[0];
+    match first {
+        IrExpr::Var(v, _) => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_split_source_arg(args@) == Some(v@));
+            }
+            Some(v.clone())
+        }
+        IrExpr::Ident(v) => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_split_source_arg(args@) == Some(v@));
+            }
+            Some(v.clone())
+        }
+        IrExpr::Call { func, args: ca } => {
+            if func.as_str() == "getVar" {
+                if ca.len() == 0 {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(crate::spec_split_source_arg(args@).is_none());
+                    }
+                    return None;
+                }
+                let c0 = &ca[0];
+                match c0 {
+                    IrExpr::Str(nm, _) => {
+                        #[cfg(verus_only)]
+                        proof! {
+                            assert(crate::spec_split_source_arg(args@) == Some(nm@));
+                        }
+                        Some(nm.clone())
+                    }
+                    _ => {
+                        #[cfg(verus_only)]
+                        proof! {
+                            assert(crate::spec_split_source_arg(args@).is_none());
+                        }
+                        None
+                    }
+                }
+            } else {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::spec_split_source_arg(args@).is_none());
+                }
+                None
+            }
+        }
+        _ => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_split_source_arg(args@).is_none());
+            }
+            None
+        }
+    }
+}
+
+/// The pass's eligibility conjunction.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_split_inplace_eligible(
+        cnt_i, wrote_elsewhere, wrote_i, later, words_outlive,
+        fn_read, fn_write, fn_wild, exported),
+))]
+fn split_inplace_eligible(
+    cnt_i: usize,
+    wrote_elsewhere: bool,
+    wrote_i: bool,
+    later: bool,
+    words_outlive: bool,
+    fn_read: bool,
+    fn_write: bool,
+    fn_wild: bool,
+    exported: bool,
+) -> bool {
+    cnt_i == 1
+        && wrote_elsewhere
+        && !wrote_i
+        && !later
+        && words_outlive
+        && !fn_read
+        && !fn_write
+        && !fn_wild
+        && !exported
 }
 
 /// Names given the EXPORT attribute or otherwise env-visible — never
@@ -734,14 +907,59 @@ fn exported_names(stmts: &[IrStmt]) -> BTreeSet<String> {
     out
 }
 
+/// `s.contains(needle)` as a trusted string primitive (Verus does not
+/// model `str::contains`).
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_contains_str(s@, needle@),
+))]
+fn contains_str(s: &str, needle: &str) -> bool {
+    s.contains(needle)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_words_have_allexport(args@),
+))]
+fn words_have_allexport(args: &[IrExpr]) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= args@.len(),
+        forall|j: int| 0 <= j < i ==> !crate::spec_arg_has_allexport(args@[j]),
+        decreases args@.len() - i,
+    ))]
+    while i < args.len() {
+        if let IrExpr::Str(w, _) = &args[i] {
+            if contains_str(w, "allexport") {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(0 <= i as int && (i as int) < args@.len());
+                    assert(crate::spec_arg_has_allexport(args@[i as int]));
+                    assert(crate::spec_words_have_allexport(args@));
+                }
+                return true;
+            }
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::spec_arg_has_allexport(args@[i as int]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == args@.len());
+        assert forall|j: int| 0 <= j < args@.len()
+            implies !crate::spec_arg_has_allexport(args@[j]) by {
+        };
+        assert(!crate::spec_words_have_allexport(args@));
+    }
+    false
+}
+
 /// Did the program enable `set -o allexport` (every store becomes
 /// env-visible)? Checked in the `set` builtin's word args in either the
 /// Call or Exec form.
 fn export_allexports(stmts: &[IrStmt]) -> bool {
-    fn words_have_allexport(args: &[IrExpr]) -> bool {
-        args.iter()
-            .any(|a| matches!(a, IrExpr::Str(w, _) if w.contains("allexport")))
-    }
     for s in stmts.iter() {
         let hit = match s {
             IrStmt::Expr(IrExpr::Call { func, args })

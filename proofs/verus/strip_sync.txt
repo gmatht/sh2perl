@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: strip
-# source sha: strip=ed3ab6cddc4e  proof sha: 931e9f69c9df
+# source sha: strip=295fbbe1bc98  proof sha: 931e9f69c9df
 
 [pins]
 pin pin_break_kept -> test forinit_lowers_to_while_with_step_and_continue_splice: MAPPED

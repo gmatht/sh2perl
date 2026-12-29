@@ -41,11 +41,16 @@
 //! only, no structural mutation. Renderer hooks: estree.rs (the shrinking
 //! `blk_p` cons-chain), and any backend with a mutable string builder.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use std::collections::HashMap;
 
 use crate::ir::{
-    is_mem_seam_call, mem_seam_matches, str_arg_at, ArithAst, AssignTarget, InterpPart, IrExpr,
-    IrStmt, StrStyle,
+    is_mem_seam_call, mem_seam_matches, str_arg_at, ArithAst, AssignTarget, Decl, InterpPart,
+    IrExpr, IrStmt, StrStyle,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -352,18 +357,155 @@ pub fn acc_vars_tree(stmts: &[IrStmt]) -> Vec<String> {
         .collect()
 }
 
+/// Exact string equality (the one trusted primitive the specs see as `@`).
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (a@ == b@),
+))]
+fn str_eq(a: &str, b: &str) -> bool {
+    a == b
+}
+
+/// Is `args[idx]` the string literal `var`?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arg_is_str(args@, idx as int, var@),
+))]
+fn arg_is_str(args: &[IrExpr], idx: usize, var: &str) -> bool {
+    if idx >= args.len() {
+        return false;
+    }
+    match &args[idx] {
+        IrExpr::Str(n, _) => str_eq(n.as_str(), var),
+        _ => false,
+    }
+}
+
+/// Does any assignment target name `var` as a plain scalar?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_targets_write_var(targets@, var@),
+))]
+fn targets_write_var(targets: &[AssignTarget], var: &str) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= targets@.len(),
+        forall|j: int| 0 <= j < i
+            ==> !(targets@[j].var@ == var@ && targets@[j].indices@.len() == 0),
+        decreases targets@.len() - i,
+    ))]
+    while i < targets.len() {
+        if str_eq(targets[i].var.as_str(), var) && targets[i].indices.is_empty() {
+            #[cfg(verus_only)]
+            proof! {
+                assert(targets@[i as int].var@ == var@);
+                assert(targets@[i as int].indices@.len() == 0);
+                assert(crate::spec_targets_write_var(targets@, var@));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == targets@.len());
+        assert forall|j: int| 0 <= j < targets@.len()
+            implies !(targets@[j].var@ == var@ && targets@[j].indices@.len() == 0) by {
+            assert(j < i as int);
+        };
+        assert(!crate::spec_targets_write_var(targets@, var@));
+    }
+    false
+}
+
+/// Does any declaration name `var`?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_decls_contain(vars@, var@),
+))]
+fn decls_contain(vars: &[Decl], var: &str) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= vars@.len(),
+        forall|j: int| 0 <= j < i ==> vars@[j].name@ != var@,
+        decreases vars@.len() - i,
+    ))]
+    while i < vars.len() {
+        if str_eq(vars[i].name.as_str(), var) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(vars@[i as int].name@ == var@);
+                assert(crate::spec_decls_contain(vars@, var@));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == vars@.len());
+        assert forall|j: int| 0 <= j < vars@.len() implies vars@[j].name@ != var@ by {
+            assert(j < i as int);
+        };
+        assert(!crate::spec_decls_contain(vars@, var@));
+    }
+    false
+}
+
+/// Is every interpolation part a literal?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_parts_all_lit(parts@),
+))]
+fn parts_all_lit(parts: &[InterpPart]) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= parts@.len(),
+        forall|j: int| 0 <= j < i ==> crate::spec_part_is_lit(parts@[j]),
+        decreases parts@.len() - i,
+    ))]
+    while i < parts.len() {
+        match &parts[i] {
+            InterpPart::Lit(_) => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::spec_part_is_lit(parts@[i as int]));
+                }
+            }
+            _ => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(!crate::spec_part_is_lit(parts@[i as int]));
+                    assert(!crate::spec_parts_all_lit(parts@));
+                }
+                return false;
+            }
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == parts@.len());
+        assert forall|j: int| 0 <= j < parts@.len()
+            implies crate::spec_part_is_lit(parts@[j]) by {
+            assert(j < i as int);
+        };
+        assert(crate::spec_parts_all_lit(parts@));
+    }
+    true
+}
+
 /// Is this expression a READ of `var`? The real A1 carries reads three ways:
 /// a bare `Var`/`Ident`, a `getVar("v")` call, or `param("", "v")` — the
 /// last two hold the name as a STRING argument, so a walk that only matches
 /// `IrExpr::Var` sees nothing at all (`echo "$blk"` lowers to
 /// `getVar("blk")`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_var_read(*e, var@),
+))]
 fn is_var_read(e: &IrExpr, var: &str) -> bool {
     match e {
-        IrExpr::Var(v, _) | IrExpr::Ident(v) => v == var,
+        IrExpr::Var(v, _) | IrExpr::Ident(v) => str_eq(v.as_str(), var),
         IrExpr::Call { func, args } => {
-            let idx = if func == "param" { 1 } else { 0 };
-            matches!(func.as_str(), "getVar" | "param")
-                && matches!(args.get(idx), Some(IrExpr::Str(n, _)) if n == var)
+            let idx = if str_eq(func.as_str(), "param") { 1 } else { 0 };
+            (str_eq(func.as_str(), "getVar") || str_eq(func.as_str(), "param"))
+                && arg_is_str(args, idx, var)
         }
         _ => false,
     }
@@ -371,25 +513,36 @@ fn is_var_read(e: &IrExpr, var: &str) -> bool {
 
 /// `v` assigned an Interpolate starting with a read of `v` (the `"$v$seg"`
 /// shape).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_self_append(var@, *expr),
+))]
 fn is_self_append(var: &str, expr: &IrExpr) -> bool {
     match expr {
-        IrExpr::Interpolate(parts) => match parts.first() {
-            Some(InterpPart::Expr(e)) => is_var_read(e, var),
-            _ => false,
-        },
+        IrExpr::Interpolate(parts) => {
+            if parts.len() == 0 {
+                return false;
+            }
+            match &parts[0] {
+                InterpPart::Expr(e) => is_var_read(e, var),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
 
 /// Does this statement WRITE `var`? (assign target / declare / setVar)
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_writes_var(*st, var@),
+))]
 fn writes_var(st: &IrStmt, var: &str) -> bool {
     match st {
-        IrStmt::Assign { targets, .. } => {
-            targets.iter().any(|t| t.var == var && t.indices.is_empty())
-        }
-        IrStmt::Declare { vars, .. } => vars.iter().any(|d| d.name == var),
-        IrStmt::Expr(IrExpr::Call { func, args }) if func == "setVar" => {
-            matches!(args.first(), Some(IrExpr::Str(n, _)) if n == var)
+        IrStmt::Assign { targets, .. } => targets_write_var(targets, var),
+        IrStmt::Declare { vars, .. } => decls_contain(vars, var),
+        IrStmt::Expr(IrExpr::Call { func, args })
+            if str_eq(func.as_str(), "setVar") =>
+        {
+            arg_is_str(args, 0, var)
         }
         _ => false,
     }
@@ -399,23 +552,18 @@ fn writes_var(st: &IrStmt, var: &str) -> bool {
 /// `v=""` to `Interpolate([Lit("")])`, not `Str`, so both forms qualify —
 /// an interpolation qualifies only when every part is a literal (no read at
 /// all, so seeding a chunk array with it cannot change evaluation order).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_init_is_literal(*st, var@),
+))]
 fn init_is_literal(st: &IrStmt, var: &str) -> bool {
     let expr = match st {
-        IrStmt::Assign { targets, expr, .. }
-            if targets.iter().any(|t| t.var == var && t.indices.is_empty()) =>
-        {
-            expr
-        }
-        IrStmt::Declare { vars, init: Some(init), .. }
-            if vars.iter().any(|d| d.name == var) =>
-        {
-            init
-        }
+        IrStmt::Assign { targets, expr, .. } if targets_write_var(targets, var) => expr,
+        IrStmt::Declare { vars, init: Some(init), .. } if decls_contain(vars, var) => init,
         _ => return false,
     };
     match expr {
         IrExpr::Str(_, _) => true,
-        IrExpr::Interpolate(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
+        IrExpr::Interpolate(parts) => parts_all_lit(parts),
         _ => false,
     }
 }
