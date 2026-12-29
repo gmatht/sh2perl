@@ -4091,6 +4091,12 @@ impl Render {
                 if let Some(v) = self.echo_redirect_run(args) {
                     return v;
                 }
+                // `test ARG… 2>/dev/null` (or `[ … ]`): the predicate has a
+                // native bool arm, and a discard-only redirect has no side
+                // effect on it. Keep every other target on the runtime path.
+                if let Some(v) = self.native_redirect_test(args) {
+                    return v;
+                }
                 // every other shape keeps the pre-existing stub (and its
                 // TODO marker) exactly
                 self.sh2_stub(func, args, func)
@@ -11201,6 +11207,66 @@ impl Render {
         };
         self.need_substr = true;
         Some(format!("__sh_substr({v}, {o}, {l})"))
+    }
+
+    /// `test "$A" -ef "$B" 2>/dev/null` (or `[ … ]` with `>/dev/null`) as an
+    /// expression: the predicate already has a native bool arm (`test_argv`),
+    /// and a redirect that only discards to `/dev/null` has no side effect on
+    /// a test (it writes nothing to fd 1/2 and reads no stdin). Without this
+    /// the redirect Call fell through to `sh2_redirect(__sh_cap(["bash",
+    /// "-c", …]), …)` — a `bash -c` round trip for a test the renderer can
+    /// spell natively. Any other target (a file that must be created or
+    /// truncated, a pipe, a dup) or any non-test command keeps that runtime
+    /// path so its side effects are not dropped.
+    fn native_redirect_test(&mut self, args: &[IrExpr]) -> Option<String> {
+        let IrExpr::Arrow(body) = args.first()? else {
+            return None;
+        };
+        let specs = match args.get(1) {
+            Some(IrExpr::Array(specs)) => specs,
+            _ => return None,
+        };
+        if specs.is_empty() {
+            return None;
+        }
+        for sp in specs {
+            let IrExpr::Object(kv) = sp else { return None };
+            let mut fd = 1i32;
+            let mut mode = "w".to_string();
+            let mut target: Option<&IrExpr> = None;
+            for (k, v) in kv {
+                match (k.as_str(), v) {
+                    ("fd", IrExpr::Int(n)) => fd = *n as i32,
+                    ("mode", IrExpr::Str(m, _)) => mode = m.clone(),
+                    ("target", t) => target = Some(t),
+                    _ => return None,
+                }
+            }
+            let discard = matches!(target, Some(IrExpr::Str(t, _)) if t == "/dev/null")
+                && matches!(fd, 1 | 2)
+                && matches!(mode.as_str(), "w" | "a");
+            if !discard {
+                return None;
+            }
+        }
+        let flat = Self::flatten_subs(body);
+        let [IrStmt::Expr(IrExpr::Call { func, args: cargs })] = flat.as_slice() else {
+            return None;
+        };
+        if func != "exec" && func != "builtin" {
+            return None;
+        }
+        let head = match cargs.first() {
+            Some(IrExpr::Str(h, _)) => h.as_str(),
+            _ => return None,
+        };
+        if head != "test" && head != "[" {
+            return None;
+        }
+        let Some(IrExpr::Array(items)) = cargs.get(1) else {
+            return None;
+        };
+        self.test_argv(items)
     }
 
     /// `cmd <a >b` as an expression: a native run whose redirections are
