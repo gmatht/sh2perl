@@ -4393,6 +4393,9 @@ impl Render {
                 if let Some(v) = self.status_block(args) {
                     return v;
                 }
+                if let Some(v) = self.native_block_cond(args) {
+                    return v;
+                }
                 self.sh2_stub(func, args, func)
             }
             // `echo "text" > file` is a program run with a fd table, not a
@@ -6577,20 +6580,6 @@ impl Render {
                     return format!("({v}).split()");
                 }
                 format!("sh2_captureWords({v})")
-            }
-            // `block(Arrow[stmts])` — a `;` statement list in condition
-            // position (`while echo x; test -f f; do …`). Bash runs every
-            // statement in order and the list's status is the last one's;
-            // a Python condition needs an expression, so a list whose
-            // commands all render natively becomes a tuple expression
-            // (elements evaluate left to right; the last is the condition).
-            // Assignments, redirects, captures and shell text keep the
-            // `sh2_block` runtime stub.
-            "block" => {
-                if let Some(v) = self.native_block_cond(args) {
-                    return v;
-                }
-                self.sh2_stub(func, args, func)
             }
             _ => self.sh2_stub(func, args, func),
         }

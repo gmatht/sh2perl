@@ -1512,8 +1512,8 @@ fn a_subshell_group_capture_runs_without_a_shell() {
 }
 
 /// `$( (echo sub) 3>&- | cat )` — a one-command subshell stage flattens to
-/// the plain command, so the echo head feeds `cat` through `__sh_pipe_in`
-/// instead of shell text `( 'echo' 'sub' ) | 'cat'`.
+/// the plain command, so the echo head feeds `cat` through the native
+/// pipeline head (`__sh_pipe1`) instead of shell text `( 'echo' 'sub' ) | 'cat'`.
 #[test]
 fn a_subshell_pipeline_stage_lowers_natively() {
     let py = render_and_compare(
@@ -1521,7 +1521,7 @@ fn a_subshell_pipeline_stage_lowers_natively() {
         "r=$( (echo sub) 3>&- | cat )\necho \"[$r]\"\n",
     );
     assert!(
-        py.contains("__sh_pipe_in((str(\"sub\") + chr(10)), [[\"cat\"]])"),
+        py.contains("__sh_pipe1([\"cat\"], (str(\"sub\") + chr(10)))"),
         "the subshell stage is a native echo head feeding a real pipe:\n{py}"
     );
     assert!(
