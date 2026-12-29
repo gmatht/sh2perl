@@ -7402,6 +7402,12 @@ impl Render {
                 let env = self.cap_env();
                 Some(format!("__sh_cap([{}]{env})", argv.join(", ")))
             }
+            ParamDefault::HomeDir => {
+                self.emit_import("import os");
+                // bash tilde rule: `$HOME` when set (even empty), else the
+                // passwd home directory (`expanduser` when HOME is absent).
+                Some("os.environ.get(\"HOME\", os.path.expanduser(\"~\"))".to_string())
+            }
         }
     }
 

@@ -21,8 +21,9 @@
 //! - words from `[A-Za-z0-9_./+=:@%,-]`, with options only after the head;
 //! - a builtin head is refused (`/bin/echo`/`/bin/true` are handled by
 //!   `run_spec_branch`, not here: a *default* must not fork twice);
-//! - `pwd` is the only builtin accepted, and only bare (`pwd -P` is the
-//!   physical path, a different answer).
+//! - `pwd` is accepted only bare (and maps to the logical `$PWD`); `echo ~`
+//!   is accepted only in that exact two-word shape and maps to bash's tilde
+//!   rule (`$HOME` when set, even empty; else the passwd home directory).
 
 /// The value a literal default stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +32,10 @@ pub enum ParamDefault {
     WorkingDir,
     /// `$(name args…)` — a literal argv, run as a capture.
     Argv(Vec<String>),
+    /// `$(echo ~)` — bash's tilde rule: `$HOME` when set (even empty), else
+    /// the passwd home directory. `echo` strips nothing but the newline the
+    /// substitution removes anyway.
+    HomeDir,
 }
 
 /// Is `w` a plain word this verdict may hand to `subprocess` as one argv?
@@ -52,13 +57,17 @@ pub fn parse(text: &str) -> Option<ParamDefault> {
     // the shIR may keep the source quotes around the default
     let t = text.trim().trim_matches('"').trim_matches('\'');
     let inner = t.strip_prefix("$(")?.strip_suffix(')')?;
+    let words: Vec<&str> = inner.split_whitespace().collect();
+    // `$(echo ~)` is the tilde rule behind a builtin, not a program run.
+    if words.as_slice() == ["echo", "~"] {
+        return Some(ParamDefault::HomeDir);
+    }
     if inner.contains([
         '$', '`', '"', '\'', '{', '}', '\\', '*', '?', '[', ']', '(', ')', ';', '|', '<', '>', '&',
         '~', '#', '!', '\n', '\t',
     ]) {
         return None;
     }
-    let words: Vec<&str> = inner.split_whitespace().collect();
     let head = *words.first()?;
     if !plain_head(head) {
         return None;
@@ -121,9 +130,20 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_echo_tilde_is_the_home_directory() {
+        assert_eq!(parse("$(echo ~)"), Some(ParamDefault::HomeDir));
+        assert_eq!(parse(" \"$(echo ~)\" "), Some(ParamDefault::HomeDir));
+        assert_eq!(parse("$(echo  ~ )"), Some(ParamDefault::HomeDir));
+        // only the bare tilde word: a prefixed path or an option is more shell
+        assert_eq!(parse("$(echo ~/Documents)"), None);
+        assert_eq!(parse("$(echo -n ~)"), None);
+        assert_eq!(parse("$(echo ~ ~)"), None);
+    }
+
+    #[test]
     fn everything_that_is_not_one_literal_run_is_refused() {
-        // a builtin is not a program (echo ~ is bash's tilde rule)
-        assert_eq!(parse("$(echo ~)"), None);
+        // a builtin is not a program
+        assert_eq!(parse("$(echo hi)"), None);
         assert_eq!(parse("$(true)"), None);
         // pwd with an option answers a DIFFERENT question
         assert_eq!(parse("$(pwd -P)"), None);
