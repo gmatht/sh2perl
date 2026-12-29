@@ -1096,3 +1096,71 @@ fn output_statement_positional_arithmetic_is_guarded() {
     );
 }
 
+/// `command <in >out` is the no-command form: a builtin no-op with only
+/// redirections. It is a native run with an EMPTY argv, so bash's status and
+/// file side effects hold without handing `'command'` to `bash -c`.
+#[test]
+fn command_redirects_run_without_shell_text() {
+    let py = render_and_compare(
+        "cmd_redir_ok",
+        "d=$(mktemp -d)\n\
+         printf 'old-data' > \"$d/out\"\n\
+         printf 'in' > \"$d/in\"\n\
+         if ! command <\"$d/in\" >\"$d/out\"; then echo failed; fi\n\
+         if [ -s \"$d/out\" ]; then echo nonempty; else echo empty; fi\n\
+         rm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__sh_redirect_run([], [(0, \"r\""),
+        "the no-command redirect is a native empty-argv run:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("[\"bash\", \"-c\""),
+        "no shell re-entry for command redirects:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_redirect("),
+        "the runtime redirect stub is retired:\n{py}"
+    );
+}
+
+/// A missing input file is status 1 and never creates the output file (the
+/// redirections open in source order, like bash's left-to-right `<` then `>`).
+#[test]
+fn command_redirect_missing_input_does_not_create_output() {
+    let py = render_and_compare(
+        "cmd_redir_missing",
+        "d=$(mktemp -d)\n\
+         if ! command <\"$d/missing\" >\"$d/out\"; then echo failed; fi\n\
+         if [ -e \"$d/out\" ]; then echo created; else echo not-created; fi\n\
+         if command <\"$d/missing\" >\"$d/out\"; then echo ok; else echo fail; fi\n\
+         rm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__sh_redirect_run([], [(0, \"r\"") && !py.contains("__sh_bash("),
+        "no shell for the failing input open either:\n{py}"
+    );
+}
+
+/// The lex-dot-in-var shape: `$DEST.new` is DEST concatenated with `.new`,
+/// used as both the input and the output target of a no-command redirect
+/// (the output target is the created empty file, so `[ -s ]` is false).
+#[test]
+fn command_redirect_with_a_dotted_variable_target_is_native() {
+    let py = render_and_compare(
+        "cmd_redir_dot",
+        "d=$(mktemp -d)\nDEST=\"$d/file\"\nprintf 'x' > \"$DEST.new\"\n\
+         if ! command <$DEST.new >$DEST.neww; then echo failed; fi\n\
+         if [ -s \"$d/file.neww\" ]; then echo nonempty; else echo empty; fi\n\
+         rm -rf \"$d\"\n",
+    );
+    assert!(
+        py.contains("__sh_redirect_run([], [(0, \"r\", f\"{DEST}.new\"), (1, \"w\", f\"{DEST}.neww\")])"),
+        "the dotted redirect target is a native empty-argv run:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("[\"bash\", \"-c\"") && !py.contains("sh2_redirect("),
+        "no shell or runtime redirect stub for a dotted target:\n{py}"
+    );
+}
+
