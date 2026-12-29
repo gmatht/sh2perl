@@ -1069,3 +1069,43 @@ fn output_statement_positional_arithmetic_is_guarded() {
     );
 }
 
+
+/// `while echo "checking..."; test -f f; do …` is a `;` list condition. Bash
+/// runs every condition command each iteration and takes the list's status
+/// from the last one; the native rendering is one tuple expression instead of
+/// `sh2_block(__sh_cap(["bash", "-c", …]))`. Covers both the missing-file
+/// case (no body, loop status 0) and the existing-file case.
+#[test]
+fn a_multi_command_while_condition_is_native_and_follows_bash() {
+    let base = std::env::temp_dir().join(format!("pyb_w7_mc_{}", std::process::id()));
+    let missing = base.join("missing");
+    let present = base.join("present");
+    std::fs::create_dir_all(&base).expect("tmpdir");
+    let _ = std::fs::remove_file(&missing);
+    std::fs::write(&present, "x").expect("write present");
+    let src = |path: &std::path::Path| {
+        format!(
+            "while\n\techo \"checking...\"\n\ttest -f {}\ndo\n\techo \"file exists\"\n\tbreak\ndone\necho \"exit: $?\"\n",
+            path.display()
+        )
+    };
+    let py_missing = render_and_compare("mc_missing", &src(&missing));
+    assert!(
+        py_missing.contains("while (print(\"checking...\"), os.path.isfile(")
+            && py_missing.contains("))[-1]:"),
+        "the condition is one native expression list:\\n{py_missing}"
+    );
+    assert!(
+        !py_missing.contains("sh2_block(")
+            && !py_missing.contains("__sh_bash(")
+            && !py_missing.contains("[\"bash\", \"-c\""),
+        "no shell or stub for the compound condition:\\n{py_missing}"
+    );
+    let py_present = render_and_compare("mc_present", &src(&present));
+    assert!(
+        !py_present.contains("sh2_block(") && !py_present.contains("__sh_bash("),
+        "the existing-file case is native too:\\n{py_present}"
+    );
+    let _ = std::fs::remove_file(&present);
+    let _ = std::fs::remove_dir_all(&base);
+}

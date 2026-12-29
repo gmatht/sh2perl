@@ -6186,6 +6186,20 @@ impl Render {
                 }
                 format!("sh2_captureWords({v})")
             }
+            // `block(Arrow[stmts])` — a `;` statement list in condition
+            // position (`while echo x; test -f f; do …`). Bash runs every
+            // statement in order and the list's status is the last one's;
+            // a Python condition needs an expression, so a list whose
+            // commands all render natively becomes a tuple expression
+            // (elements evaluate left to right; the last is the condition).
+            // Assignments, redirects, captures and shell text keep the
+            // `sh2_block` runtime stub.
+            "block" => {
+                if let Some(v) = self.native_block_cond(args) {
+                    return v;
+                }
+                self.sh2_stub(func, args, func)
+            }
             _ => self.sh2_stub(func, args, func),
         }
     }
@@ -7303,6 +7317,89 @@ impl Render {
             return (vec![], format!("__sh_ok_status({c})"));
         }
         (vec![], c)
+    }
+
+    /// `block(Arrow[stmts])` as a Python expression when every statement is a
+    /// command that already renders natively (`echo`, `printf`, `test`/`[`,
+    /// true/false, native module lowerings). A `;` list evaluates each
+    /// statement in order and takes its status from the last one, which is a
+    /// tuple expression's evaluation order and final element.
+    ///
+    /// Refusals keep the `sh2_block` fallback, unchanged: any non-command
+    /// statement (assignment, redirect, compound), any statement that still
+    /// shells out or stubs, a `$?` read inside the condition (the intermediate
+    /// statuses are not stored here), or a last command whose rendered form is
+    /// not a known status/capture expression.
+    fn native_block_cond(&mut self, args: &[IrExpr]) -> Option<String> {
+        let [IrExpr::Arrow(body)] = args else {
+            return None;
+        };
+        if body.is_empty() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(body.len());
+        let last_idx = body.len() - 1;
+        for (i, st) in body.iter().enumerate() {
+            let IrStmt::Expr(e) = st else {
+                return None;
+            };
+            let IrExpr::Call { func, args: cargs } = e else {
+                return None;
+            };
+            if func != "exec" && func != "builtin" {
+                return None;
+            }
+            let cmd = match cargs.first() {
+                Some(IrExpr::Str(c, _)) => c.as_str(),
+                _ => return None,
+            };
+            let c = self.expr(e);
+            // any residual shell re-entry, stub or register read is a refusal
+            if c.contains("__sh_bash(")
+                || c.contains("__sh_bash_in(")
+                || c.contains("[\"bash\", \"-c\"")
+                || c.contains("sh2_")
+                || c.contains("__sh_cap(")
+                || c.contains("__sh_fork_capture(")
+                || c.contains("__sh_pipe")
+                || c.contains("__sh_rc")
+                || c.contains("TODO(unsupported)")
+            {
+                return None;
+            }
+            if i == last_idx {
+                let truth = if cmd == "test" || cmd == "[" {
+                    if c.starts_with("__sh_exec([") {
+                        format!("({c} == 0)")
+                    } else {
+                        // `test_argv` renders a native Python bool
+                        c
+                    }
+                } else if c == "True" || c == "False" {
+                    c
+                } else if Self::is_native_rc(&c) {
+                    format!("({c} == 0)")
+                } else if c.starts_with("__sh_exec([") {
+                    format!("({c} == 0)")
+                } else if c.starts_with("print(")
+                    || c.starts_with("sys.stdout.write(")
+                    || c.starts_with("__sh_echo_e(")
+                {
+                    // the command succeeded (status 0): Python's None is falsy
+                    format!("({c} or True)")
+                } else {
+                    return None;
+                };
+                parts.push(truth);
+            } else {
+                parts.push(c);
+            }
+        }
+        if parts.len() == 1 {
+            Some(parts.remove(0))
+        } else {
+            Some(format!("({})[-1]", parts.join(", ")))
+        }
     }
     /// Shell-quote a literal for a bash -c reconstruction.
     fn sh_quote(s: &str) -> String {
