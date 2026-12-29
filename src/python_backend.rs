@@ -13111,6 +13111,20 @@ impl Render {
                                     || (x.fd.unwrap_or(1) == 1
                                         && (x.mode == "w" || x.mode == "a"))
                             });
+                            // `2>&1` beside a static `cat` heredoc body is
+                            // inert: `cat` writes only the body to fd 1 and
+                            // nothing to fd 2, so the dup changes neither
+                            // stream. Any other fd-2 redirect keeps the shell
+                            // (a file target is a side effect; another dup may
+                            // not resolve).
+                            let only_out_with_stderr_dup = redirects.iter().all(|x| {
+                                x.fd == Some(0)
+                                    || (x.fd.unwrap_or(1) == 1
+                                        && (x.mode == "w" || x.mode == "a"))
+                                    || (x.fd == Some(2)
+                                        && x.mode == "w"
+                                        && matches!(&x.target, IrExpr::Str(t, _) if t == "&1"))
+                            });
                             // A literal head must not be a bash builtin
                             // (`readarray <<EOF` is a builtin reading stdin, not
                             // a program). A head that is a VALUE
@@ -13160,12 +13174,16 @@ impl Render {
                             let static_body = !r.interpolate
                                 || (!content.contains(['$', '`', '\\'])
                                     && !Self::heredoc_expands_silently(inner));
-                            if static_body && only_out {
+                            let is_cat_argv =
+                                matches!(&argv, Some(v) if v.len() == 1 && v[0] == "\"cat\"");
+                            if static_body
+                                && (only_out || (is_cat_argv && only_out_with_stderr_dup))
+                            {
                                 let text = Self::py_str(&content);
                                 let out = redirects.iter().find(|x| {
                                     x.fd.unwrap_or(1) == 1 && (x.mode == "w" || x.mode == "a")
                                 });
-                                let is_cat = matches!(&argv, Some(v) if v.len() == 1 && v[0] == "\"cat\"");
+                                let is_cat = is_cat_argv;
                                 if is_cat {
                                     match out {
                                         Some(fr) => {
