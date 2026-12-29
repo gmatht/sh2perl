@@ -4091,6 +4091,16 @@ impl Render {
                 if let Some(v) = self.echo_redirect_run(args) {
                     return v;
                 }
+                // The bare no-command form (`command <in >out`): the
+                // redirections are the statement's whole work, so a native
+                // run with an EMPTY argv opens them in source order and
+                // reports bash's status (a missing input is 1 and never
+                // creates the output file). This used to reach the
+                // `sh2_redirect(__sh_cap(["bash", "-c", "'command'"]), …)`
+                // stub below, re-entering bash for a builtin no-op.
+                if let Some(v) = self.redirect_expr(args) {
+                    return v;
+                }
                 // every other shape keeps the pre-existing stub (and its
                 // TODO marker) exactly
                 self.sh2_stub(func, args, func)
@@ -11283,11 +11293,15 @@ impl Render {
         if func != "exec" && func != "builtin" {
             return None;
         }
-        // ONLY the no-command form (`command <f`) — an arbitrary redirect
-        // expression is left to the existing runtime path.
-        let no_cmd = match cargs.first() {
-            Some(IrExpr::Str(c, _)) => c == "command" || c.is_empty(),
-            None => true,
+        // ONLY the bare no-command form (`command <f`, `command <f >g`) —
+        // `command` with operands is a real run (handled elsewhere), and a
+        // non-`command` word is an arbitrary command.
+        let no_cmd = match cargs.as_slice() {
+            [] => true,
+            [IrExpr::Str(c, _)] => c == "command" || c.is_empty(),
+            [IrExpr::Str(c, _), IrExpr::Array(items)] => {
+                (c == "command" || c.is_empty()) && items.is_empty()
+            }
             _ => false,
         };
         if !no_cmd {
@@ -11312,18 +11326,22 @@ impl Render {
                         _ => {}
                     }
                 }
+                // `__sh_redirect_run` models fd 0 as a read into the child's
+                // stdin and every other fd as its single stdout file — a
+                // shape this helper cannot spell (`2>`, r+, …) keeps the
+                // runtime path instead of mis-wiring the descriptor.
+                if !((fd == 0 && mode == "r") || (fd == 1 && matches!(mode.as_str(), "w" | "a"))) {
+                    return None;
+                }
                 let t = self.expr(target.as_ref()?);
                 reds.push(format!("({fd}, {}, {t})", Self::py_str(&mode)));
             }
         }
-        let argv = self.build_argv(cargs);
+        // `command` with no operands is a builtin no-op: there is no program
+        // to run, only the redirections (opened above, in source order).
         self.need_redirect_run = true;
         self.need_subprocess = true;
-        Some(format!(
-            "(__sh_redirect_run([{}], [{}]) == 0)",
-            argv.join(", "),
-            reds.join(", ")
-        ))
+        Some(format!("(__sh_redirect_run([], [{}]) == 0)", reds.join(", ")))
     }
 
     /// Render a compound body to python source and run it in a forked
