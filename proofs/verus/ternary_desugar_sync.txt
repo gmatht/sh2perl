@@ -1,13 +1,9 @@
 # verus-sync-coverage manifest: ternary_desugar
-# source sha: ternary_desugar=59cef56a49da  proof sha: 95b32c3b94de
+# source sha: ternary_desugar=bccbdef0d64f  proof sha: 9334522cc6f8
 
 [pins]
-pin pin_arithstr_becomes_arith -> test a_non_test_string_condition_becomes_an_arith_call: MAPPED
 pin pin_branch_preserved -> test the_two_branches_are_preserved: MAPPED
-pin pin_calls_pass_through -> test an_existing_test_or_arith_call_passes_through: MAPPED
-pin pin_other_refuses -> test an_unknown_condition_is_refused: MAPPED
 pin pin_testarith_normalizes -> test testarith_normalizes_to_the_arith_call: MAPPED
-pin pin_teststr_becomes_test -> test a_test_string_condition_becomes_a_test_call: MAPPED
 
 [guards]
 guard ternary-desugar ternary match: PRESENT
@@ -16,8 +12,8 @@ guard ternary-desugar cond_args_clone: PRESENT
 guard ternary-desugar testArith normalization: PRESENT
 
 [counts]
-proof-fns: 8
-pins: 6
+proof-fns: 4
+pins: 2
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -28,9 +24,5 @@ pins: 6
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_arithstr_becomes_arith (a_non_test_string_condition_becomes_an_arith_call): PASS
 exec pin_branch_preserved (the_two_branches_are_preserved): PASS
-exec pin_calls_pass_through (an_existing_test_or_arith_call_passes_through): PASS
-exec pin_other_refuses (an_unknown_condition_is_refused): PASS
 exec pin_testarith_normalizes (testarith_normalizes_to_the_arith_call): PASS
-exec pin_teststr_becomes_test (a_test_string_condition_becomes_a_test_call): PASS

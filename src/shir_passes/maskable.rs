@@ -40,6 +40,11 @@
 //! but different codegen — caller decides), ranged vars (bash-o4
 //! callers carry no ranges; c_backend keeps its own).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::ArithAst;
 
 /// No n-constraint from this site (entry checks suffice).
@@ -48,6 +53,12 @@ pub const VER_INF: i128 = i128::MAX;
 pub const VER_M: i128 = i64::MAX as i128;
 
 /// Integer floor-sqrt (binary search — f64 is inexact past 2^53).
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r as int == crate::spec_isqrt(x as int),
+        crate::spec_isqrt_ok(x as int, r as int),
+))]
 pub fn isqrt_floor(x: i128) -> i128 {
     if x <= 0 {
         return 0;
@@ -65,6 +76,9 @@ pub fn isqrt_floor(x: i128) -> i128 {
 }
 
 /// True for positive-literal powers of two (the only maskable divisors).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_pow2_lit(d as int),
+))]
 pub fn is_pow2_lit(d: i64) -> bool {
     d > 0 && (d as u64).is_power_of_two()
 }
@@ -268,16 +282,31 @@ fn const_value(a: &ArithAst) -> Option<i128> {
     }
 }
 
+/// Is `a` the bare counter variable/ident?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_counter(*a, counter@),
+))]
+fn is_counter_var(a: &ArithAst, counter: &str) -> bool {
+    match a {
+        ArithAst::Var(v) => v.as_str() == counter,
+        ArithAst::Ident(v) => v.as_str() == counter,
+        _ => false,
+    }
+}
+
 /// Threshold from a pure-counter skeleton (no nested mods inside —
 /// those fall back above): bare (INF), linear `i*c+k` (c>0, k>=0
 /// lits), square `i*i`. Caller guarantees init_ge_zero.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_i128(r) == crate::spec_counter_shape(*a, counter@, lt),
+))]
 fn counter_shape(a: &ArithAst, counter: &str, lt: bool) -> Option<i128> {
-    if matches!(a, ArithAst::Var(v) | ArithAst::Ident(v) if v == counter) {
-        return Some(VER_INF);
+    if is_counter_var(a, counter) {
+        return Some(170141183460469231731687303715884105727i128);
     }
     if let Some((c, k)) = linear_parts(a, counter) {
         if c > 0 && k >= 0 {
-            let f = (VER_M - k) / c;
+            let f = (9223372036854775807i128 - k) / c;
             if f < 0 {
                 return None;
             }
@@ -286,11 +315,20 @@ fn counter_shape(a: &ArithAst, counter: &str, lt: bool) -> Option<i128> {
         return None;
     }
     if let ArithAst::Bin { op, lhs, rhs } = a {
-        if op == "*" {
-            let li = matches!(lhs.as_ref(), ArithAst::Var(v) | ArithAst::Ident(v) if v == counter);
-            let ri = matches!(rhs.as_ref(), ArithAst::Var(v) | ArithAst::Ident(v) if v == counter);
+        if op.as_str() == "*" {
+            let li = is_counter_var(lhs, counter);
+            let ri = is_counter_var(rhs, counter);
             if li && ri {
-                let s = isqrt_floor(VER_M);
+                let s = isqrt_floor(9223372036854775807i128);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::spec_isqrt_ok(9223372036854775807int, s as int));
+                    assert(s <= 3037000499i128) by (nonlinear_arith)
+                        requires
+                            0 <= s as int,
+                            s as int * s as int <= 9223372036854775807int,
+                    ;
+                }
                 return Some(if lt { s + 1 } else { s });
             }
         }
@@ -299,25 +337,33 @@ fn counter_shape(a: &ArithAst, counter: &str, lt: bool) -> Option<i128> {
 }
 
 /// Split linear `i*c+k` (either order, k=0 allowed): returns (c, k).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_pair_i128(r) == crate::spec_linear_parts(*a, counter@),
+))]
 fn linear_parts(a: &ArithAst, counter: &str) -> Option<(i128, i128)> {
     match a {
-        ArithAst::Bin { op, lhs, rhs } if op == "+" => lin_const_side(lhs, rhs, counter),
-        ArithAst::Bin { op, lhs, rhs } if op == "*" => {
+        ArithAst::Bin { op, lhs, rhs } if op.as_str() == "+" => lin_const_side(lhs, rhs, counter),
+        ArithAst::Bin { op, lhs, rhs } if op.as_str() == "*" => {
             match (lin_term(lhs, counter), lin_term(rhs, counter)) {
                 (Some((true, _)), Some((false, c))) => Some((c, 0)),
                 (Some((false, c)), Some((true, _))) => Some((c, 0)),
                 _ => None,
             }
         }
-        ArithAst::Var(v) | ArithAst::Ident(v) if v == counter => Some((1, 0)),
+        ArithAst::Var(v) if v.as_str() == counter => Some((1, 0)),
+        ArithAst::Ident(v) if v.as_str() == counter => Some((1, 0)),
         _ => None,
     }
 }
 
 /// (is_counter_side, const_value) for a multiply operand.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_bool_i128(r) == crate::spec_lin_term(*a, counter@),
+))]
 fn lin_term(a: &ArithAst, counter: &str) -> Option<(bool, i128)> {
     match a {
-        ArithAst::Var(v) | ArithAst::Ident(v) if v == counter => Some((true, 0)),
+        ArithAst::Var(v) if v.as_str() == counter => Some((true, 0)),
+        ArithAst::Ident(v) if v.as_str() == counter => Some((true, 0)),
         ArithAst::Num(n) => Some((false, *n as i128)),
         _ => None,
     }
@@ -325,17 +371,25 @@ fn lin_term(a: &ArithAst, counter: &str) -> Option<(bool, i128)> {
 
 /// Split `X + K` where exactly one side mentions the counter; the
 /// counter side must be `i*c`/`c*i`/bare-`i`, the other a Num literal.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_map_pair_i128(r) == crate::spec_lin_const_side(*lhs, *rhs, counter@),
+))]
 fn lin_const_side(lhs: &ArithAst, rhs: &ArithAst, counter: &str) -> Option<(i128, i128)> {
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r == crate::spec_mentions(*a, counter@),
+        decreases *a,
+    ))]
     fn mentions(a: &ArithAst, counter: &str) -> bool {
         match a {
-            ArithAst::Var(v) | ArithAst::Ident(v) => v == counter,
+            ArithAst::Var(v) => v.as_str() == counter,
+            ArithAst::Ident(v) => v.as_str() == counter,
             ArithAst::Bin { lhs, rhs, .. } => mentions(lhs, counter) || mentions(rhs, counter),
             ArithAst::Un { arg, .. } => mentions(arg, counter),
             ArithAst::Cond { test, then, else_ } => {
                 mentions(test, counter) || mentions(then, counter) || mentions(else_, counter)
             }
-            ArithAst::Assign { var, rhs, .. } => var == counter || mentions(rhs, counter),
-            ArithAst::Index { var, key } => var == counter || mentions(key, counter),
+            ArithAst::Assign { var, rhs, .. } => var.as_str() == counter || mentions(rhs, counter),
+            ArithAst::Index { var, key } => var.as_str() == counter || mentions(key, counter),
             _ => false,
         }
     }
@@ -347,14 +401,15 @@ fn lin_const_side(lhs: &ArithAst, rhs: &ArithAst, counter: &str) -> Option<(i128
         return None;
     };
     let (c, _) = match cside {
-        ArithAst::Bin { op, lhs: l2, rhs: r2 } if op == "*" => {
+        ArithAst::Bin { op, lhs: l2, rhs: r2 } if op.as_str() == "*" => {
             match (lin_term(l2, counter), lin_term(r2, counter)) {
                 (Some((true, _)), Some((false, c))) => (c, 0),
                 (Some((false, c)), Some((true, _))) => (c, 0),
                 _ => return None,
             }
         }
-        ArithAst::Var(v) | ArithAst::Ident(v) if v == counter => (1, 0),
+        ArithAst::Var(v) if v.as_str() == counter => (1, 0),
+        ArithAst::Ident(v) if v.as_str() == counter => (1, 0),
         _ => return None,
     };
     let k = match kside {

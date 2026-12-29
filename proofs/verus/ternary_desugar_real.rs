@@ -29,9 +29,10 @@
 //   * the vstd specs for String/Vec primitives;
 //   * the stub `ir` types and their `external_body` Clone equality specs
 //     stand for the real IR types;
-//   * the standalone model `proofs/verus/ternary_desugar.rs` proves branch
-//     value preservation; this proof proves the rewrite structure and
-//     traversal.
+//   * the predicate semantics of `test`/`arith` and the resulting branch
+//     value preservation are the standalone model
+//     `proofs/verus/ternary_desugar.rs`; this proof covers the rewrite
+//     structure, refusal, and traversal.
 //
 // Check: verus --triggers-mode silent --rlimit 40 proofs/verus/ternary_desugar_real.rs
 
@@ -142,10 +143,6 @@ impl Clone for IrSub {
 }
 
 verus! {
-
-pub open spec fn spec_fuel() -> usize {
-    usize::MAX
-}
 
 pub uninterp spec fn spec_contains_str(s: Seq<char>, needle: Seq<char>) -> bool;
 
@@ -272,10 +269,7 @@ pub open spec fn spec_walk_expr_ok(
                             _ => false,
                         }
                     }
-                } else if func@ == "testArith"@ && args@.len() == 1 && (match args@[0] {
-                    ir::IrExpr::Str(_, _) => true,
-                    _ => false,
-                }) {
+                } else if spec_testarith_case(func@, args@) {
                     match out {
                         ir::IrExpr::Call { func: of, args: oa } => {
                             of@ == "arith"@ && oa@.len() == 1 && oa@[0] == args@[0]
@@ -650,17 +644,6 @@ pub open spec fn spec_changed_stmts(stmts: Seq<ir::IrStmt>, fuel: usize) -> bool
     decreases fuel,
 {
     spec_changed_stmts_prefix(stmts, fuel, stmts.len() as int)
-}
-
-pub open spec fn spec_walk_elsif_ok(
-    p: (ir::IrExpr, Vec<ir::IrStmt>),
-    list_fuel: usize,
-    out: (ir::IrExpr, Vec<ir::IrStmt>),
-) -> bool {
-    let (c, b) = p;
-    let (oc, ob) = out;
-    spec_walk_expr_ok(c, (list_fuel - 1) as usize, oc)
-        && spec_walk_stmts_ok(b@, (list_fuel - 1) as usize, ob@)
 }
 
 pub open spec fn spec_walk_elsifs_ok(

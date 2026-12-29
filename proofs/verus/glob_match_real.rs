@@ -55,19 +55,11 @@ pub open spec fn spec_fnmatch_equivalent(pat: Seq<char>) -> bool {
         || spec_contains_str(pat, "[:"@))
 }
 
-pub open spec fn spec_can_lower(pat: Seq<char>, program_changes_shopt: bool) -> bool {
-    !program_changes_shopt && spec_fnmatch_equivalent(pat)
-}
-
 pub open spec fn spec_changes_shopt_in(debug: Seq<char>) -> bool {
     spec_contains_str(debug, "\"shopt\""@)
 }
 
 pub uninterp spec fn spec_program_debug(prog: ir::IrProgram) -> Seq<char>;
-
-pub open spec fn spec_program_changes_shopt(prog: ir::IrProgram) -> bool {
-    spec_changes_shopt_in(spec_program_debug(prog))
-}
 
 #[path = "../../src/shir_passes/glob_match.rs"]
 mod real;

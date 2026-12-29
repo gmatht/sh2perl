@@ -1,0 +1,31 @@
+# verus-sync-coverage manifest: glob_match_real
+# source sha: glob_match=1bd56a4fa0f4  proof sha: 5af55cc82f0e
+
+[pins]
+
+[guards]
+guard contains_char: PRESENT
+guard contains_str: PRESENT
+guard fnmatch_equivalent: PRESENT
+guard can_lower: PRESENT
+guard program_debug: PRESENT
+guard program_changes_shopt: PRESENT
+guard changes_shopt_in: PRESENT
+guard fnmatch_equivalent contract: PRESENT
+guard can_lower contract: PRESENT
+guard changes_shopt_in contract: PRESENT
+guard program_changes_shopt contract: PRESENT
+
+[counts]
+proof-fns: 0
+pins: 0
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# no fidelity pins in this proof (zero-pin real-code model); no mapped tests to execute

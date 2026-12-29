@@ -37,6 +37,11 @@
 //! dead-store-elim and const-condition-elim (different unreachable
 //! classes).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::IrStmt;
 
 /// Apply the transform. Returns whether anything changed.
@@ -187,18 +192,71 @@ mod tests {
     }
 }
 
-fn pass(stmts: Vec<IrStmt>, in_fn: bool) -> (Vec<IrStmt>, bool) {
-    let mut out: Vec<IrStmt> = Vec::new();
-    let mut changed = false;
-    let mut dead = false;
-    for st in stmts {
-        if dead {
-            changed = true;
-            continue;
+/// Number of statements to keep from the front of a list: through the
+/// first direct terminator, or the whole list when there is none. The
+/// boolean reports whether a terminator was found (including at the last
+/// position).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r.0 as int == crate::spec_keep_len(stmts@, in_fn),
+        r.1 == (exists|j: int| 0 <= j < stmts@.len()
+            && crate::spec_terminates(stmts@[j], in_fn)),
+))]
+fn keep_len(stmts: &[IrStmt], in_fn: bool) -> (usize, bool) {
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= stmts@.len(),
+        forall|j: int| 0 <= j < i
+            ==> !crate::spec_terminates(stmts@[j], in_fn),
+        crate::spec_first_term(stmts@, i as int, in_fn)
+            == crate::spec_first_term(stmts@, 0, in_fn),
+        decreases stmts@.len() - i,
+    ))]
+    while i < stmts.len() {
+        if terminates(&stmts[i], in_fn) {
+            #[cfg(verus_only)]
+            proof! {
+                reveal_with_fuel(crate::spec_first_term, 2);
+                assert(crate::spec_keep_len(stmts@, in_fn) == i as int + 1);
+                assert(crate::spec_terminates(stmts@[i as int], in_fn));
+            }
+            return (i + 1, true);
         }
-        if terminates(&st, in_fn) {
+        #[cfg(verus_only)]
+        proof! {
+            reveal_with_fuel(crate::spec_first_term, 2);
+            assert(!crate::spec_terminates(stmts@[i as int], in_fn));
+            assert(crate::spec_first_term(stmts@, i as int, in_fn)
+                == crate::spec_first_term(stmts@, i as int + 1, in_fn));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        reveal_with_fuel(crate::spec_first_term, 2);
+        assert(crate::spec_keep_len(stmts@, in_fn) == stmts@.len() as int);
+        assert forall|j: int| 0 <= j < stmts@.len()
+            implies !crate::spec_terminates(stmts@[j], in_fn) by {
+        };
+    }
+    (stmts.len(), false)
+}
+
+fn pass(stmts: Vec<IrStmt>, in_fn: bool) -> (Vec<IrStmt>, bool) {
+    let (keep, found) = keep_len(&stmts, in_fn);
+    let mut out: Vec<IrStmt> = Vec::new();
+    // A kept prefix shorter than the list drops a tail, which marks the
+    // pass as changed.
+    let mut changed = keep < stmts.len();
+    let mut i = 0;
+    for st in stmts {
+        if i >= keep {
+            break;
+        }
+        i += 1;
+        if found && i == keep {
+            // The terminator itself is kept, but its body is not walked.
             out.push(st);
-            dead = true;
             continue;
         }
         // recurse into nested bodies (never outside a function for Return)

@@ -86,7 +86,7 @@ pub fn fnmatch_equivalent(pat: &str) -> bool {
 ///
 /// This is the one predicate a consumer calls at a pattern site.
 #[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_can_lower(pat@, program_changes_shopt),
+    ensures r == (!program_changes_shopt && crate::spec_fnmatch_equivalent(pat@)),
 ))]
 pub fn can_lower(pat: &str, program_changes_shopt: bool) -> bool {
     !program_changes_shopt && fnmatch_equivalent(pat)
@@ -110,7 +110,7 @@ fn program_debug(prog: &IrProgram) -> String {
 /// name in the text, and the only possible error is a *false positive* (a
 /// string literal containing `shopt`), which merely declines the lowering.
 #[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_program_changes_shopt(*prog),
+    ensures r == crate::spec_changes_shopt_in(crate::spec_program_debug(*prog)),
 ))]
 pub fn program_changes_shopt(prog: &IrProgram) -> bool {
     changes_shopt_in(&program_debug(prog))

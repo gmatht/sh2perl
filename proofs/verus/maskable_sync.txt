@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: maskable
-# source sha: maskable=c6d2c8d22cc1  proof sha: 1d9a50df9cfd
+# source sha: maskable=003ff8bb39f5  proof sha: 1d9a50df9cfd
 
 [pins]
 pin pin_bare_inf -> test bare_is_inf: MAPPED
