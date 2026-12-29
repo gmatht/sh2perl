@@ -9706,6 +9706,38 @@ impl Render {
     /// through a synthesized getVar call (reusing all residency logic);
     /// `$$` is the shell pid, `$!` is "" (no background jobs in this
     /// model); a `$` followed by nothing expandable stays literal.
+    /// Parse the body of a `${a[@]:off[:len]}` / `${a[*]:off[:len]}`
+    /// expansion word (contents inside the braces): a plain array name and
+    /// integer offset/length. Anything else is refused so bash still answers
+    /// the odd spellings (`${a[@]:x}`, dynamic subscripts).
+    fn parse_array_slice_word(n: &str) -> Option<(&str, String, String)> {
+        let (base, rest) = n
+            .split_once("[@]:")
+            .or_else(|| n.split_once("[*]:"))?;
+        if !Self::is_plain_name(base) {
+            return None;
+        }
+        let (o, l) = match rest.split_once(':') {
+            Some((o, l)) => (o.trim(), l.trim()),
+            None => (rest.trim(), ""),
+        };
+        let int_ok = |t: &str| {
+            let d = t
+                .strip_prefix('-')
+                .or_else(|| t.strip_prefix('+'))
+                .unwrap_or(t);
+            !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())
+        };
+        if !(o.is_empty() || int_ok(o)) || !(l.is_empty() || int_ok(l)) {
+            return None;
+        }
+        Some((
+            base,
+            if o.is_empty() { "0".to_string() } else { o.to_string() },
+            l.to_string(),
+        ))
+    }
+
     fn expand_str(&mut self, s: &str) -> String {
         // fast path: no dollar, plain literal
         if !s.contains('$') {
@@ -9808,6 +9840,26 @@ impl Render {
                             let d = self.expand_str(&word);
                             self.need_param_ops = true;
                             terms.push(format!("__sh_param_or({v}, {d})"));
+                            continue;
+                        }
+                        // `${a[@]:off:len}` / `${a[*]:off:len}` — an ARRAY
+                        // slice yields WORDS; route it to the native
+                        // `__sh_aslice` helper instead of replaying the
+                        // whole expansion in bash (063_04, 063_hard_to_parse
+                        // reached bash only for this slice).
+                        if let Some((base, off, len)) = Self::parse_array_slice_word(&n) {
+                            flush(&mut lit, &mut terms);
+                            self.need_aslice = true;
+                            let src = if self.written.contains(base) {
+                                self.py_ident(base)
+                            } else {
+                                format!("os.environ.get({}, \"\")", Self::py_str(base))
+                            };
+                            terms.push(format!(
+                                "__sh_aslice({src}, {}, {})",
+                                Self::py_str(&off),
+                                Self::py_str(&len)
+                            ));
                             continue;
                         }
                         Some(n)
@@ -14212,22 +14264,14 @@ impl Render {
             // join with IFS — a character slice turned `${primes[@]:0:1}`
             // into consecutive odd numbers (051_primes).
             self.emit("def __sh_aslice(v, off, ln):");
-            self.emit("    items = list(v) if isinstance(v, (list, tuple)) else [str(v)]");
-            self.emit("    try:");
-            self.emit("        o = int(str(off).strip() or 0)");
-            self.emit("    except (TypeError, ValueError):");
-            self.emit("        o = 0");
-            self.emit("    if o < 0:");
-            self.emit("        o = max(0, len(items) + o)");
-            self.emit("    if str(ln).strip() == \"\":");
-            self.emit("        sel = items[o:]");
-            self.emit("    else:");
-            self.emit("        try:");
-            self.emit("            n = int(str(ln).strip())");
-            self.emit("        except (TypeError, ValueError):");
-            self.emit("            n = 0");
-            self.emit("        sel = items[o:o + n] if n >= 0 else items[o:n]");
-            self.emit("    return \" \".join(str(_x) for _x in sel)");
+            self.emit("    it = list(v) if isinstance(v, (list, tuple)) else [str(v)]");
+            self.emit("    o = int(str(off).strip()) if str(off).strip().lstrip(\"-+\").isdigit() else 0");
+            self.emit("    o = max(0, len(it) + o) if o < 0 else o");
+            self.emit("    ln = str(ln).strip()");
+            self.emit("    if not ln:");
+            self.emit("        return \" \".join(str(_x) for _x in it[o:])");
+            self.emit("    n = int(ln) if ln.lstrip(\"-+\").isdigit() else 0");
+            self.emit("    return \" \".join(str(_x) for _x in (it[o:o + n] if n >= 0 else it[o:n]))");
             self.emit("");
         }
         if self.need_fork_capture {

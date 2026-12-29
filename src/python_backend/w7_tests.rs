@@ -1069,3 +1069,32 @@ fn output_statement_positional_arithmetic_is_guarded() {
     );
 }
 
+
+/// M6: `${arr[@]:off:len}` inside a parameter-default word renders through
+/// the native `__sh_aslice` helper instead of replaying the expansion in
+/// bash (`__sh_expand`). `063_04` and `063_hard_to_parse` reached bash only
+/// for this slice; the shaped test below runs the same nesting.
+///
+/// ```sh
+/// arr=(one two three)
+/// echo "${nope:-${arr[@]:0:2}}"
+/// echo "${arr[@]: -1}"
+/// ```
+#[test]
+fn an_array_slice_parameter_expansion_is_native_and_follows_bash() {
+    let py = render_and_compare(
+        "aslice",
+        "arr=(one two three)\n\
+         echo \"${nope:-${arr[@]:0:2}}\"\n\
+         echo \"${arr[@]: -1}\"\n\
+         echo \"rc=$?\"\n",
+    );
+    assert!(
+        py.contains("__sh_aslice(arr, \"0\", \"2\")"),
+        "the default-word slice rides the native helper:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_expand(") && !py.contains("__sh_bash("),
+        "no shell replay for an array slice:\n{py}"
+    );
+}
