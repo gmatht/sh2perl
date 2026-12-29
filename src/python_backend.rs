@@ -5733,8 +5733,29 @@ impl Render {
                     // natively (zsh-mathfunc factor shape `(int(sqrt($1))+1)`).
                     if args.len() == 1 && Self::arith_mentions_positional(raw) {
                         if let Some(py) = self.mathfunc_arith(raw) {
+                            // A mathfunc expression that contains a positional
+                            // must still reach bash for the empty-positional
+                            // edge (bash returns rc=1 for an empty operand,
+                            // while __sh_strict would raise and the call site
+                            // would wrongly treat it as success). Route the
+                            // whole text through __sh_arith_dollar so rc
+                            // matches bash. (zsh-mathfunc factor shapes like
+                            // `(int(sqrt($1))+1)` had no empty-positional
+                            // edge in their witness set, so this path is new
+                            // coverage, not a regression.)
+                            self.need_arith_dollar = true;
+                            self.need_subprocess = true;
                             self.need_strict = true;
-                            return format!("__sh_strict(lambda: {py})");
+                            let argv = if self.in_function > 0 {
+                                "list(_sh_args)"
+                            } else {
+                                "list(sys.argv[1:])"
+                            };
+                            self.need_sys = true;
+                            return format!(
+                                "__sh_arith_dollar({}, {argv})",
+                                Self::py_str(raw)
+                            );
                         }
                         self.need_arith_dollar = true;
                         self.need_subprocess = true;
@@ -12006,7 +12027,7 @@ impl Render {
                 // a failed `$(( ))` expansion aborts the assignment
                 // (the variable keeps its old value — same rule as the
                 // Expr guard above).
-                if rhs.contains("__sh_strict(") {
+                if rhs.contains("__sh_strict(") || rhs.contains("__sh_arith_dollar(") {
                     self.emit("try:");
                     self.depth += 1;
                     self.emit(&format!("{name} = {rhs}"));
@@ -12084,6 +12105,16 @@ impl Render {
                 target,
             } => {
                 let v = self.expr(value);
+                // a failed `$(( ))` expansion aborts the printed statement
+                // (bash prints nothing, rc 1 — same rule the Expr and Assign
+                // arms apply). Guard the output when it evaluates one so the
+                // positionals reach `__sh_arith_dollar` natively instead of
+                // crashing the render with an uncaught __ShExpandError.
+                let guarded = v.contains("__sh_strict(") || v.contains("__sh_arith_dollar(");
+                if guarded {
+                    self.emit("try:");
+                    self.depth += 1;
+                }
                 if let Some(t) = target {
                     self.sh2_calls.insert("output".into());
                     self.mark_todo("output to filehandle");
@@ -12094,6 +12125,13 @@ impl Render {
                 } else {
                     self.emit(&format!("print({v}, end=\"\")"));
                     self.rc_reset();
+                }
+                if guarded {
+                    self.depth -= 1;
+                    self.emit("except __ShExpandError:");
+                    self.depth += 1;
+                    self.emit("__sh_rc = 1");
+                    self.depth -= 1;
                 }
             }
             IrStmt::WriteFile {
@@ -13036,8 +13074,8 @@ impl Render {
                             // (no expansion at all) OR unquoted body that is both already
                             // expanded (no metacharacter) AND not a folded-operator result.
                             let static_body = !r.interpolate
-                                && (!content.contains(['$', '`', '\\'])
-                                    || Self::heredoc_expands_silently(inner));
+                                || (!content.contains(['$', '`', '\\'])
+                                    && !Self::heredoc_expands_silently(inner));
                             if static_body && only_out {
                                 let text = Self::py_str(&content);
                                 let out = redirects.iter().find(|x| {

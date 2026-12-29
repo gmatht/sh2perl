@@ -46,6 +46,56 @@ fn render_and_compare(tag: &str, src: &str) -> String {
     py
 }
 
+/// Run the rendered python against bash on `src`; identical stdout + exit.
+fn run_and_compare(tag: &str, src: &str, py: String) -> String {
+    let dir = std::env::temp_dir().join(format!("pyb_w7_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmpdir");
+    let sh_path = dir.join("t.sh");
+    let py_path = dir.join("t.py");
+    std::fs::write(&sh_path, src).expect("write sh");
+    std::fs::write(&py_path, &py).expect("write py");
+    let sh = std::process::Command::new("bash")
+        .arg(&sh_path)
+        .env_remove("PWD")
+        .output()
+        .expect("run bash");
+    let got = std::process::Command::new("python3")
+        .arg(&py_path)
+        .env_remove("PWD")
+        .output()
+        .expect("run python3");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&sh.stdout),
+        "stdout differs; python stderr:\n{}\n--- py ---\n{py}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    assert_eq!(
+        got.status.code(),
+        sh.status.code(),
+        "exit status differs; python stderr:\n{}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    py
+}
+
+/// The `--target py` path also runs the shared `EchoFold` ingress pass; it
+/// lowers `printf %s` to `IrStmt::Output`, so a test for the Output arm must
+/// run it before rendering (the bare `shir_to_python` path keeps `printf` as
+/// an Expr call).
+fn render_and_compare_ingressed(tag: &str, src: &str) -> String {
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    let mut prog = crate::shir::ast_to_ir(&cmds);
+    {
+        use crate::shir_passes::Transform;
+        let ctx = crate::shir_passes::PassContext::default();
+        crate::shir_passes::echo_fold::EchoFold.run(&mut prog, &ctx);
+    }
+    let py = shir_to_python(&prog);
+    run_and_compare(tag, src, py)
+}
+
 /// The same comparison for a script that needs files on disk: the scripts run
 /// in a temp dir seeded with `files`, so a pipeline stage's `< input` resolves
 /// for BOTH runs (a cwd-relative fixture written by bash would not survive
@@ -979,5 +1029,40 @@ fn a_tilde_word_is_expanded_before_the_run() {
     assert!(
         py.contains("os.environ.get(\"HOME\"") && !py.contains("__sh_bash("),
         "the tilde is a HOME read, not shell text:\n{py}"
+    );
+}
+
+/// The `IrStmt::Output` arm applies the same `__sh_arith_dollar` guard the
+/// `Assign` and `Expr` arms apply: a positional arithmetic expansion inside a
+/// printed/output statement (`printf` / `echo`) is native, and a failed
+/// expansion aborts THAT statement with rc 1 (prints nothing, script keeps
+/// running) instead of raising an uncaught `__ShExpandError`. Covers both an
+/// empty `$1` (valid `+ 0`, invalid `* 2`) and a non-empty positional in a
+/// function.
+#[test]
+fn output_statement_positional_arithmetic_is_guarded() {
+    let py = render_and_compare_ingressed(
+        "out_arith_guard",
+        "printf \"[%s]\\n\" \"$(( $1 + 0 ))\"\n\
+         echo \"rc=$?\"\n\
+         printf \"[%s]\\n\" \"$(( $1 * 2 ))\"\n\
+         echo \"rc=$?\"\n\
+         f() { printf \"<%s>\\n\" \"$(( $1 + 3 ))\"; }\n\
+         f 4\n\
+         f\n",
+    );
+    assert!(
+        py.contains("__sh_arith_dollar(\"$1 + 0\"")
+            && py.contains("__sh_arith_dollar(\"$1 * 2\"")
+            && py.contains("__sh_arith_dollar(\"$1 + 3\""),
+        "printed positional arithmetic is the native dollar helper:\n{py}"
+    );
+    assert!(
+        py.contains("except __ShExpandError:") && py.contains("__sh_rc = 1"),
+        "a failed printed expansion stores bash's status 1:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash_in("),
+        "no __sh_bash_in fallback for printed arithmetic:\n{py}"
     );
 }
