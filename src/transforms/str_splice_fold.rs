@@ -48,19 +48,140 @@
 //! switch; it keys bash-O4's artifact cache like every other SH2_NO_*
 //! render switch, and `SH2_TRANSFORMS` gates it by name).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{InterpPart, IrExpr, IrStmt};
 use crate::shir_nodes::StrSplice;
 
+/// ASCII letter or `_` (the identifier start class).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_ident_start(c),
+))]
+fn is_ident_start(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+/// ASCII letter, digit, or `_` (the identifier continuation class).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_ident_cont(c),
+))]
+fn is_ident_cont(c: char) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
 /// A plain identifier (`rbp_row`, `_y`) — never `${…}`, a positional, or
 /// an index expression.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_ident(s@),
+))]
 fn is_ident(s: &str) -> bool {
-    let mut cs = s.chars();
-    match cs.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-            cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    let cs: Vec<char> = s.chars().collect();
+    if cs.len() == 0 {
+        #[cfg(verus_only)]
+        proof! {
+            assert(s@.len() == 0);
+            assert(!crate::spec_is_ident(s@));
         }
-        _ => false,
+        return false;
     }
+    if !is_ident_start(cs[0]) {
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::spec_is_ident_start(s@[0]));
+            assert(!crate::spec_is_ident(s@));
+        }
+        return false;
+    }
+    let mut i = 1;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        forall|j: int| 1 <= j < i ==> crate::spec_is_ident_cont(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        if !is_ident_cont(cs[i]) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::spec_is_ident_cont(cs@[i as int]));
+                assert(!crate::spec_is_ident(s@));
+            }
+            return false;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_is_ident_cont(cs@[i as int]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 1 <= j < s@.len()
+            implies crate::spec_is_ident_cont(s@[j]) by {
+            assert(0 <= j < cs@.len());
+            assert(1 <= j < i);
+        };
+        assert(crate::spec_is_ident(s@));
+    }
+    true
+}
+
+/// `s.trim() == "0"` as a trusted string primitive (Verus does not model
+/// `str::trim`); normal builds run the real comparison.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_str_trim_is_zero(s@),
+))]
+fn str_trim_is_zero(s: &str) -> bool {
+    s.trim() == "0"
+}
+
+/// Every character is a single or double quote. Equal to
+/// `s.trim_matches(|c| c == '"' || c == '\'').is_empty()`: trimming
+/// quotes from both ends leaves nothing exactly when no non-quote
+/// character exists.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_quotes(s@),
+))]
+fn str_is_all_quotes(s: &str) -> bool {
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        forall|j: int| 0 <= j < i ==> crate::spec_is_quote(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        let c = cs[i];
+        if c != '"' && c != '\'' {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::spec_is_quote(cs@[i as int]));
+                assert(!crate::spec_all_quotes(s@));
+            }
+            return false;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_is_quote(cs@[i as int]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 0 <= j < s@.len()
+            implies crate::spec_is_quote(s@[j]) by {
+            assert(0 <= j < cs@.len());
+        };
+        assert(crate::spec_all_quotes(s@));
+    }
+    true
 }
 
 /// The one A/B kill switch (transform + C fused arm read the same
@@ -176,21 +297,37 @@ fn slice_args(e: &IrExpr) -> Option<(&str, &IrExpr, Option<&IrExpr>)> {
 }
 
 /// Is this expr the literal offset `0`?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_zero(*e),
+))]
 fn is_zero(e: &IrExpr) -> bool {
     match e {
-        IrExpr::Str(s, _) => s.trim() == "0",
+        IrExpr::Str(s, _) => str_trim_is_zero(s.as_str()),
         IrExpr::Int(n) => *n == 0,
         _ => false,
     }
 }
 
 /// Is this expr the empty length (`""` → the "to the end" sentinel)?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_end(e),
+))]
 fn is_end(e: Option<&IrExpr>) -> bool {
     match e {
         None => true,
-        Some(IrExpr::Str(s, _)) => s.trim_matches(|c| c == '"' || c == '\'').is_empty(),
+        Some(IrExpr::Str(s, _)) => str_is_all_quotes(s.as_str()),
         _ => false,
     }
+}
+
+/// The shape gate shared by the fold: both slices name the same plain
+/// identifier, the prefix starts at offset 0, and the suffix runs to the
+/// string's end.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_splice_ok(b_first@, b_last@, prefix_zero, suffix_open),
+))]
+fn splice_ok(b_first: &str, b_last: &str, prefix_zero: bool, suffix_open: bool) -> bool {
+    b_first == b_last && is_ident(b_first) && prefix_zero && suffix_open
 }
 
 /// Fold one statement's RHS. Returns the node when the shape matches.
@@ -207,13 +344,10 @@ fn fold(expr: &IrExpr) -> Option<IrExpr> {
     let (b_last, off_last, len_last) = slice_args(last)?;
     // Both slices must read the SAME base — one string spliced into one
     // string — and the base must be a plain identifier the renderers can
-    // read as a scalar.
-    if b_first != b_last || !is_ident(b_first) {
-        return None;
-    }
-    // Prefix `[0, start)`: offset literal 0, bounded by `start` (the
-    // node's `start` field). Suffix from `end` to the string's end.
-    if !is_zero(off_first) || !is_end(len_last) {
+    // read as a scalar. Prefix `[0, start)`: offset literal 0, bounded by
+    // `start` (the node's `start` field). Suffix from `end` to the
+    // string's end.
+    if !splice_ok(b_first, b_last, is_zero(off_first), is_end(len_last)) {
         return None;
     }
     let start = len_first?.clone();

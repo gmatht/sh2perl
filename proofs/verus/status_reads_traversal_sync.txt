@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: status_reads_traversal
-# source sha: status_reads=8b7903de5648  proof sha: ad95c02d8d5a
+# source sha: status_reads=da07fb272334  proof sha: ad95c02d8d5a
 
 [pins]
 pin pin_asm_and_multi_target_do_not_store -> test pin_asm_and_multi_target_do_not_store: MAPPED

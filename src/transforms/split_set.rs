@@ -50,6 +50,11 @@
 //! loop over `s__big`) is the follow-up; iterated sets are currently
 //! refused (deferred).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{ArithAst, AssignTarget, IrExpr, IrStmt};
 
 /// Apply the transform to a statement list. Returns whether anything
@@ -391,15 +396,31 @@ fn split_sets_in_scope(stmts: &mut Vec<IrStmt>) -> bool {
 
 /// If `s` is `Assign { var: name, expr: Call("setArray", [Str(name),
 /// Array([])]) }` (an EMPTY set init), return the name.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_set_init_name(*s),
+))]
 fn set_init_name(s: &IrStmt) -> Option<String> {
     if let IrStmt::Assign { targets, expr, .. } = s {
-        if let [t] = targets.as_slice() {
+        if targets.len() == 1 {
+            let t = &targets[0];
             if let IrExpr::Call { func, args } = expr {
-                if func == "setArray"
-                    && matches!(args.as_slice(), [IrExpr::Str(n, _), IrExpr::Array(elems)]
-                        if n == &t.var && elems.is_empty())
-                {
-                    return Some(t.var.clone());
+                if func.as_str() == "setArray" && args.len() == 2 {
+                    if let IrExpr::Str(n, _) = &args[0] {
+                        if let IrExpr::Array(elems) = &args[1] {
+                            if n.as_str() == t.var.as_str() && elems.is_empty() {
+                                #[cfg(verus_only)]
+                                proof! {
+                                    assert(targets@.len() == 1);
+                                    assert(func@ == "setArray"@);
+                                    assert(args@.len() == 2);
+                                    assert(elems@.len() == 0);
+                                    assert(n@ == t.var@);
+                                    assert(crate::spec_set_init_name(*s) == Some(t.var));
+                                }
+                                return Some(t.var.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -409,265 +430,593 @@ fn set_init_name(s: &IrStmt) -> Option<String> {
 
 /// Does any expression in the scope reference `name`? (Used to check the
 /// big-partition name is free.)
+///
+/// The recursive walks carry an explicit fuel budget for Verus termination
+/// (as `merge_init_assignments` does): the wrappers pass `usize::MAX`, which
+/// no realizable IR tree can exhaust. At a cutoff the walks conservatively
+/// refuse the split.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_stmt_uses(stmts@, name@),
+))]
 fn scope_uses_name(stmts: &[IrStmt], name: &str) -> bool {
-    stmts.iter().any(|s| stmt_uses_name(s, name))
+    any_stmt_uses(stmts, name, usize::MAX)
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_expr_uses_f(xs@, name@, fuel),
+))]
+fn any_expr_uses(xs: &[IrExpr], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|a| expr_uses_name_f(a, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_target_uses_f(xs@, name@, fuel),
+))]
+fn any_target_uses(xs: &[AssignTarget], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|t| t.var.as_str() == name)
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_interp_uses_f(xs@, name@, fuel),
+))]
+fn any_interp_uses(xs: &[crate::ir::InterpPart], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|p| match p {
+            crate::ir::InterpPart::Expr(e) => expr_uses_name_f(e, name, fuel - 1),
+            _ => false,
+        })
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_pair_uses_f(xs@, name@, fuel),
+))]
+fn any_pair_uses(xs: &[(IrExpr, Vec<IrStmt>)], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|(c, b)| {
+            expr_uses_name_f(c, name, fuel - 1)
+                || any_stmt_uses(b, name, fuel - 1)
+        })
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_stage_uses_f(xs@, name@, fuel),
+))]
+fn any_stage_uses(xs: &[Vec<IrStmt>], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|st| any_stmt_uses(st, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_clause_uses_f(xs@, name@, fuel),
+))]
+fn any_clause_uses(xs: &[crate::ir::IrCaseClause], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|c| any_stmt_uses(&c.body, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_except_uses_f(xs@, name@, fuel),
+))]
+fn any_except_uses(xs: &[crate::ir::TryExcept], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|ex| any_stmt_uses(&ex.body, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_stmt_uses_f(xs@, name@, fuel),
+))]
+fn any_stmt_uses(xs: &[IrStmt], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|s| stmt_uses_name_f(s, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_stmt_uses_name(*s, name@),
+))]
 fn stmt_uses_name(s: &IrStmt, name: &str) -> bool {
+    stmt_uses_name_f(s, name, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_stmt_uses_name_f(*s, name@, fuel),
+    decreases fuel,
+))]
+fn stmt_uses_name_f(s: &IrStmt, name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        return true;
+    }
     match s {
         IrStmt::Assign { targets, expr, .. } => {
-            targets.iter().any(|t| t.var == name) || expr_uses_name(expr, name)
+            any_target_uses(targets, name, fuel - 1) || expr_uses_name_f(expr, name, fuel - 1)
         }
-        IrStmt::Expr(e) => expr_uses_name(e, name),
-        IrStmt::Output { value, .. } => expr_uses_name(value, name),
+        IrStmt::Expr(e) => expr_uses_name_f(e, name, fuel - 1),
+        IrStmt::Output { value, .. } => expr_uses_name_f(value, name, fuel - 1),
         IrStmt::If { cond, then, elsifs, else_ } => {
-            expr_uses_name(cond, name)
-                || then.iter().any(|s| stmt_uses_name(s, name))
-                || else_.iter().any(|s| stmt_uses_name(s, name))
-                || elsifs
-                    .iter()
-                    .any(|(c, b)| expr_uses_name(c, name) || b.iter().any(|s| stmt_uses_name(s, name)))
+            expr_uses_name_f(cond, name, fuel - 1)
+                || any_stmt_uses(then, name, fuel - 1)
+                || any_stmt_uses(else_, name, fuel - 1)
+                || any_pair_uses(elsifs, name, fuel - 1)
         }
         IrStmt::For { iter, body, .. } => {
-            expr_uses_name(iter, name) || body.iter().any(|s| stmt_uses_name(s, name))
+            expr_uses_name_f(iter, name, fuel - 1) || any_stmt_uses(body, name, fuel - 1)
         }
         IrStmt::While { cond, body } => {
-            expr_uses_name(cond, name) || body.iter().any(|s| stmt_uses_name(s, name))
+            expr_uses_name_f(cond, name, fuel - 1) || any_stmt_uses(body, name, fuel - 1)
         }
         IrStmt::DoWhile { body, cond, .. } => {
-            body.iter().any(|s| stmt_uses_name(s, name)) || expr_uses_name(cond, name)
+            any_stmt_uses(body, name, fuel - 1) || expr_uses_name_f(cond, name, fuel - 1)
         }
         IrStmt::Block(body)
         | IrStmt::Subshell(body)
         | IrStmt::Background(body)
-        | IrStmt::Function { body, .. } => body.iter().any(|s| stmt_uses_name(s, name)),
-        IrStmt::Pipeline { stages, .. } => {
-            stages.iter().any(|st| st.iter().any(|s| stmt_uses_name(s, name)))
-        }
-        IrStmt::Redirect { inner, .. } => inner.iter().any(|s| stmt_uses_name(s, name)),
-        IrStmt::Case { clauses, .. } => {
-            clauses.iter().any(|c| c.body.iter().any(|s| stmt_uses_name(s, name)))
-        }
-        IrStmt::Return(Some(e)) => expr_uses_name(e, name),
-        IrStmt::Exit(Some(e)) => expr_uses_name(e, name),
-        IrStmt::Die { expr, .. } => expr_uses_name(expr, name),
-        IrStmt::Warn { expr, .. } => expr_uses_name(expr, name),
-        IrStmt::SetChildError(e) => expr_uses_name(e, name),
+        | IrStmt::Function { body, .. } => any_stmt_uses(body, name, fuel - 1),
+        IrStmt::Pipeline { stages, .. } => any_stage_uses(stages, name, fuel - 1),
+        IrStmt::Redirect { inner, .. } => any_stmt_uses(inner, name, fuel - 1),
+        IrStmt::Case { clauses, .. } => any_clause_uses(clauses, name, fuel - 1),
+        IrStmt::Return(Some(e)) => expr_uses_name_f(e, name, fuel - 1),
+        IrStmt::Exit(Some(e)) => expr_uses_name_f(e, name, fuel - 1),
+        IrStmt::Die { expr, .. } => expr_uses_name_f(expr, name, fuel - 1),
+        IrStmt::Warn { expr, .. } => expr_uses_name_f(expr, name, fuel - 1),
+        IrStmt::SetChildError(e) => expr_uses_name_f(e, name, fuel - 1),
         IrStmt::WriteFile { path, content, .. } => {
-            expr_uses_name(path, name) || expr_uses_name(content, name)
+            expr_uses_name_f(path, name, fuel - 1)
+                || expr_uses_name_f(content, name, fuel - 1)
         }
         IrStmt::DeclareArray { var, elements, .. } => {
-            var == name || elements.iter().any(|e| expr_uses_name(e, name))
+            var.as_str() == name || any_expr_uses(elements, name, fuel - 1)
         }
         IrStmt::Try { body, excepts, else_body, finally_body } => {
-            body.iter().any(|s| stmt_uses_name(s, name))
-                || else_body.iter().any(|s| stmt_uses_name(s, name))
-                || finally_body.iter().any(|s| stmt_uses_name(s, name))
-                || excepts.iter().any(|ex| ex.body.iter().any(|s| stmt_uses_name(s, name)))
+            any_stmt_uses(body, name, fuel - 1)
+                || any_stmt_uses(else_body, name, fuel - 1)
+                || any_stmt_uses(finally_body, name, fuel - 1)
+                || any_except_uses(excepts, name, fuel - 1)
         }
         _ => false,
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_uses_name(*e, name@),
+))]
 fn expr_uses_name(e: &IrExpr, name: &str) -> bool {
-    match e {
-        IrExpr::Var(n, _) => n == name,
-        IrExpr::Str(n, _) => n == name,
-        IrExpr::Call { args, .. } => args.iter().any(|a| expr_uses_name(a, name)),
+    expr_uses_name_f(e, name, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_uses_name_f(*e, name@, fuel),
+    decreases fuel,
+))]
+fn expr_uses_name_f(e: &IrExpr, name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        return true;
+    }
+    let r = match e {
+        IrExpr::Var(n, _) => n.as_str() == name,
+        IrExpr::Str(n, _) => n.as_str() == name,
+        IrExpr::Call { args, .. } => any_expr_uses(args, name, fuel - 1),
         IrExpr::MethodCall { obj, args, .. } => {
-            expr_uses_name(obj, name) || args.iter().any(|a| expr_uses_name(a, name))
+            expr_uses_name_f(obj, name, fuel - 1) || any_expr_uses(args, name, fuel - 1)
         }
-        IrExpr::BinOp { lhs, rhs, .. } => expr_uses_name(lhs, name) || expr_uses_name(rhs, name),
-        IrExpr::Index { var, key } => var == name || expr_uses_name(key, name),
+        IrExpr::BinOp { lhs, rhs, .. } => {
+            expr_uses_name_f(lhs, name, fuel - 1) || expr_uses_name_f(rhs, name, fuel - 1)
+        }
+        IrExpr::Index { var, key } => {
+            var.as_str() == name || expr_uses_name_f(key, name, fuel - 1)
+        }
         IrExpr::Ternary { cond, then, else_ } => {
-            expr_uses_name(cond, name) || expr_uses_name(then, name) || expr_uses_name(else_, name)
+            expr_uses_name_f(cond, name, fuel - 1)
+                || expr_uses_name_f(then, name, fuel - 1)
+                || expr_uses_name_f(else_, name, fuel - 1)
         }
         IrExpr::DefinedOr { expr, default } => {
-            expr_uses_name(expr, name) || expr_uses_name(default, name)
+            expr_uses_name_f(expr, name, fuel - 1)
+                || expr_uses_name_f(default, name, fuel - 1)
         }
-        IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
-            crate::ir::InterpPart::Expr(e) => expr_uses_name(e, name),
-            _ => false,
-        }),
-        IrExpr::Capture { expr, .. } => expr_uses_name(expr, name),
-        IrExpr::Array(elems) => elems.iter().any(|e| expr_uses_name(e, name)),
+        IrExpr::Interpolate(parts) => any_interp_uses(parts, name, fuel - 1),
+        IrExpr::Capture { expr, .. } => expr_uses_name_f(expr, name, fuel - 1),
+        IrExpr::Array(elems) => any_expr_uses(elems, name, fuel - 1),
         IrExpr::ArrayComp { iter, elem, cond, .. } => {
-            expr_uses_name(iter, name)
-                || expr_uses_name(elem, name)
-                || cond.as_ref().map(|c| expr_uses_name(c, name)).unwrap_or(false)
+            expr_uses_name_f(iter, name, fuel - 1)
+                || expr_uses_name_f(elem, name, fuel - 1)
+                || match cond {
+                    Some(c) => expr_uses_name_f(c, name, fuel - 1),
+                    None => false,
+                }
         }
-        IrExpr::Arrow(stmts) => stmts.iter().any(|s| stmt_uses_name(s, name)),
-        IrExpr::Arith(a, _) => arith_uses_name(a, name),
-        IrExpr::Splice(inner) => expr_uses_name(inner, name),
-        IrExpr::Lambda { body, .. } => body.iter().any(|s| stmt_uses_name(s, name)),
+        IrExpr::Arrow(stmts) => any_stmt_uses(stmts, name, fuel - 1),
+        IrExpr::Arith(a, _) => arith_uses_name_f(a, name, fuel - 1),
+        IrExpr::Splice(inner) => expr_uses_name_f(inner, name, fuel - 1),
+        IrExpr::Lambda { body, .. } => any_stmt_uses(body, name, fuel - 1),
         _ => false,
+    };
+    #[cfg(verus_only)]
+    proof! {
+        assert(r == crate::spec_expr_uses_name_f(*e, name@, fuel));
     }
+    r
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arith_uses_name(*a, name@),
+))]
 fn arith_uses_name(a: &ArithAst, name: &str) -> bool {
+    arith_uses_name_f(a, name, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arith_uses_name_f(*a, name@, fuel),
+    decreases fuel,
+))]
+fn arith_uses_name_f(a: &ArithAst, name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        return true;
+    }
     match a {
-        ArithAst::Var(n) | ArithAst::Ident(n) => n == name,
-        ArithAst::Index { var, key } => var == name || arith_uses_name(key, name),
-        ArithAst::Bin { lhs, rhs, .. } => arith_uses_name(lhs, name) || arith_uses_name(rhs, name),
-        ArithAst::Un { arg, .. } => arith_uses_name(arg, name),
-        ArithAst::Cond { test, then, else_ } => {
-            arith_uses_name(test, name) || arith_uses_name(then, name) || arith_uses_name(else_, name)
+        ArithAst::Var(n) | ArithAst::Ident(n) => n.as_str() == name,
+        ArithAst::Index { var, key } => {
+            var.as_str() == name || arith_uses_name_f(key, name, fuel - 1)
         }
-        ArithAst::Assign { var, rhs, .. } => var == name || arith_uses_name(rhs, name),
-        ArithAst::IncDec { var, .. } => var == name,
-        ArithAst::Cast { arg, .. } => arith_uses_name(arg, name),
+        ArithAst::Bin { lhs, rhs, .. } => {
+            arith_uses_name_f(lhs, name, fuel - 1) || arith_uses_name_f(rhs, name, fuel - 1)
+        }
+        ArithAst::Un { arg, .. } => arith_uses_name_f(arg, name, fuel - 1),
+        ArithAst::Cond { test, then, else_ } => {
+            arith_uses_name_f(test, name, fuel - 1)
+                || arith_uses_name_f(then, name, fuel - 1)
+                || arith_uses_name_f(else_, name, fuel - 1)
+        }
+        ArithAst::Assign { var, rhs, .. } => {
+            var.as_str() == name || arith_uses_name_f(rhs, name, fuel - 1)
+        }
+        ArithAst::IncDec { var, .. } => var.as_str() == name,
+        ArithAst::Cast { arg, .. } => arith_uses_name_f(arg, name, fuel - 1),
         _ => false,
     }
 }
 
 /// Are ALL references to `name` in the scope whitelisted (empty setArray
 /// init, setArrayAppend append, sortedIntJoin/sortedBigintJoin consumer)?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_stmt_refs(stmts@, name@),
+))]
 fn scope_refs_ok(stmts: &[IrStmt], name: &str) -> bool {
-    stmts.iter().all(|s| stmt_refs_ok(s, name))
+    all_stmt_refs(stmts, name, usize::MAX)
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_expr_no_other_f(xs@, name@, fuel),
+))]
+fn all_expr_no_other(xs: &[IrExpr], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        false
+    } else {
+        xs.iter().all(|a| !expr_has_other_ref_f(a, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_stmt_refs_f(xs@, name@, fuel),
+))]
+fn all_stmt_refs(xs: &[IrStmt], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        false
+    } else {
+        xs.iter().all(|s| stmt_refs_ok_f(s, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_pair_refs_f(xs@, name@, fuel),
+))]
+fn all_pair_refs(xs: &[(IrExpr, Vec<IrStmt>)], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        false
+    } else {
+        xs.iter().all(|(c, b)| {
+            !expr_has_other_ref_f(c, name, fuel - 1)
+                && all_stmt_refs(b, name, fuel - 1)
+        })
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_stage_refs_f(xs@, name@, fuel),
+))]
+fn all_stage_refs(xs: &[Vec<IrStmt>], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        false
+    } else {
+        xs.iter().all(|st| all_stmt_refs(st, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_clause_refs_f(xs@, name@, fuel),
+))]
+fn all_clause_refs(xs: &[crate::ir::IrCaseClause], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        false
+    } else {
+        xs.iter().all(|c| all_stmt_refs(&c.body, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_all_except_refs_f(xs@, name@, fuel),
+))]
+fn all_except_refs(xs: &[crate::ir::TryExcept], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        false
+    } else {
+        xs.iter().all(|ex| all_stmt_refs(&ex.body, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_stmt_refs_ok(*s, name@),
+))]
 fn stmt_refs_ok(s: &IrStmt, name: &str) -> bool {
+    stmt_refs_ok_f(s, name, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_stmt_refs_ok_f(*s, name@, fuel),
+    decreases fuel,
+))]
+fn stmt_refs_ok_f(s: &IrStmt, name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        return false;
+    }
     match s {
         IrStmt::Assign { targets, expr, .. } => {
-            let writes_name = targets.iter().any(|t| t.var == name);
+            let writes_name = any_target_uses(targets, name, fuel - 1);
             if writes_name {
                 // A write to `name` is whitelisted only as setArray (empty
                 // init) or setArrayAppend. The element args must not
                 // reference `name` (recursion).
                 match expr {
-                    IrExpr::Call { func, args } if func == "setArray" || func == "setArrayAppend" => {
-                        matches!(args.first(), Some(IrExpr::Str(n, _)) if n == name)
-                            && args.iter().skip(1).all(|a| !expr_has_other_ref(a, name))
+                    IrExpr::Call { func, args }
+                        if func.as_str() == "setArray" || func.as_str() == "setArrayAppend" =>
+                    {
+                        matches!(args.first(), Some(IrExpr::Str(n, _)) if n.as_str() == name)
+                            && all_expr_no_other(&args[1..], name, fuel - 1)
                     }
                     _ => false,
                 }
             } else {
-                !expr_has_other_ref(expr, name)
+                !expr_has_other_ref_f(expr, name, fuel - 1)
             }
         }
-        IrStmt::Expr(e) => !expr_has_other_ref(e, name),
-        IrStmt::Output { value, .. } => !expr_has_other_ref(value, name),
+        IrStmt::Expr(e) => !expr_has_other_ref_f(e, name, fuel - 1),
+        IrStmt::Output { value, .. } => !expr_has_other_ref_f(value, name, fuel - 1),
         IrStmt::If { cond, then, elsifs, else_ } => {
-            !expr_has_other_ref(cond, name)
-                && then.iter().all(|s| stmt_refs_ok(s, name))
-                && else_.iter().all(|s| stmt_refs_ok(s, name))
-                && elsifs.iter().all(|(c, b)| {
-                    !expr_has_other_ref(c, name) && b.iter().all(|s| stmt_refs_ok(s, name))
-                })
+            !expr_has_other_ref_f(cond, name, fuel - 1)
+                && all_stmt_refs(then, name, fuel - 1)
+                && all_stmt_refs(else_, name, fuel - 1)
+                && all_pair_refs(elsifs, name, fuel - 1)
         }
         IrStmt::For { iter, body, .. } => {
-            !expr_has_other_ref(iter, name) && body.iter().all(|s| stmt_refs_ok(s, name))
+            !expr_has_other_ref_f(iter, name, fuel - 1)
+                && all_stmt_refs(body, name, fuel - 1)
         }
         IrStmt::While { cond, body } => {
-            !expr_has_other_ref(cond, name) && body.iter().all(|s| stmt_refs_ok(s, name))
+            !expr_has_other_ref_f(cond, name, fuel - 1)
+                && all_stmt_refs(body, name, fuel - 1)
         }
         IrStmt::DoWhile { body, cond, .. } => {
-            body.iter().all(|s| stmt_refs_ok(s, name)) && !expr_has_other_ref(cond, name)
+            all_stmt_refs(body, name, fuel - 1) && !expr_has_other_ref_f(cond, name, fuel - 1)
         }
         IrStmt::Block(body)
         | IrStmt::Subshell(body)
         | IrStmt::Background(body)
-        | IrStmt::Function { body, .. } => body.iter().all(|s| stmt_refs_ok(s, name)),
-        IrStmt::Pipeline { stages, .. } => {
-            stages.iter().all(|st| st.iter().all(|s| stmt_refs_ok(s, name)))
-        }
-        IrStmt::Redirect { inner, .. } => inner.iter().all(|s| stmt_refs_ok(s, name)),
-        IrStmt::Case { clauses, .. } => {
-            clauses.iter().all(|c| c.body.iter().all(|s| stmt_refs_ok(s, name)))
-        }
-        IrStmt::Return(Some(e)) => !expr_has_other_ref(e, name),
-        IrStmt::Exit(Some(e)) => !expr_has_other_ref(e, name),
-        IrStmt::Die { expr, .. } => !expr_has_other_ref(expr, name),
-        IrStmt::Warn { expr, .. } => !expr_has_other_ref(expr, name),
-        IrStmt::SetChildError(e) => !expr_has_other_ref(e, name),
+        | IrStmt::Function { body, .. } => all_stmt_refs(body, name, fuel - 1),
+        IrStmt::Pipeline { stages, .. } => all_stage_refs(stages, name, fuel - 1),
+        IrStmt::Redirect { inner, .. } => all_stmt_refs(inner, name, fuel - 1),
+        IrStmt::Case { clauses, .. } => all_clause_refs(clauses, name, fuel - 1),
+        IrStmt::Return(Some(e)) => !expr_has_other_ref_f(e, name, fuel - 1),
+        IrStmt::Exit(Some(e)) => !expr_has_other_ref_f(e, name, fuel - 1),
+        IrStmt::Die { expr, .. } => !expr_has_other_ref_f(expr, name, fuel - 1),
+        IrStmt::Warn { expr, .. } => !expr_has_other_ref_f(expr, name, fuel - 1),
+        IrStmt::SetChildError(e) => !expr_has_other_ref_f(e, name, fuel - 1),
         IrStmt::WriteFile { path, content, .. } => {
-            !expr_has_other_ref(path, name) && !expr_has_other_ref(content, name)
+            !expr_has_other_ref_f(path, name, fuel - 1)
+                && !expr_has_other_ref_f(content, name, fuel - 1)
         }
         IrStmt::DeclareArray { var, elements, .. } => {
-            var != name && elements.iter().all(|e| !expr_has_other_ref(e, name))
+            var.as_str() != name && all_expr_no_other(elements, name, fuel - 1)
         }
         IrStmt::Try { body, excepts, else_body, finally_body } => {
-            body.iter().all(|s| stmt_refs_ok(s, name))
-                && else_body.iter().all(|s| stmt_refs_ok(s, name))
-                && finally_body.iter().all(|s| stmt_refs_ok(s, name))
-                && excepts.iter().all(|ex| ex.body.iter().all(|s| stmt_refs_ok(s, name)))
+            all_stmt_refs(body, name, fuel - 1)
+                && all_stmt_refs(else_body, name, fuel - 1)
+                && all_stmt_refs(finally_body, name, fuel - 1)
+                && all_except_refs(excepts, name, fuel - 1)
         }
         _ => true,
     }
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_expr_has_other_f(xs@, name@, fuel),
+))]
+fn any_expr_has_other(xs: &[IrExpr], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|a| expr_has_other_ref_f(a, name, fuel - 1))
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_any_interp_has_other_f(xs@, name@, fuel),
+))]
+fn any_interp_has_other(xs: &[crate::ir::InterpPart], name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        true
+    } else {
+        xs.iter().any(|p| match p {
+            crate::ir::InterpPart::Expr(e) => expr_has_other_ref_f(e, name, fuel - 1),
+            _ => false,
+        })
+    }
+}
+
 /// Does the expression contain a reference to `name` that is NOT a
 /// whitelisted `sortedIntJoin`/`sortedBigintJoin` consumer?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_has_other_ref(*e, name@),
+))]
 fn expr_has_other_ref(e: &IrExpr, name: &str) -> bool {
-    match e {
+    expr_has_other_ref_f(e, name, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_has_other_ref_f(*e, name@, fuel),
+    decreases fuel,
+))]
+fn expr_has_other_ref_f(e: &IrExpr, name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        return true;
+    }
+    let r = match e {
         IrExpr::Call { func, args } => {
             // Whitelisted consumer: sortedIntJoin/sortedBigintJoin(name).
-            if (func == "sortedIntJoin" || func == "sortedBigintJoin")
-                && matches!(args.as_slice(), [IrExpr::Str(n, _)] if n == name)
+            if (func.as_str() == "sortedIntJoin" || func.as_str() == "sortedBigintJoin")
+                && matches!(args.as_slice(), [IrExpr::Str(n, _)] if n.as_str() == name)
             {
                 return false;
             }
             // setArray/setArrayAppend(name, ...) in expression position:
             // a write outside an Assign — refuse.
-            if (func == "setArray" || func == "setArrayAppend")
-                && matches!(args.first(), Some(IrExpr::Str(n, _)) if n == name)
+            if (func.as_str() == "setArray" || func.as_str() == "setArrayAppend")
+                && matches!(args.first(), Some(IrExpr::Str(n, _)) if n.as_str() == name)
             {
                 return true;
             }
-            args.iter().any(|a| expr_has_other_ref(a, name))
+            any_expr_has_other(args, name, fuel - 1)
         }
-        IrExpr::Var(n, _) => n == name,
-        IrExpr::Str(n, _) => n == name,
+        IrExpr::Var(n, _) => n.as_str() == name,
+        IrExpr::Str(n, _) => n.as_str() == name,
         IrExpr::BinOp { lhs, rhs, .. } => {
-            expr_has_other_ref(lhs, name) || expr_has_other_ref(rhs, name)
+            expr_has_other_ref_f(lhs, name, fuel - 1)
+                || expr_has_other_ref_f(rhs, name, fuel - 1)
         }
-        IrExpr::Index { var, key } => var == name || expr_has_other_ref(key, name),
+        IrExpr::Index { var, key } => {
+            var.as_str() == name || expr_has_other_ref_f(key, name, fuel - 1)
+        }
         IrExpr::MethodCall { obj, args, .. } => {
-            expr_has_other_ref(obj, name) || args.iter().any(|a| expr_has_other_ref(a, name))
+            expr_has_other_ref_f(obj, name, fuel - 1)
+                || any_expr_has_other(args, name, fuel - 1)
         }
         IrExpr::Ternary { cond, then, else_ } => {
-            expr_has_other_ref(cond, name)
-                || expr_has_other_ref(then, name)
-                || expr_has_other_ref(else_, name)
+            expr_has_other_ref_f(cond, name, fuel - 1)
+                || expr_has_other_ref_f(then, name, fuel - 1)
+                || expr_has_other_ref_f(else_, name, fuel - 1)
         }
         IrExpr::DefinedOr { expr, default } => {
-            expr_has_other_ref(expr, name) || expr_has_other_ref(default, name)
+            expr_has_other_ref_f(expr, name, fuel - 1)
+                || expr_has_other_ref_f(default, name, fuel - 1)
         }
-        IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
-            crate::ir::InterpPart::Expr(e) => expr_has_other_ref(e, name),
-            _ => false,
-        }),
-        IrExpr::Capture { expr, .. } => expr_has_other_ref(expr, name),
-        IrExpr::Array(elems) => elems.iter().any(|e| expr_has_other_ref(e, name)),
+        IrExpr::Interpolate(parts) => any_interp_has_other(parts, name, fuel - 1),
+        IrExpr::Capture { expr, .. } => expr_has_other_ref_f(expr, name, fuel - 1),
+        IrExpr::Array(elems) => any_expr_has_other(elems, name, fuel - 1),
         IrExpr::ArrayComp { iter, elem, cond, .. } => {
-            expr_has_other_ref(iter, name)
-                || expr_has_other_ref(elem, name)
-                || cond.as_ref().map(|c| expr_has_other_ref(c, name)).unwrap_or(false)
+            expr_has_other_ref_f(iter, name, fuel - 1)
+                || expr_has_other_ref_f(elem, name, fuel - 1)
+                || match cond {
+                    Some(c) => expr_has_other_ref_f(c, name, fuel - 1),
+                    None => false,
+                }
         }
-        IrExpr::Arrow(stmts) => !stmts.iter().all(|s| stmt_refs_ok(s, name)),
-        IrExpr::Arith(a, _) => arith_has_other_ref(a, name),
-        IrExpr::Splice(inner) => expr_has_other_ref(inner, name),
-        IrExpr::Lambda { body, .. } => !body.iter().all(|s| stmt_refs_ok(s, name)),
+        IrExpr::Arrow(stmts) => !all_stmt_refs(stmts, name, fuel - 1),
+        IrExpr::Arith(a, _) => arith_has_other_ref_f(a, name, fuel - 1),
+        IrExpr::Splice(inner) => expr_has_other_ref_f(inner, name, fuel - 1),
+        IrExpr::Lambda { body, .. } => !all_stmt_refs(body, name, fuel - 1),
         _ => false,
+    };
+    #[cfg(verus_only)]
+    proof! {
+        assert(r == crate::spec_expr_has_other_ref_f(*e, name@, fuel));
     }
+    r
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arith_has_other_ref(*a, name@),
+))]
 fn arith_has_other_ref(a: &ArithAst, name: &str) -> bool {
+    arith_has_other_ref_f(a, name, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arith_has_other_ref_f(*a, name@, fuel),
+    decreases fuel,
+))]
+fn arith_has_other_ref_f(a: &ArithAst, name: &str, fuel: usize) -> bool {
+    if fuel == 0 {
+        return true;
+    }
     match a {
-        ArithAst::Var(n) | ArithAst::Ident(n) => n == name,
-        ArithAst::Index { var, key } => var == name || arith_has_other_ref(key, name),
+        ArithAst::Var(n) | ArithAst::Ident(n) => n.as_str() == name,
+        ArithAst::Index { var, key } => {
+            var.as_str() == name || arith_has_other_ref_f(key, name, fuel - 1)
+        }
         ArithAst::Bin { lhs, rhs, .. } => {
-            arith_has_other_ref(lhs, name) || arith_has_other_ref(rhs, name)
+            arith_has_other_ref_f(lhs, name, fuel - 1)
+                || arith_has_other_ref_f(rhs, name, fuel - 1)
         }
-        ArithAst::Un { arg, .. } => arith_has_other_ref(arg, name),
+        ArithAst::Un { arg, .. } => arith_has_other_ref_f(arg, name, fuel - 1),
         ArithAst::Cond { test, then, else_ } => {
-            arith_has_other_ref(test, name)
-                || arith_has_other_ref(then, name)
-                || arith_has_other_ref(else_, name)
+            arith_has_other_ref_f(test, name, fuel - 1)
+                || arith_has_other_ref_f(then, name, fuel - 1)
+                || arith_has_other_ref_f(else_, name, fuel - 1)
         }
-        ArithAst::Assign { var, rhs, .. } => var == name || arith_has_other_ref(rhs, name),
-        ArithAst::IncDec { var, .. } => var == name,
-        ArithAst::Cast { arg, .. } => arith_has_other_ref(arg, name),
+        ArithAst::Assign { var, rhs, .. } => {
+            var.as_str() == name || arith_has_other_ref_f(rhs, name, fuel - 1)
+        }
+        ArithAst::IncDec { var, .. } => var.as_str() == name,
+        ArithAst::Cast { arg, .. } => arith_has_other_ref_f(arg, name, fuel - 1),
         _ => false,
     }
 }

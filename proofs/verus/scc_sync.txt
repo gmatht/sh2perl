@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: scc
-# source sha: scc=d735295a7631  proof sha: 25e7addc4588
+# source sha: scc=216b4e5f468d  proof sha: 25e7addc4588
 
 [pins]
 pin pin_capture_edge -> test capture_is_a_call_edge: MAPPED

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: str_splice_fold
-# source sha: str_splice_fold=e23b0864e5f4  proof sha: 8c9ea9fbc2f9
+# source sha: str_splice_fold=3f7d87ec241c  proof sha: 8c9ea9fbc2f9
 
 [pins]
 pin pin_bases_must_match -> test refuses_different_bases: MAPPED

@@ -39,14 +39,23 @@
 //! localised (`None` everywhere), the sound default. A read visible only
 //! through the coarse debug-text fallback likewise yields `None`.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{InterpPart, IrExpr, IrProgram, IrStmt};
 
 /// Names that read the shell status register in the shared call vocabulary.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_status_func(func@),
+))]
 fn status_func(func: &str) -> bool {
-    matches!(
-        func,
-        "lastStatus" | "lastexit" | "lastExit" | "status" | "exitCode"
-    )
+    func == "lastStatus"
+        || func == "lastexit"
+        || func == "lastExit"
+        || func == "status"
+        || func == "exitCode"
 }
 
 fn expr_reads_status(e: &IrExpr, fns: bool) -> bool {
@@ -209,6 +218,9 @@ pub fn program_reads_status(prog: &IrProgram) -> bool {
 /// earlier store live — the sound direction. A false negative costs one
 /// `__sh_rc = …` line; a false positive would drop a store a later `$?`
 /// can observe.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_stmt_definitely_stores_status(*s),
+))]
 pub fn stmt_definitely_stores_status(s: &IrStmt) -> bool {
     match s {
         // A single-target, non-asm assign ends in a status store — except a
@@ -217,7 +229,10 @@ pub fn stmt_definitely_stores_status(s: &IrStmt) -> bool {
         IrStmt::Assign {
             targets, asm, expr, ..
         } => asm.is_none() && targets.len() == 1 && !expr_has_capture(expr),
-        IrStmt::Declare { init, .. } => init.as_ref().map(|e| !expr_has_capture(e)).unwrap_or(true),
+        IrStmt::Declare { init, .. } => match init {
+            Some(e) => !expr_has_capture(e),
+            None => true,
+        },
         IrStmt::DeclareArray { .. } => true,
         IrStmt::Output { .. } => true,
         IrStmt::WriteFile { .. } => true,
@@ -238,6 +253,10 @@ pub fn stmt_definitely_stores_status(s: &IrStmt) -> bool {
 /// Does this expression hold a command substitution? The backend renders it
 /// as `__sh_bash(…)`/`__sh_cap(…)` and does not write the status register for
 /// it, so a statement containing one cannot be assumed to store the status.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_has_capture(*e),
+))]
 fn expr_has_capture(e: &IrExpr) -> bool {
     let d = format!("{e:?}");
     d.contains("Capture")
@@ -249,16 +268,19 @@ fn expr_has_capture(e: &IrExpr) -> bool {
 /// A statement-position expression: the renderer's arms all record a
 /// status except the pure-print shapes (`grepMatches`, the pipeline
 /// fallback) and `redirect` (which re-enters the statement arms).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_definitely_stores_status(*e),
+))]
 pub fn expr_definitely_stores_status(e: &IrExpr) -> bool {
     match e {
         // both arith statement arms store a boolean rc
         IrExpr::Arith(_, _) => true,
-        IrExpr::Call { func, .. } => !matches!(
-            func.as_str(),
+        IrExpr::Call { func, .. } => {
+            let f = func.as_str();
             // pure-print arms, the pipeline fallback, and the fnValue
             // TODO stub all return without writing the status
-            "grepMatches" | "pipeline" | "redirect" | "fnValue"
-        ),
+            !(f == "grepMatches" || f == "pipeline" || f == "redirect" || f == "fnValue")
+        }
         _ => true,
     }
 }

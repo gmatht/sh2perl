@@ -94,6 +94,11 @@
 //! unset/`shir` target is the byte-pinned embed/A1-export path (the
 //! split-in-place precedent — never rewrite there).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{BinOpKind, Decl, InterpPart, IrCaseClause, IrExpr, IrStmt, StrStyle};
 use crate::shir::{classify_case_pat, is_reserved_var, split_case_alternatives, CasePat};
 
@@ -306,27 +311,13 @@ fn lower_case(disc: &IrExpr, clauses: &[IrCaseClause]) -> Option<IrStmt> {
                 None => return no(&format!("pattern refuses: {alt:?} (pat {p:?})")),
             };
             match cls {
-                    CasePat::Any => uncond = true,
-                    CasePat::Exact(s) => alts.push(exact_cond(disc, &s)),
-                    CasePat::Prefix(s) => alts.push(affix_cond(disc, "strHasPrefix", &s)),
-                    CasePat::Suffix(s) => alts.push(affix_cond(disc, "strHasSuffix", &s)),
-                    CasePat::Substr(s) => alts.push(affix_cond(disc, "contains", &s)),
-                    // A glob beyond the four string-op shapes (char
-                    // classes, `?`, mid-star): ONE shared predicate over
-                    // the backend's own glob engine. Targets without a
-                    // `globMatch` arm refuse the whole case, exactly the
-                    // pre-globMatch behaviour — the backend's own case
-                    // render (rust fnmatch / perl regex / estree
-                    // caseMatch) keeps it.
-                    CasePat::Glob(_) => {
-                        if glob_target_ok() {
-                            alts.push(glob_cond(disc, &alt));
-                        } else {
-                            return no(&format!("glob pattern (no globMatch arm for target): {alt:?}"));
-                        }
-                    }
-                }
+                CasePat::Any => uncond = true,
+                other => match pattern_cond(disc, other, &alt, glob_target_ok()) {
+                    Some(c) => alts.push(c),
+                    None => return no(&format!("glob pattern (no globMatch arm for target): {alt:?}")),
+                },
             }
+        }
         }
         if uncond {
             // `*` (possibly among alternatives): everything from here
@@ -401,6 +392,39 @@ fn classify_pattern(raw: &str) -> Option<CasePat> {
     classify_case_pat(raw)
 }
 
+/// One classified pattern alternative to its lowered condition (None for
+/// `Any`, and for a `Glob` when the target has no `globMatch` arm).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_pattern_cond_ok(*disc, cls, alt@, glob_ok, r),
+))]
+fn pattern_cond(
+    disc: &IrExpr,
+    cls: CasePat,
+    alt: &str,
+    glob_ok: bool,
+) -> Option<IrExpr> {
+    match cls {
+        CasePat::Exact(s) => Some(exact_cond(disc, &s)),
+        CasePat::Prefix(s) => Some(affix_cond(disc, "strHasPrefix", &s)),
+        CasePat::Suffix(s) => Some(affix_cond(disc, "strHasSuffix", &s)),
+        CasePat::Substr(s) => Some(affix_cond(disc, "contains", &s)),
+        // A glob beyond the four string-op shapes (char classes, `?`,
+        // mid-star): ONE shared predicate over the backend's own glob
+        // engine. Targets without a `globMatch` arm refuse the whole
+        // case, exactly the pre-globMatch behaviour — the backend's own
+        // case render (rust fnmatch / perl regex / estree caseMatch)
+        // keeps it.
+        CasePat::Glob(_) => {
+            if glob_ok {
+                Some(glob_cond(disc, alt))
+            } else {
+                None
+            }
+        }
+        CasePat::Any => None,
+    }
+}
+
 /// The bind's init: TEXT-shaped subjects bind verbatim, everything
 /// else is wrapped in the `Interpolate` that is its expansion
 /// (`$((…))` → `"$((…))"`, `$RANDOM` → `"$RANDOM"`). bash's case word
@@ -413,6 +437,9 @@ fn classify_pattern(raw: &str) -> Option<CasePat> {
 /// string-compare arm is never taken). `Capture`/`Interpolate`/`Str`
 /// already render as text everywhere (and the
 /// `impure_discriminant_binds_once` test pins the Capture shape).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_bind_init_ok(*disc, r),
+))]
 fn bind_init(disc: &IrExpr) -> IrExpr {
     match disc {
         IrExpr::Str(..) | IrExpr::Interpolate(..) | IrExpr::Capture { .. } => disc.clone(),
@@ -421,6 +448,9 @@ fn bind_init(disc: &IrExpr) -> IrExpr {
 }
 
 /// `Not(disc ne lit)` — exact string equality (see module docs).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_exact_cond_ok(*disc, lit@, r),
+))]
 fn exact_cond(disc: &IrExpr, lit: &str) -> IrExpr {
     not_wrap(IrExpr::BinOp {
         op: BinOpKind::Ne,
@@ -431,6 +461,9 @@ fn exact_cond(disc: &IrExpr, lit: &str) -> IrExpr {
 
 /// `strHasPrefix` / `strHasSuffix` / `contains` over the discriminant
 /// and a byte-verbatim literal — the shared test-lowering primitives.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_affix_cond_ok(*disc, func@, lit@, r),
+))]
 fn affix_cond(disc: &IrExpr, func: &str, lit: &str) -> IrExpr {
     IrExpr::Call {
         func: func.to_string(),
@@ -445,6 +478,9 @@ fn affix_cond(disc: &IrExpr, func: &str, lit: &str) -> IrExpr {
 /// docs). The PATTERN is the raw (unquoted — a quoted pattern is an
 /// Exact) glob text: it passes verbatim to whichever glob engine the
 /// accepting backend already owns, so no translation can diverge.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_glob_cond_ok(*disc, pat@, r),
+))]
 fn glob_cond(disc: &IrExpr, pat: &str) -> IrExpr {
     IrExpr::Call {
         func: "globMatch".to_string(),
@@ -472,20 +508,120 @@ fn glob_target_ok() -> bool {
 /// evaluation (bash evaluates the case word ONCE). Reserved bash
 /// specials refuse — the runtime re-reads them live (`RANDOM` draws a
 /// fresh number per read), where bash pins ONE value at case entry.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_pure_subject(*e),
+))]
 fn pure_subject(e: &IrExpr) -> bool {
-    match e {
+    pure_subject_f(e, usize::MAX)
+}
+
+/// One interpolation part of the purity walk.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_part_pure_f(*p, fuel),
+    decreases fuel,
+))]
+fn pure_part_f(p: &InterpPart, fuel: usize) -> bool {
+    match p {
+        InterpPart::Lit(_) => true,
+        InterpPart::Expr(inner) => {
+            if fuel < 2 {
+                return false;
+            }
+            pure_subject_f(inner, fuel - 1)
+        }
+    }
+}
+
+/// Fuel-bounded purity walk. The wrapper passes `usize::MAX`; the cutoff
+/// is unreachable on physical expressions (same pattern as
+/// `inline_pure_fns`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_pure_subject_f(*e, fuel),
+    decreases fuel,
+))]
+fn pure_subject_f(e: &IrExpr, fuel: usize) -> bool {
+    match *e {
         IrExpr::Str(..) | IrExpr::Int(_) => true,
-        IrExpr::Var(name, _) => !is_reserved_var(name),
-        IrExpr::Index { key, .. } => pure_subject(key),
+        IrExpr::Var(ref name, _) => !is_reserved_var(name.as_str()),
+        IrExpr::Index { ref key, .. } => {
+            if fuel < 2 {
+                false
+            } else {
+                pure_subject_f(key, fuel - 1)
+            }
+        }
         // `"$1"` — the dominant case subject: quoted interpolation of
         // pure reads is a pure read (each Expr part must be one too —
         // `"${v:-$(cmd)}"` carries a Capture and refuses through it)
-        IrExpr::Interpolate(parts) => parts
-            .iter()
-            .all(|p| match p {
-                InterpPart::Lit(_) => true,
-                InterpPart::Expr(inner) => pure_subject(inner),
-            }),
+        IrExpr::Interpolate(ref parts) => {
+            if fuel < 2 {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(!crate::spec_pure_subject_f(*e, fuel));
+                }
+                return false;
+            }
+            let part_fuel = fuel - 1;
+            #[cfg(verus_only)]
+            proof! {
+                assert(fuel >= 2);
+                assert(part_fuel >= 1);
+                assert(part_fuel < fuel);
+            }
+            let mut i = 0;
+            #[cfg_attr(verus_only, verus_spec(invariant
+                0 <= i <= parts@.len(),
+                fuel >= 2,
+                part_fuel == fuel - 1,
+                match *e {
+                    IrExpr::Interpolate(ps) => ps@ == parts@,
+                    _ => false,
+                },
+                forall|j: int| 0 <= j < i
+                    ==> crate::spec_part_pure_f(parts@[j], part_fuel),
+                decreases parts@.len() - i,
+            ))]
+            while i < parts.len() {
+                let pure = pure_part_f(&parts[i], part_fuel);
+                if !pure {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(0 <= i < parts@.len());
+                        assert(!crate::spec_part_pure_f(parts@[i as int], part_fuel));
+                        assert(!(forall|j: int| 0 <= j < parts@.len()
+                            ==> crate::spec_part_pure_f(parts@[j], part_fuel)));
+                        assert(fuel >= 2);
+                        assert(part_fuel == (fuel - 1) as usize);
+                        assert(!crate::spec_part_pure_f(
+                            parts@[i as int], (fuel - 1) as usize));
+                        assert(!(forall|j: int| 0 <= j < parts@.len()
+                            ==> crate::spec_part_pure_f(
+                                parts@[j], (fuel - 1) as usize)));
+                        reveal_with_fuel(crate::spec_pure_subject_f, 2);
+                        assert(!crate::spec_pure_subject_f(*e, fuel));
+                    }
+                    return false;
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::spec_part_pure_f(parts@[i as int], part_fuel));
+                }
+                i += 1;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(i == parts.len());
+                assert forall|j: int| 0 <= j < parts@.len()
+                    implies crate::spec_part_pure_f(parts@[j], part_fuel) by {
+                    assert(j < i);
+                };
+                reveal_with_fuel(crate::spec_pure_subject_f, 2);
+                assert(crate::spec_pure_subject_f(*e, fuel));
+            }
+            true
+        }
         // The optimizer's DCE-safe lowering of a plain `$name` read:
         // `getVar("name")`. A read, not a draw — every backend renders
         // it back as the variable itself (rust's var-tracking sees
@@ -493,10 +629,11 @@ fn pure_subject(e: &IrExpr) -> bool {
         // `var_read`), so re-reading per condition observes the same
         // value a single pre-case binding would. Volatile specials are
         // refused by name, exactly like the `Var` arm above.
-        IrExpr::Call { func, args } => {
-            func == "getVar"
-                && match args.as_slice() {
-                    [IrExpr::Str(name, _)] => !name.is_empty() && !is_reserved_var(name),
+        IrExpr::Call { ref func, ref args } => {
+            func.as_str() == "getVar"
+                && args.len() == 1
+                && match &args[0] {
+                    IrExpr::Str(name, _) => !name.is_empty() && !is_reserved_var(name.as_str()),
                     _ => false,
                 }
         }

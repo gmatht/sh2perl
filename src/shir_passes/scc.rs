@@ -27,6 +27,9 @@
 //! ..)` and `$(f ..)` captures). Output is deterministic: nodes are
 //! visited in sorted order and each SCC is a sorted set.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ir::{IrExpr, IrProgram, IrStmt};
@@ -139,6 +142,28 @@ fn collect_stmt(st: &IrStmt, out: &mut HashSet<String>, defined: &BTreeSet<Strin
     }
 }
 
+/// The call-graph target of an `exec("f", ..)` / `fnCall("f", ..)` call:
+/// the first argument when it is a string literal. Returns `None` for every
+/// other call shape (including a non-literal first argument).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        match r {
+            Some(s) => crate::spec_call_target(func@, args@) == Some(s@),
+            None => crate::spec_call_target(func@, args@).is_none(),
+        },
+))]
+fn call_target<'a>(func: &str, args: &'a [IrExpr]) -> Option<&'a str> {
+    if func == "exec" || func == "fnCall" {
+        // `exec("f", [args])` / `fnCall("f", [args])` — the first arg is
+        // the callee name (a bare `f` call may carry no args array at all:
+        // `[Str("f")]`).
+        if let Some(IrExpr::Str(fname, _)) = args.first() {
+            return Some(fname.as_str());
+        }
+    }
+    None
+}
+
 fn collect_expr(e: &IrExpr, out: &mut HashSet<String>, defined: &BTreeSet<String>) {
     match e {
         IrExpr::Capture { expr, .. } => {
@@ -151,13 +176,8 @@ fn collect_expr(e: &IrExpr, out: &mut HashSet<String>, defined: &BTreeSet<String
             }
         }
         IrExpr::Call { func, args } => {
-            if matches!(func.as_str(), "exec" | "fnCall") {
-                // `exec("f", [args])` / `fnCall("f", [args])` — the
-                // first arg is the callee name (a bare `f` call may
-                // carry no args array at all: `[Str("f")]`).
-                if let [IrExpr::Str(fname, _), ..] = args.as_slice() {
-                    out.insert(fname.clone());
-                }
+            if let Some(fname) = call_target(func, args) {
+                out.insert(fname.to_string());
             }
             for a in args {
                 collect_expr(a, out, defined);
@@ -225,6 +245,26 @@ pub fn build_call_graph_stmts(stmts: &[IrStmt]) -> CallGraph {
     g
 }
 
+/// The Tarjan root test: a node roots an SCC when its lowlink equals its
+/// discovery index.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (lowlink == index),
+))]
+fn scc_root(lowlink: usize, index: usize) -> bool {
+    lowlink == index
+}
+
+/// The Tarjan lowlink update: parent/back-edge lowlink becomes the minimum
+/// of the current lowlink and the other candidate.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == if cur <= other { cur } else { other },
+        r <= cur,
+))]
+fn lower_lowlink(cur: usize, other: usize) -> usize {
+    cur.min(other)
+}
+
 /// Tarjan's strongly-connected-components algorithm (iterative).
 ///
 /// Returns the SCCs as sorted sets, in the order their roots are
@@ -278,11 +318,11 @@ pub fn tarjan_sccs(graph: &CallGraph) -> Vec<BTreeSet<String>> {
                 } else if *on_stack.get(w).unwrap_or(&false) {
                     let v_low = lowlink[&v];
                     let w_idx = index[w];
-                    lowlink.insert(v, v_low.min(w_idx));
+                    lowlink.insert(v, lower_lowlink(v_low, w_idx));
                 }
             } else {
                 // done with v: if v is an SCC root, pop it
-                if lowlink[&v] == index[&v] {
+                if scc_root(lowlink[&v], index[&v]) {
                     let mut comp = BTreeSet::new();
                     loop {
                         let w = stack.pop().unwrap();
@@ -299,7 +339,7 @@ pub fn tarjan_sccs(graph: &CallGraph) -> Vec<BTreeSet<String>> {
                 if let Some(&(parent, _)) = frame.last() {
                     let p_low = lowlink[&parent];
                     let v_low = lowlink[&v];
-                    lowlink.insert(parent, p_low.min(v_low));
+                    lowlink.insert(parent, lower_lowlink(p_low, v_low));
                 }
             }
         }

@@ -74,6 +74,11 @@
 use crate::ir::{IrExpr, IrProgram, IrStmt, IrType, InterpPart};
 use std::collections::HashSet;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 /// Fold provable-no-op word splits program-wide. Returns true when it
 /// changed anything. Idempotent: a second call returns false.
 pub fn fold_trivial_splits(prog: &mut IrProgram) -> bool {
@@ -141,9 +146,54 @@ impl Fold<'_> {
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_whitespace_free(s@),
+))]
 fn whitespace_free(s: &str) -> bool {
-    !s.chars()
-        .any(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r')
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        forall|j: int| 0 <= j < i ==> !crate::spec_is_ifs_ws(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        let c = cs[i];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_is_ifs_ws(cs@[i as int]));
+                assert(!crate::spec_whitespace_free(s@));
+            }
+            return false;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::spec_is_ifs_ws(cs@[i as int]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 0 <= j < s@.len()
+            implies !crate::spec_is_ifs_ws(s@[j]) by {
+            assert(0 <= j < cs@.len());
+        };
+        assert(crate::spec_whitespace_free(s@));
+    }
+    true
+}
+
+/// HashSet membership as a trusted contract under Verus (std HashSet is
+/// not modelled); normal builds call `contains` directly.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_set_contains(set, name@),
+))]
+fn set_contains(set: &HashSet<String>, name: &str) -> bool {
+    set.contains(name)
 }
 
 /// Is `e`'s value provably NON-EMPTY?
@@ -159,49 +209,319 @@ fn whitespace_free(s: &str) -> bool {
 /// A nospace STRING variable is deliberately NOT here: the verdict proves its
 /// text has no blanks, never that it is non-empty — `z=""` is exactly that
 /// case, and folding it is the measured bug.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_nonempty_f(*e, tagged, int_vars, crate::spec_fuel()),
+))]
 fn expr_nonempty(e: &IrExpr, tagged: &HashSet<String>, int_vars: &HashSet<String>) -> bool {
+    expr_nonempty_f(e, tagged, int_vars, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_expr_nonempty_f(*e, tagged, int_vars, fuel),
+    decreases fuel,
+))]
+fn expr_nonempty_f(
+    e: &IrExpr,
+    tagged: &HashSet<String>,
+    int_vars: &HashSet<String>,
+    fuel: usize,
+) -> bool {
     match e {
         IrExpr::Str(s, _) => !s.is_empty(),
         IrExpr::Int(_) => true,
         // Decimal text, never empty (an aborting arith yields no word list).
         IrExpr::Arith(_, _) | IrExpr::BinOp { .. } => true,
-        IrExpr::Var(name, _) | IrExpr::Ident(name) => int_vars.contains(name),
-        IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
-            InterpPart::Lit(s) => !s.is_empty(),
-            InterpPart::Expr(x) => expr_nonempty(x, tagged, int_vars),
-        }),
-        IrExpr::Call { func, args } => match func.as_str() {
-            "getVar" => matches!(args.first(), Some(IrExpr::Str(n, _)) if int_vars.contains(n)),
-            "arith" => true,
-            "param" => matches!(args.first(), Some(IrExpr::Str(op, _)) if op == "len"),
-            _ => false,
-        },
+        IrExpr::Var(name, _) | IrExpr::Ident(name) => set_contains(int_vars, name),
+        IrExpr::Interpolate(parts) => {
+            if fuel < 3 {
+                false
+            } else {
+                expr_parts_nonempty_f(parts, tagged, int_vars, fuel - 1)
+            }
+        }
+        IrExpr::Call { func, args } => {
+            let f = func.as_str();
+            if f == "getVar" {
+                match args.first() {
+                    Some(IrExpr::Str(n, _)) => set_contains(int_vars, n),
+                    _ => false,
+                }
+            } else if f == "arith" {
+                true
+            } else if f == "param" {
+                match args.first() {
+                    Some(IrExpr::Str(op, _)) => op.as_str() == "len",
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_part_nonempty_f(*p, tagged, int_vars, fuel),
+    decreases fuel,
+))]
+fn expr_part_nonempty_f(
+    p: &InterpPart,
+    tagged: &HashSet<String>,
+    int_vars: &HashSet<String>,
+    fuel: usize,
+) -> bool {
+    match p {
+        InterpPart::Lit(s) => !s.is_empty(),
+        InterpPart::Expr(x) => {
+            if fuel < 2 {
+                false
+            } else {
+                expr_nonempty_f(x, tagged, int_vars, fuel - 1)
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 2,
+    ensures r == crate::spec_parts_nonempty_f(parts@, tagged, int_vars, fuel),
+    decreases fuel,
+))]
+fn expr_parts_nonempty_f(
+    parts: &Vec<InterpPart>,
+    tagged: &HashSet<String>,
+    int_vars: &HashSet<String>,
+    fuel: usize,
+) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        fuel >= 2,
+        0 <= i <= parts@.len(),
+        found == (exists|j: int| 0 <= j < i
+            && crate::spec_part_nonempty_f(parts@[j], tagged, int_vars,
+                (fuel - 1) as usize)),
+        decreases parts@.len() - i,
+    ))]
+    while i < parts.len() {
+        let this = expr_part_nonempty_f(&parts[i], tagged, int_vars, fuel - 1);
+        #[cfg(verus_only)]
+        proof! {
+            assert(this == crate::spec_part_nonempty_f(
+                parts@[i as int], tagged, int_vars, (fuel - 1) as usize));
+            if this {
+                assert(exists|j: int| 0 <= j < i + 1
+                    && crate::spec_part_nonempty_f(parts@[j], tagged, int_vars,
+                        (fuel - 1) as usize));
+            } else if found {
+                let j = choose|j: int| 0 <= j < i
+                    && crate::spec_part_nonempty_f(parts@[j], tagged, int_vars,
+                        (fuel - 1) as usize);
+                assert(0 <= j < i + 1
+                    && crate::spec_part_nonempty_f(parts@[j], tagged, int_vars,
+                        (fuel - 1) as usize));
+            } else {
+                assert(!(exists|j: int| 0 <= j < i + 1
+                    && crate::spec_part_nonempty_f(parts@[j], tagged, int_vars,
+                        (fuel - 1) as usize))) by {
+                    assert forall|j: int| 0 <= j < i + 1
+                        implies !crate::spec_part_nonempty_f(parts@[j], tagged,
+                            int_vars, (fuel - 1) as usize) by {
+                        if j < i {
+                        } else {
+                            assert(j == i);
+                        }
+                    };
+                };
+            }
+        }
+        found = found || this;
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(fuel >= 2);
+        assert(i as int == parts@.len());
+        assert(found == (exists|j: int| 0 <= j < parts@.len()
+            && crate::spec_part_nonempty_f(parts@[j], tagged, int_vars,
+                (fuel - 1) as usize)));
+        reveal_with_fuel(crate::spec_parts_nonempty_f, 1);
+        if found {
+            assert(exists|j: int| 0 <= j < parts@.len()
+                && crate::spec_part_nonempty_f(parts@[j], tagged, int_vars,
+                    (fuel - 1) as usize));
+            assert(crate::spec_parts_nonempty_f(parts@, tagged, int_vars, fuel));
+        } else {
+            assert(!(exists|j: int| 0 <= j < parts@.len()
+                && crate::spec_part_nonempty_f(parts@[j], tagged, int_vars,
+                    (fuel - 1) as usize)));
+            assert(!crate::spec_parts_nonempty_f(parts@, tagged, int_vars, fuel));
+        }
+    }
+    found
+}
+
 /// Is `e`'s value provably free of IFS whitespace? (Local mirror of
 /// `shir.rs::expr_nospace`, keyed on this pass's tag set.)
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_nospace_f(*e, tagged, crate::spec_fuel()),
+))]
 fn expr_nospace(e: &IrExpr, tagged: &HashSet<String>) -> bool {
+    expr_nospace_f(e, tagged, usize::MAX)
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_expr_nospace_f(*e, tagged, fuel),
+    decreases fuel,
+))]
+fn expr_nospace_f(e: &IrExpr, tagged: &HashSet<String>, fuel: usize) -> bool {
     match e {
         IrExpr::Int(_) => true,
         // A numeric result is decimal text.
         IrExpr::Arith(_, _) | IrExpr::BinOp { .. } => true,
         IrExpr::Str(s, _) => whitespace_free(s),
-        IrExpr::Var(name, _) | IrExpr::Ident(name) => tagged.contains(name),
-        IrExpr::Interpolate(parts) => parts.iter().all(|p| match p {
-            InterpPart::Lit(s) => whitespace_free(s),
-            InterpPart::Expr(x) => expr_nospace(x, tagged),
-        }),
-        IrExpr::Call { func, args } => match func.as_str() {
-            "getVar" => matches!(args.first(), Some(IrExpr::Str(n, _)) if tagged.contains(n)),
-            "arith" => true,
-            // `${#x}` — a length is decimal digits.
-            "param" => matches!(args.first(), Some(IrExpr::Str(op, _)) if op == "len"),
-            _ => false,
-        },
+        IrExpr::Var(name, _) | IrExpr::Ident(name) => set_contains(tagged, name),
+        IrExpr::Interpolate(parts) => {
+            if fuel < 3 {
+                false
+            } else {
+                expr_parts_nospace_f(parts, tagged, fuel - 1)
+            }
+        }
+        IrExpr::Call { func, args } => {
+            let f = func.as_str();
+            if f == "getVar" {
+                match args.first() {
+                    Some(IrExpr::Str(n, _)) => set_contains(tagged, n),
+                    _ => false,
+                }
+            } else if f == "arith" {
+                true
+            } else if f == "param" {
+                // `${#x}` — a length is decimal digits.
+                match args.first() {
+                    Some(IrExpr::Str(op, _)) => op.as_str() == "len",
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
         _ => false,
     }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 1,
+    ensures r == crate::spec_part_nospace_f(*p, tagged, fuel),
+    decreases fuel,
+))]
+fn expr_part_nospace_f(p: &InterpPart, tagged: &HashSet<String>, fuel: usize) -> bool {
+    match p {
+        InterpPart::Lit(s) => whitespace_free(s),
+        InterpPart::Expr(x) => {
+            if fuel < 2 {
+                false
+            } else {
+                expr_nospace_f(x, tagged, fuel - 1)
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires fuel >= 2,
+    ensures r == crate::spec_parts_nospace_f(parts@, tagged, fuel),
+    decreases fuel,
+))]
+fn expr_parts_nospace_f(parts: &Vec<InterpPart>, tagged: &HashSet<String>, fuel: usize) -> bool {
+    let mut ok = true;
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        fuel >= 2,
+        0 <= i <= parts@.len(),
+        ok == (forall|j: int| 0 <= j < i
+            ==> crate::spec_part_nospace_f(parts@[j], tagged,
+                (fuel - 1) as usize)),
+        decreases parts@.len() - i,
+    ))]
+    while i < parts.len() {
+        let this = expr_part_nospace_f(&parts[i], tagged, fuel - 1);
+        #[cfg(verus_only)]
+        proof! {
+            assert(this == crate::spec_part_nospace_f(
+                parts@[i as int], tagged, (fuel - 1) as usize));
+            if ok && this {
+                assert forall|j: int| 0 <= j < i + 1
+                    implies crate::spec_part_nospace_f(parts@[j], tagged,
+                        (fuel - 1) as usize) by {
+                    if j < i {
+                    } else {
+                        assert(j == i);
+                    }
+                };
+            } else if !this {
+                assert(!crate::spec_part_nospace_f(
+                    parts@[i as int], tagged, (fuel - 1) as usize));
+            } else {
+                let j = choose|j: int| 0 <= j < i
+                    && !crate::spec_part_nospace_f(parts@[j], tagged,
+                        (fuel - 1) as usize);
+                assert(0 <= j < i + 1
+                    && !crate::spec_part_nospace_f(parts@[j], tagged,
+                        (fuel - 1) as usize));
+            }
+        }
+        ok = ok && this;
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(fuel >= 2);
+        assert(i as int == parts@.len());
+        assert(ok == (forall|j: int| 0 <= j < parts@.len()
+            ==> crate::spec_part_nospace_f(parts@[j], tagged,
+                (fuel - 1) as usize)));
+        reveal_with_fuel(crate::spec_parts_nospace_f, 1);
+        if ok {
+            assert(forall|j: int| 0 <= j < parts@.len()
+                ==> crate::spec_part_nospace_f(parts@[j], tagged,
+                    (fuel - 1) as usize));
+            assert(crate::spec_parts_nospace_f(parts@, tagged, fuel));
+        } else {
+            let j = choose|j: int| 0 <= j < parts@.len()
+                && !crate::spec_part_nospace_f(parts@[j], tagged,
+                    (fuel - 1) as usize);
+            assert(0 <= j < parts@.len()
+                && !crate::spec_part_nospace_f(parts@[j], tagged,
+                    (fuel - 1) as usize));
+            assert(!crate::spec_parts_nospace_f(parts@, tagged, fuel));
+        }
+    }
+    ok
+}
+
+/// The fold gate for one call node: `split` with one argument, allowed in
+/// this position, and the argument proven whitespace-free AND non-empty.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_split_foldable(func@, args@, elem_ok, tagged, int_vars),
+))]
+fn split_foldable(
+    func: &str,
+    args: &[IrExpr],
+    elem_ok: bool,
+    tagged: &HashSet<String>,
+    int_vars: &HashSet<String>,
+) -> bool {
+    func == "split"
+        && elem_ok
+        && args.len() == 1
+        && expr_nospace(&args[0], tagged)
+        && expr_nonempty(&args[0], tagged, int_vars)
 }
 
 fn fold_expr(e: &mut IrExpr, f: &mut Fold, elem_of: Option<&str>) {
@@ -239,10 +559,13 @@ fn fold_expr(e: &mut IrExpr, f: &mut Fold, elem_of: Option<&str>) {
             // Whitespace-freedom alone collapses an empty unquoted expansion
             // (zero fields) onto a bare word (one empty field) — see the
             // module doc's measured table.
-            let foldable = args.len() == 1
-                && expr_nospace(&args[0], f.tagged)
-                && expr_nonempty(&args[0], f.tagged, f.int_vars);
-            if func == "split" && elem_ok && foldable {
+            if split_foldable(
+                func.as_str(),
+                args.as_slice(),
+                elem_ok,
+                f.tagged,
+                f.int_vars,
+            ) {
                 let inner = args.remove(0);
                 *e = inner;
                 f.changed = true;

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: split_fold
-# source sha: split_fold=e13ea7d0f885  proof sha: 4ac8f758edfb
+# source sha: split_fold=45e090c043e8  proof sha: 4ac8f758edfb
 
 [pins]
 pin pin_custom_ifs_gate -> test custom_ifs_blocks_the_fold: MAPPED
