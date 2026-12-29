@@ -645,8 +645,10 @@ fn arithmetic_substitution_file_name_may_be_an_array_element() {
 }
 
 /// `cat <<EOF\n${VAR} more ${VAR2} text\nEOF` — an interpolating heredoc is a
-/// stdin PAYLOAD value (`getVar` reads), not shell text handed to `bash -c`
-/// with `__HEREDOC__`. Plain variables, so no parser is needed.
+/// value, not shell text handed to `bash -c` with `__HEREDOC__`. Here both
+/// variables expand to literal text before rendering, so the shared
+/// `cat_heredoc` fold lifts the whole heredoc to a native `Output` print;
+/// dynamic payloads (e.g. `$1`/`$?`) still ride `__sh_here` as stdin.
 #[test]
 fn an_interpolating_heredoc_is_a_value_not_shell_text() {
     let py = render_and_compare(
@@ -654,8 +656,8 @@ fn an_interpolating_heredoc_is_a_value_not_shell_text() {
         "VAR=hello\nVAR2=world\ncat <<EOF\n${VAR} more ${VAR2} text\nEOF\n",
     );
     assert!(
-        py.contains("__sh_here([\"cat\"], "),
-        "the body rides the argv's stdin:\n{py}"
+        py.contains("print(\"hello more world text\\n\", end=\"\")"),
+        "the expanded heredoc is a native print:\n{py}"
     );
     assert!(
         !py.contains("__HEREDOC__") && !py.contains("__sh_bash("),
@@ -1066,3 +1068,4 @@ fn output_statement_positional_arithmetic_is_guarded() {
         "no __sh_bash_in fallback for printed arithmetic:\n{py}"
     );
 }
+
