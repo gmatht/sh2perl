@@ -2061,6 +2061,18 @@ impl Render {
             return None;
         };
         match func.as_str() {
+            "subshell" | "group" => {
+                let inner = match args.first()? {
+                    IrExpr::Arrow(a) => a.clone(),
+                    _ => return None,
+                };
+                // ONE command only: a multi-statement subshell keeps its
+                // own shell text (the pipeline seam in the other dialect).
+                if inner.len() != 1 {
+                    return None;
+                }
+                Some(self.stage_dialect_list(&inner)?)
+            }
             "whileLoop" | "whileLoopSync" => {
                 let cond = match args.first()? {
                     IrExpr::Arrow(c) => match c.as_slice() {
@@ -2110,10 +2122,18 @@ impl Render {
                         });
                     }
                 }
-                Some(vec![IrStmt::Redirect {
-                    inner: self.stage_dialect_list(&inner)?,
-                    redirects,
-                }])
+                // `3>&-` / `5<&-` only close a descriptor; a native child
+                // already starts with those closed, so the wrapper is a
+                // no-op and the inner stage stands on its own.
+                let redirects: Vec<_> = redirects
+                    .into_iter()
+                    .filter(|r| !Self::redirect_shuts_fd(r))
+                    .collect();
+                let inner = self.stage_dialect_list(&inner)?;
+                if redirects.is_empty() {
+                    return Some(inner);
+                }
+                Some(vec![IrStmt::Redirect { inner, redirects }])
             }
             _ => None,
         }
@@ -8687,6 +8707,145 @@ impl Render {
         })
     }
     /// `$(cmd < file)` — bash -c capture fallback for a redirect body.
+    /// True for a redirect that only CLOSES a descriptor (`3>&-`, `5<&-`,
+    /// target `-`): a child process already has that descriptor shut, so the
+    /// redirect adds nothing to a native run.
+    fn redirect_shuts_fd(r: &crate::ir::IrRedirect) -> bool {
+        match &r.target {
+            IrExpr::Str(s, _) => s == "-" || (s.starts_with('&') && s.ends_with('-')),
+            IrExpr::Var(n, _) => n == "-",
+            _ => false,
+        }
+    }
+
+    /// `$( ( gzip …; gzip … ) 3>&- </dev/null )` — a subshell group of plain
+    /// external programs, run in sequence with their stdout concatenated.
+    /// Each command is a one-stage `__sh_pipe_in`; a stderr `/dev/null`
+    /// discard and one shared fd-0 input file ride that helper's clauses.
+    /// Refuses every other shape (a builtin head, a redirect other than the
+    /// input file, a non-command statement): the shell-text fallback stays.
+    fn native_group_capture(
+        &mut self,
+        inner: &[IrStmt],
+        redirects: &[crate::ir::IrRedirect],
+    ) -> Option<String> {
+        // Unwrap the Call-dialect group wrapper (`subshell(Arrow[...])`) so
+        // the body's statements are validated as the group's commands.
+        let mut flat: Vec<IrStmt> = Vec::new();
+        for st in inner {
+            match st {
+                IrStmt::Expr(IrExpr::Call { func, args })
+                    if func == "subshell" || func == "group" =>
+                {
+                    let Some(IrExpr::Arrow(b)) = args.first() else {
+                        return None;
+                    };
+                    flat.extend(Self::flatten_subs(b));
+                }
+                other => flat.push(other.clone()),
+            }
+        }
+        let inner = flat.as_slice();
+        if inner.len() < 2 {
+            return None;
+        }
+        // Only one shared fd-0 input file (or nothing) on the group.
+        let mut group_in: Option<String> = None;
+        for r in redirects {
+            if Self::redirect_shuts_fd(r) {
+                continue;
+            }
+            let fd = if matches!(r.mode.as_str(), "r" | "herestring" | "heredoc") {
+                r.fd.unwrap_or(0)
+            } else {
+                r.fd.unwrap_or(1)
+            };
+            if fd == 0
+                && r.mode == "r"
+                && !matches!(&r.target, IrExpr::Str(s, _) if s.starts_with('&'))
+            {
+                if group_in.is_some() {
+                    return None;
+                }
+                group_in = Some(self.expr(&r.target));
+                continue;
+            }
+            return None;
+        }
+        // Validate every statement before rendering any of them, so a
+        // refusal leaves no side effects behind.
+        let mut calls: Vec<(&IrExpr, bool)> = Vec::new();
+        let mut any_err = false;
+        for st in inner {
+            let (call, st_reds): (&IrExpr, &[crate::ir::IrRedirect]) = match st {
+                IrStmt::Redirect {
+                    inner: st_inner,
+                    redirects,
+                } => {
+                    let [IrStmt::Expr(e)] = st_inner.as_slice() else {
+                        return None;
+                    };
+                    (e, redirects.as_slice())
+                }
+                IrStmt::Expr(e) => (e, &[]),
+                _ => return None,
+            };
+            let IrExpr::Call { func, args } = call else {
+                return None;
+            };
+            if func != "exec" && func != "builtin" {
+                return None;
+            }
+            if let Some(IrExpr::Str(c, _)) = args.first() {
+                if crate::transforms::type_query::is_bash_builtin(c) {
+                    return None;
+                }
+            }
+            let mut discard_err = false;
+            for r in st_reds {
+                if Self::redirect_shuts_fd(r) {
+                    continue;
+                }
+                if r.fd == Some(2)
+                    && r.mode == "w"
+                    && matches!(&r.target, IrExpr::Str(s, _) if s == "/dev/null")
+                {
+                    discard_err = true;
+                    continue;
+                }
+                return None;
+            }
+            any_err |= discard_err;
+            calls.push((call, discard_err));
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for (call, discard_err) in calls {
+            let IrExpr::Call { args, .. } = call else {
+                return None;
+            };
+            let argv = self.build_argv(args);
+            if argv.is_empty() {
+                return None;
+            }
+            let mut extra = String::new();
+            if discard_err {
+                extra.push_str(", __errs=[open(\"/dev/null\", \"w\")]");
+            }
+            if let Some(ref p) = group_in {
+                extra.push_str(&format!(", __ins=[{p}]"));
+            }
+            parts.push(format!(
+                "__sh_pipe_in(None, [[{}]]{extra}).stdout.decode()",
+                argv.join(", ")
+            ));
+        }
+        self.need_pipe_in = true;
+        self.need_pipe_err = any_err;
+        self.need_pipe_stdin = group_in.is_some();
+        self.need_subprocess = true;
+        Some(format!("({}).rstrip(\"\\n\")", parts.join(" + ")))
+    }
+
     fn capture_redirect(&mut self, args: &[IrExpr]) -> Option<String> {
         let (Some(IrExpr::Arrow(body)), Some(IrExpr::Array(redirs))) =
             (args.first(), args.get(1))
@@ -8704,6 +8863,16 @@ impl Render {
         });
         if let Some(cap) = self.static_capture(std::slice::from_ref(&stmt)) {
             return Some(cap);
+        }
+        // A subshell GROUP of plain commands is native (`__sh_pipe_in` per
+        // stage); normalize the Call dialect once and try it before the
+        // shell-text fallback.
+        if let Some(conv) = self.stage_dialect_list(std::slice::from_ref(&stmt)) {
+            if let [IrStmt::Redirect { inner, redirects }] = conv.as_slice() {
+                if let Some(cap) = self.native_group_capture(inner, redirects) {
+                    return Some(cap);
+                }
+            }
         }
         // `$( (cmd; cmd) 3>&- )` — the body is a subshell whose own
         // statements must be flattened before shell-texting.
