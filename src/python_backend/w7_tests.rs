@@ -1069,3 +1069,26 @@ fn output_statement_positional_arithmetic_is_guarded() {
     );
 }
 
+
+/// `cat <<EOF 2>&1 >"$tmpf"`: the fd-2 dup does not change a static `cat`
+/// heredoc's output path — `cat` writes only the body, to fd 1 — so the
+/// statement is one native file write, not `bash -c` with `__HEREDOC__`.
+/// The sibling `$(cat "$tmpf")` still reads the file back (bash vs python3).
+#[test]
+fn a_heredoc_cat_with_a_stderr_dup_writes_its_body_natively() {
+    let src = "tmpf=$(mktemp /tmp/w7_heredoc_redir.XXXXXX)\n\
+               cat <<EOF 2>&1 >\"$tmpf\"\n\
+               hello\n\
+               EOF\n\
+               printf 'output=[%s]\\n' \"$(cat \"$tmpf\")\"\n\
+               rm -f \"$tmpf\"\n";
+    let py = render_and_compare("heredoc_redir", src);
+    assert!(
+        py.contains("open(tmpf, \"w\").write(\"hello\\n\")"),
+        "the static cat heredoc with a 2>&1 dup is a native file write:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_bash(") && !py.contains("__HEREDOC__"),
+        "no shell re-entry or heredoc text:\n{py}"
+    );
+}
