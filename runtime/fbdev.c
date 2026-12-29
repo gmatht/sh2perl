@@ -3255,6 +3255,14 @@ static void to_view(double apx, double apy, double apz,
     v->x = dx * C_cos + dz * C_sin;
     v->y = dy;
     v->w = dx * C_sin - dz * C_cos;   /* = -rel.z, the shader's w */
+    /* THE ORACLE'S CLAMP. jcmd's pinned mimecroft.sh injects
+     * `if (g_w < 0.0001) g_w = 0.0001;` into the vertex shader, so the
+     * polygon is handed to the rasteriser DISTORTED but unclipped. A
+     * true near-plane Sutherland-Hodgman (what this used to do) makes a
+     * different polygon for every slab straddling the eye — the floor
+     * quadrants — and an artificial w=1e-4 vertex whose 1/w=10000 pins
+     * the depth toward zero. */
+    if (v->w < W_NEAR) v->w = W_NEAR;
 }
 
 /* view-space vertex -> pixel, through the shader's clip and divide.
@@ -3547,22 +3555,14 @@ static void draw_cube(double ox, double oy, double oz,
                         ox, oy, oz, sx, sy, sz, &a);
                 to_view(CUBE_P[vj*3+0], CUBE_P[vj*3+1], CUBE_P[vj*3+2],
                         ox, oy, oz, sx, sy, sz, &b2);
-                if (a.w > W_NEAR && np < 8) {
+                /* Emit every corner: w is already clamped in to_view,
+                 * so there is no near-plane crossing to interpolate. */
+                if (np < 8) {
                     project(&a, &px[np], &py[np]);
                     sh[np] = s0;
                     pu[np] = uu0;
                     pv[np] = vv0;
                     pi[np] = 1.0 / a.w;
-                    np++;
-                }
-                if ((a.w > W_NEAR) != (b2.w > W_NEAR) && np < 8) {
-                    double u = (W_NEAR - a.w) / (b2.w - a.w);
-                    lerp_v(&a, &b2, u, &iv);
-                    project(&iv, &px[np], &py[np]);
-                    sh[np] = s0 + (s1 - s0) * u;
-                    pu[np] = uu0 + (uu1 - uu0) * u;
-                    pv[np] = vv0 + (vv1 - vv0) * u;
-                    pi[np] = 1.0 / iv.w;
                     np++;
                 }
             }
@@ -4576,13 +4576,15 @@ void fb_cell_fill(int x0, int y0, int x1, int y1, int r, int g, int b) {
                 fb_span(y, x, 1, r, g, b);
                 continue;
             }
-            /* Solid-centre edge (oracle canvas raster); see note above.
-             * The far edges are INCLUSIVE (<=): the oracle canvas paints
-             * a pixel whose centre lies exactly on the rect's bottom
-             * edge (the HUD glyph row at y=67/720, 22/240 — cell centre
-             * 65.52 + 1.98 half-height = 67.50 exactly). */
-            if (xlo + 500 >= x0 && xlo + 500 <= x1 && ylo + 500 >= y0 && ylo + 500 <= y1)
-                fb_span(y, x, 1, r, g, b);
+            /* ANALYTIC AREA COVERAGE, exactly as the oracle's canvas
+             * fillRect (Skia) does it: a partially covered edge pixel
+             * gets the fractional coverage as its alpha, not a binary
+             * inside/outside test. The binary test painted glyph cells
+             * fully opaque or not at all, so the 1.28x1.32 px cells
+             * spanned 6 rows here and 8 rows in the oracle (rows 18-25
+             * with partial alpha at 18/19/24/25). */
+            a = cov * 255 / 1000000;
+            if (a > 0) fb_blend_px(x, y, r, g, b, a);
         }
     }
 }
