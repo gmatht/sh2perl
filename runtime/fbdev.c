@@ -5149,7 +5149,12 @@ int fb_hud_layer(int on) {
  * read-back of the whole colour image — 33MB at 4K — is dead work. */
 static int fb_cpu_needs_surface(void) {
     if (S_fb_map) return 1;
-    if (fbwin_window_id()) return 1;
+    /* AN OPEN FBWIN WINDOW IS A CONSUMER ONLY WHEN IT IS THE PRESENTER.
+     * With the direct WSI swapchain active the display is presented from
+     * the GPU image (and the HUD is direct), so fbwin is just the surface
+     * target and S_px is not needed; counting it here kept the 4K readback
+     * in the interactive path even though nothing displayed S_px. */
+    if (!_sh_gpu_wsi_active() && fbwin_window_id()) return 1;
     if (getenv("SH2_FB_PARITY")) return 1;
     if (getenv("SH2_FB_GPU_PROVE")) return 1;
     if (getenv("SH2_FB_GPU_VERIFY")) return 1;
