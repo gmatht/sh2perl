@@ -212,9 +212,11 @@ def scope_report():
             if f is None:
                 continue
             if key in _SHARED_SOURCE_KEYS() and not cohort_approved_for_one_coordinated_commit(key):
+                live_committed = _live_committed_sha(f)
                 print(
                     f"{'COHORT(one-change)':18} {mf.name:42} {key:18} {old[:22]:22} "
-                    f"{ss.COHORT_IDENTITY_SHA:22} {f:34}"
+                    f"{live_committed[:22]:22} {f:34}  "
+                    f"# cohort identity sha {ss.COHORT_IDENTITY_SHA} (NOT manifest-recorded source sha)"
                 )
                 continue
 
@@ -289,7 +291,15 @@ def scope_report():
         print(f"    shared file: {card['shared_file']}")
         print(f"    manifest count: {card['manifest_count']}")
         print(f"    live committed sha256: {card['live_committed_sha256']}")
-        print(f"    recorded prefix (on cohort rows today): {card['recorded_prefix']}")
+        print(
+            f"    manifest-recorded source sha prefix (NOT cohort identity): "
+            f"{card['recorded_prefix']}"
+        )
+        if card["cohort_identity_sha"]:
+            print(
+                "    cohort identity sha (cohort-level marker, NOT the manifest-recorded "
+                f"source sha): {card['cohort_identity_sha']}"
+            )
         print(f"    refusal reason: {card['refusal_reason']}")
         print(f"    authorization state: {card['authorization_state']}")
         if card["approval_note"]:
@@ -297,8 +307,8 @@ def scope_report():
         for n in card["manifest_names"]:
             print(f"      - {n}")
         print()
-    print("=== compact dry-run cohort line (independent of the full table) ===")
-    _print_compact_cohort_line(_reported_count, _held_count)
+    print("=== compact dry-run summary (independent of the full table) ===")
+    _print_compact_dry_run_line(touched, _reported_count, _held_count)
     print()
     print(f"would exclude (by construction, incl. reported-scope holds): {len(excluded)}")
     for mf, key, old, f, why in excluded:
@@ -422,8 +432,8 @@ def _repin_note(
     target_text = decision.target_identity_text()
     if key in _SHARED_SOURCE_KEYS():
         target_text += (
-            f"; NOT COHORT_IDENTITY sha {ss.COHORT_IDENTITY_SHA} "
-            "(cohort identity marker, not the manifest's recorded source sha)"
+            f"; cohort identity sha {ss.COHORT_IDENTITY_SHA} is a cohort-level marker, "
+            f"NOT the manifest-recorded source sha {new_sha}"
         )
     diagnosis = (
         f"source RECORDED {old_sha} is stale for {src_file} under the shared "
@@ -448,11 +458,12 @@ def _cohort_cards() -> dict[str, dict[str, object]]:
     """One cohort card per shared-source key that currently triggers cohort
     handling instead of per-row handling.
 
-    A shared source is a source file that is named by more than one manifest
-    on the `# source sha:` lines today. When a source is shared, re-pinning it
-    is handled as ONE coordinated logical change (one commit, one proof set,
-    one verification run), not folded into the per-row bulk pass. The threshold
-    that triggers this is `_SHARED_SOURCE_MANIFEST_COUNT_THRESHOLD`.
+    A shared source is a source file named by at least
+    `stale_state.SHARED_SOURCE_COHORT_MANIFEST_THRESHOLD` manifests on their
+    `# source sha:` lines today. When a source is shared, re-pinning it is one
+    coordinated logical change (one commit, one proof set, one verification
+    run), not folded into the per-row bulk pass. The threshold and its recorded
+    decision for c_backend and shir_native_stmt live in scripts/stale_state.py.
 
     Each card lists the fields an authorizer needs to decide:
       * manifest count
@@ -474,35 +485,32 @@ def _cohort_cards() -> dict[str, dict[str, object]]:
                         seen.setdefault(k, []).append(mf.name)
                 break
     for key, names in seen.items():
-        if len(names) < _SHARED_SOURCE_MANIFEST_COUNT_THRESHOLD():
+        if len(names) < ss.SHARED_SOURCE_COHORT_MANIFEST_THRESHOLD:
             continue
         f = SOURCE_KEY_TO_FILE[key]
-        committed_bytes = ss.committed_bytes(f)
-        live_committed_sha256 = ""
-        if committed_bytes is not None:
-            live_committed_sha256 = ss.sha256_bytes(committed_bytes)
+        live_committed_sha256 = _live_committed_sha(f)
         recorded_prefix = ""
         for n in names:
             mf = REPO / "proofs/verus" / n
-            for line in mf.read_text().splitlines():
-                if line.lstrip().startswith("# source sha:"):
-                    m = re.search(r"# source sha:\s*(.+)$", line)
-                    if m:
-                        parsed = {
-                            km.group(1): km.group(2)
-                            for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", m.group(1))
-                        }
-                        if key in parsed:
-                            recorded_prefix = parsed[key]
-                            break
-                break
-            if recorded_prefix:
-                break
+            source_line = next(
+                (
+                    line
+                    for line in mf.read_text().splitlines()
+                    if line.lstrip().startswith("# source sha:")
+                ),
+                None,
+            )
+            if source_line is not None:
+                parsed = parse_source_keys(source_line)
+                if key in parsed:
+                    recorded_prefix = parsed[key]
+                    break
         cards[key] = {
             "shared_file": f,
             "manifest_count": len(names),
             "live_committed_sha256": live_committed_sha256,
             "recorded_prefix": recorded_prefix,
+            "cohort_identity_sha": ss.COHORT_IDENTITY_SHA if key in _SHARED_SOURCE_KEYS() else "",
             "refusal_reason": _cohort_refusal_reason(key, f, len(names)),
             "authorization_state": _cohort_authorization_state(key),
             "approval_note": _cohort_approval_note(key),
@@ -561,11 +569,23 @@ def _cohort_approval_note(key: str) -> str:
     )
 
 
-def _print_compact_cohort_line(reported_count: int, held_count: int) -> None:
+def _live_committed_sha(rel: str) -> str:
+    """Live committed sha256 for a source path, or empty when no blob exists."""
+    blob = ss.committed_bytes(rel)
+    return ss.sha256_bytes(blob) if blob is not None else ""
+
+
+def _print_compact_dry_run_line(
+    touched: list[tuple[pathlib.Path, str, str, str, str]],
+    reported_count: int,
+    held_count: int,
+) -> None:
     """Compact, independent dry-run summary of what the pass would touch.
 
     This is separate from the full printed table so scope review is easier.
-    It lists only the shared-source cohorts and the per-row repin count.
+    It lists the shared-source cohorts, the per-row repin counts, and one
+    small 'this pass would touch' line with the count and manifest names (or
+    'none') derived from the touched rows, not from the printed table.
     """
     cards = _cohort_cards()
     if cards:
@@ -581,10 +601,14 @@ def _print_compact_cohort_line(reported_count: int, held_count: int) -> None:
         f"bulk repin candidates (reported scope): {reported_count} "
         f"(held out of reported scope: {held_count})"
     )
-
-
-def _SHARED_SOURCE_MANIFEST_COUNT_THRESHOLD() -> int:
-    return 2
+    manifest_names = sorted({mf.name for mf, _key, _old, _new, _f in touched})
+    if manifest_names:
+        print(
+            f"this pass would touch ({len(manifest_names)} manifests): "
+            f"{', '.join(manifest_names)}"
+        )
+    else:
+        print("this pass would touch: none")
 
 
 def _SHARED_SOURCE_KEYS() -> set[str]:

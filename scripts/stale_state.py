@@ -18,6 +18,25 @@ This helper deliberately does not add a second rule. It mirrors
 `check_sync.digest_matches` / `check_sync.source_state` behavior from those
 functions' documented rules, so the two tools compute the same stale
 classification from the same definitions.
+
+Shared-source cohort threshold (recorded decision):
+  A source file referenced by at least
+  `SHARED_SOURCE_COHORT_MANIFEST_THRESHOLD` (= 2) manifests on their
+  `# source sha:` lines is handled as ONE coordinated cohort change, not as
+  per-row repins. Current decision under that threshold:
+    * c_backend / src/c_backend.rs: 25 manifests (24 c_backend rows plus 1
+      c_backend-walkers row) -> cohort handling.
+    * shir_native_stmt / src/transforms/shir_native_stmt.rs: 2 manifests ->
+      cohort handling.
+  Rationale: two or more proof manifests pinning one shared source file name
+  the same logical source revision. Re-pinning it row by row would split one
+  coordinated source update across separate commits and verification runs, so
+  the threshold is 2 and sends every shared source to one cohort change.
+
+Cohort identity sha vs manifest-recorded source sha:
+  `COHORT_IDENTITY_SHA` (88bbfbdb90cd for c_backend) is a cohort-level marker
+  printed by the tooling. It is NOT the source sha recorded in the manifests
+  (for example 1efaf9332817...) and NOT a sha256 of src/c_backend.rs.
 """
 
 from __future__ import annotations
@@ -41,6 +60,14 @@ HEX_RECORDED = re.compile(r"^[0-9a-f]{12,64}$")
 # The c_backend cohort identity sha is a cohort-level marker. It is NOT the
 # source sha recorded in the manifests and NOT a sha256 of src/c_backend.rs.
 COHORT_IDENTITY_SHA = "88bbfbdb90cd"
+
+# Shared-source threshold: a source file named by this many or more manifests
+# on their `# source sha:` lines is one coordinated cohort change, not per-row
+# repins. The recorded decision for c_backend (25 manifests) and
+# shir_native_stmt (2 manifests) is in the module docstring. Rationale: 2+ rows
+# naming one file describe one shared source revision; splitting that update
+# into separate row commits would break the one-change coherence.
+SHARED_SOURCE_COHORT_MANIFEST_THRESHOLD = 2
 
 
 class RepinState(str, Enum):
@@ -133,7 +160,7 @@ def cohort_authorization(coordinator: str) -> dict:
         return {
             "coordinator": "c_backend",
             "shared_source_file": "src/c_backend.rs",
-            "cohort_identity_sha": "88bbfbdb90cd",
+            "cohort_identity_sha": COHORT_IDENTITY_SHA,
             "approved_for_one_coordinated_commit": False,
             "refusal_reason": (
                 "c_backend cohort (25 manifests today, keys c_backend and "
