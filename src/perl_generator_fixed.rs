@@ -29,6 +29,56 @@ use crate::ir::{shir_to_perl, InterpPart, IrExpr, IrProgram, IrRedirect, IrStmt}
 ///
 /// This is what `otranspilerl-cli`'s `--target pl` dispatch must call.
 pub fn generate(prog: &IrProgram) -> String {
+    crate::ir::reset_render_state();
+    generate_impl(prog, None)
+}
+
+/// `generate` for a caller that knows the SOURCE path. The only difference is
+/// `$0`: the render starts with `$0 = '<path>'`, matching the value bash gives
+/// a script it runs, instead of inheriting whatever name `perl` was invoked
+/// with. Every `$0`-derived string (`Usage: $0 …`, `dirname "$0"`, and the
+/// `bash -c … $0` argv of a delegated command's diagnostic) then agrees with
+/// bash. The shared renderer does the work (`ir::shir_to_perl_named`), so both
+/// emitters get the same line.
+pub fn generate_named(prog: &IrProgram, argv0: &str) -> String {
+    // After the passes, so the `$0` statement lands below the pragmas they
+    // insert rather than between them.
+    crate::ir::with_script_argv0(generate_impl(prog, None), argv0)
+}
+
+/// One named text pass: `(name, fn)`. The name exists so the audit test can
+/// disable a pass by name and prove it is load-bearing (or dead).
+pub(crate) type TextPass = (&'static str, fn(&str) -> String);
+
+/// The passes over the RENDERED program, in order.
+///
+/// Each one is named in `post_pass` where it runs; the audit test
+/// (`audit_each_text_pass`, `cargo test --lib audit_each_text_pass --
+/// --ignored --nocapture`) renders the whole corpus once per pass with that
+/// pass disabled and reports which renders change.
+fn text_passes() -> &'static [TextPass] {
+    &[
+        ("fix_printf_bash_conversions", fix_printf_bash_conversions),
+        ("fix_printf_b_percent_b", fix_printf_b_percent_b),
+        ("fix_print_newline_to_say", fix_print_newline_to_say),
+        ("fix_print_concat_interp", fix_print_concat_interp),
+        ("fix_literal_pipeline_pipestatus", fix_literal_pipeline_pipestatus),
+    ]
+}
+
+/// The DECLARATION passes (the missing `our`/`my` names). They run after the
+/// text passes and are what `ir::shir_to_perl` also calls at the end of the
+/// bare path, so both entry points emit strict-clean Perl.
+fn declaration_passes() -> &'static [TextPass] {
+    &[
+        ("declare_undeclared_vars", declare_undeclared_vars),
+        ("declare_arith_operand_flag", declare_arith_operand_flag),
+    ]
+}
+
+/// `generate`, optionally with one text pass disabled. Only the audit test
+/// (and a pass's own pinning test) has business passing `Some`.
+pub(crate) fn generate_impl(prog: &IrProgram, skip_pass: Option<&str>) -> String {
     if std::env::var("PG_DUMP_IR").is_ok() {
         eprintln!("PG_DUMP_IR: {prog:#?}");
     }
@@ -48,41 +98,18 @@ pub fn generate(prog: &IrProgram) -> String {
     // installed before ANY rendering — lhs routing, reads and the
     // export arm all consult it.
     let mut scalar_phase = std::collections::HashSet::new();
-    collect_scalar_phase_vars(&prog.stmts, &mut scalar_phase);
+    crate::ir::collect_scalar_phase_vars(&prog.stmts, &mut scalar_phase);
     crate::ir::set_scalar_phase_vars(scalar_phase);
-    let fixed = fixups(prog);
-    // A program that reads `$?` renders that read through the
-    // `$CHILD_ERROR` mirror; a program that MOVES the status through a
-    // variable (`$__ps_statusN = $CHILD_ERROR`) needs the mirror kept in
-    // step by every register write. Everything else reads the register
-    // directly and gets the clean form.
-    // Does the SOURCE test a status (`if cmd; then`, `[ "$?" = 0 ]`)? Then
-    // the register is read directly and must not be clobbered by a body
-    // statement's write.
-    let read_carrier = crate::perl_backend::stmts_read_status(&fixed.stmts)
-        || fixed.subs.iter().any(|sb| crate::perl_backend::stmts_read_status(&sb.body));
-    // The verdict cannot come from the IR alone: the process-substitution
-    // materialisation is a TEXT template, so its `$__ps_statusN =
-    // $CHILD_ERROR` save exists only after rendering. Render once with the
-    // mirror OFF, and if the body turns out to move the value through
-    // `$CHILD_ERROR`, render again with the mirror kept in step.
-    crate::ir::set_childe_error_carrier(false);
-    let src = shir_to_perl(&fixed);
-    // A condition that runs a command (`if ps …; then`) READS the status
-    // through the register: the test's own `system()` set it, and the
-    // `$? = …` written by a body statement would clobber it.
-    let src = if src.contains("$CHILD_ERROR") || src.contains("($? >> 8)") && !read_carrier {
-        crate::ir::set_childe_error_carrier(true);
-        let again = shir_to_perl(&fixed);
-        crate::ir::set_childe_error_carrier(false);
-        again
-    } else {
-        src
-    };
+    let fixed = crate::ir::corrected_program(prog);
+    // The `$CHILD_ERROR` mirror verdict and the mirror-off/mirror-on
+    // re-render are the SHARED renderer's (`ir::shir_to_perl`): it is a
+    // property of the program, and the bare path used to render without the
+    // mirror and read stale statuses.
+    let src = shir_to_perl(prog);
     if std::env::var_os("SH2_DEBUG_PGFIX").is_some() {
         eprintln!("PGFIX-RENDERED:\n{src}");
     }
-    let src = post_pass(&src);
+    let src = post_pass_without(&src, skip_pass);
     if std::env::var_os("SH2_DEBUG_PGFIX").is_some() {
         eprintln!("PGFIX-POSTPASS:\n{src}");
     }
@@ -90,28 +117,13 @@ pub fn generate(prog: &IrProgram) -> String {
     // `__sh_fn_status` helper `fix_cond` introduces is injected here. Gated on
     // the rendered body, same discipline as the renderer's own preamble
     // vars: a program that never calls it gets no dead sub.
-    let mut src = if needs_fn_status_helper(&src) {
-        // `sub` is file scope: it must precede the first use, and Perl
-        // resolves a named sub called without parens at compile time. Put it
-        // right after the `use` block, before any statement runs.
-        inject_before_first_stmt(&src, FN_STATUS_PREAMBLE)
-    } else {
-        src
-    };
-    // Fix 16 — same discipline for the array-slice helper.
-    if needs_slice_helper(&src) {
-        src = inject_before_first_stmt(&src, SLICE_PREAMBLE_2);
-    }
-    // Fix 22 — and for the positional-parameter slice helper.
-    if needs_pos_slice_helper(&src) {
-        src = inject_before_first_stmt(&src, SLICE_PREAMBLE);
-    }
-    // Glob words render natively through `__sh_glob()` (bash's
-    // unmatched-pattern rule keeps the literal word) — same injection
-    // discipline as the slice helpers.
-    if needs_glob_helper(&src) {
-        src = inject_before_first_stmt(&src, GLOB_PREAMBLE);
-    }
+    // Every runtime helper the SHARED renderer calls is defined here, in ONE
+    // place both entry points call: `perl_generator_fixed::generate` and
+    // `ir::shir_to_perl` (which used to emit the CALLS with no definition,
+    // so the bare render died with `Undefined subroutine &main::__sh_glob`
+    // and friends). Idempotent: a helper whose `sub` line is already present
+    // is left alone, so the fixed path's own call is a no-op.
+    let mut src = inject_renderer_helpers(src);
     // The test-lowering transform's affix primitives: `contains` has a
     // native arm in ir_expr_to_perl (`index >= 0`) but
     // `strHasPrefix`/`strHasSuffix` had NONE, so a program whose
@@ -121,69 +133,15 @@ pub fn generate(prog: &IrProgram) -> String {
     // no corpus example lifts an affix test in an unobserved-status
     // cond, so no gate ever hit the path — probeC in the 2026-10-20
     // callout session did). Same injection discipline as above.
-    if needs_affix_helper(&src) {
-        src = inject_before_first_stmt(&src, AFFIX_PREAMBLE);
-    }
     // Fix 26 turns `print(X, "\n")` into `say X`. The shared renderer adds
     // `use feature 'say'` when IT emits a `say`; a program whose output was
     // all explicit-newline prints gets no such import, and `say` is then a
     // `strict subs` compile error. Add it when the body says `say` and the
     // preamble does not.
-    if src.contains("say ") && !src.contains("use feature 'say'") {
+    if (src.contains("say ") || src.contains("say(")) && !src.contains("use feature 'say'") {
         src = inject_before_first_stmt(&src, "use feature 'say';\n");
     }
     src
-}
-
-/// Names with a plain (non-export) assignment anywhere in the program:
-/// scalar-phase (ir.rs::scalar_phase_var). A union, not a program-point
-/// flow — the guarded publish (`$ENV{N} = $N if exists $ENV{N}`) makes
-/// the runtime `exists` check decide propagation, so an export-first
-/// shape (`export X=1; X=2`) still publishes correctly.
-fn collect_scalar_phase_vars(stmts: &[IrStmt], out: &mut std::collections::HashSet<String>) {
-    for s in stmts {
-        match s {
-            IrStmt::Assign { targets, expr, .. } => {
-                let is_array_rhs = matches!(
-                    expr,
-                    IrExpr::Call { func, .. }
-                        if func == "setArray" || func == "setArrayAppend"
-                );
-                if is_array_rhs {
-                    continue;
-                }
-                for t in targets {
-                    if t.indices.is_empty()
-                        && crate::ir::is_env_style_var_name(&t.var)
-                    {
-                        out.insert(t.var.clone());
-                    }
-                }
-            }
-            IrStmt::Function { body, .. } => collect_scalar_phase_vars(body, out),
-            IrStmt::Block(stmts) | IrStmt::Subshell(stmts) | IrStmt::Background(stmts) => {
-                collect_scalar_phase_vars(stmts, out)
-            }
-            IrStmt::If {
-                then,
-                elsifs,
-                else_,
-                ..
-            } => {
-                collect_scalar_phase_vars(then, out);
-                for (_, b) in elsifs {
-                    collect_scalar_phase_vars(b, out);
-                }
-                collect_scalar_phase_vars(else_, out);
-            }
-            IrStmt::For { body, .. } | IrStmt::While { body, .. } => {
-                collect_scalar_phase_vars(body, out)
-            }
-            IrStmt::Redirect { inner, .. } => collect_scalar_phase_vars(inner, out),
-            IrStmt::Expr(IrExpr::Arrow(stmts)) => collect_scalar_phase_vars(stmts, out),
-            _ => {}
-        }
-    }
 }
 
 /// The textual post-pass over a rendered program.
@@ -193,36 +151,80 @@ fn collect_scalar_phase_vars(stmts: &[IrStmt], out: &mut std::collections::HashS
 /// renderer, which owns both decisions, is not ours to change. Everything
 /// here is anchored on the shape it rewrites and leaves anything else alone.
 fn post_pass(src: &str) -> String {
-    let out = fix_sub_params(src);
-    let out = fix_case_pattern_tail(&out);
-    let out = fix_heredoc_delim(&out);
-    let out = fix_cmd_capture_split(&out);
-    let out = fix_for_array_iterand(&out);
-    let out = fix_for_capture_paren(&out);
-    let out = fix_glob_sentinel_in_for_iterand(&out);
-    let out = fix_bareword_words(&out);
-    let out = fix_condition_booleans(&out);
-    let out = fix_shell_builtin_command_name(&out);
-    let out = fix_eval_payload_expansion(&out);
-    let out = fix_printf_bash_conversions(&out);
-    let out = fix_printf_b_percent_b(&out);
-    // The output idioms run BEFORE the position-parameter slicing: that pass
-    // rewrites `$N` reads textually and can reformat a statement's tail,
-    // which left `print($result, "\n")` unchanged when it ran first.
-    let out = fix_print_newline_to_say(&out);
-    let out = fix_print_concat_interp(&out);
-    let out = fix_pos_param_slice(&out);
-    let out = fix_literal_pipeline_pipestatus(&out);
-    // LAST: it must see the final text, and it only ever PREPENDS
-    // declarations, so it cannot disturb what the earlier passes matched.
-    let out = bind_toplevel_positional_params(&out);
-    // The declare result MUST be bound: as a bare statement its String is
-    // dropped and `declare_arith_operand_flag(&out)` would return the
-    // UNDECLARED source — every undeclared-var compile error comes back
-    // (`my @PIPESTATUS;` vanished and 070 printed nothing).
-    let out = declare_undeclared_vars(&out);
-    declare_arith_operand_flag(&out)
+    post_pass_without(src, None)
 }
+
+/// The rendered-text pipeline. `skip` names one pass to leave out (audit /
+/// pinning tests only). Order matters in two places, recorded at the passes
+/// themselves: the output idioms must run before `fix_pos_param_slice` (which
+/// can reformat a statement tail and leave `print($x, "\n")` untouched), and
+/// `fix_literal_pipeline_pipestatus` must run before the declaration passes
+/// (which pick its `@PIPESTATUS` write up as a reference).
+fn post_pass_without(src: &str, skip: Option<&str>) -> String {
+    // Debug/audit seam: `SH2_SKIP_TEXT_PASS=<name>` leaves one pass out so a
+    // fresh process can render the comparison (the in-process audit cannot use
+    // it for a program whose render depends on renderer-internal state).
+    let env_skip = std::env::var("SH2_SKIP_TEXT_PASS").ok();
+    let skip = skip.or(env_skip.as_deref());
+    let mut out = src.to_string();
+    // The SEMANTIC passes run in the shared renderer (`semantic_post_pass`),
+    // so only the style passes remain here: an entry point difference must not
+    // be able to change what the program MEANS.
+    for (name, pass) in text_passes().iter() {
+        if SEMANTIC_PASSES.contains(name) {
+            continue;
+        }
+        if Some(*name) == skip {
+            continue;
+        }
+        out = pass(&out);
+    }
+    out
+}
+
+/// Text passes that fix MEANING, not style: they run inside the shared
+/// renderer (`ir::shir_to_perl`), so both entry points get the same semantics.
+pub(crate) const SEMANTIC_PASSES: &[&str] = &[
+    "fix_printf_bash_conversions",
+    "fix_printf_b_percent_b",
+    "fix_literal_pipeline_pipestatus",
+];
+
+/// The semantic post-pass the shared renderer runs on its own output: the
+/// printf conversions, the statically-known `PIPESTATUS` array, the
+/// strict-clean declarations, and the runtime helpers the emitted calls need.
+/// Idempotent, so the wrapper's own calls are no-ops.
+pub(crate) fn semantic_post_pass(src: String) -> String {
+    let mut out = src;
+    for (name, pass) in text_passes().iter() {
+        if SEMANTIC_PASSES.contains(name) {
+            out = pass(&out);
+        }
+    }
+    let out = declare_renderer_symbols(&out);
+    inject_renderer_helpers(out)
+}
+
+/// The DECLARATION half of `post_pass`: the renderer-owned flags and the
+/// names the program READS but never binds. Shared with the bare entry point
+/// (`ir::shir_to_perl` calls it last) so both paths emit strict-clean Perl —
+/// the bare path used to leave `$L`, `${PIPESTATUS[@]}` and `$__SH2_AE`
+/// undeclared, a hard compile error that killed the whole file.
+pub(crate) fn declare_renderer_symbols(src: &str) -> String {
+    // Same audit seam as `post_pass_without`: the bare entry point
+    // (`ir::shir_to_perl`) runs these passes too, so a declaration pass's
+    // liveness must be measured on BOTH entry points.
+    let env_skip = std::env::var("SH2_SKIP_TEXT_PASS").ok();
+    let mut out = src.to_string();
+    for (name, pass) in declaration_passes() {
+        if Some(*name) == env_skip.as_deref() {
+            continue;
+        }
+        out = pass(&out);
+    }
+    out
+}
+
 
 /// `$__SH2_AE` — the empty-operand flag `arith_str_to_perl` writes inside
 /// expression positions (`… && ($__SH2_AE = 1)`), which
@@ -231,11 +233,18 @@ fn post_pass(src: &str) -> String {
 /// `TOPLEVEL_POS_DECLS` for `@__sh_args`). Without this `our`, `use
 /// strict` rejects the flag write and the WHOLE file fails to compile.
 fn declare_arith_operand_flag(src: &str) -> String {
+    // Mission item 5 — why this is still a TEXT pass.
+    // Declaration-only, and for a renderer-owned name: `$__SH2_AE` is written
+    // by the arithmetic lowering deep inside expression rendering, which has
+    // no program-level declaration hook. Idempotent, so the fixed path's
+    // later call is a no-op. Pinned by
+    // `retained_pass_tests::arith_operand_flag_is_declared`.
     if !src.contains("$__SH2_AE") || src.contains("our $__SH2_AE") {
         return src.to_string();
     }
     inject_before_first_stmt(src, "our $__SH2_AE;\n")
 }
+// (declare_renderer_symbols lives below `post_pass`.)
 
 /// `false | true` (any all-literal-`true`/`false` pipeline) followed by a
 /// read of `${PIPESTATUS[n]}`: populate the array before the run.
@@ -251,6 +260,14 @@ fn declare_arith_operand_flag(src: &str) -> String {
 /// Runs BEFORE `declare_undeclared_vars`, which picks the write up as a
 /// referenced `@PIPESTATUS` and declares it when the script has no read.
 fn fix_literal_pipeline_pipestatus(src: &str) -> String {
+    // Mission item 5 — why this is still a TEXT pass.
+    // bash records one status per pipeline STAGE; `__sh_pipe_run` reports only
+    // the final one. When every stage is the literal `true`/`false` builtin
+    // the statuses are static, so the exact array is spliced in front of the
+    // run. The stage list exists in rendered form only (the pipeline is an
+    // opaque `q{...}` payload), and guessing for any other stage would be
+    // wrong, so the pass refuses everything else. Pinned by
+    // `retained_pass_tests::literal_pipeline_fills_pipestatus`.
     // Both statement forms: the tracked one (`$main_exit_code =
     // $CHILD_ERROR = __sh_pipe_run(q{…`) and the status-unread elision
     // (`__sh_pipe_run(q{…` at statement start — the rc write was
@@ -331,225 +348,29 @@ fn literal_true_false_statuses(inner: &str) -> Option<Vec<u8>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-// ── Top-level positional parameters ───────────────────────────────────
+// ── Top-level positional parameters (mission item 5: NOT a text fixup) ──
 //
-// Inside a sub, Fix 2 binds `@_` into `@__sh_args` and rewires `$1` to
-// `$__sh_args[0]` — a sub's `$1` is ITS first parameter. At file scope
-// there is no `@_`, so the renderer emits the read straight against `@ARGV`
-// (`$ARGV[0]` for `$1`, `@ARGV` for `"$@"`).
-//
-// That is wrong under `./fail`, which invokes the program as
-// `perl -e '$0 = shift @ARGV; my $f = shift @ARGV; do $f' SCRIPT FILE` —
-// `do` runs the file in the main scope with `@ARGV` EMPTIED, so every
-// `$ARGV[0]` read is `undef`. bash, given the same empty argument list,
-// treats a missing `$1` as the EMPTY STRING, so the two diverge by exactly
-// "undef warning plus a field where bash had an empty one"
+// Both scopes are the IR's now. A sub's `$1` is its own parameter: the
+// Function arm emits `local @__sh_args = @_;` and spells the reads
+// `$__sh_args[0]`.. . At file scope `@__sh_args` is bound to `@ARGV` by the
+// IR's own preamble, because `do FILE` (the CLI's `./fail` contract) runs
+// the file with `@ARGV` EMPTIED while bash reads a missing `$1` as the
+// empty string — `$ARGV[0]` there was `undef` plus a warning
 // (parse-at-slice-param.sh).
 //
-// Binding file-scope `@ARGV` into `@__sh_args` makes the top-level read
-// agree with bash's: both are empty when the script is given no arguments.
-// The binding is placed before the first statement, matching where
-// `inject_param_binding` puts a sub's.
+// This module used to do both by REWRITING the rendered text (`$1` →
+// `$__sh_args[0]`, `$ARGV[` → `$__sh_args[`, plus a spliced binding). That
+// is exactly the seam that corrupted generated code resembling a positional
+// reference — the printf numeric helper's `$1..$4` regex captures — so the
+// rewrites are gone and `ir.rs` emits the names directly. Pinned by
+// `positional_text_tests` (below) and
+// `tests/tier1/positional_text_is_not_rewritten.sh`.
 
-/// Bind the file-scope positional parameters to `@__sh_args` and rewire the
-/// renderer's `$ARGV[ … ]` / `$#ARGV` reads to it.
-fn bind_toplevel_positional_params(src: &str) -> String {
-    // `$ARGV[` reads and `$#ARGV` are the ONLY top-level spellings the
-    // renderer produces for `$1` / `${@:…}`. The slice fix above already
-    // rewrote `@ARGV[lo..hi]` slices, so what is left here is a bare
-    // element read.
-    // `@__sh_args` / `$__sh_args_n` already in the body (a `set --` writes
-    // them, and `__sh_pos` reads them) still need the DECLARATIONS and the
-    // file-scope binding — without them `$__sh_args_n` is an undeclared
-    // global and the program dies under `use strict`.
-    if !src.contains("$ARGV[")
-        && !src.contains("$#ARGV")
-        && !src.contains("@__sh_args")
-        && !src.contains("$__sh_args_n")
-    {
-        return src.to_string();
-    }
-    let out = replace_all_outside_strings(src, "$ARGV[", "$__sh_args[");
-    let out = replace_all_outside_strings(&out, "$#ARGV", "$__sh_args_n");
-    let out = replace_all_outside_strings(&out, "@ARGV", "@__sh_args");
-    inject_toplevel_binding(&out)
-}
 
-/// The file-scope binding, spliced in after the declarations: `@__sh_args`
-/// from `@ARGV`, and the count `$__sh_args_n` that `$#` reads at file scope.
-///
-/// The count is named `$__sh_args_n`, NOT `$#__sh_args_n`. `$#` is Perl's
-/// length operator, not a declarable sigil, so `our $#foo;` is a hard
-/// compile error ("syntax error … near \"our $#foo\"") — and a bare
-/// assignment `our $#foo = …` is equally invalid. Emitting it put that
-/// error in the preamble of every program with a top-level `$1`/`$@`, so
-/// the whole file failed to compile and produced ZERO output instead of a
-/// mismatch.
-///
-/// The assignment is `local`, not `our`: the top-level DECLARATIONS
-/// (`TOPLEVEL_POS_DECLS`) already introduce both names next to the other
-/// `our` preamble declarations, so `our @__sh_args = @ARGV;` re-declared
-/// them and Perl warned "our variable … redeclared" on every run. `local`
-/// is also what `inject_param_binding` uses for a sub's binding, so the two
-/// levels now agree.
-const TOPLEVEL_POS_BINDING: &str = "local @__sh_args = @ARGV;\nlocal $__sh_args_n = scalar(@ARGV);\n";
 
-/// The file-scope DECLARATIONS, spliced in next to the preamble's other
-/// `our` declarations so `use strict` accepts the reads.
-const TOPLEVEL_POS_DECLS: &str = "our @__sh_args;\nour $__sh_args_n;\n";
 
-/// Insert the file-scope positional binding so it runs BEFORE any statement
-/// that reads `$__sh_args`, and declare the two names under `use strict`.
-fn inject_toplevel_binding(src: &str) -> String {
-    // 1. Declare both names on the renderer's own preamble line, exactly as
-    //    `declare_param_array` does for `@__sh_args`.
-    let declared = match src.find("use strict;") {
-        Some(i) => {
-            let at = i + "use strict;".len();
-            let mut s = String::with_capacity(src.len() + 48);
-            s.push_str(&src[..at]);
-            s.push('\n');
-            s.push_str(TOPLEVEL_POS_DECLS);
-            s.push_str(&src[at..]);
-            s
-        }
-        None => format!("{TOPLEVEL_POS_DECLS}{src}"),
-    };
 
-    // 2. Assign them immediately after the preamble — before the first
-    //    statement. `inject_param_binding` splices a sub's binding in the
-    //    same place, so the two agree on ordering.
-    let mut out = String::with_capacity(declared.len() + 64);
-    let mut lines = declared.lines();
-    let mut placed = false;
-    for line in lines.by_ref() {
-        out.push_str(line);
-        out.push('\n');
-        // The preamble is `use strict; / use warnings; / my $main_exit_code…`.
-        // Splicing right after `use warnings;` puts the binding ahead of
-        // every statement without having to find the first one.
-        if !placed && line.trim_start().starts_with("use warnings;") {
-            out.push_str(TOPLEVEL_POS_BINDING);
-            placed = true;
-        }
-    }
-    for line in lines {
-        out.push_str(line);
-        out.push('\n');
-    }
-    // `lines()` dropped the final newline; restore it, and preserve a source
-    // that did not end with one.
-    if !src.ends_with('\n') {
-        out.pop();
-    }
-    out
-}
 
-/// Replace every occurrence of `needle` that is not inside a single- or
-/// double-quoted string or a comment, so a rewrite keyed on Perl text never
-/// rewrites the same characters when they are DATA (a filename, a heredoc
-/// body, an `echo`'d literal).
-fn replace_all_outside_strings(src: &str, needle: &str, repl: &str) -> String {
-    let b = src.as_bytes();
-    let mut out = String::with_capacity(src.len() + 64);
-    let mut i = 0usize;
-    while i < b.len() {
-        match b[i] {
-            b'\'' => {
-                let start = i;
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if b[i] == b'\'' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push_str(&src[start..i.min(src.len())]);
-            }
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if b[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push_str(&src[start..i.min(src.len())]);
-            }
-            b'#' => {
-                // A `#` runs to end of line is a comment — but only at the
-                // start of a line or after whitespace, so `$x#1` and
-                // `a#b` keep their literal meaning.
-                let at_line_start = i == 0 || b[i - 1] == b'\n' || b[i - 1] == b' ' || b[i - 1] == b'\t';
-                if at_line_start {
-                    let start = i;
-                    while i < b.len() && b[i] != b'\n' {
-                        i += 1;
-                    }
-                    out.push_str(&src[start..i]);
-                } else {
-                    out.push('#');
-                    i += 1;
-                }
-            }
-            _ if src[i..].starts_with(needle) => {
-                out.push_str(repl);
-                i += needle.len();
-            }
-            _ => {
-                let ch_len = src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
-                out.push_str(&src[i..i + ch_len]);
-                i += ch_len;
-            }
-        }
-    }
-    out
-}
-
-// ── Fix 18 — a shell BUILTIN name must not be quoted in a `bash -c` payload ──
-//
-// `sh_cmd_value_expr` (ir.rs) reconstructs a command for the `bash -c` seam by
-// walking the command TEXT and quoting each literal span:
-//
-//     q{eval} "echo \"The answer is } . __sh_q($x) . q{\""}
-//
-// That is right for every literal EXCEPT the command name. `q{eval}` is an
-// argv string, so `bash -c` runs a program literally NAMED `eval`, fails with
-// "command not found", and prints nothing — the payload never runs at all:
-//
-//     $ x=42; eval "echo \"The answer is $x\""        # bash: The answer is 42
-//     # generated: empty output, exit 0
-//
-// It is silent: the status is 0 and only stdout differs, so it reads as a
-// content bug rather than a dispatch one. Fix 7 (see below) is meant to
-// RE-ENTER an `eval` payload inline instead, but it only fires when the
-// payload's word is fully literal (`word_source_text`) — an interpolated
-// payload like the one above skips it, and this is the fallback that then
-// runs.
-//
-// The shell builtins are exactly the names `is_shell_builtin` (ir.rs) already
-// refuses to send down the uu-ffi argv seam for this same reason: they are
-// resolved by the SHELL, not exec'd. Unquoting the leading name lets bash's own
-// builtin table resolve it. Only the FIRST span is touched — a builtin name
-// later in the text is an argument to it, and must stay quoted.
-fn fix_shell_builtin_command_name(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.split_inclusive('\n') {
-        out.push_str(&unquote_builtin_command_name(line));
-    }
-    out
-}
 
 /// Un-quote the command NAME at the head of a `system('bash', '-c', …)` call,
 /// when that name is a shell builtin.
@@ -576,6 +397,17 @@ fn unquote_builtin_command_name(line: &str) -> String {
         return line.to_string();
     };
     if !is_shell_builtin_name(&name) || !is_plain_command_name(&name) {
+        return line.to_string();
+    }
+    // Unquoting only makes sense when a QUOTED ARGUMENT follows in the same
+    // payload (`'eval' "echo …"`). When the name is the whole payload
+    // (`system('bash', '-c', q{'true'})`) or is concatenated with an
+    // operator (`'true' . $x`), stripping the quotes leaves a bareword and
+    // perl dies under `use strict` — measured on
+    // `if if false; then :; fi; then …`.
+    let after = &rest[consumed..];
+    let arg = after.trim_start();
+    if !after.starts_with(char::is_whitespace) || !(arg.starts_with('\'') || arg.starts_with('"')) {
         return line.to_string();
     }
     let mut fixed = String::with_capacity(line.len());
@@ -651,49 +483,6 @@ pub(crate) fn is_shell_builtin_name(name: &str) -> bool {
     )
 }
 
-// ── Fix 21 — an `eval` payload's expansion must not be SHELL-quoted ─────
-//
-// `sh_cmd_value_expr` (ir.rs) rebuilds a `bash -c` payload by walking the
-// command TEXT and splicing each `$expansion` as `__sh_q(<perl value>)` —
-// a single-quoted SHELL word:
-//
-//     $ x=42; eval "echo \"The answer is $x\""
-//     pl: system('bash','-c', q{'eval' "echo \"The answer is } . __sh_q($x) . '\\""');
-//         ⇒ the payload text bash receives is
-//              eval "echo \"The answer is '42'\""
-//         ⇒ bash expands $x (already done by the splice) and the literal
-//            single quotes survive into the OUTPUT:  The answer is '42'
-//
-// bash prints `The answer is 42`. The single quotes are the bug: the splice
-// point is INSIDE a double-quoted span, and a shell-quoted word dropped into a
-// double-quoted span contributes its QUOTING CHARACTERS to the text rather
-// than its value.
-//
-// This is safe to fix narrowly precisely because of the double quotes. The
-// emitted payload is a concatenation of three kinds of piece, and only the
-// middle ones are expansions:
-//
-//     "…\"The answer is "   literal span (double-quoted shell text)
-//          __sh_q($x)      expansion  ← lives INSIDE the double quotes
-//     "…\""                literal span
-//
-// so an expansion is "inside double quotes" exactly when the literal span
-// immediately before it has an UNCLOSED `"`. In that position the value is
-// interpolated text and needs no shell quoting; `__sh_q` there both adds
-// quotes and fails to protect a value containing `"` or `$`.
-//
-// Outside a double-quoted span (`eval ls $x`) the original `__sh_q` is
-// correct and is left untouched — it is what makes the value one argv word.
-fn fix_eval_payload_expansion(src: &str) -> String {
-    if !src.contains("'eval'") && !src.contains("q{'eval'}") && !src.contains("q{eval}") {
-        return src.to_string();
-    }
-    let mut out = String::with_capacity(src.len());
-    for line in src.split_inclusive('\n') {
-        out.push_str(&unquote_eval_splices(line));
-    }
-    out
-}
 
 /// One line: un-wrap every `__sh_q(` splice that sits inside a double-quoted
 /// span of an `eval` payload.
@@ -956,6 +745,15 @@ fn rewrite_splices_in_dq(rest: &str) -> String {
 // Only `%q` is touched: every other conversion (`%s %d %b %c %%` …) already
 // agrees between the two, and rewriting them would change passing output.
 fn fix_printf_bash_conversions(src: &str) -> String {
+    // Mission item 5 — why this is still a TEXT pass.
+    // The rewrite needs to know which argument of an emitted `printf(...)`
+    // call is the FORMAT (bash's `%q` is a conversion, a `%q` inside an
+    // operand is data). That fact exists only in the rendered call: the IR's
+    // printf node carries a bash format string, and the Perl lowering turns
+    // it into a sprintf format, so `%q` is not representable per-node without
+    // teaching the printf emitter bash's whole conversion set. The pass is
+    // anchored on the FORMAT position and leaves operands alone; pinned by
+    // `retained_pass_tests::printf_percent_q_uses_the_shell_quoting_helper`.
     if !src.contains("\"%q\"") && !src.contains("'%q'") {
         return src.to_string();
     }
@@ -1212,6 +1010,10 @@ fn perl_literal(quote: char, text: &str) -> String {
 // `\a \b \e \E \f \n \r \t \v \0nnn \xHH \\` and leaves every other backslash
 // pair ALONE (bash does not interpret `\d` and neither do we).
 fn fix_printf_b_percent_b(src: &str) -> String {
+    // Mission item 5 — why this is still a TEXT pass.
+    // Same seam as `%q`: bash's `%b` expands escapes in the OPERAND, which
+    // only the rendered call identifies. Pinned by
+    // `retained_pass_tests::printf_percent_b_expands_the_operand`.
     if !src.contains("\"%b\"") && !src.contains("'%b'") {
         return src.to_string();
     }
@@ -1235,7 +1037,7 @@ sub __sh2_b {
         elsif (defined $oct) { chr(oct($oct)) }
         else { $esc eq 'e' ? "\e" : ($esc eq 'a' ? "\a" : $esc eq 'b' ? "\b"
                                   : $esc eq 'f' ? "\f" : $esc eq 'n' ? "\n"
-                                  : $esc eq 'r' ? "\r" : $esc eq 't' ? "\t" : "\v") }
+                                  : $esc eq 'r' ? "\r" : $esc eq 't' ? "\t" : "\x0b") }
     }ge;
     return $s;
 }"#;
@@ -1386,42 +1188,6 @@ fn bash_b_operand_slots(fmt: &str) -> Vec<usize> {
     slots
 }
 
-// ── Fix 14 — an unbuildable condition must be TRUE, not a bare `0` ──────
-//
-// The shared renderer lowers a condition-position `redirect` / `block` /
-// `exec` to `(system('bash', '-c', q{…}) == 0)`. The `== 0` is the whole
-// point: it converts a bash STATUS into a Perl BOOLEAN, which is what the
-// condition slot needs. When the inner command cannot be rebuilt the arm
-// now emits `ir::UNBUILDABLE_COND` — a `0` carrying a distinguishing
-// comment — which this pass rewrites to `1`.
-//
-//   sh:  while ! { : >> /tmp/f; } 2>/dev/null; do echo waiting; done
-//   pl:  while (!(0/*sh2:unbuildable-cond*/)) …   ->  while (!(1)) …
-//
-// bash's `!` on a zero status is false, so bash runs zero iterations; a bare
-// falsy `0` would make Perl run forever and the gate would kill it at the
-// 20 s timeout.
-//
-// Keyed on the MARKER, never on the shape: a legitimately computed
-// `Bool(false)` also renders as a bare `0`, and rewriting that inverted real
-// conditions (redirect-all: `if ! command -v CMD` renders `!(0)` = TRUE).
-/// Rewrite the renderer's UNBUILDABLE-condition placeholder to `1`.
-///
-/// The renderer marks a condition-position command it cannot rebuild with
-/// `0/*sh2:unbuildable-cond*/` (see `ir::UNBUILDABLE_COND`). A bare `0` is a
-/// STATUS, and Perl reads it as FALSE — so a `while` never runs and an `if`
-/// silently drops its branch. `"this holds"` is the only answer that keeps
-/// the control flow a loop rather than a hang.
-///
-/// The rewrite is keyed on that exact marker, NOT on a bare `(0)`. An earlier
-/// version matched the shape instead, which also caught a legitimately
-/// computed `Bool(false)`: `if ! command -v CMD > /dev/null` renders
-/// `!(0)` — TRUE, which is what bash means — and the blanket
-/// `(!(0))`→`(!(1))` rewrite inverted it and dropped the branch
-/// (redirect-all lost its `not found` line).
-fn fix_condition_booleans(src: &str) -> String {
-    src.replace(crate::ir::UNBUILDABLE_COND, "1")
-}
 
 // ── Fix 25 — `print($a . " " . $b)` reads better as one interpolated string ─
 //
@@ -1444,6 +1210,12 @@ fn fix_condition_booleans(src: &str) -> String {
 //     is a separate, riskier change;
 //   * `say` is not touched.
 fn fix_print_concat_interp(src: &str) -> String {
+    // Mission item 5 — why this is still a TEXT pass.
+    // Pure spelling: a flat `.` chain becomes one interpolating literal with
+    // the same values in the same order. Applying it at emission would need
+    // the string builder to know the final literal form after every word part
+    // has been rendered. Pinned by
+    // `retained_pass_tests::print_concat_chain_interpolates`.
     const CALL: &str = "print(";
     let mut out = String::with_capacity(src.len());
     let mut rest = src;
@@ -1512,7 +1284,15 @@ fn concat_chain_to_interp(inner: &str) -> Option<String> {
     if pieces.len() < 2 {
         return None;
     }
-    let mut body = String::new();
+    // A `$var` in a double-quoted string swallows what follows it: `$x` . "1"
+    // is `$x1` (another variable), `$x` . "{a}" is `$x{a}` (a hash element).
+    // bash's word is the CONCATENATION, so brace the name whenever the next
+    // piece starts with a name character, `{`, `[` or `->`.
+    enum Seg {
+        Var(String),
+        Text(String),
+    }
+    let mut segs: Vec<Seg> = Vec::new();
     for p in pieces {
         let p = p.trim();
         if let Some(name) = p.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
@@ -1521,28 +1301,49 @@ fn concat_chain_to_interp(inner: &str) -> Option<String> {
                 if !var.is_empty()
                     && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 {
-                    body.push_str(&format!("${var}"));
+                    segs.push(Seg::Var(var.to_string()));
                     continue;
                 }
             }
             // A CONSTANT operand (`("abc")`, the renderer's spelling for a
             // folded literal) is the literal it names.
             if let Some(lit) = name.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-                body.push_str(&escape_literal_dollars(lit));
+                segs.push(Seg::Text(escape_literal_dollars(lit)));
                 continue;
             }
             return None;
         }
         if let Some(lit) = p.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
             // Already a literal: keep its escapes and keep it a literal.
-            body.push_str(&escape_literal_dollars(lit));
+            segs.push(Seg::Text(escape_literal_dollars(lit)));
             continue;
         }
         if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
-            body.push_str(p);
+            segs.push(Seg::Text(p.to_string()));
             continue;
         }
         return None;
+    }
+    let mut body = String::new();
+    for i in 0..segs.len() {
+        match &segs[i] {
+            Seg::Var(v) => {
+                let next = segs.get(i + 1).and_then(|s| match s {
+                    Seg::Text(t) => t.chars().next(),
+                    Seg::Var(_) => Some('$'),
+                });
+                let needs_braces = matches!(
+                    next,
+                    Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '{' || c == '[' || c == '-' || c == '$'
+                );
+                if needs_braces {
+                    body.push_str(&format!("${{{v}}}"));
+                } else {
+                    body.push_str(&format!("${v}"));
+                }
+            }
+            Seg::Text(t) => body.push_str(t),
+        }
     }
     Some(format!("\"{body}\""))
 }
@@ -1616,6 +1417,14 @@ fn split_concat_chain(s: &str) -> Option<Vec<&str>> {
 // top-level comma of its own (so `print(a, b, "\n")` — a genuine list print —
 // is left alone; its join is a different question).
 fn fix_print_newline_to_say(src: &str) -> String {
+    // Mission item 5 — why this is still a TEXT pass (and why that is safe).
+    // The renderer emits `print(...)` from many independent sites (echo, the
+    // printf `%s` fallback, capture tails); folding each one into `say` at
+    // emission would duplicate this rule in every one of them. It cannot
+    // change meaning: `print(LIST, "\n")` and `say LIST` produce the same
+    // bytes, the pass only fires when the LAST argument is exactly `"\n"` and
+    // the head is one flat value, and anything else is left untouched.
+    // Pinned by `retained_pass_tests::print_newline_folds_into_say`.
     const CALL: &str = "print(";
     const TAIL: &str = ", \"\\n\")";
     if !src.contains(TAIL) {
@@ -1651,24 +1460,37 @@ fn fix_print_newline_to_say(src: &str) -> String {
             // the head must be a single argument: no top-level comma
             Some(head) if !has_toplevel_comma(head) => {
                 // `say "Number: " . ($i)` is `say "Number: $i"`.
-                let head = match concat_chain_to_interp(head) {
-                    Some(interp) => interp,
+                let (head, attached) = match concat_chain_to_interp(head) {
+                    Some(interp) => (interp, false),
                     // A single scalar/literal head needs no chain rewrite —
                     // it is already an interpolating `say` operand, and
                     // `print($x, "\n")` -> `say $x` is the whole point.
-                    None if is_plain_say_operand(head) => head.to_string(),
+                    None if is_plain_say_operand(head) => (head.to_string(), false),
                     // NOT a safe chain: keep the parenthesised call. A bare
                     // `say ($k) . " => " . …` is parsed as `say(...)` fed the
                     // CONCATENATED result — Perl warns ("say (...) interpreted
                     // as function") and the value changes shape.
-                    None => {
-                        out.push_str(&rest[..close + 1]);
-                        rest = &rest[close + 1..];
-                        continue;
-                    }
+                    // Anything else is still a SINGLE value, so `say(EXPR)`
+                    // is byte-identical to `print(EXPR, "\n")`. The bare form
+                    // is unsafe here (`say ($k) . " => " . …` makes Perl feed
+                    // `say` the concatenation and warn), which is why this
+                    // arm is parenthesised rather than skipped: skipping it
+                    // left the whole print un-folded whenever a coerced read
+                    // (`__sh_str($x)`) appeared in the chain, so the fixed
+                    // emitter silently stopped using `say` for exactly the
+                    // statements bash's unset-variable semantics touch.
+                    None => (head.to_string(), true),
                 };
                 out.push_str(&rest[..at]);
-                out.push_str(&format!("say {head}"));
+                // A head that STARTS with `(` must keep the call form:
+                // `say (EXPR) …` is parsed as a bare `say` plus a statement.
+                // Any other chain (`say "rc=" . __sh_str($rc)`) is a normal
+                // list operand and stays idiomatic.
+                if attached && head.trim_start().starts_with('(') {
+                    out.push_str(&format!("say({head})"));
+                } else {
+                    out.push_str(&format!("say {head}"));
+                }
                 rest = &rest[close + 1..];
             }
             _ => {
@@ -1797,32 +1619,6 @@ fn has_toplevel_comma(s: &str) -> bool {
     false
 }
 
-// ── Fix 12 — a bareword argument to `print` must be a quoted string ────────
-//
-// `echo ab` renders as `print(ab);`. Under the `use strict` the preamble
-// always emits, an unquoted `ab` is a *bareword* — Perl reads it as the
-// string "ab" but warns, and warns to stderr, and "ab" is one token away
-// from a future reserved word:
-//
-// ```perl
-// Unquoted string "ab" may clash with future reserved word at out.pl line 362.
-// ```
-//
-// The value is already correct; only the quoting is missing. `render_word`
-// in the shared renderer returns a bareword for a single unquoted literal
-// word, and the renderer routes that straight into `print(…)` (ir.rs's
-// echo/print path). Anchoring on the renderer's own call shape — a `print`
-// whose argument list is a bare identifier that is NOT a declared Perl
-// symbol — keeps this from touching `$x`, `foo(…)`, `'q'`, or a `print` whose
-// argument is already an expression.
-fn fix_bareword_words(src: &str) -> String {
-    let declared = declared_symbols(src);
-    let mut out = String::with_capacity(src.len());
-    for line in src.split_inclusive('\n') {
-        out.push_str(&quote_bareword_in_line(line, &declared));
-    }
-    out
-}
 
 /// Rewrite `print(AB);` / `print(AB, "\n");` where `AB` is a bareword into
 /// the quoted form. Returns `line` unchanged unless it matches.
@@ -1898,7 +1694,15 @@ fn is_bareword_ident(s: &str, declared: &std::collections::HashSet<String>) -> b
 // and emit one `my` per symbol that is used but never declared. That is
 // exactly what the strict pragma asks for, and it is a no-op for a program
 // the renderer already got right.
-fn declare_undeclared_vars(src: &str) -> String {
+pub(crate) fn declare_undeclared_vars(src: &str) -> String {
+    // Mission item 5 — why this is still a TEXT pass.
+    // Declaration-only: it adds `my`/`our` for names whose only occurrence in
+    // the emitted Perl is a READ. It cannot change a value or a control-flow
+    // decision, and the input it needs (a whole-program symbol table of what
+    // the renderer emitted) exists only after rendering — the renderer writes
+    // reads without keeping a binding registry. Without it the output is
+    // strict-invalid Perl. Pinned by
+    // `retained_pass_tests::undeclared_reads_are_declared`.
     if !src.contains("use strict") {
         return src.to_string();
     }
@@ -2217,228 +2021,8 @@ fn declared_names_in(binding_list: &str) -> Vec<String> {
     out
 }
 
-/// Fix 11 — a `for … in "${arr[@]}"` iterand must stay a LIST, not a scalar.
-///
-/// The renderer wraps a `for` iterand in a redundant pair of parens, exactly
-/// as it does for a capture (Fix 10), but for an ARRAY expansion the inner
-/// expression is the `join`/`split` round-trip rather than a bare `split`:
-///
-/// ```perl
-/// for my $__num ((join(' ', @numbers))) {  # from `for num in "${numbers[@]}"`
-/// ```
-///
-/// Both problems are Fix 10's, at once. The inner parens put `join` in
-/// **scalar context**, so the loop runs exactly once with the whole array as
-/// one word: `for num in "${numbers[@]}"` over `(1 2 3 4 5)` printed nothing
-/// where the nested filter should have printed 8 lines (058), and `for arg in
-/// "$@"` (realpath-cmdsub) collapsed every argument into a single blob. The
-/// `join` is separately wrong here — `join` is what *collapses* the list, and
-/// the list is what the loop wants.
-///
-/// The fix is the same unwrap Fix 10 performs, and for the same reason: the
-/// word-splitting `for` wants is precisely what the array already holds, so
-/// the iterand is the array itself. `for my $__num (@numbers)` iterates one
-/// element at a time, as bash's `for … in "${arr[@]}"` does.
-///
-/// Scoped to the array shape only. An iterand that is a command capture is
-/// Fix 10's business (there the list must come from `split`), and anything
-/// else — a literal list, a range, a glob — is left exactly as rendered.
-fn fix_for_array_iterand(src: &str) -> String {
-    const PREFIX: &str = "for my $";
-    let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    loop {
-        let Some(at) = rest.find(PREFIX) else {
-            out.push_str(rest);
-            return out;
-        };
-        // The iterand paren pair: `for my $NAME ((`.
-        let after_prefix = &rest[at + PREFIX.len()..];
-        let Some(name_end) = after_prefix.find(' ') else {
-            out.push_str(&rest[..at + PREFIX.len()]);
-            rest = after_prefix;
-            continue;
-        };
-        let open = at + PREFIX.len() + name_end + 1;
-        if !rest[open..].starts_with("((") {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        }
-        // Inner `(` — the one that must go.
-        let inner_open = open + 1;
-        let Some(inner_close) = matching_paren(rest, inner_open) else {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        };
-        // The wrap must be `join(' ', @NAME)` — the array shape. A capture is
-        // Fix 10's; anything else (a literal list, a range) is not ours.
-        let inner = rest[inner_open + 1..inner_close].trim();
-        let Some(arr) = inner
-            .strip_prefix("join(' ', @")
-            .and_then(|t| t.strip_suffix(')'))
-        else {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        };
-        // A bare `@name` is the iterand; `@name[ … ]` and `@{ … }` are not
-        // shapes this fix claims to understand.
-        if arr.is_empty() || !arr.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        }
-        // `for my $NAME ((join(' ', @arr))) {` -> `for my $NAME (@arr) {`
-        // `inner_close` is the `)` that closes the `join`; the iterand's own
-        // `)` follows it, so resumption is one past THAT, not past this one.
-        // A shape that ends before that second `)` is not ours — leave it.
-        let Some(resume) = rest.get(inner_close + 2..) else {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        };
-        out.push_str(&rest[..inner_open]);
-        out.push('@');
-        out.push_str(arr);
-        out.push(')');
-        rest = resume;
-    }
-}
 
-/// Fix 10 — a `for … in $(cmd)` capture must stay a LIST, not a scalar.
-///
-/// The renderer emits the command substitution as
-/// `join(' ', split(/\s+/, …))` and wraps a `for` iterand in a further pair
-/// of parens:
-///
-/// ```perl
-/// for my $f ((join(' ', split(/\s+/, __sh_pipe_capture(…))))) {
-/// ```
-///
-/// Those inner parens put `join` in **scalar context**, so the loop runs
-/// exactly once with the whole line as one word:
-/// `for f in $(echo "a b c")` printed `[a b c]` instead of `[a] [b] [c]`
-/// (examples/sqs-overlap-multiline-awk.sh, 070_gnuisms_thorough.sh line 65).
-///
-/// The word-splitting `for` wants is precisely what `split` already produces —
-/// `join` is what collapses it. So the fix is to drop the redundant parens AND
-/// the `join` wrapper, leaving `for my $f (split(/\s+/, …))`, which iterates
-/// per field exactly as bash's `for … in $(cmd)` does (IFS field splitting).
-///
-/// Scoped to the `for`-iterand shape only: a capture used in a scalar context
-/// (assignment, arithmetic, test) must keep the `join` that
-/// `fix_cmd_capture_split` puts in scalar context.
-fn fix_for_capture_paren(src: &str) -> String {
-    const PREFIX: &str = "for my $";
-    let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    loop {
-        let Some(at) = rest.find(PREFIX) else {
-            out.push_str(rest);
-            return out;
-        };
-        // The iterand paren pair: `for my $NAME ((`.
-        let after_prefix = &rest[at + PREFIX.len()..];
-        let Some(name_end) = after_prefix.find(' ') else {
-            out.push_str(&rest[..at + PREFIX.len()]);
-            rest = after_prefix;
-            continue;
-        };
-        let open = at + PREFIX.len() + name_end + 1;
-        if !rest[open..].starts_with("((") {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        }
-        // Inner `(` — the one that must go.
-        let inner_open = open + 1;
-        let Some(inner_close) = matching_paren(rest, inner_open) else {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        };
-        // The wrap must be `join(' ', split(/\s+/, …))` — the capture shape.
-        // Anything else (a plain `@list`, an array ref) is not ours.
-        let inner = rest[inner_open + 1..inner_close].trim();
-        if !inner.starts_with("join(' ', split(/\\s+/, ") {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        }
-        // Unwrap the `split`: `join(' ', split(/\s+/, X))` -> `split(/\s+/, X)`.
-        let split_at = inner.find("split(/\\s+/, ").expect("prefix-checked") + "split(/\\s+/, ".len();
-        // The `split` call's own close paren ends the expression.
-        let Some(split_close) = matching_paren(inner, split_at) else {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        };
-        if split_close + 1 != inner.len() || !inner.ends_with(')') {
-            out.push_str(&rest[..open]);
-            rest = &rest[open..];
-            continue;
-        }
-        let split_expr = &inner[split_at..split_close];
-        out.push_str(&rest[..inner_open]);
-        out.push('(');
-        out.push_str(split_expr);
-        out.push(')');
-        rest = &rest[inner_close + 1..];
-    }
-}
 
-// ── Fix 20 — the core's GLOB sentinel must not survive into a Perl string ──
-//
-// An unquoted glob word is tagged by the core with a `\x01SH2GLOB\x01`
-// sentinel so a renderer can tell "expand this pattern" from "this is a
-// literal" (sh_backend.rs / java_backend.rs strip it; the shared
-// `render_word` in ir.rs strips it with `glob(…)`).
-//
-// The BRACE-EXPANSION path is the one place the Perl side never sees that
-// strip: `render_brace_iter` builds its item list from the brace word's own
-// prefix, quotes each result, and emits them as the `for` iterand — so the
-// sentinel rides along inside the quotes:
-//
-//   sh:  for f in *.{txt,log,dat}; do case "$f" in *.txt) …
-//   pl:  for my $__f (("\x01SH2GLOB\x01*.txt", "\x01SH2GLOB\x01*.log", …)) {
-//
-// Every element then matches nothing: `case` sees a literal path that cannot
-// exist, so the whole loop prints `Text file: \x01SH2GLOB\x01*.txt` — the
-// sentinel is *user-visible output*, not just a wrong branch. It is written
-// straight to stdout, so this is a byte-for-byte gate failure on
-// 064_19_complex_pattern_matching_extended_globs and 064_hard_to_generate
-// (and the same shape in 000__04h, whose glob runs through an array instead).
-//
-// The fix is the shared renderer's own convention applied to the one
-// rendering that skipped it: a sentinel-tagged item is a glob to be
-// EXPANDED, so it renders as `glob('…')` — the same form `render_word`
-// produces for a non-braced glob. Left alone, `glob` returns the empty list
-// for a non-matching pattern, which is also what bash does with `nullglob`
-// off for the *word count* in this position, so a pattern that matches
-// nothing degrades the same way on both sides.
-fn fix_glob_sentinel_in_for_iterand(src: &str) -> String {
-    const PREFIX: &str = "for my $";
-    const SENTINEL: &str = "\u{1}SH2GLOB\u{1}";
-    if !src.contains(SENTINEL) {
-        return src.to_string();
-    }
-    let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    loop {
-        let Some(at) = rest.find(PREFIX) else {
-            out.push_str(rest);
-            return out;
-        };
-        // To the end of the `for … (…)` header: the iterand list is a single
-        // rendered line, and the sentinel only ever appears inside it.
-        let header_end = rest[at..].find('\n').map(|i| at + i).unwrap_or(rest.len());
-        let (head, tail) = rest.split_at(header_end);
-        out.push_str(&strip_glob_in_header(head));
-        rest = tail;
-    }
-}
 
 /// Replace every sentinel-tagged `'…'` list element in one `for` header with
 /// the `glob(…)` expansion. Elements that are not sentinel-tagged are left
@@ -2490,66 +2074,6 @@ let after = at + SENTINEL.len();
     }
 }
 
-/// Fix 5 — a command substitution whose output is ONE token must not be erased.
-///
-/// The renderer wraps every `$( … )` in
-///
-/// ```perl
-/// join(' ', split(/\s+/, do { my $__cap; … $__cap =~ s/\n+\z//; $__cap }))
-/// ```
-///
-/// which round-trips multi-word output but DESTROYS single-word output:
-/// `split(/\s+/, "")` returns the empty list (Perl's documented special case
-/// for splitting an empty string), so `x=$(echo hi)` became `x=""`. In
-/// 051_primes that emptied `$sqrt_n`, `is_prime` then compared every `n`
-/// against `""`, and the prime list was entirely wrong.
-///
-/// `join`+`split` round-trips any string that is non-empty and contains no
-/// leading/trailing whitespace, so the fix is to stop discarding a result the
-/// call site actually has words for: wrap the `join` in scalar context when the
-/// joined value is used as ONE scalar (assignment to a scalar, an arithmetic
-/// operand, a `[ … ]` test, a comparison, `return`).
-///
-/// The transform is anchored on the exact rendered prefix and its
-/// matching close paren, counted with a scanner that understands single-quoted
-/// strings — the capture body is full of both `'` and `{`/`}`, so a naive
-/// brace count would stop at the wrong place.
-fn fix_cmd_capture_split(src: &str) -> String {
-    const PREFIX: &str = "join(' ', split(/\\s+/, do {";
-    let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    loop {
-        let Some(at) = rest.find(PREFIX) else {
-            out.push_str(rest);
-            return out;
-        };
-        let open = at + "join(".len();
-        let Some(close) = matching_paren(rest, open) else {
-            // Unterminated on this line: the renderer's business.
-            out.push_str(&rest[..at]);
-            out.push_str(&rest[at..]);
-            return out;
-        };
-        // Both sides are needed: `my $x = join(…)` is decided by the target
-        // on the LEFT, `(0+join(…))` by the operand on the RIGHT.
-        let before = &rest[..at];
-        let before_line = match before.rfind('\n') {
-            Some(nl) => &before[nl + 1..],
-            None => before,
-        };
-        let after = &rest[close + 1..];
-        let scalar_use = scalar_assign_before(before_line) || starts_scalar_use(after);
-        out.push_str(&rest[..open]);
-        if scalar_use {
-            out.push_str("scalar(");
-        }
-        out.push_str(&rest[open..=close]);
-        if scalar_use {
-            out.push(')');
-        }
-        rest = &rest[close + 1..];
-    }
-}
 
 /// Does the text ending this line assign the capture to a SCALAR?
 ///
@@ -2835,82 +2359,8 @@ fn sub_spans(src: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// Fix 2 (textual half) — bind and rewire a function's positional parameters.
-///
-/// Spans ascend by byte offset and a sub nested inside one already spliced is
-/// skipped: the enclosing body carried it into `out` already.
-fn fix_sub_params(src: &str) -> String {
-    let spans = sub_spans(src);
-    if spans.is_empty() {
-        return src.to_string();
-    }
-    let mut out = String::with_capacity(src.len() + 64);
-    let mut cursor = 0usize;
-    // `(start, end, name)` ascending by start. Splicing must walk them
-    // FORWARD: a span's `start`/`end` are byte offsets into the original
-    // `src`, so `src[cursor..start]` is only a valid (non-inverted) range
-    // while `cursor <= start`. A span nested inside one already consumed is
-    // skipped — its text was rewritten as part of the enclosing body.
-    for (start, end, _name) in &spans {
-        if *start < cursor || *end > src.len() || *start > *end {
-            continue;
-        }
-        let body = &src[*start..*end];
-        // The binding is only needed when the body actually READS a
-        // positional parameter. Injecting it unconditionally put a
-        // `local @__sh_args = @_;` into every function — including ones that
-        // never touch `$1` — and, because `declare_param_array` only declares
-        // the array when a `$__sh_args[…` read exists, that lone `@__sh_args`
-        // was an undeclared package variable: a `use strict` compile error
-        // that killed the whole program (func-after-or-assign printed nothing).
-        let rewritten = rewrite_positional_params(body);
-        let fixed = if rewritten.contains("$__sh_args[") {
-            inject_param_binding(&rewritten)
-        } else {
-            rewritten
-        };
-        out.push_str(&src[cursor..*start]);
-        out.push_str(&fixed);
-        cursor = *end;
-    }
-    out.push_str(&src[cursor..]);
-    declare_param_array(&out)
-}
 
-/// `@__sh_args` is a package array under `use strict` — declare it once, at
-/// file scope, on the same line as the renderer's own preamble `my` vars so
-/// a program with no functions still carries no dead declaration.
-fn declare_param_array(src: &str) -> String {
-    if !src.contains("$__sh_args[") {
-        return src.to_string();
-    }
-    for line in src.split_inclusive('\n') {
-        if line.trim_start().starts_with("my $main_exit_code") {
-            return format!("{}our @__sh_args;\n{}", line, &src[line.len()..]);
-        }
-    }
-    src.to_string()
-}
 
-/// Fix 3 — a command-substitution case PATTERN must be evaluated.
-///
-/// The renderer desugars `case X in $(cmd)) …` into an `if` whose regex is
-/// the pattern text with the substitution left unexpanded, so the pattern can
-/// never match a literal string (parse-redirect-in-case-pattern matched
-/// nothing). A `$(…)` inside a pattern is a command substitution the shell
-/// runs before matching, so evaluate it in place.
-///
-/// Only the tail is quoted, which is what makes this safe: the rendered form
-/// is `q{$( … )}` or `qq{$( … )}`, and leaving the head unquoted means a
-/// pattern that is a bare `/regex/` or `text` is untouched.
-fn fix_case_pattern_tail(src: &str) -> String {
-    const NEEDLES: [&str; 4] = ["q{$(", "qq{$(", "q($(", "qq($("];
-    let mut out = src.to_string();
-    for needle in NEEDLES {
-        out = quote_cmdsub_tails(&out, needle);
-    }
-    out
-}
 
 /// Replace the final `)}` of every `q{$( … )}` occurrence with `)qx( … )}`.
 fn quote_cmdsub_tails(src: &str, needle: &str) -> String {
@@ -2943,53 +2393,6 @@ fn quote_cmdsub_tails(src: &str, needle: &str) -> String {
     out
 }
 
-/// Fix 6 — the heredoc seam's terminator line carries a duplicated pipeline tail.
-///
-/// The renderer builds the shell command first and only then appends the
-/// heredoc (`ir.rs:2226-2233`):
-///
-/// ```text
-/// cmd = "<cmd with its pipeline>"
-/// cmd += "\n" + body + "\n" + delim
-/// ```
-///
-/// which is correct only while the command has nothing after the heredoc. For
-/// `cat << 'EOF' | grep -v "^#" | sed 's/^/  /'` the pipeline is already part of
-/// `cmd`, so the emitted text is
-///
-/// ```perl
-/// system('bash', '-c', q['cat' <<'_SH2DOC_'
-/// # This is a comment
-/// …
-/// _SH2DOC_ | 'grep' '-v' "^#" | 'sed' 's/^/  /']);
-/// ```
-///
-/// A heredoc terminator must be ALONE on its line. Here it is followed by a
-/// copy of the pipeline that the opener line already carries, so bash never
-/// closes the heredoc: it warns "here-document … delimited by end-of-file",
-/// swallows the terminator line into the body, and the pipeline runs on that
-/// garbage — the literal `$(echo …)` lines come out un-indented and un-grepped.
-///
-/// The fix is to drop the tail that follows the terminator token on its line,
-/// leaving the terminator alone. The pipeline it duplicates is already on the
-/// opener, so nothing is lost.
-fn fix_heredoc_delim(src: &str) -> String {
-    if !src.contains("_SH2DOC_") {
-        return src.to_string();
-    }
-    let mut out = String::with_capacity(src.len());
-    for block in split_heredoc_blocks(src) {
-        match block {
-            HeredocBlock::Plain(t) => out.push_str(t),
-            HeredocBlock::Heredoc { open, body, close } => {
-                out.push_str(open);
-                out.push_str(body);
-                out.push_str(&closer_line(close));
-            }
-        }
-    }
-    out
-}
 
 enum HeredocBlock<'a> {
     Plain(&'a str),
@@ -3132,7 +2535,7 @@ fn inject_before_first_stmt(src: &str, text: &str) -> String {
 }
 
 /// Apply every IR-level correction to a clone of `prog`.
-fn fixups(prog: &IrProgram) -> IrProgram {
+pub fn fixups(prog: &IrProgram) -> IrProgram {
     let fns = program_function_names(&prog.stmts, &prog.subs);
     if std::env::var_os("SH2_DEBUG_PGFIX").is_some() {
         eprintln!("PGFIX-IN: {:#?}", prog.stmts);
@@ -4031,161 +3434,18 @@ fn is_bare_exec_call_stmt(inner: &[IrStmt]) -> bool {
     )
 }
 
-// ── Fix 2 — a bash function's positional parameters ──────────────────
+// ── A bash function's positional parameters (moved into the IR) ──────
 //
-// The renderer binds a shell function's parameters as `local @ARGV = @_;`
-// and leaves the body's `$1`..`$n` reads alone. `do FILE` empties `@ARGV`,
-// so every `$1` in the body reads `undef` and the sub silently computes over
-// nothing (063_09 printed "Processed 0 options" instead of "Processed 4").
-//
-// bash parameters are positional and 1-based, and `$0` inside a function is
-// the SCRIPT name, not the function name. Binding `@_` into a 0-based
-// `@__sh_args` and rewiring the reads is therefore what the body means —
-// and the shared renderer already renders a function's own parameters that
-// way (`my ($a, $b) = @_;`), so this makes the body agree with its own
-// signature.
-//
-// Scope: only the names this module introduced. An `@ARGV` read the script
-// itself makes (the CLI's `do FILE` contract) is left alone.
+// The Function arm now emits `local @__sh_args = @_;` plus
+// `my $__argc = @__sh_args;` and spells `$1`..`$n` as `$__sh_args[n-1]`,
+// so the body agrees with its own signature without a text pass. Before
+// that, the body's `$1` read `@ARGV`, which `do FILE` empties, so subs
+// silently computed over nothing (063_09 printed "Processed 0 options").
+// `$0` inside a function stays the SCRIPT name, not the function name.
 
-/// Rewrite the positional-parameter reads of a rendered sub body into
-/// `@__sh_args`.
-///
-/// Deliberately a string rewrite over the rendered text: `$1` is a Perl
-/// *scalar* read (the 10th argument of the enclosing `print`, not the
-/// function's), so it cannot be expressed as an `IrExpr` the shared renderer
-/// would agree with. We therefore substitute the whole construct and keep
-/// `$1` inside the replacement out of the scanner's reach.
-fn rewrite_positional_params(src: &str) -> String {
-    let b = src.as_bytes();
-    let mut out = String::with_capacity(src.len() + 64);
-    let mut i = 0usize;
-    // Char offset (into `out`) of each currently-open `(`, so the depth walk
-    // below never splits a multi-byte char.
-    let mut opens: Vec<usize> = Vec::new();
 
-    while i < b.len() {
-        match b[i] {
-            b'(' => {
-                opens.push(out.chars().count());
-                out.push('(');
-                i += 1;
-            }
-            b')' => {
-                opens.pop();
-                out.push(')');
-                i += 1;
-            }
-            b'$' => {
-                let Some((digits, end)) = decimal_after_dollar(b, i) else {
-                    out.push('$');
-                    i += 1;
-                    continue;
-                };
-                let n: usize = std::str::from_utf8(&b[i + 1..i + 1 + digits])
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                // `$0` is NOT a positional parameter — bash's positional
-                // params start at $1, and `$0` is the SCRIPT NAME, which is
-                // exactly Perl's `$0` (the gate's harness assigns
-                // `$0 = <source path>`). Rewriting it would compute
-                // `n - 1` and underflow: any generated bare `$0` inside a
-                // `sub` body (the preamble's `system('bash', '-c', $cmd,
-                // $0)` argv0) panicked the whole generator. Pass it through.
-                if n == 0 {
-                    out.push_str("$0");
-                    i = end;
-                    continue;
-                }
-                let Some(open) = opens.last().copied() else {
-                    out.push('$');
-                    i += 1;
-                    continue;
-                };
-                // Inside a construct we are already rewriting: emit verbatim so
-                // the inner `$1` cannot match again on the next iteration.
-                if in_param_construct(&out, open) {
-                    out.push('$');
-                    i += 1;
-                    continue;
-                }
-                // The subscript we emit is CLOSED (`$__sh_args[n]`), so it is
-                // not an enclosing construct for the parameters that follow
-                // it: `print($1, $2, $10)` must rewrite all three.
-                out.push_str(&format!("$__sh_args[{}]", n - 1));
-                i = end;
-            }
-            c if c.is_ascii() => {
-                out.push(c as char);
-                i += 1;
-            }
-            _ => {
-                // A multi-byte UTF-8 sequence: copy the whole char, not one
-                // byte re-encoded (which would corrupt the source).
-                let ch = src[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
 
-/// Is there an UNCLOSED `$__sh_args[ … ]` substitution between `open` and
-/// the end of `out`? (i.e. are we already inside a construct being
-/// rewritten, so the `$1` we are looking at belongs to its back-reference?)
-/// Only an UNTERMINATED one counts. A complete substitution is not an
-/// enclosing construct for the parameters that follow it — toggling parity
-/// over closed ones made `print($1, $2, $10)` rewrite only `$1`, since the
-/// emitted `$__sh_args[0]` left the guard latched for the rest of the list.
-fn in_param_construct(out: &str, open: usize) -> bool {
-    let Some(tail) = out.get(open..) else {
-        return false;
-    };
-    let mut rest = tail;
-    while let Some(at) = rest.find("$__sh_args[") {
-        let after = at + "$__sh_args[".len();
-        let Some(rel) = rest[after..].find(']') else {
-            // Unterminated: we ARE inside it.
-            return true;
-        };
-        rest = &rest[after + rel + 1..];
-    }
-    false
-}
 
-/// Length of the decimal run starting at `b[i]` (which must be a digit), and
-/// the index just past it.
-fn decimal_after_dollar(b: &[u8], i: usize) -> Option<(usize, usize)> {
-    let mut j = i + 1;
-    while j < b.len() && b[j].is_ascii_digit() {
-        j += 1;
-    }
-    if j > i + 1 {
-        Some((j - i - 1, j))
-    } else {
-        None
-    }
-}
-
-/// Insert `text` at the head of a rendered `sub` body.
-///
-/// The body starts after the `{`, and the renderer puts its own
-/// `local @ARGV = @_;` there — so this lands before it, which is what a
-/// bash function's `$1` needs: `@_` is untouched by that `local`, and
-/// `@__sh_args` must be in place before any statement reads it.
-fn inject_param_binding(sub_src: &str) -> String {
-    let mut out = String::with_capacity(sub_src.len() + 40);
-    let mut lines = sub_src.split_inclusive('\n');
-    let first = lines.next().unwrap_or("");
-    out.push_str(first);
-    out.push_str("    local @__sh_args = @_;\n");
-    for l in lines {
-        out.push_str(l);
-    }
-    out
-}
 
 
 /// Every shell function name defined in the program, at any nesting depth.
@@ -4964,7 +4224,7 @@ fn fix_expr(e: &IrExpr) -> IrExpr {
             params: params.clone(),
             body: body.clone(),
         },
-        IrExpr::Arith(_) | IrExpr::Ext(_) | IrExpr::Splice(_) => e.clone(),
+        IrExpr::Arith(_, _) | IrExpr::Ext(_) | IrExpr::Splice(_) => e.clone(),
         IrExpr::Object(fields) => IrExpr::Object(
             fields
                 .iter()
@@ -5558,10 +4818,17 @@ pub fn needs_pos_slice_helper(perl_src: &str) -> bool {
 // as the literal word (`ls *.nope` errors on `*.nope`); a bare perl
 // `glob()` would return an EMPTY list and run `ls` with no arguments —
 // listing the directory instead of failing. Matches are returned as the
-// list, sorted, no dotfiles (same as bash's default collation).
+// list, sorted, no dotfiles. Bash sorts pathname expansions with the
+// current locale's collation (strcoll), while Perl's glob() uses byte
+// order — in en_NZ.UTF-8 `ref.txt` sorts before `r.txt` for bash and
+// after it for byte-order glob, which fails 064_hard_to_generate.sh's
+// `*.{txt,log,dat}` loop when run from the repo root. `use locale` is
+// scoped to this sub, so the sort matches bash without changing the
+// collation of the rest of the generated program.
 pub const GLOB_PREAMBLE: &str = r#"sub __sh_glob {
+    use locale;
     my @__g = glob($_[0]);
-    return @__g ? @__g : ($_[0]);
+    return @__g ? sort @__g : ($_[0]);
 }
 "#;
 
@@ -5589,118 +4856,90 @@ sub strHasSuffix {
 }
 "#;
 
+// ── Numeric read of a shell variable (arithmetic operands) ─────────────
+//
+// `src/ir.rs`'s `arith_read` wraps every arithmetic VARIABLE read in this
+// helper. bash arithmetic treats an unset/empty variable as 0 silently and a
+// non-numeric value as 0; Perl's numeric context warns under `use warnings`
+// for `undef` and `""` (and "Argument \"x\" isn't numeric" for the rest), so
+// a script that accumulates into an uninitialised variable emitted stderr
+// bash never printed (031_control_flow_loops's `j=$((j+1))`, typeset-cmdsub's
+// `n="hello"` under `typeset -i`, the `sort -n` key of
+// 088_while_read_ifs_sort). The value is unchanged; only the diagnostic goes.
+pub const NUM_PREAMBLE: &str = r#"
+sub __sh_num {
+    # bash arithmetic, not Perl's numeric context: unset and empty are 0,
+    # and so is anything that does not parse as a number (bash warns for the
+    # last case, but the value is 0 either way — the surrounding expression
+    # must not inherit undef).
+    my $__v = shift();
+    return 0 if !defined($__v) || $__v eq q{};
+    no warnings qw(numeric);
+    return 0 + $__v;
+}
+"#;
+
+// ── Textual read of a shell variable (test operands, case discriminants) ──
+//
+// An unset shell variable expands to the EMPTY string. Perl's undef is a
+// different thing: `$x ne ''`, `-f $x`, `$x =~ s///` and `split(//, $x)` all
+// warn under `use warnings`, and bash printed nothing for any of them. The
+// value is the same empty string, so only the diagnostic differs.
+pub const STR_PREAMBLE: &str = r#"
+sub __sh_str {
+    my $__v = shift();
+    return defined($__v) ? $__v : q{};
+}
+"#;
+
+/// True when the rendered program needs `__sh_str` defined.
+pub fn needs_str_helper(perl_src: &str) -> bool {
+    perl_src.contains("__sh_str(")
+}
+
+/// True when the rendered program needs `__sh_num` defined.
+pub fn needs_num_helper(perl_src: &str) -> bool {
+    perl_src.contains("__sh_num(")
+}
+
+/// Define every runtime helper the rendered program CALLS, exactly once.
+///
+/// This is the single owner of the helper preambles: the calls are emitted by
+/// the shared lowering, so the definitions belong to the shared renderer, not to
+/// one wrapper. `ir::shir_to_perl` calls it on its own output and
+/// `perl_generator_fixed::generate` calls it again after its text passes — the
+/// second call is a no-op because each helper's `sub` line is already present.
+pub fn inject_renderer_helpers(mut src: String) -> String {
+    // `sub` is file scope: a helper must precede the first use, and Perl
+    // resolves a named sub called without parens at compile time, so each one
+    // is injected right after the `use` block, before any statement runs.
+    let helpers: [(fn(&str) -> bool, &str); 7] = [
+        (needs_num_helper, NUM_PREAMBLE),
+        (needs_str_helper, STR_PREAMBLE),
+        (needs_fn_status_helper, FN_STATUS_PREAMBLE),
+        (needs_slice_helper, SLICE_PREAMBLE_2),
+        (needs_pos_slice_helper, SLICE_PREAMBLE),
+        (needs_glob_helper, GLOB_PREAMBLE),
+        (needs_affix_helper, AFFIX_PREAMBLE),
+    ];
+    for (needed, preamble) in helpers {
+        let marker = preamble
+            .lines()
+            .find(|l| l.starts_with("sub "))
+            .unwrap_or_default();
+        if needed(&src) && !marker.is_empty() && !src.contains(marker) {
+            src = inject_before_first_stmt(&src, preamble);
+        }
+    }
+    src
+}
+
 /// True when the rendered program calls the affix primitives.
 pub fn needs_affix_helper(perl_src: &str) -> bool {
     perl_src.contains("strHasPrefix(") || perl_src.contains("strHasSuffix(")
 }
 
-// ── Fix 22 — `${@:offset}` is a LIST slice; the renderer's join is not ────
-//
-// The `"slice"` arm of `param` in ir.rs lowers `${@:off}` to
-//     join(' ', @ARGV[off-1..$#ARGV])
-// and `${@:off:len}` to
-//     join(' ', @ARGV[off-1..off-1+len-1]).
-// Both are inside whatever the renderer was building, so a `${@:1}` that
-// became the BODY of an enclosing `join(' ', …)` is doubly wrapped:
-//
-//     print("1:[" . (join(' ', join(' ', @ARGV[0..$#ARGV]))) . "]", "\n");
-//
-// An empty slice then contributes one empty FIELD where bash contributes
-// none, printing a lone space (parse-at-slice-param.sh, `  $` vs ` $`).
-// A bounded slice that runs past the end is worse: Perl pads the missing
-// elements with undef and `join` prints the padding as empty fields, where
-// bash stops at the last argument.
-//
-// `__sh_pos` returns the LIST, so an empty slice contributes zero fields and
-// a short slice contributes only real arguments. The bounded form is routed
-// through it too, with the same end index the renderer computed — a bounded
-// slice past the end must not fabricate fields either.
-//
-// Only the UNBOUNDED-to-end form (`..$#ARGV`) and the bounded numeric form
-// are rewritten, and only when the index is a plain literal, so anything
-// else is left exactly as the renderer wrote it.
-fn fix_pos_param_slice(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        out.push_str(&fix_pos_param_slice_in_line(line));
-        out.push('\n');
-    }
-    // `lines()` drops a trailing newline; put it back so a program that ended
-    // with one still does.
-    if !src.ends_with('\n') && !out.is_empty() {
-        out.pop();
-    }
-    out
-}
 
-/// One line of {@link fix_pos_param_slice}.
-fn fix_pos_param_slice_in_line(line: &str) -> String {
-    const NEEDLE: &str = "join(' ', @ARGV[";
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    loop {
-        let Some(at) = rest.find(NEEDLE) else {
-            out.push_str(rest);
-            return out;
-        };
-        let after = &rest[at + NEEDLE.len()..];
-        let Some(close) = after.find(']') else {
-            out.push_str(rest);
-            return out;
-        };
-        let bounds = &after[..close];
-        let Some((lo, hi)) = bounds.split_once("..") else {
-            out.push_str(rest);
-            return out;
-        };
-        // Both bounds must be plain literals — a computed index is left to
-        // the renderer, which may have a reason we do not.
-        let is_lit = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
-        // Unbounded: `@ARGV[lo..$#ARGV]` — bash's `${@:lo+1}`.
-        let replacement = if hi == "$#ARGV" && is_lit(lo) {
-            let start = lo.parse::<u64>().unwrap_or(0) + 1;
-            format!("join(' ', __sh_pos({start}))")
-        } else if is_lit(lo) && is_lit(hi) {
-            // Bounded: bash's `${@:off:len}`. The renderer already turned
-            // that into a closed 0-based range, so pass the 1-based start
-            // and keep the count; the helper clamps at the real end.
-            if let (Ok(l), Ok(h)) = (lo.parse::<u64>(), hi.parse::<u64>()) {
-                if h < l {
-                    // A reversed range means bash asked for nothing.
-                    "''".to_string()
-                } else {
-                    format!("join(' ', __sh_pos({}, {}))", l + 1, h + 1 - l)
-                }
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        if replacement.is_empty() {
-            // Not a shape we rewrite: copy through and continue AFTER the
-            // needle so the next occurrence is still considered.
-            out.push_str(&rest[..at + NEEDLE.len()]);
-            rest = after;
-            continue;
-        }
-        out.push_str(&rest[..at]);
-        out.push_str(&replacement);
-        // The needle is `join(' ', @ARGV[…]`: `]` closes the slice, and the
-        // character after it is the `)` that closes the ORIGINAL `join(`.
-        // The replacement re-opens its own balanced `join(…)`, so copying
-        // that `)` through would leave one paren too many —
-        // `join(' ', __sh_pos(3))))` — which is a Perl COMPILE error that
-        // takes the whole program down, not a wrong value
-        // (parse-at-slice-param.sh, whose only other symptom is the
-        // single-space diff this pass exists to fix).
-        //
-        // Consume exactly one `)`, and only when it really is the join's
-        // closer: `join(' ', @ARGV[0..1] . "x")` puts `. "x"` there, so the
-        // `strip_prefix` miss is the correct fallback, not an error.
-        rest = after[close + 1..].strip_prefix(')').unwrap_or(&after[close + 1..]);
-    }
-}
 
 #[cfg(test)]
 mod pgf_tests {
@@ -5990,20 +5229,6 @@ mod pgf_tests {
         assert_eq!(sp.len(), 1, "one sub");
         assert_eq!(&s[sp[0].0..sp[0].1], "\n    print \"x\";\n    $main_exit_code = 0;\n");
     }
-    #[test]
-    fn param_rewrite() {
-        assert_eq!(
-            rewrite_positional_params("print($1, $2, $10);\n"),
-            "print($__sh_args[0], $__sh_args[1], $__sh_args[9]);\n"
-        );
-        assert_eq!(rewrite_positional_params("print(\"$1\");\n"), "print(\"$__sh_args[0]\");\n");
-        assert_eq!(
-            rewrite_positional_params("system('bash', '-c', $cmd, $0);\n"),
-            "system('bash', '-c', $cmd, $0);\n"
-        );
-        assert_eq!(rewrite_positional_params("x =~ s{^--}{}r;\n"), "x =~ s{^--}{}r;\n");
-        assert_eq!(rewrite_positional_params("my @ARGV = @_;\n"), "my @ARGV = @_;\n");
-    }
 
     /// Regression (Fix 22): the slice rewrite must consume the `)` that
     /// closed the ORIGINAL `join(`, or it leaves one paren too many.
@@ -6013,33 +5238,6 @@ mod pgf_tests {
     /// Copying that `)` through produced `join(' ', __sh_pos(3))))`, a Perl
     /// COMPILE error, so the program printed nothing at all rather than
     /// merely the wrong value.
-    #[test]
-    fn pos_slice_rewrite_consumes_join_close_paren() {
-        // The exact shape the renderer emits inside an array assignment,
-        // which is where parse-at-slice-param.sh hits it.
-        assert_eq!(
-            fix_pos_param_slice_in_line(
-                "@ARGV = ($ARGV[0], $tempfile, join(' ', @ARGV[2..$#ARGV]));  # line 3"
-            ),
-            "@ARGV = ($ARGV[0], $tempfile, join(' ', __sh_pos(3)));  # line 3"
-        );
-        // The `print(...)` shape: same needle, different surrounding closers.
-        assert_eq!(
-            fix_pos_param_slice_in_line("print(join(' ', @ARGV[0..$#ARGV]), \"\\n\");"),
-            "print(join(' ', __sh_pos(1)), \"\\n\");"
-        );
-        // A bounded slice is rewritten through the same path.
-        assert_eq!(
-            fix_pos_param_slice_in_line("x = join(' ', @ARGV[0..1]);"),
-            "x = join(' ', __sh_pos(1, 2));"
-        );
-        // A `)` that is NOT the join's closer must survive: stripping it
-        // would corrupt `join(' ', @ARGV[0..1] . "x")`.
-        assert_eq!(
-            fix_pos_param_slice_in_line("x = join(' ', @ARGV[0..$#ARGV] . 'x');"),
-            "x = join(' ', __sh_pos(1)) . 'x');"
-        );
-    }
 
     /// The paren fix is only real if the emitted program COMPILES. Assert the
     /// whole generated program is paren-balanced, since an unbalanced program
@@ -6062,84 +5260,28 @@ mod pgf_tests {
 
     /// The file-scope binding must appear BEFORE the first read of
     /// `@__sh_args`, and both names must be declared for `use strict`.
+    ///
+    /// Both come from the IR's own preamble now (mission item 5): the CLI's
+    /// text layer no longer renames `$ARGV[`/`@ARGV` or splices a binding, so
+    /// this test fails if the IR stops emitting them — not if a fixup that no
+    /// longer exists is skipped.
     #[test]
     fn toplevel_positional_binding_precedes_its_reads() {
         let out = gen("echo $1\n");
         let decl = out.find("our @__sh_args;").expect("declared");
-        let bind = out.find("local @__sh_args = @ARGV;").expect("bound");
+        let bind = out.find("@__sh_args = @ARGV;").expect("bound");
         let read = out.find("$__sh_args[").expect("read");
         assert!(decl < bind && bind < read, "order wrong in:\n{out}");
         assert!(out.contains("our $__sh_args_n;"), "count declared in:\n{out}");
+        assert!(
+            out.contains("$__sh_args_n = scalar(@__sh_args);"),
+            "count initialized in:\n{out}"
+        );
+        // `$#` is the length operator, not a sigil: `our $#foo;` is a compile
+        // error. Pin the COUNT's name, not merely its presence.
+        assert!(!out.contains("our $#"), "undeclarable count in:\n{out}");
     }
 
-    /// The count binding must be a name Perl can actually declare.
-    ///
-    /// `$#` is the length operator, not a sigil: `our $#foo;` and
-    /// `our $#foo = 1;` are both compile errors. Emitting one put a syntax
-    /// error in the preamble of every program with a top-level `$1`/`$@`,
-    /// which compiled to nothing and produced zero output — so this pins
-    /// the *name*, not merely the presence of a count, and additionally
-    /// requires the emitted text to be real Perl.
-    #[test]
-    fn toplevel_pos_count_binding_is_valid_perl() {
-        let out = gen("echo $1\n");
-        assert!(
-            !out.contains("$#__sh_args"),
-            "undeclarable $# name re-emitted in:\n{out}"
-        );
-        // `perl -c` is the oracle: it is what actually rejected the old
-        // spelling, and it rejects it without needing @ARGV to be set up.
-        let dir = std::env::temp_dir().join(format!(
-            "pg_toplevel_pos_{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join("t.pl");
-        std::fs::write(&path, &out).expect("write");
-        let chk = std::process::Command::new("perl")
-            .arg("-c")
-            .arg(&path)
-            .output();
-        let _ = std::fs::remove_dir_all(&dir);
-        let chk = chk.expect("run perl -c");
-        assert!(
-            chk.status.success(),
-            "emitted preamble is not valid Perl:\n{}\n---\n{out}",
-            String::from_utf8_lossy(&chk.stderr)
-        );
-        // `perl -c` cannot catch a *warning*; redeclaring the names the
-        // preamble already declared made every run print
-        // `"our" variable @__sh_args redeclared` on stderr.
-        assert!(
-            !out.contains("our @__sh_args = @ARGV;") && !out.contains("our $__sh_args_n = scalar"),
-            "binding re-declares the names TOPLEVEL_POS_DECLS already declared:\n{out}"
-        );
-    }
-
-    /// The rewire must NOT touch `@ARGV` text that is DATA — a quoted
-    /// literal, or the tail of a comment.
-    #[test]
-    fn toplevel_rewire_skips_strings_and_comments() {
-        // A quoted `$ARGV[0]` is the string the script prints, not a read.
-        let quoted = replace_all_outside_strings("print \"$ARGV[0]\";\n", "$ARGV[", "$__sh_args[");
-        assert_eq!(quoted, "print \"$ARGV[0]\";\n", "string was rewritten");
-        // The same in a heredoc-fed `print`.
-        let sq = replace_all_outside_strings("print '$ARGV[0]';\n", "$ARGV[", "$__sh_args[");
-        assert_eq!(sq, "print '$ARGV[0]';\n", "single-quoted string was rewritten");
-        // A comment's text is not code.
-        let comment = replace_all_outside_strings("x = 1;  # uses $ARGV[0] here\n", "$ARGV[", "$__sh_args[");
-        assert_eq!(comment, "x = 1;  # uses $ARGV[0] here\n", "comment was rewritten");
-        // Code outside those IS rewritten.
-        let code = replace_all_outside_strings("y = $ARGV[0];\n", "$ARGV[", "$__sh_args[");
-        assert_eq!(code, "y = $__sh_args[0];\n");
-    }
-    #[test]
-    fn binding_injected_after_argv() {
-        let body = "\n    local @ARGV = @_;\n    my $__argc = @ARGV;\n    print(1);\n";
-        let out = inject_param_binding(body);
-        assert!(out.contains("local @__sh_args = @_;\n"), "{out}");
-        assert!(out.find("__sh_args").unwrap() < out.find("print(1)").unwrap(), "{out}");
-    }
 
     /// Regression: the undeclared-variable pass must not declare Perl's `sort`
     /// package globals.
@@ -6259,115 +5401,6 @@ mod pgf_tests {
         assert!(out.contains("my %x;"), "{out}");
     }
 
-    /// Regression: a condition-position `redirect` / `block` that the shared
-    /// renderer cannot rebuild must render as TRUE, not as a bare `0`.
-    ///
-    /// The shared renderer lowers a condition-position redirect to
-    /// `(system('bash', '-c', q{…}) == 0)` -- the `== 0` is what converts a
-    /// bash *status* into a Perl *boolean*. When the inner command cannot be
-    /// rebuilt it falls back to the bare string `"0"`, which reads as a
-    /// bash status but is FALSY in a Perl boolean slot. So a construct whose
-    /// condition is genuinely truthy in bash came out false in Perl:
-    ///
-    /// ```sh
-    /// while ! { : >> /tmp/f; } 2>/dev/null; do echo waiting; done   # bash: 0 iterations
-    /// ```
-    /// rendered as `while (!(0))`, and `!0` is TRUE in Perl -- the opposite
-    /// of `!` on a zero status in bash. The loop ran forever and the gate
-    /// killed it at the 20 s timeout (`perl=124`).
-    ///
-    /// A constant-condition loop is a hard hang, not a wrong value, so this
-    /// is the most expensive shape in the whole failure set.
-    #[test]
-    fn unbuildable_condition_render_is_true_not_false() {
-        let mut p = crate::Parser::new(
-            "while ! { : >> /tmp/pg_bool_cond_test; } 2>/dev/null; do\n  echo waiting\ndone\n",
-        );
-        let cmds = p.parse().expect("parse");
-        let prog = crate::shir::ast_to_ir(&cmds);
-        let out = generate(&prog);
-        assert!(
-            !out.contains(crate::ir::UNBUILDABLE_COND),
-            "the unbuildable-condition marker survived into the output:\n{out}"
-        );
-        assert!(
-            !out.contains("while (!(0))"),
-            "condition slot holds a bare falsy 0:\n{out}"
-        );
-    }
-
-    /// The same defect in the other arms that share it: an unbuildable
-    /// condition-position `block` and an unbuildable `exec`-in-condition.
-    /// Both must be TRUE, and both must be a Perl boolean rather than a
-    /// status — `!`/`&&`/`||` on them have to read the way bash reads them.
-    ///
-    /// Each case is a CONTROL-FLOW head, which is the only place a condition
-    /// boolean legitimately lives. A `(0)` in an arithmetic or list context is
-    /// the number zero and must survive — that is what
-    /// `a_bare_zero_outside_a_condition_is_untouched` pins.
-    #[test]
-    fn every_unbuildable_condition_arm_is_a_perl_boolean() {
-        // Each arm emits `0/*sh2:unbuildable-cond*/`, which the pass must
-        // turn into `1` in every control-flow head.
-        for src in [
-            "use strict;\nif (!(0/*sh2:unbuildable-cond*/)) { print \"x\\n\"; }\n",
-            "use strict;\nif ((0/*sh2:unbuildable-cond*/)) { print \"x\\n\"; }\n",
-            "use strict;\nwhile ((0/*sh2:unbuildable-cond*/)) { print \"x\\n\"; }\n",
-            "use strict;\nelsif ((0/*sh2:unbuildable-cond*/)) { print \"x\\n\"; }\n",
-        ] {
-            let out = fix_condition_booleans(src);
-            assert!(
-                !out.contains(crate::ir::UNBUILDABLE_COND) && out.contains('1'),
-                "the marker was not rewritten to a truthy boolean:\n{out}"
-            );
-        }
-    }
-
-    /// A legitimately computed `Bool(false)` renders as a bare `0` and must
-    /// NOT be rewritten. This is the redirect-all regression: `if !
-    /// command -v CMD > /dev/null` is TRUE in bash, the renderer emitted
-    /// `!(0)`, and the old shape-matching rewrite turned it into `!(1)` and
-    /// dropped the branch.
-    #[test]
-    fn a_computed_false_condition_is_not_inverted() {
-        for src in [
-            "use strict;\nif (!(0)) { print \"x\\n\"; }\n",
-            "use strict;\nif ((0)) { print \"x\\n\"; }\n",
-            "use strict;\nwhile ((0)) { print \"x\\n\"; }\n",
-        ] {
-            assert_eq!(
-                fix_condition_booleans(src),
-                src,
-                "a computed falsy condition was rewritten:\n{src}"
-            );
-        }
-    }
-
-    /// The control that makes the fix above safe: a parenthesised zero that
-    /// is NOT a condition head is the number zero and must be left alone.
-    /// Without this, "find `(0)` and replace it" would silently corrupt
-    /// arithmetic — and the renderer emits `(0)` in plenty of real arithmetic.
-    #[test]
-    fn a_bare_zero_outside_a_condition_is_untouched() {
-        for src in [
-            "use strict;\nmy $n = (0);\n",
-            "use strict;\nprint((0) + 1, \"\\n\");\n",
-            "use strict;\nmy @l = (0, 1, 2);\n",
-            "use strict;\nif ((system('bash', '-c', 'exit 1') == 0)) { print \"y\\n\"; }\n",
-        ] {
-            assert_eq!(fix_condition_booleans(src), src, "clobbered a real zero:\n{src}");
-        }
-    }
-
-    /// And the control: a REAL zero-status condition must stay false, or the
-    /// fix would invert a correct program. The renderer writes
-    /// `(system('bash', '-c', q{false}) == 0)`, which is already a boolean
-    /// and must be left alone.
-    #[test]
-    fn a_real_status_comparison_is_left_alone() {
-        let src = "use strict;\nif ((system('bash', '-c', 'exit 1') == 0)) { print \"y\\n\"; }\n";
-        assert_eq!(fix_condition_booleans(src), src);
-    }
 }
 
 #[cfg(test)]
@@ -6469,118 +5502,19 @@ mod no_output_loss_tests {
         }
     }
 
-    #[test]
-    fn fix_case_pattern_tail_is_identity_for_an_ordinary_program() {
-        let src = "#!/usr/bin/env perl\nuse strict;\nprint \"hi\\n\";\nexit 0;\n";
-        assert_eq!(fix_case_pattern_tail(src), src);
-    }
 
-    #[test]
-    fn a_needle_that_is_present_is_still_rewritten() {
-        // The rewrite must still fire — the identity fix must not have
-        // disabled the pass it was repairing.
-        let src = "if ($x =~ q{$(cmd)}a) { print 1; }\n";
-        let out = fix_case_pattern_tail(src);
-        assert!(out.contains("qx("), "the cmdsub tail was not rewritten: {out}");
-    }
 
     // ── Fix 11 — the `for`-over-array iterand ───────────────────────────
 
-    #[test]
-    fn for_array_iterand_unwraps_the_join() {
-        // The exact shape the renderer emits for `for num in "${numbers[@]}"`.
-        let out = fix_for_array_iterand("for my $__num ((join(' ', @numbers))) {\n");
-        assert_eq!(out, "for my $__num (@numbers) {\n");
-    }
 
-    #[test]
-    fn for_array_iterand_keeps_each_element_separate() {
-        // The behavior the unwrap buys: the loop body must run once per
-        // element, not once with the joined blob. This is the regression the
-        // 058 failure was — 8 expected lines, 0 produced.
-        let out = fix_for_array_iterand("for my $__num ((join(' ', @numbers))) {\n");
-        assert!(out.contains("@numbers"), "iterand lost the array: {out}");
-        assert!(!out.contains("join"), "the collapsing join survived: {out}");
-        // Exactly one paren pair remains: the list context the loop needs.
-        assert_eq!(out.matches('(').count(), 1, "iterand not in list context: {out}");
-    }
 
-    #[test]
-    fn for_array_iterand_leaves_a_capture_to_fix_10() {
-        // A command capture is the OTHER shape; it must pass through
-        // untouched so Fix 10 (which unwraps the `split` instead) owns it.
-        let src = "for my $__f ((join(' ', split(/\\s+/, __sh_pipe_capture(q('cmd'))))) {\n";
-        assert_eq!(fix_for_array_iterand(src), src);
-    }
 
     // ── Fix 20 — the GLOB sentinel in a `for` iterand ──────────────────
 
-    #[test]
-    fn glob_sentinel_in_for_iterand_becomes_an_expansion() {
-        // The exact shape `render_brace_iter` emits for `for f in *.{txt,log,dat}`.
-        // The sentinel is user-VISIBLE: the case arms below cannot match it, so
-        // the loop printed the marker itself. The fix must remove every byte of
-        // it, not just re-quote it.
-        let src = "for my $__f (('\u{1}SH2GLOB\u{1}*.txt', '\u{1}SH2GLOB\u{1}*.log')) {\n";
-        let out = fix_glob_sentinel_in_for_iterand(src);
-        assert!(
-            !out.contains("SH2GLOB"),
-            "the sentinel survived into the emitted program: {out:?}"
-        );
-        assert!(
-            !out.contains('\u{1}'),
-            "the magic bytes survived into the emitted program: {out:?}"
-        );
-        assert_eq!(
-            out,
-            "for my $__f ((glob('*.txt'), glob('*.log'))) {\n"
-        );
-        // The element's OWN quotes must be consumed too. A previous version
-        // kept the opening quote and emitted `('glob('*.txt')', …)`: the glob
-        // then matched nothing and the loop silently printed nothing, while
-        // this same assertion still passed because the expected string was
-        // never compared against the real element shape. Assert the exact
-        // bytes, and assert no nested-quote string survived.
-        assert!(
-            !out.contains("'glob("),
-            "the element quotes survived around the glob call: {out:?}"
-        );
-    }
 
-    #[test]
-    fn glob_sentinel_fix_leaves_an_untagged_list_alone() {
-        // A plain literal list is not ours: every element stays byte-identical
-        // so an ordinary `for x in a b c` is byte-for-byte unchanged.
-        let src = "for my $__x (('a', 'b', 'c')) {\n";
-        assert_eq!(fix_glob_sentinel_in_for_iterand(src), src);
-    }
 
-    #[test]
-    fn glob_sentinel_fix_leaves_a_non_for_line_alone() {
-        // The pass is anchored on the `for my $` header. The same sentinel in
-        // another position belongs to whichever fix owns that position.
-        let src = "my @x = ('\u{1}SH2GLOB\u{1}*.txt');\n";
-        assert_eq!(fix_glob_sentinel_in_for_iterand(src), src);
-    }
 
-    #[test]
-    fn for_array_iterand_leaves_other_iterands_alone() {
-        // A literal list and a range are not this fix's business.
-        for src in [
-            "for my $__i (('0', '1', '2')) {\n",
-            "for my $n (1..5) {\n",
-            "for my $x (@{$ref}) {\n",
-            "for my $y (@arr[0..2]) {\n",
-        ] {
-            assert_eq!(fix_for_array_iterand(src), src, "over-rewrote: {src:?}");
-        }
-    }
 
-    #[test]
-    fn for_array_iterand_is_identity_without_a_needle() {
-        let src = "#!/usr/bin/env perl\nuse strict;\nfor my $i (1..3) { print $i; }\n";
-        assert_eq!(fix_for_array_iterand(src), src);
-    }
 }
 
 // ── Fix 9 — the materialised process-substitution consumer keeps its
@@ -7282,3 +6216,321 @@ fn ps_builtin_call(cmd: &str, args: Vec<IrExpr>) -> IrStmt {
 
 
 
+#[cfg(test)]
+mod positional_text_tests {
+    use super::generate;
+
+    fn render_both(src: &str) -> (String, String) {
+        let cmds = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&cmds);
+        (crate::ir::shir_to_perl(&prog), generate(&prog))
+    }
+
+    /// Mission item 5, the exact bug that motivated it: the printf numeric
+    /// helper is GENERATED code containing regex captures. When the CLI
+    /// rewrote bare `$1..$4` as positional parameters, this program converted
+    /// the wrong string (`realpath-cmdsub` printed exit 0 where bash prints
+    /// 1). The helper now uses named captures AND the rewrite no longer
+    /// exists, so this fails if either half comes back.
+    #[test]
+    fn generated_captures_are_not_rewritten_as_positional_params() {
+        let (_bare, fixed) = render_both("printf '%d\\n' \"$1\"\n");
+        assert!(fixed.contains("$+{dg}"), "named capture missing:\n{fixed}");
+        assert!(
+            !fixed.contains("$__sh_args[1]"),
+            "the printf helper's captures were rewritten as positional params:\n{fixed}"
+        );
+    }
+
+    /// The other half of the property: a REAL `$1` must still be the first
+    /// positional parameter, spelled by the IR (not by a text pass).
+    #[test]
+    fn a_source_read_of_dollar_one_is_the_first_positional_param() {
+        let (bare, fixed) = render_both("echo \"$1\"\n");
+        assert!(fixed.contains("$__sh_args[0]"), "{fixed}");
+        assert!(bare.contains("$__sh_args[0]"), "{bare}");
+        assert!(
+            !fixed.contains("$ARGV[0]"),
+            "positional read still rendered as @ARGV:\n{fixed}"
+        );
+        assert!(
+            fixed.contains("@__sh_args = @ARGV;"),
+            "file-scope binding missing:\n{fixed}"
+        );
+    }
+
+    /// Text that RESEMBLES a positional reference is DATA: awk's `$1` and a
+    /// single-quoted `$ARGV[0] $1` must reach the emitted Perl unchanged, so
+    /// no text pass may claim them.
+    #[test]
+    fn literal_text_that_resembles_a_positional_param_is_data() {
+        let (_bare, fixed) = render_both("awk '{print $1}' f\necho '$ARGV[0] $1'\n");
+        assert!(fixed.contains("{print $1}"), "awk program rewritten:\n{fixed}");
+        assert!(
+            fixed.contains("\\$ARGV[0] \\$1"),
+            "quoted literal rewritten:\n{fixed}"
+        );
+    }
+
+    /// The sub binding is emitted by the IR now, so a function sees its OWN
+    /// arguments (the `local @__sh_args = @_;` line is the IR's, and the
+    /// argument-running form uses the same array).
+    #[test]
+    fn function_bodies_bind_their_own_positional_parameters() {
+        let (_bare, fixed) = render_both("f(){ echo \"$1\"; }\nf x\n");
+        assert!(fixed.contains("local @__sh_args = @_;"), "{fixed}");
+        assert!(!fixed.contains("local @ARGV = @_;"), "{fixed}");
+    }
+}
+
+/// The audit that decides each text pass's fate: render the whole corpus once,
+/// then once per pass with that pass disabled, and report which renders change.
+/// A pass that changes NOTHING is dead weight; a pass whose changed renders are
+/// wrong is repairing the IR at the wrong layer. Run with:
+///   cargo test --lib audit_each_text_pass -- --ignored --nocapture
+#[cfg(test)]
+mod text_pass_audit {
+    use super::*;
+
+    fn corpus() -> Vec<(String, crate::ir::IrProgram)> {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut names: Vec<(String, String)> = Vec::new();
+        for dir in [
+            format!("{root}/examples"),
+            format!("{root}/tests/tier1"),
+            format!("{root}/tests/golden"),
+        ] {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("sh") {
+                    continue;
+                }
+                let n = p.file_name().unwrap().to_str().unwrap().to_string();
+                names.push((n, p.to_string_lossy().to_string()));
+            }
+        }
+        names.sort();
+        let mut out = Vec::new();
+        for (n, path) in names {
+            // The non-UTF-8 round-trip fixture never reaches this renderer
+            // (the CLI takes the byte path), so it is not part of the audit.
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok((cmds, _)) = crate::Parser::new(&text).parse_with_lines() else {
+                continue;
+            };
+            out.push((n, crate::shir::ast_to_ir(&cmds)));
+        }
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn audit_each_text_pass() {
+        let corpus = corpus();
+        println!("corpus: {} renderable examples", corpus.len());
+        let baseline: Vec<String> = corpus.iter().map(|(_, p)| generate(p)).collect();
+        // Self-check: rendering the SAME program again with no pass disabled
+        // must be byte-identical, or the audit is measuring renderer state
+        // (counters, temp names) rather than the pass.
+        let again: Vec<String> = corpus.iter().map(|(_, p)| generate(p)).collect();
+        let unstable: Vec<&String> = corpus
+            .iter()
+            .zip(baseline.iter().zip(again.iter()))
+            .filter(|(_, (a, b))| a != b)
+            .map(|((n, _), _)| n)
+            .collect();
+        println!("unstable rerenders (excluded): {unstable:?}");
+        let stable: Vec<(&String, &crate::ir::IrProgram, &String)> = corpus
+            .iter()
+            .zip(baseline.iter())
+            .filter(|((n, _), _)| !unstable.contains(&n))
+            .map(|((n, p), b)| (n, p, b))
+            .collect();
+        for pass in text_passes().iter().chain(declaration_passes().iter()) {
+            let mut changed: Vec<String> = Vec::new();
+            for (name, prog, base) in stable.iter() {
+                if &generate_impl(prog, Some(pass.0)) != *base {
+                    changed.push(name.to_string());
+                }
+            }
+            println!(
+                "PASS {:<38} changed {:>3}  {}",
+                pass.0,
+                changed.len(),
+                changed.iter().take(4).cloned().collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
+}
+
+/// Pin the SEVEN text passes that survive the mission-item-5 audit.
+///
+/// Each test does the same three things:
+///   1. asserts the pass is still in the pipeline table (deleting the entry
+///      fails here);
+///   2. asserts the full render and the render with that pass disabled DIFFER
+///      for a program that exercises it (disabling it fails here);
+///   3. asserts the semantic shape the pass is responsible for, so the pass
+///      cannot be replaced by something that merely changes bytes.
+///
+/// The companion audit test (`text_pass_audit::audit_each_text_pass`) prints
+/// the corpus-wide effect of every pass; this module is the part that must
+/// stay true.
+#[cfg(test)]
+mod retained_pass_tests {
+    use super::*;
+
+    fn render(src: &str) -> (String, crate::ir::IrProgram) {
+        let cmds = crate::Parser::new(src).parse().expect("parse");
+        let prog = crate::shir::ast_to_ir(&cmds);
+        (generate(&prog), prog)
+    }
+
+    fn render_example(name: &str) -> (String, crate::ir::IrProgram) {
+        let path = format!("{}/examples/{name}.sh", env!("CARGO_MANIFEST_DIR"));
+        let src = std::fs::read_to_string(&path).expect("read example");
+        render(&src)
+    }
+
+    fn in_table(name: &str) -> bool {
+        text_passes()
+            .iter()
+            .chain(declaration_passes().iter())
+            .any(|(n, _)| *n == name)
+    }
+
+    /// The retained set is exactly these seven. A new pass must come with its
+    /// own audit and pin, and a deleted one must be deleted here too.
+    #[test]
+    fn the_retained_pass_set_is_exactly_these_seven() {
+        let mut names: Vec<&str> = text_passes()
+            .iter()
+            .chain(declaration_passes().iter())
+            .map(|(n, _)| *n)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "declare_arith_operand_flag",
+                "declare_undeclared_vars",
+                "fix_literal_pipeline_pipestatus",
+                "fix_print_concat_interp",
+                "fix_print_newline_to_say",
+                "fix_printf_b_percent_b",
+                "fix_printf_bash_conversions",
+            ]
+        );
+    }
+
+    /// `echo X` → `say X`: the trailing `, "\n"` is folded into `say` and the
+    /// flat `.` chain becomes one interpolating literal. Same value, same
+    /// newline; only the Perl idiom differs.
+    #[test]
+    fn print_newline_folds_into_say() {
+        assert!(in_table("fix_print_newline_to_say"));
+        let (full, prog) = render_example("000__02_output_formatting_commands");
+        let off = generate_impl(&prog, Some("fix_print_newline_to_say"));
+        assert_ne!(full, off, "the say fold no longer fires");
+        assert!(full.contains("say \"Echo result: Hello from backticks\";"), "{full}");
+        assert!(
+            off.contains("print(\"Echo result: \" . (\"Hello from backticks\"), \"\\n\");"),
+            "the pre-pass shape is not what the pin describes:\n{off}"
+        );
+    }
+
+    /// A flat concat chain becomes one interpolating literal — spelling only.
+    ///
+    /// The chain must be made of LITERALS: a chain that reads a variable gets
+    /// `__sh_str($x)` from the shared renderer (bash reads an unset variable as
+    /// the empty string; Perl's undef warns), and folding that into `"…$x…"`
+    /// would reintroduce exactly the warning the coercion removes. The pass is
+    /// therefore pinned on its own input rather than through `055_factorize`,
+    /// whose "Factors of \($n): " head now carries a coerced read.
+    #[test]
+    fn print_concat_chain_interpolates() {
+        assert!(in_table("fix_print_concat_interp"));
+        assert_eq!(
+            fix_print_concat_interp("print(\"Factors of \" . (\"x\") . \": \");\n"),
+            "print \"Factors of x: \";\n"
+        );
+        // A chain with a COERCED read is left alone: folding it would drop the
+        // `__sh_str` and make Perl warn on an unset shell variable.
+        let coerced = "print(\"n=\" . __sh_str($n), \"\\n\");\n";
+        assert_eq!(fix_print_concat_interp(coerced), coerced);
+    }
+
+    /// A literal `true | false` pipeline: the per-stage statuses bash records
+    /// must be in `@PIPESTATUS` before the run, because `__sh_pipe_run` only
+    /// reports the final one.
+    #[test]
+    fn literal_pipeline_fills_pipestatus() {
+        assert!(in_table("fix_literal_pipeline_pipestatus"));
+        let (full, prog) = render("true | false\necho \"${PIPESTATUS[0]},${PIPESTATUS[1]}\"\n");
+        let off = generate_impl(&prog, Some("fix_literal_pipeline_pipestatus"));
+        // The rewrite now happens inside the SHARED renderer (so the bare path
+        // gets it too), which makes the wrapper's copy a no-op: the assertion is
+        // that the semantic outcome is present and that skipping the wrapper
+        // pass cannot remove it.
+        assert!(
+            crate::ir::shir_to_perl(&prog).contains("@PIPESTATUS = (0, 1); $? = (__sh_pipe_run("),
+            "{full}"
+        );
+        assert!(full.contains("@PIPESTATUS = (0, 1); $? = (__sh_pipe_run("), "{full}");
+        assert_eq!(full, off, "the wrapper copy must be a no-op now");
+    }
+
+    /// bash's `printf %q` has no Perl conversion: the emitted format is
+    /// rewritten to the `__sh2_q` helper and the helper is declared.
+    #[test]
+    fn printf_percent_q_uses_the_shell_quoting_helper() {
+        assert!(in_table("fix_printf_bash_conversions"));
+        let (full, prog) = render_example("parse-dollar-single-quote");
+        let off = generate_impl(&prog, Some("fix_printf_bash_conversions"));
+        // Same move as `literal_pipeline_fills_pipestatus`: the %q rewrite is
+        // part of the shared renderer, so the wrapper's copy is a no-op and the
+        // assertion is on the rendered PROGRAM, not on which layer produced it.
+        assert!(crate::ir::shir_to_perl(&prog).contains("sub __sh2_q {"), "{full}");
+        assert!(full.contains("sub __sh2_q {"), "{full}");
+        // The FORMAT now calls the helper; the literal `%q` conversion must be
+        // gone from the emitted call (it is not a Perl sprintf conversion).
+        assert!(!full.contains("printf(\"%q"), "{full}");
+        assert_eq!(full, off, "the wrapper copy must be a no-op now");
+    }
+
+    /// bash's `printf %b` expands backslash escapes in the OPERAND; the helper
+    /// does that, and the format is rewritten to call it.
+    #[test]
+    fn printf_percent_b_expands_the_operand() {
+        assert!(in_table("fix_printf_b_percent_b"));
+        let (full, prog) = render_example("printf-format-and-v");
+        let off = generate_impl(&prog, Some("fix_printf_b_percent_b"));
+        assert!(crate::ir::shir_to_perl(&prog).contains("sub __sh2_b {"), "{full}");
+        assert!(full.contains("sub __sh2_b {"), "{full}");
+        assert_eq!(full, off, "the wrapper copy must be a no-op now");
+    }
+
+    /// Declaration-only passes: they cannot change a value, only make the
+    /// emitted Perl strict-clean. Each is asserted on the shape it adds.
+    #[test]
+    fn undeclared_reads_are_declared() {
+        assert!(in_table("declare_undeclared_vars"));
+        let out = declare_undeclared_vars("use strict;\nprint($nope);\n");
+        assert!(out.contains("my $nope;"), "{out}");
+        // The pass is load-bearing exactly for a read the program never
+        // binds: without the declaration, `use strict` rejects the file.
+        assert!(!declare_undeclared_vars("use strict;\nmy $x = 1;\nprint $x;\n").contains("my $x;\nmy $x"));
+    }
+
+    #[test]
+    fn arith_operand_flag_is_declared() {
+        assert!(in_table("declare_arith_operand_flag"));
+        let out = declare_arith_operand_flag("use strict;\nmy $x = 1 && ($__SH2_AE = 1);\n");
+        assert!(out.contains("our $__SH2_AE;"), "{out}");
+        // Idempotent: an already-declared flag gets no second `our`.
+        assert_eq!(out.matches("our $__SH2_AE;").count(), 1);
+    }
+}

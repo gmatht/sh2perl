@@ -21,7 +21,7 @@ guard write census: PRESENT
 guard purity gate: PRESENT
 
 [counts]
-proof-fns: 17
+proof-fns: 25
 pins: 11
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

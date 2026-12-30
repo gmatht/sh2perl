@@ -42,7 +42,6 @@
 //! `blk_p` cons-chain), and any backend with a mutable string builder.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 use crate::ir::{ArithAst, AssignTarget, InterpPart, IrExpr, IrStmt, StrStyle};
 
@@ -55,18 +54,24 @@ pub struct Accumulator {
     pub init_idx: usize,
 }
 
-static VERDICTS: Mutex<Option<Vec<Accumulator>>> = Mutex::new(None);
+// THREAD-LOCAL, not a process-global: the verdict belongs to the render
+// that just ran, and `cargo test` runs each test on its own thread, so a
+// shared cache let one test's verdict overwrite another's between
+// `transform` and `accumulators()`.
+thread_local! {
+    static VERDICTS: std::cell::RefCell<Option<Vec<Accumulator>>> = const { std::cell::RefCell::new(None) };
+}
 
 /// Drop the cached verdict — the out-of-band caller's reset (see
 /// `transforms::reset_verdicts`). These transforms are analysis-only: they
 /// return `false` from `run()` and a RENDERER reads the verdict, so without
 /// a reset a second run observes the PREVIOUS input's verdict.
 pub fn clear_verdicts() {
-    *VERDICTS.lock().unwrap() = None;
+    VERDICTS.with(|v| *v.borrow_mut() = None);
 }
 
 pub fn accumulators() -> Vec<Accumulator> {
-    VERDICTS.lock().unwrap().clone().unwrap_or_default()
+    VERDICTS.with(|v| v.borrow().clone().unwrap_or_default())
 }
 
 /// Apply the transform: compute + cache the verdicts, then (for the JS /
@@ -87,7 +92,7 @@ pub fn accumulators() -> Vec<Accumulator> {
 /// read positions (the loop CONDITION and the body) are guarded below.
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let verdicts = analyze(stmts);
-    *VERDICTS.lock().unwrap() = Some(verdicts.clone());
+    VERDICTS.with(|v| *v.borrow_mut() = Some(verdicts.clone()));
     if !matches!(crate::transforms::target().as_deref(), Some("js") | Some("estree")) {
         return false; // analysis-only for every other renderer
     }
@@ -260,7 +265,7 @@ pub fn acc_vars_tree(stmts: &[IrStmt]) -> Vec<String> {
                 // target(s) through the numeric arith path (unhooked by the
                 // C store funnels) — refuse everything it can touch.
                 IrStmt::Assign {
-                    expr: IrExpr::Arith(a),
+                    expr: IrExpr::Arith(a, _),
                     ..
                 } => {
                     crate::c_backend::nonnull_written_arith(a, refused);
@@ -733,7 +738,7 @@ fn expr_read_walk(e: &IrExpr, var: &str, found: &mut bool) {
                 expr_read_walk(a, var, found);
             }
         }
-        IrExpr::Arith(a) => arith_read_walk(a, var, found),
+        IrExpr::Arith(a, _) => arith_read_walk(a, var, found),
         IrExpr::ArrayComp { iter, elem, cond, .. } => {
             expr_read_walk(iter, var, found);
             expr_read_walk(elem, var, found);
@@ -755,8 +760,18 @@ fn body_reads_var_nonleading(body: &[IrStmt], var: &str) -> bool {
     let mut found = false;
     for s in body {
         match s {
+            // The ONE shape the structural lowering rewrites: a single
+            // scalar target named `var`. The exemption must use exactly this
+            // predicate — `lower` skips a multi-target or indexed assignment
+            // (it cannot express it), so exempting one here would accept an
+            // append that survives the lowering, and the single post-loop
+            // `concatItems` would then OVERWRITE its work (the segment is
+            // lost, and an array store through `v[i]=` is clobbered too).
             IrStmt::Assign { targets, expr, .. }
-                if targets.iter().any(|t| t.var == var) && is_self_append(var, expr) =>
+                if targets.len() == 1
+                    && targets[0].var == var
+                    && targets[0].indices.is_empty()
+                    && is_self_append(var, expr) =>
             {
                 if let IrExpr::Interpolate(parts) = expr {
                     for p in parts.iter().skip(1) {
@@ -1112,7 +1127,7 @@ mod tests {
                     InterpPart::Expr(Box::new(get("x"))),
                 ]),
             ),
-            assign("n", IrExpr::Arith(Box::new(ArithAst::Var("tsv".into())))),
+            assign("n", IrExpr::Arith(Box::new(ArithAst::Var("tsv".into())), None)),
         ];
         assert!(body_reads_var_nonleading(&body, "tsv"), "arith read is a mid-loop read");
         let mut stmts = vec![
@@ -1160,7 +1175,7 @@ mod tests {
                 var: "tsv".into(),
                 delta: 1,
                 prefix: false,
-            }))),
+            }), None)),
         ];
         assert!(self_append_vars(&body).is_empty(), "((tsv++)) is a second write");
     }
@@ -1291,6 +1306,224 @@ mod tests {
             "no self-append assignment survives: {stmts:?}"
         );
         crate::transforms::set_target(None);
+    }
+
+    /// Recursively: does any self-append of `var` survive in this tree?
+    fn any_self_append(stmts: &[IrStmt], var: &str) -> bool {
+        stmts.iter().any(|s| match s {
+            IrStmt::Assign { targets, expr, .. } =>
+                targets.iter().any(|t| t.var == var) && is_self_append(var, expr),
+            IrStmt::While { body, .. } | IrStmt::For { body, .. } => any_self_append(body, var),
+            IrStmt::If { then, elsifs, else_, .. } => {
+                any_self_append(then, var)
+                    || elsifs.iter().any(|(_, b)| any_self_append(b, var))
+                    || any_self_append(else_, var)
+            }
+            _ => false,
+        })
+    }
+
+    fn append(var: &str, seg: &str) -> IrStmt {
+        assign(
+            var,
+            IrExpr::Interpolate(vec![
+                InterpPart::Expr(Box::new(get(var))),
+                InterpPart::Lit(seg.to_string()),
+            ]),
+        )
+    }
+
+    /// A self-append nested in an `if` branch is refused: the structural
+    /// lowering rewrites only the loop body's TOP-LEVEL appends, and
+    /// `body_reads_var_nonleading` sees the nested append's own leading read.
+    /// The dangerous pair is (accepted AND not rewritten) — the acceptance
+    /// side is the load-bearing one, so it must be empty.
+    #[test]
+    fn a_nested_self_append_refuses_the_verdict() {
+        let init = assign(
+            "blk",
+            IrExpr::Interpolate(vec![InterpPart::Lit(String::new())]),
+        );
+        let body = vec![
+            IrStmt::If {
+                cond: get("c"),
+                then: vec![append("blk", "A")],
+                elsifs: vec![],
+                else_: vec![],
+            },
+            append("blk", "B"),
+        ];
+        let stmts = vec![
+            init,
+            IrStmt::While { cond: IrExpr::Bool(true), body },
+            echo("blk"),
+        ];
+        assert!(
+            analyze(&stmts).is_empty(),
+            "a nested self-append must refuse the verdict (the lowering cannot rewrite it)"
+        );
+    }
+
+    /// `analyze` exempts a self-append from the mid-loop-read check whenever
+    /// the assignment has a target named `var`, but `lower` only rewrites an
+    /// assignment with EXACTLY ONE target and no indices. An
+    /// exempted-but-unrewritten append keeps re-concatenating `v`, and the
+    /// single post-loop `concatItems` then overwrites that work — the segment
+    /// is dropped. So the exemption must use the lowering's exact predicate.
+    #[test]
+    fn a_multi_target_self_append_refuses_the_verdict() {
+        let init = assign(
+            "blk",
+            IrExpr::Interpolate(vec![InterpPart::Lit(String::new())]),
+        );
+        let target = |var: &str| AssignTarget {
+            var: var.to_string(),
+            sigil: None,
+            indices: vec![],
+        };
+        let multi = IrStmt::Assign {
+            targets: vec![target("blk"), target("w")],
+            expr: IrExpr::Interpolate(vec![
+                InterpPart::Expr(Box::new(get("blk"))),
+                InterpPart::Lit("A".into()),
+            ]),
+            asm: None,
+        };
+        let stmts = vec![
+            init,
+            IrStmt::While { cond: IrExpr::Bool(true), body: vec![multi, append("blk", "B")] },
+            echo("blk"),
+        ];
+        assert!(
+            analyze(&stmts).is_empty(),
+            "a multi-target self-append must refuse the verdict (the lowering skips it)"
+        );
+    }
+
+    /// An INDEXED target (`v[i]="$v$x"`) writes the array `v`, not the scalar
+    /// the chunk array stands in for; the exemption must not treat it as a
+    /// rewritable append (the lowering requires empty indices).
+    #[test]
+    fn an_indexed_self_append_refuses_the_verdict() {
+        let init = assign(
+            "blk",
+            IrExpr::Interpolate(vec![InterpPart::Lit(String::new())]),
+        );
+        let indexed = IrStmt::Assign {
+            targets: vec![AssignTarget {
+                var: "blk".to_string(),
+                sigil: None,
+                indices: vec![IrExpr::Int(0)],
+            }],
+            expr: IrExpr::Interpolate(vec![
+                InterpPart::Expr(Box::new(get("blk"))),
+                InterpPart::Lit("A".into()),
+            ]),
+            asm: None,
+        };
+        let stmts = vec![
+            init,
+            IrStmt::While { cond: IrExpr::Bool(true), body: vec![indexed, append("blk", "B")] },
+            echo("blk"),
+        ];
+        assert!(
+            analyze(&stmts).is_empty(),
+            "an indexed self-append must refuse the verdict (the lowering skips it)"
+        );
+    }
+
+    /// The literal text of a segment expression (the shapes the lowering
+    /// leaves behind: `Str`, or an `Interpolate` of literals).
+    fn seg_text(e: &IrExpr) -> Option<String> {
+        match e {
+            IrExpr::Str(t, _) => Some(t.clone()),
+            IrExpr::Interpolate(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        InterpPart::Lit(t) => out.push_str(t),
+                        InterpPart::Expr(_) => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Concatenate every chunk the lowered program pushes, in PROGRAM ORDER
+    /// (the seed's `setArray` items then each `setArrayAppend`), descending
+    /// into loop bodies.
+    fn lowered_chunks(stmts: &[IrStmt]) -> Option<String> {
+        let mut out = String::new();
+        for s in stmts {
+            match s {
+                IrStmt::Assign { expr: IrExpr::Call { func, args }, .. }
+                    if func == "setArray" || func == "setArrayAppend" =>
+                {
+                    match args.get(1) {
+                        Some(IrExpr::Array(items)) => {
+                            for i in items {
+                                out.push_str(&seg_text(i)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                IrStmt::While { body, .. } | IrStmt::For { body, .. } => {
+                    out.push_str(&lowered_chunks(body)?);
+                }
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// The reference semantics of the accepted shape: `init` followed by each
+    /// self-append's trailing parts, in order. This is what the deferred
+    /// chunk array must reproduce (associativity of concatenation, on the real
+    /// transform output rather than on the model).
+    #[test]
+    fn the_lowered_chunks_concatenate_to_the_eager_concatenation() {
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            ("", vec!["A", "B"]),
+            ("pre", vec!["-x-"]),
+            ("<", vec!["a\n", "b", ">"]),
+            ("", vec!["one"]),
+        ];
+        for (init, segs) in cases {
+            let mut body: Vec<IrStmt> = segs.iter().map(|seg| append("blk", seg)).collect();
+            body.push(assign("i", get("i"))); // a non-append statement in the loop
+            let mut stmts = vec![
+                assign(
+                    "blk",
+                    IrExpr::Interpolate(vec![InterpPart::Lit(init.to_string())]),
+                ),
+                IrStmt::While { cond: IrExpr::Bool(true), body },
+                echo("blk"),
+            ];
+            let accs = analyze(&stmts);
+            assert_eq!(accs.len(), 1, "shape accepted: {init:?} {segs:?}");
+            let eager: String = init.to_string() + &segs.concat();
+            assert!(lower(&mut stmts, &accs), "lowering fires: {init:?} {segs:?}");
+            assert_eq!(
+                lowered_chunks(&stmts),
+                Some(eager.clone()),
+                "the chunks concatenate to the eager concatenation: {init:?} {segs:?} in {stmts:?}"
+            );
+            // and the join assigns exactly that text to the accumulator
+            let mat = stmts.iter().find_map(|s| match s {
+                IrStmt::Assign { targets, expr: IrExpr::Call { func, .. }, .. }
+                    if targets.len() == 1
+                        && targets[0].var == "blk"
+                        && func == "concatItems" =>
+                {
+                    Some(())
+                }
+                _ => None,
+            });
+            assert!(mat.is_some(), "one materialization per accumulator");
+        }
     }
 
     /// A NON-JS renderer keeps the analysis verdict but never sees the

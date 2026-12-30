@@ -70,6 +70,13 @@ fn append_plain_text(word: &mut Word, fragment: &str) -> bool {
             *word = Word::StringInterpolation(StringInterpolation { parts }, None);
             true
         }
+        // A backtick substitution with text glued on: `` `pwd`-x ``.
+        Word::CommandSubstitution(cmd, _) => {
+            let mut parts = vec![StringPart::CommandSubstitution(cmd.clone())];
+            parts.push(StringPart::Literal(fragment.to_string()));
+            *word = Word::StringInterpolation(StringInterpolation { parts }, None);
+            true
+        }
         _ => false,
     }
 }
@@ -304,6 +311,24 @@ fn merge_contiguous_quoted_fragments(
                 }
                 continue;
             }
+            // Adjacent backtick substitution (`` `a``b` ``, `` `pwd`/`basename x` ``,
+            // `pre`cmd`post`): another PART of the same word, never a reason to
+            // stop — dropping it lost the text and left the token stream
+            // misaligned, which swallowed the statements that followed.
+            Some(Token::BacktickChar) => {
+                let sub = parse_backtick_word(lexer)?;
+                if !merge_expansion_into_word(word, sub) {
+                    break;
+                }
+                continue;
+            }
+            Some(Token::BacktickString) => {
+                let sub = parse_backtick_command_substitution(lexer)?;
+                if !merge_expansion_into_word(word, sub) {
+                    break;
+                }
+                continue;
+            }
             // Literal continuation after a single-token word: `$$/x`, `$var/x`,
             // `'a'-suffix`. Same token set the combine loop treats as
             // word-continuation characters (dead in branch A — the loop already
@@ -403,47 +428,67 @@ pub fn parse_word(lexer: &mut Lexer) -> Result<Word, ParserError> {
     append_adjacent_cr(lexer, w)
 }
 
+/// Scan one backtick command substitution (the opening `Token::BacktickChar`
+/// must be at the cursor) and parse its body.
+///
+/// Callers must NOT return the result on its own: bash backticks are a WORD
+/// part, so `k=`pwd`-`pwd`` and ``m=pre`echo hi`post`` continue with more
+/// text (and possibly more backticks) glued to the same word. Returning here
+/// dropped everything after the first pair — and, because the leftover
+/// tokens were never consumed, the following STATEMENTS too. Use
+/// `merge_contiguous_quoted_fragments` afterwards.
+fn parse_backtick_word(lexer: &mut Lexer) -> Result<Word, ParserError> {
+    lexer.next(); // consume the opening backtick
+    let mut cmd_content = String::new();
+    while let Some(token) = lexer.peek() {
+        match token {
+            Token::BacktickChar => {
+                lexer.next(); // consume the closing backtick
+                break;
+            }
+            _ => {
+                if let Some(text) = lexer.get_current_text() {
+                    cmd_content.push_str(&text);
+                }
+                lexer.next();
+            }
+        }
+    }
+    if crate::debug::is_debug_enabled() {
+        eprintln!("DEBUG: Backtick content: '{}'", cmd_content);
+    }
+    // A nested `$(…)` inside the body must stay a real substitution: the
+    // body text is parsed as shell, so its `$()` reaches the IR as an inner
+    // capture, never as a literal `$(`.
+    match crate::parser::commands::parse_pipeline_from_text(&cmd_content) {
+        Ok(command) => {
+            if crate::debug::is_debug_enabled() {
+                eprintln!("DEBUG: Successfully parsed backtick command: {:?}", command);
+            }
+            Ok(Word::CommandSubstitution(Box::new(command), None))
+        }
+        Err(e) => {
+            eprintln!(
+                "DEBUG: Failed to parse backtick command '{}': {:?}",
+                cmd_content, e
+            );
+            Ok(Word::Literal(format!("`{}`", cmd_content), None))
+        }
+    }
+}
+
 fn parse_word_inner(lexer: &mut Lexer) -> Result<Word, ParserError> {
-    // Handle backtick command substitution first
+    // Backtick command substitution OPENING the word. The word does not end
+    // there: `pwd`-suffix`, `pre`cmd`post` and `` `a``b` `` are one word with
+    // the substitution as its first part.
     if matches!(lexer.peek(), Some(Token::BacktickChar)) {
         if crate::debug::is_debug_enabled() {
             eprintln!("DEBUG: Found backtick in parse_word");
         }
-        lexer.next(); // consume the opening backtick
-        let mut cmd_content = String::new();
-        while let Some(token) = lexer.peek() {
-            match token {
-                Token::BacktickChar => {
-                    lexer.next(); // consume the closing backtick
-                    break;
-                }
-                _ => {
-                    if let Some(text) = lexer.get_current_text() {
-                        cmd_content.push_str(&text);
-                    }
-                    lexer.next();
-                }
-            }
-        }
-        if crate::debug::is_debug_enabled() {
-            eprintln!("DEBUG: Backtick content: '{}'", cmd_content);
-        }
-        // Parse the command content
-        match crate::parser::commands::parse_pipeline_from_text(&cmd_content) {
-            Ok(command) => {
-                if crate::debug::is_debug_enabled() {
-                    eprintln!("DEBUG: Successfully parsed backtick command: {:?}", command);
-                }
-                return Ok(Word::CommandSubstitution(Box::new(command), None));
-            }
-            Err(e) => {
-                eprintln!(
-                    "DEBUG: Failed to parse backtick command '{}': {:?}",
-                    cmd_content, e
-                );
-                return Ok(Word::Literal(format!("`{}`", cmd_content), None));
-            }
-        }
+        let mut word = parse_backtick_word(lexer)?;
+        merge_contiguous_quoted_fragments(lexer, &mut word)?;
+        lexer.skip_inline_whitespace_and_comments();
+        return Ok(word);
     }
 
     if let Some(word) = parse_at_prefixed_word(lexer) {
@@ -529,9 +574,18 @@ fn parse_word_inner(lexer: &mut Lexer) -> Result<Word, ParserError> {
             | Some(Token::While) | Some(Token::Until) | Some(Token::For)
             | Some(Token::Case) | Some(Token::Esac) | Some(Token::In)
             | Some(Token::Select) | Some(Token::Function) | Some(Token::Source)
-            // Word-INITIAL `true`/`false` may still continue (`false.sh`), so
-            // route them through the combine loop rather than ending the word.
+            // `true`/`false` and the builtin names below are reserved only as
+            // WHOLE words; glued into a word they are ordinary text. The
+            // escaped `${…}` payload is such a context: `echo \${v+set}`
+            // lexes `set` as Token::Set, and stopping there split the word
+            // into `\${v+` + `set}` (bash prints one word, `${v+set}`).
             | Some(Token::True) | Some(Token::False)
+            | Some(Token::Set) | Some(Token::Eval) | Some(Token::Exec)
+            | Some(Token::Trap) | Some(Token::Wait) | Some(Token::Shopt)
+            | Some(Token::Let) | Some(Token::Break) | Some(Token::Continue)
+            | Some(Token::Return) | Some(Token::Exit) | Some(Token::Export)
+            | Some(Token::Readonly) | Some(Token::Local) | Some(Token::Declare)
+            | Some(Token::Typeset) | Some(Token::Unset) | Some(Token::Shift)
     ) {
         let mut combined = String::new();
         loop {
@@ -606,6 +660,14 @@ fn parse_word_inner(lexer: &mut Lexer) -> Result<Word, ParserError> {
                 // the lexer's keyword token arrives mid-word (`/bin/false`,
                 // `a=true`) it is ordinary text and must continue the word.
                 | Some(Token::True) | Some(Token::False)
+                // Builtin-name keywords are whole-word-only too; mid-word they
+                // are text (`\${v+set}` must not split at `set`).
+                | Some(Token::Set) | Some(Token::Eval) | Some(Token::Exec)
+                | Some(Token::Trap) | Some(Token::Wait) | Some(Token::Shopt)
+                | Some(Token::Let) | Some(Token::Break) | Some(Token::Continue)
+                | Some(Token::Return) | Some(Token::Exit) | Some(Token::Export)
+                | Some(Token::Readonly) | Some(Token::Local) | Some(Token::Declare)
+                | Some(Token::Typeset) | Some(Token::Unset) | Some(Token::Shift)
                 => {
                     // For $, check if the NEXT token is a variable name
                     // (Identifier or Number). If so, break out so that
@@ -1370,9 +1432,18 @@ fn parse_word_no_newline_skip_inner(lexer: &mut Lexer) -> Result<Word, ParserErr
             | Some(Token::While) | Some(Token::Until) | Some(Token::For)
             | Some(Token::Case) | Some(Token::Esac) | Some(Token::In)
             | Some(Token::Select) | Some(Token::Function) | Some(Token::Source)
-            // Word-INITIAL `true`/`false` may still continue (`false.sh`), so
-            // route them through the combine loop rather than ending the word.
+            // `true`/`false` and the builtin names below are reserved only as
+            // WHOLE words; glued into a word they are ordinary text. The
+            // escaped `${…}` payload is such a context: `echo \${v+set}`
+            // lexes `set` as Token::Set, and stopping there split the word
+            // into `\${v+` + `set}` (bash prints one word, `${v+set}`).
             | Some(Token::True) | Some(Token::False)
+            | Some(Token::Set) | Some(Token::Eval) | Some(Token::Exec)
+            | Some(Token::Trap) | Some(Token::Wait) | Some(Token::Shopt)
+            | Some(Token::Let) | Some(Token::Break) | Some(Token::Continue)
+            | Some(Token::Return) | Some(Token::Exit) | Some(Token::Export)
+            | Some(Token::Readonly) | Some(Token::Local) | Some(Token::Declare)
+            | Some(Token::Typeset) | Some(Token::Unset) | Some(Token::Shift)
     ) {
         let mut combined = String::new();
         loop {
@@ -1454,6 +1525,14 @@ fn parse_word_no_newline_skip_inner(lexer: &mut Lexer) -> Result<Word, ParserErr
                 // the lexer's keyword token arrives mid-word (`/bin/false`,
                 // `a=true`) it is ordinary text and must continue the word.
                 | Some(Token::True) | Some(Token::False)
+                // Builtin-name keywords are whole-word-only too; mid-word they
+                // are text (`\${v+set}` must not split at `set`).
+                | Some(Token::Set) | Some(Token::Eval) | Some(Token::Exec)
+                | Some(Token::Trap) | Some(Token::Wait) | Some(Token::Shopt)
+                | Some(Token::Let) | Some(Token::Break) | Some(Token::Continue)
+                | Some(Token::Return) | Some(Token::Exit) | Some(Token::Export)
+                | Some(Token::Readonly) | Some(Token::Local) | Some(Token::Declare)
+                | Some(Token::Typeset) | Some(Token::Unset) | Some(Token::Shift)
                 => {
                     // For $, check if the NEXT token is a variable name
                     // (Identifier or Number). If so, break out so that
@@ -2820,13 +2899,20 @@ fn parse_variable_expansion_inner(lexer: &mut Lexer) -> Result<Word, ParserError
                 }
             } else if let Some(plus_pos) = braced_content.find('+') {
                 // ${var+alt} or ${var+alt_value} - use alt if var is SET
+                // (including set-to-empty). The unquoted path used to map
+                // this to DefaultValue, i.e. read `${v+}` as `${v:-}` and
+                // substitute the VARIABLE; the quoted path already used
+                // UseAlternative.
                 if plus_pos > 0 {
                     let var_name = &braced_content[..plus_pos];
                     let alt_val = &braced_content[plus_pos + 1..];
                     Ok(Word::ParameterExpansion(
                         ParameterExpansion {
                             variable: var_name.to_string(),
-                            operator: ParameterExpansionOperator::DefaultValue(alt_val.to_string()),
+                            operator: ParameterExpansionOperator::UseAlternative(
+                                alt_val.to_string(),
+                                false,
+                            ),
                             is_mutable: true,
                         },
                         None,
@@ -3488,7 +3574,12 @@ fn unescape_value_operand(s: &str, in_dqs: bool) -> String {
 fn unescape_expansion_operands(pe: &mut crate::ast::ParameterExpansion, in_dqs: bool) {
     use crate::ast::ParameterExpansionOperator as Op;
     match &mut pe.operator {
-        Op::DefaultValue(v) | Op::AssignDefault(v) | Op::ErrorIfUnset(v) => {
+        Op::DefaultValue(v)
+        | Op::DefaultValueNonEmpty(v)
+        | Op::AssignDefault(v)
+        | Op::AssignDefaultNonEmpty(v)
+        | Op::UseAlternative(v, _)
+        | Op::ErrorIfUnset(v) => {
             *v = unescape_value_operand(v, in_dqs);
         }
         _ => {}
@@ -4304,10 +4395,10 @@ fn split_colon_operator(content: &str) -> Option<(&str, &'static str, &str)> {
 /// A1 unable to distinguish `${x:+y}` from `${x:-y}` in every backend.
 fn colon_operator_expansion(var: &str, op: &str, operand: &str) -> ParameterExpansion {
     let operator = match op {
-        ":=" => ParameterExpansionOperator::AssignDefault(operand.to_string()),
+        ":=" => ParameterExpansionOperator::AssignDefaultNonEmpty(operand.to_string()),
         ":+" => ParameterExpansionOperator::UseAlternative(operand.to_string(), true),
         ":?" => ParameterExpansionOperator::ErrorIfUnset(operand.to_string()),
-        _ => ParameterExpansionOperator::DefaultValue(operand.to_string()),
+        _ => ParameterExpansionOperator::DefaultValueNonEmpty(operand.to_string()),
     };
     ParameterExpansion {
         variable: var.to_string(),
@@ -4374,10 +4465,32 @@ fn parse_parameter_expansion_content_inner(
     // Check for map keys: !map[@]
     if content.starts_with('!') && content.contains('[') && content.contains(']') {
         if let Some(bracket_start) = content.find('[') {
-            if let Some(_bracket_end) = content.rfind(']') {
+            if let Some(bracket_end) = content.rfind(']') {
                 let map_name = &content[1..bracket_start]; // Remove ! prefix
                                                            // This should return a Word::MapKeys, but we're in a ParameterExpansion context
                                                            // so we mark it with a special operator that the generator can recognize
+                                                           //
+                                                           // A SLICE after the subscript (`${!p*[@]:0:3}`) used to be
+                                                           // swallowed here: the operator was hard-coded to `[@]`
+                                                           // with no bounds, so the renderer never saw the `:0:3`
+                                                           // and could not report bash's "bad substitution" for the
+                                                           // `*` spelling. Carry the bounds through (a trailing `:`
+                                                           // on a legal `${!p[@]:0:2}` keeps them too).
+                let trailing = &content[bracket_end + 1..];
+                if let Some(spec) = trailing.strip_prefix(':') {
+                    let (off, len) = match spec.find(':') {
+                        Some(colon) => (&spec[..colon], Some(spec[colon + 1..].to_string())),
+                        None => (spec, None),
+                    };
+                    return Ok(ParameterExpansion {
+                        variable: format!("!{}", map_name),
+                        operator: ParameterExpansionOperator::ArraySlice(
+                            off.to_string(),
+                            len,
+                        ),
+                        is_mutable: true,
+                    });
+                }
                 return Ok(ParameterExpansion {
                     variable: format!("!{}", map_name), // Keep the ! prefix to indicate map keys
                     operator: ParameterExpansionOperator::ArraySlice("@".to_string(), None),
@@ -4838,6 +4951,27 @@ fn parse_parameter_expansion_content_inner(
                 is_mutable: true,
             })
         }
+    } else if let Some(eq_pos) = content.find('=') {
+        // `${var=default}` — assign the default only when var is UNSET.
+        // The QUOTED path was missing this branch entirely, so the whole
+        // `v=default` text became the variable NAME and the renderer
+        // emitted the shell syntax verbatim (`(${v=VD})`, a Perl compile
+        // error). `${var:=default}` is the colon twin, handled above.
+        if eq_pos > 0 {
+            let var_name = &content[..eq_pos];
+            let default_val = &content[eq_pos + 1..];
+            Ok(ParameterExpansion {
+                variable: var_name.to_string(),
+                operator: ParameterExpansionOperator::AssignDefault(default_val.to_string()),
+                is_mutable: true,
+            })
+        } else {
+            Ok(ParameterExpansion {
+                variable: content.to_string(),
+                operator: ParameterExpansionOperator::None,
+                is_mutable: true,
+            })
+        }
     } else if let Some(quest_pos) = content.find('?') {
         // ${var?error} - error if var is UNSET (the `?` without a colon;
         // `:?` is handled above). Must come AFTER the -/=- branches so
@@ -5028,6 +5162,84 @@ fn parse_ansic_quoted_string(lexer: &mut Lexer) -> Result<Word, ParserError> {
     Ok(Word::Literal(result, None))
 }
 
+/// Read a numeric brace-range endpoint, allowing bash's SIGNED endpoints.
+///
+/// bash expands `{-3..3}`, `{3..-1}` and `{+1..3}` (and drops a leading
+/// `+`). The lexer emits the sign as its own token, so a range endpoint has
+/// to consume `Minus`/`Plus` before the number — but ONLY when a number
+/// follows: `{a,-b}` has a literal `-b`, not an endpoint.
+fn read_signed_number(lexer: &mut Lexer) -> Option<String> {
+    let mut negative = false;
+    if matches!(lexer.peek(), Some(Token::Minus) | Some(Token::Plus)) {
+        if !matches!(
+            lexer.peek_n(1),
+            Some(Token::Number) | Some(Token::PaddedNumber)
+        ) {
+            return None;
+        }
+        negative = matches!(lexer.peek(), Some(Token::Minus));
+        lexer.next(); // consume the sign
+    }
+    match lexer.peek() {
+        Some(Token::Number) | Some(Token::PaddedNumber) => {
+            let text = lexer.get_number_text().ok()?;
+            Some(if negative { format!("-{text}") } else { text })
+        }
+        _ => None,
+    }
+}
+
+/// After a numeric START inside a brace, either consume `..END[..STEP]` into
+/// the running compound or accumulate START as literal text.
+///
+/// `{-3..3}` reaches this through the signed arm and `{1..5}` through the
+/// Number arm; both must behave identically once START is in hand.
+fn number_range_or_literal(
+    lexer: &mut Lexer,
+    acc: &mut Option<String>,
+    compound: &mut Option<Vec<crate::ast::BraceItem>>,
+    start: String,
+) -> Result<(), ParserError> {
+    use crate::ast::{BraceItem, BraceRange};
+    if !matches!(lexer.peek(), Some(Token::Range)) {
+        acc.get_or_insert_with(String::new).push_str(&start);
+        return Ok(());
+    }
+    // The accumulated text belongs to the SAME alternative as the range.
+    if let Some(text) = acc.take() {
+        if !text.is_empty() {
+            compound
+                .get_or_insert_with(Vec::new)
+                .push(BraceItem::Literal(text));
+        }
+    }
+    lexer.next(); // consume '..'
+    let Some(end) = read_signed_number(lexer) else {
+        return Err(ParserError::InvalidSyntax(
+            "Expected number after '..' in brace range".to_string(),
+        ));
+    };
+    let mut step = None;
+    if matches!(lexer.peek(), Some(Token::Range)) {
+        lexer.next(); // consume second '..'
+        let Some(text) = read_signed_number(lexer) else {
+            return Err(ParserError::InvalidSyntax(
+                "Expected number after second '..' in brace range".to_string(),
+            ));
+        };
+        step = Some(text);
+    }
+    compound
+        .get_or_insert_with(Vec::new)
+        .push(BraceItem::Range(BraceRange {
+            start,
+            end,
+            step,
+            format: None,
+        }));
+    Ok(())
+}
+
 fn parse_brace_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> {
     use crate::ast::{BraceExpansion, BraceItem, BraceRange};
 
@@ -5101,51 +5313,19 @@ fn parse_brace_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> {
             }
             Some(Token::Number) | Some(Token::Float) | Some(Token::PaddedNumber) => {
                 let start = lexer.get_number_text()?;
-
-                // Check if this is a range (look for ..)
-                if matches!(lexer.peek(), Some(Token::Range)) {
-                    acc_to_compound(&mut compound, &mut acc);
-                    lexer.next(); // consume '..'
-
-                    if let Some(Token::Number) | Some(Token::PaddedNumber) = lexer.peek() {
-                        let end = lexer.get_number_text()?;
-
-                        // Check if there's a step value (another ..)
-                        if matches!(lexer.peek(), Some(Token::Range)) {
-                            lexer.next(); // consume second '..'
-
-                            if let Some(Token::Number) | Some(Token::PaddedNumber) = lexer.peek() {
-                                let step = lexer.get_number_text()?;
-                                compound.get_or_insert_with(Vec::new).push(BraceItem::Range(BraceRange {
-                                    start,
-                                    end,
-                                    step: Some(step),
-                                    format: None,
-                                }));
-                                continue;
-                            } else {
-                                return Err(ParserError::InvalidSyntax(
-                                    "Expected number after second '..' in brace range".to_string(),
-                                ));
-                            }
-                        } else {
-                            compound.get_or_insert_with(Vec::new).push(BraceItem::Range(BraceRange {
-                                start,
-                                end,
-                                step: None,
-                                format: None,
-                            }));
-                            continue;
-                        }
-                    } else {
-                        return Err(ParserError::InvalidSyntax(
-                            "Expected number after '..' in brace range".to_string(),
-                        ));
-                    }
-                } else {
-                    // Literal number — accumulate into current text
-                    acc.get_or_insert_with(String::new).push_str(&start);
-                }
+                number_range_or_literal(lexer, &mut acc, &mut compound, start)?;
+            }
+            // A SIGNED endpoint starts a range: `{-3..3}` (bash expands it).
+            // The guard keeps a literal `-`/`+` in an alternative (`{a,-b}`)
+            // out of this arm.
+            Some(Token::Minus) | Some(Token::Plus)
+                if matches!(
+                    lexer.peek_n(1),
+                    Some(Token::Number) | Some(Token::PaddedNumber)
+                ) =>
+            {
+                let start = read_signed_number(lexer).expect("guard checked the number");
+                number_range_or_literal(lexer, &mut acc, &mut compound, start)?;
             }
             Some(Token::Identifier) => {
                 let text = lexer.get_identifier_text()?;
@@ -5948,7 +6128,7 @@ mod backslash_operand_tests {
     #[test]
     fn a_default_value_follows_the_quoting_context() {
         let dqs = |body: &str| match params(body).operator {
-            Op::DefaultValue(v) => v,
+            Op::DefaultValueNonEmpty(v) => v,
             other => panic!("expected a :- default, got {other:?}"),
         };
         assert_eq!(dqs(r"u:-\c"), r"\c", "double-quoted `\\c` keeps it");
@@ -5962,7 +6142,7 @@ mod backslash_operand_tests {
             .expect("parses")
         {
             crate::ast::Word::ParameterExpansion(pe, _) => match pe.operator {
-                Op::DefaultValue(v) => v,
+                Op::DefaultValueNonEmpty(v) => v,
                 other => panic!("expected a :- default, got {other:?}"),
             },
             other => panic!("expected a parameter expansion, got {other:?}"),
@@ -6029,7 +6209,7 @@ mod backslash_operand_tests {
         assert_eq!(parts.len(), 1, "{parts:?}");
         match &parts[0] {
             StringPart::ParameterExpansion(pe) => match &pe.operator {
-                Op::DefaultValue(v) => assert_eq!(v, "x"),
+                Op::DefaultValueNonEmpty(v) => assert_eq!(v, "x"),
                 other => panic!("expected a :- default, got {other:?}"),
             },
             other => panic!("expected a parameter expansion, got {other:?}"),
@@ -6073,10 +6253,11 @@ mod colon_operator_tests {
             }
             other => panic!("expected UseAlternative, got {other:?}"),
         }
-        // The plain `:-` must stay DefaultValue (the control).
+        // `:-` is the NON-EMPTY twin of the bare `-` (DefaultValue): a
+        // set-but-empty x takes the default, so the two stay distinct.
         match params("x:-y").operator {
-            Op::DefaultValue(v) => assert_eq!(v, "y"),
-            other => panic!("expected DefaultValue, got {other:?}"),
+            Op::DefaultValueNonEmpty(v) => assert_eq!(v, "y"),
+            other => panic!("expected DefaultValueNonEmpty, got {other:?}"),
         }
     }
 
@@ -6135,8 +6316,8 @@ mod colon_operator_tests {
             other => panic!("expected a slice, got {other:?}"),
         }
         match params("v:-d").operator {
-            Op::DefaultValue(d) => assert_eq!(d, "d"),
-            other => panic!("expected DefaultValue, got {other:?}"),
+            Op::DefaultValueNonEmpty(d) => assert_eq!(d, "d"),
+            other => panic!("expected DefaultValueNonEmpty, got {other:?}"),
         }
         match params("v:+a").operator {
             Op::UseAlternative(w, true) => assert_eq!(w, "a"),
@@ -6170,8 +6351,8 @@ mod colon_operator_tests {
         // A genuine `:-` whose default contains a colon still splits at the
         // FIRST colon only.
         match params("x:-a:b").operator {
-            Op::DefaultValue(v) => assert_eq!(v, "a:b"),
-            other => panic!("expected DefaultValue, got {other:?}"),
+            Op::DefaultValueNonEmpty(v) => assert_eq!(v, "a:b"),
+            other => panic!("expected DefaultValueNonEmpty, got {other:?}"),
         }
     }
 
@@ -6334,5 +6515,302 @@ mod word_boundary_tests {
             ],
             "the pid is the tail of the target"
         );
+    }
+}
+
+// ─── Adjacent brace expansion: bash expands the RAW WORD TEXT ────────────
+//
+// bash brace-expands a word's text before parameter expansion, so the pieces
+// of `${x}{1..2}` are one word each: `${x}1` and `${x}2`. `$x{1,2}` even
+// names `$x1` and `$x2`. The AST cannot hold "one word whose prefix is a
+// variable and whose tail is a brace list" (`BraceExpansion.prefix/suffix`
+// are static text), so a word that mixes a brace with any other piece is
+// rewritten here, on the token stream, as the N ordinary adjacent words the
+// text expands to — each piece then parses exactly as if the user had typed
+// it. Standalone braces are left alone, so `for i in {1..1000000}` keeps its
+// range form and the 1024-item guard.
+
+/// Tokens that end a shell word (so they break a "word run").
+fn ends_shell_word(t: &Token) -> bool {
+    use Token::*;
+    matches!(
+        t,
+        Space
+            | Tab
+            | Newline
+            | CarriageReturn
+            | Comment
+            | Semicolon
+            | DoubleSemicolon
+            | Pipe
+            | Or
+            | And
+            | Background
+            | ParenOpen
+            | ParenClose
+            | RedirectOut
+            | RedirectAppend
+            | RedirectIn
+            | RedirectInOut
+            | RedirectOutErr
+            | RedirectInErr
+            | RedirectOutClobber
+            | RedirectAll
+            | RedirectAllAppend
+            | Heredoc
+            | HeredocTabs
+            | HereString
+    )
+}
+
+fn adjacent(a: &(Token, usize, usize), b: &(Token, usize, usize)) -> bool {
+    a.2 == b.1
+}
+
+/// Builtins whose `name=value` arguments ARE brace-expanded by bash (unlike a
+/// real assignment word, which is not).
+fn takes_assignment_args(t: &Token) -> bool {
+    use Token::*;
+    matches!(t, Export | Readonly | Declare | Typeset | Local)
+}
+
+/// The first token of the command that contains `word_start`, when it can be
+/// found by walking back over spaces — used to tell a real assignment word
+/// (`v=${x}{1..2}`, never brace-expanded) from an `export`/`declare` argument.
+fn command_head(lexer: &Lexer, word_start: usize) -> Option<Token> {
+    let mut i = word_start;
+    while i > 0
+        && matches!(
+            lexer.tokens[i - 1].0,
+            Token::Space | Token::Tab | Token::Comment | Token::CarriageReturn
+        )
+    {
+        i -= 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    Some(lexer.tokens[i - 1].0.clone())
+}
+
+/// What a single `{...}` group in a mixed word means.
+enum BraceTextAlts {
+    /// The words it expands to.
+    Expand(Vec<String>),
+    /// bash keeps it verbatim (`{a1..c3}`, `{aa..cc}`): the group is literal
+    /// text inside the word, so the splice quotes it to stop the parser
+    /// treating it as a brace expansion.
+    Literal,
+    /// Cannot be decided here (unparsable, or a range too large to
+    /// materialise): leave the word to the existing paths.
+    Bail,
+}
+
+fn brace_text_alternatives(text: &str) -> BraceTextAlts {
+    let mut sub = Lexer::new(text);
+    let parsed = match parse_brace_expansion(&mut sub) {
+        Ok(w) => w,
+        Err(_) => return BraceTextAlts::Bail,
+    };
+    let Word::BraceExpansion(be, _) = parsed else {
+        return BraceTextAlts::Bail;
+    };
+    // Never materialise a giant range: leave it to the range-aware paths.
+    fn too_big(items: &[crate::ast::BraceItem]) -> bool {
+        use crate::ast::BraceItem;
+        items.iter().any(|it| match it {
+            BraceItem::Range(r) => {
+                let n = |s: &str| s.parse::<i64>().ok();
+                match (n(&r.start), n(&r.end)) {
+                    (Some(a), Some(b)) => {
+                        let step = r.step.as_deref().and_then(n).unwrap_or(1).abs().max(1);
+                        (b - a).abs() / step > 4096
+                    }
+                    _ => false,
+                }
+            }
+            BraceItem::Compound(parts) => too_big(parts),
+            BraceItem::Nested(inner) => too_big(&inner.items),
+            _ => false,
+        })
+    }
+    if too_big(&be.items) {
+        return BraceTextAlts::Bail;
+    }
+    let groups = serde_json::Value::Array(vec![crate::shir::brace_items_json(&be.items)]);
+    let out = crate::shir::brace_expand("", &groups, &serde_json::Value::Array(vec![]), "");
+    match out.as_slice() {
+        [] => BraceTextAlts::Bail,
+        [one] if one == text => BraceTextAlts::Literal,
+        _ => BraceTextAlts::Expand(out),
+    }
+}
+
+/// Find the next shell word that mixes a brace with other pieces.
+/// Returns `(word_start, word_end, brace_start, brace_end)` token indexes,
+/// half-open for the word and inclusive for the brace, plus whether the word
+/// is a real assignment (`v=...`), whose braces bash never expands.
+fn find_mixed_brace(
+    lexer: &Lexer,
+    min_offset: usize,
+) -> Option<(usize, usize, usize, usize, bool)> {
+    let toks = &lexer.tokens;
+    // `[[ ... ]]` is a conditional expression: bash does NO brace expansion
+    // inside it (`[[ $s =~ ^[a-z]{1,3}$ ]]` is a regex quantifier), so the
+    // splice must stay out of the whole construct.
+    let mut in_test = vec![false; toks.len()];
+    let mut depth = 0i32;
+    for (k, tok) in toks.iter().enumerate() {
+        match tok.0 {
+            Token::TestBracket => {
+                depth += 1;
+                in_test[k] = true;
+            }
+            Token::TestBracketClose => {
+                in_test[k] = true;
+                depth -= 1;
+            }
+            _ => in_test[k] = depth > 0,
+        }
+    }
+    let mut i = 0;
+    while i < toks.len() && toks[i].1 < min_offset {
+        i += 1;
+    }
+    while i < toks.len() {
+        if in_test[i] {
+            i += 1;
+            continue;
+        }
+        if !matches!(toks[i].0, Token::BraceOpen)
+            || (i > 0 && matches!(toks[i - 1].0, Token::Dollar | Token::DollarBrace))
+        {
+            i += 1;
+            continue;
+        }
+        // Matching close brace.
+        let mut depth = 0i32;
+        let mut close = None;
+        for (j, tok) in toks.iter().enumerate().skip(i) {
+            match tok.0 {
+                Token::BraceOpen => depth += 1,
+                Token::BraceClose => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(be) = close else {
+            i += 1;
+            continue;
+        };
+        // Only a comma list or a range is a brace expansion at all.
+        let mut d = 0i32;
+        let mut expandable = false;
+        for tok in &toks[i..=be] {
+            match tok.0 {
+                Token::BraceOpen => d += 1,
+                Token::BraceClose => d -= 1,
+                Token::Comma | Token::Range if d == 1 => expandable = true,
+                _ => {}
+            }
+        }
+        if !expandable {
+            i = be + 1;
+            continue;
+        }
+        // The whole shell word the brace sits in.
+        let mut ws = i;
+        while ws > 0 && adjacent(&toks[ws - 1], &toks[ws]) && !ends_shell_word(&toks[ws - 1].0) {
+            ws -= 1;
+        }
+        let mut we = be + 1;
+        while we < toks.len() && adjacent(&toks[we - 1], &toks[we]) && !ends_shell_word(&toks[we].0) {
+            we += 1;
+        }
+        // Mixed: something besides the brace in the same word.
+        if ws < i || we > be + 1 {
+            // A real assignment word keeps its braces (`v=${x}{1..2}` is the
+            // literal `VAR{1..2}`), but `export v=...` arguments expand.
+            let has_assign = toks[ws..we].iter().any(|t| t.0 == Token::Assign);
+            let literal_only = has_assign
+                && !command_head(lexer, ws)
+                    .as_ref()
+                    .is_some_and(takes_assignment_args);
+            return Some((ws, we, i, be, literal_only));
+        }
+        i = be + 1;
+    }
+    None
+}
+
+/// Rewrite every variable-adjacent (or otherwise mixed) brace word as the
+/// words bash's textual expansion produces. Idempotent: a source with no such
+/// word is untouched.
+///
+/// The rewrite happens on the SOURCE TEXT and the lexer is rebuilt, because
+/// the parser reads token payloads (`${x}` names, quotes) back out of
+/// `lexer.input` by span — remapped token offsets over the old text would
+/// point at the wrong characters. A splice replaces one word with N words
+/// separated by spaces and never adds a newline, so line numbers (and the
+/// `stmt_lines` markup they feed) are unchanged.
+pub fn splice_adjacent_brace_words(lexer: &mut Lexer) {
+    if lexer.current != 0 {
+        return;
+    }
+    let mut skip_before = 0usize;
+    for _ in 0..512 {
+        let Some((ws, we, bs, be, literal_only)) = find_mixed_brace(lexer, skip_before) else {
+            return;
+        };
+        let toks = &lexer.tokens;
+        let (word_off, brace_off, tail_off) = (toks[ws].1, toks[bs].1, toks[we - 1].2);
+        let brace_end_off = toks[be].2;
+        let original = lexer.input[word_off..tail_off].to_string();
+        let prefix = lexer.input[word_off..brace_off].to_string();
+        let brace_text = lexer.input[brace_off..brace_end_off].to_string();
+        let suffix = lexer.input[brace_end_off..tail_off].to_string();
+        let alts = if literal_only {
+            BraceTextAlts::Literal
+        } else {
+            brace_text_alternatives(&brace_text)
+        };
+        let replacement = match alts {
+            BraceTextAlts::Expand(a) => a
+                .iter()
+                .map(|alt| format!("{prefix}{alt}{suffix}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            // A literal group is quoted so the parser sees plain text; the
+            // surrounding pieces still expand (`${x}'{a1..c3}'` is
+            // `VAR{a1..c3}`, exactly bash's word).
+            BraceTextAlts::Literal => {
+                if brace_text.contains('\'') {
+                    skip_before = brace_end_off;
+                    continue;
+                }
+                format!("{prefix}'{brace_text}'{suffix}")
+            }
+            BraceTextAlts::Bail => {
+                skip_before = brace_end_off;
+                continue;
+            }
+        };
+        if replacement == original {
+            skip_before = brace_end_off;
+            continue;
+        }
+        let mut input = String::with_capacity(lexer.input.len() + replacement.len());
+        input.push_str(&lexer.input[..word_off]);
+        input.push_str(&replacement);
+        input.push_str(&lexer.input[tail_off..]);
+        *lexer = Lexer::new(&input);
+        // Re-scan from the start: the replacement itself may still hold a
+        // brace adjacent to text (each round removes one).
+        skip_before = 0;
     }
 }

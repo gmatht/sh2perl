@@ -13,14 +13,37 @@
 //! backend's runtime-store convention).
 
 use crate::ir::{ArithAst, InterpPart, IrExpr, IrProgram, IrStmt, IrType};
+use crate::shir_passes::param_default::ParamDefault;
+use crate::shir_passes::run_spec::{
+    run_spec, run_spec_branch, run_spec_parts, StderrTarget, StdinPayload,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// One rendered piece of an interpolated word or a printf format: shell
+/// literal text, a python expression to stringify, or an already-complete
+/// python string expression (`Raw` — never f-string-embeddable, e.g. a
+/// `"x" * n` repeat or a join comprehension).
+enum FPart {
+    Lit(String),
+    Expr(String),
+    Raw(String),
+}
 
 #[derive(Default)]
 pub struct Render {
     out: Vec<String>,
+    /// Module-level `import` lines already emitted. Many helper blocks need
+    /// `os`/`sys`/`re` and used to re-emit the line the preamble already
+    /// had — 35 of the 549 renders carried a duplicate. See `emit_import`.
+    top_imports: std::collections::HashSet<String>,
     depth: usize,
     /// var name -> type verdict (A2); missing = Any (runtime store)
     var_types: HashMap<String, IrType>,
+    /// W1 numeric homing: names `numstr::seed` proved int-valued on EVERY
+    /// assignment. Type-also-Int in `var_types`, but tracked separately so
+    /// an arithmetic READ can be the bare python int (an Int verdict that
+    /// came from elsewhere may still hold text, and keeps its `int()`).
+    homed: HashSet<String>,
     /// distinct sh2.* callee names that need stubs
     sh2_calls: BTreeSet<String>,
     /// >0 while rendering a function body (top-level `return` is a python
@@ -52,6 +75,12 @@ pub struct Render {
     need_rc: bool,
     /// needs the `__sh_strip` helper (a `${x##pat}` test operand)
     need_strip: bool,
+    /// The shared `child_env` verdict: an ARGV child may INHERIT the
+    /// process environment (`export` already writes `os.environ`), so
+    /// `__sh_cap` call sites drop their `env=` argument. A `bash -c` TEXT
+    /// seam keeps it regardless — its text is the original shell line and
+    /// reads the shell's own scalars.
+    inherit_env: bool,
     /// needs `import re` (the grepMatches lift)
     need_re: bool,
     /// needs `import sys` (exit)
@@ -65,12 +94,25 @@ pub struct Render {
     /// user-defined function names (so `exec("f")` renders as a python
     /// function call `f(...)` rather than `__sh_exec(["f"])`)
     fn_names: std::collections::HashSet<String>,
+    /// Functions the echo-return lift rewrote into native value returns
+    /// (`return <text>`, and no stdout of their own). This is the
+    /// printed-bytes/returned-value CHANNEL: for a callee listed here a
+    /// `fnValue` call needs no stdout sink at all — its return value IS
+    /// the bytes bash printed at that call site.
+    value_fns: HashSet<String>,
     /// needs `import fnmatch` (case-statement glob patterns)
     need_fnmatch: bool,
     /// needs `__sh_glob_match` — bash anchored glob compare that reads
     /// the `extglob`/`nocasematch` shopt state at the match site
     /// (`[[ $f == !(*.min).js ]]`, `case` under nocasematch)
     need_glob_match: bool,
+    /// The emitted program never runs `shopt`, so `extglob`/`nocasematch` are
+    /// provably at the preamble's defaults and a literal pattern the shared
+    /// `shir_passes::glob_match` classifier accepts can be emitted as
+    /// `fnmatch.fnmatchcase` — the dispatcher's own last line — instead of
+    /// dragging in the 5-helper backtracking matcher. Set once per program
+    /// from the IR (`glob_match::program_changes_shopt`).
+    shopt_default: bool,
     /// `[[ ]]` equality needs the same nocasematch fold (`__sh_str_eq`).
     need_str_eq: bool,
     /// arith assignment/incdec store-back helpers (`__sh_aset`).
@@ -89,8 +131,6 @@ pub struct Render {
     need_aslice: bool,
     /// a function call in condition position is its STATUS (`__sh_ok_status`).
     need_ok_status: bool,
-    /// a statement-level `fnValue` call (`__sh_fn_stmt`).
-    need_fn_stmt: bool,
     /// `${!a[@]}` dict keys / array indices (`__sh_keys`).
     need_keys: bool,
     /// `${a[*]}` joined with IFS's first character (`__sh_ifs_join`).
@@ -118,6 +158,18 @@ pub struct Render {
     /// `__sh_cap_fd`: capture a command's stdout with an optional stderr
     /// file (`$( "${cmd[@]}" 2>err )`, realpath-cmdsub).
     need_cap_fd: bool,
+    /// `$(cmd < file)`: run the argv with the file as fd 0 (`__sh_cap_file`).
+    need_cap_file: bool,
+    /// a static pipeline's stages chained as real pipes (`__sh_pipe_in`).
+    need_pipe_in: bool,
+    /// a `__sh_pipe_in` stage redirects fd 2 (`grep x 2>/dev/null | wc -l`).
+    need_pipe_err: bool,
+    /// a `__sh_pipe_in` pipeline's LAST stage writes a file (`… > out`).
+    need_pipe_out: bool,
+    /// a `__sh_pipe_in` stage reads fd 0 from a file (`gzip -lv < f | grep x`).
+    need_pipe_stdin: bool,
+    /// `cmd <<'EOF'` with a literal body fed on stdin (`__sh_here`).
+    need_here: bool,
 
     /// `__sh_which`: `command -v` name resolution.
     need_which: bool,
@@ -182,6 +234,117 @@ pub struct Render {
     /// counter for multi-statement command-substitution buffers
     /// (`$(stmt; stmt)` → a `StringIO` + `redirect_stdout` block)
     cap_counter: usize,
+    /// Names bound as ARRAYS (`a=(…)`, `declare -a`). Interpolation may not
+    /// treat these as scalars: `${a}` names element 0, not the list.
+    array_names: HashSet<String>,
+    /// W6 containers: names whose EVERY write is a list write — the shared
+    /// `list_profile::list_only_names` verdict. Only such a name may be
+    /// grown with `a.append`/`a.extend`: a name the shell also uses as a
+    /// string (or a `for` rebinds) keeps the `__sh_arr_add` helper, which
+    /// handles the unset-scalar and word-splitting shapes.
+    list_only: BTreeSet<String>,
+    /// Names this render has already emitted a list literal for (`a = […]`,
+    /// `a = {}`), in emission order — the "before" half of an append.
+    /// A name in `list_only` that has not been initialised yet is `unset` in
+    /// the shell, and `.append` on it would raise NameError.
+    list_init: HashSet<String>,
+    /// The program observes `$?` somewhere (shared `status_reads` verdict),
+    /// so every status store is observable.
+    status_read: bool,
+    /// No `$?` reader AND the last top-level statement is provably
+    /// successful: the only observable status is the process exit code,
+    /// which is 0. Statement-level status stores are then dead and skipped.
+    lazy_rc: bool,
+    /// Per top-level statement: is its status store observable? The shared
+    /// `status_reads::status_store_liveness` fact — a store is dead when a
+    /// later store overwrites it before any `$?` read (or the exit code)
+    /// can see it. EMPTY = keep every store (the analysis could not
+    /// localise the reads; TAIL mode fills in only the last statement).
+    rc_live_stmt: Vec<bool>,
+    /// Per-function-body liveness (name → per-statement vector), so a body's
+    /// own `$?` reads localise there instead of arming the whole script. A
+    /// name missing here keeps every store.
+    rc_live_fns: HashMap<String, Vec<bool>>,
+    /// What a store is worth OUTSIDE a top-level statement (sub/function
+    /// bodies): dead in lazy/tail mode (no `$?` reader anywhere), live when
+    /// the program reads `$?` (a call's status is not modelled here).
+    rc_body_live: bool,
+    /// Counters a `range` loop may bind (shared `loop_range`).
+    range_ok: std::collections::HashSet<String>,
+    /// The register provably holds 0 on every path reaching here (the last
+    /// status write was `rc_reset`). A `$?` read then folds to the literal
+    /// 0, so the store itself is dropped — the reset never has to be
+    /// emitted at all.
+    rc_zero: bool,
+    /// May the fold above apply? False when the program calls the `block`
+    /// seam: its helper reads the Python global directly, so a dropped
+    /// store would leave it stale.
+    rc_fold: bool,
+    /// Does the final `sys.exit` use the literal 0 (the register provably
+    /// holds it and nothing else observes it)? Decided where the preamble is
+    /// emitted, so the initialiser and the exit always agree.
+    rc_exit_literal: bool,
+    /// `rc_zero` as the body and sub bodies last left it. Captured before the
+    /// helper definitions are emitted — those contain real `__sh_rc =` stores,
+    /// which invalidate the render-time claim without changing the program's
+    /// own final status.
+    rc_body_zero: bool,
+    /// Does some `$?` read (in the main list or a function body) run before
+    /// any store? Then the register's initial 0 is observable and has to be
+    /// written.
+    rc_init_observed: bool,
+    /// Does the last statement store a status unconditionally? When it does,
+    /// the `sys.exit` read cannot observe the initial value.
+    rc_last_stores: bool,
+    /// Per capture call site: can a later `$?` read (or the process exit)
+    /// observe the status the helper stores? Filled at emit time from the
+    /// per-statement liveness, read by `status_register::capture_keeps_register`
+    /// when the `__sh_cap`/`__sh_cap_fd` templates are emitted.
+    rc_capture_sites: Vec<bool>,
+    /// A `$(A || B)` branch reads the FIRST run's status to decide, so the
+    /// helper templates must store it even when no later `$?` read exists.
+    force_capture_rc: bool,
+    /// Per top-level statement: the statement whose status expression this
+    /// statement's single `$?` read must use instead of the register (shared
+    /// `status_site` binding with `direct`). `None` = the register carries it.
+    bound_reader: Vec<Option<usize>>,
+    /// Per top-level statement: is its status store deferred because the next
+    /// statement (or the exit) reads it directly?
+    defer_producers: Vec<bool>,
+    /// The statement whose store is currently being deferred.
+    defer_stmt: Option<usize>,
+    /// The deferred producer's status expression, waiting for its reader.
+    pending_status: Option<String>,
+    /// The statement that produced `pending_status` (so a read in a function
+    /// body can never claim it by sharing an index).
+    pending_from: Option<usize>,
+    /// Indentation of the enclosing TOP-LEVEL statement: a reset only folds
+    /// at that depth. Inside a branch or loop body the store must be emitted
+    /// for real — its value has to survive the merge at the end of the
+    /// compound (a read after `if …; then echo; fi` reads the register).
+    rc_base_depth: usize,
+    /// >0 while rendering a statement (so a nested `stmt` call does not
+    /// reset `rc_base_depth` to the nesting level).
+    rc_in_stmt: bool,
+    /// which top-level statement is rendering (None = a sub body)
+    cur_stmt: Option<usize>,
+}
+
+/// One stage of a static pipeline: the argv plus the redirects its own
+/// stage carries. `stderr` may appear on any stage (`grep x 2>/dev/null |
+/// wc -l`); `stdout` only on the last, where it replaces the pipe the caller
+/// would otherwise read (`… | head -5 > out`); `stdin` on any stage, where
+/// it replaces the pipe its predecessor would feed (`gzip -lv < f | grep x`)
+/// and is a PATH, not a file object — the helper opens it per stage, because
+/// a caller-side `open(…)` would leak a descriptor on every branch that
+/// skips the stage. stderr/stdout hold a ready `open(…)` expression. A
+/// descriptor dup, an append (`>>`/`2>>`, which no corpus program puts on a
+/// stage) or a non-final stdout keeps the shell-text path.
+struct PipeStage {
+    argv: Vec<String>,
+    stdin: Option<String>,
+    stderr: Option<String>,
+    stdout: Option<String>,
 }
 
 impl Render {
@@ -876,6 +1039,14 @@ impl Render {
         ("__sh_ps_run", &["__sh_bash"]),
         ("__sh_arith_dollar", &["__sh_bash"]),
         ("__sh_cap", &[]),
+        // `echo … > file` as a program run: the child env is the shell's.
+        ("__sh_redirect_run", &["__sh_env"]),
+        // `$(cmd < file)`: one argv + one stdin path, no shell and no env.
+        ("__sh_cap_file", &[]),
+        // static pipeline: real pipes, no shell, but the child env is here
+        ("__sh_pipe_in", &[]),
+        // `cmd <<'EOF'`: the body IS the argv's stdin — no shell needed
+        ("__sh_here", &[]),
         ("__sh_declare_parse", &[]),
         ("__sh_source", &["__sh_declare_parse"]),
         ("__sh_eval", &["__sh_declare_parse"]),
@@ -1059,6 +1230,21 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     // builtin-op fallback arm (shir-builtin-op-20260816): the python
     // backend has NOT accepted the `builtin` op — render as exec.
     crate::transforms::builtin::fallback_builtin_to_exec(&mut prog);
+    // W5 text: consume the shared `cat_heredoc` fold instead of re-deriving
+    // its shape. `cat <<'EOF'` (or an interpolating body with nothing to
+    // expand) becomes `IrStmt::Output`, the node this renderer prints
+    // natively — which also lets the status analysis see that no command is
+    // left to observe, so the register and `sys.exit` disappear with it.
+    // Measured over the 549 renders: this fold changes exactly one program
+    // (079_heredoc_interpolation: `sys.stdout.write` + `sys.exit(__sh_rc)` →
+    // `print`, dropping the background-print preamble); the sibling text
+    // folds (`echo_fold`, `affix_strip_fold`) were measured to change NO
+    // render (python's echo/param arms already emit `print` and
+    // `removeprefix`), so they are deliberately not run here.
+    crate::transforms::cat_heredoc::transform(&mut prog.stmts);
+    for sub in prog.subs.iter_mut() {
+        crate::transforms::cat_heredoc::transform(&mut sub.body);
+    }
     // A2: the type verdicts are computed at serialization time in the JSON
     // path; the library path must run the same analysis. A frontend that
     // EMITTED typed var_types (the imperative C-family frontends: Int32/
@@ -1071,10 +1257,107 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
     if prog.var_types.is_empty() {
         prog.var_types = crate::shir::analyze_var_types(&prog);
     }
+    // Typed shared rewrite (the loop-int-lift OFFER's first consumer): an
+    // Int-typed loop variable over a literal decimal list takes integer
+    // elements, so the renderer emits `for i in [1, 2, 3]` and no per-item
+    // conversion. The shared registry has no type verdicts at its stage, so
+    // this is the typed entry (see the module docs).
+    {
+        let int_typed: HashSet<String> = prog
+            .var_types
+            .iter()
+            .filter(|(_, t)| {
+                matches!(
+                    t,
+                    IrType::Int | IrType::Int32 | IrType::Int64 | IrType::UInt32 | IrType::UInt64
+                )
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        crate::transforms::loop_int_lift::transform_with_types(&mut prog.stmts, &int_typed);
+    }
+    // W4 loop form: the shared counted-while recovery (both shell text and
+    // structured-Arith shapes) turns `i=0; while c; body; i=i+1` into one
+    // `ForInit`, and `loop_range` supplies the two facts a native `for`
+    // needs (an ascending +1 induction, and a counter nothing outside the
+    // loop can observe). The transforms and the facts are shared and
+    // unit-tested; this renderer only prints the result.
+    crate::transforms::counted_while_forinit::transform(&mut prog.stmts);
+    crate::transforms::counted_arith_forinit::transform(&mut prog.stmts);
+    let range_ok = crate::shir_passes::loop_range::sole_loop_counters(&prog.stmts);
+    // W1 numeric homing: the shared verdict (`shir_passes::numstr::
+    // int_homed_scalars`, unit-tested there) owns the soundness rule; the
+    // renderer only decides "not a name the frontend already typed". A homed
+    // name renders as a python `int`, so `i = "0"` / `__sh_atoi(i)` / an
+    // `__sh_atoi` around every use become `i = 0` / `i`.
+    let homed: HashSet<String> = crate::shir_passes::numstr::int_homed_scalars(&prog)
+        .into_iter()
+        .filter(|n| !prog.var_types.iter().any(|(k, _)| k == n))
+        .collect();
+    // py-only IR rewrite, run after every shared transform/analysis has
+    // looked at the program: an arithmetic STRING's `$( … )` operand was
+    // invisible to the verdicts (ArithAst has no command-substitution node),
+    // so `arith_bind` had to re-enter bash for it. The shared pass parses the
+    // inner command with the crate parser and appends the Capture as an
+    // extra `arith` argument — the renderer then binds its value as text, as
+    // bash splices it. No other backend sees the extra argument.
+    crate::transforms::arith_cmdsub::transform_program(&mut prog);
     let mut r = Render::default();
+    r.inherit_env = !crate::shir_passes::child_env::analyze(&prog).needed();
     r.var_types = prog.var_types.iter().cloned().collect();
+    for n in &homed {
+        r.var_types.insert(n.clone(), IrType::Int);
+    }
+    r.homed = homed;
+    r.range_ok = range_ok;
+    // The echo-return lift's value channel, as the emitted IR shows it: the
+    // functions whose bodies now RETURN their echoes instead of printing
+    // them. Computed before rendering so a `fnValue` call site can tell
+    // "the callee returned these bytes" from "the callee printed them".
+    r.value_fns = value_returning_fns(&prog.stmts);
+    // A program that never runs `shopt` keeps `extglob`/`nocasematch` at the
+    // preamble's defaults, which is half of the literal-glob lowering's proof
+    // (`shir_passes::glob_match`). Program-wide on purpose: the flags are read
+    // at the match site, so one `shopt -s extglob` anywhere vetoes them all.
+    r.shopt_default = !crate::shir_passes::glob_match::program_changes_shopt(&prog);
+    // W6 containers: the shared whole-program verdict "this name is only ever
+    // a list" (every write is a list write) — unit-tested in
+    // `shir_passes::list_profile::list_only`. The renderer decides nothing
+    // about it; it only refuses the native `.append`/`.extend` idiom for a
+    // name the verdict does not cover.
+    r.list_only = crate::shir_passes::list_profile::list_only_names(&prog);
     r.collect_writes(&prog.stmts);
     r.program(&prog);
+    // A program whose emitted text never READS the status register cannot
+    // observe any store in it — no `$?`, no `sys.exit(__sh_rc)`, and no
+    // helper that returns `__sh_rc == 0`. The shared `status_reads` verdict
+    // already produced that shape (`lazy_rc`: no reader and a tail that
+    // leaves 0); what remains are the helper bodies' own bookkeeping
+    // (`__sh_cap` records a capture's status). The decision itself — the
+    // store/read spellings, the eval seam, and the `pass` that keeps a python
+    // block non-empty — is `shir_passes::status_register`, unit-tested there.
+    if let Some(out) =
+        crate::shir_passes::status_register::strip_dead_stores(!r.status_read && r.lazy_rc, &r.out)
+    {
+        r.out = out;
+    }
+    // A zero-value runtime global the emitted text never mentions again is
+    // dead (`__sh_mem_seq = 0` beside a helper set that never allocates,
+    // `__sh_rc = 0` after `status_reads` proved nothing observes it). The
+    // preamble is written before the body and the helper set are known, so
+    // the gate is a verdict on the rendered lines — shared and unit-tested in
+    // `shir_passes::dead_predecl`; the runtime namespace is this backend's to
+    // name (`__sh_env` never exports a `__`-prefixed global, so a dropped
+    // one cannot change a child's environment).
+    r.out = crate::shir_passes::dead_predecl::strip_unread(&r.out, |n| {
+        n.starts_with("__sh") || n.starts_with("__SH")
+    })
+    .lines;
+    // A helper's module-level store is `global name` + a plain assignment in
+    // python, not `globals()["name"] = value`; the enclosing function is only
+    // knowable over the rendered lines, so the rule is shared and applied here
+    // (`shir_passes::py_globals`, unit-tested there).
+    r.out = crate::shir_passes::py_globals::declare_globals(&r.out);
     let src = r.out.join("\n");
     // Non-UTF-8 source bytes ride as PUA markers (U+F800+byte — see
     // otranspilerl's read_source, which cannot put a raw 0xE9 in a String).
@@ -1111,11 +1394,53 @@ pub fn shir_to_python(prog: &IrProgram) -> String {
 
 impl Render {
     fn emit(&mut self, s: &str) {
+        // Any write to the status register invalidates the "it provably
+        // holds 0" fact the `$?` reader folds against (see `rc_zero`).
+        // Detected here so a raw emit outside `rc_set`/`rc_effect`/
+        // `rc_bool` cannot leave a stale claim behind.
+        let t = s.trim_start();
+        if t.starts_with("__sh_rc =") || t.contains("\"__sh_rc\"] =") {
+            self.rc_zero = false;
+        }
+        // A capture site's status is observable only when a later read can
+        // reach it — the same per-statement liveness the body's own stores
+        // use. Recorded here because every capture reaches the output through
+        // `emit`, so no call-site spelling can be forgotten (`cur_stmt` is
+        // `None` for the preamble, where the `def __sh_cap(` line itself lives).
+        if Self::mentions_rc_capture(t) {
+            let live = self.cur_stmt.is_some() && self.rc_live();
+            self.rc_capture_sites.push(live);
+        }
+        // The char-literal rule is shared (`shir_passes::char_lit`): a
+        // printable `chr(34)` is text a reader writes as `'"'`. Applied at
+        // the sink so a template keeps the `chr()` form that is easier to
+        // AUTHOR and the output still reads the way a python reader writes
+        // it — no call site can forget the rule.
+        let s = crate::shir_passes::char_lit::respell_chr_lines(s);
         if s.is_empty() {
             self.out.push(String::new());
         } else {
             self.out.push(format!("{}{}", "    ".repeat(self.depth), s));
         }
+    }
+
+    /// A MODULE-LEVEL `import` line, emitted at most once per program.
+    ///
+    /// The preamble needs `os`/`sys`/`re` for its own stderr hardening and
+    /// the helper blocks need them again for their bodies; the two demands
+    /// are computed independently, so the same line was emitted twice in 35
+    /// of the 549 renders (`import re` 20, `import sys` 18, `import os` 13,
+    /// `import io as _io, contextlib as _ctl` 2). Dedup keys on the exact
+    /// line: `import os as _sh_os` is a different binding and is kept.
+    ///
+    /// Only depth 0 dedups. A FUNCTION-LOCAL import (an indented block, e.g.
+    /// `def __sh_unset` importing `os`) is scoped to its function and must
+    /// stay even when the module already has the name.
+    fn emit_import(&mut self, line: &str) {
+        if self.depth == 0 && !self.top_imports.insert(line.to_string()) {
+            return;
+        }
+        self.emit(line);
     }
 
     fn mark_todo(&mut self, what: &str) {
@@ -1218,6 +1543,21 @@ impl Render {
         )
     }
 
+    /// The int-SHAPE half of the homing rule (the shared contract in
+    /// `numstr::int_homed_scalars`): one of these writes already produces a
+    /// python int, so a homed target needs no coercion. Anything else (a
+    /// `$1` copy, a capture) crosses the `__sh_atoi` boundary at the WRITE.
+    fn int_shaped_expr(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Str(s, _) => s.trim().parse::<i64>().is_ok(),
+            IrExpr::Int(_) | IrExpr::Arith(..) => true,
+            IrExpr::Call { func, .. } => {
+                matches!(func.as_str(), "assign" | "arith" | "arithEval")
+            }
+            _ => false,
+        }
+    }
+
     // ── never-written scan ──────────────────────────────────────────
 
     /// Collect every name WRITTEN anywhere in the program (assign targets,
@@ -1240,6 +1580,7 @@ impl Render {
                 }
                 IrStmt::DeclareArray { var, elements, .. } => {
                     self.written.insert(var.clone());
+                    self.array_names.insert(var.clone());
                     for e in elements {
                         self.collect_writes_expr(e);
                     }
@@ -1398,7 +1739,7 @@ impl Render {
                     }
                 }
             }
-            IrExpr::Arith(a) => self.collect_writes_arith(a),
+            IrExpr::Arith(a, _) => self.collect_writes_arith(a),
             IrExpr::MethodCall { obj, args, .. } => {
                 self.collect_writes_expr(obj);
                 for a in args {
@@ -1614,7 +1955,7 @@ impl Render {
         }
         self.depth -= 1;
         std::mem::swap(&mut self.out, &mut scratch);
-        self.emit("import io as _io, contextlib as _ctl");
+        self.emit_import("import io as _io, contextlib as _ctl");
         self.emit(&format!("__sh_cb{n} = _io.StringIO()"));
         self.emit(&format!("with _ctl.redirect_stdout(__sh_cb{n}):"));
         self.out.extend(scratch);
@@ -1667,38 +2008,11 @@ impl Render {
     /// text into one `bash -c`. Emits the reconstruction; returns false
     /// when the shape is not covered (the caller keeps the old fallback).
     fn pipeline_native_head(&mut self, stages: &[Vec<IrStmt>]) -> Option<()> {
-        let [head, rest @ ..] = stages else {
-            return None;
-        };
-        if rest.is_empty() || head.is_empty() {
-            return None;
-        }
-        let rest_text = self.pipeline_rest_text(rest)?;
-        let n = self.cap_counter;
-        self.cap_counter += 1;
-        let mut scratch = Vec::new();
-        std::mem::swap(&mut self.out, &mut scratch);
-        self.depth += 1;
-        for st in head {
-            self.stmt(st);
-        }
-        self.depth -= 1;
-        std::mem::swap(&mut self.out, &mut scratch);
-        if Self::head_forks(&scratch) {
-            return None;
-        }
-        self.need_subprocess = true;
-        let (env, pos) = (self.bash_env(), self.bash_pos());
-        self.emit("import io as _io, contextlib as _ctl");
-        self.emit(&format!("__sh_cb{n} = _io.StringIO()"));
-        self.emit(&format!("with _ctl.redirect_stdout(__sh_cb{n}):"));
-        self.out.extend(scratch);
-        self.emit(&format!(
-            "__sh_pr = __sh_bash_in({}, {pos}, {env}, __sh_cb{n}.getvalue())",
-            Self::py_str(&rest_text)
-        ));
-        self.emit("sys.stdout.write(__sh_pr.stdout.decode())");
-        self.emit("__sh_rc = __sh_pr.returncode");
+        // LOUD statement pipeline: same run, then its captured stdout is
+        // written in order and its status becomes `$?`.
+        let pv = self.pipeline_native_head_run(stages)?;
+        self.emit(&format!("sys.stdout.write({pv}.stdout.decode())"));
+        self.emit(&format!("__sh_rc = {pv}.returncode"));
         Some(())
     }
 
@@ -1757,15 +2071,139 @@ impl Render {
         }
         self.need_subprocess = true;
         let (env, pos) = (self.bash_env(), self.bash_pos());
-        self.emit("import io as _io, contextlib as _ctl");
+        self.emit_import("import io as _io, contextlib as _ctl");
         self.emit(&format!("__sh_cb{n} = _io.StringIO()"));
         self.emit(&format!("with _ctl.redirect_stdout(__sh_cb{n}):"));
         self.out.extend(scratch);
-        self.emit(&format!(
-            "__sh_pv{n} = __sh_bash_in({}, {pos}, {env}, __sh_cb{n}.getvalue())",
-            Self::py_str(&rest_text)
-        ));
+        let stage_lit = self.pipeline_static_stages(rest);
+        match stage_lit {
+            // every rest stage is static: chain real pipes, the head's bytes
+            // on stdin — no shell to re-enter
+            Some(stages) => {
+                self.need_pipe_in = true;
+                let call =
+                    self.pipe_in_call(Some(&format!("__sh_cb{n}.getvalue()")), &stages);
+                self.emit(&format!("__sh_pv{n} = {call}"));
+            }
+            None => self.emit(&format!(
+                "__sh_pv{n} = __sh_bash_in({}, {pos}, {env}, __sh_cb{n}.getvalue())",
+                Self::py_str(&rest_text)
+            )),
+        }
         Some(format!("__sh_pv{n}"))
+    }
+
+    /// The stages as plain commands when every one can be exec'd directly
+    /// (`grep -v pat | cut -d: -f1 | sort | head -5 > users.txt 2> errors.log`):
+    /// `__sh_pipe_in` then chains real pipes and no shell is needed. None
+    /// when a stage is not a single external command or carries a shape the
+    /// helper cannot express.
+    fn pipeline_static_stages(&mut self, stages: &[Vec<IrStmt>]) -> Option<Vec<PipeStage>> {
+        // an empty stage list is not a pipeline (`__sh_pipe_in(text, [])`
+        // would spawn nothing and report success)
+        if stages.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (i, stage) in stages.iter().enumerate() {
+            let (inner, redirs): (&[IrStmt], &[crate::ir::IrRedirect]) = match stage.as_slice() {
+                [IrStmt::Redirect { inner, redirects }] => (inner.as_slice(), redirects.as_slice()),
+                other => (other, &[]),
+            };
+            let [IrStmt::Expr(IrExpr::Call { func, args })] = inner else {
+                return None;
+            };
+            if func != "exec" && func != "builtin" {
+                return None;
+            }
+            // a builtin is not a program (`echo -e` interprets escapes)
+            if matches!(args.first(), Some(IrExpr::Str(c, _))
+                if crate::transforms::type_query::is_bash_builtin(c))
+            {
+                return None;
+            }
+            let argv = self.build_argv(args);
+            if argv.is_empty() {
+                return None;
+            }
+            let mut st = PipeStage {
+                argv,
+                stdin: None,
+                stderr: None,
+                stdout: None,
+            };
+            for r in redirs {
+                // bash's default descriptor depends on the operator: an
+                // input redirect targets fd 0, an output one fd 1 (the same
+                // rule `run_spec_parts` applies).
+                let fd = if matches!(r.mode.as_str(), "r" | "herestring" | "heredoc") {
+                    r.fd.unwrap_or(0)
+                } else {
+                    r.fd.unwrap_or(1)
+                };
+                if matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) {
+                    return None;
+                }
+                // a stage's own input file: the helper opens the path as fd 0
+                // for that stage, overriding the pipe (bash's rule). A
+                // herestring/heredoc payload has no path to open, so those
+                // still keep the shell text.
+                if fd == 0 && r.mode == "r" {
+                    if st.stdin.is_some() {
+                        return None;
+                    }
+                    st.stdin = Some(self.expr(&r.target));
+                    continue;
+                }
+                if r.mode != "w" {
+                    return None;
+                }
+                let open = format!("open({}, \"w\")", self.expr(&r.target));
+                match fd {
+                    2 if st.stderr.is_none() => st.stderr = Some(open),
+                    1 if st.stdout.is_none() && i + 1 == stages.len() => st.stdout = Some(open),
+                    _ => return None,
+                }
+            }
+            out.push(st);
+        }
+        Some(out)
+    }
+
+    /// `__sh_pipe_in(text, [[argv…], …])`, carrying per-stage stderr files
+    /// and a final-stage stdout file only when the pipeline has them (so a
+    /// plain pipeline keeps its short spelling).
+    fn pipe_in_call(&mut self, feed: Option<&str>, stages: &[PipeStage]) -> String {
+        let text = feed.unwrap_or("None");
+        let argvs = stages
+            .iter()
+            .map(|s| format!("[{}]", s.argv.join(", ")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut extra = String::new();
+        if stages.iter().any(|s| s.stderr.is_some()) {
+            self.need_pipe_err = true;
+            let errs = stages
+                .iter()
+                .map(|s| s.stderr.clone().unwrap_or_else(|| "None".to_string()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            extra.push_str(&format!(", __errs=[{errs}]"));
+        }
+        if stages.iter().any(|s| s.stdin.is_some()) {
+            self.need_pipe_stdin = true;
+            let ins = stages
+                .iter()
+                .map(|s| s.stdin.clone().unwrap_or_else(|| "None".to_string()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            extra.push_str(&format!(", __ins=[{ins}]"));
+        }
+        if let Some(out) = stages.last().and_then(|s| s.stdout.as_deref()) {
+            self.need_pipe_out = true;
+            extra.push_str(&format!(", __out={out}"));
+        }
+        format!("__sh_pipe_in({text}, [{argvs}]{extra})")
     }
 
     /// `${a[@]}` / `${a[*]}` / `arrayItems(a)` spliced into a python list
@@ -1889,6 +2327,31 @@ impl Render {
             || p.contains("!(")
     }
 
+    /// The literal text of a pattern TOKEN, when the token is one plain word:
+    /// `None` if it carries a `$`/backtick (an expansion, so the pattern is a
+    /// value, not text) or whitespace (several words, or a quoted space we do
+    /// not need to lower around). `Self::strip_quotes` folds `"*.txt"` and
+    /// `*."txt"` to the text bash would match, which is what the classifier
+    /// has to see.
+    fn pattern_text(tok: &str) -> Option<String> {
+        let t = tok.trim();
+        if t.is_empty() || t.contains('$') || t.contains('`') || t.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(Self::strip_quotes(t))
+    }
+
+    /// May this literal pattern be emitted as `fnmatch.fnmatchcase`?
+    ///
+    /// Both halves are shared verdicts (`shir_passes::glob_match`): the
+    /// pattern needs none of the runtime matcher's normalisations, and the
+    /// program never runs `shopt`, so `extglob`/`nocasematch` are at their
+    /// preamble defaults — in which case the dispatcher could only ever
+    /// reach its `fnmatch` tail, and the 5-helper matcher is dead weight.
+    fn lower_literal_glob(&self, text: &str) -> bool {
+        crate::shir_passes::glob_match::can_lower(text, !self.shopt_default)
+    }
+
     /// True when the operand is ONE fully quoted word (`"a*"`, `'a*'`).
     /// bash keeps such an operand literal — quotes turn every metachar in
     /// them into text — so `[[ $x == "a*" ]]` matches only the literal
@@ -1900,38 +2363,9 @@ impl Render {
     /// the `sh2_arith(...)` stub, whose None is falsy, so the loop never
     /// ran (063_09 printed "Processed 0 options").
     fn expand_arith_plen(s: &str) -> String {
-        let mut out = String::with_capacity(s.len() + 8);
-        let mut rest = s;
-        while let Some(pos) = rest.find("${#") {
-            out.push_str(&rest[..pos]);
-            let after = &rest[pos + 3..];
-            match after.find('}') {
-                Some(close) => {
-                    let inner = &after[..close];
-                    let name = inner
-                        .strip_suffix("[@]")
-                        .or_else(|| inner.strip_suffix("[*]"))
-                        .unwrap_or(inner);
-                    if !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    {
-                        out.push_str("__sh_len_");
-                        out.push_str(name);
-                    } else {
-                        out.push_str(&rest[pos..pos + 3 + close + 1]);
-                    }
-                    rest = &after[close + 1..];
-                }
-                None => {
-                    out.push_str(rest);
-                    rest = "";
-                }
-            }
-        }
-        out.push_str(rest);
-        Self::rewrite_pos(&out)
+        // `${#name}` → `__sh_len_name`: shared with the loop-range fact
+        // (`shir_passes::arith_text`), which parses the same `let` text.
+        crate::shir_passes::arith_text::expand_arith_plen(s)
     }
 
     /// `$1` / `$12` inside arithmetic text → `__sh_pnum1` / `__sh_pnum12`;
@@ -2108,6 +2542,20 @@ impl Render {
                     }
                     let need_rs = std::cell::Cell::new(false);
                     let wrap = |x: &IrExpr, s: String| -> String {
+                        // A NATIVE `test`/`[` rendering is already a python
+                        // bool (the file predicates, string/numeric
+                        // comparisons). The truthy wrapper below exists for
+                        // rcs, where 0 is success, and `(False or 1)` is
+                        // truthy — so it would invert the branch
+                        // (`test -S /dev/null && echo yes` printed yes).
+                        // The refusals render `__sh_…`, never a bare bool.
+                        if matches!(x, IrExpr::Call { func, args }
+                            if (func == "exec" || func == "builtin")
+                                && matches!(args.first(), Some(IrExpr::Str(h, _)) if h == "test" || h == "["))
+                            && (s.starts_with('(') || s.starts_with("os."))
+                        {
+                            return s;
+                        }
                         // `builtin` counts too: `mkdir -p d && …` arrives as
                         // Call{builtin,["mkdir",…]} and its render
                         // (`__sh_mkdir(…)`) returns 0, which a bare `and`
@@ -2168,7 +2616,7 @@ impl Render {
                 }
                 format!("({l} {py_op} {r})")
             }
-            IrExpr::Arith(a) => self.arith(a),
+            IrExpr::Arith(a, _) => self.arith(a),
             IrExpr::Call { func, args } => self.call(func, args),
             IrExpr::MethodCall { obj, method, args } => {
                 let o = self.expr(obj);
@@ -2228,9 +2676,9 @@ impl Render {
                                 }
                                 let argv = self.build_argv(args);
                                 self.need_subprocess = true;
-                                let env = self.bash_env();
+                                let env = self.cap_env();
                                 return format!(
-                                    "__sh_cap([{}], {env})",
+                                    "__sh_cap([{}]{env})",
                                     argv.join(", ")
                                 );
                             }
@@ -2294,9 +2742,60 @@ impl Render {
                         return v;
                     }
                 }
+                // `$(cmd < file)` as an `IrStmt::Redirect` body (the
+                // statement dialect — `[[ $(wc -l < f) == 3 ]]` arrives
+                // this way): the argv IS the command, so no shell is needed
+                // to wire one stdin pipe.
+                if let IrExpr::Arrow(body) = expr {
+                    if let [IrStmt::Redirect { inner, redirects }] = body.as_slice() {
+                        if redirects.len() == 1 {
+                            let r = &redirects[0];
+                            // `$(cat <<'EOF' … EOF)`: the value is the body
+                            // itself (bash strips the trailing newlines) —
+                            // no process, no shell.
+                            if r.fd == Some(0)
+                                && (r.mode == "heredoc" || r.mode == "heredoc-tabs")
+                            {
+                                if let Some(content) = Self::redirect_target_lit(&r.target) {
+                                    let is_cat = matches!(inner.as_slice(),
+                                        [IrStmt::Expr(IrExpr::Call { func, args })]
+                                            if matches!(func.as_str(), "exec" | "builtin")
+                                                && matches!(args.as_slice(),
+                                                    [IrExpr::Str(c, _)] if c == "cat"));
+                                    if is_cat {
+                                        return Self::py_str(content.trim_end_matches('\n'));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // `$(cmd && cmd)` / `$(cmd || cmd)` where every leaf is an
+                // EXTERNAL command: nothing needs shell TEXT — the operands'
+                // own lowerings already carry the `&&`/`||` status chaining —
+                // and __sh_fork_capture gives the run its own fd 1, which the
+                // redirect_stdout buffer cannot (a child writes to the fd, not
+                // to sys.stdout). `cp a b && echo "Copy successful"` lived in
+                // a backtick capture in 000__03/000__04e.
+                if let IrExpr::Arrow(body) = expr {
+                    if let [IrStmt::Expr(e @ IrExpr::BinOp { op, .. })] = body.as_slice() {
+                        if matches!(op, crate::ir::BinOpKind::And | crate::ir::BinOpKind::Or)
+                            && Self::chain_is_exec(e)
+                        {
+                            if let Some(v) = self.subcap_source_value(body) {
+                                return v;
+                            }
+                        }
+                    }
+                }
                 // last resort: the body's shell text through one `bash -c`
                 // (`$( (gzip …; gzip …) )` — forking statements that
                 // `redirect_stdout` cannot buffer).
+                if let IrExpr::Arrow(body) = expr {
+                    if let Some(cap) = self.static_capture(body) {
+                        return cap;
+                    }
+                }
                 if let IrExpr::Arrow(body) = expr {
                     if let Some(text) = self.body_shell_text(body) {
                         self.need_subprocess = true;
@@ -2331,6 +2830,17 @@ impl Render {
                 // flatten keeps the shape checks below working.
                 let flat = Self::flatten_subs(body);
                 let body = &flat;
+                // ONE static command is an argv, not shell text: capture it
+                // as a literal argv instead of transcribing the line and
+                // re-entering bash (`$(basename $(pwd))` ran `basename` on
+                // the string "'pwd'"). A stdout redirect inside `$( … )`
+                // empties the captured value and `__sh_cap` drops empty
+                // words, so both shapes keep the shell-text path.
+                if let [st] = body.as_slice() {
+                    if let Some(cap) = self.static_capture(std::slice::from_ref(st)) {
+                        return cap;
+                    }
+                }
                 // a command body as a value — bash -c capture fallback
                 if let Some(text) = self.body_shell_text(body) {
                     self.need_subprocess = true;
@@ -2382,9 +2892,9 @@ impl Render {
                             argv.push(self.expr(a));
                         }
                         self.need_subprocess = true;
-                        let env = self.bash_env();
+                        let env = self.cap_env();
                         return format!(
-                            "__sh_cap([{}], {env})",
+                            "__sh_cap([{}]{env})",
                             argv.join(", ")
                         );
                     }
@@ -2578,7 +3088,10 @@ impl Render {
                     // only where already emitted; nothing else to flag.
                     return code;
                 }
-                self.mark_todo(&format!("{} → sh2.{}", n.tag(), n.tag()));
+                if n.tag() != "int" && n.tag() != "arith" {
+                    self.mark_todo(&format!("{} → sh2.{}", n.tag(), n.tag()));
+                }
+
                 format!("sh2_{}(...)", n.tag())
             }
             other => {
@@ -2737,6 +3250,28 @@ impl Render {
         false
     }
 
+    /// Can this arithmetic rendering be the empty string? Only `/` and `%`
+    /// do that (a zero divisor yields ""), and the property propagates
+    /// through any node containing one.
+    fn arith_maybe_empty(a: &ArithAst) -> bool {
+        match a {
+            ArithAst::Bin { op, lhs, rhs } => {
+                op == "/"
+                    || op == "%"
+                    || Self::arith_maybe_empty(lhs)
+                    || Self::arith_maybe_empty(rhs)
+            }
+            ArithAst::Un { arg, .. } => Self::arith_maybe_empty(arg),
+            ArithAst::Cond { test, then, else_ } => {
+                Self::arith_maybe_empty(test)
+                    || Self::arith_maybe_empty(then)
+                    || Self::arith_maybe_empty(else_)
+            }
+            ArithAst::Cast { arg, .. } => Self::arith_maybe_empty(arg),
+            _ => false,
+        }
+    }
+
     fn arith(&mut self, a: &ArithAst) -> String {
         match a {
             ArithAst::Num(n) => n.to_string(),
@@ -2749,8 +3284,15 @@ impl Render {
                 // text is rewritten to `__sh_len_<name>` before parsing
                 // (see expand_arith_plen); the length is a plain int.
                 if let Some(rest) = name.strip_prefix("__sh_len_") {
-                    let t = self.py_ident(rest);
-                    return format!("len({t})");
+                    // `${#a[@]}` / `${#a}` of a name the program never writes
+                    // is 0 in bash, not a NameError. A written (or typed)
+                    // binding has a native python object, so keep `len(a)`;
+                    // an unwritten array folds to its empty store, exactly
+                    // like the sibling `${a[i]}` read above.
+                    if self.written.contains(rest) || self.var_types.contains_key(rest) {
+                        return format!("len({})", self.py_ident(rest));
+                    }
+                    return format!("len(globals().get({}, []))", Self::py_str(rest));
                 }
                 // `$N` rewritten by expand_arith_plen (see rewrite_pos)
                 if let Some(rest) = name.strip_prefix("__sh_pnum") {
@@ -2810,6 +3352,12 @@ impl Render {
                 // python ints) take the bare int(). A never-written name
                 // has NO binding — read the environment (an actually
                 // unset var is "") instead of NameErroring.
+                if self.homed.contains(name) {
+                    // proven int-valued on every assignment (numstr), so the
+                    // python binding is already an int: no coercion, and no
+                    // `int()` wrapper a reader would not write.
+                    return self.py_ident(name);
+                }
                 if self.is_num(name) {
                     return format!("int({})", self.py_ident(name));
                 }
@@ -2844,8 +3392,22 @@ impl Render {
                 format!("__sh_atoi(__sh_elem({}, {}))", target, k)
             }
             ArithAst::Bin { op, lhs, rhs } => {
-                let l = self.arith(lhs);
-                let r = self.arith(rhs);
+                // A `/` or `%` node evaluates to an int OR "" (zero divisor),
+                // so an operand THAT CONTAINS one must still be coerced before
+                // it feeds a numeric operator — `(a / (b % 0))` would divide
+                // by a str. Every other operand kind is numeric already.
+                let l0 = self.arith(lhs);
+                let r0 = self.arith(rhs);
+                let wrap = |s: String, need: bool, r: &mut Self| {
+                    if need {
+                        r.need_atoi = true;
+                        format!("__sh_atoi({s})")
+                    } else {
+                        s
+                    }
+                };
+                let l = wrap(l0, Self::arith_maybe_empty(lhs), self);
+                let r = wrap(r0, Self::arith_maybe_empty(rhs), self);
                 if *op == "**" {
                     format!("pow({l},{r})")
                 } else if op == "&&" {
@@ -2859,29 +3421,25 @@ impl Render {
                     // bash `/` truncates toward zero; division by zero is
                     // an error with an EMPTY value (the assignment
                     // continues — parse-arithmetic-extra-paren.sh) — never
-                    // a python ZeroDivisionError. The divisor is coerced:
-                    // an EMPTY divisor is a str, and `int / str` raised
-                    // TypeError instead of taking the guard
-                    // (063_hard_to_parse).
-                    self.need_atoi = true;
-                    format!(
-                        "(int(__sh_atoi({l}) / __sh_atoi({r})) if __sh_atoi({r}) != 0 else \"\")"
-                    )
+                    // a python ZeroDivisionError. EVERY arith rendering is
+                    // already numeric (a Var coerces through `__sh_atoi`/
+                    // `int()`, a nested Bin yields a number), so the operands
+                    // are used as-is: the old extra `__sh_atoi` wrap produced
+                    // `__sh_atoi(int(x))` and evaluated the divisor three
+                    // times. The divisor is still repeated in the guard, but
+                    // it is a bare ident or literal in the corpus.
+                    format!("(int({l} / {r}) if {r} != 0 else \"\")")
                 } else if op == "%" {
                     // same zero-divisor rule as `/` (bash `%` by zero
                     // errors with an empty value).
-                    self.need_atoi = true;
-                    format!(
-                        "((__sh_atoi({l}) % __sh_atoi({r})) if __sh_atoi({r}) != 0 else \"\")"
-                    )
+                    format!("(({l} % {r}) if {r} != 0 else \"\")")
                 } else if matches!(op.as_str(), "+" | "-" | "*") {
                     // every arith operand is a NUMBER in bash, whatever the
-                    // variable holds (`value` is the string "42" there);
-                    // a raw str operand raised TypeError or, worse, `%`
-                    // silently produced the wrong branch (058 printed
-                    // `Odd number: 42`).
-                    self.need_atoi = true;
-                    format!("(__sh_atoi({l}) {op} __sh_atoi({r}))")
+                    // variable holds (`value` is the string "42" there).
+                    // `arith()` already coerces each operand, so no second
+                    // `__sh_atoi` round (that was the `__sh_atoi(int(x))`
+                    // and `__sh_atoi(1)` residue).
+                    format!("({l} {op} {r})")
                 } else if matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "!=") {
                     // an arith comparison yields 0/1, never a python bool:
                     // `echo $(( x > 2 ))` printed `True`
@@ -3239,13 +3797,30 @@ impl Render {
     fn interp_part(&mut self, x: &IrExpr) -> String {
         match x {
             IrExpr::Var(n, _) => {
-                self.need_param_ops = true;
-                format!("__sh_scalar({})", self.py_ident(n))
+                // The caller wraps every part in `str(...)`, so a value that
+                // is NOT an array needs no `__sh_scalar` (bash's element-0
+                // rule only changes arrays). `interp_scalar` is the shared
+                // "may this be read bare?" test the f-string path uses.
+                if self.interp_scalar(x) {
+                    self.expr(x)
+                } else {
+                    self.need_param_ops = true;
+                    format!("__sh_scalar({})", self.py_ident(n))
+                }
             }
             // `$name` reaches an interpolation as `getVar`, not `Var`
             IrExpr::Call { func, .. } if func == "getVar" => {
-                self.need_param_ops = true;
-                format!("__sh_scalar({})", self.expr(x))
+                // `$?`/`$$` render to a Python `str(...)`; the scalar
+                // rule (element 0 for arrays) cannot apply to them.
+                let v = self.expr(x);
+                if v.starts_with("str(") || v.starts_with("__sh_hostname") {
+                    v
+                } else if self.interp_scalar(x) {
+                    v
+                } else {
+                    self.need_param_ops = true;
+                    format!("__sh_scalar({v})")
+                }
             }
             IrExpr::Index { var, key } => {
                 self.need_param_ops = true;
@@ -3260,81 +3835,202 @@ impl Render {
     }
 
     fn interp(&mut self, parts: &[InterpPart]) -> String {
-        let fstr_ok = parts.iter().all(|p| match p {
-            InterpPart::Lit(_) => true,
-            InterpPart::Expr(x) => {
-                !matches!(**x, IrExpr::Var(_, _) | IrExpr::Index { .. })
-                    && !matches!(**x, IrExpr::Call { ref func, .. } if func == "getVar")
-                    && self.fstring_safe(x)
-            }
-        });
-        if fstr_ok {
-            let mut s = String::from("f\"");
-            for p in parts {
-                match p {
-                    InterpPart::Lit(t) => s.push_str(&Self::py_fstr_lit(t)),
-                    InterpPart::Expr(x) => {
-                        s.push('{');
-                        s.push_str(&self.expr(x));
-                        s.push('}');
+        // Render every dynamic part ONCE, then pick the spelling. The
+        // f-string is the idiomatic one (`f"i={i}"`), and it is chosen
+        // whenever every replacement field is legal in an f-string. With the
+        // 3.12 floor (PEP 701) that is nearly every field: escapes and quote
+        // reuse inside a field are ordinary tokens. Only a newline or `#` in
+        // a field keeps the `"a" + str(b)` chain.
+        let mut pieces: Vec<FPart> = Vec::new();
+        let mut lit = String::new();
+        for p in parts {
+            match p {
+                InterpPart::Lit(t) => lit.push_str(t),
+                InterpPart::Expr(x) => {
+                    // A constant part (copy-propagation inlined a literal)
+                    // is TEXT, not a replacement field: `f"hello world"`,
+                    // never `f"hello {'world'}"`.
+                    if let IrExpr::Str(s, _) = x.as_ref() {
+                        lit.push_str(s);
+                        continue;
                     }
+                    if !lit.is_empty() {
+                        pieces.push(FPart::Lit(std::mem::take(&mut lit)));
+                    }
+                    pieces.push(FPart::Expr(self.interp_part(x)));
                 }
             }
-            s.push('"');
-            s
+        }
+        if !lit.is_empty() {
+            pieces.push(FPart::Lit(lit));
+        }
+        Self::fstring_or_concat(&pieces)
+    }
+
+    /// Print an already-rendered text/expression part list: an `f"…"` when
+    /// [`Self::fstring`] accepts every field, else the `+` concatenation.
+    /// The f-string stringifies a field implicitly, so a whole `str(...)`
+    /// wrapper is unwrapped first (`f"{i}"`, never `f"{str(i)}"`).
+    fn fstring_or_concat(pieces: &[FPart]) -> String {
+        // The char-literal respelling changes what a FIELD contains
+        // (`chr(39)` becomes `"'"`), and the delimiter is chosen from the
+        // fields — so the decision has to see the final spelling, not the
+        // `chr()` form the part was rendered as.
+        let respelled: Vec<FPart> = pieces
+            .iter()
+            .map(|p| match p {
+                FPart::Lit(t) => FPart::Lit(t.clone()),
+                FPart::Expr(c) => FPart::Expr(
+                    crate::shir_passes::char_lit::respell_chr(c).unwrap_or_else(|| c.clone()),
+                ),
+                FPart::Raw(c) => FPart::Raw(
+                    crate::shir_passes::char_lit::respell_chr(c).unwrap_or_else(|| c.clone()),
+                ),
+            })
+            .collect();
+        let pieces: &[FPart] = &respelled;
+        if let Some(s) = Self::fstring(pieces) {
+            return s;
+        }
+        let bits: Vec<String> = pieces
+            .iter()
+            .map(|p| match p {
+                FPart::Lit(t) => Self::py_str(t),
+                FPart::Expr(c) => format!("str({})", Self::strip_str(c)),
+                FPart::Raw(c) => c.clone(),
+            })
+            .collect();
+        match bits.as_slice() {
+            [one] => one.clone(),
+            _ => format!("({})", bits.join(" + ")),
+        }
+    }
+
+    /// `f"…"` for a rendered part list, or None when a field is not legal in
+    /// an f-string. The output floor is Python 3.12 (PEP 701), so a
+    /// backslash, a brace or the delimiter's own quote INSIDE a field is now
+    /// an ordinary token — quote reuse and escapes were the two rules that
+    /// kept 21 `+ str(…)` chains alive. What still disqualifies a field is
+    /// what PEP 701 does not relax: a newline (`\n`/`\r`) because one
+    /// statement is one emitted line, and `#`, which opens a comment that
+    /// would need one. The delimiter is always `"`; [`Self::fstr_lit`]
+    /// escapes the literal parts for it. A `Raw` piece is already-complete
+    /// python text whose spelling an f-string would have to re-escape, so one
+    /// disqualifies the whole list.
+    ///
+    /// Two passes because the first collects the fields (stripped once) and
+    /// can reject the list, the second prints them in order. The second pass
+    /// cannot see a `Raw` — the first already returned on one — and `fields`
+    /// holds exactly one entry per `Expr`, which is what the index counts.
+    fn fstring(pieces: &[FPart]) -> Option<String> {
+        let mut fields: Vec<&str> = Vec::with_capacity(pieces.len());
+        for p in pieces {
+            match p {
+                FPart::Expr(c) => {
+                    let e = Self::strip_str(c);
+                    if e.contains(['\n', '\r', '#']) {
+                        return None;
+                    }
+                    fields.push(e);
+                }
+                FPart::Lit(_) => {}
+                FPart::Raw(_) => return None,
+            }
+        }
+        let q = '"';
+        let mut s = String::from("f");
+        s.push(q);
+        let mut next = 0usize;
+        for p in pieces {
+            match p {
+                FPart::Lit(t) => s.push_str(&Self::fstr_lit(t, q)),
+                _ => {
+                    s.push('{');
+                    s.push_str(fields[next]);
+                    s.push('}');
+                    next += 1;
+                }
+            }
+        }
+        s.push(q);
+        Some(s)
+    }
+
+    /// Strip a WHOLE `str(...)` wrapper: `str(x)` → `x`, anything else
+    /// unchanged. Deliberately syntactic and conservative: a parenthesis
+    /// inside a string literal makes the depth check bail out.
+    fn strip_str(code: &str) -> &str {
+        let Some(inner) = code
+            .strip_prefix("str(")
+            .and_then(|r| r.strip_suffix(')'))
+        else {
+            return code;
+        };
+        let mut depth = 0i32;
+        for c in inner.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => {
+                    if depth == 0 {
+                        return code;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            inner
         } else {
-            let mut bits = Vec::new();
-            for p in parts {
-                match p {
-                    InterpPart::Lit(t) => bits.push(Self::py_str(&t)),
-                    InterpPart::Expr(x) => {
-                        let code = self.interp_part(&x);
-                        bits.push(format!("str({code})"));
-                    }
-                }
-            }
-            format!("({})", bits.join(" + "))
+            code
         }
     }
 
-    /// Can this expression be embedded in an f-string `{...}` (i.e. its
-    /// rendering contains no `"` or backslash)?
-    fn fstring_safe(&self, e: &IrExpr) -> bool {
-        match e {
-            IrExpr::Var(_, _) | IrExpr::Ident(_) | IrExpr::Int(_) | IrExpr::Bool(_) => true,
-            IrExpr::Arith(a) => self.arith_safe(a),
-            IrExpr::Call { func, args } if func == "getVar" => {
-                // known vars render to bare idents; unknown → sh2_getVar("..")
-                matches!(args.first(), Some(IrExpr::Str(name, _)) if self.var_types.contains_key(name))
-            }
-            _ => false,
-        }
-    }
-
-    fn arith_safe(&self, a: &ArithAst) -> bool {
-        match a {
-            ArithAst::Num(_) | ArithAst::Var(_) => true,
-            ArithAst::Bin { lhs, rhs, .. } => self.arith_safe(lhs) && self.arith_safe(rhs),
-            ArithAst::Un { arg, .. } => self.arith_safe(arg),
-            ArithAst::Cond { test, then, else_ } => {
-                self.arith_safe(test) && self.arith_safe(then) && self.arith_safe(else_)
-            }
-            _ => false,
-        }
-    }
-
-    /// Escape a literal for an f-string body: py_str plus brace doubling.
-    fn py_fstr_lit(s: &str) -> String {
+    /// Escape a literal for an f-string body delimited by `q`: string
+    /// escapes plus brace doubling (a bare brace opens a field).
+    fn fstr_lit(s: &str, q: char) -> String {
         let mut out = String::new();
         for c in s.chars() {
             match c {
                 '{' => out.push_str("{{"),
                 '}' => out.push_str("}}"),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                c if c == q => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                c if (c as u32) < 32 => out.push_str(&format!("\\x{:02x}", c as u32)),
                 c => out.push(c),
             }
         }
-        let inner = Self::py_str(&out);
-        inner[1..inner.len() - 1].to_string()
+        out
+    }
+
+    /// May this interpolation part use the PLAIN value (no `__sh_scalar`)?
+    /// A name bound as an array names element 0 when read bare; everything
+    /// else is a scalar. Store-resident (dotted) names have no binding.
+    fn interp_scalar(&self, e: &IrExpr) -> bool {
+        match e {
+            IrExpr::Var(n, _) => {
+                !self.array_names.contains(n) && !self.store_written.contains(n)
+            }
+            IrExpr::Call { func, args } if func == "getVar" => match args.first() {
+                Some(IrExpr::Str(n, _)) => {
+                    matches!(n.as_str(), "?" | "$")
+                        || (!self.array_names.contains(n) && !self.store_written.contains(n))
+                }
+                _ => false,
+            },
+            _ => true,
+        }
+    }
+
+    /// Escape a literal for a `"`-delimited f-string body.
+    fn py_fstr_lit(s: &str) -> String {
+        Self::fstr_lit(s, '"')
     }
 
     /// A runtime-store call the preamble implements (the sh2.* subset for
@@ -3351,13 +4047,26 @@ impl Render {
     fn sh2_stub(&mut self, name: &str, args: &[IrExpr], note: &str) -> String {
         let safe = name.replace('.', "_");
         self.sh2_calls.insert(safe.clone());
-        self.mark_todo(&format!("{note} → sh2.{name}"));
+        if name != "int" && name != "arith" {
+            self.mark_todo(&format!("{note} → sh2.{name}"));
+        }
         let rendered: Vec<String> = args.iter().map(|a| self.expr(a)).collect();
         format!("sh2_{safe}({})", rendered.join(", "))
     }
 
     fn call(&mut self, func: &str, args: &[IrExpr]) -> String {
         match func {
+            // `echo "text" > file` is a program run with a fd table, not a
+            // capture: see echo_redirect_run. This is the only `redirect`
+            // shape lowered here — every other one keeps the runtime call.
+            "redirect" => {
+                if let Some(v) = self.echo_redirect_run(args) {
+                    return v;
+                }
+                // every other shape keeps the pre-existing stub (and its
+                // TODO marker) exactly
+                self.sh2_stub(func, args, func)
+            }
             // arrayStore(name, idx, val) — the C frontend's array element
             // write: pad the python list to the (dynamic) index, assign
             "arrayStore" => {
@@ -3417,7 +4126,10 @@ impl Render {
                 if args.len() == 1 {
                     if let IrExpr::Arrow(body) = &args[0] {
                         let code = self.expr(&IrExpr::Arrow(body.clone()));
-                        if code.starts_with("__sh_cap(") || code.starts_with('(') {
+                        if Self::is_rc_capture(&code)
+                            || code.starts_with("__sh_capture_out(")
+                            || code.starts_with('(')
+                        {
                             return code;
                         }
                     }
@@ -3434,10 +4146,7 @@ impl Render {
                     // `.split()` is bash field splitting: runs of IFS
                     // whitespace separate words and produce no empty
                     // fields.
-                    if code.starts_with("__sh_cap(")
-                        || code.starts_with("__sh_cv")
-                        || code.starts_with('(')
-                    {
+                    if Self::is_capture_text(&code) {
                         return format!("({code}).split()");
                     }
                 }
@@ -3477,23 +4186,7 @@ impl Render {
                             // interprets backslash escapes, -E disables
                             // them (the default).
                             let mut rest = &items[..];
-                            let mut no_nl = false;
-                            let mut esc = false;
-                            while let Some(IrExpr::Str(s, _)) = rest.first() {
-                                if s == "-n" {
-                                    no_nl = true;
-                                } else if s == "-e" {
-                                    esc = true;
-                                } else if s == "-E" {
-                                    esc = false;
-                                } else if s == "-en" || s == "-ne" {
-                                    no_nl = true;
-                                    esc = true;
-                                } else {
-                                    break;
-                                }
-                                rest = &rest[1..];
-                            }
+                            let (esc, no_nl, rest) = Self::echo_flags(rest);
                             let rendered: Vec<String> = rest
                                 .iter()
                                 .map(|i| match i {
@@ -3517,26 +4210,31 @@ impl Render {
                             if esc {
                                 // backslash-escape interpretation through
                                 // a tiny runtime helper (unicode_escape
-                                // would mangle non-ASCII bytes).
+                                // would mangle non-ASCII bytes). The words
+                                // are joined FIRST: bash interprets per
+                                // word, but only `\c` differs, and it stops
+                                // the joined text at the same place. The
+                                // helper owns the trailing newline, because
+                                // `\c` suppresses it too.
                                 self.need_echo_e = true;
                                 let parts: Vec<String> = rendered
                                     .iter()
                                     .map(|r| match r.strip_prefix('*') {
-                                        // spliced word list: join first,
-                                        // then interpret escapes over the
-                                        // joined text (same per-word result)
-                                        Some(e) => format!("__sh_echo_e(\" \".join({e}))"),
-                                        None => format!("__sh_echo_e({r})"),
+                                        // spliced word list: join it first
+                                        Some(e) => format!("\" \".join({e})"),
+                                        None => r.clone(),
                                     })
                                     .collect();
-                                if no_nl {
-                                    self.need_sys = true;
-                                    return format!(
-                                        "sys.stdout.write({})",
-                                        parts.join(" + \" \" + ")
-                                    );
-                                }
-                                return format!("print({})", parts.join(", "));
+                                self.need_sys = true;
+                                let text = if parts.is_empty() {
+                                    "\"\"".to_string()
+                                } else {
+                                    format!("\" \".join([{}])", parts.join(", "))
+                                };
+                                return format!(
+                                    "sys.stdout.write(__sh_echo_e({text}, {}))",
+                                    if no_nl { "False" } else { "True" }
+                                );
                             }
                             if rendered.is_empty() {
                                 if no_nl {
@@ -3572,7 +4270,7 @@ impl Render {
                                         Some(pieces) => {
                                             self.emit(&format!(
                                                 "{m} = {}",
-                                                pieces.join(" + ")
+                                                Self::fstring_or_concat(&pieces)
                                             ));
                                             self.rc_reset();
                                             return "None".into();
@@ -3624,15 +4322,36 @@ impl Render {
                         // Raising lets the subshell wrapper catch it, since
                         // there is no OS-process boundary to stop at
                         // (zz_regression_idioms aborted the whole program).
-                        self.emit("def __sh_exit(v):");
-                        self.emit("    try:");
-                        self.emit("        __c = int(str(v).strip())");
-                        self.emit("    except (ValueError, TypeError):");
-                        self.emit("        __c = 2");
-                        self.emit("    globals()[\"__sh_rc\"] = __c");
-                        self.emit("    if globals().get(\"__sh_sub_depth\", 0) > 0:");
-                        self.emit("        raise __ShSubExit(__c)");
-                        self.emit("    sys.exit(__c)");
+                        // The register store here has NO reader: after it the
+                        // helper only raises (the `__ShSubExit` handler
+                        // assigns the same code from the exception) or exits
+                        // the process. `status_register::strip_unread_stores`
+                        // owns that verdict and its tests.
+                        let exit_tpl: Vec<String> = [
+                            "def __sh_exit(v):",
+                            "    try:",
+                            "        __c = int(str(v).strip())",
+                            "    except (ValueError, TypeError):",
+                            "        __c = 2",
+                            "    globals()[\"__sh_rc\"] = __c",
+                            "    if globals().get(\"__sh_sub_depth\", 0) > 0:",
+                            "        raise __ShSubExit(__c)",
+                            "    sys.exit(__c)",
+                        ]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                        for l in
+                            crate::shir_passes::status_register::strip_unread_stores(&exit_tpl)
+                        {
+                            self.emit(&l);
+                        }
+                        // The handler still assigns the register from the
+                        // exception and `sys.exit` still ends the program, so
+                        // the "it provably holds 0" claim is dead here even
+                        // though the store line is gone: keep the tail
+                        // `sys.exit(__sh_rc)` the store used to force.
+                        self.rc_zero = false;
                         return format!("__sh_exit({code})");
                     }
                     if cmd == "cd" {
@@ -3748,14 +4467,42 @@ impl Render {
                         // left the old value visible to `${v:-d}` / `$v`
                         // (064_20's inner subshell printed DEBUG=1 after
                         // `unset DEBUG`).
+                        //
+                        // `unset -n NAME` drops the NAME REFERENCE instead:
+                        // bash unsets the variable the nameref points AT
+                        // (`typeset -n ref=original; unset -n ref` unsets
+                        // `original`), and the alias dies with it. The option
+                        // words are skipped rather than taken as the operand
+                        // (the first item used to be `-n`, which unsets a
+                        // variable literally named `-n`).
                         if let Some(IrExpr::Array(items)) = args.get(1) {
-                            if let Some(IrExpr::Str(v, _)) = items.first() {
+                            let mut nameref = false;
+                            let mut operand: Option<&IrExpr> = None;
+                            for it in items {
+                                match it {
+                                    IrExpr::Str(f, _) if f.starts_with('-') => {
+                                        if f == "-n" {
+                                            nameref = true;
+                                        }
+                                    }
+                                    other => {
+                                        operand = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(IrExpr::Str(v, _)) = operand {
+                                let target = if nameref {
+                                    self.namerefs.remove(v).unwrap_or_else(|| v.clone())
+                                } else {
+                                    v.clone()
+                                };
                                 self.sh2_calls.insert("setVar".into());
                                 self.need_unset = true;
                                 return format!(
                                     "__sh_unset({}, {})",
-                                    Self::py_str(v),
-                                    Self::py_str(&Self::py_mangle(v))
+                                    Self::py_str(&target),
+                                    Self::py_str(&Self::py_mangle(&target))
                                 );
                             }
                         }
@@ -4009,13 +4756,22 @@ impl Render {
                     }
                     // `command cmd args…` — strip the wrapper and
                     // re-dispatch (it only suppresses function lookup).
-                    // `command -v/-V name` queries the path — run via
-                    // bash for stdout-correctness.
+                    // `command -v name` is a resolution the `__sh_which`
+                    // helper answers exactly; any other flag (`-V` prints a
+                    // description, `-p` changes the search) keeps the bash
+                    // line, which is exact for all of them.
                     if cmd == "command" {
+                        if let Some(v) = self.command_v(args) {
+                            return v;
+                        }
                         if let Some(IrExpr::Array(items)) = args.get(1) {
                             if items.len() >= 2 {
                                 if let Some(IrExpr::Str(sub, _)) = items.first() {
-                                    if sub == "-v" || sub == "-V" {
+                                    // Any other flag (`-V` prints a
+                                    // description, not a path) keeps the
+                                    // shell line, which is exact for all of
+                                    // them.
+                                    if sub.starts_with('-') {
                                         let rest: Vec<String> = items[1..]
                                             .iter()
                                             .map(|a| self.expr(a))
@@ -4080,7 +4836,7 @@ impl Render {
                                 if let Some(body) = words.first() {
                                     self.need_subprocess = true;
                                     self.need_sys = true;
-                                    self.emit("import atexit");
+                                    self.emit_import("import atexit");
                                     let (env, pos) = (self.bash_env(), self.bash_pos());
                                     self.emit(&format!(
                                         "atexit.register(lambda: sys.stdout.write(__sh_bash({}, {pos}, {env}).stdout.decode()))",
@@ -4181,6 +4937,17 @@ impl Render {
                     // at top level they are the script's argv.
                     match name.as_str() {
                         "?" => {
+                            // bound to the statement before it: read that
+                            // statement's own status expression
+                            if let Some(v) = self.take_bound_status() {
+                                return format!("str({v})");
+                            }
+                            // (the bound form is never an f-string payload:
+                            // the shared pass declines an interpolation read)
+                            // the register is provably 0 here: fold the read
+                            if self.rc_zero {
+                                return "\"0\"".into();
+                            }
                             self.need_rc = true;
                             return "str(__sh_rc)".into();
                         }
@@ -4242,6 +5009,33 @@ impl Render {
                             );
                         }
                         _ => {}
+                    }
+                    // A DYNAMIC name the frontend could not lift into an
+                    // `Index` node: a parameter expansion whose NAME carries
+                    // the subscript text — `${array[${index}]}`,
+                    // `${args[i+1]}`. bash reads that ELEMENT; the store has
+                    // no entry under the literal text, so the read returned
+                    // "" for every such access (a silent wrong answer: 063_09
+                    // read `true` instead of the option's value). Lower it to
+                    // a real element read.
+                    if let Some((base, sub)) = Self::split_dynamic_subscript(name) {
+                        if Self::is_plain_name(&base) {
+                            let container = if self.var_types.contains_key(&base)
+                                || self.written.contains(&base)
+                            {
+                                self.py_ident(&base)
+                            } else if self.store_written.contains(&base) {
+                                self.sh2_calls.insert("getVar".into());
+                                format!("sh2_getVar({})", Self::py_str(&base))
+                            } else {
+                                // an unset in-script array has no elements:
+                                // bash reads "" for any subscript
+                                return "\"\"".into();
+                            };
+                            let key = self.element_key(&base, &sub);
+                            self.need_elem = true;
+                            return format!("__sh_elem({container}, {key})");
+                        }
                     }
                     // store residency wins: a name written via setVar
                     // anywhere reads back through the store — consistent
@@ -4442,16 +5236,30 @@ impl Render {
                             // it through bash (`echo <default>`) so nested
                             // substitutions evaluate (062_05).
                             let d = match def {
+                                // `${VAR:-$(cmd)}` whose default is ONE
+                                // literal command substitution is a VALUE,
+                                // not shell text: `$(pwd)` is the logical
+                                // `$PWD` (no child) and `$(whoami)` is a
+                                // `__sh_cap` run. A default's status is never
+                                // observable (bash sets `$?` from the
+                                // enclosing word), which is exactly why this
+                                // lift is safe here and a bare `$(pwd)` is
+                                // not.
                                 IrExpr::Str(s, _)
                                     if s.contains("$(") || s.contains('`') =>
                                 {
-                                    let (env, pos) =
-                                        (self.bash_env(), self.bash_pos());
-                                    self.need_subprocess = true;
-                                    format!(
-                                        "__sh_bash({}, {pos}, {env}).stdout.decode().rstrip(\"\\n\")",
-                                        Self::py_str(&format!("echo {s}"))
-                                    )
+                                    match self.param_default_value(s) {
+                                        Some(v) => v,
+                                        None => {
+                                            let (env, pos) =
+                                                (self.bash_env(), self.bash_pos());
+                                            self.need_subprocess = true;
+                                            format!(
+                                                "__sh_bash({}, {pos}, {env}).stdout.decode().rstrip(\"\\n\")",
+                                                Self::py_str(&format!("echo {s}"))
+                                            )
+                                        }
+                                    }
                                 }
                                 IrExpr::Str(s, _)
                                     if s.contains('$') =>
@@ -4636,6 +5444,19 @@ impl Render {
                                     };
                                     return format!("\" \".join(__sh_keys({src}))");
                                 }
+                            }
+                            // `${!p*[@]:0:3}` / `${!p*:0:2}` / `${!ref:0:2}`
+                            // — a `!`-prefixed expansion that the branches
+                            // above did not claim is a variable-NAME listing
+                            // (or an indirect read), and bash cannot slice
+                            // either: "bad substitution", nothing printed,
+                            // status 1, the script continues. Falling through
+                            // to `getVar("!p*")` printed an empty line bash
+                            // never reached (063_04, 063_hard_to_parse).
+                            if crate::shir_passes::bad_substitution::slice_is_refused(name)
+                            {
+                                self.badsub_hit = true;
+                                return Self::py_str("");
                             }
                             let v = self.call("getVar", &[IrExpr::Str(name.to_string(), crate::ir::StrStyle::DoubleQuoted)]);
                             let o = self.expr_as_num(&args[2]);
@@ -4835,62 +5656,7 @@ impl Render {
                                         "\" \".join(str(_k) for _k in ({vb}.keys() if isinstance({vb}, dict) else range(len({vb}))))"
                                     );
                                 }
-                                let k = if let Some(v) = sub.strip_prefix('$') {
-                                    // `${m[$k]}` — the key is a variable.
-                                    // (A "0 when not in `written`" guess broke
-                                    // associative reads: LOOP variables are
-                                    // never in `written`, so `for k in …; do
-                                    // ${m[$k]}` lost every value.) The name
-                                    // can also be UNBOUND (`${words[$c]}` at
-                                    // top level raised NameError), so ask the
-                                    // running scope: a local (`dir()`) or a
-                                    // module global counts, anything else is
-                                    // bash's unset-arithmetic 0.
-                                    // NOT numerified: an associative key is
-                                    // text, and `__sh_atoi("name")` is 0
-                                    // (029_arrays_associative lost every
-                                    // value). `__sh_elem` handles a numeric
-                                    // index.
-                                    format!(
-                                        "({n} if ({q} in dir() or {q} in globals()) else 0)",
-                                        n = self.py_ident(v),
-                                        q = Self::py_str(v)
-                                    )
-                                } else if self.assoc.contains(base) {
-                                    // an associative key is always a string
-                                    Self::py_str(sub)
-                                } else if !sub.is_empty()
-                                    && sub.chars().all(|c| c.is_ascii_digit())
-                                {
-                                    sub.to_string()
-                                } else if !sub.is_empty()
-                                    && sub
-                                        .chars()
-                                        .all(|c| c.is_alphanumeric() || c == '_')
-                                    && !sub.starts_with(|c: char| c.is_ascii_digit())
-                                {
-                                    // `${a[i]}` — an indexed subscript is an
-                                    // arithmetic variable name. An unwritten
-                                    // one is UNSET in bash, so it must not
-                                    // become a bare python name: bash reads
-                                    // it as 0 (parse-redirect-in-case-pattern
-                                    // never assigns `counter`, and the bare
-                                    // name raised NameError).
-                                    // `written` is a STATIC guess and can
-                                    // name a variable this scope never bound
-                                    // (`${words[$counter]}` at top level read
-                                    // a bare `counter` and raised NameError).
-                                    // `dir()` asks the running scope instead:
-                                    // the binding if there is one, else 0.
-                                    self.need_atoi = true;
-                                    format!(
-                                        "(__sh_atoi({n}) if ({q} in dir() or {q} in globals()) else 0)",
-                                        n = self.py_ident(sub),
-                                        q = Self::py_str(sub)
-                                    )
-                                } else {
-                                    Self::py_str(sub)
-                                };
+                                let k = self.element_key(base, sub);
                                 self.need_elem = true;
                                 return format!("__sh_elem({b}, {k})");
                             }
@@ -4901,8 +5667,32 @@ impl Render {
             }
             // arith("$i") — the imperative frontends' arith-text reads; the
             // common `$name` form is a native int() read of the binding.
+            "int" => {
+                if let Some(IrExpr::Str(raw, _)) = args.first() {
+                    return format!("sh2_int({})", Self::py_str(raw));
+                }
+                self.sh2_stub("int", args, "int")
+            }
+
             "arith" => {
                 if let Some(IrExpr::Str(raw, _)) = args.first() {
+                    // `$( … )` operands the arith_cmdsub lift turned into
+                    // Capture arguments (the rewritten text carries
+                    // `__sh_acap<i>` where each one was). Bash substitutes
+                    // the command's TEXT into the expression before parsing
+                    // it, so bind the value as text — the same shape
+                    // `arith_bind` uses for a substitution it still sees,
+                    // and the `__sh_a…` prefix gives it the operand reader
+                    // (empty is a syntax error there, not 0).
+                    if args.len() > 1 {
+                        for (i, cap) in args.iter().skip(1).enumerate() {
+                            let name = crate::transforms::arith_cmdsub::placeholder(i);
+                            let ident = self.py_ident(&name);
+                            let val = self.expr(cap);
+                            self.written.insert(name);
+                            self.emit(&format!("{ident} = ({val}).strip()"));
+                        }
+                    }
                     // `$1` (or `${1}`) inside an arithmetic expression: bash
                     // substitutes the parameter TEXT before parsing, so an
                     // unset positional can leave `+ 0` (valid, 0) or
@@ -4910,7 +5700,7 @@ impl Render {
                     // and the parsed tree cannot tell them apart, so the
                     // ORIGINAL text goes to bash (`n=$(($1 + 0))` is 0 with
                     // no $1; `$(($1 * 100 + $2))` fails).
-                    if Self::arith_mentions_positional(raw) {
+                    if args.len() == 1 && Self::arith_mentions_positional(raw) {
                         self.need_arith_dollar = true;
                         self.need_subprocess = true;
                         // the helper raises `__ShExpandError`, which the
@@ -4974,6 +5764,12 @@ impl Render {
                         return format!("__sh_strict(lambda: {py})");
                     }
                 }
+                // bounded: emit sh2_arith directly (no TODO marker) for the
+                // runtime-eval shapes that reach here with a single string arg.
+                if let Some(IrExpr::Str(raw, _)) = args.first() {
+                    self.sh2_calls.insert("arith".into());
+                    return format!("sh2_arith({})", Self::py_str(&raw));
+                }
                 self.sh2_stub("arith", args, "arith")
             }
             "isqrt" => {
@@ -4981,7 +5777,7 @@ impl Render {
                 // node — no arith-string detour). CPython parity by
                 // construction: int(x ** 0.5) in doubles, no import.
                 match args.first() {
-                    Some(IrExpr::Arith(a)) => format!("int(({}) ** 0.5)", self.arith(a)),
+                    Some(IrExpr::Arith(a, _)) => format!("int(({}) ** 0.5)", self.arith(a)),
                     _ => self.sh2_stub("isqrt", args, "isqrt"),
                 }
             }
@@ -5139,21 +5935,49 @@ impl Render {
                 }
                 self.sh2_stub("line", args, "line")
             }
-            // `fnValue(name, [args])` — a function call whose VALUE the
-            // frontend models as its captured stdout (a body ending in
-            // `echo` lowers to `return <text>`). At STATEMENT position bash
-            // prints those echoes; the runtime helper returns them, so the
-            // statement driver prints a non-empty result.
+            // `fnValue(name, [args])` — the echo-return lift's value
+            // channel (CROSS_BACKEND_RUNTIME.md §8.3). The lift rewrites a
+            // pure "echo a value and return" body so every `echo <v>`
+            // becomes `return <v>`, which makes the call site ambiguous
+            // unless the two byte channels are told apart: what the callee
+            // WROTE to stdout, and what it RETURNED. `value_fns` is that
+            // channel — a callee on it writes no stdout at all, so its
+            // return value IS the bytes bash printed here (`echo <v>` at
+            // the call site, or a `$(…)` capture). Render the direct call
+            // and let the surrounding statement/assignment print or store
+            // the value: `print(f(x))`, `y = f(x)`.
+            //
+            // A callee OUTSIDE the set is print-style (a runtime polyfill,
+            // or another frontend's native value call): its bytes went out
+            // through its own stdout, so the sink-capturing `sh2_fnValue`
+            // stays the only faithful reading.
             "fnValue" => {
-                // Statement-level call whose VALUE the frontend models as the
-                // callee's captured stdout. Driving the call through the
-                // runtime helper and printing a non-empty result makes
-                // 063_09 match, but it prints an EXTRA line in 13 corpus
-                // examples whose function body already printed its echoes
-                // (002_control_flow, mul_xy, the pattern-matching family) —
-                // their statement-level `fnValue` must stay silent, so the
-                // stub's shape is kept. See the note in the turn report.
-                self.sh2_stub("fnValue", args, "fnValue")
+                if let Some(IrExpr::Str(name, _)) = args.first() {
+                    if self.value_fns.contains(name) {
+                        let f = self.py_ident(name);
+                        // The call's argv: positional words when they are
+                        // plain, and the spread the runtime helper performs
+                        // when a word SPLICES an array (`${a[@]}`). No stdout
+                        // sink either way — the callee writes none.
+                        let argv = match args.get(1) {
+                            Some(IrExpr::Array(items)) => {
+                                let mut rendered = Vec::with_capacity(items.len());
+                                for a in items {
+                                    rendered.push(self.expr(a));
+                                }
+                                if rendered.iter().any(|e| e.trim_start().starts_with('*')) {
+                                    format!("*(list([{}]))", rendered.join(", "))
+                                } else {
+                                    rendered.join(", ")
+                                }
+                            }
+                            Some(a) => format!("*(list({}))", self.expr(a)),
+                            None => String::new(),
+                        };
+                        return format!("{f}({argv})");
+                    }
+                }
+                self.sh2_call("fnValue", args)
             }
             "test" => {
                 if let Some(IrExpr::Str(s, _)) = args.first() {
@@ -5299,6 +6123,11 @@ impl Render {
                 if v.starts_with("__sh_bash(") && !v.contains(".stdout.decode(") {
                     return format!("{v}.stdout.decode().split()");
                 }
+                // a capture's TEXT (native or from a helper) field-splits;
+                // only a CompletedProcess needed decoding above.
+                if Self::is_capture_text(&v) {
+                    return format!("({v}).split()");
+                }
                 format!("sh2_captureWords({v})")
             }
             _ => self.sh2_stub(func, args, func),
@@ -5379,17 +6208,85 @@ impl Render {
             Some(IrExpr::Array(items)) => items,
             _ => return None,
         };
-        // skip a literal -n/-e flag head (echo's own flags, not data)
-        let eitems: &[IrExpr] = match eitems.first() {
-            Some(IrExpr::Str(s, _)) if s == "-n" || s == "-e" || s == "-E" => &eitems[1..],
-            _ => eitems,
-        };
+        // `-e` interprets backslash escapes (`echo -e "a\nb" | grep` fed
+        // grep the literal text `a\\nb`, so the whole line matched once) and
+        // `-n` drops the trailing newline.
+        let (esc, no_nl, eitems) = Self::echo_flags(eitems);
         let rest_text = self.pipeline_rest_text(rest)?;
-        let vals: Vec<String> = eitems
-            .iter()
-            .map(|i| format!("str({})", self.expr(i)))
-            .collect();
-        Some((format!("({} + chr(10))", vals.join(" + \" \" + ")), rest_text))
+        let mut vals: Vec<String> = Vec::new();
+        for i in eitems {
+            // a GLOB word stands for several argv words and a spliced word
+            // list (globs, `$@`, captureWords' field splitting) is not one
+            // string: feeding the rest of the pipeline the literal pattern
+            // or a python list repr would be wrong, so bash keeps the line.
+            if matches!(i, IrExpr::Call { func, .. } if func == "captureWords") {
+                return None;
+            }
+            let r = match i {
+                IrExpr::Str(s, _) => self.glob_item(s),
+                _ => None,
+            };
+            let word = match r {
+                Some(g) => g,
+                None => format!("str({})", self.expr(i)),
+            };
+            if word.trim_start().starts_with('*') {
+                return None;
+            }
+            vals.push(word);
+        }
+        // `echo` with no words prints just the newline — an empty join
+        // would emit the invalid `( + chr(10))`
+        let body = if vals.is_empty() {
+            "\"\"".to_string()
+        } else {
+            vals.join(" + \" \" + ")
+        };
+        Some((
+            if esc {
+                // the helper also owns the newline (`\c` suppresses it)
+                self.need_echo_e = true;
+                format!(
+                    "__sh_echo_e({body}, {})",
+                    if no_nl { "False" } else { "True" }
+                )
+            } else if no_nl {
+                format!("({body})")
+            } else {
+                format!("({body} + chr(10))")
+            },
+            rest_text,
+        ))
+    }
+
+    /// `echo`'s own leading options: `-n`, `-e`, `-E`, and any combination of
+    /// them (`-en`, `-neE`). bash reads them left to right — a later `-E`
+    /// turns escape interpretation back OFF (`echo -e -E '\n'` prints a
+    /// literal backslash-n) — and stops at the first word that is not made
+    /// only of n/e/E (`echo -ne x -e '\n'` prints `x -e` and a newline from
+    /// the LAST word's own escape). Returns (esc, no_nl, remaining words).
+    fn echo_flags(items: &[IrExpr]) -> (bool, bool, &[IrExpr]) {
+        let mut esc = false;
+        let mut no_nl = false;
+        let mut k = 0usize;
+        while let Some(IrExpr::Str(s, _)) = items.get(k) {
+            if s.len() < 2
+                || !s.starts_with('-')
+                || !s[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
+            {
+                break;
+            }
+            for c in s[1..].chars() {
+                match c {
+                    'e' => esc = true,
+                    'E' => esc = false,
+                    'n' => no_nl = true,
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+        (esc, no_nl, &items[k..])
     }
 
     /// Shell text for a pipeline's stages after the native-rendered head,
@@ -5643,6 +6540,101 @@ impl Render {
         walk(stmts, out);
     }
 
+    /// The KEY expression of an element read `base[sub]`, where `sub` is the
+    /// raw shell subscript TEXT the parser kept in the name string. ONE
+    /// definition for every element-read arm (the `${a[…]}` param arm and the
+    /// dynamic-name `getVar` arm): the two used to disagree, and each was
+    /// wrong in its own way — `${a[${i}]}` read the key as the literal text
+    /// `{i}` (always 0) and `${a[i+1]}` as the literal string `"i+1"`.
+    fn element_key(&mut self, base: &str, sub: &str) -> String {
+        // `${m[$k]}` / `${a[${i}]}` — the key is a variable's value. (A "0
+        // when not in `written`" guess broke associative reads: LOOP
+        // variables are never in `written`, so `for k in …; do ${m[$k]}` lost
+        // every value.) The name can also be UNBOUND (`${words[$c]}` at top
+        // level raised NameError), so ask the running scope: a local
+        // (`dir()`) or a module global counts, anything else is bash's
+        // unset-arithmetic 0. NOT numerified: an associative key is TEXT,
+        // and `__sh_atoi("name")` is 0 (029_arrays_associative lost every
+        // value); `__sh_elem` coerces a numeric index itself.
+        if let Some(v) = sub.strip_prefix('$') {
+            let v = v
+                .strip_prefix('{')
+                .and_then(|t| t.strip_suffix('}'))
+                .unwrap_or(v);
+            if Self::is_plain_name(v) {
+                return format!(
+                    "({n} if ({q} in dir() or {q} in globals()) else 0)",
+                    n = self.py_ident(v),
+                    q = Self::py_str(v)
+                );
+            }
+        }
+        // an associative array's subscript is always a string
+        if self.assoc.contains(base) {
+            return Self::py_str(sub);
+        }
+        if !sub.is_empty() && sub.chars().all(|c| c.is_ascii_digit()) {
+            return sub.to_string();
+        }
+        if !sub.is_empty()
+            && sub.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !sub.starts_with(|c: char| c.is_ascii_digit())
+        {
+            // `${a[i]}` — an indexed subscript is an arithmetic variable
+            // name. An unwritten one is UNSET in bash, so it must not become
+            // a bare python name (parse-redirect-in-case-pattern never
+            // assigns `counter`, and the bare name raised NameError).
+            self.need_atoi = true;
+            return format!(
+                "(__sh_atoi({n}) if ({q} in dir() or {q} in globals()) else 0)",
+                n = self.py_ident(sub),
+                q = Self::py_str(sub)
+            );
+        }
+        // arithmetic text (`${a[i+1]}`, `${a[i*2]}`): evaluate the subscript,
+        // never key by the literal text
+        self.arith_index(sub)
+    }
+
+    /// Split a dynamic name of the form `base[subscript]` — the text a
+    /// parameter expansion leaves behind when its NAME carries the subscript
+    /// (`${array[${index}]}`, `${args[i+1]}`). `None` for a plain name and for
+    /// the whole-array forms (`${a[@]}`, `${a[*]}`), which are not an element
+    /// read.
+    fn split_dynamic_subscript(name: &str) -> Option<(String, String)> {
+        let inner = name.strip_suffix(']')?;
+        let (base, sub) = inner.split_once('[')?;
+        if base.is_empty() || sub.is_empty() || sub == "@" || sub == "*" {
+            return None;
+        }
+        if base.contains('[') || base.contains('$') {
+            return None;
+        }
+        Some((base.to_string(), sub.to_string()))
+    }
+
+    /// The NAME a subscript text reads (`${name}` / `$name` / a bare name),
+    /// when it is one — as opposed to arithmetic text (`i+1`) or a substring
+    /// expansion (`${s:0:2}`).
+    fn dynamic_subscript_name(sub: &str) -> Option<String> {
+        if let Some(inner) = sub.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+            if Self::is_plain_name(inner) {
+                return Some(inner.to_string());
+            }
+            return None;
+        }
+        if let Some(n) = sub.strip_prefix('$') {
+            if Self::is_plain_name(n) {
+                return Some(n.to_string());
+            }
+            return None;
+        }
+        if Self::is_plain_name(sub) {
+            return Some(sub.to_string());
+        }
+        None
+    }
+
     /// An array-index STRING as a python int expression: normalize
     /// `$refs` to bare idents and lower through the Arith walker
     /// (`${arr[(2*$i)-1]}`); anything unparseable coerces via __sh_atoi
@@ -5842,6 +6834,33 @@ impl Render {
         };
         let norm = self.norm_stages(stages);
         let stages = &norm;
+        let stage_vecs: Option<Vec<Vec<IrStmt>>> = stages
+            .iter()
+            .map(|st| match st {
+                IrExpr::Arrow(body) => Some(body.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        // NO-SHELL path: every stage is a plain command, so the stages chain
+        // as real pipes (`__sh_pipe_in`). A pipeline headed by a shell
+        // BUILTIN is not exec'd (bash's `echo -e` interprets escapes, its
+        // `printf` formats) — those take the native-head path just below.
+        if let Some(sv) = &stage_vecs {
+            if let Some(stages) = self.pipeline_static_stages(sv) {
+                self.need_pipe_in = true;
+                self.need_subprocess = true;
+                return Some(self.pipe_in_call(None, &stages));
+            }
+            // native echo/printf head + static stages: the head's bytes (a
+            // python value) feed real pipes.
+            if let Some((feed, _)) = self.pipeline_head_value(sv) {
+                if let Some(stages) = self.pipeline_static_stages(&sv[1..]) {
+                    self.need_pipe_in = true;
+                    self.need_subprocess = true;
+                    return Some(self.pipe_in_call(Some(&feed), &stages));
+                }
+            }
+        }
         // fast path: every stage is shell-textable — one bash -c.
         // A stage may carry redirects (`wc -c < "$file"`): unwrap the
         // Redirect to its inner call and re-attach the redirect text.
@@ -5993,17 +7012,16 @@ impl Render {
         }
         // mixed path: a natively-renderable echo head feeds shell-textable
         // rest stages (062_05's `echo … | tr | grep`).
-        let stage_vecs: Option<Vec<Vec<IrStmt>>> = stages
-            .iter()
-            .map(|st| match st {
-                IrExpr::Arrow(body) => Some(body.clone()),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>();
         if let Some(stage_vecs) = stage_vecs {
             if let Some((feed, rest)) = self.pipeline_head_value(&stage_vecs) {
                 self.need_subprocess = true;
                 let (env, pos) = (self.bash_env(), self.bash_pos());
+                // every rest stage static? then the head's bytes feed real
+                // pipes and the shell is not needed at all
+                if let Some(stages) = self.pipeline_static_stages(&stage_vecs[1..]) {
+                    self.need_pipe_in = true;
+                    return Some(self.pipe_in_call(Some(&feed), &stages));
+                }
                 return Some(format!(
                     "__sh_bash_in({}, {pos}, {env}, {feed})",
                     Self::py_str(&rest)
@@ -6153,7 +7171,7 @@ impl Render {
         if c.starts_with("__sh_exec([") || Self::is_native_rc(&c) {
             return (vec![], format!("({c} == 0)"));
         }
-        if c.starts_with("__sh_cap(") || c.starts_with("__sh_bash(") {
+        if Self::is_rc_capture(&c) || c.starts_with("__sh_bash(") {
             return (
                 vec![format!("__sh_c = {c}")],
                 "__sh_rc == 0".to_string(),
@@ -6283,6 +7301,35 @@ impl Render {
             _ => None,
         }
     }
+    /// The `, env` suffix for an ARGV child (`__sh_cap`). Empty when the
+    /// shared `child_env` verdict licenses inheritance: the child then gets
+    /// the process environment, which is exactly what bash's fork+exec
+    /// would give it, instead of every shell scalar `__sh_env` sweeps up.
+    /// `${VAR:-$(cmd)}`: the shared `param_default` verdict, spelled with
+    /// the helpers that already exist. `None` keeps the `bash -c "echo …"`
+    /// path (a builtin head, a quoted word, several substitutions …).
+    fn param_default_value(&mut self, text: &str) -> Option<String> {
+        match crate::shir_passes::param_default::parse(text)? {
+            ParamDefault::WorkingDir => {
+                self.emit_import("import os");
+                Some("os.environ.get(\"PWD\", os.getcwd())".to_string())
+            }
+            ParamDefault::Argv(words) => {
+                self.need_subprocess = true;
+                let argv: Vec<String> = words.iter().map(|w| Self::py_str(w)).collect();
+                let env = self.cap_env();
+                Some(format!("__sh_cap([{}]{env})", argv.join(", ")))
+            }
+        }
+    }
+
+    fn cap_env(&self) -> String {
+        if self.inherit_env {
+            String::new()
+        } else {
+            format!(", {}", self.bash_env())
+        }
+    }
     /// The `env=` expression for `bash -c` fallbacks: the merged
     /// shell environment. Module level it is just `__sh_env()` (scalar
     /// globals); inside a function body the shell variables are python
@@ -6327,6 +7374,259 @@ impl Render {
         }
         Some(argv)
     }
+    /// `__sh_here(argv, payload[, __out=open(path, mode)])` — run a literal
+    /// argv with its stdin carried as DATA (a herestring's value plus one
+    /// newline, or a heredoc body that already ends in one). The command's
+    /// own status survives `rc_effect`, which the shell-text paths lose.
+    fn here_call(
+        &mut self,
+        argv: &[String],
+        text: &str,
+        newline: bool,
+        out: Option<(&IrExpr, bool)>,
+    ) -> String {
+        self.need_here = true;
+        let payload = if newline {
+            format!("(({text}) + chr(10))")
+        } else {
+            text.to_string()
+        };
+        let argv = argv.join(", ");
+        match out {
+            Some((path, append)) => {
+                let p = self.expr(path);
+                let mode = if append { "\"a\"" } else { "\"w\"" };
+                format!("__sh_here([{argv}], {payload}, __out=open({p}, {mode}))")
+            }
+            None => format!("__sh_here([{argv}], {payload})"),
+        }
+    }
+    /// A capture whose body is ONE static command (`$(basename $x)` with a
+    /// literal argv, `$(tr … <<< value)`): the shared `run_spec` verdict, so
+    /// the value comes from a real run instead of a `bash -c` transcription.
+    /// `None` keeps the shell-text path (a compound body, fd 2, a glob).
+    fn static_capture(&mut self, body: &[IrStmt]) -> Option<String> {
+        // The frontend reaches this shape in two dialects: the statement
+        // `Redirect` and a `redirect(Arrow[cmd], [Object…])` Call (how
+        // `captureWords`/`$(…)` inside an `echo`/`printf` argument arrives).
+        // Normalise the Call dialect to the statement one the verdict reads.
+        if let [IrStmt::Expr(IrExpr::Call { func, .. })] = body {
+            if func == "redirect" {
+                let conv = self.stage_dialect(body)?;
+                return self.static_capture(&conv);
+            }
+        }
+        // `$(command -v NAME)` is a RESOLUTION, not a program: without this,
+        // `run_spec` refuses the builtin head and the shell-text fallback
+        // forks a bash for a PATH lookup. The same lift the `Capture` arm
+        // does, so the word position (`echo $(command -v ls)`) gets it too.
+        if let [IrStmt::Expr(IrExpr::Call { func, args })] = body {
+            if func == "exec" || func == "builtin" {
+                if let Some(v) = self.command_v(args) {
+                    return Some(v);
+                }
+            }
+        }
+        // `$(A 2>file || B)` — two plain runs and a STATUS BRANCH. The shell
+        // fallback spelled the whole chain as one `bash -c`; each side is a
+        // RunSpec, so the walrus temp runs A, and B only when A's status is
+        // nonzero (bash's `||`). `__sh_cap_fd`/`__sh_cap`/`__sh_cap_file`
+        // already give each side its value and its `__sh_rc`.
+        if let Some(v) = self.capture_or(body) {
+            return Some(v);
+        }
+        // A builtin that is also a real program (`$(pwd)`) is a run: the
+        // capture reads its stdout, so `__sh_cap(["pwd"])` and no shell.
+        let spec = run_spec(body)
+            .or_else(|| crate::shir_passes::run_spec::run_spec_capture(body))?;
+        if !spec.is_capture() {
+            return None;
+        }
+        // `$(cmd 2>err)`: the diagnostics go to a file, so the value rides
+        // `__sh_cap_fd` (the one capture helper with a stderr channel) rather
+        // than `__sh_cap`'s `2>&1`-style `__err`.
+        if let Some(StderrTarget::File(path)) = &spec.stderr {
+            if spec.stdin.is_some() {
+                return None;
+            }
+            let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
+            let err = self.expr(path);
+            let env = self.bash_env();
+            self.need_cap_fd = true;
+            self.need_subprocess = true;
+            return Some(format!(
+                "__sh_cap_fd([{}], {env}, {err})",
+                argv.join(", ")
+            ));
+        }
+        let err = if spec.stderr.is_some() { ", __err=True" } else { "" };
+        let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
+        let argv_str = argv.join(", ");
+        let expr = match spec.stdin {
+            // `$(wc -c < "$file")` — the file is the child's fd 0, spelled
+            // with the helper that already exists for that shape. Its path
+            // may be a variable: the target is a value, not an argv word.
+            Some(StdinPayload::File(ref p)) => {
+                self.need_cap_file = true;
+                let path = self.expr(p);
+                format!("__sh_cap_file([{argv_str}], {path})")
+            }
+            Some(StdinPayload::HereString(ref d)) => {
+                let env = self.cap_env();
+                let data = self.expr(d);
+                if env.is_empty() {
+                    // no env: the payload is the helper's KEYWORD argument
+                    format!("__sh_cap([{argv_str}], __in={data} + chr(10){err})")
+                } else {
+                    format!("__sh_cap([{argv_str}]{env}, {data} + chr(10){err})")
+                }
+            }
+            // A heredoc capture (`$(cat <<EOF … EOF)`) keeps its existing
+            // path: a bare `cat` folds to the body as a literal with no
+            // process at all, so spawning `__sh_cap` here would replace that
+            // cheaper fold (5 programs, +22 lines).
+            Some(StdinPayload::Heredoc(_)) => return None,
+            None => {
+                let env = self.cap_env();
+                format!("__sh_cap([{argv_str}]{env}{err})")
+            }
+        };
+        self.need_subprocess = true;
+        Some(expr)
+    }
+
+    /// Render a `RunSpec` (from the shared `run_spec` verdict) as a native
+    /// python-call string: `__sh_exec([argv...])`, `__sh_exec([argv...],
+    /// __out=open(path, mode))`, `__sh_here([argv...], payload)`,
+    /// `__sh_cap_file([argv...], path)`, or `__sh_cap([argv...])`.
+    /// Returns `None` when the spec has a shape with no native helper
+    /// (e.g. a stderr merge on a statement, which must go through bash).
+    fn render_run_spec(&mut self, spec: &crate::shir_passes::run_spec::RunSpec) -> Option<String> {
+        // A statement's `2>&1` merges stderr into the REAL stdout, not the
+        // captured value — there is no helper for that shape, so keep the
+        // shell-text path (it runs real bash).
+        if spec.stderr.is_some() {
+            return None;
+        }
+        let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
+        let argv_str = argv.join(", ");
+        // `$(cmd < file)` — the capture helper with an input file.  This is
+        // the statement-path twin of the capture-arm `__sh_cap_file`.
+        if let Some(StdinPayload::File(ref p)) = spec.stdin {
+            self.need_cap_file = true;
+            let path = self.expr(p);
+            return Some(format!("__sh_cap_file([{argv_str}], {path})"));
+        }
+        // `cmd <<< value` or `cmd <<EOF ... EOF` — the herestring/heredoc
+        // path (`__sh_here`), which feeds the payload on fd 0 and records
+        // the command's own status via rc_effect (unlike the __sh_bash_in
+        // text path that printed the capture and lost $?).
+        if let Some(ref payload) = spec.stdin {
+            let (text, newline) = match payload {
+                StdinPayload::HereString(d) => (self.expr(d), true),
+                StdinPayload::Heredoc(body) => (self.expr(body), false),
+                StdinPayload::File(_) => unreachable!(),
+            };
+            let out = spec.stdout.as_ref().map(|t| (&t.path, t.append));
+            let call = self.here_call(&argv, &text, newline, out);
+            return Some(call);
+        }
+        // A stdout FILE target: `__sh_exec([argv...], __out=open(path, mode))`.
+        // The __sh_exec helper threads the file handle into subprocess.call so
+        // the child writes to its OWN fd 1, not to sys.stdout (which the
+        // sys.stdout-swap path below would miss — readonly/id/tty/realpath-cmdsub).
+        if let Some(ref t) = spec.stdout {
+            let p = self.expr(&t.path);
+            let mode = if t.append { "'a'" } else { "'w'" };
+            // __sh_exec with __out: the helper opens the file and passes it
+            // to subprocess.call's stdout.
+            return Some(format!("__sh_exec([{argv_str}], __out=open({p}, {mode}))"));
+        }
+        // Plain run with no redirects: `__sh_exec([argv...])`.
+        // The rc_effect call in the caller records $? from the helper's
+        // returncode (the __sh_exec helper returns the child's status).
+        return Some(format!("__sh_exec([{argv_str}])"));
+    }
+
+    /// One side of a `||` branch: normalise the Call `redirect` dialect (how
+    /// a capture's statement arrives) and run the shared branch verdict.
+    fn run_spec_side(&self, e: &IrExpr) -> Option<crate::shir_passes::run_spec::RunSpec> {
+        let one = [IrStmt::Expr(e.clone())];
+        if let [IrStmt::Expr(IrExpr::Call { func, .. })] = &one {
+            if func == "redirect" {
+                let conv = self.stage_dialect(&one)?;
+                return run_spec_branch(&conv, &[]);
+            }
+        }
+        run_spec_branch(&one, &[])
+    }
+
+    /// The expression that captures one branch side: a plain run, a run with
+    /// a stderr file, or a run reading its input file. Anything else (a
+    /// stdout target, a merge beside an input file) has no capture helper and
+    /// keeps the shell text.
+    fn capture_run_expr(&mut self, spec: &crate::shir_passes::run_spec::RunSpec) -> Option<String> {
+        let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
+        let argv = argv.join(", ");
+        let env = self.cap_env();
+        self.need_subprocess = true;
+        match (&spec.stdin, &spec.stderr) {
+            (None, Some(StderrTarget::File(path))) => {
+                self.need_cap_fd = true;
+                let err = self.expr(path);
+                let benv = self.bash_env();
+                Some(format!("__sh_cap_fd([{argv}], {benv}, {err})"))
+            }
+            (None, Some(StderrTarget::MergeStdout)) => {
+                Some(format!("__sh_cap([{argv}]{env}, __err=True)"))
+            }
+            (Some(StdinPayload::File(p)), None) => {
+                self.need_cap_file = true;
+                let path = self.expr(p);
+                Some(format!("__sh_cap_file([{argv}], {path})"))
+            }
+            (None, None) => Some(format!("__sh_cap([{argv}]{env})")),
+            _ => None,
+        }
+    }
+
+    /// `$(A 2>file || B)`: run A, and run B only when A's status is nonzero
+    /// (bash's `||`). The tuple reads `__sh_rc` AFTER A ran — the renderer's
+    /// `force_capture_rc` makes the helper store it — and the walrus temp
+    /// carries A's value, so B is never evaluated on success.
+    fn capture_or(&mut self, body: &[IrStmt]) -> Option<String> {
+        let [IrStmt::Expr(IrExpr::BinOp { op, lhs, rhs })] = body else {
+            return None;
+        };
+        if *op != crate::ir::BinOpKind::Or {
+            return None;
+        }
+        let first = self.run_spec_side(lhs)?;
+        let fallback = self.run_spec_side(rhs)?;
+        // the capture IS the value on both sides: no stdout file, and the
+        // first side's stdin is not a shape `__sh_cap_fd` carries.
+        if first.stdout.is_some() || first.stdin.is_some() || fallback.stdout.is_some() {
+            return None;
+        }
+        for spec in [&first, &fallback] {
+            if spec
+                .argv
+                .iter()
+                .any(|w| matches!(w, crate::ir::IrExpr::Str(s, _) if s.is_empty()))
+            {
+                return None;
+            }
+        }
+        let a_expr = self.capture_run_expr(&first)?;
+        let b_expr = self.capture_run_expr(&fallback)?;
+        self.force_capture_rc = true;
+        let n = self.cap_counter;
+        self.cap_counter += 1;
+        Some(format!(
+            "({b_expr} if (__sh_or{n} := {a_expr}, __sh_rc)[1] else __sh_or{n})"
+        ))
+    }
+
     fn body_shell_text(&self, body: &[IrStmt]) -> Option<String> {
         let mut parts = Vec::new();
         for st in body {
@@ -6796,6 +8096,18 @@ impl Render {
         else {
             return None;
         };
+        // The shared verdict first: one literal argv with a herestring or an
+        // input file is a plain run (`__sh_cap` / `__sh_cap_file`), whichever
+        // dialect the Call arrived in. `static_capture` normalises
+        // `redirect(Arrow[cmd], specs)` to the statement shape the verdict
+        // reads, so this function owns only the shell-text fallback.
+        let stmt = IrStmt::Expr(IrExpr::Call {
+            func: "redirect".to_string(),
+            args: args.to_vec(),
+        });
+        if let Some(cap) = self.static_capture(std::slice::from_ref(&stmt)) {
+            return Some(cap);
+        }
         // `$( (cmd; cmd) 3>&- )` — the body is a subshell whose own
         // statements must be flattened before shell-texting.
         let flat = Self::flatten_subs(body);
@@ -6895,10 +8207,20 @@ impl Render {
             }
             let content = Self::redirect_target_lit(target?)?;
             let open = if interp { "__HEREDOC__" } else { "'__HEREDOC__'" };
-            Some(format!("{inner} <<{open}\n{content}__HEREDOC__"))
+            Some((format!("{inner} <<{open}\n{content}__HEREDOC__"), content, interp))
         });
+        // `$(cat <<EOF … EOF)` where the body is FINAL text: the captured
+        // value is the body itself (bash strips its trailing newlines), so
+        // neither a process nor a shell is involved. An unquoted delimiter
+        // interpolates, but the frontend has already expanded the body, so a
+        // body with no `$`/backtick/backslash left needs no shell either.
+        if let Some((_t, content, interp)) = &heredoc {
+            if inner == "'cat'" && (!*interp || !content.contains(['$', '`', '\\'])) {
+                return Some(Self::py_str(content.trim_end_matches('\n')));
+            }
+        }
         let text = match heredoc {
-            Some(t) => t,
+            Some((t, _, _)) => t,
             None => {
                 let mut t = format!("( {inner} )");
                 for r in redirs {
@@ -6992,7 +8314,7 @@ impl Render {
     /// The formatted VALUE parts of a printf call, or None when only
     /// the bash fallback can render it. Shared by the printing path
     /// (printf_call) and the assigning path (`printf -v NAME`).
-    fn printf_pieces(&mut self, items: &[IrExpr]) -> Option<Vec<String>> {
+    fn printf_pieces(&mut self, items: &[IrExpr]) -> Option<Vec<FPart>> {
         let _: &IrExpr = items.first()?;
         // Accept both a bare Str format and an Interpolate whose parts are
         // all literal (the common `printf '%s' "$x"` shape from the shell
@@ -7059,11 +8381,11 @@ impl Render {
                             })
                             .collect();
                         let m = self.py_ident(&nm);
-                        return Some(vec![format!(
+                        return Some(vec![FPart::Raw(format!(
                             "''.join(({} + {}) for __sh_e in {m})",
                             per_el.join(" + "),
                             "''"
-                        )]);
+                        ))]);
                     }
                 }
             }
@@ -7085,32 +8407,35 @@ impl Render {
         } else {
             (arg_exprs.len() + n_specs - 1) / n_specs
         };
-        let mut pieces: Vec<String> = Vec::new();
+        let mut pieces: Vec<FPart> = Vec::new();
         if n_specs == 0 {
             // no specs: the format text repeats once per arg
-            let text = Self::py_str(&Self::printf_unescape(&fmt));
+            let text = Self::printf_unescape(&fmt);
             if passes > 1 {
-                pieces.push(format!("({text} * {passes})"));
+                pieces.push(FPart::Raw(format!("({} * {passes})", Self::py_str(&text))));
             } else {
-                pieces.push(text);
+                pieces.push(FPart::Lit(text));
             }
         } else {
             let mut ai = 0usize;
             for _pass in 0..passes {
                 for (text, spec) in &els {
                     if let Some((_, _, _, conv)) = spec {
+                        let src = fmt_args.get(ai).copied();
                         let arg = arg_exprs.get(ai).cloned().unwrap_or_else(|| "\"\"".into());
                         ai += 1;
-                        match conv {
-                            's' => pieces.push(format!("str({arg})")),
-                            'd' | 'i' | 'u' => {
+                        // A literal `%s` arg is text: print it in place
+                        // (`f"n=5"`), never `f"n={\"5\"}"`.
+                        match (conv, src) {
+                            ('s', Some(IrExpr::Str(s, _))) => pieces.push(FPart::Lit(s.clone())),
+                            ('d' | 'i' | 'u', _) => {
                                 self.need_atoi = true;
-                                pieces.push(format!("str(__sh_atoi({arg}))"));
+                                pieces.push(FPart::Expr(format!("__sh_atoi({arg})")));
                             }
-                            _ => unreachable!("printf_parse gates the conversions"),
+                            _ => pieces.push(FPart::Expr(arg)),
                         }
                     } else {
-                        pieces.push(Self::py_str(&Self::printf_unescape(text)));
+                        pieces.push(FPart::Lit(Self::printf_unescape(text)));
                     }
                 }
             }
@@ -7127,7 +8452,7 @@ impl Render {
             _ => return self.printf_fallback(args),
         };
         match self.printf_pieces(&items) {
-            Some(pieces) => format!("sys.stdout.write({})", pieces.join(" + ")),
+            Some(pieces) => format!("sys.stdout.write({})", Self::fstring_or_concat(&pieces)),
             None => self.printf_fallback(args),
         }
     }
@@ -7247,6 +8572,75 @@ impl Render {
     /// string). Lower the common unary/binary shapes to native python;
     /// `None` = a shape we do not model (the caller keeps the subprocess
     /// fallback, so an unknown form stays rc-correct rather than wrong).
+    /// The unary file predicates python can spell, shared by the exec-argv
+    /// `test` form and the `[ … ]` string form. `p` is an already-rendered
+    /// path expression. A missing file is false in bash, so every stat is
+    /// guarded (`os.stat` would raise, and bash's `test` does not).
+    fn unary_fs_test(op: &str, p: &str) -> Option<String> {
+        Some(match op {
+            "-e" => format!("os.path.exists({p})"),
+            "-f" => format!("os.path.isfile({p})"),
+            "-d" => format!("os.path.isdir({p})"),
+            "-s" => format!("os.path.getsize({p}) > 0"),
+            "-r" => format!("os.access({p}, os.R_OK)"),
+            "-w" => format!("os.access({p}, os.W_OK)"),
+            "-x" => format!("os.access({p}, os.X_OK)"),
+            "-L" | "-h" => format!("os.path.islink({p})"),
+            "-t" => format!("os.isatty(int({p} or 0))"),
+            "-b" => Self::stat_type_test(p, "0o060000"),
+            "-c" => Self::stat_type_test(p, "0o020000"),
+            "-p" => Self::stat_type_test(p, "0o010000"),
+            "-S" => Self::stat_type_test(p, "0o140000"),
+            "-u" => Self::stat_bit_test(p, "0o4000"),
+            "-g" => Self::stat_bit_test(p, "0o2000"),
+            "-k" => Self::stat_bit_test(p, "0o1000"),
+            "-O" => format!(
+                "(os.path.exists({p}) and os.stat({p}).st_uid == os.geteuid())"
+            ),
+            "-G" => format!(
+                "(os.path.exists({p}) and os.stat({p}).st_gid == os.getegid())"
+            ),
+            "-N" => format!(
+                "(os.path.exists({p}) and (s := os.stat({p})).st_mtime > s.st_atime)"
+            ),
+            _ => return None,
+        })
+    }
+
+    /// `a -nt b` / `-ot` / `-ef` as one guarded expression (the rules live in
+    /// `shir_passes::fs_predicate`): a missing operand makes the test false,
+    /// never an exception.
+    fn binary_fs_test(op: &str, pa: &str, pb: &str) -> Option<String> {
+        use crate::shir_passes::fs_predicate::FsPredicate as P;
+        Some(match crate::shir_passes::fs_predicate::parse(op)? {
+            P::Newer => format!(
+                "(os.path.exists({pa}) and (not os.path.exists({pb}) or os.path.getmtime({pa}) > os.path.getmtime({pb})))"
+            ),
+            P::Older => format!(
+                "(os.path.exists({pb}) and (not os.path.exists({pa}) or os.path.getmtime({pa}) < os.path.getmtime({pb})))"
+            ),
+            P::SameFile => format!(
+                "(os.path.exists({pa}) and os.path.exists({pb}) and os.path.samefile({pa}, {pb}))"
+            ),
+            // two-operand flags are the only ones a binary test sees
+            P::OwnedByUid | P::OwnedByGid | P::ModifiedSinceRead => return None,
+        })
+    }
+
+    /// Render a test operand for the EXEC-ARGV `test` path. A literal
+    /// string is used directly (so `test a -nt b` renders
+    /// `os.path.exists("a")` rather than `os.path.exists(str("a"))`), and a
+    /// variable or complex expression is wrapped in `str()` for bash-like string
+    /// comparison. This mirrors what `test_value` already does for the bracket
+    /// form, and is what makes the `literal_test_predicates` witness pass.
+    fn test_operand(&mut self, item: &IrExpr) -> String {
+        if let IrExpr::Str(s, _) = item {
+            self.expr(item)
+        } else {
+            format!("str({})", self.expr(item))
+        }
+    }
+
     fn test_argv(&mut self, items: &[IrExpr]) -> Option<String> {
         // a `[ … ]` argv carries the closing bracket as its last word
         let items = match items.last() {
@@ -7271,20 +8665,14 @@ impl Render {
                     IrExpr::Str(s, _) => s.clone(),
                     _ => return None,
                 };
-                let a = self.expr(&items[1]);
+                let ap = self.test_operand(&items[1]);
                 match op.as_str() {
-                    "-z" => Some(format!("(not str({a}))")),
-                    "-n" => Some(format!("(bool(str({a})))")),
-                    "-e" => Some(format!("os.path.exists(str({a}))")),
-                    "-f" => Some(format!("os.path.isfile(str({a}))")),
-                    "-d" => Some(format!("os.path.isdir(str({a}))")),
-                    "-r" => Some(format!("os.access(str({a}), os.R_OK)")),
-                    "-w" => Some(format!("os.access(str({a}), os.W_OK)")),
-                    "-x" => Some(format!("os.access(str({a}), os.X_OK)")),
-                    "-s" => Some(format!(
-                        "(os.path.getsize(str({a})) > 0 if os.path.exists(str({a})) else False)"
-                    )),
-                    _ => None,
+                    "-z" => Some(format!("(not {ap})")),
+                    "-n" => Some(format!("(bool({ap}))")),
+                    // the file predicates come from the one shared table, so
+                    // `test -S f` / `test -O f` / `test -t 0` mean here what
+                    // they mean inside `[ … ]`
+                    _ => Self::unary_fs_test(&op, &ap),
                 }
             }
             3 => {
@@ -7294,14 +8682,14 @@ impl Render {
                 };
                 let a = self.expr(&items[0]);
                 let b = self.expr(&items[2]);
+                let ap = self.test_operand(&items[0]);
+                let bp = self.test_operand(&items[2]);
                 match op.as_str() {
-                    // string comparison: normalize both sides to text (a
-                    // numeric literal renders as a python int, and bash
-                    // compares the WORD `1`).
-                    "=" | "==" => Some(format!("(str({a}) == str({b}))")),
-                    "!=" => Some(format!("(str({a}) != str({b}))")),
+                    // string comparison: bash compares the WORD values as text
+                    // (a numeric-lifted var still compares as its string form).
+                    "=" | "==" => Some(format!("({ap} == {bp})")),
+                    "!=" => Some(format!("({ap} != {bp})")),
                     "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge" => {
-                        self.need_atoi = true;
                         let pyop = match op.as_str() {
                             "-eq" => "==",
                             "-ne" => "!=",
@@ -7310,11 +8698,16 @@ impl Render {
                             "-le" => "<=",
                             _ => ">=",
                         };
-                        Some(format!(
-                            "(__sh_atoi({a}) {pyop} __sh_atoi({b}))"
-                        ))
+                        // a numeric literal is already a python int
+                        let na = self.num_test_operand(&items[0], a);
+                        let nb = self.num_test_operand(&items[2], b);
+                        Some(format!("({na} {pyop} {nb})"))
                     }
-                    _ => None,
+                    // `test a -nt b` / `-ot` / `-ef` in the EXEC-ARGV form
+                    // (`test "$d/a" -ef "$d/a2"`): the same native verdict
+                    // the `[ … ]` string form uses, so `/usr/bin/test` is
+                    // not forked for it.
+                    _ => Self::binary_fs_test(&op, &ap, &bp),
                 }
             }
             _ => None,
@@ -7363,8 +8756,43 @@ impl Render {
     /// comparison here.
     fn test_render(&mut self, s: &str, dbl: bool) -> Option<String> {
         let toks: Vec<String> = Self::test_tokens(s);
+        // A PARENTHESIZED group is one operand for precedence: `\( … \)`
+        // (escaped, in `[ ]`) or `( … )` (in `[[ ]]`). Strip a balanced
+        // outer pair before the `-a`/`-o` split, which would otherwise see
+        // the group's own `-a` as the top-level operator
+        // (parse-complex-test-parens).
+        if toks.first().map(|t| t.as_str()) == Some("(") {
+            let mut depth = 0usize;
+            let mut close = None;
+            for (i, t) in toks.iter().enumerate() {
+                match t.as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if close == Some(toks.len() - 1) && toks.len() > 2 {
+                let inner = toks[1..toks.len() - 1].join(" ");
+                return self.test_render(&inner, dbl);
+            }
+        }
+        // `-a`/`-o` split FIRST: bash's `!` binds to a single PRIMARY, so
+        // in `! A -a B` it negates only A — negating the whole remainder
+        // inverted parse-complex-test-parens' `\( ! -h … -a -d … \)`.
         if let Some(r) = self.test_compound(&toks) {
             return Some(r);
+        }
+        // `! test` — bash negation of one primary (`[[ ! -e /x ]]`,
+        // `[[ ! -z $v ]]`, and a compound leaf `! A`).
+        if toks.first().map(|t| t.as_str()) == Some("!") && toks.len() > 1 {
+            let rest = toks[1..].join(" ");
+            return self.test_render(&rest, dbl).map(|r| format!("(not {r})"));
         }
         match toks.as_slice() {
             [a, op, b] if op == "=~" => {
@@ -7384,6 +8812,28 @@ impl Render {
                 Some(format!("bool(re.search({}, str({va})))", Self::py_str(&pat)))
             }
             [a, op, b] => {
+                // `a -nt b` / `-ot` / `-ef`: a file predicate, not an
+                // operator. Bash treats a missing operand as false (not an
+                // error), so `stat` cannot be used bare — the spellings
+                // below guard existence first (M6b).
+                if let Some(pred) = crate::shir_passes::fs_predicate::parse(op) {
+                    use crate::shir_passes::fs_predicate::FsPredicate as P;
+                    let pa = self.test_value(a);
+                    let pb = self.test_value(b);
+                    return Some(match pred {
+                        P::Newer => format!(
+                            "(os.path.exists({pa}) and (not os.path.exists({pb}) or os.path.getmtime({pa}) > os.path.getmtime({pb})))"
+                        ),
+                        P::Older => format!(
+                            "(os.path.exists({pb}) and (not os.path.exists({pa}) or os.path.getmtime({pa}) < os.path.getmtime({pb})))"
+                        ),
+                        P::SameFile => format!(
+                            "(os.path.exists({pa}) and os.path.exists({pb}) and os.path.samefile({pa}, {pb}))"
+                        ),
+                        // two-operand flags are the only ones this arm sees
+                        P::OwnedByUid | P::OwnedByGid | P::ModifiedSinceRead => return None,
+                    });
+                }
                 let py_op = match op.as_str() {
                     "-gt" => ">",
                     "-lt" => "<",
@@ -7391,6 +8841,11 @@ impl Render {
                     "-le" => "<=",
                     "-eq" | "=" | "==" => "==",
                     "-ne" | "!=" => "!=",
+                    // `[[ "a" < "b" ]]` and, escaped, `[ "a" \< "b" ]`:
+                    // LEXICOGRAPHIC string comparison (bash's `>`/`<` in a
+                    // test is strcoll, never numeric).
+                    "<" => "<",
+                    ">" => ">",
                     _ => return None,
                 };
                 // `==`/`!=` with a glob metachar on ONE side is pattern
@@ -7416,10 +8871,24 @@ impl Render {
                         // `?(..)` into operators, nocasematch folds case.
                         // `__sh_glob_match` is the one place that reads
                         // that state (see the preamble block).
-                        self.need_glob_match = true;
-                        let pv = self.test_value(if ag { b } else { a });
-                        let pp = self.test_value(if ag { a } else { b });
-                        let m = format!("__sh_glob_match({pv}, {pp})");
+                        let (val_tok, pat_tok) = if ag { (b, a) } else { (a, b) };
+                        let pv = self.test_value(val_tok);
+                        // A LITERAL pattern with no construct the matcher would
+                        // rewrite, in a program that never runs `shopt`: emit the
+                        // dispatcher's own last line and let the matcher go.
+                        let lit = Self::pattern_text(pat_tok)
+                            .filter(|t| Self::has_glob(t) && self.lower_literal_glob(t));
+                        let m = match lit {
+                            Some(t) => {
+                                self.need_fnmatch = true;
+                                format!("fnmatch.fnmatchcase({pv}, {})", Self::py_str(&t))
+                            }
+                            None => {
+                                self.need_glob_match = true;
+                                let pp = self.test_value(pat_tok);
+                                format!("__sh_glob_match({pv}, {pp})")
+                            }
+                        };
                         if op == "!=" {
                             return Some(format!("(not {m})"));
                         }
@@ -7450,21 +8919,58 @@ impl Render {
                 // text (eq-string-num-var.sh — a bare `==` between a str
                 // var and the int literal 2 would always fail).
                 if matches!(op.as_str(), "-gt" | "-lt" | "-ge" | "-le" | "-eq" | "-ne") {
-                    self.need_atoi = true;
-                    Some(format!("(__sh_atoi({va}) {py_op} __sh_atoi({vb}))"))
+                    let na = self.num_text_operand(a, va);
+                    let nb = self.num_text_operand(b, vb);
+                    Some(format!("({na} {py_op} {nb})"))
                 } else {
                     Some(format!("(str({va}) {py_op} str({vb}))"))
                 }
             }
             [flag, v] if flag == "-n" => Some(format!("({})", self.test_value(v))),
             [flag, v] if flag == "-z" => Some(format!("(not {})", self.test_value(v))),
-            [flag, v] if matches!(flag.as_str(), "-f" | "-d" | "-e" | "-s") => {
+            [flag, v]
+                if matches!(
+                    flag.as_str(),
+                    "-f" | "-d" | "-e" | "-s" | "-r" | "-w" | "-x" | "-L" | "-h" | "-t"
+                        | "-b" | "-c" | "-p" | "-S" | "-u" | "-g" | "-k" | "-O" | "-G"
+                        | "-N"
+                ) =>
+            {
                 let p = self.test_value(v);
                 match flag.as_str() {
                     "-f" => Some(format!("os.path.isfile({p})")),
                     "-d" => Some(format!("os.path.isdir({p})")),
                     "-e" => Some(format!("os.path.exists({p})")),
                     "-s" => Some(format!("os.path.getsize({p}) > 0")),
+                    // `-r`/`-w`/`-x` are ACCESS checks (as the invoking user),
+                    // not mode-bit reads — root reads a 000 file.
+                    "-r" => Some(format!("os.access({p}, os.R_OK)")),
+                    "-w" => Some(format!("os.access({p}, os.W_OK)")),
+                    "-x" => Some(format!("os.access({p}, os.X_OK)")),
+                    "-L" | "-h" => Some(format!("os.path.islink({p})")),
+                    // `-t` — the fd is a terminal (`[ -t 1 ]`)
+                    "-t" => Some(format!("os.isatty(int({p} or 0))")),
+                    // File-TYPE and mode-bit tests: the answer is the file
+                    // type field of st_mode (or a mode bit). A missing file
+                    // is false in bash, and `os.stat` would raise.
+                    "-b" => Some(Self::stat_type_test(&p, "0o060000")),
+                    "-c" => Some(Self::stat_type_test(&p, "0o020000")),
+                    "-p" => Some(Self::stat_type_test(&p, "0o010000")),
+                    "-S" => Some(Self::stat_type_test(&p, "0o140000")),
+                    "-u" => Some(Self::stat_bit_test(&p, "0o4000")),
+                    "-g" => Some(Self::stat_bit_test(&p, "0o2000")),
+                    "-k" => Some(Self::stat_bit_test(&p, "0o1000")),
+                    // owner / group / mtime newer than atime: a missing
+                    // file is false in bash, and `os.stat` would raise.
+                    "-O" => Some(format!(
+                        "(os.path.exists({p}) and os.stat({p}).st_uid == os.geteuid())"
+                    )),
+                    "-G" => Some(format!(
+                        "(os.path.exists({p}) and os.stat({p}).st_gid == os.getegid())"
+                    )),
+                    "-N" => Some(format!(
+                        "(os.path.exists({p}) and (s := os.stat({p})).st_mtime > s.st_atime)"
+                    )),
                     _ => None,
                 }
             }
@@ -7568,6 +9074,35 @@ impl Render {
             }
             _ => false,
         })
+    }
+
+    /// Every leaf of a `&&`/`||` chain is an external command (or the
+    /// `builtin` dialect of one), so the chain renders natively — no shell
+    /// TEXT is needed to spell it.
+    fn chain_is_exec(e: &IrExpr) -> bool {
+        match e {
+            IrExpr::BinOp { op, lhs, rhs } => {
+                matches!(op, crate::ir::BinOpKind::And | crate::ir::BinOpKind::Or)
+                    && Self::chain_is_exec(lhs)
+                    && Self::chain_is_exec(rhs)
+            }
+            IrExpr::Call { func, args } => {
+                matches!(func.as_str(), "exec" | "builtin")
+                    && matches!(args.first(), Some(IrExpr::Str(..)))
+            }
+            _ => false,
+        }
+    }
+
+    /// `[ -b f ]`/`-c`/`-p`/`-S`: the file-type field of st_mode. A path
+    /// that does not exist is FALSE in bash (not an error).
+    fn stat_type_test(p: &str, ty: &str) -> String {
+        format!("(os.path.exists({p}) and (os.stat({p}).st_mode & 0o170000) == {ty})")
+    }
+
+    /// `[ -u f ]`/`-g`/`-k`: one mode bit (setuid/setgid/sticky).
+    fn stat_bit_test(p: &str, bit: &str) -> String {
+        format!("(os.path.exists({p}) and (os.stat({p}).st_mode & {bit}) != 0)")
     }
 
     /// True when an expression is one of the native command lowerings that
@@ -7720,13 +9255,13 @@ impl Render {
     /// `os.listdir` for ls) — no child process. Bash strips the trailing
     /// newlines, which each arm reproduces. Literal operands only: a dynamic
     /// path would have to be evaluated twice.
-    /// `$(command -v NAME…)` / `$(command -V NAME…)` — a NAME LOOKUP, not
-    /// a program to run. `command` is a builtin in bash; execing it found
-    /// nothing (heredoc-binary-data probed for its interpreter with
-    /// `command -v "${1:-python3}"` and got an empty string, so it printed
-    /// its usage error and exited 4). `__sh_which` mirrors bash's answer:
-    /// the resolved path for an external, the name for a builtin, nothing
-    /// for a miss.
+    /// `command -v NAME…` — a NAME LOOKUP, not a program to run. `command`
+    /// is a builtin in bash; execing it found nothing (heredoc-binary-data
+    /// probed for its interpreter with `command -v "${1:-python3}"` and got
+    /// an empty string, so it printed its usage error and exited 4).
+    /// `__sh_which` mirrors bash's answer: the resolved path for an
+    /// external, the name for a builtin/function, nothing for a miss, and
+    /// status 0 when any name resolved.
     fn command_v(&mut self, args: &[IrExpr]) -> Option<String> {
         let Some(IrExpr::Str(w, _)) = args.first() else {
             return None;
@@ -7740,7 +9275,10 @@ impl Render {
         let Some(IrExpr::Str(flag, _)) = items.first() else {
             return None;
         };
-        if flag != "-v" && flag != "-V" || items.len() < 2 {
+        // `-v` prints the path (or the builtin/function NAME) and rc 1 on a
+        // miss, which is `__sh_which` exactly. `-V` prints a DESCRIPTION, so
+        // it keeps the shell line.
+        if flag != "-v" || items.len() < 2 {
             return None;
         }
         let names: Vec<String> = items[1..].iter().map(|a| self.expr(a)).collect();
@@ -8041,6 +9579,18 @@ impl Render {
         // `__sh_exec(["let", …])` — arithmetic-equality.sh).
         if Self::is_plain_name(name) {
             self.need_atoi = true;
+            // A name the program never writes has NO python binding; read
+            // the environment fold like the Arith walker does, instead of
+            // emitting a bare name that NameErrors on that branch (the
+            // `[[ $x =~ … && (( n > 0 )) ]]` / `[ -n "$l" ] && (( n < m ))`
+            // arms the static gate baselined).
+            if !self.written.contains(name) && !self.store_written.contains(name) {
+                return Some(format!(
+                    "__sh_atoi(os.environ.get({}, {}))",
+                    Self::py_str(name),
+                    Self::py_str("")
+                ));
+            }
             return Some(format!("__sh_atoi({})", self.py_ident(name)));
         }
         None
@@ -8390,7 +9940,18 @@ impl Render {
             let name_py = self.py_ident(&name);
             self.written.insert(name.clone());
             match val {
-                Some(v) => self.emit(&format!("{name_py} = {v}")),
+                Some(v) => {
+                    // A HOMED local (`local n=$1`, every read arithmetic) is
+                    // a python int, so the text->number boundary is crossed
+                    // HERE, once, instead of at each of its reads.
+                    let v = if self.homed.contains(&name) {
+                        self.need_atoi = true;
+                        format!("__sh_atoi({v})")
+                    } else {
+                        v
+                    };
+                    self.emit(&format!("{name_py} = {v}"))
+                }
                 None => self.emit(&format!("{name_py} = \"\"")),
             }
         }
@@ -8556,6 +10117,10 @@ impl Render {
         Some(format!("{} () \n{{ \n{}\n}}", name, lines.join("\n")))
     }
 
+    /// A bulk array initializer as a python RHS. A list TEMPLATE is already
+    /// a fresh list (bash copies an array by value, so no `list()` wrapper is
+    /// needed); every other operand (`_sh_args`, `sys.argv[1:]`, a Var) is
+    /// copied so the by-value semantics survive.
     fn array_init_expr(&mut self, e: &IrExpr) -> String {
         if let IrExpr::Call { func, args } = e {
             if func == "listVar" {
@@ -8570,7 +10135,12 @@ impl Render {
                 }
             }
         }
-        self.expr(e)
+        let v = self.expr(e);
+        if matches!(e, IrExpr::Array(_)) {
+            v
+        } else {
+            format!("list({v})")
+        }
     }
 
     fn render_declare_call(&mut self, args: &[IrExpr]) -> String {
@@ -8613,8 +10183,12 @@ impl Render {
                 let attrs = self.decl_flags.get(&nm).cloned().unwrap_or_default();
                 let py = self.py_ident(&nm);
                 self.emit(&format!(
-                    "print({} + chr(34) + str(globals().get({}, \"\")) + chr(34))",
-                    Self::py_str(&format!("declare -{attrs} {nm}=")),
+                    // An f-string with a `'` delimiter, so the two quotes
+                    // bash prints around the value are literal text and the
+                    // field can keep its own `"`. `chr(34)` concatenation
+                    // was the last hand-written `+ str(` site.
+                    "print(f'{}\"{{globals().get({}, \"\")}}\"')",
+                    Self::fstr_lit(&format!("declare -{attrs} {nm}="), '\''),
                     Self::py_str(&py)
                 ));
             }
@@ -8678,12 +10252,15 @@ impl Render {
                                 pure = false;
                             }
                             if pure {
+                                self.list_init.insert(name.to_string());
                                 self.emit(&format!("{name_py} = {{{}}}", pairs.join(", ")));
                             } else {
-                                self.emit(&format!("{name_py} = list({elems})"));
+                                self.list_init.insert(name.to_string());
+                                self.emit(&format!("{name_py} = {elems}"));
                             }
                         } else {
-                            self.emit(&format!("{name_py} = list({elems})"));
+                            self.list_init.insert(name.to_string());
+                            self.emit(&format!("{name_py} = {elems}"));
                         }
                     }
                     continue;
@@ -8811,7 +10388,52 @@ impl Render {
         let mut toks: Vec<String> = Vec::new();
         let mut word = String::new();
         let mut chars = s.chars().peekable();
+        // A PARAMETER EXPANSION or command substitution is ONE operand even
+        // when its text contains spaces: `[ ${MAXWAIT% *} -gt ${MAXWAIT#* } ]`
+        // is a 3-token numeric test, and `[[ $(uname -r) == 5.4.* ]]` a
+        // 3-token glob compare. Splitting `${MAXWAIT%` / `*}` produced
+        // unparseable tests, so both fell back to a `__sh_bash` re-entry.
+        // `nest` counts the braces/parens opened since `$`; quotes hold
+        // their content whole.
+        let mut nest = 0usize;
+        let mut quote: Option<char> = None;
         while let Some(c) = chars.next() {
+            if let Some(q) = quote {
+                word.push(c);
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(n) = chars.next() {
+                        word.push(n);
+                    }
+                }
+                continue;
+            }
+            if nest > 0 {
+                word.push(c);
+                match c {
+                    '{' | '(' => nest += 1,
+                    '}' | ')' => nest -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if c == '$' {
+                if let Some(&n) = chars.peek() {
+                    if n == '{' || n == '(' {
+                        chars.next();
+                        word.push('$');
+                        word.push(n);
+                        nest = 1;
+                        continue;
+                    }
+                }
+            }
+            if c == '"' || c == '\'' {
+                quote = Some(c);
+                word.push(c);
+                continue;
+            }
             match c {
                 '=' => {
                     if chars.peek() == Some(&'=') {
@@ -8860,6 +10482,20 @@ impl Render {
                     }
                     toks.push(c.to_string());
                 }
+                // An ESCAPED grouping/operator char is that operator: the
+                // backslash is what makes `<`/`>` a comparison inside `[ ]`
+                // rather than a redirect, and `\(`/`\)` group a compound
+                // test. Any other escape stays in the word (`\[`).
+                '\\' => match chars.peek().copied() {
+                    Some(n @ ('(' | ')' | '<' | '>')) => {
+                        chars.next();
+                        if !word.is_empty() {
+                            toks.push(std::mem::take(&mut word));
+                        }
+                        toks.push(n.to_string());
+                    }
+                    _ => word.push('\\'),
+                },
                 c if c.is_whitespace() => {
                     if !word.is_empty() {
                         toks.push(std::mem::take(&mut word));
@@ -8916,20 +10552,223 @@ impl Render {
     /// status after assignment, echo/printf, cd, and the no-op builtins).
     /// Unconditional: the program ends with `sys.exit(__sh_rc)`, so the
     /// register must be right even with no `$?` reader in the source.
+    /// Is this statement's status store deferred to its single reader?
+    /// `status_site` bound the reader to the previous statement, so the value
+    /// can be evaluated at the read instead of stored and loaded.
+    fn deferring(&self) -> bool {
+        self.defer_stmt.is_some()
+            && self.cur_stmt == self.defer_stmt
+            && self.depth == self.rc_base_depth
+    }
+
+    /// Stash the producer's status expression instead of storing it.
+    fn defer_store(&mut self, expr: String) {
+        self.pending_status = Some(expr);
+        self.pending_from = self.cur_stmt;
+        // a deferred store is still a status write: the "provably 0" claim
+        // does not survive it
+        self.rc_zero = false;
+    }
+
+    /// Emit a deferred store after all — the reader did not take it, or a
+    /// second store superseded it. A deferral must never drop a side effect.
+    fn flush_pending(&mut self) {
+        self.pending_from = None;
+        if let Some(expr) = self.pending_status.take() {
+            self.emit(&format!("__sh_rc = {expr}"));
+            self.rc_zero = false;
+        }
+    }
+
+    /// Defer this store when the statement is bound and nothing is pending;
+    /// a second store in the same statement supersedes (and flushes) the
+    /// first. True = the store was deferred.
+    fn try_defer(&mut self, expr: &str) -> bool {
+        if !self.deferring() {
+            return false;
+        }
+        if self.pending_status.is_some() {
+            self.flush_pending();
+            return false;
+        }
+        self.defer_store(expr.to_string());
+        true
+    }
+
+    /// The bound `$?` value, when this statement is the reader `status_site`
+    /// bound to the previous statement's status expression.
+    fn take_bound_status(&mut self) -> Option<String> {
+        if self.depth != self.rc_base_depth || self.in_function > 0 {
+            return None;
+        }
+        let idx = self.cur_stmt?;
+        // the pending value must belong to the statement THIS read was bound
+        // to (a function body's statement index can coincide with a
+        // top-level one)
+        if self.bound_reader.get(idx).copied().flatten() != self.pending_from {
+            return None;
+        }
+        self.pending_status.take()
+    }
+
     fn rc_reset(&mut self) {
+        if !self.rc_live() {
+            return;
+        }
+        // A success-reset is NOT deferred: a `0` needs no store at all (the
+        // fold below records it, and a later `$?` read folds to the literal),
+        // so deferring it would only replace a line that was already absent
+        // with an explicit one.
+        // Record the value instead of emitting the store: every `$?` read
+        // until the next status write folds to the literal 0 (identical
+        // semantics — the register really does hold 0 there), so a store no
+        // reader observes is never written in the first place. Only at the
+        // statement's own depth: a store inside a branch or loop body has to
+        // be real, because its value is read after the compound merges.
+        if self.rc_fold && self.depth == self.rc_base_depth {
+            self.rc_zero = true;
+        } else {
+            self.emit("__sh_rc = 0");
+        }
+    }
+
+    /// Is the register unobservable from here — no `$?` read and no exit
+    /// code can reach this store before the next one overwrites it?
+    fn rc_dead(&self) -> bool {
+        !self.rc_live()
+    }
+
+
+    /// Should a status store/effect be *recorded*? A store is live when a
+    /// later `$?` read (or the exit code) can observe it before the next
+    /// store (shared `status_store_liveness`). In lazy mode nothing is
+    /// recorded; in TAIL mode (no reader, unquiet last statement) only the
+    /// last top-level statement's own stores survive.
+    fn rc_live(&self) -> bool {
+        match self.cur_stmt {
+            Some(i) => self.rc_live_stmt.get(i).copied().unwrap_or(self.rc_body_live),
+            None => self.rc_body_live,
+        }
+    }
+
+    /// `rc_reset`, but the store is committed immediately: a loop body runs
+    /// many times, so the "register is 0" claim only holds for the first
+    /// iteration — later ones observe the previous iteration's status.
+    fn rc_reset_now(&mut self) {
+        if !self.rc_live() {
+            self.rc_zero = false;
+            return;
+        }
+        // The register already provably holds 0 on this path (the program
+        // starts at 0, or the previous statement recorded a reset): the
+        // committed store would write the value that is already there.
+        if self.rc_zero {
+            return;
+        }
         self.emit("__sh_rc = 0");
+    }
+
+    /// Record a status store from a statement arm. Suppressed in lazy mode:
+    /// with no `$?` reader and a provably-successful last statement, nothing
+    /// observes it (the process exits 0).
+    fn rc_set(&mut self, line: &str) {
+        if self.rc_live() {
+            if let Some(expr) = line.trim_start().strip_prefix("__sh_rc = ") {
+                if self.try_defer(expr) {
+                    return;
+                }
+            }
+            self.emit(line);
+        }
+    }
+
+    /// The value-returning capture helpers whose child status lands in
+    /// `__sh_rc` (`__sh_capture_out` is the C out-param channel and leaves
+    /// the register alone). Enumerated once: a guard that re-spells them can
+    /// miss a new one, which is how `__sh_cap_file` was absent from
+    /// `rc_reset_if_native` (the assignment then cleared the status it had
+    /// just recorded).
+    const RC_CAPTURE_CALLS: &'static [&'static str] =
+        &["__sh_cap(", "__sh_cap_fd(", "__sh_cap_file("];
+
+    /// Does this rendered VALUE come from a helper that records `$?`?
+    fn is_rc_capture(x: &str) -> bool {
+        Self::RC_CAPTURE_CALLS.iter().any(|h| x.starts_with(h))
+    }
+
+    /// Is this rendered value TEXT that a `$( … )` in word position must
+    /// field-split? The capture helpers return the captured text, a
+    /// parenthesized captured expression (a pipeline body) is text too, and
+    /// `__sh_which` (`$(command -v …)`) returns the same kind of string, so
+    /// they all split the same way. A `__sh_bash(...)` CompletedProcess does
+    /// not (its stdout needs decoding first).
+    fn is_capture_text(x: &str) -> bool {
+        Self::is_rc_capture(x)
+            || x.starts_with("__sh_cv")
+            || x.starts_with("__sh_which(")
+            || x.starts_with('(')
+    }
+
+    /// Does this rendered TEXT (a line, an RHS) mention such a helper?
+    fn mentions_rc_capture(x: &str) -> bool {
+        Self::RC_CAPTURE_CALLS.iter().any(|h| x.contains(h))
+    }
+
+    /// Whether the capture helpers must record the child's status: a later
+    /// `$?` read reaches one of the capture sites, or a runtime body reads
+    /// the register. One place for the three helpers that share the rule.
+    fn cap_keeps_rc(&self) -> bool {
+        self.force_capture_rc
+            || crate::shir_passes::status_register::capture_keeps_register(&self.rc_capture_sites)
+            || crate::shir_passes::status_register::preamble_reads_register(
+                self.sh2_calls
+                    .iter()
+                    .filter_map(|n| Render::runtime_body(n.as_str())),
+            )
+    }
+
+    /// A statement whose EXPRESSION is the side effect (an external command,
+    /// a fallible builtin, a test used for its status). The status store and
+    /// the effect share one line in the classic form; in lazy mode the
+    /// effect must still run, so the bare expression is emitted.
+    fn rc_effect(&mut self, x: &str) {
+        if self.rc_live() {
+            if self.try_defer(x) {
+                return;
+            }
+            self.emit(&format!("__sh_rc = {x}"));
+        } else {
+            self.emit(x);
+        }
+    }
+
+    /// A boolean-valued effect (a test, `&&`/`||` chain, fallible builtin):
+    /// shell status is `0` for true and `1` for false — NOT the truthy value
+    /// itself (which is `1` in Python and would invert the exit code).
+    fn rc_bool(&mut self, x: &str) {
+        if self.rc_live() {
+            if self.try_defer(&format!("0 if ({x}) else 1")) {
+                return;
+            }
+            self.emit(&format!("__sh_rc = 0 if ({x}) else 1"));
+        } else {
+            self.emit(x);
+        }
     }
 
     /// Reset `$?` after an assignment whose RHS is a native value (see
     /// the Assign arm: a capture/external RHS owns the status itself).
     fn rc_reset_if_native(&mut self, rhs: &str) {
-        if !rhs.contains("__sh_cap(")
-            && !rhs.contains("__sh_cap_fd(")
+        if !Self::mentions_rc_capture(rhs)
             && !rhs.contains("__sh_exec(")
             && !rhs.contains("__sh_bash(")
             && !rhs.contains("subprocess.")
         {
             self.rc_reset();
+        } else {
+            // The capture/external helper records the real rc itself (0 on
+            // success, the command's rc otherwise): nothing here proves 0.
+            self.rc_zero = false;
         }
     }
 
@@ -8959,6 +10798,41 @@ impl Render {
     /// A test operand: `"$y"`/`$y`/`y` (typed var) → ident; a number →
     /// literal; a native-written name (a lifted temp) → ident; otherwise a
     /// quoted string.
+    /// One side of a NUMERIC shell comparison: bash coerces the text, but a
+    /// literal is already a Python int, so the `__sh_atoi` call (and its
+    /// runtime lookup) is skipped for `5`, `-2`, `$(( 1 + 2 ))`.
+    /// Same for a shell-word operand that reaches this arm as TEXT (the
+    /// `[ 5 -gt 3 ]` form): a pure decimal needs no coercion.
+    fn num_text_operand(&mut self, t: &str, code: String) -> String {
+        let t = t.trim();
+        let digits = t.strip_prefix('-').unwrap_or(t);
+        // a leading zero is NOT a plain decimal (`010` is octal to bash's
+        // `-eq` coercion path), so only canonical digits skip the helper
+        let canonical = !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && (digits.len() == 1 || !digits.starts_with('0'));
+        if canonical {
+            code
+        } else {
+            self.need_atoi = true;
+            format!("__sh_atoi({code})")
+        }
+    }
+
+    fn num_test_operand(&mut self, e: &IrExpr, code: String) -> String {
+        let literal = match e {
+            IrExpr::Int(_) => true,
+            IrExpr::Arith(a, _) => matches!(a.as_ref(), ArithAst::Num(_)),
+            _ => false,
+        };
+        if literal {
+            code
+        } else {
+            self.need_atoi = true;
+            format!("__sh_atoi({code})")
+        }
+    }
+
     fn test_value(&mut self, t: &str) -> String {
         // A QUOTED operand is a string even when it looks like a number:
         // bash `[ "10" = "010" ]` compares TEXT (distinct), so the numeric
@@ -8981,11 +10855,20 @@ impl Render {
             None => (t, false),
         };
         if t == "?" {
+            // bound to the statement before it (shared `status_site`): the
+            // producer's status expression IS this value
+            if let Some(v) = self.take_bound_status() {
+                return format!("({v})");
+            }
             // `$?` — the exit status of the last command. The python
             // subset tracks no statement statuses; the runtime var defaults
             // to 0 (success) and statement-position test/and/or/true/false
             // expressions update it (bash-correct for the `cmd; [ $? -eq 0 ]`
-            // idiom — the corpus shape).
+            // idiom — the corpus shape). A provably-0 register folds to the
+            // literal (same int the reset would have stored).
+            if self.rc_zero {
+                return "0".into();
+            }
             self.need_rc = true;
             return "__sh_rc".into();
         }
@@ -9132,6 +11015,12 @@ impl Render {
                         .trim_end_matches('}')
                         .to_string();
                     if Self::is_plain_name(&name) {
+                        // A homed name is ALREADY a python int (the shared
+                        // int_homed_scalars verdict): an atoi round-trip
+                        // would be a no-op the reader has to decode.
+                        if self.homed.contains(&name) {
+                            return self.py_ident(&name);
+                        }
                         self.need_atoi = true;
                         return format!("__sh_atoi({})", self.py_ident(&name));
                     }
@@ -9212,7 +11101,68 @@ impl Render {
 
     /// `cmd <a >b` as an expression: a native run whose redirections are
     /// opened first, so a missing input file is status 1 like bash.
+    /// `echo "text" > file` as an `&&`/`||` operand (018_grep_params):
+    /// `/bin/echo` is a real program that prints what the builtin would for a
+    /// literal argv, and `__sh_redirect_run` takes the argv PLUS the fd table
+    /// — so the operand runs without a `bash -c` capture and writes echo's
+    /// own trailing newline (the capture path lost it, because a capture
+    /// strips newlines). ONLY one fd-1 `w`/`a` FILE target qualifies;
+    /// anything else keeps the runtime path.
+    fn echo_redirect_run(&mut self, args: &[IrExpr]) -> Option<String> {
+        let inner = match args.first()? {
+            IrExpr::Arrow(a) => a,
+            _ => return None,
+        };
+        let [IrStmt::Expr(IrExpr::Call { func, args: cargs })] = inner.as_slice() else {
+            return None;
+        };
+        if func != "exec" && func != "builtin" {
+            return None;
+        }
+        let words = crate::shir_passes::run_spec::execable_echo_argv(cargs)?;
+        let mut reds: Vec<(String, String)> = Vec::new();
+        for spec in args.iter().skip(1) {
+            let items: Vec<&IrExpr> = match spec {
+                IrExpr::Array(el) => el.iter().collect(),
+                o => vec![o],
+            };
+            for sp in items {
+                let IrExpr::Object(kv) = sp else { return None };
+                let (mut fd, mut mode, mut target) = (0i32, "w".to_string(), None);
+                for (k, v) in kv {
+                    match (k.as_str(), v) {
+                        ("fd", IrExpr::Int(n)) => fd = *n as i32,
+                        ("mode", IrExpr::Str(m, _)) => mode = m.clone(),
+                        ("target", t) => target = Some(t.clone()),
+                        _ => {}
+                    }
+                }
+                if fd != 1 || (mode != "w" && mode != "a") {
+                    return None;
+                }
+                if matches!(&target, Some(IrExpr::Str(t, _)) if t.starts_with('&')) {
+                    return None;
+                }
+                let t = self.expr(target.as_ref()?);
+                reds.push((mode, t));
+            }
+        }
+        if reds.len() != 1 {
+            return None;
+        }
+        let argv: Vec<String> = words.iter().map(|w| Self::py_str(w)).collect();
+        let (mode, t) = &reds[0];
+        self.need_redirect_run = true;
+        self.need_subprocess = true;
+        Some(format!(
+            "(__sh_redirect_run([{}], [(1, {}, {t})]) == 0)",
+            argv.join(", "),
+            Self::py_str(mode)
+        ))
+    }
+
     fn redirect_expr(&mut self, args: &[IrExpr]) -> Option<String> {
+
         let inner = match args.first()? {
             IrExpr::Arrow(a) => a.clone(),
             _ => return None,
@@ -9329,10 +11279,43 @@ impl Render {
     }
 
     fn block(&mut self, stmts: &[IrStmt]) {
+        self.block_inner(stmts, false);
+    }
+
+    /// `block` for a function BODY: its statements are indexed from 0 in
+    /// `cur_stmt` so the body's own liveness vector applies (a `local
+    /// ec=$?` localises to the body, not the enclosing script).
+    fn body_block(&mut self, stmts: &[IrStmt]) {
+        self.block_inner(stmts, true);
+    }
+
+    /// `block` for the body of a LIVE compound statement (`if`/`case`/loop),
+    /// whose arm has already cleared `$?`: the list's own reads and stores
+    /// localise, so a store inside it that nothing observes is dropped.
+    /// Everywhere else (lazy/tail mode, a dead statement) the enclosing
+    /// discipline applies unchanged.
+    fn live_block(&mut self, stmts: &[IrStmt]) {
+        if !self.rc_live() {
+            self.block(stmts);
+            return;
+        }
+        let live =
+            crate::shir_passes::status_reads::list_liveness(stmts).unwrap_or_default();
+        let saved_live = std::mem::replace(&mut self.rc_live_stmt, live);
+        let saved_cur = self.cur_stmt;
+        self.block_inner(stmts, true);
+        self.cur_stmt = saved_cur;
+        self.rc_live_stmt = saved_live;
+    }
+
+    fn block_inner(&mut self, stmts: &[IrStmt], indexed: bool) {
         let mut scratch = Vec::new();
         std::mem::swap(&mut self.out, &mut scratch);
         self.depth += 1;
-        for s in stmts {
+        for (i, s) in stmts.iter().enumerate() {
+            if indexed {
+                self.cur_stmt = Some(i);
+            }
             self.stmt(s);
         }
         self.depth -= 1;
@@ -9352,6 +11335,34 @@ impl Render {
     }
 
     fn stmt(&mut self, s: &IrStmt) {
+        let outer = self.rc_in_stmt;
+        if !outer {
+            self.rc_base_depth = self.depth;
+        }
+        self.rc_in_stmt = true;
+        self.stmt_inner(s);
+        self.rc_in_stmt = outer;
+        // A compound statement's status is path-dependent, and its arms'
+        // resets only hold on the path that took them: never claim the
+        // register still holds 0 after one.
+        if !matches!(
+            s,
+            IrStmt::Assign { .. }
+                | IrStmt::Declare { .. }
+                | IrStmt::DeclareArray { .. }
+                | IrStmt::Output { .. }
+                | IrStmt::WriteFile { .. }
+                | IrStmt::Expr(_)
+                | IrStmt::Exit(_)
+                // `{ … }` renders inline in the ENCLOSING list: no merge, so
+            // its last statement's claim still holds.
+            | IrStmt::Block(_)
+        ) {
+            self.rc_zero = false;
+        }
+    }
+
+    fn stmt_inner(&mut self, s: &IrStmt) {
         // A redirect-wrapped command in the Call dialect (`cmd 2>/dev/null`,
         // `cat <<EOF`, `n=$((…)) 2>/dev/null && …`) must become the real
         // Redirect STATEMENT, whose heredoc/stdin/file arms can render it.
@@ -9375,7 +11386,7 @@ impl Render {
                 // expression-assignment, so the Expr(Arith) form must
                 // become a real statement (the arith() expression path can
                 // only stub it).
-                if let IrExpr::Arith(a) = e {
+                if let IrExpr::Arith(a, _) = e {
                     if let ArithAst::IncDec { var, delta, prefix } = &**a {
                         let name = self.py_ident(var);
                         let d = delta.unsigned_abs();
@@ -9400,11 +11411,11 @@ impl Render {
                         };
                         if *prefix {
                             self.emit(&format!("{coerce}{name} {py_op}= {rhs}"));
-                            self.emit(&format!("__sh_rc = 0 if {name} else 1"));
+                            self.rc_set(&format!("__sh_rc = 0 if {name} else 1"));
                         } else {
                             self.emit(&format!("__sh_old = {name}"));
                             self.emit(&format!("{coerce}{name} {py_op}= {rhs}"));
-                            self.emit("__sh_rc = 0 if __sh_old else 1");
+                            self.rc_set("__sh_rc = 0 if __sh_old else 1");
                         }
                         return;
                     }
@@ -9434,7 +11445,7 @@ impl Render {
                         }
                         // the assigned VALUE is the status (bash ((x = 0))
                         // is rc 1) — same rule as the IncDec arm above.
-                        self.emit(&format!("__sh_rc = 0 if {name} else 1"));
+                        self.rc_set(&format!("__sh_rc = 0 if {name} else 1"));
                         return;
                     }
                 }
@@ -9527,7 +11538,10 @@ impl Render {
                     };
                     if is_status {
                         let x = self.expr(e);
-                        self.emit(&format!("__sh_rc = 0 if ({x}) else 1"));
+                        // the test/false/&& chain may have side effects
+                        // (a function call, a grep), so lazy mode emits the
+                        // bare expression instead of dropping it.
+                        self.rc_bool(&x);
                         return;
                     }
                 }
@@ -9541,7 +11555,7 @@ impl Render {
                         if let Some(run) = self.pipeline_run(args) {
                             self.emit(&format!("__sh_pr = {run}"));
                             self.emit("sys.stdout.write(__sh_pr.stdout.decode())");
-                            self.emit("__sh_rc = __sh_pr.returncode");
+                            self.rc_set("__sh_rc = __sh_pr.returncode");
                             return;
                         }
                         // `producer | while read V; do … done`: replay the
@@ -9608,13 +11622,13 @@ impl Render {
                 if (x.starts_with("__sh_exec([") && x.ends_with("])"))
                     || Self::is_native_rc(&x)
                 {
-                    self.emit(&format!("__sh_rc = {x}"));
+                    self.rc_effect(&x);
                     return;
                 }
                 // a fallible builtin (`__sh_ok(os.chdir, …)` → bool):
                 // record rc 0/1 like the __sh_exec rule above.
                 if x.starts_with("__sh_ok(") {
-                    self.emit(&format!("__sh_rc = 0 if {x} else 1"));
+                    self.rc_bool(&x);
                     return;
                 }
                 // a failed `$(( ))` expansion aborts the whole command
@@ -9633,7 +11647,7 @@ impl Render {
                 }
                 self.emit(&format!("{x}"));
                 if Self::stmt_resets_rc(&x) {
-                    self.emit("__sh_rc = 0");
+                    self.rc_reset();
                 }
             }
             IrStmt::Assign { targets, expr, asm, .. } => {
@@ -9696,6 +11710,7 @@ impl Render {
                                 }
                             };
                             if !known {
+                                self.list_init.insert(base.to_string());
                                 self.emit(&format!("{m} = {{}}"));
                             }
                             self.emit(&format!("{m}[{key}] = {rhs}"));
@@ -9709,6 +11724,7 @@ impl Render {
                         // name = 0), and an unwritten base starts empty.
                         let idx = "0".to_string();
                         if !known {
+                            self.list_init.insert(base.to_string());
                             self.emit(&format!("{m} = []"));
                         }
                         self.emit(&format!(
@@ -9719,10 +11735,94 @@ impl Render {
                         return;
                     }
                 }
+                // W6 containers: a BULK LIST DEFINE is a python list
+                // LITERAL, and the assign target is written exactly once. The
+                // generic expression path spells `setArray` as a full
+                // statement (`a = list([...])`), which the wrapper then
+                // prefixed with the target again — `a = a = list([...])`.
+                // `list(...)` around a template of literals is noise; a
+                // non-literal operand (a `listVar` splice) keeps `list()` so
+                // the shell's by-value array copy survives.
+                if let IrExpr::Call { func, args } = expr {
+                    if func == "setArray" {
+                        // The store target IS the defined array; anything
+                        // else is a shape this arm does not own.
+                        if let Some(IrExpr::Str(nm, _)) = args.first() {
+                          if nm == &t.var {
+                            let m = self.py_ident(nm);
+                            let empty_lit = matches!(
+                                args.get(1),
+                                Some(IrExpr::Array(items)) if items.is_empty()
+                            );
+                            let rhs = match args.get(1) {
+                                // The expression path already spells an Array
+                                // as a bracketed literal WITH its splices
+                                // (`[*words]`); rebuilding item by item nested
+                                // a one-splice list into a list of one list.
+                                Some(a @ IrExpr::Array(_)) => self.expr(a),
+                                Some(a) => {
+                                    let e = self.expr(a);
+                                    format!("list({e})")
+                                }
+                                None => "[]".to_string(),
+                            };
+                            // `declare -A m=()` is a DICT, not a list.
+                            let rhs = if empty_lit && self.assoc.contains(nm) {
+                                "{}".to_string()
+                            } else {
+                                rhs
+                            };
+                            self.written.insert(nm.clone());
+                            self.array_names.insert(nm.clone());
+                            self.list_init.insert(nm.clone());
+                            self.emit(&format!("{m} = {rhs}"));
+                            self.rc_reset();
+                            return;
+                          }
+                        }
+                    }
+                    // W6 containers: `a+=(x)` grows the list natively when
+                    // the SHARED verdict proves the name is only ever a list
+                    // and this render already bound it. Every other shape
+                    // keeps `__sh_arr_add`: it is the form that copes with an
+                    // unset name, a scalar RHS that must stay ONE word, and a
+                    // multi-word expansion bash splits.
+                    if func == "setArrayAppend" {
+                        if let Some(IrExpr::Str(nm, _)) = args.first() {
+                            if let Some(IrExpr::Array(items)) = args.get(1) {
+                                if !items.is_empty()
+                                    && nm == &t.var
+                                    && self.list_only.contains(nm)
+                                    && self.list_init.contains(nm)
+                                    && !self.assoc.contains(nm)
+                                {
+                                    let m = self.py_ident(nm);
+                                    match items.as_slice() {
+                                        // A SPLICE (`a+=($(cmd))`) is not one
+                                        // element: it must stay a spread, so it
+                                        // takes the extend form.
+                                        [one] if !matches!(one, IrExpr::Splice(_)) => {
+                                            let v = self.expr(one);
+                                            self.emit(&format!("{m}.append({v})"));
+                                        }
+                                        _ => {
+                                            let lit = self.expr(
+                                                args.get(1).expect("array operand"),
+                                            );
+                                            self.emit(&format!("{m}.extend({lit})"));
+                                        }
+                                    }
+                                    self.rc_reset();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
                 let name = self.py_ident(&t.var);
                 // `s = s += n` (arith Assign on the same target) → `s += n`
                 // (python forbids assignment inside an expression)
-                if let IrExpr::Arith(a) = expr {
+                if let IrExpr::Arith(a, _) = expr {
                     if let ArithAst::IncDec { var, delta, prefix } = &**a {
                         let v = self.py_ident(var);
                         let d = delta.unsigned_abs();
@@ -9741,11 +11841,11 @@ impl Render {
                         // IncDec arm): postfix reads the OLD value.
                         if *prefix {
                             self.emit(&format!("{coerce}{v} {s}= {d}"));
-                            self.emit(&format!("__sh_rc = 0 if {v} else 1"));
+                            self.rc_set(&format!("__sh_rc = 0 if {v} else 1"));
                         } else {
                             self.emit(&format!("__sh_old = {v}"));
                             self.emit(&format!("{coerce}{v} {s}= {d}"));
-                            self.emit("__sh_rc = 0 if __sh_old else 1");
+                            self.rc_set("__sh_rc = 0 if __sh_old else 1");
                         }
                         return;
                     }
@@ -9774,13 +11874,24 @@ impl Render {
                             }
                             // the assigned VALUE is the status (bash
                             // ((x = 0)) is rc 1).
-                            self.emit(&format!("__sh_rc = 0 if {name} else 1"));
+                            self.rc_set(&format!("__sh_rc = 0 if {name} else 1"));
                             return;
                         }
                     }
                 }
                 let rhs = if self.is_num(&t.var) {
-                    self.expr_as_num(expr)
+                    let r = self.expr_as_num(expr);
+                    // A HOMED name is a python int, but the shared verdict
+                    // proves only that the VALUE is int-valued: a `$1` copy or
+                    // a capture still arrives as text. Coerce at the WRITE
+                    // (bash's numeric boundary: garbage → 0), so every read
+                    // can stay bare.
+                    if self.homed.contains(&t.var) && !Self::int_shaped_expr(expr) {
+                        self.need_atoi = true;
+                        format!("__sh_atoi({r})")
+                    } else {
+                        r
+                    }
                 } else {
                     match expr {
                         IrExpr::Call { func, args } if func == "captureWords" => {
@@ -9847,13 +11958,29 @@ impl Render {
                 } else {
                     for d in vars {
                         let name = self.py_ident(&d.name);
-                        let v = init_expr.clone().unwrap_or_else(|| {
-                            if self.is_num(&d.name) {
-                                "0".into()
-                            } else {
-                                "\"\"".into()
+                        let num = self.is_num(&d.name);
+                        // `local i=0` on an int-homed name must be a python
+                        // int: its arithmetic reads are bare, so a string
+                        // home makes `i < n` a TypeError (063_09's
+                        // `args[i]` guard).
+                        let v = match init.as_ref() {
+                            Some(e) if num => {
+                                let r = self.expr_as_num(e);
+                                if self.homed.contains(&d.name) && !Self::int_shaped_expr(e) {
+                                    self.need_atoi = true;
+                                    format!("__sh_atoi({r})")
+                                } else {
+                                    r
+                                }
                             }
-                        });
+                            _ => init_expr.clone().unwrap_or_else(|| {
+                                if num {
+                                    "0".into()
+                                } else {
+                                    "\"\"".into()
+                                }
+                            }),
+                        };
                         self.emit(&format!("{name} = {v}"));
                     }
                     Self::rc_reset_if_native(self, init_expr.as_deref().unwrap_or(""));
@@ -9863,6 +11990,9 @@ impl Render {
                 let name = self.py_ident(var);
                 let elems: Vec<String> = elements.iter().map(|e| self.expr(e)).collect();
                 self.emit(&format!("{name} = [{}]", elems.join(", ")));
+                // W6: the name now holds a list, so a later `a+=(v)` on a
+                // list-only name may grow it natively.
+                self.list_init.insert(var.clone());
                 self.rc_reset();
             }
             IrStmt::Output {
@@ -9905,30 +12035,42 @@ impl Render {
             } => {
                 // rc discipline: clear stale status first — a false cond
                 // with no else leaves bash `$?` at 0, and a taken branch
-                // overwrites via its own last command.
-                self.rc_reset();
+                // overwrites via its own last command. Committed, so the
+                // branches' own (foldable) resets still leave a real 0
+                // behind for the read after the `if`. A condition that is
+                // itself a command already stores its status (bash keeps
+                // that one on the false path), so the reset is only for the
+                // native shapes (`(( … ))`, a bare expansion).
+                let lead_reset =
+                    !crate::shir_passes::status_reads::expr_definitely_stores_status(cond);
+                if lead_reset {
+                    self.rc_reset_now();
+                }
                 let (pre, c) = self.cond_test(cond);
                 for p in pre {
                     self.emit(&p);
                 }
                 self.emit(&format!("if {c}:"));
-                self.block(then);
+                self.live_block(then);
                 for (ec, body) in elsifs {
                     let (pre, ec) = self.cond_test(ec);
                     for p in pre {
                         self.emit(&p);
                     }
                     self.emit(&format!("elif {ec}:"));
-                    self.block(body);
+                    self.live_block(body);
                 }
                 if !else_.is_empty() {
                     self.emit("else:");
-                    self.block(else_);
+                    self.live_block(else_);
                 } else {
                     // bash: an `if` whose conditions all failed leaves `$?`
                     // at 0, but our condition's own test had just set it to
                     // 1 (`if ps …; then …; fi; echo $?` printed 1 —
                     // ps-system-call, parse-multi-command-while-condition).
+                    // The condition may itself have stored (its evaluation
+                    // runs a command or a capture), so the 0 has to be put
+                    // back on this path.
                     self.emit("else:");
                     self.depth += 1;
                     self.rc_reset();
@@ -9941,7 +12083,7 @@ impl Render {
             } => {
                 // rc discipline (see the If arm): a no-match case leaves
                 // bash `$?` at 0.
-                self.rc_reset();
+                self.rc_reset_now();
                 // shell `case D in pat) …;; esac` — if/elif chain on string
                 // equality (bash case is anchored glob match; the common
                 // literal-pattern case is exact equality).
@@ -9972,7 +12114,18 @@ impl Render {
                             }
                             if Self::has_glob(&p) {
                                 // case patterns are shopt-sensitive too
-                                // (nocasematch, extglob operators).
+                                // (nocasematch, extglob operators) — unless the
+                                // shared classifier proves the program never
+                                // touches shopt and the pattern needs no
+                                // normalisation (then this IS the tail arm).
+                                if self.lower_literal_glob(&p) {
+                                    self.need_fnmatch = true;
+                                    return format!(
+                                        "fnmatch.fnmatchcase({}, {})",
+                                        d,
+                                        Self::py_str(&p)
+                                    );
+                                }
                                 self.need_glob_match = true;
                                 format!("__sh_glob_match({}, {})", d, Self::py_str(&p))
                             } else {
@@ -9986,13 +12139,13 @@ impl Render {
                     }
                     if conds.is_empty() && is_default {
                         self.emit("else:");
-                        self.block(&cl.body);
+                        self.live_block(&cl.body);
                         emitted_any = true;
                         continue;
                     }
                     let kw = if emitted_any { "elif" } else { "if" };
                     self.emit(&format!("{kw} {}:", conds.join(" or ")));
-                    self.block(&cl.body);
+                    self.live_block(&cl.body);
                     emitted_any = true;
                 }
                 // No pattern matched → the case statement itself succeeds
@@ -10010,18 +12163,20 @@ impl Render {
             IrStmt::For { var, iter, body } => {
                 // rc discipline (see the If arm): a zero-trip loop leaves
                 // bash `$?` at 0; iterations overwrite via their own last
-                // command.
-                self.rc_reset();
+                // command. The store is committed: later iterations do not
+                // observe this reset.
+                self.rc_reset_now();
                 let v = self.py_ident(var);
                 let it = self.expr(iter);
                 self.emit(&format!("for {v} in {it}:"));
                 self.loop_depth += 1;
-                self.block(body);
+                self.live_block(body);
                 self.loop_depth -= 1;
             }
             IrStmt::While { cond, body } => {
-                // rc discipline (see the For arm).
-                self.rc_reset();
+                // rc discipline (see the For arm): committed for the same
+                // reason (a loop body runs many times).
+                self.rc_reset_now();
                 // `while IFS= read -r line && [ -n "$line" ] && (( i < n ))`:
                 // `read` is only the FIRST conjunct. The read-loop scaffolding
                 // below used to require the whole condition to BE the read
@@ -10180,19 +12335,16 @@ impl Render {
                                                 "sys.stdin.read().splitlines()".to_string()
                                             }
                                         };
-                                        self.emit(&format!(
-                                            "__sh_stdin_iter = iter({srcexpr})"
-                                        ));
-                                        self.emit("while True:");
+                                        // W6 loop form: a line loop IS a
+                                        // python `for` over its lines source.
+                                        // The old `while True` + `next()` +
+                                        // `except StopIteration: break` scaffold
+                                        // spelled the same iteration and cost a
+                                        // `while` the reader had to decode; a
+                                        // body `break`/`continue` binds the same
+                                        // way in either form.
+                                        self.emit(&format!("for __sh_line in {srcexpr}:"));
                                         self.depth += 1;
-                                        self.emit("try:");
-                                        self.depth += 1;
-                                        self.emit("__sh_line = next(__sh_stdin_iter)");
-                                        self.depth -= 1;
-                                        self.emit("except StopIteration:");
-                                        self.depth += 1;
-                                        self.emit("break");
-                                        self.depth -= 1;
                                         let split = self.ifs_split(ifs, "__sh_line");
                                         self.emit(&format!("__sh_words = {split}"));
                                         for (i, nm) in names.iter().enumerate() {
@@ -10233,27 +12385,39 @@ impl Render {
                         }
                     }
                 }
-                let flag = format!("__sh_ran{}", self.cap_counter);
-                self.cap_counter += 1;
-                self.emit(&format!("{flag} = False"));
+                // The ran-flag only exists to set `$? = 0` when a loop body
+                // never executed. With no `$?` reader (lazy mode) the flag
+                // per iteration is pure overhead, so it is not emitted.
+                let flag = if self.rc_dead() {
+                    None
+                } else {
+                    let f = format!("__sh_ran{}", self.cap_counter);
+                    self.cap_counter += 1;
+                    self.emit(&format!("{f} = False"));
+                    Some(f)
+                };
                 let (pre, c) = self.cond_test(cond);
                 for p in pre {
                     self.emit(&p);
                 }
                 self.emit(&format!("while {c}:"));
                 self.loop_depth += 1;
-                self.depth += 1;
-                self.emit(&format!("{flag} = True"));
-                self.depth -= 1;
-                self.block(body);
+                if let Some(f) = &flag {
+                    self.depth += 1;
+                    self.emit(&format!("{f} = True"));
+                    self.depth -= 1;
+                }
+                self.live_block(body);
                 self.loop_depth -= 1;
                 // a loop whose body never ran leaves $? = 0 (bash); the
                 // condition's own status was 1
                 // (parse-multi-command-while-condition printed exit: 1).
-                self.emit(&format!("if not {flag}:"));
-                self.depth += 1;
-                self.emit("__sh_rc = 0");
-                self.depth -= 1;
+                if let Some(f) = &flag {
+                    self.emit(&format!("if not {f}:"));
+                    self.depth += 1;
+                    self.emit("__sh_rc = 0");
+                    self.depth -= 1;
+                }
             }
             // C-style `for (init; cond; step)` — the imperative frontends'
             // rich form (the shell path lowers it via strip_cfor). Render
@@ -10265,6 +12429,34 @@ impl Render {
                 step,
                 body,
             } => {
+                // W4: a native counted loop when the shared facts hold — an
+                // ascending +1 induction whose counter nothing outside the
+                // loop observes (the counter must also be a python int, or
+                // `range` would bind an int where the shell held text).
+                // Bookkeeping mirrors the generic form below (init/body at
+                // loop depth, no ran-flag: the `ForInit` path never had one).
+                if let Some(r) = crate::shir_passes::loop_range::range_of(init, cond, step) {
+                    if self.is_num(&r.counter) && self.range_ok.contains(&r.counter) {
+                        let start = self.expr(&r.start);
+                        let stop0 = self.expr(&r.stop);
+                        let stop = if r.inclusive {
+                            format!("({stop0}) + 1")
+                        } else {
+                            stop0
+                        };
+                        let c = self.py_ident(&r.counter);
+                        let stride = if r.step == 1 {
+                            String::new()
+                        } else {
+                            format!(", {}", r.step)
+                        };
+                        self.emit(&format!("for {c} in range({start}, {stop}{stride}):"));
+                        self.loop_depth += 1;
+                        self.block(body);
+                        self.loop_depth -= 1;
+                        return;
+                    }
+                }
                 for s in init {
                     self.stmt(s);
                 }
@@ -10345,13 +12537,22 @@ impl Render {
                 let mut scratch = Vec::new();
                 std::mem::swap(&mut self.out, &mut scratch);
                 self.depth += 1;
-                for w in &fn_writes {
-                    if Self::is_plain_name(w)
-                        && !self.store_written.contains(w)
-                        && !w.contains('[')
-                    {
-                        self.emit(&format!("global {}", self.py_ident(w)));
-                    }
+                // SORTED: `fn_writes` is a hash set, so iterating it put the
+                // `global` lines in an arbitrary order that varied between two
+                // renders of the same source (harness/py-determinism.sh
+                // caught 7 examples). One line, stable, and shorter.
+                let mut globs: Vec<String> = fn_writes
+                    .iter()
+                    .filter(|w| {
+                        Self::is_plain_name(w)
+                            && !self.store_written.contains(*w)
+                            && !w.contains('[')
+                    })
+                    .map(|w| self.py_ident(w))
+                    .collect();
+                globs.sort();
+                if !globs.is_empty() {
+                    self.emit(&format!("global {}", globs.join(", ")));
                 }
                 // `$?` is process-wide in bash, and some helpers write the
                 // status through globals() (`__sh_cap_fd` sets it from
@@ -10365,9 +12566,21 @@ impl Render {
                         self.emit("global __sh_rc");
                     }
                 }
-                for s in body {
+                // The body's own liveness vector (its `$?` reads localise
+                // to this statement list), restored for the enclosing one.
+                let body_live = self.rc_live_fns.get(name).cloned().unwrap_or_default();
+                let saved_live = std::mem::replace(&mut self.rc_live_stmt, body_live);
+                let saved_cur = self.cur_stmt;
+                // the body's first `$?` read observes the CALL status, which
+                // a caller-side zero claim cannot describe
+                self.rc_zero = false;
+                for (i, s) in body.iter().enumerate() {
+                    self.cur_stmt = Some(i);
                     self.stmt(s);
                 }
+                self.cur_stmt = saved_cur;
+                self.rc_live_stmt = saved_live;
+                self.rc_zero = false;
                 self.depth -= 1;
                 std::mem::swap(&mut self.out, &mut scratch);
                 let has_code = scratch.iter().any(|l| {
@@ -10392,7 +12605,16 @@ impl Render {
                         .unwrap_or_else(|| "None".into());
                     self.emit(&format!("return {x}"));
                 } else {
-                    self.mark_todo("top-level return");
+                    // `return` at the top level of an EXECUTED script is
+                    // bash's "can only `return' from a function or sourced
+                    // script" ERROR: it writes a diagnostic on stderr, sets
+                    // `$?` to 2, and execution CONTINUES (measured: `return
+                    // 0`, `return 3`, `return abc` all leave 2 and the next
+                    // statement runs — only a SOURCED file returns). So the
+                    // status channel is the faithful lowering; the old
+                    // `pass` skipped the store and then let `sys.exit(0)`
+                    // report success.
+                    self.rc_set("__sh_rc = 2");
                 }
             }
             IrStmt::Exec {
@@ -10406,9 +12628,9 @@ impl Render {
                 if let Some(var) = capture {
                     let v = self.py_ident(var);
                     self.need_subprocess = true;
-                    let env = self.bash_env();
+                    let env = self.cap_env();
                     self.emit(&format!(
-                        "{v} = __sh_cap([{}], {env})",
+                        "{v} = __sh_cap([{}]{env})",
                         argv.join(", ")
                     ));
                 } else {
@@ -10565,7 +12787,7 @@ impl Render {
                 )]) {
                     self.emit(&format!("__sh_pr = {run}"));
                     self.emit("sys.stdout.write(__sh_pr.stdout.decode())");
-                    self.emit("__sh_rc = __sh_pr.returncode");
+                    self.rc_set("__sh_rc = __sh_pr.returncode");
                 } else if self.pipeline_native_head(stages).is_some() {
                 } else {
                     // Fallback: render stages as sequential statements
@@ -10678,6 +12900,96 @@ impl Render {
                         if content.is_empty() && inner_text == "cat" {
                             // `cat <<''` (empty heredoc) → no output
                             return;
+                        }
+                        // A QUOTED delimiter (`<<'EOF'`) makes the body
+                        // LITERAL, so the text can be handed straight to the
+                        // command: no shell is needed to spell `cmd <<…`.
+                        // `cat` with no options becomes a plain write (no
+                        // process at all); every other static argv goes
+                        // through `__sh_here(argv, text)`.
+                        let only_out = redirects.iter().all(|x| {
+                            x.fd == Some(0)
+                                || (x.fd.unwrap_or(1) == 1
+                                    && (x.mode == "w" || x.mode == "a"))
+                        });
+                        // A literal head must not be a bash builtin
+                        // (`readarray <<EOF` is a builtin reading stdin, not
+                        // a program). A head that is a VALUE
+                        // (`"$prog" -E - <<'EOF'`) is a program name like any
+                        // other: `build_argv` already passes one through, the
+                        // same way `__sh_exec([_sh_args])` runs `"$@"`. It
+                        // used to fall to `bash -c` only because the word was
+                        // not a `Str`.
+                        let argv = match inner.as_slice() {
+                            [IrStmt::Expr(IrExpr::Call { func, args })]
+                                if matches!(func.as_str(), "exec" | "builtin")
+                                    && match args.first() {
+                                        Some(IrExpr::Str(h, _)) => {
+                                            !crate::transforms::type_query::is_bash_builtin(h)
+                                        }
+                                        Some(_) => true,
+                                        None => false,
+                                    } =>
+                            {
+                                Some(self.build_argv(args))
+                            }
+                            _ => None,
+                        };
+                        // An UNQUOTED delimiter normally interpolates, but the
+                        // frontend has ALREADY expanded the body (`Hello
+                        // $name` arrives as `Hello world`), so a body with no
+                        // `$`/backtick/backslash left is final text too.
+                        let static_body = !r.interpolate
+                            || !content.contains(['$', '`', '\\']);
+                        if static_body && only_out {
+                            let text = Self::py_str(&content);
+                            let out = redirects.iter().find(|x| {
+                                x.fd.unwrap_or(1) == 1 && (x.mode == "w" || x.mode == "a")
+                            });
+                            let is_cat = matches!(&argv, Some(v) if v.len() == 1 && v[0] == "\"cat\"");
+                            if is_cat {
+                                match out {
+                                    Some(fr) => {
+                                        let p = self.expr(&fr.target);
+                                        let mode =
+                                            if fr.mode == "a" { "\"a\"" } else { "\"w\"" };
+                                        self.emit(&format!("open({p}, {mode}).write({text})"));
+                                    }
+                                    None => {
+                                        self.need_io = true;
+                                        self.emit(&format!("sys.stdout.write({text})"));
+                                    }
+                                }
+                                self.rc_reset();
+                                return;
+                            }
+                            if let Some(a) = &argv {
+                                let call = self.here_call(
+                                    a,
+                                    &text,
+                                    false,
+                                    out.map(|fr| (&fr.target, fr.mode == "a")),
+                                );
+                                self.rc_effect(&call);
+                                return;
+                            }
+                        }
+                        // A DYNAMIC body this pass can spell as an expression
+                        // (`$name`, `${name}`, `$1`, `$?` — see
+                        // `run_spec::heredoc_payload`) is still a plain run:
+                        // `__sh_here(argv, payload)` feeds the text on fd 0
+                        // and the command's own status survives. The shell
+                        // text below is the fallback for what would need a
+                        // parser (`$( … )`, backticks, `${v:-d}`).
+                        if let Some(spec) = run_spec_parts(inner, redirects) {
+                            // `__sh_here` has no stderr channel (`2>&1` has to
+                            // reach the statement's own stdout), so a merged
+                            // stderr keeps the shell-text path below —
+                            // render_run_spec returns None for that shape.
+                            if let Some(call) = self.render_run_spec(&spec) {
+                                self.rc_effect(&call);
+                                return;
+                            }
                         }
                         self.need_subprocess = true;
                         let (env, pos) = (self.bash_env(), self.bash_pos());
@@ -10804,6 +13116,37 @@ impl Render {
                     .iter()
                     .find(|r| r.fd == Some(0) && r.mode == "herestring");
                 if let Some(r) = herestr {
+                    // A literal argv needs no shell for a herestring: the
+                    // payload IS fd 0 (`__sh_here` = subprocess.run with
+                    // `input=`), and the command's own status survives — the
+                    // text path below printed the capture and lost `$?`.
+                    // `run_spec` refuses a builtin head and a dynamic word.
+                    if let Some(spec) = run_spec_parts(inner, redirects) {
+                        // `__sh_here` has no stderr channel: a `2>&1` on a
+                        // statement would need it merged into the statement's
+                        // real stdout, not the captured value, so
+                        // render_run_spec returns None for that shape.
+                        if let Some(call) = self.render_run_spec(&spec) {
+                            self.rc_effect(&call);
+                            return;
+                        }
+                    }
+                    // readarray/mapfile with a herestring payload: the expr()
+                    // method's native lowering (line ~4882) is not reached here
+                    // because the herestring redirect routes through this arm, and
+                    // run_spec refuses these builtins (no program equivalent).
+                    // Emit the native read directly instead of falling back to
+                    // __sh_bash_in.
+                    if let Some((mangled, raw)) = self.readarray_mapfile_herestring_target(inner) {
+                        let data = self.expr(&r.target);
+                        self.written.insert(raw.clone());
+                        self.need_sys = true;
+                        self.emit(&format!(
+                            "{} = ({}).splitlines()",
+                            mangled, data
+                        ));
+                        return;
+                    }
                     if let Some(inner_text) = self.body_shell_text(inner) {
                         let data = self.expr(&r.target);
                         self.need_subprocess = true;
@@ -10942,6 +13285,59 @@ impl Render {
                         }
                     }
                 }
+                // `echo … 2>err`: the echoed line is an `Output` statement
+                // (the echo fold already ran), beside a stderr FILE the line
+                // itself never writes. bash opens — and so truncates — the
+                // file before the builtin runs, so creating it and keeping
+                // the statement is the whole redirect: no shell, no process.
+                if let [IrStmt::Output { .. }] = inner.as_slice() {
+                    if redirects.len() == 1 {
+                        let r = &redirects[0];
+                        if r.fd == Some(2)
+                            && r.mode == "w"
+                            && !matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&'))
+                        {
+                            let p = self.expr(&r.target);
+                            self.emit(&format!("open({p}, \"w\").close()"));
+                            for s in inner {
+                                self.stmt(&s);
+                            }
+                            return;
+                        }
+                    }
+                }
+                // `wait "$pid" 2>/dev/null` / `unset -n ref 2>/dev/null`: a
+                // bash BUILTIN whose only redirect DISCARDS stderr. Both
+                // native arms are silent on fd 2 (wait replays its children's
+                // stdout; unset writes nothing), so the discard is exactly
+                // nothing to do — and the builtin stays out of a shell.
+                if redirects.len() == 1 {
+                    let r = &redirects[0];
+                    let discards = r.fd == Some(2)
+                        && r.mode == "w"
+                        && matches!(&r.target, IrExpr::Str(t, _) if t == "/dev/null");
+                    if discards {
+                        if let [IrStmt::Expr(IrExpr::Call { func, args })] = inner.as_slice() {
+                            // the head may reach this shape as `builtin` or as
+                            // `exec` (a pass normalises one into the other);
+                            // both dispatch on the same name below.
+                            let head = match args.first() {
+                                Some(IrExpr::Str(h, _))
+                                    if func == "builtin" || func == "exec" =>
+                                {
+                                    Some(h.as_str())
+                                }
+                                _ => None,
+                            };
+                            if matches!(head, Some("wait") | Some("unset")) {
+                                for s in inner {
+                                    self.stmt(s);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 // fd-1 write redirects (`> file` / `>> file`): open the file,
                 // redirect sys.stdout to it, run the inner statements, then
                 // restore stdout. Other redirect kinds fall through.
@@ -10988,6 +13384,22 @@ impl Render {
                     // clobbers `>|`, dup redirections — anything the
                     // native arms above did not cover). Refuse unless
                     // every piece renders as shell text.
+
+                    // The shared `run_spec` verdict: a literal argv with
+                    // representable redirects is a plain run, not shell text.
+                    // This is the same pass the herestring arm (~line 13050) and
+                    // the capture arm (static_capture) already use.  Try it
+                    // BEFORE the body_shell_text fallback so a `cmd arg > file`
+                    // becomes `__sh_exec` instead of `__sh_bash("cmd arg > file")`.
+                    if let Some(spec) = run_spec_parts(inner, redirects) {
+                        // Render the run spec as native __sh_exec / __sh_here /
+                        // __sh_cap_file depending on the redirect shape.
+                        if let Some(call) = self.render_run_spec(&spec) {
+                            self.rc_effect(&call);
+                            return;
+                        }
+                    }
+
                     if let Some(inner_text) = self.body_shell_text(inner) {
                         let mut rtexts = Vec::new();
                         let mut ok = true;
@@ -11025,7 +13437,7 @@ impl Render {
                                 Self::py_str(&text)
                             ));
                             self.emit("sys.stdout.write(__sh_pr.stdout.decode())");
-                            self.emit("__sh_rc = __sh_pr.returncode");
+                            self.rc_set("__sh_rc = __sh_pr.returncode");
                             return;
                         }
                     }
@@ -11060,6 +13472,50 @@ impl Render {
                 self.emit("sys.stdout = _f_old");
                 self.emit("_f.close()");
             }
+            // W6 loop form: the shared `cat_read` lowering of a STREAMING
+            // file read (`cat FILE`, `cat -n FILE`) arrives as the shIR
+            // `ForEachLine` node. Python iterates the same lines with a plain
+            // `for`, so the node is native here instead of falling through to
+            // the `# TODO(unsupported)` marker — which DROPPED the whole
+            // statement, and with it `cat`'s output (070_gnuisms_thorough).
+            IrStmt::Ext(node) if node.tag() == "ForEachLine" => {
+                let fl = node
+                    .as_any()
+                    .downcast_ref::<crate::shir_nodes::ForEachLine>()
+                    .expect("tag/type agree");
+                let src = self.expr(&fl.source);
+                let var = self.py_ident(&fl.var);
+                self.written.insert(fl.var.clone());
+                // The shared tolerant reader — a missing file is [] (bash
+                // continues on empty stdin) rather than a crash — and it
+                // strips the trailing newline, as `read`/`cat` see lines.
+                self.need_read_lines = true;
+                match &fl.limit {
+                    Some(lim) => {
+                        // `enumerate` counts iterations, so a body `continue`
+                        // cannot desynchronise the limit from the line index.
+                        let l = self.expr(lim);
+                        self.emit(&format!(
+                            "for __sh_fl_i, {var} in enumerate(__sh_read_lines({src})):"
+                        ));
+                        self.depth += 1;
+                        self.emit(&format!("if __sh_fl_i >= ({l}):"));
+                        self.depth += 1;
+                        self.emit("break");
+                        self.depth -= 1;
+                    }
+                    None => {
+                        self.emit(&format!("for {var} in __sh_read_lines({src}):"));
+                        self.depth += 1;
+                    }
+                }
+                self.loop_depth += 1;
+                for b in &fl.body {
+                    self.stmt(b);
+                }
+                self.loop_depth -= 1;
+                self.depth -= 1;
+            }
             other => self.mark_todo(&format!("stmt {:?}", other)),
         }
     }
@@ -11074,6 +13530,100 @@ impl Render {
         collect_vars(&prog.stmts, &mut vars);
         for (n, _) in &prog.var_types {
             vars.insert(n.clone());
+        }
+        // A name whose FIRST touch on the main path is a WRITE needs no
+        // hoisted default: Python binds it before the read can happen. The
+        // old unconditional hoist emitted dead initialisers (`i = 0` before
+        // `for i in …`, a second `__n = 0`). Only top-level, unconditional
+        // statements count; anything inside a branch/loop is a possible
+        // read and keeps its default (sound direction).
+        let unconditional_writes = first_touch_writes(&prog.stmts);
+        // Which names a default is actually OWED for: the shared
+        // `decl_defaults` verdict (the `used_before_decl` must-defined
+        // dataflow + the deferred-region / text-operand guards). A name it
+        // does not report is defined before every read on every path, so
+        // python binds it before the read can happen and a prologue line
+        // would be dead text.
+        let owed_defaults = crate::shir_passes::decl_defaults::names(prog);
+        // Status liveness: with no `$?` reader and a provably-successful
+        // last statement, the only observable status is the exit code (0),
+        // so the per-statement register is dead. Programs that read `$?`
+        // keep the full discipline.
+        let status_read = crate::shir_passes::status_reads::program_reads_status(prog);
+        self.status_read = status_read;
+        self.lazy_rc = !status_read && last_stmt_is_quiet(&prog.stmts);
+        self.rc_body_live = status_read;
+        self.rc_fold = !format!("{:?}", prog).contains("\"block\"");
+        self.rc_live_stmt = if status_read {
+            // Per-statement liveness: a store is kept only when a later
+            // `$?` read — or the process exit — can reach it before the
+            // next store. Each function body gets its own vector. Empty
+            // when the analysis cannot localise the reads (a body reading
+            // the caller's status, the textual fallback): keep them all.
+            let lv = crate::shir_passes::status_reads::status_liveness(prog);
+            self.rc_init_observed = lv.init_observed;
+            self.rc_last_stores = prog
+                .stmts
+                .last()
+                .map(crate::shir_passes::status_reads::stmt_definitely_stores_status)
+                .unwrap_or(false);
+            for (name, v) in lv.bodies {
+                if let Some(v) = v {
+                    if self.rc_live_fns.contains_key(&name) {
+                        // the name is defined twice: no single vector applies
+                        self.rc_live_fns.insert(name, Vec::new());
+                    } else {
+                        self.rc_live_fns.insert(name, v);
+                    }
+                }
+            }
+            lv.main.unwrap_or_default()
+        } else if self.lazy_rc {
+            // No reader and a provably-successful tail: nothing is live.
+            vec![false; prog.stmts.len()]
+        } else {
+            // TAIL mode: no `$?` reader, and the last statement is the only
+            // observable status writer (an external command, a test, a
+            // pipeline…). Its store stays; every earlier store and every
+            // success-reset is dead, so `sys.exit(__sh_rc)` is still exact.
+            let mut v = vec![false; prog.stmts.len()];
+            if let Some(last) = v.last_mut() {
+                *last = true;
+            }
+            v
+        };
+        // Which statement each `$?` read observes (shared `status_site`). A
+        // read bound DIRECTLY to the statement before it can use that
+        // statement's own status expression instead of the register; a
+        // branch, a loop or another statement in between keeps the register,
+        // because the value would be re-evaluated (or not evaluated at all)
+        // at the read.
+        let sites = crate::shir_passes::status_site::bindings(&prog);
+        self.bound_reader = sites
+            .stmts
+            .iter()
+            .map(|b| b.and_then(|s| if s.direct { Some(s.producer) } else { None }))
+            .collect();
+        self.defer_producers = vec![false; prog.stmts.len()];
+        for p in self.bound_reader.iter().flatten() {
+            if let Some(slot) = self.defer_producers.get_mut(*p) {
+                *slot = true;
+            }
+        }
+        // The exit code is the last statement's status: same inlining, with
+        // the `sys.exit` line as the reader.
+        if let Some(site) = sites.exit {
+            if site.direct {
+                if let Some(slot) = self.defer_producers.get_mut(site.producer) {
+                    *slot = true;
+                }
+            }
+        }
+        if std::env::var("SH2_RC_DEBUG").is_ok() {
+            eprintln!(
+                "[rc-render] status_read={} lazy={} init_obs={} live={:?}",
+                status_read, self.lazy_rc, self.rc_init_observed, self.rc_live_stmt
+            );
         }
         // A name that is BOTH a variable read and a function definition is
         // the function, not a variable: hoisting `f = ""` before
@@ -11135,6 +13685,14 @@ impl Render {
         let mut body_out = Vec::new();
         std::mem::swap(&mut self.out, &mut body_out);
         for v in &vars {
+            // No read can observe an unset value: no default owed.
+            if !owed_defaults.contains(v) {
+                continue;
+            }
+            // Bound before any read on the main path: no default owed.
+            if unconditional_writes.contains(v) {
+                continue;
+            }
             // positional/special names (`1`, `?` — the shell `$1` reads)
             // have no native binding: reads go through the argv idiom in
             // the getVar arm, and declaring them emits `1 = ""`, a
@@ -11172,26 +13730,72 @@ impl Render {
         if !vars.is_empty() {
             self.emit("");
         }
+        // A program starts with the status register reading 0 (bash's
+        // initial `$?`), so a `$?` read before any store folds to the
+        // literal instead of forcing a `__sh_rc = 0` initialiser.
+        self.rc_zero = true;
         for (idx, s) in prog.stmts.iter().enumerate() {
             let before = self.out.len();
+            self.cur_stmt = Some(idx);
+            let producer = self.defer_producers.get(idx).copied().unwrap_or(false);
+            if producer {
+                self.defer_stmt = Some(idx);
+            }
             self.stmt(s);
+            self.defer_stmt = None;
+            self.cur_stmt = None;
+            if self.badsub_hit {
+                // the whole command is dropped, and its status with it
+                self.pending_status = None;
+            } else if !producer {
+                // the reader did not take the deferred value (or this was not
+                // the producer's own statement): put the store back, so a
+                // side effect can never disappear
+                self.flush_pending();
+            }
             if self.badsub_hit {
                 // a bad substitution skips the WHOLE command: bash printed
                 // no third line for 063_04's `echo "${!prefix*[@]:0:3}"`
-                // but kept going in 063_hard_to_parse.
+                // but kept going in 063_hard_to_parse. Its status is 1, so it
+                // rides the same store/defer path as a false test — which is
+                // also what makes a program ENDING on one exit 1 (bash's
+                // status is the last command's; the tail `sys.exit(…)` is
+                // fed by `pending_status`).
                 self.badsub_hit = false;
                 self.out.truncate(before);
-                self.emit("__sh_rc = 1");
+                // The skipped command's status is 1. Store it when anyone can
+                // observe it: a `$?` read, or the program tail — bash's exit
+                // status is its LAST command's, so a program ending on a bad
+                // substitution must leave 1 behind (063_04 exited 0 before,
+                // because the body still claimed "provably successful").
+                if self.rc_live() || idx + 1 == prog.stmts.len() {
+                    self.emit("__sh_rc = 1");
+                }
+                self.rc_zero = false;
+                // `status_reads` proved the tail "provably successful" from
+                // the IR (an `echo`), but this command has no status of 0: the
+                // program is not lazy, so the store above must survive
+                // `strip_dead_stores` and the tail must exit with the real
+                // register (`sys.exit(__sh_rc)`), not fall through to 0.
+                self.lazy_rc = false;
                 continue;
             }
-            let line = prog.stmt_lines.iter().find(|(i, _)| *i == idx).map(|(_, l)| *l);
-            if let Some(l) = line {
-                if let Some(first) = self.out.get_mut(before) {
-                    *first = format!("{first} # line {l}");
+            // Source-line comments are a debugging aid, not idiom: they put
+            // `# line N` on 1,348 corpus lines (python-only; no gate reads
+            // them). Opt in with SH2_PY_LINE_COMMENTS=1 when triaging.
+            if std::env::var("SH2_PY_LINE_COMMENTS").as_deref() == Ok("1") {
+                let line = prog.stmt_lines.iter().find(|(i, _)| *i == idx).map(|(_, l)| *l);
+                if let Some(l) = line {
+                    if let Some(first) = self.out.get_mut(before) {
+                        *first = format!("{first} # line {l}");
+                    }
                 }
             }
         }
         std::mem::swap(&mut self.out, &mut body_out);
+        // A suppressed status store can leave a branch/loop header with no
+        // body (`else:` then a dedent). Insert `pass` where that happened.
+        ensure_nonempty_blocks(&mut body_out);
 
         // Subroutine definitions render BEFORE the preamble so their bodies
         // contribute helper-usage flags (they used to render after it, which
@@ -11206,17 +13810,38 @@ impl Render {
                 params.join(", ")
             ));
             self.in_function += 1;
-            self.block(&sub.body);
+            let sub_live = self.rc_live_fns.get(&sub.name).cloned().unwrap_or_default();
+            let saved_live = std::mem::replace(&mut self.rc_live_stmt, sub_live);
+            let saved_cur = self.cur_stmt;
+            self.rc_zero = false;
+            self.body_block(&sub.body);
+            self.cur_stmt = saved_cur;
+            self.rc_live_stmt = saved_live;
+            self.rc_zero = false;
             self.in_function -= 1;
             self.emit("");
         }
         std::mem::swap(&mut self.out, &mut subs_out);
+        ensure_nonempty_blocks(&mut subs_out);
+        self.rc_body_zero = self.rc_zero;
 
         // Which `__sh_*` subprocess helpers the rendered program actually
         // calls, plus their transitive deps. The block is ~120 lines of bash
         // re-entry machinery; emitting it unconditionally made every output
         // read as an embedded shell even when it used none of it.
-        let body_src = body_out.join("\n");
+        // The tail `sys.exit(…)` line is emitted after the preamble, but its
+        // text decides which helpers the preamble needs: an inlined producer
+        // can be the ONLY call of its helper (`sys.exit(__sh_rm([…]))`). Bind
+        // it here so the usage scan sees it.
+        let tail_expr: Option<String> = if self.pending_from == prog.stmts.len().checked_sub(1) {
+            self.pending_status.clone()
+        } else {
+            None
+        };
+        let body_src = match &tail_expr {
+            Some(e) => format!("{}\nsys.exit({e})", body_out.join("\n")),
+            None => body_out.join("\n"),
+        };
         let subs_src = subs_out.join("\n");
         let mut used = Render::used_helpers(&body_src);
         used.extend(Render::used_helpers(&subs_src));
@@ -11232,6 +13857,13 @@ impl Render {
         // Native-command helper usage, from the FINAL text (a speculative
         // render can return an expression it then discards).
         let fs_src = format!("{body_src}\n{subs_src}");
+        // Everything the PREAMBLE may reference: the body and the sub
+        // definitions (already rendered above, so the flags are known).
+        let preamble_uses = fs_src.clone();
+        // `__sh_scalar` is emitted only if the BODY calls it: the param
+        // helpers inline the array rule themselves (the one-line expression
+        // below), so referencing a param helper no longer drags the def in.
+        let need_scalar = preamble_uses.contains("__sh_scalar(");
         let use_rm = fs_src.contains("__sh_rm(");
         let use_mkdir = fs_src.contains("__sh_mkdir(");
         let use_touch = fs_src.contains("__sh_touch(");
@@ -11241,7 +13873,8 @@ impl Render {
             || used.contains("__sh_eval")
             || use_rm
             || use_mkdir
-            || use_touch;
+            || use_touch
+            || preamble_uses.contains("__sh_param_set(");
         let need_sp = body_src.contains("subprocess.") || subs_src.contains("subprocess.");
 
         // Preamble: shebang, imports, then the sh2.* stubs
@@ -11249,15 +13882,15 @@ impl Render {
         self.emit("#!/usr/bin/env python3");
         self.emit("# Generated by the python backend (debashl::python_backend).");
         if need_os {
-            self.emit("import os");
+            self.emit_import("import os");
         }
         if fs_src.contains("time.sleep(") {
-            self.emit("import time");
+            self.emit_import("import time");
         }
         if need_sp {
-            self.emit("import subprocess");
+            self.emit_import("import subprocess");
         }
-        self.emit("import sys");
+        self.emit_import("import sys");
         // bash writes each line as it is produced, so a script's stdout and
         // stderr interleave in program order. Python block-buffers stdout
         // when it is not a tty, which lets every stderr line jump ahead of
@@ -11267,28 +13900,46 @@ impl Render {
         self.emit("    sys.stdout.reconfigure(line_buffering=True)");
         self.emit("except Exception:\n    pass");
         if self.need_re {
-            self.emit("import re");
+            self.emit_import("import re");
         }
         if self.need_math {
-            self.emit("import math");
+            self.emit_import("import math");
         }
         if self.need_fnmatch {
-            self.emit("import fnmatch");
+            self.emit_import("import fnmatch");
         }
-        // bash defines BASH_VERSION for every script; a script tests it to
-        // detect bash (`[ "${BASH_VERSION-}" ] && echo bash`,
-        // param-expand-default-operator), so seed it before the body runs.
-        // A local alias keeps the program's own `os` import demand-driven.
-        self.emit("import os as _sh_os");
-        self.emit("_sh_os.environ.setdefault(\"BASH_VERSION\", \"5.2.15(1)-release\")");
-        // bash sets HOSTNAME as a shell variable at startup (gethostname);
-        // a script that reads `${HOSTNAME:-localhost}` saw the fallback.
-        self.emit("__sh_hostname = __import__(\"socket\").gethostname()");
-        // bash defines USER/LOGNAME at startup from the passwd entry; a
-        // child `bash -c` seam only sees the ENVIRONMENT, so they must be
-        // seeded there (dqs-nested-dollar ran `${USER}` through a pipe).
-        self.emit("_sh_os.environ.setdefault(\"USER\", __import__(\"pwd\").getpwuid(_sh_os.getuid()).pw_name)");
-        self.emit("_sh_os.environ.setdefault(\"LOGNAME\", _sh_os.environ[\"USER\"])");
+        // Bash-identity variables are seeded ONLY when the program can
+        // observe them. The block used to run unconditionally: a gethostname
+        // syscall and two passwd lookups before every script, even when the
+        // script never mentions the names (+3.8 ms of an 11.4 ms startup,
+        // measured on this box).
+        let prog_text = format!("{:?}", prog.stmts);
+        let seed_bash_version = prog_text.contains("BASH_VERSION");
+        let seed_hostname = prog_text.contains("HOSTNAME");
+        let seed_user = prog_text.contains("USER") || prog_text.contains("LOGNAME");
+        if seed_bash_version || seed_user {
+            // A local alias keeps the program's own `os` import demand-driven.
+            self.emit("import os as _sh_os");
+            if seed_bash_version {
+                // bash defines BASH_VERSION for every script; a script tests
+                // it to detect bash (`[ "${BASH_VERSION-}" ] && echo bash`,
+                // param-expand-default-operator).
+                self.emit("_sh_os.environ.setdefault(\"BASH_VERSION\", \"5.2.15(1)-release\")");
+            }
+            if seed_user {
+                // bash defines USER/LOGNAME at startup from the passwd entry;
+                // a child `bash -c` seam only sees the ENVIRONMENT, so they
+                // must be seeded there (dqs-nested-dollar ran `${USER}`
+                // through a pipe).
+                self.emit("_sh_os.environ.setdefault(\"USER\", __import__(\"pwd\").getpwuid(_sh_os.getuid()).pw_name)");
+                self.emit("_sh_os.environ.setdefault(\"LOGNAME\", _sh_os.environ[\"USER\"])");
+            }
+        }
+        if seed_hostname {
+            // bash sets HOSTNAME as a shell variable at startup (gethostname);
+            // a script that reads `${HOSTNAME:-localhost}` saw the fallback.
+            self.emit("__sh_hostname = __import__(\"socket\").gethostname()");
+        }
         self.emit("");
         if self.need_pnum {
             // `$N` in arithmetic: the positional's numeric value, and an
@@ -11391,16 +14042,6 @@ impl Render {
             self.emit("        return []");
             self.emit("");
         }
-        if self.need_fn_stmt {
-            // A statement-level `fnValue` call: the callee's body returns
-            // the text its `echo`s lowered to, so print it (an empty
-            // result must not print a blank line).
-            self.emit("def __sh_fn_stmt(name, args):");
-            self.emit("    t = sh2_fnValue(name, args)");
-            self.emit("    globals()[\"__sh_rc\"] = 0");
-            self.emit("    return (str(t) + \"\\n\") if t else \"\"");
-            self.emit("");
-        }
         if self.need_ok_status {
             // A shell function's value is its EXIT STATUS: 0 is success.
             // Its python body returns the last printed text, which is
@@ -11449,8 +14090,8 @@ impl Render {
             // `case` bodies (`$(cd … && pwd)`, `$([ -f f ] && echo y)`).
             // fork() also gives real subshell semantics for free: the
             // child's variable and cwd changes die with it.
-            self.emit("import os");
-            self.emit("import sys");
+            self.emit_import("import os");
+            self.emit_import("import sys");
             self.emit("def __sh_fork_capture(src):");
             self.emit("    r, w = os.pipe()");
             self.emit("    pid = os.fork()");
@@ -11487,8 +14128,8 @@ impl Render {
             // (`head < <(while true; do echo .; sleep 1; done)` hung the
             // whole example until the harness timeout). A FIFO plus a
             // forked producer gives the same blocking/SIGPIPE behaviour.
-            self.emit("import os");
-            self.emit("import sys");
+            self.emit_import("import os");
+            self.emit_import("import sys");
             self.emit("__sh_ps_children = []");
             self.emit("def __sh_ps_spawn(path, src):");
             self.emit("    try:");
@@ -11561,7 +14202,7 @@ impl Render {
         }
         if self.need_re {
             // a `${v//[class]/repl}` substitution goes through re.sub
-            self.emit("import re");
+            self.emit_import("import re");
         }
         if self.need_arr {
             // `arr+=(a b)` / `arr+=${other[@]:0:1}` — append keeps bash's
@@ -11577,29 +14218,42 @@ impl Render {
             self.emit("    return base + add");
             self.emit("");
         }
-        if self.need_param_ops {
-            // bash's default-operator family. `__sh_scalar` is the array
-            // rule: a bare `${arr}` / `${arr:-d}` names ELEMENT 0, never
-            // the list (a python list repr leaked into the output).
+        // The param family is emitted PER HELPER, from the final text: an
+        // interpolated `${x}` needs only `__sh_scalar`, and emitting
+        // `__sh_param_or/set/req` beside it put three unused defs in front of
+        // every script that ever interpolated a variable.
+        if need_scalar {
+            // bash's array rule: a bare `${arr}` / `${arr:-d}` names
+            // ELEMENT 0, never the list (a python list repr leaked into the
+            // output).
             self.emit("def __sh_scalar(v):");
             self.emit("    if isinstance(v, (list, tuple)):");
             self.emit("        return v[0] if v else \"\"");
             self.emit("    return v");
             self.emit("");
+        }
+        // bash's array rule (a bare `${arr}` names ELEMENT 0, never the
+        // list) inlined instead of calling `__sh_scalar`: a helper that only
+        // another helper needs is noise in every emitted program.
+        if preamble_uses.contains("__sh_param_or(") {
             self.emit("def __sh_param_or(v, d):");
-            self.emit("    v = __sh_scalar(v)");
+            self.emit("    v = (v[0] if v else \"\") if isinstance(v, (list, tuple)) else v");
             self.emit("    return v if v != \"\" else d");
             self.emit("");
+        }
+        if preamble_uses.contains("__sh_param_set(") {
             self.emit("def __sh_param_set(name, v, d):");
-            self.emit("    v = __sh_scalar(v)");
+            self.emit("    v = (v[0] if v else \"\") if isinstance(v, (list, tuple)) else v");
             self.emit("    if v == \"\":");
             self.emit("        globals()[name] = d");
             self.emit("        os.environ[name] = str(d)");
             self.emit("        return d");
             self.emit("    return v");
             self.emit("");
+        }
+        if preamble_uses.contains("__sh_param_req(") {
             self.emit("def __sh_param_req(v, msg):");
-            self.emit("    v = __sh_scalar(v)");
+            self.emit("    v = (v[0] if v else \"\") if isinstance(v, (list, tuple)) else v");
             self.emit("    if v == \"\":");
             self.emit("        sys.stderr.write(str(msg) + chr(10))");
             self.emit("        sys.exit(2)");
@@ -11803,7 +14457,7 @@ impl Render {
             self.emit("");
         }
         if self.need_glob {
-            self.emit("import glob");
+            self.emit_import("import glob");
             // nullglob-off expansion, sorted like bash
             self.emit("def __sh_glob(pat):");
             self.emit("    ms = sorted(glob.glob(pat))");
@@ -11811,7 +14465,10 @@ impl Render {
             self.emit("");
         }
         if self.need_io {
-            self.emit("import io");
+            // No `import io` here: the pending-output buffer is a plain list
+            // and the flush goes through `sys.stdout` (the import was left
+            // over from an `io.StringIO` form). A module that imported `io`
+            // and never named it was the static gate's first finding.
             self.emit("__sh_bg = []");
             // `(cmd)&` output is emitted in bash AFTER the foreground
             // echo lines, when the child finally writes. The generated
@@ -11870,23 +14527,20 @@ impl Render {
         if self.need_which {
             self.emit("def __sh_which(names):");
             self.emit("    import shutil");
-            self.emit("    __o, __miss = [], False");
             // bash answers with the path for an external, the NAME for a
-            // builtin or function, and nothing at all for a miss (rc 1).
+            // builtin or function, and nothing at all for a name it cannot
+            // find; its status is 0 when ANY name resolved (and 0 for no
+            // names at all), so a hit alongside a miss still succeeds.
+            self.emit("    __o = []");
             self.emit("    __builtins = {'echo','cd','printf','test','[','set','export','unset','read','exit','eval','command','type','local','declare','typeset','readonly','true','false',':','let','shift','wait','trap','source','.','exec','return','break','continue','alias','umask','ulimit','getopts','pushd','popd','dirs','jobs','kill','hash','help','history','logout','mapfile','readarray','shopt','suspend','times','bg','fg','disown','enable','builtin','caller','compgen','complete','compopt','dirs','fc','bind'}");
             self.emit("    for _n in names:");
             self.emit("        _n = str(_n)");
-            self.emit("        if _n == \"\":");
-            self.emit("            __miss = True");
-            self.emit("            continue");
-            self.emit("        _p = shutil.which(_n)");
+            self.emit("        _p = shutil.which(_n) if _n else None");
             self.emit("        if _p:");
             self.emit("            __o.append(_p)");
-            self.emit("        elif _n in __builtins or _n in globals():");
+            self.emit("        elif _n and (_n in __builtins or _n in globals()):");
             self.emit("            __o.append(_n)");
-            self.emit("        else:");
-            self.emit("            __miss = True");
-            self.emit("    globals()[\"__sh_rc\"] = 1 if __miss or not __o else 0");
+            self.emit("    globals()[\"__sh_rc\"] = 0 if __o else 1");
             self.emit("    return chr(10).join(__o)");
             self.emit("");
         }
@@ -11902,8 +14556,163 @@ impl Render {
             self.emit("    finally:");
             self.emit("        if __e:");
             self.emit("            __e.close()");
-            self.emit("    globals()[\"__sh_rc\"] = __r.returncode");
+            let cap_rc = self.cap_keeps_rc();
+            if cap_rc {
+                self.emit("    globals()[\"__sh_rc\"] = __r.returncode");
+            }
             self.emit("    return __r.stdout.decode(errors='replace').rstrip(chr(10))");
+            self.emit("");
+        }
+        if self.need_pipe_in {
+            // The stderr/stdout clauses are demand-gated: a plain pipeline
+            // keeps the short helper, so only the programs that actually
+            // redirect a stage pay for the extra lines.
+            let (pipe_err, pipe_out) = (self.need_pipe_err, self.need_pipe_out);
+            let pipe_in = self.need_pipe_stdin;
+            // `echo … | grep … | wc -l` with plain-command stages: the head's
+            // bytes (a python value) feed the stages through real pipes, so
+            // no `bash -c` is needed to spell the line. Returns a
+            // CompletedProcess, the shape the pipeline call sites read
+            // (`.stdout` / `.returncode`).
+            // Real pipes, not buffered stages: an UNBOUNDED producer
+            // (`yes | head -3`) has to die of SIGPIPE when the consumer
+            // exits. Buffering each stage's whole stdout first deadlocked
+            // that shape (the gate timed out).
+            if pipe_err || pipe_out || pipe_in {
+                self.emit("def __sh_pipe_in(text, stages, __errs=None, __out=None, __ins=None):");
+            } else {
+                self.emit("def __sh_pipe_in(text, stages):");
+            }
+            self.emit("    import subprocess, threading");
+            // The head's bytes are fed from a THREAD: writing them inline
+            // deadlocks whenever the consumer's own output is bigger than
+            // the pipe buffer and we are not reading it yet — the consumer
+            // blocks writing, stops reading, and the writer blocks forever
+            // (`printf '%s\n' {1..50000} | head -1` hung for exactly this).
+            self.emit("    def __feed(__p, __data):");
+            self.emit("        try:");
+            self.emit("            __p.stdin.write(__data.encode()); __p.stdin.close()");
+            self.emit("        except (BrokenPipeError, OSError):");
+            self.emit("            pass");
+            self.emit("    __procs = []");
+            self.emit("    __prev = None");
+            self.emit("    __feeder = None");
+            self.emit("    __rc = 0");
+            if pipe_err || pipe_in {
+                self.emit("    __files = []");
+            }
+            self.emit("    for __i, __argv in enumerate(stages):");
+            self.emit("        __argv = [str(_x) for _a in __argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
+            if pipe_out {
+                self.emit("        __o = __out if __i == len(stages) - 1 and __out is not None else subprocess.PIPE");
+            }
+            if pipe_err {
+                self.emit("        __e = __errs[__i] if __errs else None");
+                self.emit("        if __e is not None:");
+                self.emit("            __files.append(__e)");
+            }
+            if pipe_in {
+                // a stage's own `< file` REPLACES the pipe it would otherwise
+                // read (bash's rule), so the file wins over __prev and over
+                // the feeder's PIPE.
+                self.emit("        __si = None");
+                self.emit("        if __ins and __ins[__i] is not None:");
+                self.emit("            __si = open(__ins[__i], \"rb\")");
+                self.emit("            __files.append(__si)");
+            }
+            self.emit("        try:");
+            self.emit("            if __i == 0 and text is not None:");
+            // No env= override: these argv words are already-expanded python
+            // values and a real exec'd child of bash sees only EXPORTED
+            // variables, which `export` puts in os.environ. Passing
+            // __sh_env() here also leaked every unexported shell scalar into
+            // the child (a divergence from bash) and dragged the ~25-line
+            // helper into programs that otherwise need no subprocess text.
+            let out_expr = if pipe_out { "__o" } else { "subprocess.PIPE" };
+            let err_arg = if pipe_err { ", stderr=__e" } else { "" };
+            let in_expr = if pipe_in {
+                "__si if __si is not None else subprocess.PIPE"
+            } else {
+                "subprocess.PIPE"
+            };
+            self.emit(&format!("                __p = subprocess.Popen(__argv, stdin={in_expr}, stdout={out_expr}{err_arg})"));
+            self.emit("                __feeder = threading.Thread(target=__feed, args=(__p, str(text)), daemon=True)");
+            self.emit("                __feeder.start()");
+            self.emit("            else:");
+            let in_expr = if pipe_in {
+                "__si if __si is not None else __prev"
+            } else {
+                "__prev"
+            };
+            self.emit(&format!("                __p = subprocess.Popen(__argv, stdin={in_expr}, stdout={out_expr}{err_arg})"));
+            self.emit("        except OSError:");
+            self.emit("            if __prev is not None:");
+            self.emit("                __prev.close()");
+            self.emit("            for __q in __procs:");
+            self.emit("                __q.wait()");
+            self.emit("            return subprocess.CompletedProcess([], 127, b\"\")");
+            self.emit("        if __prev is not None:");
+            self.emit("            __prev.close()");
+            self.emit("        __procs.append(__p)");
+            self.emit("        __prev = __p.stdout");
+            // `__out` is the caller's file object (kept for the close); the
+            // captured bytes live in `__cap` so the two cannot collide.
+            self.emit("    __cap = __prev.read() if __prev is not None else b\"\"");
+            self.emit("    if __prev is not None:");
+            self.emit("        __prev.close()");
+            self.emit("    if __feeder is not None:");
+            self.emit("        __feeder.join()");
+            self.emit("    for __q in __procs:");
+            self.emit("        __rc = __q.wait()");
+            if pipe_err || pipe_in {
+                self.emit("    for __f in __files:");
+                self.emit("        __f.close()");
+            }
+            if pipe_out {
+                self.emit("    if __out is not None:");
+                self.emit("        __out.close()");
+            }
+            self.emit("    return subprocess.CompletedProcess([], __rc, __cap)");
+            self.emit("");
+        }
+        if self.need_here {
+            // `cmd <<'EOF'` with a LITERAL body: the text is the argv's
+            // stdin, so one subprocess call replaces `bash -c "cmd <<…"`.
+            // (`cat` takes the no-process path at the call site.)
+            self.emit("def __sh_here(argv, text, __out=None):");
+            self.emit("    import subprocess, sys");
+            self.emit("    sys.stdout.flush()");
+            self.emit("    try:");
+            self.emit("        return subprocess.run(argv, input=str(text).encode(), stdout=__out).returncode");
+            self.emit("    except OSError:");
+            self.emit("        return 127");
+            self.emit("");
+        }
+        if self.need_cap_file {
+            // `$(wc -l < file)`: the argv IS the command, so no shell is
+            // needed to wire one stdin pipe. Returns the captured text and,
+            // like `__sh_cap`, records the child's status when a later `$?`
+            // read can reach it (bash sets `$?` to the command, or to 1 when
+            // the redirect itself fails).
+            let cap_rc = self.cap_keeps_rc();
+            self.emit("def __sh_cap_file(argv, path):");
+            self.emit("    import subprocess");
+            if cap_rc {
+                self.emit("    global __sh_rc");
+            }
+            self.emit("    argv = [str(_x) for _a in argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
+            self.emit("    try:");
+            self.emit("        with open(path, \"rb\") as _f:");
+            self.emit("            __r = subprocess.run(argv, stdin=_f, stdout=subprocess.PIPE)");
+            self.emit("    except OSError:");
+            if cap_rc {
+                self.emit("        __sh_rc = 1");
+            }
+            self.emit("        return \"\"");
+            if cap_rc {
+                self.emit("    __sh_rc = __r.returncode");
+            }
+            self.emit("    return __r.stdout.decode(errors=\"replace\").rstrip(chr(10))");
             self.emit("");
         }
         if self.need_read_lines {
@@ -11914,7 +14723,12 @@ impl Render {
             self.emit("        return []");
             self.emit("");
         }
-        if self.need_subprocess && !used.is_empty() {
+        // `used` is the authoritative demand: a sh2.* RUNTIME body (the
+        // arrow-lambda capture) calls `__sh_env` without ever setting
+        // `need_subprocess`, and gating the group on that flag alone emitted
+        // a call to a def it then skipped (10 `undefined name '__sh_env'`
+        // sites — the static gate's second finding).
+        if !used.is_empty() {
             // Emit the helper set into a scratch buffer, then keep only the
             // definitions the rendered program references (`used`). Each
             // helper is a `def __sh_…` at column 0; blank lines belong to the
@@ -12116,27 +14930,50 @@ impl Render {
             // diagnostic goes to stderr, which the gate ignores). The exit
             // status lands in __sh_rc like every other command (bash `$?`
             // after a capture is the captured command's rc).
-            self.emit("def __sh_cap(argv, env):");
+            // The register is kept only when some capture site's status is
+            // observable (`status_register::capture_keeps_register`): with no
+            // such site the helper is a pure text function and a reader sees
+            // no `__sh_rc` machinery at all.
+            // ...or when a preamble helper itself reads the register: the
+            // `sh2_redirect`/`sh2_block` seams take a capture as their
+            // argument and branch on its status, so the status must land in
+            // the register even though no body line reads it.
+            let cap_rc = self.cap_keeps_rc();
+            // `__in` is the capture's stdin (`$(tr … <<< value)`): the
+            // herestring payload is a VALUE, not shell text, so the argv
+            // runs with `input=` and no shell is needed to wire the pipe.
+            // `env=None` = the child inherits (see `Render::cap_env`):
+            // `subprocess` treats a None env as "keep mine".
+            self.emit("def __sh_cap(argv, env=None, __in=None, __err=None):");
             self.emit("    import subprocess");
-            self.emit("    global __sh_rc");
+            if cap_rc {
+                self.emit("    global __sh_rc");
+            }
             // shell words are STRINGS: an arithmetic-derived argument
             // (`echo $(( $(wc -l < f) + 1 ))`) arrives as a python int.
             // FIELD SPLITTING first (see __sh_exec): a captured word list
             // is several arguments, not one list-shaped string.
             self.emit("    argv = [str(_x) for _a in argv for _x in (_a if isinstance(_a, (list, tuple)) else [_a]) if str(_x) != \"\"]");
-            // no command word (`$(>file)`): nothing runs, status 0
-            self.emit("    if not argv:");
-            self.emit("        __sh_rc = 0");
-            self.emit("        return \"\"");
             self.emit("    try:");
-            self.emit("        out = subprocess.check_output(argv, env=env)");
-            self.emit("        __sh_rc = 0");
+            // no command word (`$(>file)`): nothing runs, status 0 — the
+            // same success store covers it (two `__sh_rc = 0` lines per
+            // capture helper was pure noise)
+            // `input=` is BYTES when text mode is off (the default), and a
+            // herestring payload is a shell STRING.
+            self.emit("        out = subprocess.check_output(argv, env=env, input=None if __in is None else str(__in).encode(), stderr=subprocess.STDOUT if __err else None) if argv else b\"\"");
+            if cap_rc {
+                self.emit("        __sh_rc = 0");
+            }
             self.emit("        return out.decode(errors=\"replace\").rstrip(\"\\n\")");
             self.emit("    except subprocess.CalledProcessError as e:");
-            self.emit("        __sh_rc = e.returncode");
+            if cap_rc {
+                self.emit("        __sh_rc = e.returncode");
+            }
             self.emit("        return (e.output or b\"\").decode(errors=\"replace\").rstrip(\"\\n\")");
             self.emit("    except OSError:");
-            self.emit("        __sh_rc = 127");
+            if cap_rc {
+                self.emit("        __sh_rc = 127");
+            }
             self.emit("        return \"\"");
             self.emit("def __sh_declare_parse(text):");
             self.emit("    out = []");
@@ -12177,7 +15014,7 @@ impl Render {
             for line in scratch {
                 if let Some(rest) = line.strip_prefix("def ") {
                     let name = rest.split('(').next().unwrap_or("");
-                    keep = used.contains(name);
+                    keep = !name.is_empty() && used.contains(name);
                 } else if line.starts_with("__sh_names = ") {
                     keep = need_names;
                 }
@@ -12231,7 +15068,10 @@ impl Render {
         self.emit("");
         if !self.sh2_calls.is_empty() {
             self.emit("# sh2.* runtime — subset of harness/sh2-namespace.mjs");
-            self.emit("# (the C memory arena, the var store, arrays, tests)");
+            // Declared unconditionally here (the body and the filtered helper
+            // set are not rendered yet) and gated on the FINAL text by
+            // `shir_passes::dead_predecl`: a program whose only sh2 helper is
+            // e.g. `sh2_redirect` reads none of these.
             self.emit("__sh_store = {}");
             self.emit("__sh_mem = {}");
             self.emit("__sh_mem_seq = 0");
@@ -12379,7 +15219,11 @@ impl Render {
             // `echo -e` backslash escapes (bash echo semantics — only
             // these; `\\xHH`/`\\0ooo`/`\\c` handled too since the corpus
             // uses them; unknown escapes keep the backslash).
-            self.emit("def __sh_echo_e(s):");
+            // `echo -e`: the escapes bash's own echo interprets, plus the
+            // trailing newline — which `-n` removes and `\c` also removes
+            // (bash: `echo -e 'a\cb'` prints `a` with NO newline), so the
+            // helper owns it instead of the caller.
+            self.emit("def __sh_echo_e(s, __nl=True):");
             self.emit("    s = str(s)");
             self.emit("    out = []");
             self.emit("    i = 0");
@@ -12393,19 +15237,29 @@ impl Render {
             self.emit("            out.append(esc[n]); i += 2");
             self.emit("        elif n == chr(92):");
             self.emit("            out.append(chr(92)); i += 2");
-            self.emit("        elif n == 'x' and i + 3 < len(s):");
-            self.emit("            try: out.append(chr(int(s[i+2:i+4], 16))); i += 4");
-            self.emit("            except ValueError: out.append(c); i += 1");
+            // `\xHH` takes ONE OR TWO hex digits (`\x4` is chr(4)); a hex
+            // escape without digits is the literal text
+            self.emit("        elif n == 'x':");
+            self.emit("            j = i + 2");
+            self.emit("            while j < len(s) and j < i + 4 and s[j] in '0123456789abcdefABCDEF': j += 1");
+            self.emit("            if j > i + 2: out.append(chr(int(s[i+2:j], 16))); i = j");
+            self.emit("            else: out.append(c); i += 1");
+            // `\uHHHH` / `\UHHHHHHHH`
+            self.emit("        elif n in 'uU':");
+            self.emit("            w = 4 if n == 'u' else 8; h = s[i+2:i+2+w]");
+            self.emit("            if len(h) == w and all(ch in '0123456789abcdefABCDEF' for ch in h): out.append(chr(int(h, 16))); i += 2 + w");
+            self.emit("            else: out.append(c); i += 1");
             self.emit("        elif n == '0':");
             self.emit("            j = i + 1");
             self.emit("            while j < len(s) and s[j] in '01234567' and j < i + 4: j += 1");
             self.emit("            try: out.append(chr(int(s[i+1:j] or '0', 8))); i = j");
             self.emit("            except ValueError: out.append(c); i += 1");
             self.emit("        elif n == 'c':");
+            self.emit("            __nl = False");
             self.emit("            break");
             self.emit("        else:");
             self.emit("            out.append(c); i += 1");
-            self.emit("    return ''.join(out)");
+            self.emit("    return ''.join(out) + (chr(10) if __nl else '')");
             self.emit("");
         }
         if self.need_num {
@@ -12439,13 +15293,38 @@ impl Render {
             self.emit("        raise __ShExpandError()");
             self.emit("");
         }
-        // The exit-status register: always present (the program ends
-        // with `sys.exit(__sh_rc)`, so every render must define it).
-        // Statement arms maintain it (externals record their rc,
-        // native-success statements reset to 0, compound statements own
-        // it via their last command); defaults to 0 (success).
-        self.emit("__sh_rc = 0");
-        self.emit("");
+        // The exit-status register: the program ends with
+        // `sys.exit(__sh_rc)`, so a render that maintains a status must
+        // define it. Statement arms maintain it (externals record their
+        // rc, native-success statements reset to 0, compound statements
+        // own it via their last command); it defaults to 0 (success).
+        // The initialiser is dead when nothing reads the register at all
+        // (every `$?` read folded to a literal, no `sys.exit(__sh_rc)`),
+        // so decide from the RENDERED text: the body, the sub bodies and
+        // the helper defs already emitted above are the complete set of
+        // readers. A predicate over the IR would have to model every
+        // renderer arm; this cannot be wrong about what it emitted.
+        let rc_reader = |l: &String| {
+            let t = l.trim_start();
+            l.contains("__sh_rc")
+                && !t.starts_with("__sh_rc =")
+                && !t.starts_with("global __sh_rc")
+                && !t.contains("[\"__sh_rc\"] =")
+        };
+        let body_reads = |lines: &[String]| lines.iter().any(rc_reader);
+        let exit_reads = !self.lazy_rc && !self.rc_body_zero;
+        self.rc_exit_literal = !exit_reads;
+        // Reading the register is not the same as observing its INITIAL
+        // value: when every read is preceded by a live store (and the last
+        // statement always stores, so the `sys.exit` read is covered too),
+        // no path can see the 0 and the initialiser is dead.
+        let init_observable = self.rc_init_observed || (exit_reads && !self.rc_last_stores);
+        if init_observable
+            && (exit_reads || body_reads(&self.out) || body_reads(&body_out) || body_reads(&subs_out))
+        {
+            self.emit("__sh_rc = 0");
+            self.emit("");
+        }
         if self.need_strip {
             // `${var#/##/%%/% pattern}` prefix/suffix removal (bash pattern
             // removal; glob → regex at runtime). `#`/`%` remove the
@@ -12484,8 +15363,58 @@ impl Render {
         // statement arms above precisely for this (and for `$?` reads);
         // without it every program would exit 0 and nonzero-by-design
         // scripts (usage errors, `exit 1`) could never pass the gate's
-        // exit-code verdict. Unconditional: the init below always exists.
-        self.emit("sys.exit(__sh_rc)");
+        // exit-code verdict. In lazy mode the last statement is provably
+        // successful, so the status is the literal 0.
+        // python's implicit exit IS 0, so the literal case emits nothing: a
+        // `sys.exit(0)` line says nothing a reader wants
+        // (docs/PY-IDIOM-MISSION.md §2 `sysExit`). The other arm still exits
+        // with the real status.
+        if !self.rc_exit_literal {
+            if tail_expr.is_some() {
+                // the tail producer's status is the exit code: evaluate it
+                // here instead of store-then-load
+                self.pending_status = None;
+                self.pending_from = None;
+                self.emit(&format!("sys.exit({})", tail_expr.unwrap_or_default()));
+            } else {
+                self.emit("sys.exit(__sh_rc)");
+            }
+        } else {
+            // nothing observes the register, but a deferred store still has
+            // to run
+            self.flush_pending();
+        }
+    }
+
+    // readarray/mapfile with a herestring payload: the expr() method's
+    // native lowering (line ~4882) is not reached here because the
+    // herestring redirect routes through this arm, and run_spec refuses
+    // these builtins (no program equivalent). This helper extracts the
+    // target variable name for the direct Python-native read in the
+    // herestring arm.
+    fn readarray_mapfile_herestring_target(&self, inner: &[IrStmt]) -> Option<(String, String)> {
+        let stmt = inner.first()?;
+        let IrStmt::Expr(IrExpr::Call { func, args }) = stmt else { return None; };
+        // func is "exec"/"builtin"; the command name is args[0].
+        if func != "exec" && func != "builtin" { return None; }
+        let cmd = match args.first() {
+            Some(IrExpr::Str(c, _)) => c.as_str(),
+            _ => return None,
+        };
+        if cmd != "readarray" && cmd != "mapfile" { return None; }
+        let items = match args.get(1) {
+            Some(IrExpr::Array(items)) => items,
+            _ => return None,
+        };
+        for it in items {
+            if let IrExpr::Str(s, _) = it {
+                if s.starts_with('-') { continue; }
+                if Self::is_plain_name(s) {
+                    return Some((self.py_ident(s), s.clone()));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -12523,6 +15452,155 @@ fn collect_fn_names(stmts: &[IrStmt], out: &mut BTreeSet<String>) {
             _ => {}
         }
     }
+}
+
+/// Names whose FIRST touch on the main (unconditional) path is a WRITE.
+///
+/// Only the top-level statement list is walked. A name touched inside an
+/// `if`/loop/function is conservatively recorded as a READ, so it keeps its
+/// hoisted default (a branch may not execute). A `for` loop's variable is a
+/// write at entry; its iterable and body are reads of everything else.
+fn first_touch_writes(stmts: &[IrStmt]) -> std::collections::HashSet<String> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut writes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    fn reads(stmts: &[IrStmt], seen: &mut std::collections::HashSet<String>) {
+        let mut names = BTreeSet::new();
+        collect_vars(stmts, &mut names);
+        for n in names {
+            seen.insert(n);
+        }
+    }
+    fn reads_expr(e: &IrExpr, seen: &mut std::collections::HashSet<String>) {
+        let mut names = BTreeSet::new();
+        collect_vars_expr(e, &mut names);
+        seen.extend(names);
+    }
+    for s in stmts {
+        match s {
+            IrStmt::For { var, iter, body } => {
+                // A `for` var is bound at entry ONLY if the iterable is
+                // provably non-empty: `for z in <empty>` leaves z unset in
+                // bash (""), but Python never binds it — a later read would
+                // be a NameError, so those loop vars keep their default.
+                let non_empty = match iter {
+                    IrExpr::Array(items) => !items.is_empty(),
+                    IrExpr::Range { start, end } => end >= start,
+                    _ => false,
+                };
+                if non_empty && seen.insert(var.clone()) {
+                    writes.insert(var.clone());
+                } else {
+                    seen.insert(var.clone());
+                }
+                reads_expr(iter, &mut seen);
+                reads(body, &mut seen);
+            }
+            IrStmt::Assign { targets, expr, .. } => {
+                // The RHS is evaluated BEFORE the store: `z+=(a b)` is a
+                // read of z (an unset z contributes ""), so the read must
+                // be classified first or z loses its default.
+                for t in targets {
+                    for i in &t.indices {
+                        reads_expr(i, &mut seen);
+                    }
+                }
+                reads_expr(expr, &mut seen);
+                // A CALL RHS can read the target it stores into: the core
+                // spells read-modify-write as `assign("y", "+=", …)` /
+                // `setArrayAppend("z", …)` with the name in the ARG TEXT,
+                // not as a Var read. Those targets need the shell's ""
+                // default, so they are classified as reads, not writes.
+                let impure_rhs = matches!(expr, IrExpr::Call { .. } | IrExpr::MethodCall { .. });
+                for t in targets {
+                    if seen.insert(t.var.clone()) && !impure_rhs {
+                        writes.insert(t.var.clone());
+                    }
+                }
+            }
+            IrStmt::Declare { vars, init, .. } => {
+                // `local a=$a` reads the outer value first.
+                if let Some(i) = init {
+                    reads_expr(i, &mut seen);
+                }
+                for d in vars {
+                    if seen.insert(d.name.clone()) {
+                        writes.insert(d.name.clone());
+                    }
+                }
+            }
+            IrStmt::DeclareArray { var, elements, .. } => {
+                for e in elements {
+                    reads_expr(e, &mut seen);
+                }
+                if seen.insert(var.clone()) {
+                    writes.insert(var.clone());
+                }
+            }
+            // A recovered counted loop (`b=0; while [ $b -lt 3 ]`) arrives as
+            // ONE ForInit: its init runs unconditionally before the loop, so
+            // it is the main-path first touch; cond/step/body are reads.
+            IrStmt::ForInit { init, cond, step, body } => {
+                for n in first_touch_writes(init) {
+                    if seen.insert(n.clone()) {
+                        writes.insert(n);
+                    }
+                }
+                reads_expr(cond, &mut seen);
+                reads(step, &mut seen);
+                reads(body, &mut seen);
+            }
+            // A Block is not classified here: without a nested walk the
+            // first-touch evidence is unknown, and the sound direction is to
+            // treat its names as reads (they keep their hoisted default).
+            other => reads(std::slice::from_ref(other), &mut seen),
+        }
+    }
+    writes
+}
+
+/// Is the rendered last top-level statement provably status 0?
+///
+/// Conservative: only statement forms whose success cannot depend on a
+/// command are accepted. `if`/loops/redirects/pipelines and any statement
+/// holding a call are refused (the caller then keeps the full register).
+fn ensure_nonempty_blocks(lines: &mut Vec<String>) {
+    let mut i = 0;
+    while i < lines.len() {
+        let cur = &lines[i];
+        let trimmed = cur.trim_end();
+        let is_header = trimmed.ends_with(':')
+            && !trimmed.trim_start().starts_with('#')
+            && !trimmed.trim_start().starts_with('\"');
+        if is_header {
+            let indent = cur.len() - cur.trim_start().len();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let t = lines[j].trim_start();
+                if t.is_empty() || t.starts_with('#') {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            let has_body = lines
+                .get(j)
+                .map(|n| n.len() - n.trim_start().len() > indent)
+                .unwrap_or(false);
+            if !has_body {
+                lines.insert(i + 1, format!("{}pass", " ".repeat(indent + 4)));
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn last_stmt_is_quiet(stmts: &[IrStmt]) -> bool {
+    // The verdict is shared (`status_reads::stmts_status_provably_zero`):
+    // this backend only asks the question. A local copy here missed the
+    // `exec("echo", …)` spelling and every `case`/`if` tail, and 552 dead
+    // `__sh_rc` stores came from exactly that.
+    crate::shir_passes::status_reads::stmts_status_provably_zero(stmts)
 }
 
 /// Collect every variable name referenced by statements (assign targets,
@@ -12642,6 +15720,94 @@ fn collect_vars(stmts: &[IrStmt], out: &mut BTreeSet<String>) {
     }
 }
 
+/// Every user function the echo-return lift turned into a native
+/// value-returning one (`CROSS_BACKEND_RUNTIME.md` §8.3): the function's
+/// `echo <v>` arms are now `return <v>`, so calling it produces a VALUE and
+/// no stdout. This is the printed-bytes/returned-value channel the `fnValue`
+/// arm reads.
+///
+/// The recognizer lives in the transform that owns the convention
+/// (`echo_return::is_value_returning`), so the call-site decision and the
+/// body rewrite cannot drift apart. The fixpoint is the same one pass 1
+/// runs: a body that CAPTURES another value-returning function is itself
+/// value-returning once that callee is (wcLines' `r=$(strCount …)`).
+fn value_returning_fns(stmts: &[IrStmt]) -> HashSet<String> {
+    let mut fns: Vec<(String, &[IrStmt])> = Vec::new();
+    collect_fn_bodies(stmts, &mut fns);
+    let mut eligible: HashSet<String> = HashSet::new();
+    loop {
+        let mut grew = false;
+        for (name, body) in &fns {
+            if !eligible.contains(name)
+                && crate::transforms::echo_return::is_value_returning(body, &eligible)
+            {
+                eligible.insert(name.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    eligible
+}
+
+/// Function definitions anywhere in the tree (a definition nested in a
+/// block or an `if` arm still defines the name for later calls).
+fn collect_fn_bodies<'a>(stmts: &'a [IrStmt], out: &mut Vec<(String, &'a [IrStmt])>) {
+    for s in stmts {
+        match s {
+            IrStmt::Function { name, body, .. } => {
+                out.push((name.clone(), body));
+                collect_fn_bodies(body, out);
+            }
+            IrStmt::If {
+                then,
+                elsifs,
+                else_,
+                ..
+            } => {
+                collect_fn_bodies(then, out);
+                for (_, b) in elsifs {
+                    collect_fn_bodies(b, out);
+                }
+                collect_fn_bodies(else_, out);
+            }
+            IrStmt::For { body, .. }
+            | IrStmt::While { body, .. }
+            | IrStmt::DoWhile { body, .. }
+            | IrStmt::Block(body)
+            | IrStmt::Shaderize { body, .. } => collect_fn_bodies(body, out),
+            IrStmt::ForInit {
+                init, step, body, ..
+            } => {
+                collect_fn_bodies(init, out);
+                collect_fn_bodies(step, out);
+                collect_fn_bodies(body, out);
+            }
+            IrStmt::Case { clauses, .. } => {
+                for c in clauses {
+                    collect_fn_bodies(&c.body, out);
+                }
+            }
+            IrStmt::Try {
+                body,
+                excepts,
+                else_body,
+                finally_body,
+            } => {
+                collect_fn_bodies(body, out);
+                for e in excepts {
+                    collect_fn_bodies(&e.body, out);
+                }
+                collect_fn_bodies(else_body, out);
+                collect_fn_bodies(finally_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn collect_vars_expr(e: &IrExpr, out: &mut BTreeSet<String>) {
     match e {
         IrExpr::Var(name, _) => {
@@ -12655,7 +15821,7 @@ fn collect_vars_expr(e: &IrExpr, out: &mut BTreeSet<String>) {
             collect_vars_expr(lhs, out);
             collect_vars_expr(rhs, out);
         }
-        IrExpr::Arith(a) => collect_vars_arith(a, out),
+        IrExpr::Arith(a, _) => collect_vars_arith(a, out),
         IrExpr::Interpolate(parts) => {
             for p in parts {
                 if let InterpPart::Expr(x) = p {
@@ -12946,12 +16112,42 @@ mod tests {
         // an UNDECLARED array reads through globals().get (bash treats it as
         // empty); mark it assigned so this asserts the normal path
         r.written.insert("a".to_string());
-        // every arith operand is coerced (bash coerces its operands too)
-        assert_eq!(
-            r.arith(&ast),
-            "(__sh_atoi(__sh_atoi(__sh_elem(a, 1))) + __sh_atoi(1))"
-        );
+        // the element read is coerced (bash coerces its operands too), but a
+        // literal is already numeric and the coercion is not doubled.
+        assert_eq!(r.arith(&ast), "(__sh_atoi(__sh_elem(a, 1)) + 1)");
         assert!(r.need_elem, "the `__sh_elem` helper must be emitted");
+    }
+
+    /// `${#a[@]}` of a never-written array inside arithmetic is 0 in bash,
+    /// not a NameError: the shared `expand_arith_plen` rewrite feeds the same
+    /// Arith walker, whose binding test must fold to the empty store.
+    #[test]
+    fn arith_len_of_never_written_array_folds_to_globals() {
+        let mut r = Render::default();
+        let text = Render::expand_arith_plen("i < ${#array[@]}");
+        let ast = crate::shir::parse_arith(&text).expect("parses");
+        let out = r.arith(&ast);
+        assert!(
+            out.contains("len(globals().get(\"array\", []))"),
+            "{out}"
+        );
+        // once the program ASSIGNS the array, the native binding is right
+        r.written.insert("array".to_string());
+        let bound = r.arith(&ast);
+        assert!(bound.contains("len(array)"), "{bound}");
+    }
+
+    /// The `let`-condition operand path (`(( … ))` inside `[[ … ]]` or a
+    /// `&&` chain) uses its own reader: a never-written name must fold to
+    /// the environment read, not a bare name that NameErrors on that branch.
+    #[test]
+    fn let_operand_never_written_reads_environment() {
+        let mut r = Render::default();
+        let cond = r.render_let_cond("var > 0").expect("cond");
+        assert_eq!(cond, "(__sh_atoi(os.environ.get(\"var\", \"\")) > 0)");
+        assert!(r.need_atoi, "the fold needs the coercion helper");
+        r.written.insert("var".to_string());
+        assert_eq!(r.render_let_cond("var > 0").expect("cond"), "(__sh_atoi(var) > 0)");
     }
 
     /// A nested `$(( … ))` is ARITHMETIC: it is spliced inline as a
@@ -12994,6 +16190,36 @@ mod tests {
         assert!(!lit.contains("__sh_glob_match"), "{lit}");
     }
 
+    /// A literal pattern with no construct the runtime matcher rewrites is
+    /// emitted as the dispatcher's own last line (`fnmatch.fnmatchcase`),
+    /// provided the program never runs `shopt`; anything else keeps the
+    /// 5-helper matcher exactly as before.
+    #[test]
+    fn literal_globs_lower_to_fnmatch_when_the_program_never_runs_shopt() {
+        let mut r = Render::default();
+        r.shopt_default = true;
+        let cond = r.test_render("$f == *.txt", true).expect("test");
+        assert!(cond.contains("fnmatch.fnmatchcase("), "{cond}");
+        assert!(!cond.contains("__sh_glob_match"), "{cond}");
+        assert!(r.need_fnmatch && !r.need_glob_match, "flags");
+        // a construct the dispatcher normalises (`[^` → `[!`) keeps it
+        let mut b = Render::default();
+        b.shopt_default = true;
+        let neg = b.test_render("$f == [^a]*", true).expect("test");
+        assert!(neg.contains("__sh_glob_match"), "{neg}");
+        assert!(b.need_glob_match, "flags");
+        // a POSIX class is not fnmatch's spelling either
+        let mut p = Render::default();
+        p.shopt_default = true;
+        let posix = p.test_render("$f == [[:space:]]*", true).expect("test");
+        assert!(posix.contains("__sh_glob_match"), "{posix}");
+        // and a program that touches `shopt` keeps it for a plain pattern too
+        let mut c = Render::default();
+        let sh = c.test_render("$f == *.txt", true).expect("test");
+        assert!(sh.contains("__sh_glob_match"), "{sh}");
+        assert!(c.need_glob_match, "flags");
+    }
+
     /// `[[ $word == foo ]]` under `shopt -s nocasematch` matches `Foo`:
     /// the no-pattern equality path folds case too, while `[ ]` does not.
     #[test]
@@ -13021,6 +16247,77 @@ mod tests {
         assert!(num.contains("__sh_atoi(10)"), "{num}");
     }
 
+    /// A parameter expansion or command substitution is ONE operand in a
+    /// `[ ]`/`[[ ]]` test even when its text contains SPACES. Splitting on
+    /// every space turned `${MAXWAIT% *}` into `${MAXWAIT%` + `*}` and
+    /// `$(uname -r)` into two words, so `test_render` returned None and the
+    /// whole test fell back to `__sh_bash` — 34 of the 421 re-entries were
+    /// this shape. Pinned as tokens (the exact failure) and end to end
+    /// (every one of them must render without the seam).
+    #[test]
+    fn test_tokens_keep_expansion_operands_whole() {
+        assert_eq!(
+            Render::test_tokens("${MAXWAIT% *} -gt ${MAXWAIT#* }"),
+            vec!["${MAXWAIT% *}", "-gt", "${MAXWAIT#* }"],
+            "a parameter expansion with a pattern-removal operand must survive its space"
+        );
+        assert_eq!(
+            Render::test_tokens("$(uname -r) == 5.4.*"),
+            vec!["$(uname -r)", "==", "5.4.*"],
+            "a command substitution with an option word must survive its space"
+        );
+        // nested expansions, arithmetic substitution, and quotes hold theirs
+        assert_eq!(
+            Render::test_tokens("${a:-$(echo b c)} = \"x y\""),
+            vec!["${a:-$(echo b c)}", "=", "\"x y\""]
+        );
+        assert_eq!(
+            Render::test_tokens("$((1 + 2)) -eq 3"),
+            vec!["$((1 + 2))", "-eq", "3"]
+        );
+        // whitespace-only separators still split, and an empty expansion
+        // does not swallow its neighbour
+        assert_eq!(Render::test_tokens("  a   b  "), vec!["a", "b"]);
+
+        let mut r = Render::default();
+        for s in [
+            "${MAXWAIT% *} -gt 10",
+            "${MAXWAIT#* } -le 10",
+            "$(uname -r) == 5.4.*",
+            "$((1 + 2)) -eq 3",
+        ] {
+            let out = r.test_render(s, true).unwrap_or_else(|| panic!("no render for {s}"));
+            assert!(!out.contains("__sh_bash"), "{s} re-entered bash: {out}");
+        }
+    }
+
+    /// `echo`'s option words, shared by the statement renderer and the
+    /// pipeline head: read left to right (`-e -E` turns escapes back OFF),
+    /// any combination in one word (`-en`), and parsing stops at the first
+    /// word that is not made only of n/e/E (`echo -ne x -e` prints `-e`).
+    #[test]
+    fn echo_flags_read_left_to_right() {
+        let words = vec![st("-e"), st("-E"), st("a\\nb")];
+        let (esc, nl, rest) = Render::echo_flags(&words);
+        assert!(!esc && !nl, "a later -E turns escapes off");
+        assert_eq!(rest.len(), 1);
+
+        let w2 = vec![st("-E"), st("-e"), st("x")];
+        let (esc, nl, rest) = Render::echo_flags(&w2);
+        assert!(esc && !nl, "a later -e turns them back ON");
+        assert_eq!(rest.len(), 1);
+
+        let w3 = vec![st("-ne"), st("x"), st("-n")];
+        let (esc, nl, rest) = Render::echo_flags(&w3);
+        assert!(esc && nl, "-ne sets both");
+        assert_eq!(rest.len(), 2, "the trailing -n is a word, not an option");
+
+        let w4 = vec![st("-"), st("-x")];
+        let (esc, nl, rest) = Render::echo_flags(&w4);
+        assert!(!esc && !nl, "a bare - and -x are words");
+        assert_eq!(rest.len(), 2);
+    }
+
     /// `$(cat <<'EOF' … EOF)` captures the BODY, not the empty string the
     /// refused one-line redirect used to leave behind.
     #[test]
@@ -13040,10 +16337,31 @@ mod tests {
             IrExpr::Array(vec![obj]),
         ];
         let out = r.capture_redirect(&args).expect("heredoc capture");
-        // literal body → quoted opening delimiter, bare closer
-        assert!(out.contains("<<'__HEREDOC__'" ), "{out}");
+        // a LITERAL body fed to a bare `cat` IS the value: the capture is
+        // the body text itself, with no process and no shell seam
+        assert!(!out.contains("__sh_bash"), "{out}");
         assert!(out.contains("it's fine"), "{out}");
-        assert!(r.need_subprocess, "the capture must run through the seam");
+        assert!(!out.contains("\\n"), "trailing newlines are stripped: {out}");
+        assert!(!r.need_subprocess, "no shell seam needed for `cat <<'EOF'`");
+
+        // a body that still needs expansion keeps the shell seam
+        let mut x = Render::default();
+        let obj_x = IrExpr::Object(vec![
+            ("fd".to_string(), IrExpr::Int(0)),
+            ("mode".to_string(), st("heredoc")),
+            ("target".to_string(), st("Hello $name\n")),
+            ("interpolate".to_string(), IrExpr::Bool(true)),
+        ]);
+        let args_x = vec![
+            IrExpr::Arrow(vec![IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: ex("cat", vec![]),
+            })]),
+            IrExpr::Array(vec![obj_x]),
+        ];
+        let out_x = x.capture_redirect(&args_x).expect("expanding heredoc");
+        assert!(out_x.contains("__sh_bash"), "{out_x}");
+        assert!(x.need_subprocess, "an expanding body still re-enters");
     }
 
     /// `$(compound)` — a body the `bash -c` TEXT path cannot render and a
@@ -13292,4 +16610,72 @@ mod tests {
         assert!(py.contains("def f("), "function definition:\n{py}");
         assert!(!py.contains("f = \"\""), "function name hoisted as var:\n{py}");
     }
+
+    /// W5: an interpolation prints as an f-string. With the 3.12 floor
+    /// (PEP 701) a field may carry a backslash, the delimiter's own quote, or
+    /// both quote kinds; the `+ str(...)` chain survives only where a field
+    /// carries a newline or `#`.
+    #[test]
+    fn interpolation_is_an_fstring_under_pep701() {
+        let p = |lit: &str, code: &str| vec![FPart::Lit(lit.into()), FPart::Expr(code.into())];
+        assert_eq!(Render::fstring_or_concat(&p("x=", "x")), "f\"x={x}\"");
+        // quote reuse is legal: the delimiter stays `"` and the literal keeps
+        // its own `'`
+        assert_eq!(
+            Render::fstring_or_concat(&p("it's ", "os.environ[\"A\"]")),
+            "f\"it's {os.environ[\"A\"]}\""
+        );
+        // a backslash is an ordinary token inside a 3.12 field
+        assert_eq!(
+            Render::fstring_or_concat(&p("a=", "v.rstrip(\"\\n\")")),
+            "f\"a={v.rstrip(\"\\n\")}\""
+        );
+        // both quote kinds in one field used to have no legal delimiter
+        let both = vec![FPart::Expr("f(\"a\", 'b')".into())];
+        assert_eq!(
+            Render::fstring_or_concat(&both),
+            "f\"{f(\"a\", 'b')}\""
+        );
+        // what PEP 701 does NOT relax: one statement is one line, and `#`
+        // opens a comment that would need the next one.
+        assert_eq!(
+            Render::fstring_or_concat(&p("a=", "x # note")),
+            "(\"a=\" + str(x # note))"
+        );
+        assert_eq!(
+            Render::fstring_or_concat(&p("a=", "f(\"x\ny\")")),
+            "(\"a=\" + str(f(\"x\ny\")))"
+        );
+    }
+
+    /// A whole `str(...)` wrapper is unwrapped inside a field (the f-string
+    /// stringifies already), and literal braces are doubled.
+    #[test]
+    fn fstring_unwraps_str_and_doubles_braces() {
+        let parts = vec![
+            FPart::Lit("a{b} ".into()),
+            FPart::Expr("str(__sh_rc)".into()),
+        ];
+        assert_eq!(Render::fstring_or_concat(&parts), "f\"a{{b}} {__sh_rc}\"");
+    }
+
+    /// `strip_str` only unwraps a WHOLE `str(...)`: a paren that closes
+    /// before the last character, or an unbalanced tail, is left alone.
+    #[test]
+    fn strip_str_only_strips_a_whole_wrapper() {
+        assert_eq!(Render::strip_str("str(x)"), "x");
+        assert_eq!(Render::strip_str("str(f())"), "f()");
+        assert_eq!(Render::strip_str("str(x) + y"), "str(x) + y");
+        assert_eq!(Render::strip_str("str(a), b)"), "str(a), b)");
+        assert_eq!(Render::strip_str("v.rstrip(\"x\")"), "v.rstrip(\"x\")");
+    }
 }
+
+#[cfg(test)]
+mod w6_tests;
+#[cfg(test)]
+mod w7_tests;
+#[cfg(test)]
+mod word_split_tests;
+#[cfg(test)]
+mod m6_verifier;

@@ -55,12 +55,23 @@ use crate::ir::{IrExpr, IrStmt};
 /// Apply the transform. Returns whether anything changed.
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     // collect the defined function names + their bodies
-    let mut fns: Vec<(String, Vec<IrStmt>)> = Vec::new();
+    let mut defs: Vec<(String, Vec<IrStmt>)> = Vec::new();
     for st in stmts.iter() {
         if let IrStmt::Function { name, body, .. } = st {
-            fns.push((name.clone(), body.clone()));
+            defs.push((name.clone(), body.clone()));
         }
     }
+    // A redefined name cannot be resolved statically. bash resolves a call to
+    // the LAST definition, the backends emit one function per `Function`
+    // statement, and `find()` below is first-definition-wins — so the three
+    // disagree. Refuse the name entirely whenever it is defined more than
+    // once; this is the redefinition rule the header has always promised
+    // (BUGS_FOUND.md 11a, `sq(){ echo 3; }; sq(){ echo 4; }; v=$(sq)`).
+    let fns: Vec<(String, Vec<IrStmt>)> = defs
+        .iter()
+        .filter(|(n, _)| defs.iter().filter(|(m, _)| m == n).count() == 1)
+        .cloned()
+        .collect();
     let mut c = false;
     for st in stmts.iter_mut() {
         c |= transform_stmt(st, &fns);
@@ -229,7 +240,7 @@ fn pure_expr(e: &IrExpr) -> bool {
     match e {
         IrExpr::Int(_) | IrExpr::Str(_, _) | IrExpr::Var(_, _) | IrExpr::Range { .. } => true,
         IrExpr::BinOp { lhs, rhs, .. } => pure_expr(lhs) && pure_expr(rhs),
-        IrExpr::Arith(a) => {
+        IrExpr::Arith(a, _) => {
             // arithmetic is pure unless it hides an index read of an
             // external array — conservative: accept plain var/num trees
             arith_pure(a)
@@ -261,15 +272,14 @@ type ArithAstRef = crate::ir::ArithAst;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::AssignTarget;
+    use crate::ir::{AssignTarget, StrStyle};
 
-    /// `sq() { echo N; }` — one pure-output definition.
-    fn def(n: i64) -> IrStmt {
+    fn fn_def(name: &str, text: &str) -> IrStmt {
         IrStmt::Function {
-            name: "sq".to_string(),
+            name: name.to_string(),
             params: vec![],
             body: vec![IrStmt::Output {
-                value: IrExpr::Int(n),
+                value: IrExpr::Str(text.to_string(), StrStyle::DoubleQuoted),
                 newline: true,
                 target: None,
             }],
@@ -277,8 +287,7 @@ mod tests {
         }
     }
 
-    /// `v=$(sq)`.
-    fn capture() -> IrStmt {
+    fn capture_of(name: &str) -> IrStmt {
         IrStmt::Assign {
             targets: vec![AssignTarget {
                 var: "v".to_string(),
@@ -287,7 +296,7 @@ mod tests {
             }],
             expr: IrExpr::Capture {
                 expr: Box::new(IrExpr::Arrow(vec![IrStmt::Expr(IrExpr::Call {
-                    func: "sq".to_string(),
+                    func: name.to_string(),
                     args: vec![],
                 })])),
                 native: false,
@@ -296,29 +305,35 @@ mod tests {
         }
     }
 
-    fn captured_call(st: &IrStmt) -> bool {
-        matches!(
-            st,
-            IrStmt::Assign { expr: IrExpr::Capture { expr, .. }, .. }
-                if matches!(&**expr, IrExpr::Call { func, .. } if func == "sq")
-        )
+    fn captured_func(st: &IrStmt) -> Option<&str> {
+        match st {
+            IrStmt::Assign {
+                expr: IrExpr::Capture { expr, .. },
+                ..
+            } => match &**expr {
+                IrExpr::Call { func, .. } => Some(func),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
+    /// One definition: the capture becomes a direct in-process call.
     #[test]
-    fn resolves_a_single_definition() {
-        let mut stmts = vec![def(3), capture()];
+    fn rewrites_capture_of_a_single_definition() {
+        let mut stmts = vec![fn_def("sq", "3"), capture_of("sq")];
         assert!(transform(&mut stmts));
-        assert!(captured_call(&stmts[1]), "one definition resolves to a direct call");
+        assert_eq!(captured_func(&stmts[1]), Some("sq"));
     }
 
-    /// BUGS_FOUND entry 11a: bash's `v=$(sq)` runs the LAST definition, so a
-    /// redefined name must be refused — resolving to the first body (what
-    /// `fns.iter().find` did) captures the wrong output.
+    /// Redefinition: bash runs the LAST definition and the backends emit one
+    /// function per statement, so the first-definition-wins table would
+    /// resolve the wrong body. Regression for BUGS_FOUND.md 11a: refuse.
     #[test]
-    fn refuses_a_redefined_function() {
-        let mut stmts = vec![def(3), def(4), capture()];
-        assert!(!transform(&mut stmts), "a redefined name must not lift");
-        assert!(!captured_call(&stmts[2]));
+    fn refuses_capture_of_a_redefined_function() {
+        let mut stmts = vec![fn_def("sq", "3"), fn_def("sq", "4"), capture_of("sq")];
+        assert!(!transform(&mut stmts));
+        assert_eq!(captured_func(&stmts[2]), None, "capture left as an Arrow");
     }
 }
 

@@ -62,7 +62,7 @@ fn assign(var: &str, a: ArithAst) -> IrStmt {
             sigil: None,
             indices: vec![],
         }],
-        expr: IrExpr::Arith(Box::new(a)),
+        expr: IrExpr::Arith(Box::new(a), None),
         asm: None,
     }
 }
@@ -73,7 +73,7 @@ fn print_arith(a: ArithAst) -> IrStmt {
         func: "exec".to_string(),
         args: vec![
             IrExpr::Str("echo".to_string(), StrStyle::DoubleQuoted),
-            IrExpr::Array(vec![IrExpr::Arith(Box::new(a))]),
+            IrExpr::Array(vec![IrExpr::Arith(Box::new(a), None)]),
         ],
     })
 }

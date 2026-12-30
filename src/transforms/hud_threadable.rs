@@ -534,7 +534,7 @@ impl Facts {
                     self.walk_expr(a);
                 }
             }
-            IrExpr::Arith(ast) => self.walk_arith(ast),
+            IrExpr::Arith(ast, _) => self.walk_arith(ast),
             IrExpr::Capture { .. } => self.block("captures a command"),
             IrExpr::MethodCall { .. } | IrExpr::Lambda { .. } | IrExpr::Arrow(_) => {
                 self.block("uses a closure/method call");
@@ -871,9 +871,9 @@ mod tests {
         if let IrStmt::Function { body, .. } = &mut prog[0] {
             body.insert(0, IrStmt::If {
                 cond: IrExpr::BinOp {
-                    lhs: Box::new(IrExpr::Arith(Box::new(ArithAst::Var("muzzle".into())))),
+                    lhs: Box::new(IrExpr::Arith(Box::new(ArithAst::Var("muzzle".into())), None)),
                     op: crate::ir::BinOpKind::Gt,
-                    rhs: Box::new(IrExpr::Arith(Box::new(ArithAst::Num(0)))),
+                    rhs: Box::new(IrExpr::Arith(Box::new(ArithAst::Num(0)), None)),
                 },
                 then: vec![],
                 elsifs: vec![],
@@ -897,7 +897,7 @@ mod tests {
                 params: vec![],
                 body: vec![
                     param_var("gi_ch", "1"),
-                    assign("gi_v", IrExpr::Arith(Box::new(ArithAst::Var("gi_ch".into())))),
+                    assign("gi_v", IrExpr::Arith(Box::new(ArithAst::Var("gi_ch".into())), None)),
                 ],
                 named_blocks: vec![],
             },

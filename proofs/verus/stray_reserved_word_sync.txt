@@ -1,0 +1,32 @@
+# verus-sync-coverage manifest: stray_reserved_word
+# source sha: stray_reserved_word=8c9a27a2848b  proof sha: b544dd8de015
+
+[pins]
+pin pin_braceclose_is_caught -> test stray_braceclose_is_caught: MAPPED
+pin pin_ordinary_command_untouched -> test quoted_and_ordinary_words_are_untouched: MAPPED
+pin pin_prefix_survives_and_exits_2 -> test stray_parenclose_keeps_prefix_and_exits_2: MAPPED
+pin pin_quoted_arg_untouched -> test quoted_and_ordinary_words_are_untouched: MAPPED
+
+[guards]
+guard stray_reserved_word: PRESENT
+guard syntax_error_exit: PRESENT
+guard exec_name: PRESENT
+guard law truncation_is_load_bearing: PRESENT
+
+[counts]
+proof-fns: 9
+pins: 4
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_braceclose_is_caught (stray_braceclose_is_caught): PASS
+exec pin_ordinary_command_untouched (quoted_and_ordinary_words_are_untouched): PASS
+exec pin_prefix_survives_and_exits_2 (stray_parenclose_keeps_prefix_and_exits_2): PASS
+exec pin_quoted_arg_untouched (quoted_and_ordinary_words_are_untouched): PASS

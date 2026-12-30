@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: used_before_decl
-# source sha: used_before_decl=61a105c29270  proof sha: 7205fb78dd68
+# source sha: used_before_decl=3cb77eaf5e4c  proof sha: 7205fb78dd68
 
 [pins]
 pin pin_branch_both_arms_no_warn -> test branch_both_sides_define_is_clean: MAPPED
@@ -11,7 +11,7 @@ pin pin_never_defined_warns -> test function_body_read_of_never_assigned_warns: 
 pin pin_read_before_def_warns -> test straight_line_use_before_decl: MAPPED
 pin pin_sequential_defs_accumulate -> test defined_before_use_is_clean: MAPPED
 pin pin_straight_def_no_warn -> test defined_before_use_is_clean: MAPPED
-pin pin_subshell_no_propagate -> UNMIRRORED (by design — see VERUS.md §(b).4)
+pin pin_subshell_no_propagate -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 
 [guards]
 guard analysis entry: PRESENT

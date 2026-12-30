@@ -1,15 +1,16 @@
 # verus-sync-coverage manifest: c_decl_coverage
-# source sha: c_backend-walkers=840274f9b61b  proof sha: 09018a3eb4a7
+# source sha: c_backend-walkers=8e2e1bc551f4  proof sha: 70d63fefe961
 
 [pins]
-pin pin_array_elem -> UNMIRRORED (by design — see VERUS.md §(b).4)
-pin pin_elsif_cond -> UNMIRRORED (by design — see VERUS.md §(b).4)
-pin pin_printf_nested -> UNMIRRORED (by design — see VERUS.md §(b).4)
-pin pin_raw_nested -> UNMIRRORED (by design — see VERUS.md §(b).4)
-pin pin_return_fn3 -> UNMIRRORED (by design — see VERUS.md §(b).4)
-pin pin_select_ch -> UNMIRRORED (by design — see VERUS.md §(b).4)
-pin pin_t04_param -> UNMIRRORED (by design — see VERUS.md §(b).4)
-pin pin_while_cond -> UNMIRRORED (by design — see VERUS.md §(b).4)
+pin pin_array_elem -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_assign_chain -> test expr_position_assign_routes_to_the_variable: MAPPED
+pin pin_elsif_cond -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_printf_nested -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_raw_nested -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_return_fn3 -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_select_ch -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_t04_param -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_while_cond -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 
 [guards]
 fn collect_vars_full
@@ -31,7 +32,7 @@ fn collect_vars_expr
   arm IrExpr::Str(text, style) | calls: scan_raw_assigns_str
   arm IrExpr::Var(name, _) | calls: -
   arm IrExpr::BinOp { lhs, rhs, .. } | calls: collect_vars_exprx2
-  arm IrExpr::Arith(a) | calls: -
+  arm IrExpr::Arith(a, _) | calls: -
   arm IrExpr::Interpolate(parts) | calls: collect_vars_expr
   arm IrExpr::Array(items) | calls: collect_vars_expr
   arm IrExpr::Call { func, args } if func == "exec" || func == "builtin" | calls: collect_vars_expr,let_var_name
@@ -67,7 +68,7 @@ fn collect_assigned_vars
   arm _ | calls: -
 fn collect_assigned_expr
   arm IrExpr::Str(text, style) | calls: scan_raw_assigns_str
-  arm IrExpr::Arith(a) | calls: -
+  arm IrExpr::Arith(a, _) | calls: -
   arm IrExpr::Call { func, args } if (func == "exec" || func == "builtin") && matches!( args.first(), Some(IrExpr::Str(c, _)) if matches!( c.as_str(), "local" | "declare" | "typeset" | "export" | "readonly" ) ) | calls: -
   arm IrExpr::Array(items) | calls: -
   arm IrExpr::Call { func, args } if (func == "exec" || func == "builtin") && matches!(args.first(), Some(IrExpr::Str(c, _)) if c == "unset") | calls: -
@@ -119,8 +120,8 @@ fn collect_param_write_expr
 guard decl-coverage walker chains: EXTRACTED
 
 [counts]
-proof-fns: 21
-pins: 8
+proof-fns: 23
+pins: 9
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -132,6 +133,7 @@ pins: 8
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
 exec pin_array_elem: UNMIRRORED (not executed)
+exec pin_assign_chain (expr_position_assign_routes_to_the_variable): PASS
 exec pin_elsif_cond: UNMIRRORED (not executed)
 exec pin_printf_nested: UNMIRRORED (not executed)
 exec pin_raw_nested: UNMIRRORED (not executed)

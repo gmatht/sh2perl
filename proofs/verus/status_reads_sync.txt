@@ -1,0 +1,52 @@
+# verus-sync-coverage manifest: status_reads
+# source sha: status_reads=06a0b1877b2d  proof sha: 467f5b75b0c5
+
+[pins]
+pin pin_bare_exit_reads_the_status -> test bare_exit_reads_the_status: MAPPED
+pin pin_dead_store_is_unobservable -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_each_read_keeps_the_store_it_observes -> test each_read_keeps_the_store_it_observes: MAPPED
+pin pin_empty_list -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_exit_observes_the_kept_store -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_init_read_needs_the_initialiser -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_last_statement_store_is_live_without_a_reader -> test last_statement_store_is_live_without_a_reader: MAPPED
+pin pin_nested_after_write_keeps_the_store -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_single_read_is_live -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_stores_after_the_last_read_keep_only_the_exit_store -> test stores_after_the_last_read_keep_only_the_exit_store: MAPPED
+pin pin_stores_before_the_nearest_read_are_dropped -> test stores_before_the_nearest_read_are_dropped: MAPPED
+
+[guards]
+guard need starts true: PRESENT
+guard read-case live assignment: PRESENT
+guard nested self-observation term: PRESENT
+guard store-reset gate: PRESENT
+guard need reset: PRESENT
+guard body_store_liveness: PRESENT
+guard law dead_store_law: PRESENT
+guard law reader_sees_live_store: PRESENT
+guard law no_reader_keeps_only_the_exit_store: PRESENT
+guard lemma scan_agrees: PRESENT
+
+[counts]
+proof-fns: 24
+pins: 11
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_bare_exit_reads_the_status (bare_exit_reads_the_status): PASS
+exec pin_dead_store_is_unobservable: UNMIRRORED (not executed)
+exec pin_each_read_keeps_the_store_it_observes (each_read_keeps_the_store_it_observes): PASS
+exec pin_empty_list: UNMIRRORED (not executed)
+exec pin_exit_observes_the_kept_store: UNMIRRORED (not executed)
+exec pin_init_read_needs_the_initialiser: UNMIRRORED (not executed)
+exec pin_last_statement_store_is_live_without_a_reader (last_statement_store_is_live_without_a_reader): PASS
+exec pin_nested_after_write_keeps_the_store: UNMIRRORED (not executed)
+exec pin_single_read_is_live: UNMIRRORED (not executed)
+exec pin_stores_after_the_last_read_keep_only_the_exit_store (stores_after_the_last_read_keep_only_the_exit_store): PASS
+exec pin_stores_before_the_nearest_read_are_dropped (stores_before_the_nearest_read_are_dropped): PASS

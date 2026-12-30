@@ -1460,7 +1460,7 @@ fn facts_expr(e: &IrExpr, f: &mut Facts) {
             }
         }
         IrExpr::Splice(x) => facts_expr(x, f),
-        IrExpr::Arith(a) => facts_arith(a, f),
+        IrExpr::Arith(a, _) => facts_arith(a, f),
         IrExpr::Arrow(_) | IrExpr::Lambda { .. } => f.impure("nested-function"),
         IrExpr::Ext(_) => f.impure("opaque-node"),
         IrExpr::Regex { .. } | IrExpr::Json(_) => {}
@@ -1664,7 +1664,7 @@ fn expr_uses_bc(e: &IrExpr) -> bool {
         IrExpr::Array(xs) => xs.iter().any(expr_uses_bc),
         IrExpr::Arrow(body) => body.iter().any(stmt_uses_bc_deep),
         IrExpr::Lambda { body, .. } => body.iter().any(stmt_uses_bc_deep),
-        IrExpr::Arith(_) | _ => false,
+        IrExpr::Arith(_, _) | _ => false,
     }
 }
 

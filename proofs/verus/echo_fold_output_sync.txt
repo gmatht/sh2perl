@@ -1,0 +1,40 @@
+# verus-sync-coverage manifest: echo_fold_output
+# source sha: echo_fold=6288fd193ea2  proof sha: 87955b1f08e7
+
+[pins]
+pin pin_dash_e_unescapes -> test dash_e_unescapes: MAPPED
+pin pin_dynamic_keeps_the_call -> test dynamic_output_keeps_the_expression: MAPPED
+pin pin_echo_esc_rows -> test echo_esc_matches_bash_common_cases: MAPPED
+pin pin_flags_and_join -> test flags_and_join: MAPPED
+pin pin_literal_echo_folds -> test literal_echo_folds_to_output: MAPPED
+pin pin_output_without_newline -> test output_without_newline_stays_without_one: MAPPED
+
+[guards]
+guard constant-echo gate: PRESENT
+guard fold_to_output: PRESENT
+guard echo_esc table: PRESENT
+guard echo_esc_cut: PRESENT
+guard newline flag separate: PRESENT
+guard fold_narrow walker: PRESENT
+guard law pin_output_without_newline: PRESENT
+guard law out_bytes: PRESENT
+
+[counts]
+proof-fns: 21
+pins: 6
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_dash_e_unescapes (dash_e_unescapes): PASS
+exec pin_dynamic_keeps_the_call (dynamic_output_keeps_the_expression): PASS
+exec pin_echo_esc_rows (echo_esc_matches_bash_common_cases): PASS
+exec pin_flags_and_join (flags_and_join): PASS
+exec pin_literal_echo_folds (literal_echo_folds_to_output): PASS
+exec pin_output_without_newline (output_without_newline_stays_without_one): PASS

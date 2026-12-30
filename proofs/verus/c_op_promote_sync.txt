@@ -1,0 +1,25 @@
+# verus-sync-coverage manifest: c_op_promote
+# RE-PINNED 2026-12-01: c_backend cohort source re-baselined to live src/c_backend.rs
+# (clean worktree == committed HEAD blob today); cohort recorded id 88bbfbdb90cd.
+# source sha: c_backend=1efaf933281719f5c49049a2b2488caaf9189bc8057ac63a68afe8282b0f6adb  proof sha: 1e8e0574ff37
+
+[pins]
+pin pin_fold_shapes -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin pin_ll_shapes -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+
+[guards]
+guard c_op_promote constant folding: PRESENT
+guard c_op_promote widening trigger: PRESENT
+guard c_op_promote i64 fit predicate: PRESENT
+guard c_op_promote non-negative proof: PRESENT
+
+[counts]
+proof-fns: 10
+pins: 2
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — re-run verus to measure that.
+
+[exec]
+# no MAPPED rows: this manifest's pins are obligations, not test mirrors.
+exec pin_fold_shapes: UNMIRRORED (not executed)
+exec pin_ll_shapes: UNMIRRORED (not executed)

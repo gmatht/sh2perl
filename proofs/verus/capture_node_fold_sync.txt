@@ -1,0 +1,36 @@
+# verus-sync-coverage manifest: capture_node_fold
+# source sha: capture_node_fold=c6048165323e  proof sha: 28e682ce23ff
+
+[pins]
+pin pin_folds_inside_interpolation -> test folds_nested_inside_an_interpolated_word: MAPPED
+pin pin_folds_the_call_form -> test folds_the_call_form_to_the_node: MAPPED
+pin pin_idempotent -> test is_idempotent_on_the_node_form: MAPPED
+pin pin_refuses_capture_words -> test refuses_capture_words_the_word_split_spelling: MAPPED
+pin pin_refuses_non_arrow -> test refuses_a_non_arrow_payload: MAPPED
+pin pin_refuses_status_body -> test refuses_a_body_that_reads_status: MAPPED
+
+[guards]
+guard run_program: PRESENT
+guard stmt_reads_exit_status: PRESENT
+guard expr_reads_exit_status: PRESENT
+guard law fold_preserves_output: PRESENT
+
+[counts]
+proof-fns: 13
+pins: 6
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_folds_inside_interpolation (folds_nested_inside_an_interpolated_word): PASS
+exec pin_folds_the_call_form (folds_the_call_form_to_the_node): PASS
+exec pin_idempotent (is_idempotent_on_the_node_form): PASS
+exec pin_refuses_capture_words (refuses_capture_words_the_word_split_spelling): PASS
+exec pin_refuses_non_arrow (refuses_a_non_arrow_payload): PASS
+exec pin_refuses_status_body (refuses_a_body_that_reads_status): PASS

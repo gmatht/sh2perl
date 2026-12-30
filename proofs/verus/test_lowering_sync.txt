@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: test_lowering
-# source sha: test_lowering=1597cbdfb29e  proof sha: 5c4be71f5f7a
+# source sha: test_lowering=e29dab9258be  proof sha: 5c4be71f5f7a
 
 [pins]
 pin pin_affix_neg -> test negated_affix_not_carries_primitive_on_both_sides: MAPPED

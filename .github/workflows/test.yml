@@ -41,6 +41,30 @@ jobs:
           set -o pipefail
           cargo test 2>&1 | tee cargo_test_output.txt || true
 
+      - name: Check the Verus proof manifests
+        # proofs/verus/*_sync.txt is EVIDENCE: each manifest claims its proof
+        # models a given source, that its pins exist, and that its `exec` rows
+        # were really executed. This step recomputes every recorded sha, checks
+        # each `pin` names a real proof fn, and runs the test behind every
+        # `exec …: PASS` row, so a stale or unrun manifest fails the job
+        # instead of reading as proof.
+        run: |
+          set -o pipefail
+          python3 proofs/verus/check_sync.py 2>&1 | tee verus_manifest_check.txt
+
+      - name: Check the Verus manifest checker's own detectors
+        # check_sync.py is the gate that keeps *_sync.txt honest, so ITS
+        # detectors must be tested too — otherwise a detector could stop
+        # firing and every manifest would read green regardless. The selftest
+        # mutates one manifest per failure class (phantom pin, stale sha with
+        # and without a STALE note, wrong proof-fns, a MAPPED row with no
+        # exec, a test that does not exist, a test that FAILED), asserts each
+        # yields exit 1 with that kind, and restores every file byte-
+        # identically (sha256-checked), so it cannot leave a tree modified.
+        run: |
+          set -o pipefail
+          python3 proofs/verus/check_sync_selftest.py 2>&1 | tee verus_manifest_selftest.txt
+
       - name: Run purify tests
         run: |
           perl test_purify.pl --all 2>&1 | tee purify_output.txt || true

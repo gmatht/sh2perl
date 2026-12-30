@@ -514,7 +514,7 @@ fn scan_expr(e: &IrExpr, eff: &mut Effects) {
             }
         }
         IrExpr::Splice(x) => scan_expr(x, eff),
-        IrExpr::Arith(a) => scan_arith(a, eff),
+        IrExpr::Arith(a, _) => scan_arith(a, eff),
         IrExpr::Ext(_) => eff.impure("opaque-node"),
         // Regex / Json carry no variable reference.
         IrExpr::Regex { .. } | IrExpr::Json(_) => {}

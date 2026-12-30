@@ -12,7 +12,10 @@
 //! A scalar store `x=A` at index `i` is dropped iff ALL of:
 //!   - `A` is PURE — no `Capture`, `Arrow`, `Call`, `MethodCall` (an
 //!     impure store's side effect must not be skipped),
-//!   - there is a LATER scalar store to the same `x` in the same block,
+//!   - there is a LATER scalar store to the same `x` in the same block —
+//!     an `Assign`, or a `for x in …` whose loop variable is `x` (the loop
+//!     BINDS x at entry; its iteration list is evaluated first, so a read
+//!     of x there still blocks the drop),
 //!   - NO read of `x` and NO "indirect observer" (a function `Call`,
 //!     `Capture`, `Subshell`, `Background`, `Exec`, `WriteFile`,
 //!     `setVar`) occurs strictly between `i` and that later store.
@@ -58,6 +61,18 @@ fn drop_redundant(stmts: &mut Vec<IrStmt>) -> bool {
         // to the same var makes store-i dead
         let mut j = i + 1;
         while j < n {
+            // `for x in LIST`: the loop binds x before its body runs, so a
+            // preceding pure store is dead — unless LIST reads x (bash
+            // evaluates the iterable first).
+            if let IrStmt::For { var: lv, iter, .. } = &stmts[j] {
+                if lv == &var {
+                    if expr_reads(iter, &var) {
+                        break;
+                    }
+                    remove[i] = true;
+                    break;
+                }
+            }
             if stmt_reads(&stmts[j], &var) || indirect_observer(&stmts[j]) {
                 break;
             }
@@ -106,7 +121,7 @@ fn expr_pure(e: &IrExpr) -> bool {
     match e {
         IrExpr::Int(_) | IrExpr::Var(_, _) | IrExpr::Str(_, _) | IrExpr::Range { .. } | IrExpr::Bool(_) => true,
         IrExpr::BinOp { lhs, rhs, .. } => expr_pure(lhs) && expr_pure(rhs),
-        IrExpr::Arith(_) => true,
+        IrExpr::Arith(_, _) => true,
         IrExpr::Interpolate(parts) => parts.iter().all(|p| match p {
             crate::ir::InterpPart::Lit(_) => true,
             crate::ir::InterpPart::Expr(x) => expr_pure(x),
@@ -169,7 +184,7 @@ fn expr_reads(e: &IrExpr, var: &str) -> bool {
         IrExpr::Var(v, _) | IrExpr::Ident(v) => v == var,
         IrExpr::Index { var: v, key, .. } => v == var || expr_reads(key, var),
         IrExpr::BinOp { lhs, rhs, .. } => expr_reads(lhs, var) || expr_reads(rhs, var),
-        IrExpr::Arith(a) => arith_reads(a, var),
+        IrExpr::Arith(a, _) => arith_reads(a, var),
         IrExpr::Call { func, args, .. } => {
             call_reads_var(func, args, var)
                 || assign_rmw_reads(func, args, var)
@@ -248,12 +263,30 @@ fn call_reads_var(func: &str, args: &[IrExpr], var: &str) -> bool {
     }
     if func == "param" {
         if let Some(IrExpr::Str(n, _)) = args.get(1) {
-            return n == var;
+            let clean = n.trim_start_matches(['!', '#']);
+            let base = clean.split(['[', '*']).next().unwrap_or(clean).trim();
+            return base == var;
         }
     }
-    if matches!(func, "arith" | "test" | "caseMatch") {
+    if matches!(func, "arith" | "test" | "caseMatch" | "let" | "arithEval" | "cstyleFor") {
         return args.iter().any(|a| match a {
             IrExpr::Str(s, _) => str_maybe_reads(s, var),
+            _ => false,
+        });
+    }
+    // `(( x > 1 ))` is an EXEC of the `let` builtin: the arithmetic text lives
+    // in the arg-list Array, not in a `Var` node. Without this scan the store
+    // that feeds the condition looked redundant (`x=3; if (( x > 1 )); … ;
+    // x=9` dropped the FIRST store, so the condition compared an undef and
+    // took the else branch while bash took the then branch). Over-marking only
+    // shrinks the elimination set.
+    if matches!(func, "exec" | "builtin") {
+        return args.iter().any(|a| match a {
+            IrExpr::Str(s, _) => str_maybe_reads(s, var),
+            IrExpr::Array(items) => items.iter().any(|it| match it {
+                IrExpr::Str(s, _) => str_maybe_reads(s, var),
+                _ => false,
+            }),
             _ => false,
         });
     }
@@ -459,7 +492,7 @@ mod tests {
                     op: "+".to_string(),
                     lhs: Box::new(ArithAst::Var("x".to_string())),
                     rhs: Box::new(ArithAst::Num(1)),
-                })),
+                }), None),
             ),
             assign("x", int_lit(6)),
         ];
@@ -495,5 +528,38 @@ mod tests {
         let mut plain = vec![assign("n", str_lit("1")), assign("n", str_lit("2"))];
         assert!(transform(&mut plain));
         assert_eq!(plain.len(), 1);
+    }
+
+    /// `i=0; for i in 1 2` — the loop BINDS i at entry, so the store is
+    /// redundant (the Python renderer's dead `i = 0` before `for i in …`).
+    #[test]
+    fn drops_store_overwritten_by_for_var() {
+        let mut stmts = vec![
+            assign("i", int_lit(0)),
+            IrStmt::For {
+                var: "i".to_string(),
+                iter: IrExpr::Array(vec![int_lit(1), int_lit(2)]),
+                body: vec![],
+            },
+        ];
+        assert!(transform(&mut stmts));
+        assert_eq!(stmts.len(), 1);
+        assert!(matches!(stmts[0], IrStmt::For { .. }));
+    }
+
+    /// `i=0; for i in $i` — the iterable is evaluated FIRST and reads i, so
+    /// the store must survive.
+    #[test]
+    fn keeps_store_read_by_for_iterable() {
+        let mut stmts = vec![
+            assign("i", int_lit(0)),
+            IrStmt::For {
+                var: "i".to_string(),
+                iter: getvar("i"),
+                body: vec![],
+            },
+        ];
+        assert!(!transform(&mut stmts));
+        assert_eq!(stmts.len(), 2);
     }
 }

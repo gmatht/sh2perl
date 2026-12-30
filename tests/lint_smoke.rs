@@ -82,7 +82,7 @@ fn lint_report_covers_easy_lints() {
                     op: "+".into(),
                     lhs: Box::new(ArithAst::Var("z".into())),
                     rhs: Box::new(ArithAst::Num(1)),
-                })),
+                }), None),
                 asm: None,
             },                                  // use-before-decl z @7 (z read in arith)
             assign("readonly_const", IrExpr::Int(7)), // const-candidate
@@ -147,12 +147,12 @@ fn lint_report_covers_more_lints() {
                 var: "b".to_string(),
                 op: "=".to_string(),
                 rhs: Box::new(ArithAst::Num(1)),
-            }))),
+            }), None)),
             IrStmt::Expr(IrExpr::Arith(Box::new(ArithAst::Assign {
                 var: "b".to_string(),
                 op: "=".to_string(),
                 rhs: Box::new(ArithAst::Num(2)),
-            }))),
+            }), None)),
             out(v("b")),
         ],
         ..empty()

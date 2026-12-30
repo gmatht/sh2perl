@@ -143,7 +143,7 @@ fn guard_cond_pure(e: &IrExpr) -> bool {
     match e {
         IrExpr::Int(_) | IrExpr::Var(_, _) | IrExpr::Ident(_) | IrExpr::Str(_, _) => true,
         IrExpr::BinOp { lhs, rhs, .. } => guard_cond_pure(lhs) && guard_cond_pure(rhs),
-        IrExpr::Arith(a) => arith_guard_pure(a),
+        IrExpr::Arith(a, _) => arith_guard_pure(a),
         IrExpr::Index { key, .. } => guard_cond_pure(key),
         IrExpr::Ternary { cond, then, else_, .. } => {
             guard_cond_pure(cond) && guard_cond_pure(then) && guard_cond_pure(else_)
@@ -175,6 +175,32 @@ fn arith_guard_pure(a: &ArithAst) -> bool {
         ArithAst::Index { key, .. } => arith_guard_pure(key),
         ArithAst::Cast { arg, .. } => arith_guard_pure(arg),
         // Assign / IncDec write: duplicating the test would duplicate a store.
+        _ => false,
+    }
+}
+
+/// Does this loop execute its body at least once? Conservative: only the
+/// shapes the IR decides statically.
+fn runs_at_least_once(st: &IrStmt) -> bool {
+    match st {
+        // `while 1` — a constant truthy condition. `while [ … ]` is a
+        // runtime `test` call and is NOT decided here.
+        IrStmt::While {
+            cond: IrExpr::Int(n), ..
+        } => *n != 0,
+        IrStmt::For { iter, .. } => match iter {
+            // inclusive range: non-empty iff start <= end
+            IrExpr::Range { start, end } => start <= end,
+            // a literal word list. Only literal/Int items: an expansion
+            // could split to zero words.
+            IrExpr::Array(items) => {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|i| matches!(i, IrExpr::Str(..) | IrExpr::Int(_)))
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -303,7 +329,7 @@ fn expr_reads(e: &IrExpr, var: &str) -> bool {
         IrExpr::Var(v, _) | IrExpr::Ident(v) => v == var,
         IrExpr::Index { var: v, key, .. } => v == var || expr_reads(key, var),
         IrExpr::BinOp { lhs, rhs, .. } => expr_reads(lhs, var) || expr_reads(rhs, var),
-        IrExpr::Arith(a) => arith_reads(a, var),
+        IrExpr::Arith(a, _) => arith_reads(a, var),
         IrExpr::Call { func, args, .. } => {
             call_reads_var(func, args, var) || args.iter().any(|a| expr_reads(a, var))
         }
@@ -432,7 +458,7 @@ fn stmt_writes(st: &IrStmt, out: &mut HashSet<String>, fns: &[(String, Vec<IrStm
             for t in targets {
                 out.insert(t.var.clone());
             }
-            if let IrExpr::Arith(a) = expr {
+            if let IrExpr::Arith(a, _) = expr {
                 match a.as_ref() {
                     ArithAst::Assign { var, .. } | ArithAst::IncDec { var, .. } => {
                         out.insert(var.clone());
@@ -670,7 +696,9 @@ fn call_reads_var(func: &str, args: &[IrExpr], var: &str) -> bool {
     }
     if func == "param" {
         if let Some(IrExpr::Str(n, _)) = args.get(1) {
-            return n == var;
+            let clean = n.trim_start_matches(['!', '#']);
+            let base = clean.split(['[', '*']).next().unwrap_or(clean).trim();
+            return base == var;
         }
     }
     if matches!(func, "arith" | "test" | "caseMatch") {
@@ -693,7 +721,9 @@ fn call_read_set(func: &str, args: &[IrExpr], out: &mut HashSet<String>) {
     }
     if func == "param" {
         if let Some(IrExpr::Str(n, _)) = args.get(1) {
-            out.insert(n.clone());
+            let clean = n.trim_start_matches(['!', '#']);
+            let base = clean.split(['[', '*']).next().unwrap_or(clean).trim();
+            out.insert(base.to_string());
         }
     }
     if matches!(func, "arith" | "test" | "caseMatch") {
@@ -780,7 +810,7 @@ fn read_set_into(e: &IrExpr, out: &mut HashSet<String>) {
             read_set_into(lhs, out);
             read_set_into(rhs, out);
         }
-        IrExpr::Arith(a) => arith_read_set(a, out),
+        IrExpr::Arith(a, _) => arith_read_set(a, out),
         IrExpr::Call { func, args, .. } => {
             call_read_set(func, args, out);
             for a in args {
@@ -970,7 +1000,7 @@ fn expr_pure(e: &IrExpr, fns: &[(String, Vec<IrStmt>)]) -> bool {
     match e {
         IrExpr::Int(_) | IrExpr::Var(_, _) | IrExpr::Range { .. } => true,
         IrExpr::BinOp { lhs, rhs, .. } => expr_pure(lhs, fns) && expr_pure(rhs, fns),
-        IrExpr::Arith(_) => true,
+        IrExpr::Arith(_, _) => true,
         IrExpr::Call { func, args } => {
             if matches!(func.as_str(), "arith" | "test") {
                 return args.iter().all(|a| expr_pure(a, fns));
@@ -1015,7 +1045,7 @@ mod tests {
             op: "+".to_string(),
             lhs: Box::new(ArithAst::Var(var.to_string())),
             rhs: Box::new(ArithAst::Num(1)),
-        }))
+        }), None)
     }
 
     /// `while c; do x = x + 1; done` — the accumulator write reads its own
@@ -1156,6 +1186,40 @@ mod tests {
         }
     }
 
+    /// `while false; do y=5; done` — zero trips. The pre-fix transform
+    /// hoisted `y=5` and bash (which leaves `y` unset) diverged. Regression
+    /// for BUGS_FOUND.md #7: the trip guard refuses the hoist.
+    #[test]
+    fn refuses_zero_trip_while() {
+        let mut stmts = vec![IrStmt::While {
+            cond: IrExpr::Int(0),
+            body: vec![assign("y", IrExpr::Int(5))],
+        }];
+        assert!(!transform(&mut stmts));
+        if let IrStmt::While { body, .. } = &stmts[0] {
+            assert_eq!(body.len(), 1, "no prologue for a zero-trip loop");
+        } else {
+            panic!("expected While");
+        }
+    }
+
+    /// `for i in 5..1; do y=5; done` — an empty inclusive range. Same guard
+    /// as the zero-trip `while`: nothing may be hoisted.
+    #[test]
+    fn refuses_empty_range_for() {
+        let mut stmts = vec![IrStmt::For {
+            var: "i".to_string(),
+            iter: IrExpr::Range { start: 5, end: 1 },
+            body: vec![assign("y", IrExpr::Int(5))],
+        }];
+        assert!(!transform(&mut stmts));
+        if let IrStmt::For { body, .. } = &stmts[0] {
+            assert_eq!(body.len(), 1, "no prologue for an empty range");
+        } else {
+            panic!("expected For");
+        }
+    }
+
     fn foreach(body: Vec<IrStmt>) -> Vec<IrStmt> {
         vec![IrStmt::For {
             var: "i".to_string(),
@@ -1175,7 +1239,7 @@ mod tests {
                 op: "+".to_string(),
                 lhs: Box::new(ArithAst::Var("i".to_string())),
                 rhs: Box::new(ArithAst::Num(1)),
-            })),
+            }), None),
         )]);
         assert!(!transform(&mut stmts));
         if let IrStmt::For { body, .. } = &stmts[0] {
@@ -1246,7 +1310,7 @@ mod tests {
                         op: "*".to_string(),
                         lhs: Box::new(ArithAst::Var("px".to_string())),
                         rhs: Box::new(ArithAst::Num(1000)),
-                    }))),
+                    }), None)),
                     assign("i", inc("i")),
                 ],
             },
@@ -1303,7 +1367,7 @@ mod tests {
                         op: "*".to_string(),
                         lhs: Box::new(ArithAst::Var("px".to_string())),
                         rhs: Box::new(ArithAst::Num(1000)),
-                    }))),
+                    }), None)),
                     assign("i", inc("i")),
                 ],
             },

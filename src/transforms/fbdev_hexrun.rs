@@ -228,7 +228,7 @@ fn interp2(e: &IrExpr, a: &str, b: &str) -> bool {
 
 /// `i=$((i + 1))`
 fn incr_of(e: &IrExpr, i: &str) -> bool {
-    let IrExpr::Arith(a) = e else { return false };
+    let IrExpr::Arith(a, _) = e else { return false };
     matches!(
         &**a,
         ArithAst::Bin { op, lhs, rhs }
@@ -240,7 +240,7 @@ fn incr_of(e: &IrExpr, i: &str) -> bool {
 
 /// `VAR = n / K`
 fn is_div(e: &IrExpr, var: &str, k: i64) -> bool {
-    let IrExpr::Arith(a) = e else { return false };
+    let IrExpr::Arith(a, _) = e else { return false };
     matches!(
         &**a,
         ArithAst::Bin { op, lhs, rhs }
@@ -252,7 +252,7 @@ fn is_div(e: &IrExpr, var: &str, k: i64) -> bool {
 
 /// `n - c * K`
 fn is_rem(e: &IrExpr, n: &str, c: &str, k: i64) -> bool {
-    let IrExpr::Arith(a) = e else { return false };
+    let IrExpr::Arith(a, _) = e else { return false };
     let ArithAst::Bin { op, lhs, rhs } = &**a else { return false };
     if op != "-" || !matches!(&**lhs, ArithAst::Var(v) | ArithAst::Ident(v) if v == n) {
         return false;
@@ -279,12 +279,12 @@ enum Bound {
 fn cond_bound(e: &IrExpr) -> Option<(String, Bound)> {
     match e {
         IrExpr::BinOp { lhs, op: crate::ir::BinOpKind::Lt, rhs } => {
-            let IrExpr::Arith(a) = &**lhs else { return None };
+            let IrExpr::Arith(a, _) = &**lhs else { return None };
             let i = match &**a {
                 ArithAst::Var(v) | ArithAst::Ident(v) => v.clone(),
                 _ => return None,
             };
-            let IrExpr::Arith(b) = &**rhs else { return None };
+            let IrExpr::Arith(b, _) = &**rhs else { return None };
             let bound = match &**b {
                 ArithAst::Num(k) => Bound::Lit(*k),
                 ArithAst::Var(v) | ArithAst::Ident(v) => Bound::Var(v.clone()),
@@ -588,7 +588,7 @@ fn expr_mentions(e: &IrExpr, name: &str) -> bool {
             .iter()
             .any(|(k, v)| str_mentions(k, name) || expr_mentions(v, name)),
         Splice(x) => expr_mentions(x, name),
-        Arith(a) => arith_mentions(a, name),
+        Arith(a, _) => arith_mentions(a, name),
         Ext(n) => n.children().iter().any(|e| expr_mentions(e, name)),
     }
 }
@@ -756,7 +756,7 @@ mod tests {
         IrExpr::Call { func: "test".into(), args: vec![s(t)] }
     }
     fn arith(a: ArithAst) -> IrExpr {
-        IrExpr::Arith(Box::new(a))
+        IrExpr::Arith(Box::new(a), None)
     }
     fn var(n: &str) -> ArithAst {
         ArithAst::Var(n.into())

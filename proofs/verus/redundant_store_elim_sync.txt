@@ -1,0 +1,38 @@
+# verus-sync-coverage manifest: redundant_store_elim
+# source sha: redundant_store_elim=95a9d33e5503  proof sha: 209120fd0a54
+
+[pins]
+pin pin_basic_drop -> test drops_store_with_no_read_between: MAPPED
+pin pin_bug1_pure_arith_drops -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_bug1_se_rhs_kept -> test keeps_store_read_via_arith: MAPPED
+pin pin_bug2_idx_read_keeps -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_bug3_srefs_read_keeps -> test keeps_store_read_via_ext_node_field: MAPPED
+pin pin_cascade_drops -> test drops_store_overwritten_by_for_var: MAPPED
+pin pin_observer_keeps -> test keeps_store_read_via_exec_arg: MAPPED
+
+[guards]
+guard drop_redundant: PRESENT
+guard scalar_pure_assign: PRESENT
+guard stmt_reads: PRESENT
+guard law drop_suffix: PRESENT
+
+[counts]
+proof-fns: 43
+pins: 7
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_basic_drop (drops_store_with_no_read_between): PASS
+exec pin_bug1_pure_arith_drops: UNMIRRORED (not executed)
+exec pin_bug1_se_rhs_kept (keeps_store_read_via_arith): PASS
+exec pin_bug2_idx_read_keeps: UNMIRRORED (not executed)
+exec pin_bug3_srefs_read_keeps (keeps_store_read_via_ext_node_field): PASS
+exec pin_cascade_drops (drops_store_overwritten_by_for_var): PASS
+exec pin_observer_keeps (keeps_store_read_via_exec_arg): PASS

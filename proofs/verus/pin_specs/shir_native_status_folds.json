@@ -1,0 +1,317 @@
+{
+  "manifest": "shir_native_status_folds",
+  "manifest_dir": "proofs/verus",
+  "rust_file": "src/transforms/native_pin_tests.rs",
+  "register_in": "src/transforms/shir_native_stmt.rs",
+  "family": "status_folds",
+  "register_block": "\n#[cfg(test)]\n#[path = \"native_pin_tests.rs\"]\nmod pin_tests;\n",
+  "header": [
+    "shir_native_status_folds: one test per [pins] row.",
+    "The cluster-G status folds (let, declare/typeset, the literal-word",
+    "normalizer, trap, rm -r, the subshell no-op, perl -e/-ne, bash script,",
+    "sort) are driven through the REAL functions in shir_native_stmt.rs; the",
+    "fold's statements are rendered by the real Perl renderer (shir_to_perl)",
+    "and RUN, with bash as the independent side wherever the law claims",
+    "agreement and the recorded divergence (d-G1/G2/G3/G4/G5) where it does not."
+  ],
+  "pins": [
+    {
+      "pin": "pin_bash_script_args",
+      "kind": "bash_script",
+      "script": "echo \"== Argument count ==\"\necho \"$#\"\necho \"== Arguments ==\"\nfor a in \"$@\"; do\necho \"Arg: $a\"\ndone\n",
+      "argv": [
+        "@SCRIPT",
+        "a",
+        "b"
+      ],
+      "tag": "args",
+      "expect": "== Argument count ==\n2\n== Arguments ==\nArg: a\nArg: b\n",
+      "bash_argv": [
+        "bash",
+        "@SCRIPT",
+        "a",
+        "b"
+      ],
+      "note": "the fold rebuilds the known argument-demo script's lines from the literal args; bash agrees line for line"
+    },
+    {
+      "pin": "pin_declare_lower",
+      "kind": "declare",
+      "flag": "-l",
+      "word": "v=ABC",
+      "observe": "v",
+      "expect": "abc\n",
+      "bash": "declare -l v=ABC; echo $v",
+      "note": "`declare -l` stores the lowercased value; bash stores the same bytes"
+    },
+    {
+      "pin": "pin_declare_upper",
+      "kind": "declare",
+      "flag": "-u",
+      "word": "v=abc",
+      "observe": "v",
+      "expect": "ABC\n",
+      "bash": "declare -u v=abc; echo $v",
+      "note": "`declare -u` stores the uppercased value; bash stores the same bytes"
+    },
+    {
+      "pin": "pin_declare_upper_then_lower_diverges",
+      "kind": "declare",
+      "flag": "-ul",
+      "word": "v=abc",
+      "observe": "v",
+      "expect": "ABC\n",
+      "bash": "declare -ul v=abc; echo $v",
+      "bash_differs": true,
+      "bash_expect": "abc\n",
+      "bash_status": 0,
+      "note": "d-G2: the fold applies -l then -u (upper wins); bash applies them in its own order and stores `abc`"
+    },
+    {
+      "pin": "pin_echo_words_untouched",
+      "kind": "normalize",
+      "cmd": "echo",
+      "words": [
+        "hello"
+      ],
+      "expect": "hello\n",
+      "bash": "echo hello",
+      "note": "`normalize_literal_exec_words` leaves a non-assignment builtin's word list alone, so the word reaches the shell intact"
+    },
+    {
+      "pin": "pin_let_const",
+      "kind": "let",
+      "word": "x=5",
+      "observe": "x",
+      "expect": "5\n",
+      "bash": "let x=5; echo $x",
+      "note": "`let x=5` lowers to an assignment of the literal; bash stores 5"
+    },
+    {
+      "pin": "pin_let_from_var_mul",
+      "kind": "let",
+      "setup": [
+        [
+          "y",
+          4
+        ]
+      ],
+      "word": "x=y*3",
+      "observe": "x",
+      "expect": "12\n",
+      "bash": "y=4; let x=y*3; echo $x",
+      "note": "`let x=y*3` reads the variable and multiplies; the emitted expression evaluates to bash's value"
+    },
+    {
+      "pin": "pin_let_plus_eq",
+      "kind": "let",
+      "setup": [
+        [
+          "x",
+          5
+        ]
+      ],
+      "word": "x+=2",
+      "observe": "x",
+      "expect": "7\n",
+      "bash": "x=5; let x+=2; echo $x",
+      "note": "`let x+=2` accumulates onto the existing value"
+    },
+    {
+      "pin": "pin_let_zero_status_is_one_in_bash",
+      "kind": "let",
+      "word": "x=0",
+      "observe": "x",
+      "expect": "0\n",
+      "expect_status": 0,
+      "bash": "let x=0",
+      "bash_differs": true,
+      "bash_expect": "",
+      "bash_status": 1,
+      "note": "d-G1: a zero result makes bash's `let` return 1 while the fold's status write is 0"
+    },
+    {
+      "pin": "pin_other_signals_are_a_noop",
+      "kind": "trap",
+      "handler": "echo hi",
+      "signal": "USR1",
+      "expect": "",
+      "expect_status": 0,
+      "expect_text": "$main_exit_code = $CHILD_ERROR = 0;",
+      "bash": "trap 'echo hi' USR1",
+      "note": "d-G3: any signal but EXIT/0/INT emits the status no-op, so the handler is never registered"
+    },
+    {
+      "pin": "pin_perl_e_argv",
+      "kind": "perl_e",
+      "code": "print \"$ARGV[0]\\n\";",
+      "args": [
+        "one"
+      ],
+      "expect": "one\n",
+      "bash_argv": [
+        "perl",
+        "-e",
+        "print \"$ARGV[0]\\n\";",
+        "one"
+      ],
+      "note": "the emitted `@ARGV = (...)` carries the literal args; real perl prints the same line"
+    },
+    {
+      "pin": "pin_perl_ne_prefix",
+      "kind": "perl_ne",
+      "input": "a\\nb\\n",
+      "words": [
+        "-ne",
+        "chomp; print \"P: $_\\n\""
+      ],
+      "expect": "P: a\nP: b\n",
+      "bash": "printf 'a\\nb\\n' | perl -ne 'chomp; print \"P: $_\\n\"'",
+      "note": "the fold writes one prefixed line per input line; the perl -ne shell-out prints the same bytes"
+    },
+    {
+      "pin": "pin_rm_f_without_r_refused",
+      "kind": "rm_refuse",
+      "words": [
+        "-f",
+        "@DIR"
+      ],
+      "tag": "rmrefuse",
+      "expect": "",
+      "expect_status": 0,
+      "note": "`rm -f DIR` (no -r) refuses the fold, so `rm -f DIR || true` reaches the shell; both sides print nothing and exit 0 (the `|| true` swallows rm's failure)",
+      "shape": "or_true",
+      "bash_argv": [
+        "bash",
+        "-c",
+        "rm -f \"$1\" 2>/dev/null || true",
+        "sh",
+        "@DIR"
+      ]
+    },
+    {
+      "pin": "pin_rm_r_missing_diverges",
+      "kind": "rm",
+      "words": [
+        "-r",
+        "@DIR"
+      ],
+      "tag": "rmmissing",
+      "missing": true,
+      "expect": "",
+      "expect_status": 0,
+      "bash_argv": [
+        "bash",
+        "-c",
+        "rm -r \"$1\" 2>/dev/null",
+        "sh",
+        "@DIR"
+      ],
+      "bash_differs": true,
+      "bash_expect": "",
+      "bash_status": 1,
+      "note": "d-G5: a missing operand is exit 0 for the fold (the `if (-e ...)` guard) and exit 1 for rm",
+      "shape": "redirect2"
+    },
+    {
+      "pin": "pin_rm_rf_directory",
+      "kind": "rm",
+      "words": [
+        "-r",
+        "-f",
+        "@DIR"
+      ],
+      "tag": "rmrf",
+      "gone": true,
+      "expect": "",
+      "expect_status": 0,
+      "bash_dir": true,
+      "note": "`rm -r -f DIR` removes the tree and both statuses are 0",
+      "shape": "or_true"
+    },
+    {
+      "pin": "pin_subshell_false_diverges",
+      "kind": "subshell",
+      "var": "x",
+      "expect": "",
+      "expect_status": 0,
+      "bash": "x=false; ( eval \"$x\" ) >/dev/null",
+      "bash_differs": true,
+      "bash_expect": "",
+      "bash_status": 1,
+      "note": "d-G4: the redirect discards the eval's output and the fold writes status 0, where bash's subshell returns 1"
+    },
+    {
+      "pin": "pin_subshell_true",
+      "kind": "subshell",
+      "var": "x",
+      "expect": "",
+      "expect_status": 0,
+      "bash": "x=true; ( eval \"$x\" ) >/dev/null",
+      "note": "on success the fold's 0 is bash's 0"
+    },
+    {
+      "pin": "pin_trap_echo_handler",
+      "kind": "trap",
+      "handler": "echo bye",
+      "signal": "EXIT",
+      "expect": "bye\n",
+      "expect_status": 0,
+      "bash": "trap 'echo bye' EXIT; true",
+      "note": "an EXIT handler becomes an END block; bash prints the same line at exit"
+    },
+    {
+      "pin": "pin_trap_exit_is_dropped",
+      "kind": "trap",
+      "handler": "exit 1",
+      "signal": "EXIT",
+      "expect": "",
+      "expect_status": 0,
+      "bash": "trap 'exit 1' EXIT; true",
+      "bash_differs": true,
+      "bash_expect": "",
+      "bash_status": 1,
+      "note": "`exit N` in the handler is the runner's business, so the fold's handler body is empty and the status stays 0 where bash exits 1"
+    },
+    {
+      "pin": "pin_trap_unknown_part_refused",
+      "kind": "trap_refuse",
+      "handler": "echo a; foo",
+      "signal": "EXIT",
+      "note": "a handler part the fold does not model refuses the whole fold (REFUSE > GUESS)"
+    },
+    {
+      "pin": "pin_typeset_join",
+      "kind": "typeset_join",
+      "words": [
+        "-r",
+        "v=",
+        "hello"
+      ],
+      "observe": "v",
+      "expect": "hello\n",
+      "bash": "typeset -r v=hello; echo $v",
+      "note": "the parser's split `v=` / `hello` words join back into one assignment, and the typeset fold stores it"
+    },
+    {
+      "pin": "pin_sort_ascending_and_reverse",
+      "kind": "sort",
+      "input": "a\\nc\\nb\\n",
+      "words": [
+        "-r"
+      ],
+      "expect": "c\nb\na\n",
+      "bash": "printf 'a\\nc\\nb\\n' | sort -r",
+      "note": "`-r` reverses the sorted lines; bash prints the same order"
+    },
+    {
+      "pin": "pin_sort_drops_nothing",
+      "kind": "sort",
+      "input": "b\\na\\nb\\n",
+      "words": [],
+      "expect": "a\nb\nb\n",
+      "bash": "printf 'b\\na\\nb\\n' | sort",
+      "note": "the duplicate survives: sort is a permutation, not a set"
+    }
+  ]
+}

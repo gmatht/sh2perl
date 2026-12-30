@@ -1,0 +1,27 @@
+# verus-sync-coverage manifest: arith_identity
+# RE-PINNED 2026-11-30: source re-baselined to live src/transforms/arith_identity.rs
+# (clean worktree == committed HEAD blob today); sibling proof
+# proofs/verus/arith_identity.rs still Verus 0.2026.10.18.7d82994 19 verified, 0 errors.
+# source sha: arith_identity=4a2c6d9e7de9a5e990148fb5cd6b5868f4d0970dfffe11220ab3e772c869b06c  proof sha: 218c628d5e56
+
+[pins]
+pin simplify_sound -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin the_registered_rewrite_is_sound -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+pin add_zero_is_gated -> UNMIRRORED (no mirroring test; pin is a proved obligation in this file)
+
+[guards]
+guard arith_identity integer-domain gate: PRESENT
+guard arith_identity registered rule set: PRESENT
+guard arith_identity identity arms: PRESENT
+
+[counts]
+proof-fns: 15
+pins: 3
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — re-run verus to measure that.
+
+[exec]
+# no MAPPED rows: this manifest's pins are obligations, not test mirrors.
+exec simplify_sound: UNMIRRORED (not executed)
+exec the_registered_rewrite_is_sound: UNMIRRORED (not executed)
+exec add_zero_is_gated: UNMIRRORED (not executed)

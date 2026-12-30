@@ -224,6 +224,7 @@ pub fn transform_applies(name: &str) -> bool {
 }
 
 pub mod arith_forms;
+pub mod arith_cmdsub; // py-only: `$( … )` inside `$(( … ))` text -> Capture argument
 pub mod typeset_attrs; // `typeset -i VAR` integer attribute → later assignments become arith()
 pub mod arith_identity; // OFFER (core-requests/transforms/offered/arith-identity)
 pub mod not_identity; // not-identity: fold double negation `!(!x)` → `x` (duplicated-consistent Nots only)
@@ -244,6 +245,7 @@ pub mod cat_read; // `cat [-n] FILE` → ForEachLine streaming loop (native in e
 pub mod cat_heredoc; // `cat <<'EOF'` (literal body) → a native Output print (retires the `bash -c` spawn; output-line-fold then makes it a line print)
 pub mod process_subst;
 pub mod ternary_desugar; // C frontend's `ternary(cond,a,b)` call → backend-neutral Ternary + test-call (non-estree backends)
+pub mod method_lowerings; // OFFER: `getVar(N).abs()` → ternary; statement `getVar(N).reverse()` → setVar(N, arrayItems(N).reverse())
 pub mod seq_range_for; // worker-submitted: `for i in $(seq A B)` → native numeric range loop
 /// Registered transforms. The estree worker APPENDS entries here (and a
 /// `pub mod <name>;` above) when a worker-submitted transform is accepted
@@ -252,6 +254,9 @@ pub mod shir_pipeline_native;
 pub mod brace_fold; // OFFER core-requests/transforms/offered/brace-fold.rs: literal brace call → its word LIST in list positions
 pub mod interp_fold; // `Interpolate([Lit(s)])` → `Str(s)` — canonical single-literal words for every backend
 pub mod dead_fn_elim; // generic: remove never-referenced shell functions
+pub mod fs_lift; // file PREDICATES (`-ef`/`-nt`/`-ot`/`-N`) → fs.* nodes
+pub mod text_filter_lift; // static text pipelines (`echo|wc`, `seq|head`, `cat|uniq`) → TextFilter
+pub mod fs_cmd_lift; // rm/mkdir/touch STATEMENTS → the shared FsCommand node
 pub mod text_ops; // common shell commands → semantic IR nodes (cut/tr/sed/head/tail/wc)
 pub mod type_query; // `type NAME` → the answer for program-defined functions / true builtins
 pub mod text_ops_planner; // the "solve" idea, observable: wc -l lowers per-backend by manifest (opt-in)
@@ -305,6 +310,7 @@ pub mod unreachable_after_exit; // PROVABLY-32-bit arith annotations
 pub mod split_set; // set[int] → small ∪ big partitions (runtime routing; speed-class, SH2_SPLIT_SETS)
 pub mod fbdev_hexrun; // run-builder call → RepeatStr (the hexstring row generation; C target only)
 pub mod fbdev_frame; // a whole frame written to /dev/fb0 → fb_frame / fb_frame_b (C target only)
+pub mod loop_int_lift; // OFFER: an Int-typed loop var over a literal decimal list takes Int elements (typed entry only)
 
 
 pub fn all() -> Vec<(&'static str, TransformFn)> {
@@ -447,6 +453,19 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         ("hud-threadable", hud_threadable::transform),
         ("i32-provable", i32_provable::transform),
         ("f32-narrow", f32_narrow::transform),
+        // fs-lift: `[ A -ef B ]` / `-nt` / `-ot` / `-N` → fs.* nodes. It
+        // walks CONDITIONS too (text-ops lowers bodies only), and each lift
+        // is gated on the target manifest.
+        ("fs-lift", fs_lift::transform),
+        // fs-cmd-lift: `rm`/`mkdir`/`touch` with plain literal words → ONE
+        // FsCommand node (the Rust statement renderer draws it; no spawn).
+        // Dynamic/glob words, unmodelled flags and empty operands keep the
+        // exec call.
+        ("fs-cmd-lift", fs_cmd_lift::transform),
+        // text-filter-lift: a pipeline of STATIC text filters (`echo|wc`,
+        // `seq|head`, `cat|uniq`, `echo|cut`, `echo|tee`) → one TextFilter
+        // node. Refuses every flag/operand shape the node cannot spell.
+        ("text-filter-lift", text_filter_lift::transform),
         ("text-ops", text_ops::transform),
         ("text-ops-planner", text_ops_planner::transform),
         // core-requests/transforms/done batch merge (12 orphaned submissions)
@@ -547,6 +566,13 @@ pub fn all() -> Vec<(&'static str, TransformFn)> {
         // gate; the census in split_inplace was hardened for activation:
         // full read+write coverage, eval/unknown refusal.)
         ("split-in-place", crate::shir_passes::split_inplace::transform),
+        // method-lowerings: backend-neutral method calls a frontend emits
+        // as MethodCall nodes — `abs` on an int receiver and `reverse` on
+        // an array receiver. The A1 ingress runs it for every frontend;
+        // the shell pipeline never emits these nodes, so it is a no-op
+        // there. `unwrap_or_default` stays in the frontend (its default
+        // depends on the frontend's type inference).
+        ("method-lowerings", method_lowerings::transform),
     ]
 }
 

@@ -1,0 +1,49 @@
+# verus-sync-coverage manifest: arith_cmdsub
+# source sha: arith_cmdsub=a034cb1b3edd  proof sha: 3bc2d4fb0136
+
+[pins]
+pin pin_array_operand_still_lifts -> test an_array_element_operand_still_parses_natively: MAPPED
+pin pin_compound_not_lifted -> test a_compound_substitution_is_not_lifted: MAPPED
+pin pin_nested_arith_not_a_splice -> test nested_arithmetic_is_left_to_arith_bind: MAPPED
+pin pin_one_capture_becomes_an_argument -> test a_arithmetic_wc_capture_becomes_a_capture_argument: MAPPED
+pin pin_placeholder_name_is_refused -> test a_text_that_names_a_placeholder_is_not_lifted: MAPPED
+pin pin_stdout_redirect_not_lifted -> test a_stdout_redirect_is_not_lifted: MAPPED
+pin pin_style_survives -> test the_str_style_survives: MAPPED
+pin pin_two_substitutions_keep_their_order -> test two_substitutions_keep_their_order: MAPPED
+pin pin_unparsable_text_not_lifted -> test a_text_the_native_parser_rejects_is_not_lifted: MAPPED
+
+[guards]
+guard transform_program: PRESENT
+guard lift_text: PRESENT
+guard capture_of: PRESENT
+guard placeholder: PRESENT
+guard lift_args: PRESENT
+guard parse_arith kept-lift gate: PRESENT
+guard run_spec verdict: PRESENT
+guard __sh_acap hygiene: PRESENT
+guard law bind_sound: PRESENT
+guard law lift_guarded: PRESENT
+guard law mutant_prefix_check_removed_diverges: PRESENT
+
+[counts]
+proof-fns: 21
+pins: 9
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_array_operand_still_lifts (an_array_element_operand_still_parses_natively): PASS
+exec pin_compound_not_lifted (a_compound_substitution_is_not_lifted): PASS
+exec pin_nested_arith_not_a_splice (nested_arithmetic_is_left_to_arith_bind): PASS
+exec pin_one_capture_becomes_an_argument (a_arithmetic_wc_capture_becomes_a_capture_argument): PASS
+exec pin_placeholder_name_is_refused (a_text_that_names_a_placeholder_is_not_lifted): PASS
+exec pin_stdout_redirect_not_lifted (a_stdout_redirect_is_not_lifted): PASS
+exec pin_style_survives (the_str_style_survives): PASS
+exec pin_two_substitutions_keep_their_order (two_substitutions_keep_their_order): PASS
+exec pin_unparsable_text_not_lifted (a_text_the_native_parser_rejects_is_not_lifted): PASS

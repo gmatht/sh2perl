@@ -1,0 +1,34 @@
+# verus-sync-coverage manifest: cat_heredoc
+# source sha: cat_heredoc=380442846941  proof sha: dd28ccee4141
+
+[pins]
+pin pin_interpolating_body_with_expansion_refuses -> test interpolating_body_with_expansion_refuses: MAPPED
+pin pin_quoted_body_keeps_dollar_text -> test a_quoted_body_keeps_dollar_text: MAPPED
+pin pin_quoted_literal_heredoc_lifts -> test quoted_literal_heredoc_lifts_to_output: MAPPED
+pin pin_shape_refusals -> test heredoc_tabs_and_other_fds_refuse: MAPPED
+pin pin_unquoted_body_without_expansion_lifts -> test unquoted_body_without_expansion_lifts: MAPPED
+
+[guards]
+guard literal_cat_heredoc: PRESENT
+guard body_has_expansion: PRESENT
+guard lift_stmt: PRESENT
+guard law lift_matches_bash: PRESENT
+
+[counts]
+proof-fns: 9
+pins: 5
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_interpolating_body_with_expansion_refuses (interpolating_body_with_expansion_refuses): PASS
+exec pin_quoted_body_keeps_dollar_text (a_quoted_body_keeps_dollar_text): PASS
+exec pin_quoted_literal_heredoc_lifts (quoted_literal_heredoc_lifts_to_output): PASS
+exec pin_shape_refusals (heredoc_tabs_and_other_fds_refuse): PASS
+exec pin_unquoted_body_without_expansion_lifts (unquoted_body_without_expansion_lifts): PASS

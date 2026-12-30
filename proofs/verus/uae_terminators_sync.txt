@@ -1,0 +1,54 @@
+# verus-sync-coverage manifest: uae_terminators
+# source sha: shir=a782f4f479c3 transforms/unreachable_after_exit=deaa467b4b41  proof sha: cbf6bc70ea64
+
+[pins]
+pin pin_break_call_escapes -> test pin_break_call_escapes: MAPPED
+pin pin_break_stops_the_list -> test pin_break_stops_the_list: MAPPED
+pin pin_case_break_escapes -> test pin_case_break_escapes: MAPPED
+pin pin_case_exit_may_not_fire -> test pin_case_exit_may_not_fire: MAPPED
+pin pin_conditional_exit_does_not_deaden -> test pin_conditional_exit_does_not_deaden: MAPPED
+pin pin_continue_stops_the_list -> test pin_continue_stops_the_list: MAPPED
+pin pin_escapable_forinit_keeps_the_tail -> test pin_escapable_forinit_keeps_the_tail: MAPPED
+pin pin_escapable_loop_keeps_the_tail -> test pin_escapable_loop_keeps_the_tail: MAPPED
+pin pin_nested_break_does_not_escape -> test pin_nested_break_does_not_escape: MAPPED
+pin pin_top_level_return_keeps_the_tail -> test pin_top_level_return_keeps_the_tail: MAPPED
+pin pin_trunc_forinit -> test pin_trunc_forinit: MAPPED
+pin pin_trunc_shapes -> test pin_trunc_shapes: MAPPED
+
+[guards]
+guard law trunc_sound (verdict-terminator => run preserved, trace and signal): PRESENT
+guard law step_trunc (the per-statement recursion the pass performs): PRESENT
+guard law loop_without_escape_never_falls_through (tail contributes nothing): PRESENT
+guard law loop_without_escape_never_falls_through / ForInit arm (source's ForInit case): PRESENT
+guard law return_truncates_only_a_function_body (in_fn flag is load-bearing): PRESENT
+guard escapes walk (nested loop owns its breaks; case captures nothing; control-call counts): PRESENT
+guard refusal conditional/case-nested terminator (if may not take the arm): PRESENT
+guard run model single unroll + Spin (reachability, not full loop semantics): PRESENT
+guard Case fires flag (a clause may not match): PRESENT
+guard Die folded into Exit, other_ => not a terminator (source's `_ => false`): PRESENT
+
+[counts]
+proof-fns: 24
+pins: 12
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_break_call_escapes (pin_break_call_escapes): PASS
+exec pin_break_stops_the_list (pin_break_stops_the_list): PASS
+exec pin_case_break_escapes (pin_case_break_escapes): PASS
+exec pin_case_exit_may_not_fire (pin_case_exit_may_not_fire): PASS
+exec pin_conditional_exit_does_not_deaden (pin_conditional_exit_does_not_deaden): PASS
+exec pin_continue_stops_the_list (pin_continue_stops_the_list): PASS
+exec pin_escapable_forinit_keeps_the_tail (pin_escapable_forinit_keeps_the_tail): PASS
+exec pin_escapable_loop_keeps_the_tail (pin_escapable_loop_keeps_the_tail): PASS
+exec pin_nested_break_does_not_escape (pin_nested_break_does_not_escape): PASS
+exec pin_top_level_return_keeps_the_tail (pin_top_level_return_keeps_the_tail): PASS
+exec pin_trunc_forinit (pin_trunc_forinit): PASS
+exec pin_trunc_shapes (pin_trunc_shapes): PASS

@@ -1,0 +1,38 @@
+# verus-sync-coverage manifest: frontend_int_lift
+# source sha: frontend_int_lift=3224df1e0cce  proof sha: 8d8e2c4f8e12
+
+[pins]
+pin pin_float_refused -> test a_float_spelling_is_not_an_int: MAPPED
+pin pin_int_literal_becomes_int -> test an_int_typed_literal_becomes_an_int_node: MAPPED
+pin pin_list_preserves -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_literal_arith_folds -> test a_literal_arithmetic_expression_folds_exactly: MAPPED
+pin pin_overflow_refuses -> test overflow_refuses: MAPPED
+pin pin_scope -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_untyped_name_untouched -> test an_untyped_literal_is_untouched: MAPPED
+
+[guards]
+guard count_writes: PRESENT
+guard arith_is_int: PRESENT
+guard arith_eval: PRESENT
+guard law checked_is_exact: PRESENT
+
+[counts]
+proof-fns: 23
+pins: 7
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_float_refused (a_float_spelling_is_not_an_int): PASS
+exec pin_int_literal_becomes_int (an_int_typed_literal_becomes_an_int_node): PASS
+exec pin_list_preserves: UNMIRRORED (not executed)
+exec pin_literal_arith_folds (a_literal_arithmetic_expression_folds_exactly): PASS
+exec pin_overflow_refuses (overflow_refuses): PASS
+exec pin_scope: UNMIRRORED (not executed)
+exec pin_untyped_name_untouched (an_untyped_literal_is_untouched): PASS

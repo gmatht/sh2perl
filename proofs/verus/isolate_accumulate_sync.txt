@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: isolate_accumulate
-# source sha: isolate_accumulate=cf2f599ac401  proof sha: edc9a3ebbb38
+# source sha: isolate_accumulate=207b8b75c2f8  proof sha: edc9a3ebbb38
 
 [pins]
 pin pin_carried_blocks -> test carried_temp_blocks: MAPPED
@@ -10,7 +10,7 @@ pin pin_hash_isolates -> test hash_isolates: MAPPED
 pin pin_multi_use_blocks -> test multi_use_temp_blocks: MAPPED
 pin pin_nonacc_tail_blocks -> test nonacc_tail_blocks: MAPPED
 pin pin_status_blocks -> test status_temp_blocks: MAPPED
-pin pin_subst_agrees -> UNMIRRORED (by design — see VERUS.md §(b).4)
+pin pin_subst_agrees -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 
 [guards]
 guard body isolation: PRESENT

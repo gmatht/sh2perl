@@ -11,11 +11,17 @@
     pub(crate) mod cutset_trim;
     pub(crate) mod field_extract;
     pub(crate) mod field_read;
+    pub(crate) mod fs_command;
+    pub(crate) mod fs_modified_since_read;
+    pub(crate) mod fs_newer_than;
+    pub(crate) mod fs_same_file;
+    pub(crate) mod newline_strip;
     pub(crate) mod path_name;
     pub(crate) mod reg_count;
     pub(crate) mod reg_sub;
     pub(crate) mod regexp_find;
     pub(crate) mod repeat_str;
+    pub(crate) mod sort_lines;
     pub(crate) mod split;
     pub(crate) mod str_len;
     pub(crate) mod string_affix;
@@ -23,5 +29,7 @@
     pub(crate) mod string_trim;
     pub(crate) mod sub_str_extract;
     pub(crate) mod take_lines;
+    pub(crate) mod text_filter;
+    pub(crate) mod uniq_lines;
     pub(crate) mod word_count;
 

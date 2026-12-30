@@ -17,23 +17,130 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Mutex;
 
+// ── Per-thread verdict storage ───────────────────────────────────────────
+//
+// Every verdict / census below is computed for ONE program and consulted while
+// that same program is lowered and emitted. It used to live in a
+// `static Mutex<Option<…>>`: process-global storage for per-compilation state,
+// so two in-process compilations (concurrent test threads, an embedder, the
+// renderer's own eval re-entry) could read each other's verdicts — and the
+// pointer-keyed sets could match a LATER program's statements at a recycled
+// address, silently eliding or keeping the wrong status writes.
+//
+// `Verdict<T>` keeps the `Mutex` CALLING CONVENTION the ~150 access sites are
+// written in (`*SLOT.lock().unwrap() = v`, `SLOT.lock().unwrap().as_ref()`, …)
+// while storing the value in this THREAD's map: a lock TAKES the value out and
+// the guard puts it back on drop, so each thread sees only its own
+// compilation's state and no borrow can outlive the guard.
+thread_local! {
+    static VERDICT_SLOTS: std::cell::RefCell<HashMap<usize, Box<dyn std::any::Any>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Slots currently taken by a live guard:
+    /// a nested lock of the same slot would see the default value instead of
+    /// the in-flight one (a `Mutex` would deadlock here instead), so it panics
+    /// loudly rather than corrupting the verdict.
+    static VERDICT_HELD: std::cell::RefCell<HashSet<usize>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// A per-thread verdict/census slot — see the note above.
+pub(crate) struct Verdict<T: 'static> {
+    _p: std::marker::PhantomData<fn() -> T>,
+    /// Keeps the slot NON-zero-sized. A zero-sized `static` may share its
+    /// address with any other zero-sized static, and `lock` keys the
+    /// per-thread map by that address — two aliased slots would read each
+    /// other's verdicts (and panic on the type check) depending only on how
+    /// the linker happened to lay the statics out.
+    _unique: u8,
+}
+
+impl<T: 'static + Default> Verdict<T> {
+    pub(crate) const fn new() -> Self {
+        Verdict {
+            _p: std::marker::PhantomData,
+            _unique: 0,
+        }
+    }
+
+    pub(crate) fn lock(&self) -> Result<VerdictGuard<'_, T>, ()> {
+        let key = self as *const Self as usize;
+        VERDICT_HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            assert!(
+                h.insert(key),
+                "nested lock of a shir verdict slot (would have deadlocked as a Mutex)"
+            );
+        });
+        let value: T = VERDICT_SLOTS.with(|m| match m.borrow_mut().remove(&key) {
+            Some(b) => *b
+                .downcast::<T>()
+                .unwrap_or_else(|_| panic!("verdict slot {key} holds another type")),
+            None => T::default(),
+        });
+        Ok(VerdictGuard {
+            key,
+            value: Some(value),
+            _p: std::marker::PhantomData,
+        })
+    }
+}
+
+pub(crate) struct VerdictGuard<'a, T: 'static> {
+    key: usize,
+    value: Option<T>,
+    _p: std::marker::PhantomData<&'a ()>,
+}
+
+impl<T: 'static> std::ops::Deref for VerdictGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("verdict guard value")
+    }
+}
+
+impl<T: 'static> std::ops::DerefMut for VerdictGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("verdict guard value")
+    }
+}
+
+impl<T: 'static + std::fmt::Debug> std::fmt::Debug for VerdictGuard<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.value.as_ref().expect("verdict guard value"), f)
+    }
+}
+
+impl<T: 'static> Drop for VerdictGuard<'_, T> {
+    fn drop(&mut self) {
+        let key = self.key;
+        if let Some(v) = self.value.take() {
+            VERDICT_SLOTS.with(|m| {
+                m.borrow_mut().insert(key, Box::new(v));
+            });
+        }
+        VERDICT_HELD.with(|h| {
+            h.borrow_mut().remove(&key);
+        });
+    }
+}
+
 /// Variables proven (conservatively) to hold ONLY numbers — lifted to
 /// native JS number bindings: `let x = 0` declared at program top, reads
 /// become bare `x` (no `sh2.getVar` + `Number(...)||0`), writes become
 /// `x = <native expr>` (no `sh2.setVar` + `arithEval`). Reset by
 /// `shir_to_estree` per compilation (the Perl generator never runs this).
-static LIFTED_NUMERIC: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static LIFTED_NUMERIC: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// Provably-string variables lifted to native JS string bindings
 /// (`let x = ""`; reads are bare `x`; writes `x = <string expr>`).
-static LIFTED_STRING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static LIFTED_STRING: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// C typed vars (the frontend-emitted `var_types`; set per compilation by
 /// `shir_to_estree`). Consulted by the arith read coercion: Int64/UInt64
 /// vars read as BigInt (Number would round past 2^53).
-static VAR_TYPES: Mutex<Option<HashMap<String, IrType>>> = Mutex::new(None);
+static VAR_TYPES: Verdict<Option<HashMap<String, IrType>>> = Verdict::new();
 /// Arrays whose every write carries provably-integer elements (see the
 /// INT-ITEM analysis in [`shir_to_estree`]). `sort -n`/`-u` on their
 /// captured pipelines lowers to the exact numeric comparator.
-static INT_ITEM_ARRAYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static INT_ITEM_ARRAYS: Verdict<Option<HashSet<String>>> = Verdict::new();
 
 /// Is `name` an int-item array (every element provably an integer)?
 fn int_item_array(name: &str) -> bool {
@@ -51,10 +158,10 @@ fn int_item_array(name: &str) -> bool {
 /// element arithmetic, ~1.8 ns/op) or BigInt values (Int64 — exact, the
 /// C-path lowering).
 static TRUE64: AtomicBool = AtomicBool::new(false);
-static TRUE64_SLOTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+static TRUE64_SLOTS: Verdict<Option<HashMap<String, usize>>> = Verdict::new();
 /// Out-of-±2^53 numeric vars homed as BigInt VALUES (Int64; the slots
 /// win the hot RMW chains, everything else in the big regime is BigInt).
-static TRUE64_INT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static TRUE64_INT: Verdict<Option<HashSet<String>>> = Verdict::new();
 
 /// Enable/disable the `--true64` bash arithmetic lowering (default off).
 pub fn set_true64(on: bool) {
@@ -307,7 +414,7 @@ pub fn true64_int_var(name: &str) -> bool {
 /// [`analyze_bigint_homed`]). A bare var read inside an arith tree of a
 /// homed var is a BigInt-typed operand — the native BigInt div/mod arm
 /// fires instead of the `sh2.idiv` helper.
-static BIGINT_HOMED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static BIGINT_HOMED: Verdict<Option<HashSet<String>>> = Verdict::new();
 
 /// Is `name` BigInt-homed — every runtime value a BigInt?
 pub fn bigint_homed_var(name: &str) -> bool {
@@ -351,11 +458,11 @@ pub fn analyze_bigint_homed(prog: &IrProgram) -> HashSet<String> {
 
     fn walk_expr(e: &IrExpr, w: &mut HashMap<String, Write>) {
         match e {
-            IrExpr::Arith(a) => walk_arith(a, w),
+            IrExpr::Arith(a, _) => walk_arith(a, w),
             IrExpr::Call { func, args } => {
                 if func == "setVar" {
                     match args.as_slice() {
-                        [IrExpr::Str(v, _), IrExpr::Arith(a)] => {
+                        [IrExpr::Str(v, _), IrExpr::Arith(a, _)] => {
                             match w.entry(v.clone()).or_insert(Write::Arith(vec![])) {
                                 Write::Arith(trees) => trees.push((**a).clone()),
                                 Write::Other => {}
@@ -419,7 +526,7 @@ pub fn analyze_bigint_homed(prog: &IrProgram) -> HashSet<String> {
             IrStmt::Assign { targets, expr, .. } => {
                 for t in targets {
                     if t.indices.is_empty() {
-                        if let IrExpr::Arith(a) = expr {
+                        if let IrExpr::Arith(a, _) = expr {
                             match w.entry(t.var.clone()).or_insert(Write::Arith(vec![])) {
                                 Write::Arith(trees) => trees.push((**a).clone()),
                                 Write::Other => {}
@@ -723,12 +830,12 @@ pub fn wrap_true64_arith(prog: &mut IrProgram) {
         for s in stmts {
             match s {
                 IrStmt::Assign { expr, .. } => {
-                    if let IrExpr::Arith(a) = expr {
+                    if let IrExpr::Arith(a, _) = expr {
                         wrap_true64_arith_ast(a);
                     }
                 }
                 IrStmt::Expr(e) => {
-                    if let IrExpr::Arith(a) = e {
+                    if let IrExpr::Arith(a, _) = e {
                         wrap_true64_arith_ast(a);
                     }
                 }
@@ -760,7 +867,7 @@ pub fn wrap_true64_arith(prog: &mut IrProgram) {
                 } => {
                     walk_stmts(body);
                     for e in excepts.iter_mut() {
-                        if let Some(IrExpr::Arith(a)) = &mut e.match_expr {
+                        if let Some(IrExpr::Arith(a, _)) = &mut e.match_expr {
                             wrap_true64_arith_ast(a);
                         }
                         walk_stmts(&mut e.body);
@@ -783,23 +890,23 @@ pub fn wrap_true64_arith(prog: &mut IrProgram) {
 /// names (`?`/`$`/`#`/`@`/`*`/`0`-`9`/`-`/`PWD`/`HOSTNAME`/... —
 /// [`native_special_var`]'s set) and the env-resident denylist
 /// ([`ENV_RESIDENT_NAMES`]) never fold.
-static NEVER_WRITTEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static NEVER_WRITTEN: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// Names whose EVERY write in the program is an ARRAY write (set per
 /// compilation by `shir_to_estree`; see [`collect_array_only_written`]).
 /// The plain-name `${arr:off:len}` slice lowering (SH2_ASSUME_ARRAY_SLICE)
 /// consults it: a name in this set is either unset or an array at every
 /// read, so the runtime's array-vs-scalar dispatch is unobservable and
 /// the array branch lowers natively.
-static ARRAY_ONLY_NAMES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static ARRAY_ONLY_NAMES: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// Names the emitter may access DIRECTLY on the runtime's plain-object
 /// store (`sh2.vars.<name>` — a property read/write, no getVar/setVar
 /// dispatch; see [`collect_native_store_access`]). Set per compilation
 /// by `shir_to_estree`.
-static NATIVE_STORE_READ_BLOCKED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static NATIVE_STORE_READ_BLOCKED: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// The WRITE-side blocker set: the runtime setVar's attribute branches
 /// (`typeset -i/-l/-u`, namerefs, exported/PATH env sync) exclude the
 /// name from native writes (see [`collect_native_store_access`]).
-static NATIVE_STORE_WRITE_BLOCKED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static NATIVE_STORE_WRITE_BLOCKED: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// Does the program never write `IFS` (globally or command-scoped)? The
 /// native `while read` line loop splits with a COMPILE-TIME IFS character
 /// class (one regex, built once per loop instead of once per line), so a
@@ -807,7 +914,7 @@ static NATIVE_STORE_WRITE_BLOCKED: Mutex<Option<HashSet<String>>> = Mutex::new(N
 /// (an eval/source/trap program, or an IFS write somewhere) → keep the
 /// runtime loop. Set per compilation by `shir_to_estree` from
 /// [`collect_never_written`]'s written set.
-static IFS_QUIET: Mutex<Option<bool>> = Mutex::new(None);
+static IFS_QUIET: Verdict<Option<bool>> = Verdict::new();
 fn ifs_quiet() -> bool {
     IFS_QUIET.lock().unwrap().unwrap_or(false)
 }
@@ -818,12 +925,12 @@ fn ifs_quiet() -> bool {
 /// SH2_ASSUME_ARITH_VARS; a var with NO other source may be UNSET at the
 /// read, and bash's EMPTY text substitution must then still parse (the
 /// deletion gate) or the runtime evaluator stays.
-static ARITH_REF_SET: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static ARITH_REF_SET: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// The "No spaces" tag verdicts (see `analyze_var_nospace`): the set of
 /// vars whose value is PROVABLY free of IFS whitespace. Set per
 /// compilation by `shir_to_estree`; the `split` call emitter consults it
 /// to skip the word-split on such vars (a provable no-op).
-static VAR_NOSPACE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static VAR_NOSPACE: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// Whether the program may run with a CUSTOM (non-whitespace) IFS value
 /// in the store (frontends-ifs: `IFS=,` assignments / `setVar("IFS", …)`
 /// / env-carrying `IFS=…` exec calls, with a value not provably
@@ -832,25 +939,25 @@ static VAR_NOSPACE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// contain custom separator chars) and the `split` marker must dispatch
 /// to the runtime (`sh2.split`, which consults `this.vars.IFS`) instead
 /// of the inline whitespace regex.
-static IFS_CUSTOM: Mutex<Option<bool>> = Mutex::new(None);
+static IFS_CUSTOM: Verdict<Option<bool>> = Verdict::new();
 /// Whether `shopt -s nocasematch` may be enabled anywhere in the current
 /// program (set per compilation by `shir_to_estree`; see
 /// `ir_may_enable_nocasematch`). Native case/test substring lifts must
 /// lowercase to stay exact when it is.
-static CASE_NOCASE: Mutex<Option<bool>> = Mutex::new(None);
+static CASE_NOCASE: Verdict<Option<bool>> = Verdict::new();
 /// Whether the program contains BOTH `shopt -s` and `shopt -u
 /// nocasematch` (set per compilation by `shir_to_estree`; see
 /// `ir_nocase_state_dynamic`): the runtime state can change mid-program,
 /// so static case-folds must fall back to the runtime test/caseMatch
 /// calls, which consult `shoptState` dynamically.
-static CASE_NOCASE_DYNAMIC: Mutex<Option<bool>> = Mutex::new(None);
+static CASE_NOCASE_DYNAMIC: Verdict<Option<bool>> = Verdict::new();
 /// Nesting depth of `sh2.and`/`sh2.or` arrow lowering (see the BinOp And/Or
 /// arms). The runtime helpers branch on `lastExit`, which a NATIVE test
 /// expression never sets — so inside `&&`/`||` arrows a test must stay a
 /// runtime `sh2.test` call (which records the status) and only the
 /// value-consuming positions (if/while/until conds, `!`, ternary) get the
 /// native lowering.
-static AND_OR_DEPTH: Mutex<usize> = Mutex::new(0);
+static AND_OR_DEPTH: Verdict<usize> = Verdict::new();
 /// Native arith div/mod poison depth: >0 while lowering a `$((...))`
 /// expression that contains a NaN-COERCING operator (bitwise `|`/`&`/`^`/
 /// shifts, `**`, comparisons, `&&`/`||`, `!`, ternaries — JS converts NaN
@@ -860,11 +967,11 @@ static AND_OR_DEPTH: Mutex<usize> = Mutex::new(0);
 /// expressions (div/mod results only flow through `+ - * / %` and unary
 /// +/- into the arithEval boundary) can go fully native — NaN reaches
 /// the wrapper and converts to the bash empty result.
-static ARITH_POISON_DEPTH: Mutex<usize> = Mutex::new(0);
+static ARITH_POISON_DEPTH: Verdict<usize> = Verdict::new();
 /// The render-time i53/`--true64` leaf-wrap depth (see
 /// [`arith_to_estree_wrapped`]): 0 = the top-level call, which owns the
 /// mention-wrap; nested calls skip it (the tree is already wrapped).
-static ARITH_WRAP_DEPTH: Mutex<usize> = Mutex::new(0);
+static ARITH_WRAP_DEPTH: Verdict<usize> = Verdict::new();
 /// Native-echo emission depth: >0 while lowering inside a construct whose
 /// runtime stdout sink differs from the module's stdout — `redirect` /
 /// `pipeline` / `capture` / `captureWords` calls (the runtime swaps
@@ -873,7 +980,7 @@ static ARITH_WRAP_DEPTH: Mutex<usize> = Mutex::new(0);
 /// site's context). `process.stdout.write` is only byte-identical to the
 /// runtime's `emit` when fd 1 is the default stdout, so the native echo
 /// lowering (see `try_native_echo`) checks this depth before firing.
-static ECHO_SINK_DEPTH: Mutex<usize> = Mutex::new(0);
+static ECHO_SINK_DEPTH: Verdict<usize> = Verdict::new();
 /// Plan 4 test-status elision depth: >0 while lowering a `[ ]`-test
 /// whose lastExit write is provably unread (a bare `[ ]` statement or a
 /// dead if/while condition — see [`compute_test_cond_deadness`] and the
@@ -883,7 +990,7 @@ static ECHO_SINK_DEPTH: Mutex<usize> = Mutex::new(0);
 /// value-consuming positions (statement/if/while cond at AND_OR_DEPTH
 /// 0) raise it; `&&`/`||` chains keep the statused form (the links
 /// branch on lastExit).
-static TEST_UNSTATUSED_DEPTH: Mutex<usize> = Mutex::new(0);
+static TEST_UNSTATUSED_DEPTH: Verdict<usize> = Verdict::new();
 /// Subshell/background statement sites whose body provably runs with the
 /// DEFAULT stdout sink (see [`native_echo_sink_sites`]): their arrows
 /// lower WITHOUT the sink-depth bump (the `arrow_native_echo` form), so
@@ -892,7 +999,7 @@ static TEST_UNSTATUSED_DEPTH: Mutex<usize> = Mutex::new(0);
 /// slice; set per compilation by `shir_to_estree`; unset → conservative
 /// (every subshell/background keeps the runtime dispatch — the
 /// pre-existing behavior).
-static NATIVE_ECHO_SINK_SITES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static NATIVE_ECHO_SINK_SITES: Verdict<Option<HashSet<usize>>> = Verdict::new();
 fn native_echo_sink_site(stmts: &[IrStmt]) -> bool {
     // The pointer-keyed verdict answers "is this site default-sink?" for a
     // body reached by a NAME (function bodies — the define site says
@@ -986,22 +1093,22 @@ fn redirect_call_sync_ok(_args: &[IrExpr]) -> bool {
 /// the program (functions included; the emitter cannot see call-site
 /// contexts) disables the native echo lowering. Set per compilation by
 /// `shir_to_estree`; conservative (any doubt resolves to `true`).
-static PROGRAM_PERSIST_FD1: Mutex<Option<bool>> = Mutex::new(None);
+static PROGRAM_PERSIST_FD1: Verdict<Option<bool>> = Verdict::new();
 /// Per-function `local`-variable native lift: function name → the set of
 /// local vars whose declarations (and every later reference) lower to
 /// native `let` bindings inside the function body (see
 /// `local_lift_analysis`). Set per compilation by `shir_to_estree`.
-static LOCAL_LIFT: Mutex<Option<HashMap<String, HashSet<String>>>> = Mutex::new(None);
+static LOCAL_LIFT: Verdict<Option<HashMap<String, HashSet<String>>>> = Verdict::new();
 /// Function-definition scope stack during emission: each frame is
 /// (function name, the local-decl names already emitted in this body —
 /// first decl is a `let`, later ones are assignments).
-static FUNCTION_STACK: Mutex<Vec<(String, HashSet<String>)>> = Mutex::new(Vec::new());
+static FUNCTION_STACK: Verdict<Vec<(String, HashSet<String>)>> = Verdict::new();
 /// Whether the program may enable `set -e` (errexit) anywhere (set per
 /// compilation by `shir_to_estree`; see `ir_may_enable_errexit`). The
 /// runtime's `sh2.guard` wrapper is an identity function when the errexit
 /// flag never turns on, so guard emission is skipped entirely for programs
 /// that provably never enable it.
-static MAY_ERREXIT: Mutex<Option<bool>> = Mutex::new(None);
+static MAY_ERREXIT: Verdict<Option<bool>> = Verdict::new();
 /// LastExit-write liveness (Plan 4): per-statement "the `sh2.lastExit`
 /// write this statement performs is DEAD (no read observes it before the
 /// next write / the block's status consumer)" flags, keyed by statement
@@ -1011,7 +1118,7 @@ static MAY_ERREXIT: Mutex<Option<bool>> = Mutex::new(None);
 /// [`compute_lastexit_deadness`]; the `(( ))` statement lowering drops the
 /// status ternary + lastExit writes when a statement's write is dead (keep
 /// the side effect). Unset → conservative.
-static LASTEXIT_DEAD: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static LASTEXIT_DEAD: Verdict<Option<HashMap<usize, bool>>> = Verdict::new();
 /// The FUNCTION-BODY deadness during the define-arrow construction: the
 /// function body is CLONED into the arrow (`IrExpr::Arrow(body.clone())`
 /// in the Function arm), so the global map's pointer keys (computed on
@@ -1022,7 +1129,7 @@ static LASTEXIT_DEAD: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 /// keys for a later allocation's reuse). Only function bodies: loop /
 /// subshell / capture arrows are built from the ORIGINAL body references
 /// (never cloned), so the global map covers them.
-static ARROW_BODY_DEAD: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static ARROW_BODY_DEAD: Verdict<Option<HashMap<usize, bool>>> = Verdict::new();
 fn lastexit_write_is_dead(stmt: &IrStmt) -> bool {
     // The active function-arrow construction's map wins (its pointers are
     // the exact statements being emitted); fall back to the global map
@@ -1051,12 +1158,12 @@ fn lastexit_write_is_dead(stmt: &IrStmt) -> bool {
 /// pointer like [`LASTEXIT_DEAD`]; computed in
 /// [`compute_lastexit_deadness`] (which owns the live set). Unset →
 /// conservative (statused).
-static TEST_COND_DEAD: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static TEST_COND_DEAD: Verdict<Option<HashMap<usize, bool>>> = Verdict::new();
 /// The function-arrow twin of [`TEST_COND_DEAD`] (same clone-pointer gap
 /// as [`ARROW_BODY_DEAD`] — the clone's if/while conditions' `_g` status
 /// protocol is dropped only when the clone's own liveness says the write
 /// is unread). Active only during the define-arrow construction.
-static ARROW_BODY_COND_DEAD: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static ARROW_BODY_COND_DEAD: Verdict<Option<HashMap<usize, bool>>> = Verdict::new();
 
 /// Install the Plan-4 lastExit-write liveness verdict for a renderer that
 /// is NOT the ESTree emitter (the Rust backend carries its own status
@@ -1081,7 +1188,20 @@ pub fn stmt_lastexit_write_is_dead(stmt: &IrStmt) -> bool {
 /// WRITE a status (`ir_stmt_writes_lastexit`) but which the backward scan
 /// proved unread. [`LASTEXIT_DEAD`] is the ESTree emitter's narrow map
 /// (only shapes it has a dead twin for); this is the general verdict.
-static LASTEXIT_UNREAD: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+///
+/// THREAD-LOCAL, like the renderer's other per-render scratch state
+/// (`ir::LOOP_STATUS_SEQ`, the printf scratch counters): the set is keyed by
+/// STATEMENT POINTERS and installed for exactly the program a render walks,
+/// so it belongs to that render, not to the process. As a `Mutex<Option<…>>`
+/// two renders in one process (concurrent test threads, any embedder) read
+/// each other's verdict set — and a LATER program's statements can be
+/// allocated at addresses a previous verdict set still names, so the stale
+/// keys silently elide (or keep) status writes in the wrong program. A
+/// render's Perl must depend only on its input.
+thread_local! {
+    static LASTEXIT_UNREAD: std::cell::RefCell<Option<HashSet<usize>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// The SOURCE-LANGUAGE status verdict recorded at install time: true when
 /// the program has no observable `$?` at all, so EVERY status write is
@@ -1089,11 +1209,14 @@ static LASTEXIT_UNREAD: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 /// `whileLoop` call's rc side effect) that carry no statement pointer for
 /// [`stmt_status_write_is_unread`] to key on. Unset ⇒ conservative false
 /// (keep the bookkeeping).
-static SOURCE_STATUS_UNOBSERVABLE: Mutex<Option<bool>> = Mutex::new(None);
+thread_local! {
+    static SOURCE_STATUS_UNOBSERVABLE: std::cell::RefCell<Option<bool>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Renderer accessor for [`SOURCE_STATUS_UNOBSERVABLE`].
 pub fn source_status_unobservable() -> bool {
-    SOURCE_STATUS_UNOBSERVABLE.lock().unwrap().unwrap_or(false)
+    SOURCE_STATUS_UNOBSERVABLE.with(|c| c.borrow().unwrap_or(false))
 }
 
 /// Process-wide render-verdict lock: the verdict statics above are
@@ -1214,8 +1337,8 @@ pub fn program_observes_pipestatus(prog: &IrProgram) -> bool {
 
 pub fn install_unread_status_writes(prog: &IrProgram, errexit: bool) {
     if errexit {
-        *LASTEXIT_UNREAD.lock().unwrap() = Some(HashSet::new());
-        *SOURCE_STATUS_UNOBSERVABLE.lock().unwrap() = Some(false);
+        LASTEXIT_UNREAD.with(|c| *c.borrow_mut() = Some(HashSet::new()));
+        SOURCE_STATUS_UNOBSERVABLE.with(|c| *c.borrow_mut() = Some(false));
         return;
     }
     // SOURCE-LANGUAGE STATUS VERDICT: no source `$?` and no status read
@@ -1273,11 +1396,11 @@ pub fn install_unread_status_writes(prog: &IrProgram, errexit: bool) {
             }
         }
         all(&prog.stmts, &mut unread);
-        *LASTEXIT_UNREAD.lock().unwrap() = Some(unread);
-        *SOURCE_STATUS_UNOBSERVABLE.lock().unwrap() = Some(true);
+        LASTEXIT_UNREAD.with(|c| *c.borrow_mut() = Some(unread));
+        SOURCE_STATUS_UNOBSERVABLE.with(|c| *c.borrow_mut() = Some(true));
         return;
     }
-    *SOURCE_STATUS_UNOBSERVABLE.lock().unwrap() = Some(false);
+    SOURCE_STATUS_UNOBSERVABLE.with(|c| *c.borrow_mut() = Some(false));
     let mut live: HashSet<usize> = HashSet::new();
     walk_lastexit_liveness(&prog.stmts, true, &mut live);
     let mut unread: HashSet<usize> = HashSet::new();
@@ -1340,19 +1463,19 @@ pub fn install_unread_status_writes(prog: &IrProgram, errexit: bool) {
         }
     }
     collect(&prog.stmts, &live, &mut unread);
-    *LASTEXIT_UNREAD.lock().unwrap() = Some(unread);
+    LASTEXIT_UNREAD.with(|c| *c.borrow_mut() = Some(unread));
 }
 
 /// Renderer-facing accessor for [`LASTEXIT_UNREAD`]: true when this
 /// statement writes a status that the backward scan proved unread. Unset ⇒
 /// conservative (false — keep the write).
 pub fn stmt_status_write_is_unread(stmt: &IrStmt) -> bool {
-    LASTEXIT_UNREAD
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|s| s.contains(&(stmt as *const IrStmt as usize)))
-        .unwrap_or(false)
+    LASTEXIT_UNREAD.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.contains(&(stmt as *const IrStmt as usize)))
+            .unwrap_or(false)
+    })
 }
 
 /// Like [`install_unread_status_writes`], but EXIT-LIVE: the
@@ -1391,7 +1514,7 @@ pub fn install_unread_status_writes_exit_live_stmts(
     errexit: bool,
 ) {
     if errexit {
-        *LASTEXIT_UNREAD.lock().unwrap() = Some(HashSet::new());
+        LASTEXIT_UNREAD.with(|c| *c.borrow_mut() = Some(HashSet::new()));
         return;
     }
     let mut live: HashSet<usize> = HashSet::new();
@@ -1462,7 +1585,7 @@ pub fn install_unread_status_writes_exit_live_stmts(
     for body in sub_bodies {
         collect(body, &live, &mut unread);
     }
-    *LASTEXIT_UNREAD.lock().unwrap() = Some(unread);
+    LASTEXIT_UNREAD.with(|c| *c.borrow_mut() = Some(unread));
 }
 
 /// Pointer-keyed accessor for renderers that track the OWNING statement
@@ -1472,12 +1595,7 @@ pub fn install_unread_status_writes_exit_live_stmts(
 /// its statements are alive, so a fresh allocation (an eval subprogram's
 /// statements) can never collide with a live member's address.
 pub fn status_write_is_unread_key(key: usize) -> bool {
-    LASTEXIT_UNREAD
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|s| s.contains(&key))
-        .unwrap_or(false)
+    LASTEXIT_UNREAD.with(|c| c.borrow().as_ref().map(|s| s.contains(&key)).unwrap_or(false))
 }
 
 /// Drop the current verdict set to empty (keep-everything): piecemeal
@@ -1485,8 +1603,8 @@ pub fn status_write_is_unread_key(key: usize) -> bool {
 /// pointer keys from an earlier compile whose statements may already be
 /// freed and their addresses reused.
 pub fn clear_unread_status_writes() {
-    *LASTEXIT_UNREAD.lock().unwrap() = Some(HashSet::new());
-    *SOURCE_STATUS_UNOBSERVABLE.lock().unwrap() = Some(false);
+    LASTEXIT_UNREAD.with(|c| *c.borrow_mut() = Some(HashSet::new()));
+    SOURCE_STATUS_UNOBSERVABLE.with(|c| *c.borrow_mut() = Some(false));
 }
 
 
@@ -1517,7 +1635,7 @@ fn test_cond_write_is_dead(stmt: &IrStmt) -> bool {
 /// store-bound instead). Keyed by statement pointer (stable between the
 /// analysis and emission — the IR tree is immutable there). Unset →
 /// conservative (no persist).
-static LOOP_PERSIST: Mutex<Option<HashMap<usize, ()>>> = Mutex::new(None);
+static LOOP_PERSIST: Verdict<Option<HashMap<usize, ()>>> = Verdict::new();
 fn loop_persist_needed(stmt: &IrStmt, var: &str) -> bool {
     LOOP_PERSIST
         .lock()
@@ -1578,6 +1696,12 @@ pub fn is_ps_tmp_cleanup(stmt: &IrStmt) -> bool {
     tmps > 0
 }
 
+/// Ext-node tags whose render arm stores `$?` itself. Kept next to
+/// [`ir_stmt_writes_lastexit`] because the two must agree: a tag that writes
+/// the register and is missing here makes the bookkeeping treat the write as
+/// absent and perturb neighbouring stores.
+pub(crate) const STATUS_WRITING_EXT_TAGS: &[&str] = &["FsCommand"];
+
 pub(crate) fn ir_stmt_writes_lastexit(stmt: &IrStmt) -> bool {
     match stmt {
         IrStmt::Exec {
@@ -1615,11 +1739,19 @@ pub(crate) fn ir_stmt_writes_lastexit(stmt: &IrStmt) -> bool {
         | IrStmt::DoWhile { .. }
         | IrStmt::For { .. }
         | IrStmt::If { .. }
+        | IrStmt::Case { .. }
+        | IrStmt::Select { .. }
         | IrStmt::Subshell(_)
         | IrStmt::Background(_)
         | IrStmt::Block(_)
         | IrStmt::Redirect { .. }
         | IrStmt::Pipeline { .. } => true,
+        // A transform-declared node whose arm STORES the status register is
+        // a `$?` writer, exactly like the `exec ...` call it replaced. Without
+        // this, the backward scan cannot see the write: a preceding
+        // statement's store stays "live" and unrelated programs gain a
+        // redundant `__SH_RC.store(0)` (measured: eight renders, pass 12).
+        IrStmt::Expr(IrExpr::Ext(n)) if STATUS_WRITING_EXT_TAGS.contains(&n.tag()) => true,
         // `setVar`-style expression statements (never lastExit writers)
         IrStmt::Expr(IrExpr::Call { func, .. }) => !matches!(
             func.as_str(),
@@ -1627,7 +1759,7 @@ pub(crate) fn ir_stmt_writes_lastexit(stmt: &IrStmt) -> bool {
         ),
         // `((i++))` — the arith_forms Assign(Arith(IncDec)) shape writes
         // the `(( ))` status (the value's nonzeroness) in its lowering
-        IrStmt::Assign { expr, .. } => matches!(expr, IrExpr::Arith(a)
+        IrStmt::Assign { expr, .. } => matches!(expr, IrExpr::Arith(a, _)
             if matches!(&**a, ArithAst::IncDec { .. })),
         _ => false,
     }
@@ -1676,6 +1808,13 @@ pub(crate) fn ir_expr_reads_status(e: &IrExpr) -> bool {
             // special-cases it to lastExit) — the Var("?") form appears
             // on the lifted/native path
             args.iter().any(ir_expr_reads_status)
+                // A compound command used as an expression operand
+                // (`case … esac && cmd`, `if while …; do …; done`) is
+                // CONSUMED for its status: the enclosing chain/condition
+                // reads it, even though the compound's own statements do
+                // not spell `$?`. Treat the wrapper as a status read so
+                // the compound's status writes survive liveness.
+                || matches!(func.as_str(), "block" | "whileLoop")
                 || (func == "getVar" && matches!(args.as_slice(), [IrExpr::Str(n, _)] if n == "?"))
                 // `${PIPESTATUS[i]}` lowers to `param("", "PIPESTATUS[i]")`
                 // (or `arrayIndex("PIPESTATUS", i)`) — same read as above
@@ -1888,7 +2027,7 @@ fn is_native_let_stmt(stmt: &IrStmt) -> bool {
         // shape (mirror of the `let "i++"` exec): same status semantics,
         // same deadness treatment (the hot loop's bare `++i`).
         IrStmt::Assign { targets, expr, .. } => {
-            matches!(expr, IrExpr::Arith(a)
+            matches!(expr, IrExpr::Arith(a, _)
                 if matches!(&**a, ArithAst::IncDec { var, .. }
                     if targets.len() == 1 && targets[0].indices.is_empty()
                         && &targets[0].var == var))
@@ -2014,7 +2153,7 @@ pub(crate) fn walk_lastexit_liveness(stmts: &[IrStmt], end_live: bool, live: &mu
 /// transform-phase walk (e.g. test_lowering's). Unset (transform phase,
 /// disabled gate) → every function live, bit-identical to the old
 /// unconditional walk.
-static FN_END_LIVE: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+static FN_END_LIVE: Verdict<Option<HashMap<String, bool>>> = Verdict::new();
 pub(crate) fn clear_fn_end_live() {
     *FN_END_LIVE.lock().unwrap() = None;
 }
@@ -2368,7 +2507,7 @@ fn expr_has_extra_observer(
         IrExpr::Str(s, _) => s.contains("PIPESTATUS"),
         IrExpr::Var(name, _) => name == "?",
         IrExpr::Ident(name) => name == "?",
-        IrExpr::Arith(a) => arith_reads_status(a),
+        IrExpr::Arith(a, _) => arith_reads_status(a),
         IrExpr::Index { key, .. } => expr_has_extra_observer(key, defined, false),
         IrExpr::MethodCall { obj, args, .. } => {
             expr_has_extra_observer(obj, defined, false)
@@ -2666,7 +2805,7 @@ fn mark_flow_expr(
         | IrExpr::Var(..)
         | IrExpr::Ident(_)
         | IrExpr::Bool(_)
-        | IrExpr::Arith(_)
+        | IrExpr::Arith(_, _)
         | IrExpr::Regex { .. }
         | IrExpr::Range { .. }
         | IrExpr::RawExpr(_)
@@ -3151,7 +3290,7 @@ pub(crate) fn is_pure_test_chain(e: &IrExpr) -> bool {
             fn pure_operand(x: &IrExpr) -> bool {
                 match x {
                     IrExpr::Var(_, _) | IrExpr::Int(_) | IrExpr::Str(_, _) => true,
-                    IrExpr::Arith(a) => pure_arith(a),
+                    IrExpr::Arith(a, _) => pure_arith(a),
                     _ => false,
                 }
             }
@@ -3206,7 +3345,7 @@ fn pure_bool_operand(x: &IrExpr) -> bool {
     }
     match x {
         IrExpr::Var(_, _) | IrExpr::Int(_) | IrExpr::Str(_, _) => true,
-        IrExpr::Arith(a) => arith(a),
+        IrExpr::Arith(a, _) => arith(a),
         _ => false,
     }
 }
@@ -3351,7 +3490,7 @@ fn compute_test_cond_deadness(stmts: &[IrStmt], live: &HashSet<usize>) -> HashMa
 fn exit_code_provably_zero(prog: &IrProgram) -> bool {
     fn expr_zero(e: &IrExpr, fns: &HashMap<String, &Vec<IrStmt>>) -> bool {
         match e {
-            IrExpr::Arith(_) => true,
+            IrExpr::Arith(_, _) => true,
             IrExpr::Call { func, args } => match func.as_str() {
                 // successful builtins / pure store ops / the sync
                 // function-call tiers (a param-lifted fn's status is
@@ -3401,7 +3540,7 @@ fn exit_code_provably_zero(prog: &IrProgram) -> bool {
     // writes nothing (the enclosing statement's status is its own)
     fn cond_zero(c: &IrExpr, fns: &HashMap<String, &Vec<IrStmt>>) -> bool {
         match c {
-            IrExpr::Arith(_) => true,
+            IrExpr::Arith(_, _) => true,
             // a `&&`/`||` chain's status is the SHORT-CIRCUIT operand's
             // (1 when the test fails) — not provably 0
             IrExpr::BinOp { op, .. } => !matches!(op, BinOpKind::And | BinOpKind::Or),
@@ -3624,13 +3763,13 @@ fn compute_lastexit_deadness(prog: &IrProgram, errexit: bool) -> HashMap<usize, 
 /// EMPTY (nothing dead — the guard consumes the status). The native while
 /// lowering drops the per-iteration `bodyLast` tracking + trailing write
 /// for these loops (a bare native `while (cond) { body }`).
-static LOOP_STATUS_DEAD: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static LOOP_STATUS_DEAD: Verdict<Option<HashMap<usize, bool>>> = Verdict::new();
 /// Loop statement pointers provably executed at least once (sound
 /// constant propagation + test-condition evaluation — see
 /// collect_provably_running_loops). ShIR markup: also serialized as
 /// `"runs": true` on the loop nodes (shir_json.rs), so every backend
 /// consuming the A1 contract knows the body always runs.
-static PROVABLY_RUNS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static PROVABLY_RUNS: Verdict<Option<HashSet<usize>>> = Verdict::new();
 // ── prove a loop runs at least once ──────────────────────────────
 // Sound constant propagation over the statements BEFORE the loop, then
 // evaluate a simple test condition. Anything unprovable → false
@@ -3639,7 +3778,7 @@ fn const_value(expr: &IrExpr) -> Option<i128> {
     match expr {
         IrExpr::Int(n) => Some(*n as i128),
         IrExpr::Str(s, _) => s.trim().parse::<i128>().ok(),
-        IrExpr::Arith(a) => arith_const(a),
+        IrExpr::Arith(a, _) => arith_const(a),
         _ => None,
     }
 }
@@ -3798,7 +3937,7 @@ fn loop_provably_runs(stmt: &IrStmt) -> bool {
 /// clone-pointer gap — the clone's loops consult this map during the
 /// define-arrow construction). Computed from the clone's own liveness
 /// alongside ARROW_BODY_DEAD; save/restored together with it.
-static ARROW_BODY_LOOP_DEAD: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static ARROW_BODY_LOOP_DEAD: Verdict<Option<HashMap<usize, bool>>> = Verdict::new();
 fn loop_status_write_dead(stmt: &IrStmt) -> bool {
     // The active function-arrow construction's map wins (its pointers are
     // the exact statements being emitted); fall back to the global map
@@ -3831,7 +3970,21 @@ fn loop_status_write_dead(stmt: &IrStmt) -> bool {
 /// harness — so these keep the runtime machinery. Pointer-keyed like
 /// [`LASTEXIT_DEAD`] (the IR tree is immutable during emission).
 fn compute_async_region_loops(prog: &IrProgram) -> HashSet<usize> {
-    fn stmt_walk(st: &IrStmt, in_async: bool, out: &mut HashSet<usize>) {
+    let (set, _) = compute_async_region_loops_full(prog);
+    set
+}
+
+/// As [`compute_async_region_loops`], plus the loop NODES themselves: producer
+/// bodies are CLONED into arrows before lowering, so the pointers recorded for
+/// the program's own nodes never match the copies — see
+/// [`ASYNC_REGION_LOOP_NODES`].
+fn compute_async_region_loops_full(prog: &IrProgram) -> (HashSet<usize>, Vec<IrStmt>) {
+    fn stmt_walk(
+        st: &IrStmt,
+        in_async: bool,
+        out: &mut HashSet<usize>,
+        nodes: &mut Vec<IrStmt>,
+    ) {
         match st {
             IrStmt::While { body, .. }
             | IrStmt::For { body, .. }
@@ -3846,28 +3999,29 @@ fn compute_async_region_loops(prog: &IrProgram) -> HashSet<usize> {
                 // path — zero runtime surface.
                 if in_async && !crate::transforms::sync_ok_loops::sync_ok(st) {
                     out.insert(st as *const IrStmt as usize);
+                    nodes.push(st.clone());
                 }
                 for b in body {
-                    stmt_walk(b, in_async, out);
+                    stmt_walk(b, in_async, out, nodes);
                 }
             }
             // subshell/background/redirect bodies run under the runtime's
             // fd/capture machinery (their output may be captured)
             IrStmt::Subshell(body) | IrStmt::Background(body) => {
                 for b in body {
-                    stmt_walk(b, true, out);
+                    stmt_walk(b, true, out, nodes);
                 }
             }
             IrStmt::Redirect { inner, .. } => {
                 for b in inner {
-                    stmt_walk(b, true, out);
+                    stmt_walk(b, true, out, nodes);
                 }
             }
             // every pipeline stage is a potential producer/consumer
             IrStmt::Pipeline { stages, .. } => {
                 for stage in stages {
                     for b in stage {
-                        stmt_walk(b, true, out);
+                        stmt_walk(b, true, out, nodes);
                     }
                 }
             }
@@ -3878,19 +4032,19 @@ fn compute_async_region_loops(prog: &IrProgram) -> HashSet<usize> {
                 ..
             } => {
                 for b in body {
-                    stmt_walk(b, true, out);
+                    stmt_walk(b, true, out, nodes);
                 }
                 // named blocks run inside the function — same producer
                 // reachability
                 for (_, nb) in named_blocks {
                     for b in nb {
-                        stmt_walk(b, true, out);
+                        stmt_walk(b, true, out, nodes);
                     }
                 }
             }
             IrStmt::Block(body) => {
                 for b in body {
-                    stmt_walk(b, in_async, out);
+                    stmt_walk(b, in_async, out, nodes);
                 }
             }
             IrStmt::If {
@@ -3900,33 +4054,33 @@ fn compute_async_region_loops(prog: &IrProgram) -> HashSet<usize> {
                 ..
             } => {
                 for b in then.iter().chain(else_) {
-                    stmt_walk(b, in_async, out);
+                    stmt_walk(b, in_async, out, nodes);
                 }
                 for (_, b) in elsifs {
                     for stm in b {
-                        stmt_walk(stm, in_async, out);
+                        stmt_walk(stm, in_async, out, nodes);
                     }
                 }
             }
             IrStmt::Exec { args, .. } => {
                 for a in args {
-                    expr_walk(a, in_async, out);
+                    expr_walk(a, in_async, out, nodes);
                 }
             }
-            IrStmt::Expr(e) => expr_walk(e, in_async, out),
-            IrStmt::Output { value, .. } => expr_walk(value, in_async, out),
-            IrStmt::Assign { expr, .. } => expr_walk(expr, in_async, out),
+            IrStmt::Expr(e) => expr_walk(e, in_async, out, nodes),
+            IrStmt::Output { value, .. } => expr_walk(value, in_async, out, nodes),
+            IrStmt::Assign { expr, .. } => expr_walk(expr, in_async, out, nodes),
             _ => {}
         }
     }
-    fn expr_walk(e: &IrExpr, in_async: bool, out: &mut HashSet<usize>) {
+    fn expr_walk(e: &IrExpr, in_async: bool, out: &mut HashSet<usize>, nodes: &mut Vec<IrStmt>) {
         match e {
             IrExpr::Arrow(stmts) => {
                 for st in stmts {
-                    stmt_walk(st, in_async, out);
+                    stmt_walk(st, in_async, out, nodes);
                 }
             }
-            IrExpr::Capture { expr, .. } => expr_walk(expr, true, out),
+            IrExpr::Capture { expr, .. } => expr_walk(expr, true, out, nodes),
             IrExpr::Call { func, args } => {
                 // the async runtime helpers run their arrow args under the
                 // runtime machinery (producer/capture contexts)
@@ -3943,69 +4097,87 @@ fn compute_async_region_loops(prog: &IrProgram) -> HashSet<usize> {
                             | "block"
                     );
                 for a in args {
-                    expr_walk(a, nested_async, out);
+                    expr_walk(a, nested_async, out, nodes);
                 }
             }
             IrExpr::BinOp { lhs, rhs, .. } => {
-                expr_walk(lhs, in_async, out);
-                expr_walk(rhs, in_async, out);
+                expr_walk(lhs, in_async, out, nodes);
+                expr_walk(rhs, in_async, out, nodes);
             }
             IrExpr::MethodCall { obj, args, .. } => {
-                expr_walk(obj, in_async, out);
+                expr_walk(obj, in_async, out, nodes);
                 for a in args {
-                    expr_walk(a, in_async, out);
+                    expr_walk(a, in_async, out, nodes);
                 }
             }
             IrExpr::Ternary {
                 cond, then, else_, ..
             } => {
-                expr_walk(cond, in_async, out);
-                expr_walk(then, in_async, out);
-                expr_walk(else_, in_async, out);
+                expr_walk(cond, in_async, out, nodes);
+                expr_walk(then, in_async, out, nodes);
+                expr_walk(else_, in_async, out, nodes);
             }
             IrExpr::DefinedOr { expr, default } => {
-                expr_walk(expr, in_async, out);
-                expr_walk(default, in_async, out);
+                expr_walk(expr, in_async, out, nodes);
+                expr_walk(default, in_async, out, nodes);
             }
             IrExpr::Interpolate(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(e) = p {
-                        expr_walk(e, in_async, out);
+                        expr_walk(e, in_async, out, nodes);
                     }
                 }
             }
             IrExpr::Array(items) => {
                 for it in items {
-                    expr_walk(it, in_async, out);
+                    expr_walk(it, in_async, out, nodes);
                 }
             }
-            IrExpr::Index { key, .. } => expr_walk(key, in_async, out),
+            IrExpr::Index { key, .. } => expr_walk(key, in_async, out, nodes),
             _ => {}
         }
     }
     let mut out = HashSet::new();
+    let mut nodes = Vec::new();
     for st in &prog.stmts {
-        stmt_walk(st, false, &mut out);
+        stmt_walk(st, false, &mut out, &mut nodes);
     }
-    out
+    (out, nodes)
 }
 
-static ASYNC_REGION_LOOPS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static ASYNC_REGION_LOOPS: Verdict<Option<HashSet<usize>>> = Verdict::new();
+/// The same loops as NODES. Producer bodies are cloned into arrows before
+/// they are lowered (`IrExpr::Arrow(stmts.clone())` in the Subshell /
+/// Background / capture arms), so the address a lowered copy carries is never
+/// the address recorded in [`ASYNC_REGION_LOOPS`] — the pointer lookup missed
+/// and a native loop (no yield, no runtime `_capExceeded` bound) was chosen
+/// inside a producer anyway. Matching the node by CONTENT closes that: an
+/// over-match only costs a runtime loop where a native one would have done.
+static ASYNC_REGION_LOOP_NODES: Verdict<Option<Vec<IrStmt>>> = Verdict::new();
 /// Top-level lowering depth (see [`top_stmt_to_estree`]): 1 while lowering
 /// a direct child of the program body. The native while loop's errexit
 /// check mirrors the top-level `sh2.guard` wrapper, which only wraps
 /// TOP-LEVEL statements — a nested loop (inside an if/block/function) is
 /// never guard-wrapped, so its native form must not abort either.
-static TOP_LEVEL_DEPTH: Mutex<usize> = Mutex::new(0);
+static TOP_LEVEL_DEPTH: Verdict<usize> = Verdict::new();
 fn is_top_level_stmt() -> bool {
     *TOP_LEVEL_DEPTH.lock().unwrap() == 1
 }
 fn loop_in_async_region(stmt: &IrStmt) -> bool {
-    ASYNC_REGION_LOOPS
+    let hit = ASYNC_REGION_LOOPS
         .lock()
         .unwrap()
         .as_ref()
         .map(|s| s.contains(&(stmt as *const IrStmt as usize)))
+        .unwrap_or(true);
+    if hit {
+        return true;
+    }
+    ASYNC_REGION_LOOP_NODES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|v| v.iter().any(|n| n == stmt))
         .unwrap_or(true)
 }
 
@@ -4066,10 +4238,10 @@ fn arith_versionable_op(a: &ArithAst, vars_ok: &mut bool) -> bool {
 fn wrap_stmts_arith(stmts: &[IrStmt]) -> Option<Vec<IrStmt>> {
     fn wrap_expr(e: &IrExpr) -> Option<IrExpr> {
         Some(match e {
-            IrExpr::Arith(a) => {
+            IrExpr::Arith(a, _) => {
                 let mut c = a.as_ref().clone();
                 wrap_true64_arith_ast(&mut c);
-                IrExpr::Arith(Box::new(c))
+                IrExpr::Arith(Box::new(c), None)
             }
             IrExpr::BinOp { lhs, rhs, op } => IrExpr::BinOp {
                 lhs: Box::new(wrap_expr(lhs)?),
@@ -4219,7 +4391,7 @@ fn dual_version_while(
     // cond must be a numeric comparison over versionable operands.
     let mut vars_ok = true;
     let cond_ast = match cond {
-        IrExpr::Arith(a) => a.as_ref().clone(),
+        IrExpr::Arith(a, _) => a.as_ref().clone(),
         _ => return None,
     };
     if !arith_versionable_op(&cond_ast, &mut vars_ok) || !vars_ok {
@@ -4232,12 +4404,12 @@ fn dual_version_while(
         for s in stmts {
             let pass = match s {
                 IrStmt::Assign { expr, .. } | IrStmt::Expr(expr) => match expr {
-                    IrExpr::Arith(a) => arith_versionable_op(a, ok),
+                    IrExpr::Arith(a, _) => arith_versionable_op(a, ok),
                     _ => true,
                 },
                 IrStmt::While { cond, body } => {
                     (match cond {
-                        IrExpr::Arith(a) => arith_versionable_op(a, ok),
+                        IrExpr::Arith(a, _) => arith_versionable_op(a, ok),
                         _ => false,
                     }) && body_versionable(body, ok)
                 }
@@ -4249,7 +4421,7 @@ fn dual_version_while(
                     ..
                 } => {
                     (match cond {
-                        IrExpr::Arith(a) => arith_versionable_op(a, ok),
+                        IrExpr::Arith(a, _) => arith_versionable_op(a, ok),
                         _ => false,
                     }) && body_versionable(then, ok)
                         && elsifs.iter().all(|(_, b)| body_versionable(b, ok))
@@ -4257,7 +4429,7 @@ fn dual_version_while(
                 }
                 IrStmt::Block(b) => body_versionable(b, ok),
                 IrStmt::Declare { init: Some(e), .. } => match e {
-                    IrExpr::Arith(a) => arith_versionable_op(a, ok),
+                    IrExpr::Arith(a, _) => arith_versionable_op(a, ok),
                     _ => true,
                 },
                 _ => true,
@@ -4297,12 +4469,12 @@ fn dual_version_while(
         for s in stmts {
             match s {
                 IrStmt::Assign { expr, .. } | IrStmt::Expr(expr) => {
-                    if let IrExpr::Arith(a) = expr {
+                    if let IrExpr::Arith(a, _) = expr {
                         collect_vars(a, out);
                     }
                 }
                 IrStmt::While { cond, body } => {
-                    if let IrExpr::Arith(a) = cond {
+                    if let IrExpr::Arith(a, _) = cond {
                         collect_vars(a, out);
                     }
                     collect_body_vars(body, out);
@@ -4314,7 +4486,7 @@ fn dual_version_while(
                     else_,
                     ..
                 } => {
-                    if let IrExpr::Arith(a) = cond {
+                    if let IrExpr::Arith(a, _) = cond {
                         collect_vars(a, out);
                     }
                     collect_body_vars(then, out);
@@ -4328,7 +4500,7 @@ fn dual_version_while(
             }
         }
     }
-    if let IrExpr::Arith(a) = cond {
+    if let IrExpr::Arith(a, _) = cond {
         collect_vars(a, &mut guard_vars);
     }
     collect_body_vars(body, &mut guard_vars);
@@ -4356,10 +4528,10 @@ fn dual_version_while(
     // maps (conservative → tracking kept, sound), and nested loops in the
     // clone cannot re-version (dead=false there).
     let wide_body = wrap_stmts_arith(body)?;
-    let wide_cond = if let IrExpr::Arith(a) = cond {
+    let wide_cond = if let IrExpr::Arith(a, _) = cond {
         let mut c = a.as_ref().clone();
         wrap_true64_arith_ast(&mut c);
-        IrExpr::Arith(Box::new(c))
+        IrExpr::Arith(Box::new(c), None)
     } else {
         unreachable!()
     };
@@ -4572,7 +4744,7 @@ pub(crate) const SYNC_BUILTINS: &[&str] = &[
 /// function SHADOWS a same-named builtin in bash, so exec calls to a
 /// shadowed name must keep the async exec dispatch (the runtime's function
 /// map) — never the sync builtin path.
-static PROGRAM_FUNCTIONS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static PROGRAM_FUNCTIONS: Verdict<Option<HashSet<String>>> = Verdict::new();
 fn program_defines_function(name: &str) -> bool {
     PROGRAM_FUNCTIONS
         .lock()
@@ -4590,7 +4762,7 @@ fn program_defines_function(name: &str) -> bool {
 /// without a per-call promise (the whileLoopSync pattern — same semantics,
 /// no per-iteration promise machinery), which in turn lets loops over them
 /// lower to their *Sync twins. Set per compilation by `shir_to_estree`.
-static SYNC_FN_CALLS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static SYNC_FN_CALLS: Verdict<Option<HashSet<String>>> = Verdict::new();
 fn fn_call_is_sync(name: &str) -> bool {
     SYNC_FN_CALLS
         .lock()
@@ -4611,12 +4783,12 @@ fn fn_call_is_sync(name: &str) -> bool {
 /// registration is skipped. The i32-provable pattern: a pure shIR
 /// analysis; the C backend already renders the same convention natively
 /// (`char *_p1` params).
-static PARAM_LIFT: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+static PARAM_LIFT: Verdict<Option<HashMap<String, usize>>> = Verdict::new();
 
 /// The CURRENT function's param arity, pushed while the define arrow's
 /// body lowers — `positional_read`/`native_special_var` render `$i` as
 /// the `p{pos}` param identifier inside it.
-static PARAM_FRAME: Mutex<Option<usize>> = Mutex::new(None);
+static PARAM_FRAME: Verdict<Option<usize>> = Verdict::new();
 
 /// The CURRENT function's A1-DECLARED parameter NAMES, pushed while the
 /// define arrow's body lowers. A named parameter is bound by the arrow's
@@ -4626,7 +4798,7 @@ static PARAM_FRAME: Mutex<Option<usize>> = Mutex::new(None);
 /// `IrStmt::Function` arm bound `name`/`body`/`named_blocks` and dropped
 /// `params`, so every A1 function emitted `() => …` and its body's
 /// parameter reads fell through to the empty `sh2.vars` store.
-static NAMED_PARAMS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static NAMED_PARAMS: Verdict<Option<HashSet<String>>> = Verdict::new();
 
 /// Is `name` one of the enclosing function's A1-declared parameters?
 /// A read of one renders as the bare arrow parameter.
@@ -4642,7 +4814,7 @@ fn is_named_param(name: &str) -> bool {
 /// STORE-ONLY vars (the StoreToNative pass's verdict): written only via
 /// setVar/getVar with literal names — the native binding renders bare
 /// (`let <name> = null;` + `name = v` + bare reads), no sh2.vars store.
-static STORE_ONLY_VARS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static STORE_ONLY_VARS: Verdict<Option<HashSet<String>>> = Verdict::new();
 
 fn store_only_var(name: &str) -> bool {
     STORE_ONLY_VARS
@@ -4658,7 +4830,7 @@ fn store_only_var(name: &str) -> bool {
 /// follows. The define arrow's final echo becomes a native `return
 /// <value>` and the call sites' captureSync wrappers become the bare
 /// call (the value flows directly — no stdout round-trip, no capture).
-static VALUE_RETURN_FNS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static VALUE_RETURN_FNS: Verdict<Option<HashSet<String>>> = Verdict::new();
 
 fn value_return_fn(name: &str) -> bool {
     VALUE_RETURN_FNS
@@ -4737,12 +4909,12 @@ fn param_frame_read(pos: u32) -> Option<Expr> {
 /// slice, and each call site passes a FRESH array literal (so `shift`
 /// cannot mutate a caller's array). `SH2_ASSUME_POSITIONAL_LOCAL=0`
 /// restores the runtime positional store + `sh2.exec` dispatch.
-static POS_LIFT: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+static POS_LIFT: Verdict<Option<HashMap<String, bool>>> = Verdict::new();
 
 /// Set while the emitter lowers a positional-lifted function's define body
 /// (the `__pos` parameter is in scope). Saved/restored around nested
 /// body lowering.
-static POS_FRAME: Mutex<Option<()>> = Mutex::new(None);
+static POS_FRAME: Verdict<Option<()>> = Verdict::new();
 
 fn pos_lift_entry(name: &str) -> Option<bool> {
     POS_LIFT
@@ -4786,7 +4958,7 @@ fn positional_local_enabled() -> bool {
 /// bindings (fallback `(...args) => sh2.callUndefined(name, args)`), and
 /// the call sites pass the binding, not the name. Set per compilation by
 /// `shir_to_estree`; unset → conservative (no direct calls).
-static DIRECT_FN_CALLS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static DIRECT_FN_CALLS: Verdict<Option<HashSet<String>>> = Verdict::new();
 fn fn_call_is_direct(name: &str) -> bool {
     DIRECT_FN_CALLS
         .lock()
@@ -4802,7 +4974,7 @@ fn fn_call_is_direct(name: &str) -> bool {
 /// define arrow is emitted WITHOUT the sink-depth bump. Set per
 /// compilation by `shir_to_estree`; unset → conservative (no native echo
 /// in function bodies — the current behavior).
-static NATIVE_ECHO_FNS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static NATIVE_ECHO_FNS: Verdict<Option<HashSet<String>>> = Verdict::new();
 fn native_echo_fn(name: &str) -> bool {
     NATIVE_ECHO_FNS
         .lock()
@@ -6237,7 +6409,7 @@ fn param_lift_set(prog: &IrProgram) -> HashMap<String, usize> {
                 }
                 // a regular variable name is fine
             }
-            IrExpr::Arith(a) => walk_arith_pos(a, max, bad, strings),
+            IrExpr::Arith(a, _) => walk_arith_pos(a, max, bad, strings),
             IrExpr::Call { func, args } => {
                 if matches!(func.as_str(), "shift" | "set") {
                     *bad = true; // positional writes
@@ -6886,7 +7058,7 @@ fn pos_lift_set(prog: &IrProgram, sync_fns: &HashSet<String>) -> HashMap<String,
                 }
             },
             IrExpr::Int(_) | IrExpr::Bool(_) => {}
-            IrExpr::Arith(a) => scan_arith(a, u),
+            IrExpr::Arith(a, _) => scan_arith(a, u),
             IrExpr::Index { key, .. } => scan_expr(key, u),
             IrExpr::BinOp { lhs, rhs, .. } => {
                 scan_expr(lhs, u);
@@ -8573,7 +8745,7 @@ pub fn analyze_string_lengths_with_ranges(
                 _ => Some(20), // the numeric/bitwise ops -> a number
             },
             // $((...)) -> a number
-            IrExpr::Arith(_) => Some(20),
+            IrExpr::Arith(_, _) => Some(20),
             _ => None, // calls / arrays — unbounded
         }
     }
@@ -8814,7 +8986,7 @@ pub fn analyze_string_lengths_with_ranges(
                 })
                 .sum(),
             IrExpr::BinOp { lhs, rhs, .. } => count_var_reads(lhs, v) + count_var_reads(rhs, v),
-            IrExpr::Arith(a) => arith_count_reads(a, v),
+            IrExpr::Arith(a, _) => arith_count_reads(a, v),
             IrExpr::Index { var, key, .. } => (var == v) as usize + count_var_reads(key, v),
             IrExpr::Capture { expr, .. } => count_var_reads(expr, v),
             IrExpr::Array(items) => items.iter().map(|i| count_var_reads(i, v)).sum(),
@@ -8922,10 +9094,10 @@ pub fn analyze_string_lengths_with_ranges(
             )
         };
         match e {
-            IrExpr::Arith(_) => true,
+            IrExpr::Arith(_, _) => true,
             IrExpr::Call { func, args } if func == "assign" => match args.as_slice() {
                 [IrExpr::Str(_, _), IrExpr::Str(op, _), value] if op == "+=" => match value {
-                    IrExpr::Int(_) | IrExpr::Arith(_) => true,
+                    IrExpr::Int(_) | IrExpr::Arith(_, _) => true,
                     IrExpr::Str(sv, _) => sv.trim().parse::<i64>().is_ok(),
                     _ => false,
                 },
@@ -8949,7 +9121,7 @@ pub fn analyze_string_lengths_with_ranges(
         depth: u32,
     ) -> Option<u64> {
         match e {
-            IrExpr::Arith(_) => Some(20),
+            IrExpr::Arith(_, _) => Some(20),
             IrExpr::Call { func, args } if func == "assign" => match args.as_slice() {
                 [IrExpr::Str(_, _), IrExpr::Str(op, _), value] if op == "+=" => {
                     expr_len(value, lens, cap, depth + 1)
@@ -9566,7 +9738,7 @@ pub fn analyze_var_nospace(prog: &IrProgram) -> Vec<(String, bool)> {
         match e {
             IrExpr::Int(_) => true,
             IrExpr::Str(s, _) => whitespace_free(s),
-            IrExpr::Arith(_) => true, // numeric result
+            IrExpr::Arith(_, _) => true, // numeric result
             IrExpr::BinOp { .. } => true, // numeric binary op
             IrExpr::Var(name, _) => verdicts.get(name).copied().unwrap_or(false),
             IrExpr::Ident(name) => verdicts.get(name).copied().unwrap_or(false),
@@ -9998,7 +10170,7 @@ use std::collections::{HashMap, HashSet};
 
     fn walk_expr(e: &IrExpr, acc: &mut Acc, multi_run: bool) {
         match e {
-            IrExpr::Arith(a) => {
+            IrExpr::Arith(a, _) => {
                 for w in arith_written_vars(a) {
                     acc.arith_written.insert(w);
                 }
@@ -10468,7 +10640,7 @@ pub fn const_fold_arith(prog: &mut IrProgram) {
     }
     fn fold_expr(e: &mut IrExpr, pool: &mut HashMap<String, i128>, consts: &HashSet<String>) {
         match e {
-            IrExpr::Arith(a) => {
+            IrExpr::Arith(a, _) => {
                 fold_arith(a, pool);
                 if let Some(v) = arith_const(a) {
                     if in_range(v) {
@@ -10696,9 +10868,9 @@ pub fn const_fold_arith(prog: &mut IrProgram) {
 // ── Nonzero-divisor proof (shared shIR analysis) ──────────────────────
 
 /// Per-scope nonzero var verdicts (see [`compute_nonzero_vars`]).
-static NONZERO_VARS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static NONZERO_VARS: Verdict<Option<HashSet<String>>> = Verdict::new();
 /// The bounded subset (see [`bounded_nonzero_var`]).
-static BOUNDED_NONZERO_VARS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static BOUNDED_NONZERO_VARS: Verdict<Option<HashSet<String>>> = Verdict::new();
 
 /// Is `name` PROVABLY never zero (its proven range excludes 0 in every
 /// scope that mentions it)? Renderers consult this to drop the
@@ -10812,7 +10984,7 @@ pub fn compute_nonzero_vars_with_ranges(
                 IrExpr::Var(n, _) => {
                     out.insert(n.clone());
                 }
-                IrExpr::Arith(a) => walk_arith(a, out),
+                IrExpr::Arith(a, _) => walk_arith(a, out),
                 IrExpr::Call { func, args } => {
                     if matches!(func.as_str(), "getVar" | "param" | "listVar" | "arrayIndex")
                     {
@@ -11510,7 +11682,7 @@ pub fn analyze_use_safety_stmts_big(
         out: &mut HashSet<String>,
     ) {
         match e {
-            IrExpr::Arith(a) => veto_arith(a, env, out),
+            IrExpr::Arith(a, _) => veto_arith(a, env, out),
             IrExpr::BinOp { lhs, rhs, .. } => {
                 veto_expr(lhs, env, out);
                 veto_expr(rhs, env, out);
@@ -11824,7 +11996,7 @@ pub fn analyze_use_safety_stmts_big(
     ) {
         match s {
             IrStmt::Assign { targets, expr, .. } => {
-                if let IrExpr::Arith(a) = expr {
+                if let IrExpr::Arith(a, _) = expr {
                     if big_exact_covered(a, bigenv, env, targets) {
                         return;
                     }
@@ -12478,7 +12650,7 @@ pub fn analyze_widths(
     fn collect_rhs(s: &IrStmt, out: &mut Vec<(String, ArithAst)>) {
         match s {
             IrStmt::Assign { targets, expr, .. } => {
-                if let IrExpr::Arith(a) = expr {
+                if let IrExpr::Arith(a, _) = expr {
                     for t in targets {
                         if t.indices.is_empty() {
                             out.push((t.var.clone(), (**a).clone()));
@@ -12649,7 +12821,7 @@ pub fn analyze_i64_omittable(prog: &IrProgram) -> I64OmitInfo {
                 }
                 walk_expr(key, out);
             }
-            IrExpr::Arith(a) => walk_arith(a, out),
+            IrExpr::Arith(a, _) => walk_arith(a, out),
             IrExpr::BinOp { lhs, rhs, .. } => {
                 walk_expr(lhs, out);
                 walk_expr(rhs, out);
@@ -12942,7 +13114,7 @@ pub fn analyze_bigint_vars(prog: &crate::ir::IrProgram) -> std::collections::BTr
         for s in stmts {
             match s {
                 crate::ir::IrStmt::Assign { targets, expr, .. } => {
-                    if let (Some(t), crate::ir::IrExpr::Arith(a)) = (targets.first(), expr) {
+                    if let (Some(t), crate::ir::IrExpr::Arith(a, _)) = (targets.first(), expr) {
                         // Record EVERY arithmetic assignment, not just the
                         // first: a var assigned a plain arith once and a
                         // `Cast(Int64)`-wrapped arith later (a mixed
@@ -13192,7 +13364,7 @@ pub fn analyze_const_len_arrays(prog: &IrProgram) -> HashMap<String, usize> {
                 Ok(n) => n >= 0 && (n as usize) <= last,
                 Err(_) => false,
             },
-            IrExpr::Arith(a) => match const_arith(a) {
+            IrExpr::Arith(a, _) => match const_arith(a) {
                 Some(n) => n >= 0 && (n as usize) <= last,
                 None => false,
             },
@@ -13307,7 +13479,7 @@ pub fn analyze_const_len_arrays(prog: &IrProgram) -> HashMap<String, usize> {
                 walk_expr(default, acc);
             }
             IrExpr::Capture { expr, .. } => walk_expr(expr, acc),
-            IrExpr::Arith(a) => walk_arith(a, acc),
+            IrExpr::Arith(a, _) => walk_arith(a, acc),
             IrExpr::Object(props) => {
                 for (_, v) in props {
                     walk_expr(v, acc);
@@ -14047,7 +14219,7 @@ pub fn analyze_static_arrays(prog: &IrProgram) -> HashMap<String, Vec<String>> {
                 acc.used_otherwise.insert(var.clone());
                 scan_expr_reads(key, acc);
             }
-            IrExpr::Arith(a) => scan_arith_reads(a, acc),
+            IrExpr::Arith(a, _) => scan_arith_reads(a, acc),
             IrExpr::DefinedOr { expr, default } => {
                 scan_expr_reads(expr, acc);
                 scan_expr_reads(default, acc);
@@ -15655,7 +15827,7 @@ pub fn analyze_shift_offsets(prog: &IrProgram) -> HashMap<String, usize> {
                 }
                 IrExpr::DefinedOr { expr, default } => expr_vetoes(expr) || expr_vetoes(default),
                 IrExpr::Capture { expr, .. } => expr_vetoes(expr),
-                IrExpr::Arith(_) => false,
+                IrExpr::Arith(_, _) => false,
                 IrExpr::Index { key, .. } => expr_vetoes(key),
                 IrExpr::Object(props) => props.iter().any(|(_, v)| expr_vetoes(v)),
                 IrExpr::Splice(x) => expr_vetoes(x),
@@ -16457,7 +16629,7 @@ pub fn is_int_expr(e: &IrExpr, vt: &HashMap<String, IrType>, big: &BTreeSet<Stri
         // a string literal that parses as a 64-bit integer (the
         // frontend emits list literals as Str)
         IrExpr::Str(s, _) => s.trim().parse::<i64>().is_ok(),
-        IrExpr::Arith(a) => !arith_refs_bigint(a, big),
+        IrExpr::Arith(a, _) => !arith_refs_bigint(a, big),
         IrExpr::Var(name, _) | IrExpr::Ident(name) => matches!(
             vt.get(name),
             Some(IrType::Int | IrType::Int32 | IrType::Int64 | IrType::UInt32 | IrType::UInt64)
@@ -16681,7 +16853,7 @@ fn harvest_opaque_expr(e: &IrExpr, out: &mut HashSet<String>) {
         IrExpr::Str(s, _) => vars_in_opaque_text(s, out),
         IrExpr::Array(elems) => elems.iter().for_each(|e| harvest_opaque_expr(e, out)),
         IrExpr::Call { args, .. } => args.iter().for_each(|a| harvest_opaque_expr(a, out)),
-        IrExpr::Arith(a) => harvest_opaque_arith(a, out),
+        IrExpr::Arith(a, _) => harvest_opaque_arith(a, out),
         IrExpr::Index { var, key } => {
             vars_in_opaque_text(var, out);
             harvest_opaque_expr(key, out);
@@ -16753,15 +16925,15 @@ pub fn analyze_true64(
                     }
                     if targets.len() == 1 && targets[0].indices.is_empty() {
                         let v = &targets[0].var;
-                        if numeric.contains(v) || matches!(expr, IrExpr::Arith(_)) {
+                        if numeric.contains(v) || matches!(expr, IrExpr::Arith(_, _)) {
                             assigned.insert(v.clone());
                         }
                         if inside_loop && assigned.contains(v) {
                             in_loop.insert(v.clone());
                         }
-                        let is_rmw = matches!(expr, IrExpr::Arith(a) if matches!(&**a, ArithAst::Bin { lhs, .. } if matches!(&**lhs, ArithAst::Var(n) if n == v)))
-                            || matches!(expr, IrExpr::Arith(a) if matches!(&**a, ArithAst::Assign { var, .. } if var == v))
-                            || matches!(expr, IrExpr::Arith(a) if matches!(&**a, ArithAst::IncDec { var, .. } if var == v));
+                        let is_rmw = matches!(expr, IrExpr::Arith(a, _) if matches!(&**a, ArithAst::Bin { lhs, .. } if matches!(&**lhs, ArithAst::Var(n) if n == v)))
+                            || matches!(expr, IrExpr::Arith(a, _) if matches!(&**a, ArithAst::Assign { var, .. } if var == v))
+                            || matches!(expr, IrExpr::Arith(a, _) if matches!(&**a, ArithAst::IncDec { var, .. } if var == v));
                         if is_rmw {
                             rmw.insert(v.clone());
                             // Track the RHS operands (other than `v`
@@ -16770,7 +16942,7 @@ pub fn analyze_true64(
                             // NOT be slot-homed (t91_set_sum_fallback:
                             // `total += x` over a set with a bigint
                             // element dropped the 2^100 term).
-                            if let IrExpr::Arith(a) = expr {
+                            if let IrExpr::Arith(a, _) = expr {
                                 let reads = rmw_reads.entry(v.clone()).or_default();
                                 for r in arith_read_vars(a) {
                                     if r != *v {
@@ -17025,7 +17197,7 @@ pub fn analyze_big_i53(prog: &IrProgram) -> HashSet<String> {
             }
             // bash arith ALWAYS yields an integer (non-numeric operands
             // coerce to 0)
-            IrExpr::Arith(_) => Some(W::ProvenInt),
+            IrExpr::Arith(_, _) => Some(W::ProvenInt),
             // a read of another candidate: the BigInt home holds an
             // integer; any other var's value is unproven
             IrExpr::Var(n, _) | IrExpr::Ident(n) => {
@@ -17461,7 +17633,7 @@ pub fn analyze_big_i53(prog: &IrProgram) -> HashSet<String> {
 /// Does a write's value read a candidate (a BigInt-typed var)?
 fn write_reads_candidate(e: &IrExpr, cand: &HashSet<String>) -> bool {
     match e {
-        IrExpr::Arith(a) => arith_reads_candidate(a, cand),
+        IrExpr::Arith(a, _) => arith_reads_candidate(a, cand),
         IrExpr::Var(n, _) | IrExpr::Ident(n) => cand.contains(n),
         _ => false,
     }
@@ -17730,7 +17902,7 @@ fn cond_bound_resolved(
         // the shell path lowers conds to test/let TEXT, so this arm is a
         // no-op there and pure gain for frontends). Integer `< <= > >=
         // ==` only (`!=` cannot cap a range).
-        IrExpr::Arith(a) => {
+        IrExpr::Arith(a, _) => {
             let (op, l, r) = match a.as_ref() {
                 crate::ir::ArithAst::Bin { op, lhs, rhs } => (op.as_str(), lhs, rhs),
                 _ => return None,
@@ -17789,7 +17961,7 @@ fn cond_bound_resolved(
             // an operand of the comparison: a bare var read or a
             // provable loop-invariant constant (mirrors `resolve`).
             let var_name = |e: &IrExpr| match e {
-                IrExpr::Arith(a) => match a.as_ref() {
+                IrExpr::Arith(a, _) => match a.as_ref() {
                     crate::ir::ArithAst::Var(n) | crate::ir::ArithAst::Ident(n) => {
                         Some(n.clone())
                     }
@@ -17798,7 +17970,7 @@ fn cond_bound_resolved(
                 _ => None,
             };
             let num_val = |e: &IrExpr| match e {
-                IrExpr::Arith(a) => match a.as_ref() {
+                IrExpr::Arith(a, _) => match a.as_ref() {
                     crate::ir::ArithAst::Num(n) => Some(*n as i128),
                     crate::ir::ArithAst::Var(n) | crate::ir::ArithAst::Ident(n) => {
                         if carried.contains(n) {
@@ -17955,7 +18127,7 @@ fn for_iter_trip(iter: &IrExpr) -> Option<u64> {
 /// The literal step of `v = v + k` / `v = k + v` / `v += k` with k ≥ 1.
 fn plus_step(expr: &IrExpr, v: &str) -> Option<i64> {
     match expr {
-        IrExpr::Arith(a) => match a.as_ref() {
+        IrExpr::Arith(a, _) => match a.as_ref() {
             ArithAst::Bin { op, lhs, rhs } if op == "+" => match (lhs.as_ref(), rhs.as_ref()) {
                 (ArithAst::Var(n), ArithAst::Num(k)) | (ArithAst::Num(k), ArithAst::Var(n))
                     if n == v =>
@@ -18050,7 +18222,7 @@ fn body_step_bounds(
                         return Some((k, k));
                     }
                     // range-bounded step: `v = v + e` / `v = e + v`
-                    if let IrExpr::Arith(a) = expr {
+                    if let IrExpr::Arith(a, _) = expr {
                         if let ArithAst::Bin { op, lhs, rhs } = a.as_ref() {
                             if op == "+" {
                                 // look through Cast wrappers: the py-sh-go
@@ -18357,7 +18529,7 @@ fn walk_stmt_ranges(s: &IrStmt, state: &mut RangeMap, join_binds: bool) {
             // Assign's RANGE is the expression's VALUE; the write updates
             // the var's post-statement state (the IncDec postfix value is
             // the OLD value, the var's own state the NEW one)
-            if let IrExpr::Arith(a) = expr {
+            if let IrExpr::Arith(a, _) = expr {
                 arith_stmt_writes(a, state, join_binds);
             }
         }
@@ -18369,7 +18541,7 @@ fn walk_stmt_ranges(s: &IrStmt, state: &mut RangeMap, join_binds: bool) {
         // loop fixpoint never sees the counter's growth (the stale pre-loop
         // range would masquerade as a proof — i in t86 looked like [1,1]
         // forever).
-        IrStmt::Expr(IrExpr::Arith(a)) => {
+        IrStmt::Expr(IrExpr::Arith(a, _)) => {
             arith_stmt_writes(a, state, join_binds);
         }
         // setVar(name, v) — the plain write; `assign(name, op, v)` — the
@@ -18378,7 +18550,7 @@ fn walk_stmt_ranges(s: &IrStmt, state: &mut RangeMap, join_binds: bool) {
         IrStmt::Expr(IrExpr::Call { func, args }) if func == "setVar" || func == "assign" => {
             if let [IrExpr::Str(name, _), ..] = args.as_slice() {
                 bind(state, name.clone(), ir_range(args.last().unwrap(), state), join_binds);
-                if let Some(IrExpr::Arith(a)) = args.last() {
+                if let Some(IrExpr::Arith(a, _)) = args.last() {
                     arith_stmt_writes(a, state, join_binds);
                 }
             }
@@ -18663,7 +18835,7 @@ pub(crate) fn collect_assigned(s: &IrStmt, out: &mut HashSet<String>) {
         // (`last = i`) reads the stale pre-loop range (last looked like
         // [0,1] forever → wrongly narrowed to u8). Mirrors the
         // walk_stmt_ranges Expr(Arith) arm.
-        IrStmt::Expr(IrExpr::Arith(a)) => {
+        IrStmt::Expr(IrExpr::Arith(a, _)) => {
             arith_write_names(a, out);
         }
         IrStmt::Block(stmts) | IrStmt::Subshell(stmts) => {
@@ -18729,7 +18901,7 @@ fn ir_range(e: &IrExpr, state: &RangeMap) -> Range {
             [IrExpr::Str(_, _), IrExpr::Str(op, _), e] if op == "=" => ir_range(e, state),
             _ => None,
         },
-        IrExpr::Arith(a) => arith_range(a, state),
+        IrExpr::Arith(a, _) => arith_range(a, state),
         // Boolean literals are NOT integers for typing: Python `True`
         // prints as "True", not "1" — a native-int declaration would
         // change output (the py-sh-go frontend lowers True to Bool).
@@ -19279,7 +19451,7 @@ pub(crate) fn stmt_for_command(cmd: &Command) -> Option<IrStmt> {
                         sigil: None,
                         indices: vec![],
                     }],
-                    expr: IrExpr::Arith(Box::new(ast)),
+                    expr: IrExpr::Arith(Box::new(ast), None),
                     asm: None,
                 })
             };
@@ -20509,6 +20681,15 @@ fn command_to_ir(cmd: &Command) -> IrExpr {
                 b.commands.iter().filter_map(stmt_for_command).collect(),
             )],
         ),
+        // A compound command used as an `&&`/`||` operand (or any other
+        // expression slot): evaluate its statements in a `block`, whose
+        // value is the compound's status. Without these arms the fallback
+        // stringified the AST into `sh2.unsupported`, so the emitted Perl
+        // died instead of running `case … esac && cmd`.
+        Command::Case(_) | Command::If(_) | Command::For(_) => match stmt_for_command(cmd) {
+            Some(st) => call("block", vec![IrExpr::Arrow(vec![st])]),
+            None => call("unsupported", vec![st(&format!("{cmd:?}"))]),
+        },
         Command::While(w) => call(
             "whileLoop",
             vec![
@@ -20615,7 +20796,10 @@ fn word_ir_quoted(w: &Word) -> IrExpr {
     match w {
         Word::CommandSubstitution(cmd, _) => match cmdsub_arith_expr(cmd) {
             Some(t) => match parse_arith_native(t) {
-                Some(a) => IrExpr::Arith(Box::new(a)),
+                Some(a) if arith_has_div_mod(&a) => {
+                    IrExpr::Arith(Box::new(a), Some(t.to_string()))
+                }
+                Some(a) => IrExpr::Arith(Box::new(a), None),
                 None => call("arith", vec![st(t)]),
             },
             None => IrExpr::Capture {
@@ -20713,7 +20897,7 @@ fn word_ir(w: &Word) -> IrExpr {
         Word::Variable(name, _, _) => call("getVar", vec![st(name)]),
         Word::CommandSubstitution(cmd, _) => match cmdsub_arith_expr(cmd) {
             Some(t) => match parse_arith_native(t) {
-                Some(a) => IrExpr::Arith(Box::new(a)),
+                Some(a) => IrExpr::Arith(Box::new(a), None),
                 None => call("arith", vec![st(t)]),
             },
             None => call(
@@ -20723,7 +20907,21 @@ fn word_ir(w: &Word) -> IrExpr {
         },
         Word::ParameterExpansion(pe, _) => param_ir(pe),
         Word::Arithmetic(ae, _) => match parse_arith_native(&ae.expression) {
-            Some(a) => IrExpr::Arith(Box::new(a)),
+            // The node carries the expansion's SOURCE SPELLING beside the
+            // parsed tree. The tree has no spans, so it cannot recover what
+            // bash quotes in an arithmetic-error diagnostic
+            // (`(a + b) / (c % d) : division by 0 (error token is "d)")`):
+            // the expression as written, and the text from the failing operand
+            // to the end. Emitters that can report such an error read the
+            // spelling; every other consumer reads the tree, unchanged.
+            // Only an expansion that can raise a runtime arithmetic error
+            // keeps its spelling: carrying it disables constant folding for the
+            // node (tree and text must agree), and a folding-only difference is
+            // not worth that.
+            Some(a) if arith_has_div_mod(&a) => {
+                IrExpr::Arith(Box::new(a), Some(ae.expression.clone()))
+            }
+            Some(a) => IrExpr::Arith(Box::new(a), None),
             None => call("arith", vec![st(&ae.expression)]),
         },
         Word::BraceExpansion(be, _) => brace_ir(be),
@@ -20779,8 +20977,10 @@ fn param_ir(pe: &ParameterExpansion) -> IrExpr {
         ParameterExpansionOperator::RemoveShortestSuffix(p) => ("%".into(), vec![st(p)]),
         ParameterExpansionOperator::SubstituteFirst(p, r) => ("/".into(), vec![st(p), st(r)]),
         ParameterExpansionOperator::SubstituteAll(p, r) => ("//".into(), vec![st(p), st(r)]),
-        ParameterExpansionOperator::DefaultValue(d) => (":-".into(), vec![st(d)]),
-        ParameterExpansionOperator::AssignDefault(d) => (":=".into(), vec![st(d)]),
+        ParameterExpansionOperator::DefaultValue(d) => ("-".into(), vec![st(d)]),
+        ParameterExpansionOperator::DefaultValueNonEmpty(d) => (":-".into(), vec![st(d)]),
+        ParameterExpansionOperator::AssignDefault(d) => ("=".into(), vec![st(d)]),
+        ParameterExpansionOperator::AssignDefaultNonEmpty(d) => (":=".into(), vec![st(d)]),
         ParameterExpansionOperator::ErrorIfUnset(e) => (":?".into(), vec![st(e)]),
         ParameterExpansionOperator::UseAlternative(w, need_nonempty) => (
             if *need_nonempty { ":+" } else { "+" }.into(),
@@ -20828,7 +21028,7 @@ fn brace_ir(be: &BraceExpansion) -> IrExpr {
 /// one alternative, not a sibling alternative, so its values must be
 /// concatenated with the surrounding text rather than unioned with the
 /// other alternatives.
-fn brace_items_json(items: &[BraceItem]) -> serde_json::Value {
+pub(crate) fn brace_items_json(items: &[BraceItem]) -> serde_json::Value {
     serde_json::Value::Array(items.iter().map(brace_item_json).collect())
 }
 
@@ -20865,7 +21065,7 @@ fn brace_item_json(it: &BraceItem) -> serde_json::Value {
 /// prefix/suffix wrap. The runtime never adds GLOB_MAGIC to brace results,
 /// so the literal strings are bit-identical to what the runtime returns and
 /// downstream flattening (forLoop/exec) treats them identically.
-fn brace_expand(
+pub(crate) fn brace_expand(
     prefix: &str,
     groups: &serde_json::Value,
     middles: &serde_json::Value,
@@ -20928,50 +21128,8 @@ fn brace_expand(
         let start = jstr(&arr[0]);
         let end = jstr(&arr[1]);
         let st = step_of(arr.get(2).unwrap_or(&serde_json::Value::Null));
+        let step_txt = arr.get(2).and_then(|v| v.as_str()).map(|s| s.to_string());
         let is_num = is_int_str(&start) && is_int_str(&end);
-        // mixed `{a1..c3}` → alpha part × numeric part
-        if !is_num {
-            let alpha_num = |s: &str| -> Option<(String, String)> {
-                let bytes = s.as_bytes();
-                let alen = bytes.iter().take_while(|c| c.is_ascii_alphabetic()).count();
-                if alen == 0 || alen == bytes.len() {
-                    return None;
-                }
-                let (a, n) = s.split_at(alen);
-                if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                Some((a.to_string(), n.to_string()))
-            };
-            if let (Some((al1, an1)), Some((al2, an2))) = (alpha_num(&start), alpha_num(&end)) {
-                let alphas = alpha_range(&al1, &al2, 1);
-                let lo: i64 = an1.parse().unwrap_or(0);
-                let hi: i64 = an2.parse().unwrap_or(0);
-                let width = an1.len().max(an2.len());
-                let mut out = Vec::new();
-                for ch in &alphas {
-                    let mut n = lo;
-                    if lo <= hi {
-                        while n <= hi {
-                            out.push(format!("{ch}{n:0width$}", width = width));
-                            match n.checked_add(1) {
-                                Some(x) => n = x,
-                                None => break,
-                            }
-                        }
-                    } else {
-                        while n >= hi {
-                            out.push(format!("{ch}{n:0width$}", width = width));
-                            match n.checked_sub(1) {
-                                Some(x) => n = x,
-                                None => break,
-                            }
-                        }
-                    }
-                }
-                return out;
-            }
-        }
         if is_num {
             let a = start.parse::<i64>().unwrap_or(0);
             let b = end.parse::<i64>().unwrap_or(0);
@@ -21019,36 +21177,13 @@ fn brace_expand(
         if single_letter(&start) && single_letter(&end) {
             return alpha_range(&start, &end, st);
         }
-        let all_alpha = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphabetic());
-        if all_alpha(&start) && all_alpha(&end) {
-            // longer alpha runs (`{ab..az}`) — step applies to the last
-            // letter; the prefix stays the START's prefix (runtime quirk,
-            // mirrored exactly)
-            let mut out = Vec::new();
-            let ca = start.chars().next().unwrap() as i64;
-            let cb = end.chars().next().unwrap() as i64;
-            let prefix = &start[..start.len() - 1];
-            let mut i = ca;
-            if ca <= cb {
-                while i <= cb {
-                    out.push(format!("{prefix}{}", char::from_u32(i as u32).unwrap()));
-                    match i.checked_add(st) {
-                        Some(n) => i = n,
-                        None => break,
-                    }
-                }
-            } else {
-                while i >= cb {
-                    out.push(format!("{prefix}{}", char::from_u32(i as u32).unwrap()));
-                    match i.checked_sub(st) {
-                        Some(n) => i = n,
-                        None => break,
-                    }
-                }
-            }
-            return out;
+        // bash expands a range only when BOTH endpoints are integers or
+        // BOTH are one character; anything else stays LITERAL, braces kept
+        // (`{a1..c3}` -> `{a1..c3}`, `{aa..cc}` -> `{aa..cc}`).
+        match step_txt {
+            Some(s) => vec![format!("{{{start}..{end}..{s}}}")],
+            None => vec![format!("{{{start}..{end}}}")],
         }
-        vec![format!("{start}..{end}")]
     }
     /// `expandBraceNested(items)` — nested groups expand recursively.
     fn brace_nested(items: &serde_json::Value) -> Vec<String> {
@@ -21101,7 +21236,18 @@ fn brace_expand(
                     if items.len() == 1 {
                         out.extend(brace_range_value(r));
                     } else if let Some(rarr) = r.as_array() {
-                        out.push(format!("{}..{}", jstr(&rarr[0]), jstr(&rarr[1])));
+                        // A range in a comma list stays LITERAL without the
+                        // braces, step text included (`{1..3..2,5}` ->
+                        // `1..3..2 5`).
+                        out.push(match rarr.get(2).and_then(|v| v.as_str()) {
+                            Some(st) => format!(
+                                "{}..{}..{}",
+                                jstr(&rarr[0]),
+                                jstr(&rarr[1]),
+                                st
+                            ),
+                            None => format!("{}..{}", jstr(&rarr[0]), jstr(&rarr[1])),
+                        });
                     }
                 } else if let Some(n) = it.get("nested") {
                     out.extend(brace_nested(n));
@@ -21289,7 +21435,12 @@ fn part_ir(part: &StringPart) -> IrExpr {
             }
         }
         StringPart::Arithmetic(ae) => match parse_arith_native(&ae.expression) {
-            Some(a) => IrExpr::Arith(Box::new(a)),
+            // keep the SOURCE spelling (see `word_ir`): bash quotes it in an
+            // arithmetic-error diagnostic
+            Some(a) if arith_has_div_mod(&a) => {
+                IrExpr::Arith(Box::new(a), Some(ae.expression.clone()))
+            }
+            Some(a) => IrExpr::Arith(Box::new(a), None),
             None => call("arith", vec![st(&ae.expression)]),
         },
         // Array-valued expansions inside a template literal would render with
@@ -21316,7 +21467,10 @@ fn part_ir(part: &StringPart) -> IrExpr {
         ),
         StringPart::CommandSubstitution(cmd) => match cmdsub_arith_expr(cmd) {
             Some(t) => match parse_arith_native(t) {
-                Some(a) => IrExpr::Arith(Box::new(a)),
+                Some(a) if arith_has_div_mod(&a) => {
+                    IrExpr::Arith(Box::new(a), Some(t.to_string()))
+                }
+                Some(a) => IrExpr::Arith(Box::new(a), None),
                 None => call("arith", vec![st(t)]),
             },
             None => IrExpr::Capture {
@@ -23131,7 +23285,7 @@ fn collect_true64_divisors(a: &ArithAst, out: &mut Vec<ArithAst>) {
 /// arith contexts).
 fn ir_arg_is_bigint(e: &IrExpr) -> bool {
     match e {
-        IrExpr::Arith(a) => arith_is_bigint(a) || arith_mentions_true64(a),
+        IrExpr::Arith(a, _) => arith_is_bigint(a) || arith_mentions_true64(a),
         IrExpr::Call { func, args } if func == "getVar" => {
             matches!(args.as_slice(), [IrExpr::Str(n, _)] if var_type_of(n) == Some(IrType::Int64))
         }
@@ -23376,7 +23530,7 @@ pub(crate) fn is_reserved_var(name: &str) -> bool {
 /// statics: the A1->ESTree emission must be byte-stable across processes
 /// (core request fish-sh-go-20260806-181309 — HashSet iteration order
 /// flips per process and hash seed).
-fn sorted_set(s: &Mutex<Option<HashSet<String>>>) -> Vec<String> {
+fn sorted_set(s: &Verdict<Option<HashSet<String>>>) -> Vec<String> {
     let mut names: Vec<String> = s
         .lock()
         .unwrap()
@@ -24132,7 +24286,7 @@ fn declare_sources_impl(
             // spelling (the gap that kept every `local x="$(...)"` on the
             // runtime builtin).
             IrExpr::Capture { .. } if dyn_values => Some(e.clone()),
-            IrExpr::Arith(_) if dyn_values => Some(e.clone()),
+            IrExpr::Arith(_, _) if dyn_values => Some(e.clone()),
             IrExpr::Call { func, args } if func == "getVar" => match args.as_slice() {
                 // positional (`$1`..`$9`, `$@`, `$*` — the string-valued
                 // positionals; `$0` is argv0, `$#` the count — keep both
@@ -24416,7 +24570,7 @@ fn decl_source_to_estree(name: &str, src: &IrExpr) -> Expr {
         // decimal string, so `${#x}` / case / comparisons see exactly
         // what the store held. (`args` unused — the arith arm emits the
         // text eval; the Arith AST arm the native expression.)
-        IrExpr::Arith(_) => {
+        IrExpr::Arith(_, _) => {
             if is_lifted_num(name) {
                 expr_to_estree(src)
             } else {
@@ -25036,7 +25190,7 @@ fn collect_native_arith_sources(args: &[IrExpr], assigns: &mut HashMap<String, V
                     assigns
                         .entry(w)
                         .or_default()
-                        .push(IrExpr::Arith(Box::new(ast.clone())));
+                        .push(IrExpr::Arith(Box::new(ast.clone()), None));
                 }
             }
         }
@@ -27104,7 +27258,7 @@ pub(crate) fn numeric_lift_vars(prog: &IrProgram) -> HashSet<String> {
                 // 063_01_deeply_nested_arithmetic — a native % yields NaN
                 // where bash yields ""). The runtime idiv/imod throw and
                 // the setVar path's arithEval catches → "".
-                IrExpr::Arith(a) => !arith_has_div_mod(a),
+                IrExpr::Arith(a, _) => !arith_has_div_mod(a),
                 IrExpr::Int(_) => true,
                 // the canonical-decimal round-trip (the `x=05` guard): a
                 // STRING source is numeric only when its text IS the
@@ -35625,7 +35779,7 @@ pub fn shir_to_estree(prog: &IrProgram) -> Program {
         fn elem_int(e: &IrExpr) -> bool {
             match e {
                 IrExpr::Int(_) => true,
-                IrExpr::Arith(_) => true,
+                IrExpr::Arith(_, _) => true,
                 IrExpr::Call { func, args }
                     if func == "getVar" || func == "param" => {
                         // getVar(name) / the first name slot of param
@@ -35925,7 +36079,9 @@ pub fn shir_to_estree(prog: &IrProgram) -> Program {
     if crate::transforms::transform_enabled("sync-ok-loops") {
         crate::transforms::sync_ok_loops::apply_to(&prog.stmts);
     }
-    *ASYNC_REGION_LOOPS.lock().unwrap() = Some(compute_async_region_loops(prog));
+    let (async_loops, async_loop_nodes) = compute_async_region_loops_full(prog);
+    *ASYNC_REGION_LOOPS.lock().unwrap() = Some(async_loops);
+    *ASYNC_REGION_LOOP_NODES.lock().unwrap() = Some(async_loop_nodes);
     let mut loop_status_dead = HashMap::new();
     if !errexit {
         let mut live: HashSet<usize> = HashSet::new();
@@ -37389,7 +37545,7 @@ pub(crate) fn ir_may_enable_errexit(prog: &IrProgram) -> bool {
                 scan_expr(cond) || scan_expr(then) || scan_expr(else_)
             }
             IrExpr::DefinedOr { expr, default } => scan_expr(expr) || scan_expr(default),
-            IrExpr::Arith(a) => scan_arith(a),
+            IrExpr::Arith(a, _) => scan_arith(a),
             _ => false,
         }
     }
@@ -37555,7 +37711,7 @@ fn ir_nocase_shopt_mask(prog: &IrProgram) -> u8 {
                 scan_expr(expr, mask);
                 scan_expr(default, mask);
             }
-            IrExpr::Arith(a) => scan_arith(a, mask),
+            IrExpr::Arith(a, _) => scan_arith(a, mask),
             _ => {}
         }
     }
@@ -39030,7 +39186,7 @@ fn unwrap_test_bool(e: Expr) -> Expr {
 
 fn cond_to_estree(cond: &IrExpr) -> Expr {
     let c = expr_to_estree(cond);
-    if let IrExpr::Arith(a) = cond {
+    if let IrExpr::Arith(a, _) = cond {
         // the arithEval-wrapper case ONLY (the zero-compare pattern is
         // native-numeric — see the Arith arm — and needs no coercion)
         if arith_has_div_mod(a) && !arith_is_zero_cmp(a) {
@@ -39064,7 +39220,7 @@ fn try_shaderize_forinit(
     let (var, start) = match init {
         [IrStmt::Assign { targets, expr, .. }] => {
             let target = targets.first()?.var.clone();
-            let IrExpr::Arith(a) = expr else { return None };
+            let IrExpr::Arith(a, _) = expr else { return None };
             let ArithAst::Assign { var, op, rhs } = &**a else { return None };
             if *op != "=" || *var != target {
                 return None;
@@ -39093,7 +39249,7 @@ fn try_shaderize_forinit(
             if target != var {
                 return None;
             }
-            let IrExpr::Arith(a) = expr else { return None };
+            let IrExpr::Arith(a, _) = expr else { return None };
             match &**a {
                 ArithAst::IncDec { var: v, delta, .. } if *v == var => *delta,
                 ArithAst::Assign { var: v, op, rhs } if *v == var && *op == "+=" => {
@@ -39154,7 +39310,7 @@ fn parse_cond(s: &str, var: &str) -> Option<(String, i64)> {
 /// capture side effects).
 fn body_is_pure_arith(body: &[IrStmt]) -> bool {
     body.iter().all(|s| match s {
-        IrStmt::Assign { expr, .. } => matches!(expr, IrExpr::Arith(_)),
+        IrStmt::Assign { expr, .. } => matches!(expr, IrExpr::Arith(_, _)),
         _ => false,
     })
 }
@@ -39516,7 +39672,7 @@ fn stmt_to_estree(stmt: &IrStmt) -> Option<Stmt> {
             // the pre-transform `let` path's exact emission — or dropped
             // entirely when the lastExit write is provably dead (the
             // hot-loop `++i`).
-            if let IrExpr::Arith(a) = expr {
+            if let IrExpr::Arith(a, _) = expr {
                 if let ArithAst::IncDec { var, .. } = &**a {
                     if var == &target.var && target.indices.is_empty() {
                         let inner = arith_to_estree_wrapped(a);
@@ -39571,7 +39727,7 @@ fn stmt_to_estree(stmt: &IrStmt) -> Option<Stmt> {
             // pure BigInt (raw slot reads + BigInt literals).
             if let Some(k) = slot_var_index(&target.var) {
                 let right = match expr {
-                    IrExpr::Arith(a) => arith_to_estree_wrapped(a),
+                    IrExpr::Arith(a, _) => arith_to_estree_wrapped(a),
                     IrExpr::Int(i) => bigint_lit_expr(*i),
                     IrExpr::Str(sv, _) => bigint_lit_expr(
                         sv.trim().parse::<i64>().unwrap_or(0),
@@ -39633,7 +39789,7 @@ fn stmt_to_estree(stmt: &IrStmt) -> Option<Stmt> {
                     Some(match expr {
                     // numeric-lifted source; a `--true64` Int64 var wraps
                     // at 2^64 (bash's int64 semantics)
-                    IrExpr::Arith(a) => {
+                    IrExpr::Arith(a, _) => {
                         let inner = arith_to_estree_wrapped(a);
                         if var_type_of(&target.var)
                             == Some(IrType::Int64)
@@ -39924,7 +40080,8 @@ fn stmt_to_estree(stmt: &IrStmt) -> Option<Stmt> {
                     }
                     let native = target.indices.is_empty()
                         && native_store_write_ok(&target.var)
-                        && store_rhs_plain_value(&ve);
+                        && store_rhs_plain_value(&ve)
+                        && !store_rhs_needs_runtime(&ve);
                     let rhs = if native && !store_rhs_string(&ve) {
                         Expr::CallExpression {
                             callee: Box::new(Expr::Identifier {
@@ -58748,7 +58905,7 @@ fn lift_expr_mentions(e: &IrExpr, name: &str) -> bool {
             }
             InterpPart::Expr(inner) => lift_expr_mentions(inner, name),
         }),
-        IrExpr::Arith(a) => lift_arith_mentions(a, name),
+        IrExpr::Arith(a, _) => lift_arith_mentions(a, name),
         IrExpr::Arrow(stmts) => stmts.iter().any(|s| lift_stmt_mentions(s, name)),
         IrExpr::Array(elems) => elems.iter().any(|el| lift_expr_mentions(el, name)),
         IrExpr::Object(props) => props.iter().any(|(_, v)| lift_expr_mentions(v, name)),
@@ -61597,6 +61754,42 @@ fn store_rhs_string(e: &Expr) -> bool {
     )
 }
 
+/// Is this expression a RAW store read (`sh2.vars.<name>` / its `?? ""`
+/// spelling / a `sh2.getVar` call)? Such a read can carry a RECORD or an
+/// ARRAY, which the runtime `setVar` preserves; the native inlined write
+/// String()-coerces every non-string/non-literal value, so a copy through
+/// it would destroy the value (enum/struct payloads, map values). Those
+/// copies take the runtime `setVar` instead — exact for every value kind.
+fn store_rhs_needs_runtime(e: &Expr) -> bool {
+    fn vars_member(e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::MemberExpression { object, property, computed: false, .. }
+                if is_sh2_member(object, "vars")
+                    && matches!(property.as_ref(), Expr::Identifier { .. })
+        )
+    }
+    match e {
+        Expr::LogicalExpression { operator, left, right } if operator == "??" => {
+            vars_member(left)
+                && matches!(
+                    right.as_ref(),
+                    Expr::Literal { value: serde_json::Value::String(s), .. } if s.is_empty()
+                )
+        }
+        // ANY member read may carry a record/array (a struct field, a
+        // map value): route the copy through the runtime setVar.
+        Expr::MemberExpression { .. } => true,
+        Expr::CallExpression { callee, .. } => is_sh2_member(callee, "getVar"),
+        // An array value must reach the runtime setVar: it registers the
+        // native array (arrayIndex/arrayLen read `this.arrays`) as well as
+        // the scalar view. The inlined property write would only do the
+        // latter (and would String() the elements).
+        Expr::ArrayExpression { .. } => true,
+        _ => false,
+    }
+}
+
 /// Render a setArray/setArrayAppend argument: Str elements with lifted
 /// `$var` references become template literals with the values inlined (the
 /// runtime would otherwise read them from the STORE, which lifted vars are
@@ -61641,7 +61834,7 @@ fn expr_known_nospace(e: &IrExpr) -> bool {
     }
     match e {
         IrExpr::Int(_) => true,
-        IrExpr::Arith(_) => true,
+        IrExpr::Arith(_, _) => true,
         IrExpr::BinOp { .. } => true,
         IrExpr::Str(s, _) => !s.chars().any(char::is_whitespace),
         IrExpr::Var(name, _) | IrExpr::Ident(name) => is_lifted_num(name) || tagged(name),
@@ -62220,7 +62413,7 @@ fn expr_to_estree(e: &IrExpr) -> Expr {
                 if let [IrExpr::Str(name, _), e] = args.as_slice() {
                     if native_store_write_ok(name) {
                         let ve = expr_to_estree(e);
-                        if store_rhs_plain_value(&ve) {
+                        if store_rhs_plain_value(&ve) && !store_rhs_needs_runtime(&ve) {
                             let rhs = if store_rhs_string(&ve) {
                                 ve
                             } else {
@@ -62245,7 +62438,7 @@ fn expr_to_estree(e: &IrExpr) -> Expr {
             // no arith-string detour). CPython parity by construction:
             // trunc(sqrt(x)) in doubles, exactly CPython's int(n**0.5).
             if func == "isqrt" {
-                if let [IrExpr::Arith(a)] = args.as_slice() {
+                if let [IrExpr::Arith(a, _)] = args.as_slice() {
                     let inner = arith_to_estree(a);
                     let sqrt = Expr::CallExpression {
                         callee: Box::new(Expr::MemberExpression {
@@ -64332,7 +64525,7 @@ fn expr_to_estree(e: &IrExpr) -> Expr {
                 iife
             }
         }
-        IrExpr::Arith(a) => {
+        IrExpr::Arith(a, _) => {
             let inner = arith_to_estree_wrapped(a);
             // `$(( ... ))` whose expression contains NO `/` or `%` cannot
             // throw (the only runtime abort a native arith can express is
@@ -65483,7 +65676,7 @@ fn arrow_body(params: Vec<Expr>, body: IrExpr) -> Expr {
 /// wrap, so they need no bump here — an await introduced inside one
 /// propagates into the ENCLOSING statement list, which the enclosing
 /// loop's `stmts_have_await` gate sees and flips to the async form.
-static SYNC_ARROW_DEPTH: Mutex<usize> = Mutex::new(0);
+static SYNC_ARROW_DEPTH: Verdict<usize> = Verdict::new();
 fn in_sync_arrow() -> bool {
     *SYNC_ARROW_DEPTH.lock().unwrap() > 0
 }
@@ -68865,8 +69058,15 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = ast_to_ir(&cmds);
         let perl = crate::ir::shir_to_perl(&prog);
+        // The undef must be DIRECT (`undef $maybe`): `undef ${'maybe'}` is
+        // a symbolic reference to the package slot and cannot clear the
+        // `my $maybe` this renderer declares, so the name stayed set in the
+        // shell and was still exported to children.
         assert!(
-            perl.contains("no strict 'refs'") && !perl.contains("system('bash'"),
+            perl.contains("undef $maybe;")
+                && perl.contains("delete $ENV{maybe}")
+                && !perl.contains("undef ${'maybe'}")
+                && !perl.contains("system('bash'"),
             "unset should be a native undef, not a shell-out: {perl}"
         );
     }
@@ -70243,7 +70443,7 @@ mod bigint_hoist_tests {
     fn assign(var: &str, rhs: ArithAst) -> IrStmt {
         IrStmt::Assign {
             targets: vec![AssignTarget { var: var.to_string(), sigil: None, indices: vec![] }],
-            expr: IrExpr::Arith(Box::new(rhs)),
+            expr: IrExpr::Arith(Box::new(rhs), None),
             asm: None,
         }
     }
@@ -70314,7 +70514,7 @@ mod hypothesis_tests {
                 op: "*".to_string(),
                 lhs: Box::new(ArithAst::Var("x".to_string())),
                 rhs: Box::new(ArithAst::Num(2)),
-            })),
+            }), None),
             asm: None,
         };
         let mut assumes = std::collections::HashMap::new();
@@ -71057,7 +71257,7 @@ mod declare_tests {
         let tree = bin("+", bin("*", cst(bin("+", bin("*", cst(num(0)), cst(num(10))), cst(num(1)))), cst(num(10))), cst(num(0)));
         let stmts = vec![IrStmt::Assign {
             targets: vec![AssignTarget { var: "v".into(), sigil: None, indices: vec![] }],
-            expr: IrExpr::Arith(Box::new(tree)),
+            expr: IrExpr::Arith(Box::new(tree), None),
             asm: None,
         }];
         let big = crate::shir_passes::bigint_range::analyze_var_ranges_big(&stmts);

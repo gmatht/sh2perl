@@ -44,6 +44,11 @@
 //! that every backend can either render natively or fall back to.
 
 pub mod analysis;
+/// The spelling rule for a CHARACTER in emitted python text: a printable
+/// `chr(N)` becomes a string literal (`chr(34)` → `'"'`). Applied by the
+/// python renderer at its text sink and at its f-string delimiter choice,
+/// so the two cannot disagree (docs/PY-IDIOM-MISSION.md M5d).
+pub mod char_lit;
 pub mod context;
 /// Sequential lane-nest privatization (shared analysis for CUDA
 /// nested-lane kernels; C/Vulkan later).
@@ -56,6 +61,50 @@ pub mod maskable;
 /// (growable-vec selection + function-local vecs); nothing else
 /// consumes the verdicts yet.
 pub mod list_profile;
+/// Counted-loop facts for a native `for` form: is this `ForInit` an
+/// ascending `+1` induction (`range_of`), and is its counter unobserved
+/// outside its own loop (`sole_loop_counters`)? Storage decision stays
+/// backend-owned; python consumes both for `for i in range(…)`.
+pub mod arith_text;
+pub mod loop_range;
+/// Is the emitted status register (`__sh_rc`) ever read? Decides whether the
+/// renderer may drop helper-internal stores at emission (dead by
+/// construction when nothing observes them).
+pub mod status_register;
+/// Zero-value runtime predeclarations (`__sh_mem_seq = 0`, `__sh_arrays = {}`,
+/// …) that the emitted text never mentions again. A consumer's preamble is
+/// written before the body/helper set is known, so the declaration is gated
+/// on the rendered text instead: the shape, the read test and the scope
+/// predicate live here, unit-tested; the renderer passes its own namespace.
+pub mod dead_predecl;
+pub mod py_globals; // `globals()["x"] = v` in a generated helper -> `global x` + `x = v`
+/// Literal-glob lowering: may a shell pattern be `fnmatch.fnmatchcase`? Two
+/// facts decide it — the pattern needs none of the runtime matcher's
+/// normalisations (`$'`, NUL, `[^`, backslash), and the program never runs
+/// `shopt`, so `extglob`/`nocasematch` are provably at their defaults.
+/// Consumed by the python renderer at both pattern sites (the anchored arrow
+/// matcher stays as the fallback).
+pub mod glob_match;
+/// W7 (M6a): a static argv plus one stdin payload is a process run, not
+/// shell text. The renderer prints `subprocess.run([...], input=…)`; this
+/// module decides whether the statement has that shape at all.
+pub mod run_spec;
+/// W7 (M6b): the six `test` file predicates python can spell natively
+/// (`-nt/-ot/-ef/-O/-G/-N`). The verdict lives here; the spelling is the
+/// renderer's, because bash's missing-file rules are not `stat`'s.
+pub mod fs_predicate;
+pub mod param_default; // `${VAR:-$(cmd)}`: one literal substitution is a value (M6d)
+/// W7: may an ARGV child inherit the renderer's own environment, i.e. is
+/// `__sh_env()` (and the `__sh_names` map it consults) worth emitting at all?
+/// A program that marks no names for its children (`export`), reads no name
+/// dynamically (`${!…}`) and hands nothing over the env-only channels
+/// (`___tN`/`__ps_tmpN`, arrays, `$$`) answers no.
+pub mod child_env;
+/// W7: is this expansion one bash refuses to evaluate at all ("bad
+/// substitution": no stdout, status 1, script continues)? The verdict is
+/// shared; each renderer decides how its own spelling reports it.
+pub mod bad_substitution;
+pub mod status_site;
 pub mod loop_opt; // LICM-lite (estree-20260813-182436/201235): hoist loop-invariant runs into loop prologues
 pub mod metric;
 /// Numeric-string seeding: the joint vars × params fixpoint — which
@@ -102,6 +151,9 @@ pub mod frontend_capture_fold;
 /// ScopedHoist — hoist a main-scope local that only a conditional TEST
 /// reads, so every renderer can bind it as a plain local (see the module doc).
 pub mod scoped_hoist;
+/// Status liveness (`$?` / lastStatus reads) — the shared verdict a
+/// backend consults before emitting (or skipping) its status register.
+pub mod status_reads;
 pub mod scc; // strongly-connected-component recognition over the call graph (mutual-recursion clusters)
 // split_inplace: ACTIVE, target-gated to C in transforms.rs (the
 // embed/Carp fragment tests run with the target unset, where this
@@ -116,6 +168,7 @@ pub mod transform;
 pub mod interval; // generic integer intervals (bash wrapping + Python floor-mod)
 pub mod bigint_range; // exact unbounded intervals for the Python reading (past i128, no wrapping)
 pub mod used_before_decl; // use-before-declaration lint (the "definitely uninitialized" dataflow)
+pub mod decl_defaults; // which names a renderer must bind a default for (consumes used_before_decl)
 pub mod definedor_hoist; // v136: bind a `DefinedOr` subject to an IR temp so it is evaluated once
 
 pub use context::PassContext;

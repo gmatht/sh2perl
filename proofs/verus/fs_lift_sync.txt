@@ -1,0 +1,32 @@
+# verus-sync-coverage manifest: fs_lift
+# source sha: fs_lift=eeadc498a930  proof sha: 56b46bb63bf0
+
+[pins]
+pin pin_literal_paths_lift -> test literal_paths_lift: MAPPED
+pin pin_minus_n_lifts_one_operand -> test minus_n_lifts_one_operand: MAPPED
+pin pin_quoted_vars_lift -> test quoted_vars_lift_to_same_file: MAPPED
+pin pin_refusals_keep_the_test_call -> test refusals_keep_the_test_call: MAPPED
+
+[guards]
+guard offered: PRESENT
+guard var_read: PRESENT
+guard tokens: PRESENT
+guard law a_path_is_static: PRESENT
+
+[counts]
+proof-fns: 21
+pins: 4
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_literal_paths_lift (literal_paths_lift): PASS
+exec pin_minus_n_lifts_one_operand (minus_n_lifts_one_operand): PASS
+exec pin_quoted_vars_lift (quoted_vars_lift_to_same_file): PASS
+exec pin_refusals_keep_the_test_call (refusals_keep_the_test_call): PASS

@@ -86,7 +86,7 @@ enum Use {
 /// value-flow chain of an array ([`NumericObserved::array_chain`]).
 #[derive(Default)]
 pub struct NumericObserved {
-    scalars: HashSet<String>,
+    pub scalars: HashSet<String>,
     params: HashSet<(String, usize)>,
     arrays: HashSet<String>,
     scalar_uses: HashMap<String, Vec<Use>>,
@@ -478,13 +478,24 @@ impl Collector {
             }
             IrStmt::Output { value, .. } => self.walk_expr(value, &Use::Text, enc),
             IrStmt::Expr(e) => self.walk_expr(e, &Use::Text, enc),
+            // A returned / exited-with value is the CALLER's text (an
+            // `echo`-return prints it), so walking it here is what keeps a
+            // read visible. Omitting the arm made every read inside a
+            // `case`-lifted return invisible — a missing TEXT read is as
+            // unsound as a missing numeric one, and it also hid the
+            // arithmetic operands of `echo $((a+b))`.
+            IrStmt::Return(Some(e))
+            | IrStmt::Exit(Some(e))
+            | IrStmt::Die { expr: e, .. }
+            | IrStmt::Warn { expr: e, .. }
+            | IrStmt::SetChildError(e) => self.walk_expr(e, &Use::Text, enc),
             _ => {}
         }
     }
 
     /// Condition: arith → numeric; `test` → numeric-op detection; else text.
     fn walk_cond(&mut self, cond: &IrExpr, enc: Option<&str>) {
-        if let IrExpr::Arith(a) = cond {
+        if let IrExpr::Arith(a, _) = cond {
             self.walk_arith(a, enc);
             return;
         }
@@ -535,7 +546,7 @@ impl Collector {
                 }
             }
             IrExpr::Int(_) | IrExpr::Bool(_) | IrExpr::Json(_) => {}
-            IrExpr::Arith(a) => self.walk_arith(a, enc),
+            IrExpr::Arith(a, _) => self.walk_arith(a, enc),
             IrExpr::Index { var, key } => {
                 // `A[key]` element read flows to sink; key numeric.
                 self.read_array(var, sink);
@@ -648,7 +659,20 @@ impl Collector {
                     // `${#name}`: length observes text — except
                     // `${#A[@]}` (a count), handled inside.
                     "len" => self.record_name_form(name, sink, enc, true),
-                    // substring / pattern ops observe the *text*.
+                    // `${s:off:len}` — the SUBJECT is text, but bash
+                    // evaluates the offsets in an ARITHMETIC context, so a
+                    // name read only there is NUMERIC-observed. This is what
+                    // lets a loop counter used only as a slice offset home as
+                    // a native int instead of being coerced at every use
+                    // (`s[__sh_atoi(i):__sh_atoi(i)+1]`).
+                    "slice" | "substr" | "substring" => {
+                        self.record_name_form(name, &Use::Text, enc, false);
+                        for (idx, a) in args.iter().enumerate().skip(2) {
+                            let sink2 = if idx < 4 { Use::Num } else { Use::Text };
+                            self.walk_expr(a, &sink2, enc);
+                        }
+                    }
+                    // pattern ops observe the *text*.
                     _ => {
                         self.record_name_form(name, &Use::Text, enc, false);
                         for a in args.iter().skip(2) {
@@ -1086,6 +1110,32 @@ mod tests {
         let o = obs(src);
         assert!(!o.param("f", 0), "f's $1 is echoed → text");
         assert!(!o.scalar("t"), "t flows into a text param");
+    }
+
+    #[test]
+    fn case_lifted_return_still_sees_its_arithmetic_reads() {
+        // The echo-return lift turns the last command into a `Return`, and a
+        // Return's value used to be dropped from the walk: the arith operand
+        // `n` then had NO recorded read, so `n` was not even a candidate and
+        // the caller-side param slot was dropped too. Reading the value as
+        // text visits it (an arith expr marks its operands numeric).
+        // (`case $1` — a case DISCRIMINANT is itself a string read, so
+        // selecting on `n` would correctly make n text.)
+        let src = "f() { local n=$1; case x in 1) echo $(( n * 2 ));; esac; }\nf 3\n";
+        let o = obs(src);
+        assert!(
+            o.scalar("n"),
+            "n is read only in arith (inside a case-lifted return): scalars={:?}",
+            o.scalars
+        );
+        assert!(o.param("f", 0), "f's $1 flows only into the numeric n");
+    }
+
+    #[test]
+    fn case_lifted_return_text_read_is_text() {
+        let src = "f() { local n=$1; case x in 1) echo \"v=$n\";; esac; }\nf 3\n";
+        let o = obs(src);
+        assert!(!o.scalar("n"), "n is interpolated inside a case-lifted return");
     }
 
     #[test]

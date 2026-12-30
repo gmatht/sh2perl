@@ -34,7 +34,7 @@ pub(crate) fn emit(ctx: &NativeCtx) -> Option<NativeEmit> {
     if words.is_empty() {
         return None;
     }
-    let mut out = String::from("{ no strict 'refs';");
+    let mut out = String::new();
     for w in &words {
         let name = crate::ir::grep_lit_str(w)?;
         // A flag word (`unset -v x` / `unset -f f`) is not a variable name;
@@ -43,11 +43,19 @@ pub(crate) fn emit(ctx: &NativeCtx) -> Option<NativeEmit> {
         if name.starts_with('-') {
             return None;
         }
-        let n = crate::ir::safe_perl_q_string(&name);
-        out.push_str(&format!(
-            " undef ${{{n}}}; undef @{{{n}}}; undef %{{{n}}}; delete $ENV{{{n}}};"
-        ));
+        // The VALUE lives in the perl sigil that matches its kind, so the
+        // undef must be DIRECT: `undef ${'name'}` is a symbolic reference to
+        // the PACKAGE slot and cannot clear the `my $name` this renderer
+        // declares — `x=temp; unset x; echo ${x-D}` printed `temp`, and the
+        // name went on being exported to children as set.
+        if crate::ir::array_var_pub(&name) {
+            out.push_str(&format!(" undef @{n}; delete $ENV{{{n}}};", n = name));
+        } else if crate::ir::hash_var_pub(&name) {
+            out.push_str(&format!(" undef %{n}; delete $ENV{{{n}}};", n = name));
+        } else {
+            out.push_str(&format!(" undef ${n}; delete $ENV{{{n}}};", n = name));
+        }
     }
-    out.push_str(" }\n$main_exit_code = $CHILD_ERROR = 0;");
+    out.push_str("\n$main_exit_code = $CHILD_ERROR = 0;");
     Some(NativeEmit::Stmt(out))
 }

@@ -58,6 +58,31 @@ use crate::bc::eval as bc_eval;
 use crate::ir::{AssignTarget, BinOpKind, InterpPart, IrExpr, IrStmt, StrStyle};
 
 /// Apply the transform. Returns whether anything changed.
+thread_local! {
+    /// Emission-SITE name counters for the transforms' scratch variables
+    /// (`__ofhN`, `__lsrcN`, …). PER-RENDER, not per-process: a suffix only
+    /// has to be unique inside ONE program, and a process-global counter made
+    /// the rendered text depend on how many programs had been rendered before
+    /// it in the same process (the entry points reset these alongside the
+    /// renderer's own counters).
+    static WF_IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LS_IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset this module's per-render site counters (render entry points call it).
+pub fn reset_site_seqs() {
+    WF_IDX.with(|c| c.set(0));
+    LS_IDX.with(|c| c.set(0));
+}
+
+fn next_site(k: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> usize {
+    k.with(|c| {
+        let n = c.get();
+        c.set(n + 1);
+        n
+    })
+}
+
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let mut files: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     transform_with_printf(stmts, true, &mut files)
@@ -77,6 +102,18 @@ fn transform_with_printf(
 
 fn st(s: &str) -> IrExpr {
     IrExpr::Str(s.to_string(), StrStyle::Raw)
+}
+
+/// The explicit ELSE a synthetic `&&`-chain If needs.
+///
+/// bash's `A && B` keeps A's status when B does not run, but the Perl
+/// renderer writes status 0 in the ELSE of an `if` with NO else (that IS
+/// bash's rule for a real `if`). A chain If therefore supplies its own else:
+/// this one runs nothing and re-derives the mirror from the untouched `$?`
+/// register, so `rmdir /no/such/dir && echo x; echo $?` prints 1 exactly as
+/// bash does (`mkdir`/`touch`/`rmdir` write only the register).
+fn chain_status_keep() -> IrStmt {
+    IrStmt::RawText("$CHILD_ERROR = $? >> 8;\n".to_string())
 }
 
 /// The canonical no-op / failed-status exec node (renders natively on
@@ -267,6 +304,7 @@ fn transform_stmt(
                 x |= transform_expr(&mut r.target, files);
             }
             x |= empty_herestring_to_status(st);
+            x |= native_echo_devnull_discard(st);
             x |= file_redirect_block(st);
             x |= native_sort_file_stmt(st);
             x |= native_echo_write_file_stmt(st);
@@ -483,7 +521,10 @@ fn test_and_to_if(st: &mut IrStmt) -> bool {
             cond: static_pipeline.map(IrExpr::Bool).unwrap_or_else(|| (**lhs).clone()),
             then,
             elsifs: vec![],
-            else_: vec![],
+            // A false test leaves `$?` = 1 (bash's `[ ]` failure status). An
+            // EMPTY else would be rewritten to 0 by the renderer, so
+            // `[ -f nope ] && echo x; echo $?` printed 0 where bash prints 1.
+            else_: vec![status_exec(false)],
         };
         return true;
     }
@@ -642,6 +683,11 @@ fn redirect_call_to_stmt(e: &IrExpr) -> Option<IrStmt> {
             if !matches!(mode.as_str(), "r" | "w" | "a" | "r+" | "wc") {
                 return None;
             }
+            // Keep the PARSED fd. This used to hard-code `Some(2)`, so a
+            // stdout redirect in a chain's then-branch (`mkdir … && echo
+            // "subfile content" > file`) was rendered as a STDERR redirect:
+            // the text went to the terminal and the file stayed empty
+            // (examples/018_grep_params, `grep -r` found 0 files).
             redirects.push(crate::ir::IrRedirect {
                 fd: Some(fd as i32),
                 mode,
@@ -742,7 +788,10 @@ fn cmd_and_chain_to_if(
                 cond: cond(),
                 then: build(rest, cond),
                 elsifs: vec![],
-                else_: vec![],
+                // `&&` keeps the failed operand's status when the tail does
+                // not run; an EMPTY else would be turned into status 0 by
+                // the renderer's real-`if` rule.
+                else_: vec![chain_status_keep()],
             },
         ]
     }
@@ -1177,9 +1226,16 @@ fn native_test_chain(st: &mut IrStmt) -> bool {
         let [IrExpr::Str(cmd, _), IrExpr::Array(words)] = args.as_slice() else { return false; };
         if cmd != "test" && cmd != "[" { return false; };
         let cond_words: Vec<&IrExpr> = words.iter().collect();
-        let cond = render_test_words(&cond_words);
-        // `test COND || echo B` runs B when COND is FALSE — negate.
-        let cond = IrExpr::Str(format!("(!{})", crate::ir::ir_expr_to_perl(&cond)), StrStyle::Raw);
+        let Some(cond) = render_test_words(&cond_words) else { return false; };
+        // `test COND || echo B` runs B when COND is FALSE — negate. The
+        // rendered COND can be a full comparison (`-n X` → `length(X) ne 0`),
+        // so the `!` must wrap the WHOLE expression: `(!length(X) ne 0)`
+        // parses as `(!length(X)) ne 0`, which is true whenever the string is
+        // non-empty — `test -n abc || echo OR` printed OR.
+        let cond = IrExpr::Str(
+            format!("(!({}))", crate::ir::ir_expr_to_perl(&cond)),
+            StrStyle::Raw,
+        );
         let Some(else_) = single_always_true_exec(rhs) else { return false; };
         *st = IrStmt::If {
             cond,
@@ -1197,7 +1253,7 @@ fn native_test_chain(st: &mut IrStmt) -> bool {
         let [IrExpr::Str(cmd, _), IrExpr::Array(words)] = args.as_slice() else { return false; };
         if cmd != "test" && cmd != "[" { return false; };
         let cond_words: Vec<&IrExpr> = words.iter().collect();
-        let cond = render_test_words(&cond_words);
+        let Some(cond) = render_test_words(&cond_words) else { return false; };
         let Some(then_) = single_always_true_exec(rhs) else { return false; };
         *st = IrStmt::If {
             cond,
@@ -1298,9 +1354,30 @@ fn eval_assign_parts(word: &IrExpr) -> Option<(String, IrExpr)> {
     }
 }
 
-fn render_test_words(words: &[&IrExpr]) -> IrExpr {
+fn render_test_words(words: &[&IrExpr]) -> Option<IrExpr> {
+    // A single `${v+word}` / `${v-word}` / `${v:-word}` word whose OPERAND is
+    // a literal with no whitespace expands to ZERO words (operand not
+    // selected) or ONE word (the operand, or the variable's value). `test`
+    // on zero words is false; on one word it is "non-empty". The generic
+    // text path below cannot express either at runtime (the operand is not
+    // a literal), and it used to answer `false` for ALL inputs — the
+    // compile-time `if (0)` that made `v=$1; test ${v+set} && echo y` print
+    // nothing where bash prints y. Refuse the text conversion and lower the
+    // one-word case as a runtime length test instead.
+    if words.len() == 1 {
+        if let Some(runtime) = single_word_param_test(words[0]) {
+            return Some(runtime);
+        }
+    }
     let parts: Vec<String> = words.iter().filter_map(|w| {
         match w {
+            // An EMPTY literal operand (`test -n ""`, `[ -z '' ]`) is a real
+            // argv word. Pushing it verbatim let the space-joining collapse
+            // it, so the argv became a lone `-n` and the guard rendered
+            // `length('-n')` — always TRUE where bash's is false. Spell it
+            // as the shell's own empty-quoted word, which the test tokenizer
+            // keeps as an operand.
+            IrExpr::Str(s, _) if s.is_empty() => Some("''".to_string()),
             IrExpr::Str(s, _) => Some(s.clone()),
             IrExpr::Interpolate(parts) if parts.iter().all(|p| matches!(p, crate::ir::InterpPart::Lit(_))) => {
                 Some(parts.iter().map(|p| match p { crate::ir::InterpPart::Lit(s) => s.clone(), _ => unreachable!() }).collect())
@@ -1423,9 +1500,66 @@ fn render_test_words(words: &[&IrExpr]) -> IrExpr {
             _ => None,
         }
     }).collect();
-    if parts.is_empty() { return IrExpr::Bool(false); }
+    // REFUSE, never invent: a test word this text path cannot render used
+    // to become Bool(false), so `test ${unknown-shape}` silently took the
+    // failure branch on EVERY input. None keeps the caller's original test
+    // command (and its runtime status) instead.
+    if parts.is_empty() { return None; }
     let text = parts.join(" ");
-    render_test_text(text)
+    Some(render_test_text(text))
+}
+
+/// `test ${v+WORD}` (one word, unquoted or quoted): bash's one-operand test
+/// is `WORD is non-empty`, and the word is empty exactly when the expansion
+/// selected nothing — i.e. when the runtime `${v+WORD}` value is the empty
+/// string. Only fires for a `param` whose operand is a literal with no
+/// whitespace and no glob character, where "selected" is exactly one word;
+/// anything else keeps the generic (refusing) path.
+fn single_word_param_test(w: &IrExpr) -> Option<IrExpr> {
+    let inner = match w {
+        IrExpr::Call { func, args } if func == "split" => args.first()?,
+        // A quoted word (`test "${v+set}"`) arrives as an Interpolate with
+        // one Expr part and no literal text. Treated as generic text, the
+        // param was rendered to its PERL expression and then quoted as a
+        // literal operand (`length('((defined($v) ? "set" : \'\'))')` — a
+        // double single-quote, a compile error).
+        IrExpr::Interpolate(parts) => {
+            let mut only = None;
+            for p in parts {
+                match p {
+                    crate::ir::InterpPart::Lit(_) => {}
+                    crate::ir::InterpPart::Expr(e) if only.is_none() => only = Some(e.as_ref()),
+                    _ => return None,
+                }
+            }
+            only?
+        }
+        other => other,
+    };
+    let IrExpr::Call { func, args } = inner else { return None };
+    if func != "param" {
+        return None;
+    }
+    let op = args.first().and_then(crate::ir::call_arg_str)?;
+    if !matches!(op.as_str(), "+" | ":+" | "-" | ":-" | "=" | ":=") {
+        return None;
+    }
+    let name = args.get(1).and_then(crate::ir::call_arg_str)?;
+    // `${arr[@]+x}` and positional/special names are multi-word or have
+    // their own shapes — leave them to the generic path.
+    if name.contains('[') || name.is_empty() || name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let operand = args.get(2).and_then(crate::ir::call_arg_str).unwrap_or_default();
+    if operand.chars().any(|c| c.is_whitespace() || matches!(c, '*' | '?' | '[')) {
+        return None;
+    }
+    let value = crate::ir::ir_expr_to_perl(inner);
+    Some(IrExpr::BinOp {
+        op: crate::ir::BinOpKind::Ne,
+        lhs: Box::new(IrExpr::Str(format!("length({value})"), crate::ir::StrStyle::Raw)),
+        rhs: Box::new(IrExpr::Int(0)),
+    })
 }
 
 /// Render one test-string (already word-joined). Compound conds
@@ -3281,6 +3415,100 @@ fn literal_text(e: &IrExpr) -> Option<String> {
 /// Refused when the redirect carries fd-0/-2 specs, `2>&1`-style dups,
 /// heredocs/herestrings, or a non-file mode — the native fallback cannot
 /// express those (REFUSE > GUESS).
+/// `echo WORDS > /dev/null` / `>> /dev/null`: bash discards the output and
+/// the builtin still succeeds. Left as a redirect statement the renderer
+/// rebuilt shell text and forked (`__sh_pipe_run(q{echo 'plain' >
+/// '/dev/null'})`), the class-4 shell-out this pass removes. Refuses when the
+/// inner is not a plain `echo` (a `printf` can FAIL — its numeric
+/// validation must still run — and a non-literal body may have side effects).
+
+/// The native STATEMENT form of a `redirect(...)` call that only hides
+/// STDERR (`cmd 2>/dev/null`) around a single command: the redirect Call's
+/// builtin runs in THIS process behind a temporary STDERR swap. The renderer
+/// otherwise rebuilds the call as shell text and forks, so
+/// `! cd /bad 2>/dev/null && echo ok` paid a `__sh_pipe_run` for a builtin
+/// that has an in-process arm.
+pub(crate) fn redirect_call_stderr_native(e: &IrExpr) -> Option<IrStmt> {
+    let IrExpr::Call { func, args } = e else { return None };
+    if func != "redirect" {
+        return None;
+    }
+    let IrExpr::Arrow(inner) = args.first()? else { return None };
+    if !matches!(inner.as_slice(), [IrStmt::Expr(_)]) {
+        return None;
+    }
+    let mut redirects = Vec::new();
+    for spec in args.iter().skip(1) {
+        let specs: Vec<&IrExpr> = match spec {
+            IrExpr::Array(el) => el.iter().collect(),
+            other => vec![other],
+        };
+        for sp in specs {
+            let (fd, mode, target) = crate::ir::redirect_spec_fields(sp)?;
+            if fd != 2 || !matches!(mode.as_str(), "w" | "wc") {
+                return None;
+            }
+            if crate::ir::ir_expr_to_perl(&target).replace('"', "").replace('\'', "") != "/dev/null" {
+                return None;
+            }
+            redirects.push(crate::ir::IrRedirect {
+                fd: Some(fd as i32),
+                mode,
+                target,
+                interpolate: false,
+            });
+        }
+    }
+    if redirects.is_empty() {
+        return None;
+    }
+    Some(IrStmt::Redirect { inner: inner.clone(), redirects })
+}
+
+fn native_echo_devnull_discard(st: &mut IrStmt) -> bool {
+    let IrStmt::Redirect { inner, redirects } = st else { return false };
+    if redirects.is_empty() { return false; }
+    for r in redirects.iter() {
+        if r.fd.unwrap_or(1) != 1 { return false; }
+        if !matches!(r.mode.as_str(), "w" | "wc" | "a") { return false; }
+        match &r.target {
+            IrExpr::Str(t, _) if t == "/dev/null" => {}
+            _ => return false,
+        }
+    }
+    // The body is one statement, or the echo fold's `Output` + trailing
+    // `exec true` status marker (which prints nothing).
+    let status_marker = |s: &IrStmt| -> bool {
+        matches!(s, IrStmt::Expr(IrExpr::Call { func, args })
+            if matches!(func.as_str(), "exec" | "builtin")
+                && matches!(args.as_slice(), [IrExpr::Str(c, _), _] if c == "true"))
+    };
+    let body_ok = |b: &[IrStmt]| -> bool {
+        match b {
+            [IrStmt::Output { target: None, .. }, rest @ ..] => {
+                !b.is_empty() && rest.iter().all(|s| status_marker(s))
+            }
+            [IrStmt::Expr(IrExpr::Call { func, args })] => {
+                matches!(func.as_str(), "exec" | "builtin")
+                    && matches!(args.as_slice(),
+                        [IrExpr::Str(c, _), IrExpr::Array(_)] if c == "echo")
+            }
+            _ => false,
+        }
+    };
+    // The Block arm must come FIRST: `[s]` matches any one-element slice,
+    // including the single Block the echo fold leaves behind.
+    let ok = match inner.as_slice() {
+        [IrStmt::Block(b)] => body_ok(b),
+        [s] => body_ok(std::slice::from_ref(s)),
+        _ => false,
+    };
+    if !ok { return false; }
+    // Nothing is printed and `echo` cannot fail: the statement's status is 0.
+    *st = status_exec(true);
+    true
+}
+
 fn file_redirect_block(st: &mut IrStmt) -> bool {
     let IrStmt::Redirect { inner, redirects } = st else {
         return false;
@@ -3393,14 +3621,20 @@ fn native_sort_file_stmt(st: &mut IrStmt) -> bool {
     // `sort { $a cmp $b }` returns the list unchanged, while
     // `sort { our ($a, $b); $a cmp $b }` sorts correctly and silences the
     // "my $a used in sort comparison" warning.
+    // `-n` compares the lines NUMERICALLY, which bash's `sort -n` does by
+    // reading each line's leading number and treating a line with no number
+    // as 0. Perl's `<=>` does the same for a well-formed number but warns
+    // "Argument \"1 a\" isn't numeric" for text like `1 a` — stderr bash
+    // never printed. `__sh_num` is the same 0-defaulting read the arithmetic
+    // lowering uses.
     let cmp = if numeric {
-        "{ our ($a, $b); $a <=> $b }"
+        "{ our ($a, $b); __sh_num($a) <=> __sh_num($b) }"
     } else {
         "{ our ($a, $b); $a cmp $b }"
     };
     let reverse = if reverse { " @__sl = reverse @__sl;" } else { "" };
     let code = format!(
-        "do {{ my @__sl = do {{ local $INPUT_RECORD_SEPARATOR = undef; open(my $__fh, '<', {fq}) or do {{ $CHILD_ERROR = 2; () }}; my $__c = <$__fh> // ''; close $__fh; split(/\\n/, $__c) }}; pop @__sl if @__sl && $__sl[-1] eq q{{}}; @__sl = sort {cmp} @__sl;{reverse} open(my $__ofh, '>', {out}) or die \"sort: {out}: $ERRNO\"; if (@__sl) {{ print $__ofh join(\"\\n\", @__sl), \"\\n\"; }} close $__ofh; }}; $main_exit_code = $CHILD_ERROR = 0;"
+        "do {{ my @__sl = do {{ local $INPUT_RECORD_SEPARATOR = undef; if (open(my $__fh, '<', {fq})) {{ my $__c = <$__fh> // ''; close $__fh; split(/\\n/, $__c) }} else {{ print STDERR \"sort: cannot read: \", {fq}, \": $ERRNO\\n\"; $CHILD_ERROR = 2; () }} }}; pop @__sl if @__sl && $__sl[-1] eq q{{}}; @__sl = sort {cmp} @__sl;{reverse} open(my $__ofh, '>', {out}) or die \"sort: {out}: $ERRNO\"; if (@__sl) {{ print $__ofh join(\"\\n\", @__sl), \"\\n\"; }} close $__ofh; }}; $main_exit_code = $CHILD_ERROR = 0;"
     );
     *st = IrStmt::RawText(code);
     true
@@ -3794,8 +4028,7 @@ fn native_echo_write_file_stmt(st: &mut IrStmt) -> bool {
     };
     let cq = crate::ir::safe_perl_q_string(&decoded);
         let nl = if newline { ", \"\\n\"" } else { "" };
-    static WF_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let wf = WF_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let wf = next_site(&WF_IDX);
     let ofh = format!("__ofh{wf}");
     let code = format!(
         "open(my ${ofh}, '>', {out}) or die \"echo: {out}: $ERRNO\"; print ${ofh} {cq}{nl}; close ${ofh}; $main_exit_code = $CHILD_ERROR = 0;"
@@ -3945,18 +4178,20 @@ fn native_grep_file_pipeline(st: &mut IrStmt) -> bool {
                         _ => return false,
                     }
                 }
-                // the fd1 w target
+                // Every redirect of this stage arrives as ONE
+                // `Array([Object, …])`, so looking at the array's first
+                // element (the old shape) saw only fd 1 and silently dropped
+                // `2> errors.log`: the file was never created, and the
+                // script's later `*.log` glob printed the literal where bash
+                // listed errors.log (064_hard_to_generate).
                 let mut o: Option<String> = None;
                 for spec in args.iter().skip(1) {
-                    let obj = match spec {
-                        IrExpr::Object(fields) => Some(fields),
-                        IrExpr::Array(elems) => match elems.first() {
-                            Some(IrExpr::Object(fields)) => Some(fields),
-                            _ => None,
-                        },
-                        _ => None,
+                    let flattened: &[IrExpr] = match spec {
+                        IrExpr::Array(elems) => elems,
+                        one => std::slice::from_ref(one),
                     };
-                    if let Some(fields) = obj {
+                    for one in flattened {
+                        let IrExpr::Object(fields) = one else { return false };
                         let mut fd = 1;
                         let mut mode = String::new();
                         let mut target: Option<&IrExpr> = None;
@@ -3975,10 +4210,13 @@ fn native_grep_file_pipeline(st: &mut IrStmt) -> bool {
                                 target = Some(v);
                             }
                         }
-                        if fd == 1 && (mode == "w" || mode == "wc") {
-                            if let Some(IrExpr::Str(t, _)) = target {
-                                o = Some(crate::ir::safe_perl_q_string(t));
-                            }
+                        // Refuse anything this fusion cannot honour instead
+                        // of silently dropping it.
+                        if fd != 1 || !(mode == "w" || mode == "wc") {
+                            return false;
+                        }
+                        if let Some(IrExpr::Str(t, _)) = target {
+                            o = Some(crate::ir::safe_perl_q_string(t));
                         }
                     }
                 }
@@ -4009,8 +4247,13 @@ fn native_grep_file_pipeline(st: &mut IrStmt) -> bool {
         Some(p) => format!(" @__lp = grep {{ {invert_op}/{p}/ }} @__lp;"),
         None => String::new(),
     };
+    // The reader stage is `cat FILE` or `grep PAT FILE`; its own diagnostic
+    // names the command, so a missing input must be reported as
+    // `cat: FILE: No such file or directory` (bash's message) instead of the
+    // `readline() on closed filehandle` a `<$__f>` on the failed open emits.
+    let read_cmd = ws0[0].clone();
     let mut code = format!(
-        "do {{ my @__lp = do {{ local $INPUT_RECORD_SEPARATOR = undef; open(my $__f, '<', {fq}) or do {{ $CHILD_ERROR = 2; () }}; my $__c = <$__f> // ''; close $__f; split(/\\n/, $__c) }}; pop @__lp if @__lp && $__lp[-1] eq q{{}};{filter}"
+        "do {{ my @__lp = do {{ local $INPUT_RECORD_SEPARATOR = undef; if (open(my $__f, '<', {fq})) {{ my $__c = <$__f> // ''; close $__f; split(/\\n/, $__c) }} else {{ print STDERR \"{read_cmd}: \", {fq}, \": $ERRNO\\n\"; $CHILD_ERROR = 2; () }} }}; pop @__lp if @__lp && $__lp[-1] eq q{{}};{filter}"
     );
     for op in &ops {
         code.push_str(op);
@@ -4133,9 +4376,18 @@ fn emit_file_op(ops: &mut Vec<String>, ws: &[String]) -> bool {
                 (None, None) => ("$a".to_string(), "$b".to_string()),
                 _ => return false, // -t without -k (or -k without -t): skip
             };
-            let cmp = if numeric { "<=>" } else { "cmp" };
+            let cmp_expr = if numeric {
+                format!("__sh_num({sa}) <=> __sh_num({sb})")
+            } else {
+                format!("{sa} cmp {sb}")
+            };
             let r = if reverse { " @__lp = reverse @__lp;" } else { "" };
-            ops.push(format!(" @__lp = sort {{ {sa} {cmp} {sb} }} @__lp;{r}"));
+            // `our ($a, $b)` inside the block: a script-level `my $a`
+            // (bash's `$a`) shadows Perl's sort globals and makes every
+            // comparison see two undefs.
+            ops.push(format!(
+                " @__lp = sort {{ our ($a, $b); {cmp_expr} }} @__lp;{r}"
+            ));
             true
         }
         "head" => {
@@ -4333,7 +4585,7 @@ fn native_echo_or_chain(st: &mut IrStmt) -> bool {
                 else {
                     return false;
                 };
-                let cond = render_test_words(&cond_words);
+                let Some(cond) = render_test_words(&cond_words) else { return false; };
                 let (Some(ta), Some(fb)) = (
                     literal_echo_output(and_rhs.as_ref()),
                     literal_echo_output(rhs.as_ref()),
@@ -4428,6 +4680,16 @@ fn native_echo_or_chain(st: &mut IrStmt) -> bool {
         BinOpKind::And => (**lhs).clone(),
         _ => return false,
     };
+    // The chain's status when the echo DOES NOT run: a failed test (`&&`)
+    // leaves 1, and the renderer would write 0 into an EMPTY else (bash's
+    // rule for a real `if`), so the `&&` form names the failing status.
+    // The `||` form is fine empty: it falls through only when the (negated)
+    // test passed, i.e. status 0.
+    let empty_else_status = if matches!(op, BinOpKind::And) {
+        vec![status_exec(false)]
+    } else {
+        vec![]
+    };
     *st = IrStmt::If {
         cond,
         then: vec![IrStmt::Output {
@@ -4436,7 +4698,7 @@ fn native_echo_or_chain(st: &mut IrStmt) -> bool {
             target: None,
         }],
         elsifs: vec![],
-        else_: vec![],
+        else_: empty_else_status,
     };
     true
 }
@@ -4585,8 +4847,7 @@ fn native_ls_stmt(st: &mut IrStmt) -> bool {
     let multi = if paths.len() > 1 { "1" } else { "0" };
     // unique temp name per site so multiple ls transforms in one program
     // don't redeclare (perl "masks earlier declaration" warnings)
-    static LS_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let idx = LS_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let idx = next_site(&LS_IDX);
     let rc = format!("__lsrc{idx}");
     let bad = format!("__lsbad{idx}");
     let lp = format!("__lp{idx}");
@@ -5693,7 +5954,7 @@ fn native_diff_files_stmt(st: &mut IrStmt) -> bool {
         None => r#" my $__is_out = 0; my $__fh = \*STDOUT; "#.to_string(),
     };
     let code = format!(
-        r#"my $__rc = 0; do {{ my @__a = split(/\n/, do {{ local $INPUT_RECORD_SEPARATOR = undef; open(my $__f, '<', {f1}) or die "diff: {f1}: $ERRNO"; my $__c = <$__f>; close $__f; $__c }}, -1); pop @__a if @__a && $__a[-1] eq q{{}}; my @__b = split(/\n/, do {{ local $INPUT_RECORD_SEPARATOR = undef; open(my $__g, '<', {f2}) or die "diff: {f2}: $ERRNO"; my $__c = <$__g>; close $__g; $__c }}, -1); pop @__b if @__b && $__b[-1] eq q{{}}; my @__dp; for my $__i (0..$#__a) {{ for my $__j (0..$#__b) {{ if ($__a[$__i] eq $__b[$__j]) {{ $__dp[$__i+1][$__j+1] = $__dp[$__i][$__j] + 1; }} else {{ $__dp[$__i+1][$__j+1] = ($__dp[$__i][$__j+1] > $__dp[$__i+1][$__j]) ? $__dp[$__i][$__j+1] : $__dp[$__i+1][$__j]; }} }} }} my ($__i, $__j) = ($#__a, $#__b); my @__ops; while ($__i >= 0 && $__j >= 0) {{ if ($__a[$__i] eq $__b[$__j]) {{ unshift @__ops, [0, $__i, $__j]; $__i--; $__j--; }} elsif ($__dp[$__i][$__j+1] >= $__dp[$__i+1][$__j]) {{ unshift @__ops, [-1, $__i, $__j]; $__i--; }} else {{ unshift @__ops, [1, $__i, $__j]; $__j--; }} }} while ($__i >= 0) {{ unshift @__ops, [-1, $__i, -1]; $__i--; }} while ($__j >= 0) {{ unshift @__ops, [1, -1, $__j]; $__j--; }} {out_code}my $__changed = 0; my $__idx = 0; my $__common = -1; while ($__idx < @__ops) {{ if ($__ops[$__idx][0] == 0) {{ $__common = $__ops[$__idx][1] + 1; $__idx++; next; }} my @__dels; my @__adds; my $__last_a = -1; my $__last_b = -1; while ($__idx < @__ops && $__ops[$__idx][0] != 0) {{ if ($__ops[$__idx][0] == -1) {{ push @__dels, $__ops[$__idx][1]; $__last_a = $__ops[$__idx][1]; }} else {{ push @__adds, $__ops[$__idx][2]; $__last_b = $__ops[$__idx][2]; }} $__idx++; }} $__changed = 1; my $__a1 = $__dels[0] + 1; my $__a2 = $__dels[-1] + 1; my $__b1 = $__adds[0] + 1; my $__b2 = $__adds[-1] + 1; my $__astr = $__a1 == $__a2 ? "$__a1" : "$__a1,$__a2"; my $__bstr = $__b1 == $__b2 ? "$__b1" : "$__b1,$__b2"; my $__opch = (@__dels && @__adds) ? "c" : (@__dels ? "d" : "a"); my $__hdr; if ($__opch eq "c") {{ $__hdr = "$__astr$__opch$__bstr"; }} elsif ($__opch eq "d") {{ $__hdr = "$__astr$__opch" . (defined $__last_b ? $__last_b + 1 : 1); }} else {{ my $__apos = $__common; $__hdr = "$__apos$__opch$__bstr"; }} print $__fh "$__hdr\n"; for my $__k (@__dels) {{ print $__fh "< $__a[$__k]\n"; }} if (@__dels && @__adds) {{ print $__fh "---\n"; }} for my $__k (@__adds) {{ print $__fh "> $__b[$__k]\n"; }} }} $__rc = $__changed ? 1 : 0; close $__fh if $__is_out; }}; $main_exit_code = $CHILD_ERROR = $__rc; "#,
+        r#"{{ my $__rc = 0; my @__a = split(/\n/, do {{ local $INPUT_RECORD_SEPARATOR = undef; open(my $__f, '<', {f1}) or die "diff: {f1}: $ERRNO"; my $__c = <$__f>; close $__f; $__c }}, -1); pop @__a if @__a && $__a[-1] eq q{{}}; my @__b = split(/\n/, do {{ local $INPUT_RECORD_SEPARATOR = undef; open(my $__g, '<', {f2}) or die "diff: {f2}: $ERRNO"; my $__c = <$__g>; close $__g; $__c }}, -1); pop @__b if @__b && $__b[-1] eq q{{}}; my @__dp; $__dp[0] = [ (0) x (@__b + 1) ]; for my $__i (0..$#__a) {{ $__dp[$__i+1][0] = 0; for my $__j (0..$#__b) {{ if ($__a[$__i] eq $__b[$__j]) {{ $__dp[$__i+1][$__j+1] = $__dp[$__i][$__j] + 1; }} else {{ $__dp[$__i+1][$__j+1] = ($__dp[$__i][$__j+1] > $__dp[$__i+1][$__j]) ? $__dp[$__i][$__j+1] : $__dp[$__i+1][$__j]; }} }} }} my ($__i, $__j) = ($#__a, $#__b); my @__ops; while ($__i >= 0 && $__j >= 0) {{ if ($__a[$__i] eq $__b[$__j]) {{ unshift @__ops, [0, $__i, $__j]; $__i--; $__j--; }} elsif ($__dp[$__i][$__j+1] >= $__dp[$__i+1][$__j]) {{ unshift @__ops, [-1, $__i, $__j]; $__i--; }} else {{ unshift @__ops, [1, $__i, $__j]; $__j--; }} }} while ($__i >= 0) {{ unshift @__ops, [-1, $__i, -1]; $__i--; }} while ($__j >= 0) {{ unshift @__ops, [1, -1, $__j]; $__j--; }} {out_code}my $__changed = 0; my $__idx = 0; my $__common = 0; my $__common2 = 0; while ($__idx < @__ops) {{ if ($__ops[$__idx][0] == 0) {{ $__common = $__ops[$__idx][1] + 1; $__common2 = $__ops[$__idx][2] + 1; $__idx++; next; }} my @__dels; my @__adds; my $__last_a = -1; my $__last_b = -1; while ($__idx < @__ops && $__ops[$__idx][0] != 0) {{ if ($__ops[$__idx][0] == -1) {{ push @__dels, $__ops[$__idx][1]; $__last_a = $__ops[$__idx][1]; }} else {{ push @__adds, $__ops[$__idx][2]; $__last_b = $__ops[$__idx][2]; }} $__idx++; }} $__changed = 1; my ($__a1, $__a2) = @__dels ? ($__dels[0] + 1, $__dels[-1] + 1) : (0, 0); my ($__b1, $__b2) = @__adds ? ($__adds[0] + 1, $__adds[-1] + 1) : (0, 0); my $__astr = $__a1 == $__a2 ? "$__a1" : "$__a1,$__a2"; my $__bstr = $__b1 == $__b2 ? "$__b1" : "$__b1,$__b2"; my $__opch = (@__dels && @__adds) ? "c" : (@__dels ? "d" : "a"); my $__hdr; if ($__opch eq "c") {{ $__hdr = "$__astr$__opch$__bstr"; }} elsif ($__opch eq "d") {{ $__hdr = "$__astr$__opch" . $__common2; }} else {{ my $__apos = $__common; $__hdr = "$__apos$__opch$__bstr"; }} print $__fh "$__hdr\n"; for my $__k (@__dels) {{ print $__fh "< $__a[$__k]\n"; }} if (@__dels && @__adds) {{ print $__fh "---\n"; }} for my $__k (@__adds) {{ print $__fh "> $__b[$__k]\n"; }} }} $__rc = $__changed ? 1 : 0; close $__fh if $__is_out; $main_exit_code = $CHILD_ERROR = $__rc; }} "#,
         f1 = f1, f2 = f2
     );
     *st = IrStmt::RawText(code);
@@ -5848,8 +6109,7 @@ fn native_if_test_cond(st: &mut IrStmt) -> bool {
         // eq-string-num-var loop iteration that fails its test must leave
         // `$?` = 1 for the `[ "$?" = 0 ]` read after the loop).
         let native_cond = if let Some(cond_words) = extract_test_words(lhs) {
-            let new_cond = render_test_words(&cond_words);
-            Some(crate::ir::ir_expr_to_perl(&new_cond))
+            render_test_words(&cond_words).map(|new_cond| crate::ir::ir_expr_to_perl(&new_cond))
         } else if crate::shir::is_pure_bool(lhs) {
             // Pure (side-effect-free) per the predicate, so re-evaluating
             // it in the `if` after the write is value-identical — the
@@ -5879,7 +6139,8 @@ fn native_if_test_cond(st: &mut IrStmt) -> bool {
     }
     let IrStmt::If { cond, .. } = st else { return false; };
     let Some(cond_words) = extract_test_words(cond) else { return false; };
-    *cond = render_test_words(&cond_words);
+    let Some(rendered) = render_test_words(&cond_words) else { return false; };
+    *cond = rendered;
     true
 }
 
@@ -5892,7 +6153,8 @@ fn native_if_test_cond(st: &mut IrStmt) -> bool {
 fn native_while_test_cond(st: &mut IrStmt) -> bool {
     let IrStmt::While { cond, .. } = st else { return false; };
     let Some(cond_words) = extract_test_words(cond) else { return false; };
-    *cond = render_test_words(&cond_words);
+    let Some(rendered) = render_test_words(&cond_words) else { return false; };
+    *cond = rendered;
     true
 }
 
@@ -5942,7 +6204,7 @@ fn native_test_exit_stmt(st: &mut IrStmt) -> bool {
         let Ok(v) = t.parse() else { return false; };
         code_n = v;
     }
-    let cond = render_test_words(&cond_words);
+    let Some(cond) = render_test_words(&cond_words) else { return false; };
     let cond_p = crate::ir::ir_expr_to_perl(&cond);
     let code = format!(
         r#"do {{ unless ({cond_p}) {{ exit {code_n}; }} }}; $main_exit_code = $CHILD_ERROR = 0;"#
@@ -6059,7 +6321,7 @@ fn native_while_multi_cond(st: &mut IrStmt) -> bool {
         _ => None,
     };
     let Some(cond_words) = cond_words else { return false; };
-    let rendered = render_test_words(&cond_words);
+    let Some(rendered) = render_test_words(&cond_words) else { return false; };
     // build: while (1) { echo...; last unless COND; BODY }
     let mut new_body: Vec<IrStmt> = prefix_echoes;
     new_body.push(IrStmt::If {
@@ -7066,11 +7328,14 @@ mod tests {
     /// emits Perl's own filetest operator.
     #[test]
     fn unary_file_test_renders_a_filetest_not_the_flag_regex() {
+        // The operand is coerced with `__sh_str` — a file test reads the
+        // variable as TEXT, and an unset one is the empty string in bash
+        // (Perl's undef warns in `-f`/`-r`, which bash never printed).
         for (text, want) in [
-            (r#"-r "$dev" [["#, "-r $dev"),
-            (r#"-w "$out" [["#, "-w $out"),
-            (r#"-x "$bin" [["#, "-x $bin"),
-            (r#"-e "$cfg" [["#, "-e $cfg"),
+            (r#"-r "$dev" [["#, "-r __sh_str(($dev // ''))"),
+            (r#"-w "$out" [["#, "-w __sh_str(($out // ''))"),
+            (r#"-x "$bin" [["#, "-x __sh_str(($bin // ''))"),
+            (r#"-e "$cfg" [["#, "-e __sh_str(($cfg // ''))"),
         ] {
             let got = raw(render_test_tokens(text));
             assert_eq!(got, want, "`{text}` must render the actual file test");
@@ -7138,3 +7403,38 @@ mod tests {
         );
     }
 }
+
+// Tests generated from the Verus manifests' [pins] rows by
+// proofs/verus/gen_pin_tests.py -- DO NOT EDIT the generated file by hand.
+// There is one test per pin; a pin flips to MAPPED only after its test passes.
+#[cfg(test)]
+#[path = "native_pin_tests.rs"]
+mod pin_tests;
+
+// Tests generated from the Verus manifest's [pins] rows by
+// proofs/verus/gen_pin_tests.py -- DO NOT EDIT the generated file by hand.
+// There is one test per pin; a pin flips to MAPPED only after its test passes.
+#[cfg(test)]
+#[path = "grep_pin_tests.rs"]
+mod pin_tests_grep;
+
+// Tests generated from the Verus manifest's [pins] rows by
+// proofs/verus/gen_pin_tests.py -- DO NOT EDIT the generated file by hand.
+// There is one test per pin; a pin flips to MAPPED only after its test passes.
+#[cfg(test)]
+#[path = "cp_pin_tests.rs"]
+mod pin_tests_cp;
+
+// Tests generated from the Verus manifest's [pins] rows by
+// proofs/verus/gen_pin_tests.py -- DO NOT EDIT the generated file by hand.
+// There is one test per pin; a pin flips to MAPPED only after its test passes.
+#[cfg(test)]
+#[path = "cv_pin_tests.rs"]
+mod pin_tests_cv;
+
+// Tests generated from the Verus manifest's [pins] rows by
+// proofs/verus/gen_pin_tests.py -- DO NOT EDIT the generated file by hand.
+// There is one test per pin; a pin flips to MAPPED only after its test passes.
+#[cfg(test)]
+#[path = "cnn_pin_tests.rs"]
+mod pin_tests_cnn;

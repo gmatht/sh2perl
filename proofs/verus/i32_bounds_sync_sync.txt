@@ -1,0 +1,38 @@
+# verus-sync-coverage manifest: i32_bounds_sync
+# source sha: i32_provable=421b02c31505  proof sha: 1e4aec67df54
+
+[pins]
+pin pin_composed_bound_over_i32_is_refused -> test composed_bound_over_i32_is_refused: MAPPED
+pin pin_in_range_compound_is_marked -> test in_range_compound_is_marked: MAPPED
+pin pin_node_predicate_agrees_with_statement_verdict -> test node_predicate_agrees_with_statement_verdict: MAPPED
+pin pin_overflow_compound_is_refused -> test overflow_compound_is_refused: MAPPED
+
+[guards]
+guard i32 abs bound const: PRESENT
+guard literal abs bound const: PRESENT
+guard arith_abs_bound: PRESENT
+guard arith_is_i32: PRESENT
+guard exact_i32_bound: PRESENT
+guard unsigned_abs leaf rule: PRESENT
+guard checked_add composition: PRESENT
+guard checked_mul composition: PRESENT
+guard law bound_sound: PRESENT
+guard law bound_range: PRESENT
+
+[counts]
+proof-fns: 10
+pins: 4
+# NOTE: proof-fns is a file-shape fact (change detector), NOT the
+# Verus obligation count — the gate asserts N verified separately.
+
+[exec]
+# Each MAPPED test above, EXECUTED against the live source (one
+# module-suite run per model; per-test verdicts grepped from output).
+# A mapped test that fails or vanishes from the run is drift — FATAL.
+# The checker RUNS each mapped test (one module-suite cargo test per
+# source file) and records the per-test PASS/FAIL verdict below.
+# all suites built; per-test verdicts below
+exec pin_composed_bound_over_i32_is_refused (composed_bound_over_i32_is_refused): PASS
+exec pin_in_range_compound_is_marked (in_range_compound_is_marked): PASS
+exec pin_node_predicate_agrees_with_statement_verdict (node_predicate_agrees_with_statement_verdict): PASS
+exec pin_overflow_compound_is_refused (overflow_compound_is_refused): PASS

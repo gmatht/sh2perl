@@ -51,7 +51,7 @@
 // backend-specific parts, and a consumer that homes nothing natively can
 // pass empty sets (the pass then only proves value flow).
 
-use crate::ir::{InterpPart, IrExpr, IrProgram, IrStmt, IrType};
+use crate::ir::{InterpPart, IrExpr, IrProgram, IrStmt, IrType, StrStyle};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Backend-supplied inputs. Both sets exist because the two verdicts
@@ -174,7 +174,7 @@ pub fn shape(e: &IrExpr) -> String {
         IrExpr::Str(_, _) => "Str".into(),
         IrExpr::Var(n, _) => format!("Var({n})"),
         IrExpr::Ident(n) => format!("Ident({n})"),
-        IrExpr::Arith(_) => "Arith".into(),
+        IrExpr::Arith(_, _) => "Arith".into(),
         IrExpr::Call { func, .. } => format!("Call({func})"),
         IrExpr::Array(_) => "Array".into(),
         IrExpr::BinOp { .. } => "BinOp".into(),
@@ -204,7 +204,7 @@ pub fn expr_int(
     int_arrays: &HashSet<String>,
 ) -> bool {
     match e {
-        IrExpr::Int(_) | IrExpr::Arith(_) => true,
+        IrExpr::Int(_) | IrExpr::Arith(_, _) => true,
         // canonical decimal text (no leading zeros: `x="007"` must
         // keep its exact string)
         IrExpr::Str(s, _) => {
@@ -310,6 +310,90 @@ type Ctx<'a, 'b> = (
     &'a mut HashSet<String>,
     &'a mut bool,
 );
+
+/// `local name=$1` / `declare -i n=0` as an ASSIGNMENT.
+///
+/// The A1 keeps the declaration as `builtin("local", [Array["name=$1"…]])`
+/// (an opaque payload), so without this the fixpoint sees a read of the
+/// positional but never a WRITE of `name`, and a function-argument copy
+/// whose every read is arithmetic can never be int-homed. Values this walk
+/// does not model (a command substitution, a parameter expansion) block the
+/// name exactly as any other unmodelled write would.
+fn record_decl_local(e: &IrExpr, cur: &str, ctx: &mut Ctx) {
+    let (_, assigns, _, blocked, _) = ctx;
+    let (func, args) = match e {
+        IrExpr::Call { func, args } => (func.as_str(), args),
+        _ => return,
+    };
+    let head = match args.first() {
+        Some(IrExpr::Str(h, _)) => h.as_str(),
+        _ => return,
+    };
+    // The keyword is arg 0 (`builtin("local", […])`); `func` is the
+    // call's own name (`builtin`/`exec`), not the declaration.
+    if !matches!(
+        head,
+        "local" | "declare" | "typeset" | "readonly" | "export"
+    ) {
+        return;
+    }
+    let items = match args.get(1) {
+        Some(IrExpr::Array(items)) => items,
+        _ => return,
+    };
+    // `local -a files=(…)` / `declare -A m`: array shapes are never an Int.
+    if items.iter().any(|it| match it {
+        IrExpr::Str(s, _) => s.starts_with('-'),
+        IrExpr::Call { func, .. } => func == "setArray",
+        _ => false,
+    }) {
+        return;
+    }
+    for it in items {
+        let word = match it {
+            IrExpr::Str(s, _) => s.as_str(),
+            _ => continue,
+        };
+        let (name, value) = match word.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (word, None),
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        match value {
+            // `name=$1` / `name=${1}`: a read of a positional slot; the
+            // param leg decides whether that slot is int-valued.
+            Some(v) => {
+                let inner = v.trim_matches(|c| c == '{' || c == '}').trim();
+                if let Some(rest) = inner.strip_prefix('$') {
+                    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                        assigns.entry(name.to_string()).or_default().push((
+                            cur.to_string(),
+                            IrExpr::Call {
+                                func: "getVar".to_string(),
+                                args: vec![IrExpr::Str(rest.to_string(), StrStyle::DoubleQuoted)],
+                            },
+                        ));
+                        continue;
+                    }
+                }
+                if inner.parse::<i64>().is_ok() {
+                    assigns.entry(name.to_string()).or_default().push((
+                        cur.to_string(),
+                        IrExpr::Str(inner.to_string(), StrStyle::DoubleQuoted),
+                    ));
+                } else {
+                    blocked.insert(name.to_string());
+                }
+            }
+            // a bare `local name` unsets: unmodelled for seeding.
+            None => {
+                blocked.insert(name.to_string());
+            }
+        }
+    }
+}
 
 fn walk_expr(e: &IrExpr, cur: &str, ctx: &mut Ctx) {
     let (defined, _assigns, sites, _blocked, saw_ext) = ctx;
@@ -430,7 +514,17 @@ fn walk(stmts: &[IrStmt], cur: &str, ctx: &mut Ctx) {
                 }
                 walk_expr(expr, cur, ctx);
             }
-            IrStmt::Expr(e) | IrStmt::Output { value: e, .. } => walk_expr(e, cur, ctx),
+            // The A1 frontend keeps `local x=$1` (and its `declare`/
+            // `typeset`/`readonly` spellings) as an OPAQUE builtin payload
+            // rather than a Declare node, so the write must be read out of
+            // the call here or a function-argument copy is invisible to the
+            // fixpoint and can never seed (`local first_number=$1` with
+            // every read arithmetic stayed a string home).
+            IrStmt::Expr(e) => {
+                record_decl_local(e, cur, ctx);
+                walk_expr(e, cur, ctx)
+            }
+            IrStmt::Output { value: e, .. } => walk_expr(e, cur, ctx),
             IrStmt::If { cond, then, elsifs, else_ } => {
                 walk_expr(cond, cur, ctx);
                 walk(then, cur, ctx);
@@ -879,10 +973,50 @@ pub fn seed(prog: &IrProgram, inputs: &Inputs) -> Seed {
     }
 }
 
+/// The names a renderer may home as a NATIVE INTEGER.
+///
+/// Three facts, each from a different analysis, and every one load-bearing:
+///
+/// - [`seed`] `.ints` — the numstr fixpoint: every ASSIGNMENT of the name is
+///   int-valued;
+/// - `numeric_observed::analyze` `.scalar(n)` — every READ of it reaches the
+///   program's output through a numeric coercion (a name also read as text —
+///   `"$x"`, `${#x}`, a string test — needs its string home and would lose
+///   content if homed as an int);
+/// A name in this set may still be written from TEXT — a `$1` copy, a
+/// capture — because `seed` only proves the value is *int-valued*. A consumer
+/// homing such a name must therefore coerce that write at the assignment
+/// (bash's numeric boundary: garbage → 0), which is one `atoi` per write
+/// instead of one per read. Skipping that coercion is what turned `x < 5``
+/// into a TypeError (063_09 / 063_hard_to_parse).
+///
+/// Render-local by design: the shared `IrProgram.var_types` is NOT modified,
+/// so a consumer opts in and the other backends are unaffected. The python
+/// renderer is the only consumer today; the verdict is offered to the C/Rust/
+/// estree renderers unchanged (C consumes [`seed`] directly at ingest).
+pub fn int_homed_scalars(prog: &IrProgram) -> HashSet<String> {
+    let empty_blocked = BTreeSet::new();
+    let empty_arrays = HashSet::new();
+    let verdict = seed(
+        prog,
+        &Inputs {
+            blocked_extra: &empty_blocked,
+            int_arrays: &empty_arrays,
+        },
+    );
+    let obs = crate::shir_passes::numeric_observed::analyze(prog);
+    verdict
+        .ints
+        .iter()
+        .filter(|n| obs.scalar(n))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{AssignTarget, IrType, StrStyle};
+    use crate::ir::{ArithAst, AssignTarget, IrType, StrStyle};
 
     fn prog_of(stmts: Vec<IrStmt>) -> IrProgram {
         IrProgram {
@@ -1162,5 +1296,115 @@ mod tests {
             !rp.get("g").is_some_and(|ps| ps.contains(&1)),
             "g position survived: {rp:?}"
         );
+    }
+
+    // ── int_homed_scalars: the three-fact conjunction ───────────────
+
+    /// `i=$((i+1))` — an arithmetic value, which `seed` reads as int-valued.
+    fn arith_assign(name: &str, rhs: IrExpr) -> IrStmt {
+        assign(name, rhs)
+    }
+
+    fn inc(name: &str) -> IrStmt {
+        arith_assign(
+            name,
+            IrExpr::Arith(
+                Box::new(ArithAst::Bin {
+                    op: "+".to_string(),
+                    lhs: Box::new(ArithAst::Var(name.to_string())),
+                    rhs: Box::new(ArithAst::Num(1)),
+                }),
+                None,
+            ),
+        )
+    }
+
+    /// `${s:$off:1}` — a slice read. bash evaluates the offset ARITHMETICALLY,
+    /// so a name read only here is numeric-observed (not text).
+    fn slice_read(subject: &str, off: &str) -> IrStmt {
+        IrStmt::Expr(IrExpr::Call {
+            func: "param".to_string(),
+            args: vec![
+                str("slice"),
+                str(subject),
+                str(&format!("${off}")),
+                str("1"),
+            ],
+        })
+    }
+
+    #[test]
+    fn int_homed_scalars_homes_an_arith_counter_read_as_a_slice_offset() {
+        let p = prog_of(vec![
+            assign("s", str("HELLO")),
+            assign("i", str("0")),
+            slice_read("s", "i"),
+            inc("i"),
+        ]);
+        let h = int_homed_scalars(&p);
+        assert!(h.contains("i"), "counter not homed: {h:?}");
+        assert!(!h.contains("s"), "text subject homed: {h:?}");
+    }
+
+    #[test]
+    fn int_homed_scalars_refuses_a_positional_copy_without_a_proven_position() {
+        // `i=$1`: seed's fixpoint only calls the copy int-valued when the
+        // callee's position is proven int; otherwise the text home stays and
+        // the consumer keeps the atoi boundary.
+        let p = prog_of(vec![
+            assign("i", str("0")),
+            assign("i", pos(1)),
+            slice_read("s", "i"),
+            inc("i"),
+        ]);
+        let h = int_homed_scalars(&p);
+        assert!(!h.contains("i"), "positional copy homed: {h:?}");
+    }
+
+    #[test]
+    fn int_homed_scalars_homes_a_local_copy_from_a_proven_int_slot() {
+        // `local n=$1` is an OPAQUE `builtin("local", ["n=$1"])` payload in
+        // the A1 IR — not a Declare. Without reading the write out of the
+        // call the fixpoint saw no assignment of `n` at all, so a
+        // function-argument copy whose every read is arithmetic could never
+        // be homed. The caller's literal 10 proves slot 1.
+        let local_n = IrStmt::Expr(IrExpr::Call {
+            func: "builtin".to_string(),
+            args: vec![
+                str("local"),
+                IrExpr::Array(vec![str("n=$1")]),
+            ],
+        });
+        let read_n = IrStmt::Expr(IrExpr::Arith(
+            Box::new(ArithAst::Bin {
+                op: "*".to_string(),
+                lhs: Box::new(ArithAst::Var("n".to_string())),
+                rhs: Box::new(ArithAst::Num(2)),
+            }),
+            None,
+        ));
+        let p = prog_of(vec![
+            fn_def("f", vec![local_n, read_n]),
+            IrStmt::Expr(IrExpr::Call {
+                func: "fnCall".to_string(),
+                args: vec![str("f"), IrExpr::Array(vec![int(10)])],
+            }),
+        ]);
+        let h = int_homed_scalars(&p);
+        assert!(h.contains("n"), "`local n=$1` from a proven int slot not homed: {h:?}");
+    }
+
+    #[test]
+    fn int_homed_scalars_refuses_a_text_read() {
+        let p = prog_of(vec![
+            assign("i", str("0")),
+            IrStmt::Expr(IrExpr::Call {
+                func: "builtin".to_string(),
+                args: vec![str("echo"), IrExpr::Array(vec![str("$i")])],
+            }),
+            inc("i"),
+        ]);
+        let h = int_homed_scalars(&p);
+        assert!(!h.contains("i"), "text-read name homed: {h:?}");
     }
 }

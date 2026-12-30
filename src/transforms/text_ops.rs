@@ -15,9 +15,25 @@
 
 use crate::ir::*;
 use crate::shir_nodes::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+thread_local! {
+    /// PER-RENDER lift numbering (the `__sv{k}_{i}` scratch names) plus the
+    /// change marker the caller compares. A process-global counter renumbered
+    /// the variables of every later render in the same process.
+    static LIFT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-static LIFT_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Reset the lift numbering for a new render.
+pub fn reset_seq() {
+    LIFT_COUNT.with(|c| c.set(0));
+}
+
+fn next_seq() -> usize {
+    LIFT_COUNT.with(|c| {
+        let n = c.get();
+        c.set(n + 1);
+        n
+    })
+}
 
 /// May the CURRENT target render this Ext node? The §11.12 offer: a tag in the
 /// target's manifest means its renderer spells the node natively, so swapping
@@ -75,7 +91,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     // SubStrExtract; array slices must NOT (they are index subsets).
     let mut arrays: std::collections::HashSet<String> = std::collections::HashSet::new();
     collect_array_names(stmts, &mut arrays);
-    let before = LIFT_COUNT.load(Ordering::Relaxed);
+    let before = LIFT_COUNT.with(|c| c.get());
     for stmt in stmts.iter_mut() {
         // The OFFER, enforced: a rewrite may build a node this target cannot
         // render (every site is filtered by `offered()`, but a site can also
@@ -91,10 +107,34 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
             *stmt = keep;
         }
     }
-    let after = LIFT_COUNT.load(Ordering::Relaxed);
+    let after = LIFT_COUNT.with(|c| c.get());
     if after > before {
     }
     after > before
+}
+
+/// The EXACT bytes of a compile-time literal: a plain string, or an
+/// interpolation whose every part is a literal (a here-string's target can
+/// arrive as `"x:y:z"`, one Lit part). A read — even of a variable that holds
+/// a constant — is not literal: its value is a runtime fact.
+fn literal_text(e: &IrExpr) -> Option<String> {
+    match e {
+        IrExpr::Str(s, _) => Some(s.clone()),
+        IrExpr::Interpolate(parts)
+            if !parts.is_empty() && parts.iter().all(|p| matches!(p, InterpPart::Lit(_))) =>
+        {
+            Some(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        InterpPart::Lit(s) => s.as_str(),
+                        _ => unreachable!(),
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// The first Ext-node tag in `stmt` that the current target does not
@@ -134,7 +174,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
             if supported {
                 written.sort();
                 written.dedup();
-                let k = LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                let k = next_seq();
                 let mut out_stmts: Vec<IrStmt> = Vec::new();
                 for (i, v) in written.iter().enumerate() {
                     // save current value (" " model: never-assigned reads "")
@@ -158,7 +198,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                     });
                 }
                 *stmt = IrStmt::Block(out_stmts);
-                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                next_seq();
                 return;
             }
         }
@@ -170,7 +210,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
     if emit {
         if let Some(repl) = try_normalize_construct_stmt(stmt) {
             *stmt = repl;
-            LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+            next_seq();
             return;
         }
         // `(( x > 3 ))` / `let "x > 3"` in If/While CONDITION position →
@@ -195,7 +235,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                     if let Some(text) = text_opt {
                         if let Some(repl) = let_cond_from_text(&text) {
                             *cond = repl;
-                            LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                            next_seq();
                         }
                     }
                 }
@@ -206,14 +246,14 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
         // ShIR pipeline: IrExpr::Call { func: "pipeline", args: [Array(stages)] }
         IrStmt::Expr(IrExpr::Call { func, args }) if func == "pipeline" => {
             if let [IrExpr::Array(stages)] = args.as_slice() {
-                if stages.len() == 2 {
+                if stages.len() >= 2 {
                     // `cat F | <reducible>` — cat contributes a FILE source;
                     // rewrite stage1 body to the file-arg command shape so
                     // the file-source reductions below apply uniformly.
                     if let [IrExpr::Arrow(b1), IrExpr::Arrow(b2)] = stages.as_slice() {
                         if let Some(repl) = try_lower_cat_pipe(b1, b2) {
                             *stmt = repl;
-                            LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                            next_seq();
                             return;
                         }
                     }
@@ -223,7 +263,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                         if let [IrExpr::Arrow(b1), IrExpr::Arrow(b2)] = stages.as_slice() {
                             if let Some(repl) = try_lower_find_wc(b1, b2) {
                                 *stmt = repl;
-                                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                                next_seq();
                                 return;
                             }
                         }
@@ -234,22 +274,22 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                         if let [IrExpr::Arrow(b1), IrExpr::Arrow(b2)] = stages.as_slice() {
                             if let Some(repl) = try_lower_grep_cut(b1, b2) {
                                 *stmt = repl;
-                                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                                next_seq();
                                 return;
                             }
                             if let Some(repl) = try_lower_grep_text_cmd(b1, b2) {
                                 *stmt = repl;
-                                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                                next_seq();
                                 return;
                             }
                             if let Some(repl) = try_lower_grep_count(b1, b2) {
                                 *stmt = repl;
-                                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                                next_seq();
                                 return;
                             }
                             if let Some(repl) = try_lower_grep_wc(b1, b2) {
                                 *stmt = repl;
-                                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                                next_seq();
                                 return;
                             }
                         }
@@ -258,7 +298,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                         if let Some((replacement, already_nl)) = try_lower_pipeline(stages, true) {
                             // A statement-level pipeline PRINTS its result.
                             *stmt = with_status_zero(IrStmt::Output { value: replacement, newline: !already_nl, target: None });
-                            LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                            next_seq();
                             return;
                         }
                     }
@@ -276,14 +316,14 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
         // stdout is consumed rather than printed, so it is not this arm's
         // "print the reduced value" contract.
         IrStmt::Pipeline { stages, capture: None, last_output: None, .. } if emit => {
-            if let [b1, b2] = stages.as_slice() {
-                if let Some((replacement, already_nl)) = try_lower_pipeline_bodies(b1, b2, true) {
+            {
+                if let Some((replacement, already_nl)) = try_lower_chain(stages, true) {
                     *stmt = with_status_zero(IrStmt::Output {
                         value: replacement,
                         newline: !already_nl,
                         target: None,
                     });
-                    LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                    next_seq();
                     return;
                 }
             }
@@ -291,11 +331,28 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
         // Here-string/here-doc: `cmd <<< "text"` — the text is the fd-0
         // redirect target, the command is the inner stage.
         IrStmt::Redirect { inner, redirects } => {
-            // Find a here-string / heredoc on fd 0 → the input text
-            if let Some(text_ir) = redirects.iter().find_map(|r| {
+            // The reductions below replace the whole STATEMENT with an
+            // Output (they print a value), so they only hold when the only
+            // redirect is the fd-0 here-text. `cat > f <<EOF` writes a FILE:
+            // printing its content instead lost the write.
+            let only_here_input = redirects.iter().all(|r| {
+                r.fd == Some(0) && (r.mode == "herestring" || r.mode == "heredoc")
+            });
+            // Find a here-string / heredoc on fd 0 → the input text (and
+            // whether it is a here-string: a heredoc body is only expanded by
+            // the shell, so a few folds must not treat it as literal bytes).
+            let here_mode = redirects.iter().find_map(|r| {
                 if r.fd == Some(0) && (r.mode == "herestring" || r.mode == "heredoc") {
-                    Some(r.target.clone())
+                    Some(r.mode.clone())
                 } else { None }
+            });
+            if only_here_input {
+            if let Some((text_ir, here_string)) = here_mode.and_then(|m| {
+                redirects.iter().find_map(|r| {
+                    if r.fd == Some(0) && r.mode == m {
+                        Some((r.target.clone(), m == "herestring"))
+                    } else { None }
+                })
             }) {
                 // Try to lower the inner command against the here-text
                 if let [IrStmt::Expr(IrExpr::Call { func, args })] = inner.as_slice() {
@@ -305,13 +362,14 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                                 if let Some(replacement) = try_lower_command(text_ir, name, cmd_args) {
 
                                     *stmt = with_status_zero(IrStmt::Output { value: replacement, newline: true, target: None });
-                                    LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                                    next_seq();
                                     return;
                                 }
                             }
                         }
                     }
                 }
+            }
             }
             // `wc -l < F` → STREAMING count: O(1) memory line loop, never
             // a whole-file read (docs shir-primitives.md §ForEachLine).
@@ -341,7 +399,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                             limit: None,
                             body: vec![IrStmt::Output { value: val, newline: true, target: None }],
                         })));
-                        LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        next_seq();
                         return;
                     }
                 }
@@ -358,7 +416,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                 if is_wc_l {
                     if let Some(path) = path {
                         if let Some(__s) = streaming_line_count(path, None) { *stmt = __s; }
-                        LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        next_seq();
                         return;
                     }
                 }
@@ -407,7 +465,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                                     target: None,
                                 }],
                             })));
-                            LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                            next_seq();
                             return;
                         }
                     }
@@ -439,7 +497,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                                 limit: None,
                                 body: vec![IrStmt::Output { value: val, newline: true, target: None }],
                             })));
-                            LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                            next_seq();
                             return;
                         }
                     }
@@ -468,7 +526,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                             let pat = IrExpr::Str(strs[0].to_string(), StrStyle::DoubleQuoted);
                             let path = IrExpr::Str(strs[1].to_string(), StrStyle::DoubleQuoted);
                             if let Some(__s) = streaming_line_count(path, Some(pat)) { *stmt = __s; }
-                            LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                            next_seq();
                             return;
                         }
                     }
@@ -512,8 +570,175 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                                 target: None,
                             }],
                         })));
-                        LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        next_seq();
                         return;
+                    }
+                }
+                // `sort [flags] FILE` (single FILE source) → SortLines over the
+                // file's contents read at runtime (Rust) / text (others). This
+                // lifts the standalone form; the piped form already lowers via
+                // try_lower_sort.
+                if emit && cmd == "sort" {
+                    // split args into flags and a single file operand
+                    let mut strs: Vec<String> = Vec::new();
+                    let mut all_str = true;
+                    for a in cmd_args.iter() {
+                        match a {
+                            IrExpr::Str(s, _) => strs.push(s.clone()),
+                            _ => { all_str = false; break; }
+                        }
+                    }
+                    if all_str {
+                        let mut files: Vec<String> = Vec::new();
+                        let mut flag_strs: Vec<String> = Vec::new();
+                        let mut bad = false;
+                        for s in &strs {
+                            if s.starts_with('-') {
+                                flag_strs.push(s.clone());
+                            } else {
+                                files.push(s.clone());
+                            }
+                        }
+                        if files.len() == 1 && !bad {
+                            // parse flags using the same rules as try_lower_sort
+                            let mut numeric = false;
+                            let mut reverse = false;
+                            let mut unique = false;
+                            let mut ignore_case = false;
+                            let mut sep: Option<String> = None;
+                            let mut field: Option<u32> = None;
+                            let mut fi = 0;
+                            let fstrs = flag_strs.clone();
+                            while fi < fstrs.len() {
+                                let s = fstrs[fi].as_str();
+                                match s {
+                                    "-n" => numeric = true,
+                                    "-r" => reverse = true,
+                                    "-u" => unique = true,
+                                    "-f" => ignore_case = true,
+                                    "-t" if fi + 1 < fstrs.len() => {
+                                        let sepstr = &fstrs[fi + 1];
+                                        if sepstr.chars().count() != 1 { bad = true; break; }
+                                        sep = Some(sepstr.clone());
+                                        fi += 1;
+                                    }
+                                    _ if s.starts_with("-k") && s.len() > 2 => {
+                                        if s[2..].contains(|c: char| !c.is_ascii_digit()) { bad = true; break; }
+                                        field = s[2..].parse::<u32>().ok();
+                                        if field == Some(0) { bad = true; break; }
+                                    }
+                                    _ if s.starts_with('-') && s.len() > 1 => {
+                                        for c in s[1..].chars() {
+                                            match c {
+                                                'n' => numeric = true,
+                                                'r' => reverse = true,
+                                                'u' => unique = true,
+                                                'f' => ignore_case = true,
+                                                _ => { bad = true; break; }
+                                            }
+                                            if bad { break; }
+                                        }
+                                        if bad { break; }
+                                    }
+                                    _ => { bad = true; break; }
+                                }
+                                fi += 1;
+                            }
+                            if !bad {
+                                let key = match (field, sep) {
+                                    (None, _) => String::new(),
+                                    (Some(n), Some(sep)) => format!("{sep}{n}"),
+                                    (Some(_), None) => { bad = true; String::new() }
+                                };
+                                if !bad && offered("SortLines") {
+                                    *stmt = with_status_zero(IrStmt::Output {
+                                        value: IrExpr::Ext(Box::new(SortLines {
+                                            text: IrExpr::Str(String::new(), StrStyle::DoubleQuoted),
+                                            source: Some(files.remove(0)),
+                                            key,
+                                            numeric,
+                                            reverse,
+                                            unique,
+                                            ignore_case,
+                                        })),
+                                        newline: false,
+                                        target: None,
+                                    });
+                                    next_seq();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                // `uniq [flags] FILE` (single FILE source) → UniqLines over the
+                // file's contents read at runtime (Rust) / text (others).
+                if emit && cmd == "uniq" {
+                    let mut strs: Vec<String> = Vec::new();
+                    let mut all_str = true;
+                    for a in cmd_args.iter() {
+                        match a {
+                            IrExpr::Str(s, _) => strs.push(s.clone()),
+                            _ => { all_str = false; break; }
+                        }
+                    }
+                    if all_str {
+                        let mut files: Vec<String> = Vec::new();
+                        let mut flag_strs: Vec<String> = Vec::new();
+                        let mut bad = false;
+                        for s in &strs {
+                            if s.starts_with('-') {
+                                flag_strs.push(s.clone());
+                            } else {
+                                files.push(s.clone());
+                            }
+                        }
+                        if files.len() == 1 && !bad {
+                            let mut count = false;
+                            let mut skip: i64 = 0;
+                            let mut fi = 0;
+                            let fstrs = flag_strs.clone();
+                            while fi < fstrs.len() {
+                                let s = fstrs[fi].as_str();
+                                match s {
+                                    "-c" => count = true,
+                                    "-s" => {
+                                        if fi + 1 >= fstrs.len() { bad = true; break; }
+                                        let n = &fstrs[fi + 1];
+                                        match n.parse::<i64>() {
+                                            Ok(v) if v >= 0 => { skip = v; fi += 1; }
+                                            _ => { bad = true; break; }
+                                        }
+                                    }
+                                    _ if s.starts_with("-s") && s.len() > 2 => {
+                                        match s[2..].parse::<i64>() {
+                                            Ok(v) if v >= 0 => skip = v,
+                                            _ => { bad = true; break; }
+                                        }
+                                    }
+                                    _ if s.starts_with('-') && s.len() > 1 => {
+                                        // combined forms like -cs3 not accepted
+                                        bad = true; break;
+                                    }
+                                    _ => { bad = true; break; }
+                                }
+                                fi += 1;
+                            }
+                            if !bad && offered("UniqLines") {
+                                *stmt = with_status_zero(IrStmt::Output {
+                                    value: IrExpr::Ext(Box::new(UniqLines {
+                                        text: IrExpr::Str(String::new(), StrStyle::DoubleQuoted),
+                                        source: Some(files.remove(0)),
+                                        skip,
+                                        count,
+                                    })),
+                                    newline: false,
+                                    target: None,
+                                });
+                                next_seq();
+                                return;
+                            }
+                        }
                     }
                 }
                 if emit && cmd == "find" {
@@ -521,7 +746,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                     // printing each entry path (streaming, no entry list).
                     if let Some(repl) = try_lower_find_stmt(cmd_args) {
                         *stmt = with_status_zero(repl);
-                        LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        next_seq();
                         return;
                     }
                 }
@@ -529,19 +754,19 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
                     if let Some(val) = try_lower_printf_repeat(cmd_args) {
                         // printf emits NO trailing newline.
                         *stmt = with_status_zero(IrStmt::Output { value: val, newline: false, target: None });
-                        LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        next_seq();
                         return;
                     }
                 }
                 if emit && (cmd == "basename" || cmd == "dirname") && !cmd_args.is_empty() {
                     let which = if cmd == "dirname" { "dirname" } else { "basename" };
-                    if let Some(text) = arg_to_expr(&cmd_args[0]) {
+                    if let Some(text) = path_operand(cmd_args).and_then(arg_to_expr) {
                         *stmt = with_status_zero(IrStmt::Output {
                             value: IrExpr::Ext(Box::new(PathName { text, which: which.to_string() })),
                             newline: true,
                             target: None,
                         });
-                        LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        next_seq();
                         return;
                     }
                 }
@@ -579,7 +804,7 @@ fn lower_stmt(stmt: &mut IrStmt, emit: bool, arrays: &std::collections::HashSet<
             // $? via SetChildError(0) for the provably-successful allowlist.
             if let Some(repl) = try_reduce_capture_assign(&*stmt, arrays) {
                 *stmt = repl;
-                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                next_seq();
                 return;
             }
             if let IrStmt::Assign { expr, .. } = stmt { lower_expr(expr, arrays); }
@@ -602,7 +827,7 @@ fn lower_expr(expr: &mut IrExpr, arrays: &std::collections::HashSet<String>) {
         IrExpr::Call { func, args } if func == "exec" || func == "builtin" => {
             if let Some(replacement) = try_normalize_let_cond(args) {
                 *expr = replacement;
-                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                next_seq();
                 return;
             }
             for a in args.iter_mut() { lower_expr(a, arrays); }
@@ -611,20 +836,21 @@ fn lower_expr(expr: &mut IrExpr, arrays: &std::collections::HashSet<String>) {
         IrExpr::Call { func, args } if func == "param" => {
             if let Some(replacement) = try_lower_param_len(args) {
                 *expr = replacement;
-                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                next_seq();
                 return;
             }
-            // ${p##*/} → PathName(basename), ${p%/*} → PathName(dirname)
-            if let Some(replacement) = try_lower_param_path(args) {
-                *expr = replacement;
-                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+            // `${p##*/}` / `${p%/*}` deliberately do NOT become PathName:
+            // the two are GLOB STRIPS (a trailing slash matches `*/`, so
+            // `${p##*/}` of "a/b/" is empty) while PathName promises GNU
+            // `basename`/`dirname` ("a/b/" → "b"). They stay `param`
+            // reads, which every backend renders with its own strip path.
+            // PathName is built only from REAL basename/dirname commands
+            // below and in `lower_stmt`.
             // ${var,,} → Case(lower), ${var^^} → Case(upper),
             // ${var:2:3} → SubStr(var, 2, 3)
             if let Some(replacement) = try_lower_param_op(args, arrays) {
                 *expr = replacement;
-                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                next_seq();
                 return;
             }
             for a in args.iter_mut() { lower_expr(a, arrays); }
@@ -640,13 +866,13 @@ fn lower_expr(expr: &mut IrExpr, arrays: &std::collections::HashSet<String>) {
                     if let [b1, b2] = stages.as_slice() {
                         if let Some(replacement) = try_lower_grep_cond(b1, b2) {
                             *expr = replacement;
-                            LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                            next_seq();
                             return;
                         }
                     }
                     if let Some((replacement, _)) = try_lower_pipeline(stages, false) {
                         *expr = replacement;
-                        LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        next_seq();
                         return;
                     }
                 }
@@ -656,7 +882,56 @@ fn lower_expr(expr: &mut IrExpr, arrays: &std::collections::HashSet<String>) {
         IrExpr::Arrow(body) => {
             for s in body.iter_mut() { lower_stmt(s, false, arrays); }
         }
-        IrExpr::Capture { expr: inner, .. } => lower_expr(inner, arrays),
+        // `$(echo … | cmd)` whose whole body is ONE pipeline: the node IS the
+        // captured value. `$(…)` strips trailing newlines and the fold's
+        // value already excludes the final one, so the subshell wrapper is
+        // dropped with it. Before this, a capture in a WORD position
+        // (`local y="$(…)"`, a case word, an echo operand) ran its body with
+        // emit=false, the statement-level pipeline arm never fired, and the
+        // whole capture stayed a `bash -c` spawn; a plain `x=$(…)` assignment
+        // only folded because its capture arrives without the Arrow wrapper.
+        IrExpr::Capture { expr: inner, .. } => {
+            if let IrExpr::Arrow(body) = inner.as_ref() {
+                if let [IrStmt::Expr(IrExpr::Call { func, args })] = body.as_slice() {
+                    if func == "pipeline" {
+                        if let [IrExpr::Array(stages)] = args.as_slice() {
+                            if stages.len() >= 2 {
+                                // `already_nl` marks a value that still ends in
+                                // its OWN final newline (RepeatStr, `yes | head`);
+                                // `$(…)` strips trailing newlines, so those keep
+                                // the capture (and its command) rather than
+                                // gaining a blank line at the consumer.
+                                if let Some((replacement, already_nl)) =
+                                    try_lower_pipeline(stages, false)
+                                {
+                                    if !already_nl {
+                                        *expr = replacement;
+                                        next_seq();
+                                        return;
+                                    }
+                                    // A value that ends in its own newline
+                                    // (`yes X | head -n K` → RepeatStr) still
+                                    // folds INTO a capture when the repeat is
+                                    // literal: `$(…)` strips exactly one
+                                    // trailing newline, so K copies of
+                                    // "X\n" minus that newline is the
+                                    // captured string. `$(yes Hi | head -n
+                                    // 3)` is "Hi\nHi\nHi" — the same fold
+                                    // the statement path already makes,
+                                    // without the trailing newline it keeps.
+                                    if let Some(trimmed) = capture_trim_one_newline(&replacement) {
+                                        *expr = trimmed;
+                                        next_seq();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            lower_expr(inner, arrays)
+        }
         IrExpr::Array(items) => { for i in items.iter_mut() { lower_expr(i, arrays); } }
         IrExpr::Interpolate(parts) => {
             for p in parts.iter_mut() {
@@ -671,7 +946,7 @@ fn lower_expr(expr: &mut IrExpr, arrays: &std::collections::HashSet<String>) {
         IrExpr::Call { func, args } if func == "getVar" => {
             if let Some(replacement) = try_lower_getvar_len(args) {
                 *expr = replacement;
-                LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                next_seq();
                 return;
             }
             for a in args.iter_mut() { lower_expr(a, arrays); }
@@ -685,12 +960,12 @@ fn lower_expr(expr: &mut IrExpr, arrays: &std::collections::HashSet<String>) {
             if let [IrExpr::Str(cmd, _), IrExpr::Array(cmd_args)] = args.as_slice() {
                 if (cmd == "basename" || cmd == "dirname") && !cmd_args.is_empty() {
                     let which = if cmd == "dirname" { "dirname" } else { "basename" };
-                    if let Some(text) = arg_to_expr(&cmd_args[0]) {
+                    if let Some(text) = path_operand(cmd_args).and_then(arg_to_expr) {
                         *expr = IrExpr::Ext(Box::new(PathName {
                             text,
                             which: which.to_string(),
                         }));
-                        LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        next_seq();
                         return;
                     }
                 }
@@ -712,15 +987,82 @@ fn lower_expr(expr: &mut IrExpr, arrays: &std::collections::HashSet<String>) {
 /// original command.
 fn try_lower_pipeline(stages: &[IrExpr], stmt_level: bool) -> Option<(IrExpr, bool)> {
     // Each stage is an Arrow function: Arrow([Stmt])
-    let stage1_body = match &stages[0] {
-        IrExpr::Arrow(body) => body.as_slice(),
-        _ => return None,
-    };
-    let stage2_body = match &stages[1] {
-        IrExpr::Arrow(body) => body.as_slice(),
-        _ => return None,
-    };
-    try_lower_pipeline_bodies(stage1_body, stage2_body, stmt_level)
+    let mut bodies: Vec<Vec<IrStmt>> = Vec::with_capacity(stages.len());
+    for s in stages {
+        match s {
+            IrExpr::Arrow(body) => bodies.push(body.clone()),
+            _ => return None,
+        }
+    }
+    try_lower_chain(&bodies, stmt_level)
+}
+
+/// One pipeline stage's command, when the stage body is exactly a single
+/// exec/builtin call (`tr X Y`, `sort`, `head -n 2`, …).
+fn stage_cmd(body: &[IrStmt]) -> Option<(String, Vec<IrExpr>)> {
+    match body {
+        [IrStmt::Expr(IrExpr::Call { func, args })] if func == "exec" || func == "builtin" => {
+            if let [IrExpr::Str(name, _), IrExpr::Array(a)] = args.as_slice() {
+                Some((name.clone(), a.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Is `cmd` an intermediate stage whose VALUE is still text (so the next
+/// stage can take it as its input)? `wc` yields a COUNT and `grep -q` a
+/// status — neither is a text value, so a pipeline that goes through one is
+/// not chained (the original command stays, which is exact).
+fn stage_keeps_text(cmd: &str) -> bool {
+    matches!(cmd, "tr" | "sed" | "sort" | "uniq" | "head" | "tail" | "cut" | "xargs")
+}
+
+/// Fold a pipeline of ANY length left-to-right: stage 1 produces the text,
+/// and every later stage reduces against the PREVIOUS stage's value, so
+/// `echo | tr | sort | head` reaches the four nodes the two-stage rewrites
+/// already build instead of shelling out for the whole pipeline.
+///
+/// The intermediate value EXCLUDES the final newline (the same convention
+/// every two-stage reduction uses — the enclosing `Output` supplies it), and
+/// each stage keeps its own `trailing_newline`/`is_literal` rule: a
+/// line-structured command (sort/uniq/sed) gets the same forced-literal
+/// source the two-stage path gives it, so its per-line rules are unchanged.
+fn try_lower_chain(bodies: &[Vec<IrStmt>], stmt_level: bool) -> Option<(IrExpr, bool)> {
+    if bodies.len() < 2 {
+        return None;
+    }
+    if bodies.len() == 2 {
+        return try_lower_pipeline_bodies(&bodies[0], &bodies[1], stmt_level);
+    }
+    let n = bodies.len();
+    let mut src = extract_text_from_stage(&bodies[0])?;
+    for (i, body) in bodies.iter().enumerate().skip(1) {
+        let last = i + 1 == n;
+        let (cmd_name, cmd_args) = stage_cmd(body)?;
+        if !last && !stage_keeps_text(&cmd_name) {
+            return None;
+        }
+        let line_structured = matches!(cmd_name.as_str(), "sort" | "uniq")
+            || (cmd_name == "sed" && sed_is_line_structured(&cmd_args));
+        let source = TextSource {
+            text: src.text.clone(),
+            trailing_newline: src.trailing_newline,
+            is_literal: line_structured || src.is_literal,
+        };
+        let value = lower_text_cmd(source, &cmd_name, &cmd_args, last && stmt_level)?;
+        if last {
+            return Some((value, false));
+        }
+        src = TextSource {
+            text: value,
+            trailing_newline: src.trailing_newline,
+            is_literal: false,
+        };
+    }
+    None
 }
 
 /// The reductions themselves, over the two stages' STATEMENT LISTS — the
@@ -854,6 +1196,34 @@ fn lower_text_cmd(source: TextSource, cmd_name: &str, cmd_args: &[IrExpr], stmt_
     // one regex application, no per-line loop), so they only fire when
     // the input is provably one line. cut/sed on a variable (or a
     // multi-line literal) fall back to the original command.
+    //
+    // RECORDED REFUSALS — the census still lists these programs as spawning,
+    // deliberately, because every alternative would change behaviour:
+    //  * `cut` with a DYNAMIC source — `echo "$s" | cut -d: -f1`
+    //    (examples/bench-cut.sh). `cut` splits EVERY line and extracts the
+    //    field per line; FieldExtract is one split-and-index over ONE line and
+    //    its spec proves only the single-line law. Rendering it for a
+    //    multi-line value would return the first line's fields and drop the
+    //    rest, so the dynamic shape stays refused instead of growing a
+    //    per-line contract the node does not have.
+    //  * `sed s///` — the Substitute node's `pattern` is a POSIX BRE (its spec
+    //    is over a COMPILED matcher, and no field records literalness), so an
+    //    arm cannot tell `s/=/:/` (examples/assign-in-args.sh) from
+    //    `s/[0-9]+/N/g` (examples/070_gnuisms_thorough.sh) at render time.
+    //    Rust has no regex engine in `std`, and an unrenderable node falls
+    //    through to the generic Ext path rather than back to the original
+    //    command, so Substitute stays UN-OFFERED for Rust: those programs keep
+    //    the exact `sed` instead of a mis-rendered subset.
+    //  * `head -c N` is a BYTE count while TakeLines is line-based (`bytes:
+    //    true` returns None in the renderer). Its bytes ARE reason-able about
+    //    when the source is a literal, so `try_lower_head_tail` folds the
+    //    exact slice and refuses when the slice would not end in '\n' (the
+    //    Output supplies that terminator): 070_gnuisms_thorough's
+    //    `printf 'abcdef' | head -c 3` writes "abc" with NO terminator, so it
+    //    keeps its command.
+    //  * `wc -L` counts the longest line's DISPLAY WIDTH (GNU: character
+    //    count under the locale), and no node models it — `try_lower_wc`
+    //    lowers only -c/-m/-l/-w, so `wc -L` keeps its command.
     let single_line_literal = is_literal
         && matches!(&text, IrExpr::Str(t, _) if !t.contains('\n'));
     match cmd_name {
@@ -861,8 +1231,8 @@ fn lower_text_cmd(source: TextSource, cmd_name: &str, cmd_args: &[IrExpr], stmt_
         // tr / wc / head / tail operate on the WHOLE text (char maps,
         // counts, line slices) — multi-line variable sources are safe.
         "tr" if trailing_newline => try_lower_tr(text, cmd_args),
-        "head" if trailing_newline => try_lower_head_tail(text, cmd_args, false),
-        "tail" if trailing_newline => try_lower_head_tail(text, cmd_args, true),
+        "head" if trailing_newline => try_lower_head_tail(text, trailing_newline, cmd_args, false),
+        "tail" if trailing_newline => try_lower_head_tail(text, trailing_newline, cmd_args, true),
         "wc" => try_lower_wc(text, trailing_newline, cmd_args),
         "sed" if single_line_literal => try_lower_sed(text, cmd_args),
         "grep" if !stmt_level => try_lower_grep(text, cmd_args),
@@ -897,14 +1267,36 @@ struct TextSource {
 /// - a literal-only expression statement (a string / all-literal
 ///   interpolation) — NOT an arbitrary command; `paste | head` must not
 ///   reduce as if paste produced a literal string.
-/// - `printf` is REFUSED entirely: it adds NO trailing newline and its
-///   format string interprets `%` directives and backslash escapes, so
-///   treating the args as literal text mis-counts `printf x | wc -l`
-///   (bash: 0 — no newline; the naive lowering said 1).
+/// - `printf FMT ARGS…` when the whole invocation FOLDS to its bytes at IR
+///   time (`const_capture_fold::const_printf_output`: all-literal argv, no
+///   `-v`, no width/precision/flags, no `%c`/float, no format cycling). The
+///   escapes and conversions are already applied, so the consumer node sees
+///   exactly what bash wrote and the format's own trailing newline is
+///   recorded in `trailing_newline` — this is the guard the old blanket
+///   `printf` refusal stood in for (treating the ARGS as the output would
+///   mis-count `printf x | wc -l`, which is 0: no newline). Every `printf`
+///   whose bytes are NOT known at IR time is still refused.
 ///
 /// echo args may be literals OR variable reads (Var / param() / an
 /// interpolation) — `echo "$s" | cut` reduces with the read as the text.
 fn extract_text_from_stage(stmts: &[IrStmt]) -> Option<TextSource> {
+    // `printf FMT ARGS…` folded to its exact bytes (see this function's
+    // doc): a producer whose output is KNOWN, so the consumer's node
+    // reduces over what bash wrote. Sits ahead of the `echo` arm because
+    // `printf` is an exec call with the same shape but different output.
+    if let [IrStmt::Expr(e)] = stmts {
+        if let Some(raw) = crate::transforms::const_capture_fold::const_printf_output(e) {
+            let (text, trailing_newline) = match raw.strip_suffix('\n') {
+                Some(body) => (body.to_string(), true),
+                None => (raw, false),
+            };
+            return Some(TextSource {
+                text: IrExpr::Str(text, StrStyle::DoubleQuoted),
+                trailing_newline,
+                is_literal: true,
+            });
+        }
+    }
     match stmts {
         // echo ARGS → join args (with " ") as the text
         [IrStmt::Expr(IrExpr::Call { func, args })]
@@ -913,21 +1305,42 @@ fn extract_text_from_stage(stmts: &[IrStmt]) -> Option<TextSource> {
             if let [IrExpr::Str(name, _), IrExpr::Array(echo_args)] = args.as_slice() {
                 if name == "echo" {
                     let mut trailing_newline = true;
+                    let mut escapes = false;
                     let mut rest: &[IrExpr] = echo_args.as_slice();
                     // Leading flags: -n (no trailing newline), -E (default
-                    // escape behavior — a no-op), -e (REFUSE: would need
-                    // escape decoding to stay byte-exact).
+                    // escape behavior — a no-op), -e (INTERPRET escapes). The
+                    // last of -e/-E wins, as in bash.
                     while let Some(IrExpr::Str(flag, _)) = rest.first() {
                         match flag.as_str() {
                             "-n" => { trailing_newline = false; rest = &rest[1..]; }
-                            "-E" => { rest = &rest[1..]; }
-                            "-e" => return None,
+                            "-E" => { escapes = false; rest = &rest[1..]; }
+                            "-e" => { escapes = true; rest = &rest[1..]; }
                             _ => break,
                         }
                     }
-                    let text = join_echo_args(rest)?;
-                    let is_literal = matches!(text, IrExpr::Str(..));
+                    let mut text = join_echo_args(rest)?;
+                    let mut is_literal = matches!(text, IrExpr::Str(..));
+                    if escapes {
+                        // `echo -e` writes the DECODED bytes, so the escape
+                        // interpretation must happen here or the consumer
+                        // would see backslashes bash never wrote. Only an
+                        // all-literal argument list has known bytes; a
+                        // variable's content cannot be decoded at IR time.
+                        let raw = literal_text(&text)?;
+                        let decoded = decode_echo_escapes(&raw)?;
+                        text = IrExpr::Str(decoded, StrStyle::DoubleQuoted);
+                        is_literal = true;
+                    }
                     return Some(TextSource { text, trailing_newline, is_literal });
+                }
+                // `seq FIRST LAST [STEP]` (or `seq LAST`) with INTEGER
+                // literal operands: the exact lines it writes are known, so a
+                // downstream stage (`| head -3`, `| wc -l`, `| tr …`) reduces
+                // over them instead of spawning the producer. An empty range
+                // (`seq 1 0`) writes NOTHING — no trailing newline — which is
+                // exactly what `wc -l` must see.
+                if name == "seq" {
+                    return seq_text(echo_args);
                 }
             }
             None
@@ -943,6 +1356,135 @@ fn extract_text_from_stage(stmts: &[IrStmt]) -> Option<TextSource> {
         },
         _ => None,
     }
+}
+
+/// `seq` with integer literal operands → the exact text it writes.
+///
+/// `seq LAST`, `seq FIRST LAST`, `seq FIRST STEP LAST` (GNU's positional
+/// forms; a STEP of 0 is an error, and a reversed range prints nothing).
+/// Refuses anything else — a non-integer operand (`seq 0.5 2` prints 0.5, 1.5
+/// with `%g` formatting this does not reproduce), a flag (`-s`, `-f`, `-w`,
+/// `--equal-width`), or a range longer than the constant budget.
+fn seq_text(args: &[IrExpr]) -> Option<TextSource> {
+    let mut nums: Vec<i64> = Vec::with_capacity(3);
+    for a in args {
+        let s = literal_text(a)?;
+        nums.push(s.trim().parse::<i64>().ok()?);
+    }
+    let (first, step, last) = match nums.as_slice() {
+        [last] => (1, 1, *last),
+        [first, last] => (*first, 1, *last),
+        [first, step, last] => (*first, *step, *last),
+        _ => return None,
+    };
+    if step == 0 {
+        return None;
+    }
+    const MAX_LINES: i64 = 4096;
+    let mut lines: Vec<String> = Vec::new();
+    let mut v = first;
+    while (step > 0 && v <= last) || (step < 0 && v >= last) {
+        if lines.len() as i64 >= MAX_LINES {
+            return None;
+        }
+        lines.push(v.to_string());
+        v = v.checked_add(step)?;
+    }
+    // An EMPTY range writes no bytes at all — not even a newline.
+    let trailing_newline = !lines.is_empty();
+    Some(TextSource {
+        text: IrExpr::Str(lines.join("\n"), StrStyle::DoubleQuoted),
+        trailing_newline,
+        is_literal: true,
+    })
+}
+
+/// bash's `echo -e` escape interpretation, over an all-literal argument list.
+///
+/// Handles the escapes that produce fixed bytes: `\\a \\b \\e \\E \\f \\n
+/// \\r \\t \\v \\\\`, octal `\\0nnn` (and `\\nnn`) and `\\xHH`. An UNKNOWN
+/// escape is passed through as a backslash and the character, which is what
+/// bash does (`echo -e '\\q'` prints `\q`).
+///
+/// REFUSED: `\\c` (it also SUPPRESSES the rest of the output and the trailing
+/// newline — a control-flow effect, not a byte), `\\uXXXX`/`\\UXXXXXXXX`
+/// (locale-dependent encoding), and NUL (`\\0` with no digits) which a Rust
+/// `String` cannot hold.
+fn decode_echo_escapes(s: &str) -> Option<String> {
+    let cs: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] != '\\' {
+            out.push(cs[i]);
+            i += 1;
+            continue;
+        }
+        let c = *cs.get(i + 1)?;
+        i += 2;
+        match c {
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            'e' | 'E' => out.push('\u{1b}'),
+            'f' => out.push('\u{c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\u{b}'),
+            '\\' => out.push('\\'),
+            '0'..='7' => {
+                // Up to three octal digits, including this one.
+                let mut val: u32 = c.to_digit(8)?;
+                let mut n = 0;
+                while n < 2 {
+                    match cs.get(i).and_then(|d| d.to_digit(8)) {
+                        Some(d) => {
+                            val = val * 8 + d;
+                            i += 1;
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if val == 0 {
+                    // A bare `\0` is a NUL byte: not representable.
+                    return None;
+                }
+                out.push(char::from_u32(val)?);
+            }
+            'x' => {
+                let mut val: u32 = 0;
+                let mut n = 0;
+                while n < 2 {
+                    match cs.get(i).and_then(|d| d.to_digit(16)) {
+                        Some(d) => {
+                            val = val * 16 + d;
+                            i += 1;
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if n == 0 {
+                    // `\\x` with no hex digit is a literal backslash-x.
+                    out.push_str("\\x");
+                } else {
+                    // A NUL byte cannot live in a Rust `String`, and a shell
+                    // variable cannot hold one either — refuse the shape.
+                    if val == 0 {
+                        return None;
+                    }
+                    out.push(char::from_u32(val)?);
+                }
+            }
+            'c' | 'u' | 'U' => return None,
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Join echo's args with single spaces into one text expression. Args may
@@ -1043,9 +1585,28 @@ fn try_lower_cut(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
     if fields_str.is_empty() {
         return None;
     }
+    // Refusals, kept where the ORIGINAL command stays exact:
+    //  * `-c`/`-b` select CHARACTER/BYTE positions — a different node
+    //    (SubStrExtract) and a different unit than a field (
+    //    `cut -c` counts characters, so on multibyte input it is not a byte
+    //    slice either);
+    //  * `--complement` is modelled in the node's theory but the node carries
+    //    no complement field, so it cannot be rendered faithfully.
+    if args_str.iter().any(|a| *a == "-c" || *a == "-b" || a.starts_with("--")) {
+        return None;
+    }
 
-    // Parse field spec: "1", "1,3", "1-3", "1-3,5"
-    let fields = parse_field_spec(fields_str);
+    // Parse field spec: "1", "1,3", "1-3", "2-", "-3". The field COUNT is
+    // known whenever the text is a literal (the only shape that reaches here),
+    // which is what makes an open range (`-f2-`) and the empty-selection
+    // refusal decidable.
+    let field_count = literal_text(&text).map(|t| t.split(delimiter.as_str()).count());
+    let fields = parse_field_spec(fields_str, field_count)?;
+    // No field to print means cut prints NOTHING for this line — not a blank
+    // line — and the Output wrapping the node always writes a newline.
+    if fields.is_empty() {
+        return None;
+    }
 
     let mut node = FieldExtract {
         text: text,
@@ -1065,20 +1626,194 @@ fn try_lower_cut(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
     Some(IrExpr::Ext(Box::new(node)))
 }
 
-fn parse_field_spec(spec: &str) -> Vec<FieldRange> {
-    spec.split(',').filter_map(|part| {
-        if let Some((start, end)) = part.split_once('-') {
-            let s: u32 = start.parse().ok()?;
-            let e: u32 = end.parse().ok()?;
-            Some(FieldRange::Range { start: s, end: e })
+/// `cut -f LIST` → the ascending, de-duplicated list of 1-based indices cut
+/// selects (GNU: the output follows the INPUT order, so `-f3,1` and `-f1,3`
+/// agree), clamped to the fields the line actually has.
+///
+/// `count` is the line's field count when the text is a literal. It turns an
+/// open range (`-f2-`) into its members and drops indices past the end; both
+/// are what GNU cut does (`cut -d: -f1-5` on `a:b` prints `a:b`).
+///
+/// Refuses (None) — the caller keeps the command — on anything whose meaning
+/// the node does not cover: a non-numeric part, field 0 (`cut -f0` is an
+/// error), or a reversed range (`-f4-2` is an error, not an empty set).
+/// A repeat node whose value is a KNOWN string of repetitions → the same
+/// value with ONE trailing newline removed (what `$(…)` does). None for any
+/// other node (an unknown count, a non-literal unit, a unit not ending in
+/// "\n").
+fn capture_trim_one_newline(e: &IrExpr) -> Option<IrExpr> {
+    let IrExpr::Ext(n) = e else { return None };
+    if n.tag() != "RepeatStr" {
+        return None;
+    }
+    let r = n.as_any().downcast_ref::<crate::shir_nodes::RepeatStr>()?;
+    let unit = literal_text(&r.text)?;
+    let body = unit.strip_suffix('\n')?;
+    let k: i64 = match &r.count {
+        IrExpr::Int(k) => *k,
+        _ => return None,
+    };
+    if k < 0 {
+        return None;
+    }
+    let mut out = String::new();
+    for i in 0..k {
+        if i + 1 < k {
+            out.push_str(&unit);
         } else {
-            let n: u32 = part.parse().ok()?;
-            Some(FieldRange::Single(n))
+            out.push_str(body);
         }
-    }).collect()
+    }
+    Some(IrExpr::Str(out, StrStyle::DoubleQuoted))
+}
+
+fn parse_field_spec(spec: &str, count: Option<usize>) -> Option<Vec<FieldRange>> {
+    let mut idx: Vec<u32> = Vec::new();
+    for part in spec.split(',') {
+        if part.is_empty() {
+            return None;
+        }
+        let (start, end) = match part.split_once('-') {
+            Some((a, b)) => {
+                let start: u32 = if a.is_empty() { 1 } else { a.parse().ok()? };
+                let end: u32 = if b.is_empty() {
+                    match count {
+                        Some(c) => c as u32,
+                        // An open range over an unknown length is not a
+                        // finite index list — leave it to the runtime.
+                        None => return None,
+                    }
+                } else {
+                    b.parse().ok()?
+                };
+                // `cut -f5-` over a 3-field line is VALID and selects
+                // nothing (unlike the reversed `-f4-2`, which is an error).
+                if b.is_empty() && start > end {
+                    continue;
+                }
+                (start, end)
+            }
+            None => {
+                let n: u32 = part.parse().ok()?;
+                (n, n)
+            }
+        };
+        if start == 0 || end == 0 || end < start {
+            return None;
+        }
+        for n in start..=end {
+            if !idx.contains(&n) {
+                idx.push(n);
+            }
+        }
+    }
+    idx.sort_unstable();
+    if let Some(c) = count {
+        idx.retain(|n| (*n as usize) <= c);
+    }
+    Some(idx.into_iter().map(FieldRange::Single).collect())
 }
 
 // ── tr ───────────────────────────────────────────────────────────────
+
+/// The ASCII members of a `tr` POSIX class (see `expand_tr_set`). `tr` classes are BYTE sets: glibc's
+/// `tr` does not expand them multibyte, so `[:upper:]` is exactly A-Z even in a
+/// UTF-8 locale (measured: `tr '[:lower:]' '[:upper:]'` leaves É untouched).
+/// A class this table does not carry — `[:space:]` (its members include the
+/// newline the fold cannot represent), `[:alpha:]`, `[:punct:]`, … — stays
+/// refused rather than being approximated.
+fn tr_class_members(s: &str) -> Option<&'static str> {
+    match s {
+        "[:lower:]" => Some("abcdefghijklmnopqrstuvwxyz"),
+        "[:upper:]" => Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        "[:digit:]" => Some("0123456789"),
+        _ => None,
+    }
+}
+
+/// Expand `tr`'s RANGE syntax into the literal member set the node's
+/// `from`/`to` fields promise (`tr_expand` in the node's theory). `a-z` is
+/// 26 members, `z-a` is the same range DESCENDING (GNU accepts it), and a
+/// dash with no character on either side is a literal dash (`-abc`, `abc-`,
+/// `a-c-e`). The C escapes this expansion owns are `\n \t \r \a \b \f \v`
+/// and `\\`; an escape it does not own (`\012` octal, `\xHH`, `[=c=]`) or a
+/// non-ASCII range endpoint refuses (None), so the original command is kept
+/// (exact everywhere) rather than guessed.
+fn expand_tr_set(s: &str) -> Option<String> {
+    if s.contains("[:") {
+        // Only a WHOLE-SET class is modelled; a class mixed into a larger set
+        // (`a[:digit:]`) is still refused.
+        return tr_class_members(s).map(|m| m.to_string());
+    }
+    let decoded = decode_tr_escapes(s)?;
+    // A RANGE endpoint that arrived as an escape (`tr 'a-\n' x`) is not a
+    // member-set question any more — which side of the range the escape
+    // denotes, and whether a reversed range is even accepted, is the
+    // runtime's call. Dash-free sets (the `\n` translation that matters)
+    // still expand, so only that ambiguity stays refused.
+    if s.contains('\\') && decoded.contains('-') {
+        return None;
+    }
+    let s = decoded.as_str();
+    let cs: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < cs.len() {
+        if i + 2 < cs.len() && cs[i + 1] == '-' {
+            let (a, b) = (cs[i], cs[i + 2]);
+            if !(a.is_ascii() && b.is_ascii()) {
+                return None;
+            }
+            let (lo, hi) = (a as u32, b as u32);
+            if lo <= hi {
+                for c in lo..=hi {
+                    out.push(char::from_u32(c)?);
+                }
+            } else {
+                let mut c = lo;
+                loop {
+                    out.push(char::from_u32(c)?);
+                    if c == hi {
+                        break;
+                    }
+                    c -= 1;
+                }
+            }
+            i += 3;
+        } else {
+            out.push(cs[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Decode the ESCAPE sequences POSIX `tr` defines for a set: `\n \t \r \a
+/// \b \f \v \\`. Anything else (octal `\101`, `\0`, a trailing `\`) REFUSES:
+/// the node's `from`/`to` are MEMBER CHARACTERS, so an escape this function
+/// cannot decode exactly must keep the runtime path instead of guessing.
+fn decode_tr_escapes(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match it.next()? {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'v' => '\u{b}',
+            '\\' => '\\',
+            _ => return None,
+        });
+    }
+    Some(out)
+}
 
 fn try_lower_tr(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
     let args_str: Vec<&str> = args.iter().filter_map(|a| {
@@ -1119,58 +1854,45 @@ fn try_lower_tr(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
         return None;
     }
 
-    // POSIX character classes: tr '[:upper:]' '[:lower:]' is a CASE
-    // transform, NOT a literal char map ("[:upper:]" is a class, not chars).
-    // Other classes ([:digit:], [:space:], ...) can't be a literal CharTranslate
-    // — leave them to the runtime.
-    if from.contains("[:") || to.contains("[:") {
-        if !delete && !squeeze && from == "[:upper:]" && to == "[:lower:]" {
-            return Some(IrExpr::Ext(Box::new(CaseTransform { text, upper: false })))
-                .filter(|_| offered("CaseTransform"));
-        }
-        if !delete && !squeeze && from == "[:lower:]" && to == "[:upper:]" {
-            return Some(IrExpr::Ext(Box::new(CaseTransform { text, upper: true })))
-                .filter(|_| offered("CaseTransform"));
-        }
-        return None; // other class translations → runtime
-    }
+    // CASE PAIRS ARE NOT `CaseTransform`. `tr` is a BYTE map, always: measured
+    // against this box, `printf 'Éé Aa' | tr '[:lower:]' '[:upper:]'` leaves
+    // both É and é untouched (byte map, in a UTF-8 locale and in LC_ALL=C),
+    // while Rust's `to_uppercase()` maps the CODE POINT ("ÉÉ AA"). So `tr`
+    // case pairs — the `a-z`/`A-Z` ranges and the `[:lower:]`/`[:upper:]`
+    // classes alike — lower to the general CharTranslate, whose model IS the
+    // per-byte map (`tr_expand` + `map_of`, TextOps#char_translate_sound), and
+    // whose Rust arm spells `chars().map(..)`: for an ASCII from/to set every
+    // non-ASCII char is a fixed point, exactly as `tr` behaves.
+    // CaseTransform stays for the BASH PARAMETER ops `${v^^}`/`${v,,}`, which
+    // DO case-map code points — that is what the node's renderer (and bash)
+    // do, and why the two sources must not share a node.
 
-    // POSIX character classes: tr '[:upper:]' '[:lower:]' is a CASE
-    // transform, NOT a literal char map ("[:upper:]" is a class, not chars).
-    // Other classes ([:digit:], [:space:], ...) can't be a literal CharTranslate
-    // — leave them to the runtime.
-    if from.contains("[:") || to.contains("[:") {
-        if !delete && !squeeze && from == "[:upper:]" && to == "[:lower:]" {
-            return Some(IrExpr::Ext(Box::new(CaseTransform { text, upper: false })))
-                .filter(|_| offered("CaseTransform"));
-        }
-        if !delete && !squeeze && from == "[:lower:]" && to == "[:upper:]" {
-            return Some(IrExpr::Ext(Box::new(CaseTransform { text, upper: true })))
-                .filter(|_| offered("CaseTransform"));
-        }
-        return None; // other class translations → runtime
-    }
+    // The node's `from`/`to` are the EXPANDED member sets (ranges and
+    // classes are the lowering's job, not the renderer's).
+    let from = expand_tr_set(from)?;
+    let to = if to.is_empty() { String::new() } else { expand_tr_set(to)? };
 
-    // Special case: tr 'a-z' 'A-Z' (case transform)
-    if !delete && !squeeze && from == "a-z" && to == "A-Z" {
-        return Some(IrExpr::Ext(Box::new(CaseTransform {
-            text: text,
-            upper: true,
-        })))
-        .filter(|_| offered("CaseTransform"));
+    // A from-set that contains the NEWLINE is a newline-MAPPING `tr`, and the
+    // pipeline fold hands a stage its input WITHOUT the final newline (the
+    // enclosing `Output` supplies exactly one). That convention is exact only
+    // when the map leaves a newline a newline: `tr '\n' ' '` turns it into a
+    // SPACE that the enclosing newline does not replace — measured: bash gives
+    // `seq: 1 2 3 ` (trailing space, `$(\342\200\246)` strips newlines only)
+    // while the dropped newline gives `seq: 1 2 3`. So a map to some other
+    // char, and `-d`/`-s` (which change whether a newline survives at all),
+    // keep the command — the case is rare and the command is exact.
+    if from.contains('\n') {
+        let nl_is_fixed_point = !delete && !squeeze
+            && from.chars().position(|c| c == '\n')
+                .and_then(|at| to.chars().nth(at)) == Some('\n');
+        if !nl_is_fixed_point {
+            return None;
+        }
     }
-    if !delete && !squeeze && from == "A-Z" && to == "a-z" {
-        return Some(IrExpr::Ext(Box::new(CaseTransform {
-            text: text,
-            upper: false,
-        })))
-        .filter(|_| offered("CaseTransform"));
-    }
-
     Some(IrExpr::Ext(Box::new(CharTranslate {
-        text: text,
-        from: from.to_string(),
-        to: to.to_string(),
+        text,
+        from,
+        to,
         delete,
         squeeze,
     })))
@@ -1178,10 +1900,21 @@ fn try_lower_tr(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
 
 // ── head / tail ──────────────────────────────────────────────────────
 
-fn try_lower_head_tail(text: IrExpr, args: &[IrExpr], from_end: bool) -> Option<IrExpr> {
+fn try_lower_head_tail(
+    text: IrExpr,
+    source_trailing_newline: bool,
+    args: &[IrExpr],
+    from_end: bool,
+) -> Option<IrExpr> {
     let args_str: Vec<&str> = args.iter().filter_map(|a| {
         if let IrExpr::Str(s, _) = a { Some(s.as_str()) } else { None }
     }).collect();
+    // Every argv word must be a LITERAL: a dynamic count (`head -n "$max"`)
+    // used to vanish from `args_str` and leave the default 10 in place, which
+    // folds to a fixed take of 10 lines — a silently wrong program.
+    if args_str.len() != args.len() {
+        return None;
+    }
 
     let mut count_str = "10"; // default
     let mut bytes = false;
@@ -1201,16 +1934,53 @@ fn try_lower_head_tail(text: IrExpr, args: &[IrExpr], from_end: bool) -> Option<
             if rest.starts_with('c') { bytes = true; count_str = &rest[1..]; }
             else { count_str = rest; }
         } else {
-            count_str = args_str[i];
+            // A BARE word here is an OPERAND (a file), never a count: `-n N`
+            // consumed its value above. `head -1 a b` is the multi-file header
+            // form — and the old code took its LAST word as the count, so it
+            // rendered `1` where bash prints a header per file plus errors.
+            // The operand forms keep their command.
+            return None;
         }
         i += 1;
     }
-
-    // `head -c` / `tail -c` take BYTES; the as-built TakeLines renderers
-    // slice LINES (split('\n')…join) — a byte count would mis-render, so
-    // it falls back to the original command.
-    if bytes {
+    // A count the node cannot express keeps the command. `TakeLines` counts
+    // lines from one end; `tail -n +2` counts from the START and `head -n -2`
+    // means all but the last two, so neither is that node. The check is
+    // PLAIN DIGITS on purpose: `str::parse::<i64>` accepts a sign, so `+2`
+    // parsed to 2 and folded `tail -n +2` to "last 2 lines" — right for a
+    // 3-line input and wrong for a 5-line one.
+    if count_str.is_empty() || !count_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
+    }
+
+    // `head -c` / `tail -c` take BYTES; TakeLines slices LINES, so a byte
+    // count cannot ride the node (`bytes: true` has no render arm on any
+    // backend). A LITERAL source's bytes are known, though, so the slice is a
+    // constant — but only when the result can be spelled as a statement
+    // VALUE: `head -c`/`tail -c` print raw bytes with no terminator, while the
+    // Output wrapping the fold always appends '\n'. So the slice must end in
+    // '\n' (strip it; the Output restores it) and must land on a UTF-8
+    // boundary (the value is a `String`). `printf 'abcdef' | head -c 3`
+    // therefore keeps its command: bash writes "abc" with no newline.
+    if bytes {
+        let n: i64 = count_str.parse().ok()?;
+        if n <= 0 {
+            return None;
+        }
+        let mut full = literal_text(&text)?;
+        if source_trailing_newline {
+            full.push('\n');
+        }
+        let all = full.as_bytes();
+        let n = n as usize;
+        let slice = if from_end {
+            &all[all.len().saturating_sub(n)..]
+        } else {
+            &all[..n.min(all.len())]
+        };
+        let slice = std::str::from_utf8(slice).ok()?;
+        let body = slice.strip_suffix('\n')?;
+        return Some(IrExpr::Str(body.to_string(), StrStyle::DoubleQuoted));
     }
 
     let count = count_str.parse::<i64>().ok().map(|n| IrExpr::Int(n))
@@ -1233,6 +2003,26 @@ fn try_lower_wc(text: IrExpr, trailing_newline: bool, args: &[IrExpr]) -> Option
     //   wc -c / wc -m  → StrLen (text.length)
     //   wc -l          → LineCount (split('\n').length)
     //   wc -w          → WordCount (split(/\s+/).length)
+    // An OPERAND (`wc -l f`) makes wc read that FILE, not the text this lift
+    // hands the node — and the old flag filter silently DROPPED it, folding a
+    // per-file count to a count of the pipe (a silently wrong program). Every
+    // argv word must be a literal FLAG; any other word, literal or dynamic,
+    // keeps the command.
+    for a in args {
+        let word = match a {
+            IrExpr::Str(s, _) => Some(s.as_str()),
+            IrExpr::Interpolate(parts) if parts.len() == 1 => match &parts[0] {
+                InterpPart::Lit(s) => Some(s.as_str()),
+                _ => None,
+            },
+            _ => None,
+        };
+        match word {
+            Some(w) if w.starts_with('-') => {}
+            _ => return None,
+        }
+    }
+
     let flags: Vec<&str> = args.iter().filter_map(|a| {
         match a {
             IrExpr::Str(s, _) => Some(s.as_str()),
@@ -1437,6 +2227,7 @@ fn try_lower_sort(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
     };
     Some(IrExpr::Ext(Box::new(SortLines {
         text,
+        source: None,
         key,
         numeric,
         reverse,
@@ -1476,7 +2267,7 @@ fn try_lower_uniq(text: IrExpr, args: &[IrExpr]) -> Option<IrExpr> {
         }
         i += 1;
     }
-    Some(IrExpr::Ext(Box::new(UniqLines { text, skip, count })))
+    Some(IrExpr::Ext(Box::new(UniqLines { text, source: None, skip, count })))
 }
 
 // ── xargs (trim) ─────────────────────────────────────────────────────
@@ -1542,29 +2333,38 @@ fn try_lower_param_len(args: &[IrExpr]) -> Option<IrExpr> {
 mod tests {
     use super::*;
 
+    // The spec is now expanded to its FIELD INDICES (a range is the members the
+    // line has, in input order) — the shape the renderers emit — instead of
+    // keeping `Range` nodes. Same selection, one representation.
     #[test]
     fn parse_simple_field_spec() {
-        let fields = parse_field_spec("2");
+        let fields = parse_field_spec("2", None).unwrap();
         assert_eq!(fields, vec![FieldRange::Single(2)]);
     }
 
     #[test]
     fn parse_multi_field_spec() {
-        let fields = parse_field_spec("1,3");
+        let fields = parse_field_spec("1,3", None).unwrap();
         assert_eq!(fields, vec![FieldRange::Single(1), FieldRange::Single(3)]);
     }
 
     #[test]
     fn parse_range_field_spec() {
-        let fields = parse_field_spec("1-3");
-        assert_eq!(fields, vec![FieldRange::Range { start: 1, end: 3 }]);
+        let fields = parse_field_spec("1-3", None).unwrap();
+        assert_eq!(fields, vec![
+            FieldRange::Single(1),
+            FieldRange::Single(2),
+            FieldRange::Single(3),
+        ]);
     }
 
     #[test]
     fn parse_mixed_field_spec() {
-        let fields = parse_field_spec("1-3,5");
+        let fields = parse_field_spec("1-3,5", None).unwrap();
         assert_eq!(fields, vec![
-            FieldRange::Range { start: 1, end: 3 },
+            FieldRange::Single(1),
+            FieldRange::Single(2),
+            FieldRange::Single(3),
             FieldRange::Single(5),
         ]);
     }
@@ -1712,23 +2512,47 @@ mod tests {
     // ── tr compositions ──────────────────────────────────────────────
 
     #[test]
-    fn tr_range_upper_is_case_transform() {
+    // `tr`'s case pairs are a BYTE map, not `CaseTransform`: measured on this
+    // box, `printf 'Éé Aa' | tr '[:lower:]' '[:upper:]'` leaves É and é alone
+    // (and Rust's `to_uppercase()` gives "ÉÉ AA") — see the comment in
+    // `try_lower_tr`. Both sources lower to the general CharTranslate.
+    #[test]
+    fn tr_range_upper_is_a_byte_map() {
         let r = try_lower_tr(st("hi"), &[st("a-z"), st("A-Z")]).unwrap();
         let IrExpr::Ext(n) = &r else { panic!() };
-        assert!(n.as_any().downcast_ref::<CaseTransform>().unwrap().upper);
+        assert!(n.as_any().downcast_ref::<CaseTransform>().is_none(), "tr is not a case node");
+        let x = n.as_any().downcast_ref::<CharTranslate>().unwrap();
+        assert_eq!(x.from, "abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(x.to, "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
     }
 
     #[test]
-    fn tr_posix_class_case_transform() {
+    fn tr_posix_class_expands_to_ascii_members() {
         let r = try_lower_tr(st("hi"), &[st("[:lower:]"), st("[:upper:]")]).unwrap();
         let IrExpr::Ext(n) = &r else { panic!() };
-        assert!(n.as_any().downcast_ref::<CaseTransform>().unwrap().upper);
+        let x = n.as_any().downcast_ref::<CharTranslate>().unwrap();
+        assert_eq!(x.from, "abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(x.to, "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
     }
 
     #[test]
-    fn tr_other_posix_class_not_reduced() {
-        // [:digit:] is a class, not literal chars — falls back to the runtime.
-        assert!(try_lower_tr(st("hi"), &[st("[:digit:]"), st("x")]).is_none());
+    fn tr_digit_class_is_a_byte_map() {
+        let r = try_lower_tr(st("a1b"), &[st("[:digit:]"), st("x")]).unwrap();
+        let IrExpr::Ext(n) = &r else { panic!() };
+        let x = n.as_any().downcast_ref::<CharTranslate>().unwrap();
+        assert_eq!(x.from, "0123456789");
+        assert_eq!(x.to, "x");
+    }
+
+    #[test]
+    fn tr_unmodelled_posix_class_not_reduced() {
+        // [:alpha:] / [:space:] are locale sets this table does not own (and
+        // [:space:] contains the newline the fold cannot carry) — the command
+        // stays.
+        assert!(try_lower_tr(st("hi"), &[st("[:alpha:]"), st("x")]).is_none());
+        assert!(try_lower_tr(st("hi"), &[st("[:space:]"), st("_x")]).is_none());
+        // A class MIXED into a larger set is not modelled either.
+        assert!(try_lower_tr(st("hi"), &[st("a[:digit:]"), st("x")]).is_none());
     }
 
     #[test]
@@ -1739,6 +2563,28 @@ mod tests {
         assert_eq!(ct.from, "abc");
         assert_eq!(ct.to, "xyz");
         assert!(!ct.delete && !ct.squeeze);
+    }
+
+    #[test]
+    fn tr_ranges_expand_before_the_node_is_built() {
+        // The node promises the EXPANDED sets: `tr 'a-c' 'x'` is the map
+        // a→x, b→x, c→x (SET2's last member repeats), not three literal
+        // characters `a`, `-`, `c`.
+        let r = try_lower_tr(st("abc"), &[st("a-c"), st("x")]).unwrap();
+        let IrExpr::Ext(n) = &r else { panic!() };
+        let ct = n.as_any().downcast_ref::<CharTranslate>().unwrap();
+        assert_eq!(ct.from, "abc");
+        assert_eq!(ct.to, "x");
+        // A descending range is the same member set, reversed.
+        let r = try_lower_tr(st("abc"), &[st("c-a"), st("x")]).unwrap();
+        let IrExpr::Ext(n) = &r else { panic!() };
+        assert_eq!(n.as_any().downcast_ref::<CharTranslate>().unwrap().from, "cba");
+        // A leading/trailing dash is literal, not an incomplete range.
+        let r = try_lower_tr(st("abc"), &[st("a-c-e"), st("x")]).unwrap();
+        let IrExpr::Ext(n) = &r else { panic!() };
+        assert_eq!(n.as_any().downcast_ref::<CharTranslate>().unwrap().from, "abc-e");
+        // An escape means the runtime path (`\n`, `\012` are not ours).
+        assert!(try_lower_tr(st("a"), &[st("a-\\n"), st("x")]).is_none());
     }
 
     #[test]
@@ -1773,7 +2619,7 @@ mod tests {
 
     #[test]
     fn head_n_is_take_lines() {
-        let r = try_lower_head_tail(st("a\nb\nc"), &[st("-n"), st("2")], false).unwrap();
+        let r = try_lower_head_tail(st("a\nb\nc"), true, &[st("-n"), st("2")], false).unwrap();
         let IrExpr::Ext(n) = &r else { panic!() };
         let tl = n.as_any().downcast_ref::<TakeLines>().unwrap();
         assert_eq!(tl.count, IrExpr::Int(2));
@@ -1782,17 +2628,34 @@ mod tests {
 
     #[test]
     fn tail_n_is_take_lines_from_end() {
-        let r = try_lower_head_tail(st("a\nb"), &[st("-n"), st("1")], true).unwrap();
+        let r = try_lower_head_tail(st("a\nb"), true, &[st("-n"), st("1")], true).unwrap();
         let IrExpr::Ext(n) = &r else { panic!() };
         assert!(n.as_any().downcast_ref::<TakeLines>().unwrap().from_end);
     }
 
     #[test]
-    fn head_bytes_not_reduced() {
-        // head -c takes BYTES; the as-built TakeLines renderers slice
-        // LINES — a byte count must fall back (070_gnuisms: printf|head -c).
-        assert!(try_lower_head_tail(st("abcdef"), &[st("-c"), st("3")], false).is_none());
-        assert!(try_lower_head_tail(st("abcdef"), &[st("-c3")], true).is_none());
+    fn head_bytes_fold_only_when_the_slice_ends_in_a_newline() {
+        // `head -c`/`tail -c` write RAW bytes with no terminator, and the
+        // statement wrapper always appends '\n' — so only a slice that ends in
+        // '\n' (the wrapper restores it) can fold. A literal source's bytes are
+        // known, which is what makes the decision decidable.
+        let s = |v: &IrExpr| match v {
+            IrExpr::Str(t, _) => Some(t.clone()),
+            _ => None,
+        };
+        // Source "abc\ndef" + newline: the first 4 bytes are "abc\n".
+        let r = try_lower_head_tail(st("abc\ndef"), true, &[st("-c"), st("4")], false).unwrap();
+        assert_eq!(s(&r), Some("abc".to_string()));
+        // The last 2 bytes are "f\n".
+        let r = try_lower_head_tail(st("abc\ndef"), true, &[st("-c2")], true).unwrap();
+        assert_eq!(s(&r), Some("f".to_string()));
+        // `printf 'abcdef' | head -c 3` writes "abc" with NO terminator:
+        // refused (070_gnuisms keeps the command).
+        assert!(try_lower_head_tail(st("abcdef"), true, &[st("-c"), st("3")], false).is_none());
+        // The same, from a source that has no trailing newline at all.
+        assert!(try_lower_head_tail(st("abcdef"), false, &[st("-c3")], true).is_none());
+        // `-c 0` prints nothing; the empty slice has no '\n' to restore.
+        assert!(try_lower_head_tail(st("abc"), true, &[st("-c"), st("0")], false).is_none());
     }
 
     // ── wc trailing-newline semantics ────────────────────────────────
@@ -1887,7 +2750,22 @@ mod tests {
     fn tr_variable_source_reduces() {
         let r = lower_text_cmd(var_src(), "tr", &[st("a-z"), st("A-Z")], true).unwrap();
         let IrExpr::Ext(n) = &r else { panic!() };
-        assert!(n.as_any().downcast_ref::<CaseTransform>().is_some());
+        assert!(n.as_any().downcast_ref::<CharTranslate>().is_some());
+    }
+
+    #[test]
+    fn tr_newline_map_to_other_char_keeps_the_command() {
+        // The pipeline fold drops the source's final newline (the enclosing
+        // Output supplies one). `tr '\n' ' '` turns that newline into a SPACE
+        // which nothing replaces: bash `seq 1 3 | tr '\n' ' '` ends in a
+        // space, a folded CharTranslate would not. Keep the command.
+        assert!(try_lower_tr(st("hi"), &[st("\\n"), st(" ")]).is_none());
+        // `-d`/`-s` change whether a newline survives at all — same reason.
+        assert!(try_lower_tr(st("hi"), &[st("-d"), st("\\n")]).is_none());
+        assert!(try_lower_tr(st("hi"), &[st("-s"), st("\\n"), st(" ")]).is_none());
+        // Newline to newline IS a fixed point: the node is exact there.
+        let r = try_lower_tr(st("hi"), &[st("\\n"), st("\\n")]).unwrap();
+        assert!(matches!(&r, IrExpr::Ext(n) if n.as_any().downcast_ref::<CharTranslate>().is_some()));
     }
 
     #[test]
@@ -1927,22 +2805,153 @@ mod tests {
         assert!(matches!(&src.text, IrExpr::Str(s, _) if s == "x"), "-n is a flag, not text");
     }
 
+    // `-e` is no longer refused outright: the escape interpretation happens at
+    // IR time over an all-literal argument list, so the consumer stage sees the
+    // bytes bash wrote. A non-literal list still refuses (see
+    // `echo_e_with_a_variable_stays_a_command`).
     #[test]
-    fn echo_e_source_refused() {
-        // -e interprets escapes; treating the args as literal text would
-        // not be byte-exact.
-        assert!(extract_text_from_stage(&echo_stage(vec![st("-e"), st("a\\nb")])).is_none());
+    fn echo_e_source_is_decoded() {
+        let src = extract_text_from_stage(&echo_stage(vec![st("-e"), st("a\\nb")])).unwrap();
+        assert!(src.trailing_newline && src.is_literal);
+        assert!(matches!(&src.text, IrExpr::Str(t, _) if t == "a\nb"));
     }
 
     #[test]
-    fn printf_source_refused() {
-        // printf adds no trailing newline and interprets % directives:
-        // `printf x | wc -l` is 0 in bash — the old lowering said 1.
+    fn echo_e_with_a_variable_stays_a_command() {
+        // `echo -e "$v"` interprets escapes inside the VARIABLE's value, which
+        // is a runtime fact — the args are not literal bytes any more.
         let stage = vec![IrStmt::Expr(IrExpr::Call {
             func: "exec".to_string(),
-            args: vec![st("printf"), IrExpr::Array(vec![st("x")])],
+            args: vec![
+                st("echo"),
+                IrExpr::Array(vec![st("-e"), IrExpr::Var("v".to_string(), None)]),
+            ],
         })];
         assert!(extract_text_from_stage(&stage).is_none());
+    }
+
+    #[test]
+    fn cut_specs_expand_to_ascending_field_indices() {
+        // `-f3,1` is the SAME selection as `-f1,3` (cut prints the line's
+        // fields in input order), `-f2-` runs to the last field the literal
+        // line has, and duplicates collapse.
+        assert_eq!(
+            parse_field_spec("3,1", Some(4)).unwrap(),
+            vec![FieldRange::Single(1), FieldRange::Single(3)]
+        );
+        assert_eq!(
+            parse_field_spec("2-", Some(4)).unwrap(),
+            vec![
+                FieldRange::Single(2),
+                FieldRange::Single(3),
+                FieldRange::Single(4)
+            ]
+        );
+        assert_eq!(
+            parse_field_spec("2,2-3", Some(3)).unwrap(),
+            vec![FieldRange::Single(2), FieldRange::Single(3)]
+        );
+        // `-f1-5` over a two-field line keeps the two it has.
+        assert_eq!(
+            parse_field_spec("1-5", Some(2)).unwrap(),
+            vec![FieldRange::Single(1), FieldRange::Single(2)]
+        );
+    }
+
+    #[test]
+    fn cut_spec_refusals() {
+        // A reversed range and field 0 are ERRORS in cut, so the command is
+        // kept (a wrong-but-silent empty selection must never be offered).
+        assert!(parse_field_spec("4-2", Some(4)).is_none());
+        assert!(parse_field_spec("0", Some(4)).is_none());
+        assert!(parse_field_spec("1,x", Some(4)).is_none());
+        // An open range over an UNKNOWN length is not a finite index list.
+        assert!(parse_field_spec("2-", None).is_none());
+        // A selection that hits no field of the literal line: cut prints
+        // NOTHING for the line, not a blank line — the caller must refuse.
+        assert_eq!(parse_field_spec("4", Some(3)).unwrap(), Vec::new());
+        assert_eq!(parse_field_spec("5-", Some(3)).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn provided_producers_are_known_bytes() {
+        // `seq` with integer operands: the exact lines it writes, with the
+        // trailing newline a non-empty range has.
+        let seq = |args: Vec<IrExpr>| {
+            extract_text_from_stage(&[IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st("seq"), IrExpr::Array(args)],
+            })])
+        };
+        let src = seq(vec![st("1"), st("3")]).expect("seq 1 3");
+        assert!(src.is_literal && src.trailing_newline);
+        assert!(matches!(&src.text, IrExpr::Str(t, _) if t == "1\n2\n3"));
+        let src = seq(vec![st("5"), st("-1"), st("1")]).expect("seq 5 -1 1");
+        assert!(matches!(&src.text, IrExpr::Str(t, _) if t == "5\n4\n3\n2\n1"));
+        // An EMPTY range writes nothing at all — no trailing newline — which
+        // is what `seq 1 0 | wc -l` (0) must see.
+        let src = seq(vec![st("1"), st("0")]).expect("seq 1 0");
+        assert!(!src.trailing_newline);
+        assert!(matches!(&src.text, IrExpr::Str(t, _) if t.is_empty()));
+        // Refusals: a fractional operand (GNU %g formatting), a step of 0,
+        // and any extra operand.
+        assert!(seq(vec![st("0.5"), st("2")]).is_none());
+        assert!(seq(vec![st("1"), st("0"), st("5")]).is_none());
+        assert!(seq(vec![st("1"), st("2"), st("3"), st("4")]).is_none());
+    }
+
+    #[test]
+    fn echo_e_decodes_its_escapes() {
+        assert_eq!(decode_echo_escapes("a\\nb").unwrap(), "a\nb");
+        assert_eq!(decode_echo_escapes("x\\ty").unwrap(), "x\ty");
+        assert_eq!(decode_echo_escapes("\\101\\x42").unwrap(), "AB");
+        // An unknown escape keeps its backslash, as bash does.
+        assert_eq!(decode_echo_escapes("a\\qb").unwrap(), "a\\qb");
+        // `\c` also stops the output and drops the newline (control flow, not
+        // a byte), and a NUL cannot live in a Rust String.
+        assert!(decode_echo_escapes("a\\cb").is_none());
+        assert!(decode_echo_escapes("a\\0").is_none());
+    }
+
+    #[test]
+    fn printf_literal_formats_are_folded_bytes() {
+        // `printf 'a\nb\n'`'s BYTES are known at IR time (const_printf), so
+        // a consumer stage reduces over what bash actually wrote. This is
+        // the deliberate change from the earlier blanket refusal, whose
+        // objection was to treating the ARGS as the output (`printf x |\
+        // wc -l` is 0 in bash, the naive lowering said 1).
+        let stage = |args: Vec<IrExpr>| {
+            vec![IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st("printf"), IrExpr::Array(args)],
+            })]
+        };
+        let src = extract_text_from_stage(&stage(vec![st("a\\nb\\n")])).unwrap();
+        assert!(src.trailing_newline);
+        assert!(src.is_literal);
+        assert!(matches!(&src.text, IrExpr::Str(t, _) if t == "a\nb"));
+        // The format's own newline is the only one: `printf x` writes none,
+        // so `printf x | wc -l` still counts 0.
+        let src = extract_text_from_stage(&stage(vec![st("x")])).unwrap();
+        assert!(!src.trailing_newline);
+        assert!(matches!(&src.text, IrExpr::Str(t, _) if t == "x"));
+    }
+
+    #[test]
+    fn printf_unmodelled_shapes_stay_commands() {
+        // Format cycling (`printf '%s\n' a b` prints a and b), `-v` (assigns
+        // instead of writing) and a non-literal format are NOT known at IR
+        // time — each keeps the original command rather than guessing.
+        let stage = |args: Vec<IrExpr>| {
+            vec![IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st("printf"), IrExpr::Array(args)],
+            })]
+        };
+        assert!(extract_text_from_stage(&stage(vec![st("%s\\n"), st("a"), st("b")])).is_none());
+        assert!(extract_text_from_stage(&stage(vec![st("-v"), st("x"), st("hi")])).is_none());
+        let var = param_var_read(&st("f")).unwrap();
+        assert!(extract_text_from_stage(&stage(vec![var])).is_none());
     }
 
     #[test]
@@ -1973,14 +2982,40 @@ mod tests {
         assert!(try_lower_param_op(&[st("slice"), st("v"), st("1"), st("2")], &arrays).is_none());
     }
 
+    /// `${p##*/}` is a GLOB strip, not `basename`: for "a/b/" the strip is
+    /// empty and GNU basename is "b". Only a real `basename`/`dirname`
+    /// command may become PathName, and a FLAGGED call (`-s`, `-z`) never
+    /// does (the node has no flag fields).
     #[test]
-    fn param_path_ops_are_pathname() {
-        let r = try_lower_param_path(&[st("basename"), st("p")]).unwrap();
-        let IrExpr::Ext(n) = &r else { panic!() };
-        assert_eq!(n.as_any().downcast_ref::<PathName>().unwrap().which, "basename");
-        let r = try_lower_param_path(&[st("dirname"), st("p")]).unwrap();
-        let IrExpr::Ext(n) = &r else { panic!() };
-        assert_eq!(n.as_any().downcast_ref::<PathName>().unwrap().which, "dirname");
+    fn only_a_real_path_command_is_pathname() {
+        let mut glob_strip = IrExpr::Call {
+            func: "param".to_string(),
+            args: vec![st("basename"), st("p")],
+        };
+        lower_expr(&mut glob_strip, &std::collections::HashSet::new());
+        assert!(
+            matches!(&glob_strip, IrExpr::Call { func, .. } if func == "param"),
+            "`${{p##*/}}` became a PathName: {glob_strip:?}"
+        );
+
+        let base = |args: Vec<IrExpr>| {
+            let mut s = IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st("basename"), IrExpr::Array(args)],
+            });
+            lower_stmt(&mut s, true, &std::collections::HashSet::new());
+            s
+        };
+        let plain = base(vec![st("/a/b/")]);
+        assert!(
+            format!("{plain:?}").contains("PathName"),
+            "basename command not lowered: {plain:?}"
+        );
+        let flagged = base(vec![st("-s"), st(".sh"), st("a.b.sh")]);
+        assert!(
+            !format!("{flagged:?}").contains("PathName"),
+            "basename -s became a PathName: {flagged:?}"
+        );
     }
 
     // ── statement/capture scope boundary ─────────────────────────────
@@ -2015,21 +3050,124 @@ mod tests {
         assert!(n.as_any().downcast_ref::<RegCount>().is_some());
     }
 
+    /// A pipeline longer than two stages FOLDS left-to-right: each later
+    /// stage takes the value the previous reduction produced, so
+    /// `echo | tr | sort | head` reaches CharTranslate, SortLines and
+    /// TakeLines instead of shelling the whole pipeline out.
     #[test]
-    fn capture_body_pipeline_not_reduced() {
-        // Inside $(...) the body must remain the original COMMAND: the
-        // capture collects its stdout; reducing to a bare value breaks it.
-        // Arrow bodies lower with emit=false — the statement-level
-        // reduction must not fire.
-        let inner = stmt_pipeline(echo_stage(vec![st("x")]), wc_stage());
+    fn a_long_pipeline_folds_through_the_text_nodes() {
+        let cmd = |name: &str, args: Vec<IrExpr>| {
+            IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st(name), IrExpr::Array(args)],
+            })
+        };
+        let stages = vec![
+            IrExpr::Arrow(echo_stage(vec![st("b a")])),
+            IrExpr::Arrow(vec![cmd("tr", vec![st(" "), st("\\n")])]),
+            IrExpr::Arrow(vec![cmd("sort", vec![])]),
+            IrExpr::Arrow(vec![cmd("head", vec![st("-2")])]),
+        ];
+        let (value, already_nl) = try_lower_pipeline(&stages, true).expect("chain");
+        assert!(!already_nl);
+        let dbg = format!("{value:?}");
+        assert!(dbg.contains("CharTranslate"), "tr stage missing: {dbg}");
+        assert!(dbg.contains("SortLines"), "sort stage missing: {dbg}");
+        assert!(dbg.contains("TakeLines"), "head stage missing: {dbg}");
+    }
+
+    /// A COUNT in the middle of a pipeline is not text: `echo x | wc -l | tr`
+    /// feeds `tr` the digits, so the chain refuses and the original pipeline
+    /// (which is exact) stays.
+    #[test]
+    fn a_count_in_the_middle_breaks_the_chain() {
+        let cmd = |name: &str, args: Vec<IrExpr>| {
+            IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st(name), IrExpr::Array(args)],
+            })
+        };
+        let stages = vec![
+            IrExpr::Arrow(echo_stage(vec![st("x")])),
+            IrExpr::Arrow(vec![cmd("wc", vec![st("-l")])]),
+            IrExpr::Arrow(vec![cmd("tr", vec![st("0"), st("o")])]),
+        ];
+        assert!(try_lower_pipeline(&stages, true).is_none());
+    }
+
+    #[test]
+    fn tr_escapes_decode_before_the_node_is_built() {
+        assert_eq!(decode_tr_escapes(" \\n").as_deref(), Some(" \n"));
+        assert_eq!(decode_tr_escapes("a\\tb").as_deref(), Some("a\tb"));
+        assert_eq!(decode_tr_escapes("a\\\\b").as_deref(), Some("a\\b"));
+        // octal / unknown escapes refuse: the node's sets are MEMBERS, so an
+        // escape this cannot decode exactly must keep the runtime path.
+        assert!(decode_tr_escapes("\\101").is_none());
+        assert!(decode_tr_escapes("a\\").is_none());
+    }
+
+    #[test]
+    fn capture_body_pipeline_folds_to_the_value() {
+        // `$(echo … | tr …)` in WORD position (`local`, a case word, an echo
+        // operand): the fold's value IS what the capture collects — `$(…)`
+        // strips the trailing newline and the fold's value already excludes
+        // it. Arrow bodies lower with emit=false, so before this the
+        // statement-level reduction never fired and the capture kept
+        // spawning `bash -c`. (This replaces `capture_body_pipeline_not_
+        // reduced`, which pinned exactly that old behaviour.)
+        crate::transforms::set_target(Some("rs"));
+        let commands = crate::parser::commands::parse_commands_from_text(
+            "f() { local y=\"$(echo hi | tr a-z A-Z)\"; echo \"$y\"; }",
+        )
+        .expect("parse");
+        let mut prog = crate::shir::ast_to_ir_raw(&commands);
+        assert!(transform(&mut prog.stmts), "the capture did not fold");
+        let dbg = format!("{:?}", prog.stmts);
+        crate::transforms::set_target(None);
+        // `tr a-z A-Z` specializes to CaseTransform (the general map is
+        // CharTranslate); either way the CAPTURE and its command are gone.
+        assert!(
+            dbg.contains("CaseTransform") || dbg.contains("CharTranslate"),
+            "no case node: {dbg}"
+        );
+        assert!(!dbg.contains("Capture"), "the capture survived: {dbg}");
+    }
+
+    #[test]
+    fn capture_strips_one_newline_from_a_literal_repeat() {
+        // `yes Hi | head -n 3` folds to RepeatStr, whose value still ends in
+        // "\n" (the statement path tracks that with `already_nl`). In a
+        // CAPTURE that trailing newline does not exist: `$(…)` strips exactly
+        // one, so the captured value is "Hi\nHi\nHi" — a literal, when the
+        // count and the unit are literal. (This replaces
+        // `capture_keeps_a_value_that_ends_in_its_own_newline`, which pinned
+        // the refusal that made 000__04d/000__05 spawn `bash -c`.)
+        crate::transforms::set_target(Some("rs"));
+        let stages = vec![
+            IrExpr::Arrow(vec![IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st("yes"), IrExpr::Array(vec![st("Hi")])],
+            })]),
+            IrExpr::Arrow(vec![IrStmt::Expr(IrExpr::Call {
+                func: "exec".to_string(),
+                args: vec![st("head"), IrExpr::Array(vec![st("-n"), st("3")])],
+            })]),
+        ];
+        let inner = IrStmt::Expr(IrExpr::Call {
+            func: "pipeline".to_string(),
+            args: vec![IrExpr::Array(stages)],
+        });
         let mut cap = IrExpr::Capture {
             expr: Box::new(IrExpr::Arrow(vec![inner.clone()])),
             native: false,
         };
         lower_expr(&mut cap, &std::collections::HashSet::new());
-        let IrExpr::Capture { expr, .. } = &cap else { panic!() };
-        let IrExpr::Arrow(body) = expr.as_ref() else { panic!() };
-        assert_eq!(&body[0], &inner, "capture body must keep the original pipeline");
+        crate::transforms::set_target(None);
+        let _ = inner;
+        assert!(
+            matches!(cap, IrExpr::Str(ref t, _) if t == "Hi\nHi\nHi"),
+            "the capture did not become the trimmed repeat: {cap:?}"
+        );
     }
 }
 
@@ -2049,7 +3187,15 @@ fn try_lower_command(text: IrExpr, cmd_name: &str, cmd_args: &[IrExpr]) -> Optio
         // A here-string supplies "text\n" (bash appends the newline), and
         // this path is statement position (the caller Output-wraps).
         _ => {
-            let is_literal = matches!(text, IrExpr::Str(..));
+            // The here-string's target can arrive as an all-literal
+            // interpolation (`<<< "x:y:z"`) rather than a bare Str; its bytes
+            // are still known, so normalize it and treat it as literal — this
+            // is what lets `cut -d: -f2 <<< "x:y:z"` reduce instead of
+            // spawning the command for text it already holds.
+            let (text, is_literal) = match literal_text(&text) {
+                Some(s) => (IrExpr::Str(s, StrStyle::DoubleQuoted), true),
+                None => (text, false),
+            };
             lower_text_cmd(
                 TextSource { text, trailing_newline: true, is_literal },
                 cmd_name,
@@ -2060,33 +3206,19 @@ fn try_lower_command(text: IrExpr, cmd_name: &str, cmd_args: &[IrExpr]) -> Optio
     }
 }
 
-/// `${p##*/}` → PathName(basename), `${p%/*}` → PathName(dirname)
-///
-/// The `param` call carries the operator name and the variable.
-fn try_lower_param_path(args: &[IrExpr]) -> Option<IrExpr> {
-    // Shape: param(op, name) — the shIR already lowers ${p##*/} → param("basename", p)
-    // and ${p%/*} → param("dirname", p).
-    if args.len() >= 2 {
-        if let IrExpr::Str(op, _) = &args[0] {
-            let var = param_var_read(&args[1])?;
-            match op.as_str() {
-                "basename" => {
-                    return Some(IrExpr::Ext(Box::new(PathName {
-                        text: var,
-                        which: "basename".to_string(),
-                    })));
-                }
-                "dirname" => {
-                    return Some(IrExpr::Ext(Box::new(PathName {
-                        text: var,
-                        which: "dirname".to_string(),
-                    })));
-                }
-                _ => {}
-            }
-        }
+/// The operand of a `basename`/`dirname` call, or None when the first word
+/// is a FLAG (`basename -s .sh p`, `dirname -z p`) or the call has more than
+/// one operand: the node models the plain, SINGLE-operand GNU call only, so a
+/// flagged call and `basename p .txt` / `dirname a b` keep their original
+/// command (they print MORE than one word — the node prints one).
+fn path_operand(cmd_args: &[IrExpr]) -> Option<&IrExpr> {
+    if cmd_args.len() != 1 {
+        return None;
     }
-    None
+    match cmd_args.first()? {
+        IrExpr::Str(s, _) if s.starts_with('-') => None,
+        a => Some(a),
+    }
 }
 
 fn arg_to_expr(arg: &IrExpr) -> Option<IrExpr> {
@@ -2431,6 +3563,7 @@ fn try_reduce_capture_assign(stmt: &IrStmt, _arrays: &std::collections::HashSet<
                         }
                         let mut stage_cmd: Option<(&str, &[IrExpr])> = None;
                         let mut heredoc_text: Option<&IrExpr> = None;
+                        let mut here_is_herestring = false;
                         if let Some(IrExpr::Arrow(stage)) = args.first() {
                             if let [IrStmt::Expr(IrExpr::Call { func: sf, args: sa })] =
                                 stage.as_slice()
@@ -2459,14 +3592,15 @@ fn try_reduce_capture_assign(stmt: &IrStmt, _arrays: &std::collections::HashSet<
                                                 }
                                             }
                                             "mode" => {
-                                                if matches!(
-                                                    v,
-                                                    IrExpr::Str(m, _)
-                                                        if m == "herestring"
-                                                            || m == "heredoc"
-                                                )
-                                                {
-                                                    is_herestring = true;
+                                                if let IrExpr::Str(m, _) = v {
+                                                    if m == "herestring" || m == "heredoc" {
+                                                        is_herestring = true;
+                                                        // A heredoc BODY is expanded
+                                                        // by the shell; only a
+                                                        // here-string's text is
+                                                        // literal bytes.
+                                                        here_is_herestring = m == "herestring";
+                                                    }
                                                 }
                                             }
                                             "target" => target = Some(v),
@@ -2626,7 +3760,7 @@ fn streaming_line_count(source: IrExpr, guard: Option<IrExpr>) -> Option<IrStmt>
     if !offered("ForEachLine") {
         return None;
     }
-    let k = LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+    let k = next_seq();
     let cnt = format!("__lc{}", k);
     let lv = format!("__l{}", k);
     let mut body: Vec<IrStmt> = Vec::new();
@@ -2731,7 +3865,7 @@ fn walk_dir_count(
     maxdepth: Option<IrExpr>,
     name_filter: Option<String>,
 ) -> IrStmt {
-    let k = LIFT_COUNT.fetch_add(1, Ordering::Relaxed);
+    let k = next_seq();
     let cnt = format!("__lc{}", k);
     let lv = format!("__l{}", k);
     let incr = IrStmt::Assign {
@@ -2948,10 +4082,20 @@ fn collect_scalar_writes_expr(e: &IrExpr, out: &mut Vec<String>) -> bool {
             if func == "setVar" || func == "setArray" || func == "setArrayAppend" {
                 return false; // dynamic/array stores — not snapshotted
             }
+            // `assign(name, op, val)` writes `name`: snapshot it so a
+            // subshell whose body is `x=2` (rendered as `assign`) gets the
+            // copy semantics below. Without this, written stayed empty and
+            // the subshell was lifted to a Block with NO save/restore —
+            // `x=1; (x=2); echo $x` leaked 2 instead of 1.
+            if func == "assign" {
+                if let Some(IrExpr::Str(name, _)) = args.first() {
+                    out.push(name.clone());
+                }
+            }
             args.iter().all(|a| collect_scalar_writes_expr(a, out))
         }
         IrExpr::Var(_, _) | IrExpr::Str(_, _) | IrExpr::Int(_) | IrExpr::Bool(_) => true,
-        IrExpr::Arith(a) => {
+        IrExpr::Arith(a, _) => {
             // arith assignments inside expressions write dynamically
             !matches!(a.as_ref(), ArithAst::Assign { .. } | ArithAst::IncDec { .. })
                 || {
@@ -3213,7 +4357,7 @@ fn try_normalize_construct_stmt(stmt: &IrStmt) -> Option<IrStmt> {
                 let ast = crate::shir::parse_arith(rhs)?;
                 stmts.push(IrStmt::Assign {
                     targets: vec![AssignTarget { var: name.to_string(), sigil: None, indices: vec![] }],
-                    expr: IrExpr::Arith(Box::new(ast)),
+                    expr: IrExpr::Arith(Box::new(ast), None),
                     asm: None,
                 });
             } else if crate::shir::parse_arith(w).is_some() {
@@ -3248,7 +4392,7 @@ fn let_cond_from_text(text: &str) -> Option<IrExpr> {
         if body.starts_with('=') { return None; }
     }
     let ast = crate::shir::parse_arith(text)?;
-    Some(IrExpr::Arith(Box::new(ast)))
+    Some(IrExpr::Arith(Box::new(ast), None))
 }
 
 /// A statement-level `find ARGS` (no pipeline): print each entry path.

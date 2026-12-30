@@ -45,6 +45,13 @@ const BASH_BUILTINS: &[&str] = &[
     "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "wait",
 ];
 
+/// Is `name` one of bash's own builtins? The single measured table (see
+/// `builtin_table_matches_compgen`), shared with the python backend's
+/// pipeline-head test: a builtin name must never be exec'd as a program.
+pub(crate) fn is_bash_builtin(name: &str) -> bool {
+    BASH_BUILTINS.contains(&name)
+}
+
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let mut fns: Vec<String> = Vec::new();
     collect_functions(stmts, &mut fns);

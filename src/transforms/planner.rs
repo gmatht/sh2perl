@@ -15,12 +15,14 @@
 //! `text_ops` (and per-backend transform selection) is the follow-up.
 //!
 //! Correctness note: the candidate table and reductions here are the
-//! MECHANISM, not the final semantics. The off-by-one `Split+ArrayLen`
-//! `wc -l` candidate and the `RegCount → Split+ArrayLen` reduction are
-//! placeholders for the exact per-backend compositions (a char-loop count
-//! is exact; split+len is not). Each candidate must be corpus-proven
-//! byte-exact per backend before it is offered (the doc's extended
-//! guardrail).
+//! MECHANISM, not the final semantics. A char-loop count over the ARGUMENT
+//! (`RegCount`) is one short of `wc -l`, because `echo` appends the newline
+//! the count is meant to include; the `+ 1` in that candidate is exactly that
+//! terminator. `Split+ArrayLen` counts fields of the argument, which equals
+//! the echoed stream's newlines (`fields = newlines + 1`, the terminator's
+//! line is the final, possibly empty, field) — both compositions are exact.
+//! Each candidate must still be corpus-proven byte-exact per backend before
+//! it is offered (the doc's extended guardrail).
 
 use std::collections::HashSet;
 use std::io;
@@ -240,32 +242,99 @@ pub fn node_manifest(target: &str) -> &'static [&'static str] {
         //
         // NOT declared, with the reason (each keeps its original command, so
         // the existing path is untouched):
-        //  * RegSub, RegexpFind — `std` has no regex; a hand-rolled matcher
-        //    would not be exact.
-        //  * CharTranslate — `tr` takes ranges and character classes
-        //    (`a-z`, `[:upper:]`); a char-set spelling is not the same map.
-        //  * PathName — the node's source may be a GNU command or a bash
-        //    string, and those differ on trailing slashes.
-        //  * StringAffix — it is a prefix/suffix PREDICATE (`[[ $x == P* ]]`,
-        //    `case P*)`). No transform in this pipeline constructs it from
-        //    shell source, and those test shapes already render natively
-        //    (`.starts_with(…)`/`.ends_with(…)` via the test lowering), so
-        //    declaring it would add an unreachable second path.
-        //  * AffixStrip — `${v#p}`/`${v%s}` lower through the backend's own
-        //    strip helpers (`__sh_strippre`/`__sh_stripsuf` over
-        //    `__sh_fnmatch`), which accept ARBITRARY glob patterns; `std`'s
-        //    `strip_prefix`/`strip_suffix` are exact only for the literal
-        //    subset, so the node stays out and the shapes keep that path.
-        //  * CutsetTrim — the `${s##*[cutset]}`/`${s%%[cutset]*}` shapes are
-        //    character-CLASS patterns, and `trim_matches(|c| cut.contains(c))`
-        //    reads a set of CODE POINTS where the shell means a byte set
-        //    (the node spec records that divergence). No transform emits the
-        //    node from shell source here either.
+        //  * RegSub, RegexpFind — `std` has no regex ENGINE: the nodes' specs
+        //    are over a COMPILED matcher (POSIX BRE/ERE with backreferences,
+        //    greedy `*`, character classes), and a hand-rolled matcher would
+        //    be exact only on a subset while rendering silently wrong on the
+        //    rest. `sed s///`, `grep -o RE` and `${v/pat/rep}` therefore keep
+        //    the command. (The regex the RENDERER does use comes from the
+        //    `regex` crate in the emitted Cargo project — that is not `std`,
+        //    so it does not license these nodes here.)
+        //  * ReadLine — `read VAR` as a VALUE node. NOT declared on purpose:
+        //    the `read` builtin carries an exit status (1 at EOF) that the
+        //    node's denotation does not, so routing the builtin through the
+        //    node would drop `$?`; the renderer reads the line natively
+        //    inline for both the single-target and the `while read` shapes
+        //    instead, with the status kept where bash puts it.
+        //  * CutAt — not a manifest node on any backend, and MEASURED to
+        //    stay that way on rust: adding it here re-routes
+        //    `058_advanced_bash_idioms.rs`'s two echoes from `println!` to
+        //    `__sh_print_words` (the manifest is consulted by the pipeline,
+        //    not just by the fold, so a declaration is not cost-free). The
+        //    fold's own gate (`cut_target_ok`) owns the offer; the
+        //    list↔manifest relation is pinned by
+        //    `cut_fold_targets_are_render_verified_not_declared`.
+        //
+        // DECLARED but CONSTRUCT-ONLY (no transform in this pipeline builds
+        // them from shell source, so they are pinned by constructing the node
+        // and running it against bash, `constructed_text_nodes_execute_like_bash`):
+        // StringAffix and CutsetTrim (`[[ $x == P* ]]` renders `.starts_with`
+        // in the test lowering directly; the `${s##*[cutset]}` shapes stay
+        // shell-out), SortLines and UniqLines (no by-line filter lowering
+        // here yet), and RepeatStr outside `yes | head`.
+        //
+        // WHO OWNS WHAT, so a source never rides a node built for another:
+        // CaseTransform is the BASH PARAMETER casing (`${v,,}`/`${v^^}`), which
+        // case-maps CODE POINTS; `tr`'s case pairs are the BYTE map and lower to
+        // CharTranslate (measured: `tr '[:lower:]' '[:upper:]'` leaves `É`
+        // alone, `to_uppercase()` does not).
         "rs" | "rust" => &[
             "StringContains", "StrLen", "CaseTransform", "FieldExtract",
-            "WordCount", "RegCount", "TakeLines", "StringTrim",
-            "SubStrExtract", "RepeatStr", "Split", "ArrayLen",
-        ],
+            // fs-lift (class 5/6): the file predicates whose `std` reading is
+            // exact — dev+ino identity, full-precision mtime comparison with
+            // bash's missing-operand rule, and `-N` as mtime > atime.
+            "FsSameFile", "FsNewerThan", "FsModifiedSinceRead",
+            // fs-cmd-lift (class 5): `rm`/`mkdir`/`touch` with plain literal
+            // words is one node; its Rust arm is the statement renderer that
+            // was already native, now carried by the node.
+            "FsCommand",
+            // text-filter-lift (class 1/5): a pipeline of STATIC text filters
+            // (`echo|wc`, `seq|head`, `cat|uniq`, `echo|cut`, `echo|tee`) is
+            // one node; the arm prints the chain's output and leaves the last
+            // stage's status. Every flag/operand shape it cannot spell keeps
+            // spawning (see `text_filter_lift`'s refusal list).
+            "TextFilter",
+                "WordCount", "RegCount", "TakeLines", "StringTrim",
+                "SubStrExtract", "RepeatStr", "Split", "ArrayLen",
+                // `basename`/`dirname` commands: text_ops builds PathName
+                // only from a real command (a FLAGGED call keeps its
+                // command form), never from `${p##*/}`/`${p%/*}` — those
+                // are glob strips, which differ on a trailing slash — so
+                // the GNU rules the arm spells are the whole contract.
+                "PathName",
+                // The cutset trim: `trim_matches(|c| cutset.contains(c))`,
+                // with `left`/`right` selecting the one-sided form.
+                "CutsetTrim",
+                // The prefix/suffix PREDICATE: `.starts_with`/`.ends_with`
+                // over the node's LITERAL affix (in a bool context) and its
+                // 1/0 spelling in a string context.
+                "StringAffix",
+                // The strip NODE (`${v#lit}`, `${v%lit}`, `${v##lit}`,
+                // `${v%%lit}`): `strip_prefix`/`strip_suffix` with the text
+                // passed through on no match. The node's pattern is an
+                // ARBITRARY affix, but its only producer, `affix_strip_fold`,
+                // emits it solely for a magic-free literal (a star at one end
+                // lowers to CutAt, `?`/`[`/`\` are refused), and the arm is
+                // byte-exact for every literal. Declared here because the
+                // backend was already RENDERING it while the manifest called
+                // it refused — a declaration that lied about the tree.
+                "AffixStrip",
+                // `tr`'s general map: the lowering EXPANDS ranges and classes
+                // before the node is built, so `from`/`to` are the map and
+                // `chars().map(...)` is exact (delete and squeeze included).
+                "CharTranslate",
+                // `$(cmd)`'s trailing-newline strip: `trim_end_matches('\n')`
+                // over the node's text, which is the node's whole denotation
+                // (`TextOps#newline_strip_sound`). text_ops builds it only in
+                // the `x=$(find …)` accumulator, whose `WalkDir` statement is
+                // not offered here — so declaring it costs the corpus nothing
+                // today and keeps the renderer honest if that producer widens.
+                "NewlineStrip",
+                // The by-line filters: a stable `sort_by` over the lines
+                // (numeric or lexical key, reverse, `-u`) and a run walk for
+                // `uniq` (`-s` projection, `-c`'s width-7 prefix).
+                "SortLines", "UniqLines",
+            ],
         // Zig: the shared Zig arms are TODO for most nodes.
         "zig" => &["StrLen", "Split", "ArrayLen", "StringContains", "StringAffix", "StringTrim"],
         // The shell-like targets: the ORIGINAL COMMAND is the native form
@@ -304,17 +373,26 @@ pub fn build_wc_l(text: IrExpr, cap: &Capabilities) -> Option<IrExpr> {
 
 fn build_candidate(name: &str, text: IrExpr, cap: &Capabilities) -> Option<IrExpr> {
     match name {
-        // Regex backend: RegCount(text, /\n/) — a newline count, exact.
+        // Regex backend: `wc -l` counts the newline `echo` APPENDS, so the
+        // argument's own count is one short (measured: `echo a | wc -l`
+        // prints 1; "a" has no newline). Add the terminator explicitly; the
+        // value is numeric, so `+ 1` is backend-agnostic.
         "RegCount" => {
             if cap.supports("RegCount") {
-                Some(IrExpr::Ext(Box::new(RegCount {
-                    text,
-                    pattern: "\\n".to_string(),
-                })))
+                Some(IrExpr::BinOp {
+                    lhs: Box::new(IrExpr::Ext(Box::new(RegCount {
+                        text,
+                        pattern: "\\n".to_string(),
+                    }))),
+                    op: crate::ir::BinOpKind::Add,
+                    rhs: Box::new(IrExpr::Int(1)),
+                })
             } else {
-                // Reached via recursion (no-regex backend): expand to the
-                // doc's Split+ArrayLen composition (off-by-one candidate,
-                // only offered to backends that accept it).
+                // Reached via recursion (no-regex backend): the SAME count
+                // as fields of the argument. Splitting on "\n" yields
+                // newlines + 1 fields (the echoed terminator contributes the
+                // final empty line), so this composition is exact — no
+                // fudge, and no off-by-one.
                 Some(IrExpr::Ext(Box::new(ArrayLen {
                     array: IrExpr::Ext(Box::new(Split {
                         text,
@@ -326,6 +404,9 @@ fn build_candidate(name: &str, text: IrExpr, cap: &Capabilities) -> Option<IrExp
             }
         }
         // No-regex backend, explicit candidate: ArrayLen(Split(text, "\n")).
+        // Exact: `fields = newlines + 1`, which is what `wc -l` sees on the
+        // echoed stream. (The C split primitive counts the empty argument as
+        // one field, so the composition is exact for every word.)
         "SplitArrayLen" => Some(IrExpr::Ext(Box::new(ArrayLen {
             array: IrExpr::Ext(Box::new(Split {
                 text,
@@ -679,5 +760,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `wc -l` counts the newline `echo` APPENDS. Measured before the fix:
+    /// `echo a | wc -l` is 1, but the RegCount candidate counted the argument
+    /// (no newline) and the program printed 0. The candidate must add it.
+    #[test]
+    fn reg_candidate_adds_the_echo_terminator() {
+        let js = cap("RegCount\n");
+        let ir = build_wc_l(
+            IrExpr::Str("a".to_string(), crate::ir::StrStyle::DoubleQuoted),
+            &js,
+        )
+        .expect("js builds the regex candidate");
+        let d = format!("{ir:?}");
+        assert!(d.contains("RegCount"), "the regex candidate: {d}");
+        assert!(d.contains("Add"), "the echo terminator must be added: {d}");
+    }
+
+    /// The split candidate needs no fudge: `ArrayLen(Split(arg))` counts the
+    /// argument's fields, and the echoed terminator's line is the final field
+    /// (`fields = newlines + 1`). So it carries no `+ 1` of its own.
+    #[test]
+    fn split_candidate_is_the_exact_line_count() {
+        let c = cap("Split\nArrayLen\n");
+        let ir = build_wc_l(
+            IrExpr::Str("a".to_string(), crate::ir::StrStyle::DoubleQuoted),
+            &c,
+        )
+        .expect("c builds the split candidate");
+        let d = format!("{ir:?}");
+        assert!(d.contains("ArrayLen"), "the split candidate: {d}");
+        assert!(!d.contains("Add"), "no fudge on the exact composition: {d}");
     }
 }

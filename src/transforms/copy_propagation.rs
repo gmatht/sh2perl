@@ -269,7 +269,7 @@ fn count_stmt_assigns(
                     site(counts, values, &base, expr, false);
                 }
             }
-            if let IrExpr::Arith(a) = expr {
+            if let IrExpr::Arith(a, _) = expr {
                 for w in arith_written_vars(a) {
                     site(counts, values, &w, expr, false);
                 }
@@ -597,7 +597,7 @@ fn count_expr_assigns(
             }
         }
         IrExpr::Splice(e) => count_expr_assigns(e, counts, values, top, dynamic),
-        IrExpr::Arith(a) => {
+        IrExpr::Arith(a, _) => {
             // native-arith writes (`x++`, `((x=1))`) nested in an
             // expression are real writes
             for w in arith_written_vars(a) {
@@ -613,6 +613,21 @@ fn count_expr_assigns(
             if matches!(func.as_str(), "setVar" | "setArray" | "setArrayAppend" | "assign") {
                 if let Some(IrExpr::Str(n, _)) = args.first() {
                     site(counts, values, n, &IrExpr::Bool(false), false);
+                }
+            }
+            // `${v=word}` / `${v:=word}` ASSIGN v when it is unset (or
+            // empty), so it is a hidden second write. Uncounted, a name
+            // with one ordinary literal def still looked like a constant:
+            // `e=; echo "${e:=ET}"; echo "$e"` folded the trailing read to
+            // the old empty literal and printed '' where bash prints ET.
+            if func == "param"
+                && matches!(
+                    args.first().and_then(crate::ir::call_arg_str).as_deref(),
+                    Some("=") | Some(":=")
+                )
+            {
+                if let Some(n) = args.get(1).and_then(crate::ir::call_arg_str) {
+                    site(counts, values, &n, &IrExpr::Bool(false), false);
                 }
             }
             if matches!(func.as_str(), "exec" | "builtin") {
@@ -943,7 +958,7 @@ fn fold_expr(
                 c = true;
             }
         }
-        IrExpr::Arith(a) => {
+        IrExpr::Arith(a, _) => {
             c |= fold_arith(a, defs, resolved, foldable);
             if c {
                 // Pass 0.5's const fold runs PRE-transforms (optimize_stmts
@@ -1698,7 +1713,7 @@ mod tests {
                         op: "+".to_string(),
                         lhs: Box::new(ArithAst::Var("count".to_string())),
                         rhs: Box::new(ArithAst::Num(1)),
-                    })),
+                    }), None),
                 )])])],
             }),
             expr_stmt(getvar("count")),
@@ -1870,13 +1885,13 @@ mod tests {
                     op: "+".to_string(),
                     lhs: Box::new(ArithAst::Var("x".to_string())),
                     rhs: Box::new(ArithAst::Num(1)),
-                })),
+                }), None),
             ),
             expr_stmt(getvar("y")),
         ];
         assert!(transform(&mut stmts));
         match &stmts[1] {
-            IrStmt::Assign { expr: IrExpr::Arith(a), .. } => {
+            IrStmt::Assign { expr: IrExpr::Arith(a, _), .. } => {
                 assert_eq!(**a, ArithAst::Num(6));
             }
             other => panic!("expected folded arith def, got {:?}", other),
@@ -1896,12 +1911,12 @@ mod tests {
                     op: "+".to_string(),
                     lhs: Box::new(ArithAst::Var("x".to_string())),
                     rhs: Box::new(ArithAst::Num(1)),
-                })),
+                }), None),
             ),
         ];
         assert!(!transform(&mut stmts));
         match &stmts[1] {
-            IrStmt::Assign { expr: IrExpr::Arith(a), .. } => {
+            IrStmt::Assign { expr: IrExpr::Arith(a, _), .. } => {
                 assert_eq!(**a, ArithAst::Bin {
                     op: "+".to_string(),
                     lhs: Box::new(ArithAst::Var("x".to_string())),
@@ -1924,7 +1939,7 @@ mod tests {
                     op: "+".to_string(),
                     lhs: Box::new(ArithAst::Var("x".to_string())),
                     rhs: Box::new(ArithAst::Num(1)),
-                })),
+                }), None),
             ),
         ];
         assert!(!transform(&mut stmts));
@@ -1944,7 +1959,7 @@ mod tests {
                     op: "+".to_string(),
                     lhs: Box::new(ArithAst::Var("x".to_string())),
                     rhs: Box::new(ArithAst::Num(1)),
-                })),
+                }), None),
             ),
         ];
         assert!(!transform(&mut stmts));
@@ -1959,7 +1974,7 @@ mod tests {
                 var: "x".to_string(),
                 delta: 1,
                 prefix: true,
-            }))),
+            }), None)),
             expr_stmt(getvar("x")),
         ];
         assert!(!transform(&mut stmts));

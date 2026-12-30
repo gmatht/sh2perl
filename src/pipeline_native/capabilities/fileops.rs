@@ -57,14 +57,26 @@ pub(crate) fn emit(ctx: &NativeCtx) -> Option<NativeEmit> {
         let joined = names.join(", ");
         let body = if cmd == "mkdir" {
             if parents {
-                format!("require File::Path; File::Path::make_path({joined}); my $__ok = 1;")
+                // `-p`: create each missing path COMPONENT, skip the ones
+                // that exist (bash's rule), and report like `mkdir` does.
+                // `File::Path::make_path` swallowed the error (an empty
+                // errmsg here) and always reported success, so a
+                // `mkdir -p /no/such/dir` failure read as 0.
+                format!(
+                    "my $__ok = 1; for my $__d ({joined}) {{ my $__acc = $__d =~ m{{^/}} ? '' : '.'; for my $__c (split m{{/+}}, $__d) {{ next if $__c eq '' || $__c eq '.'; $__acc .= \"/$__c\"; next if -d $__acc; unless (mkdir($__acc)) {{ $__ok = 0; print STDERR \"mkdir: $!\\n\"; last; }} }} }}"
+                )
             } else {
-                format!("my $__ok = 1; for my $__d ({joined}) {{ $__ok = 0 unless mkdir($__d); }}")
+                // The diagnostic names the DIRECTORY for EEXIST only (`mkdir e` twice
+            // prints `mkdir: e: File exists`; a missing parent prints
+            // `mkdir: No such file or directory`), measured against the
+            // `mkdir` bash runs here. The status was already right — only the
+            // message dropped the operand.
+            format!("my $__ok = 1; for my $__d ({joined}) {{ unless (mkdir($__d)) {{ $__ok = 0; print STDERR $!{{EEXIST}} ? \"mkdir: $__d: $!\\n\" : \"mkdir: $!\\n\"; }} }}")
             }
         } else if cmd == "rmdir" {
-            format!("my $__ok = 1; for my $__d ({joined}) {{ $__ok = 0 unless rmdir($__d); }}")
+            format!("my $__ok = 1; for my $__d ({joined}) {{ unless (rmdir($__d)) {{ $__ok = 0; print STDERR \"rmdir: failed to remove '$__d': $!\\n\"; }} }}")
         } else {
-            format!("my $__ok = 1; for my $__t ({joined}) {{ open(my $__h, '>>', $__t) or ($__ok = 0); close($__h) if $__ok; }}")
+            format!("my $__ok = 1; for my $__t ({joined}) {{ if (open(my $__h, '>>', $__t)) {{ close($__h); }} else {{ $__ok = 0; print STDERR \"touch: cannot touch '$__t': $!\\n\"; }} }}")
         };
         return Some(NativeEmit::Stmt(format!(
             "{body} $main_exit_code = $CHILD_ERROR = $__ok ? 0 : 1;"
@@ -83,7 +95,15 @@ pub(crate) fn emit(ctx: &NativeCtx) -> Option<NativeEmit> {
     let aq = crate::ir::safe_perl_q_string(a);
     let bq = crate::ir::safe_perl_q_string(b);
     let body = match cmd.as_str() {
-        "cp" => format!("require File::Copy; my $__ok = File::Copy::copy({aq}, {bq});"),
+        // A failed cp is not silent: GNU cp reports the missing source on
+        // stderr (`cp: cannot stat 'file1': No such file or directory`) and
+        // exits 1. The status below already matched; only the diagnostic was
+        // dropped (builtin-system-open3).
+        "cp" => format!(
+            "require File::Copy; my $__ok = File::Copy::copy({aq}, {bq}); \
+             if (!$__ok && $ERRNO eq q{{No such file or directory}}) {{ \
+                 print STDERR \"cp: cannot stat '\", {aq}, \"': $ERRNO\\n\"; }}"
+        ),
         "mv" => format!("my $__ok = rename({aq}, {bq});"),
         _ => return None,
     };
