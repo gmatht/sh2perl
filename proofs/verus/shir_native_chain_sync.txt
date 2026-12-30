@@ -1,7 +1,8 @@
 # verus-sync-coverage manifest: shir_native_chain
-# RE-PINNED 2026-12-01: source re-baselined to live src/transforms/shir_native_stmt.rs
+# RE-PINNED 2026-12-01: source re-baselined to LIVE_WORKTREE worktree digest of src/transforms/shir_native_stmt.rs
 # (clean worktree == committed HEAD blob today); sibling proof
 # proofs/verus/shir_native_chain.rs still Verus 0.2026.10.18.7d82994 18 verified, 0 errors.
+# EVIDENCE (RE-PINNED contract backfill 2026-12-30; applies to the RE-PINNED note above): shir_native_stmt: target identity: LIVE_WORKTREE worktree digest sha256 73ce7c16b682137b50da10338b147bb1afbcb40b5ebd937c2a60139c06b5312c of src/transforms/shir_native_stmt.rs (identical to COMMITTED_HEAD committed blob sha256 73ce7c16b682137b50da10338b147bb1afbcb40b5ebd937c2a60139c06b5312c at HEAD because worktree is clean); evidence: manifest-recorded source sha256 73ce7c16b682137b50da10338b147bb1afbcb40b5ebd937c2a60139c06b5312c; stale_state.source_state('73ce7c16b682137b50da10338b147bb1afbcb40b5ebd937c2a60139c06b5312c', src/transforms/shir_native_stmt.rs, src/transforms/shir_native_stmt.rs) == 'worktree'; worktree clean via stale_state.source_worktree_clean(src/transforms/shir_native_stmt.rs) == True; sibling proof proofs/verus/shir_native_chain.rs: recorded proof sha 5290c291092e, live sha256 5290c291092e7a5e3928f049826ffaa6484c4aea65946586010f48f028ba14d5 (exists=True, matches_recorded=True)
 # source sha: shir_native_stmt=73ce7c16b682137b50da10338b147bb1afbcb40b5ebd937c2a60139c06b5312c  proof sha: 5290c291092e
 #   RE-PINNED 2026-11-28 (source move by 51706299e): 3ae1b4d0bc71 -> 3b243603f88f.
 #   Audited, not bumped: chunk-by-chunk hashes over the two blobs say the move

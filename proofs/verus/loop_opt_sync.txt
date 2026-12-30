@@ -1,8 +1,9 @@
 # verus-sync-coverage manifest: loop_opt
-# RE-PINNED 2026-12-01: source sha re-baselined to live committed HEAD blob
+# RE-PINNED 2026-12-01: source sha re-baselined to COMMITTED_HEAD committed HEAD blob
 # src/shir_passes/loop_opt.rs, sha256 093513dba6ee1e00f73cd489167e16762f43aa5d8f2a81f3a60d8f4259162c4a
 # (worktree == HEAD today); sibling proof
 # proofs/verus/loop_opt.rs still Verus 0.2026.10.18.7d82994 21 verified, 0 errors.
+# EVIDENCE (RE-PINNED contract backfill 2026-12-30; applies to the RE-PINNED note above): loop_opt: target identity: LIVE_WORKTREE worktree digest sha256 093513dba6ee1e00f73cd489167e16762f43aa5d8f2a81f3a60d8f4259162c4a of src/shir_passes/loop_opt.rs (identical to COMMITTED_HEAD committed blob sha256 093513dba6ee1e00f73cd489167e16762f43aa5d8f2a81f3a60d8f4259162c4a at HEAD because worktree is clean); evidence: manifest-recorded source sha256 093513dba6ee1e00f73cd489167e16762f43aa5d8f2a81f3a60d8f4259162c4a; stale_state.source_state('093513dba6ee1e00f73cd489167e16762f43aa5d8f2a81f3a60d8f4259162c4a', src/shir_passes/loop_opt.rs, src/shir_passes/loop_opt.rs) == 'worktree'; worktree clean via stale_state.source_worktree_clean(src/shir_passes/loop_opt.rs) == True; sibling proof proofs/verus/loop_opt.rs: recorded proof sha 246708486f86, live sha256 246708486f868072bc1ca1832dce6a9c0eda5295ab077d22bb10635b00a29df8 (exists=True, matches_recorded=True)
 # source sha: loop_opt=093513dba6ee1e00f73cd489167e16762f43aa5d8f2a81f3a60d8f4259162c4a  proof sha: 246708486f86
 
 [pins]

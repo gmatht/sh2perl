@@ -548,6 +548,141 @@ def _repin_note(
     return note
 
 
+def _repin_note_blocks(text: str) -> list[tuple[int, str]]:
+    """Return (line_number, block_text) for every RE-PINNED note header.
+
+    A block starts at a comment line whose stripped form begins "# RE-PINNED"
+    and includes following contiguous comment lines (the note body/evidence)
+    until a blank/non-comment line or the next RE-PINNED header.
+    """
+    lines = text.splitlines()
+    blocks: list[tuple[int, str]] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("# RE-PINNED"):
+            start = i
+            block = [lines[i]]
+            j = i + 1
+            while (
+                j < len(lines)
+                and lines[j].lstrip().startswith("#")
+                and not lines[j].lstrip().startswith("# RE-PINNED")
+            ):
+                block.append(lines[j])
+                j += 1
+            blocks.append((start + 1, "\n".join(block)))
+            i = j
+        else:
+            i += 1
+    return blocks
+
+
+# Explicit, tooling-checked exceptions for historical RE-PINNED prose annotations
+# that are not pass-written "# RE-PINNED" note headers. Each entry is keyed by
+# (manifest filename, stripped line text) and must carry a reason. A listed
+# exception is accepted only for a line that still exists; missing exceptions
+# and undocumented notes both fail validation.
+REPIN_NOTE_DOCUMENTED_EXCEPTIONS: dict[tuple[str, str], str] = {
+    (
+        "analysis_sync.txt",
+        "#   RE-PINNED 2026-11-30: the prior row named `22a7b4a6d9b8`, which is",
+    ): "historical indented prose audit annotation, not a pass-written RE-PINNED note header; it records the pre-contract re-audit rationale and has no pass-generated evidence block",
+    (
+        "arith_folds_sync.txt",
+        "#   RE-PINNED 2026-11-28 (pin reproducibility): b872f6c06797 -> c5767ccaaa36,",
+    ): "historical indented prose audit annotation, not a pass-written RE-PINNED note header; it records the pre-contract pin-reproducibility rationale",
+    (
+        "capture_folds_sync.txt",
+        "#   RE-PINNED 2026-11-28 (pin reproducibility): f76d26e31190 -> 79d9e2520f57,",
+    ): "historical indented prose audit annotation, not a pass-written RE-PINNED note header; it records the pre-contract pin-reproducibility rationale",
+    (
+        "elim_trio_sync.txt",
+        "#   RE-PINNED 2026-11-28 (pin reproducibility): 3adb4e485152 -> 21dacdcb3df8,",
+    ): "historical indented prose audit annotation, not a pass-written RE-PINNED note header; it records the pre-contract pin-reproducibility rationale",
+    (
+        "escape_classes_sync.txt",
+        "#   RE-PINNED 2026-11-28 (pin reproducibility): b1298e8ba779 is the blob of",
+    ): "historical indented prose audit annotation, not a pass-written RE-PINNED note header; it records the pre-contract pin-reproducibility rationale",
+    (
+        "list_folds_sync.txt",
+        "#   RE-PINNED 2026-11-28 (pin reproducibility), both rows:",
+    ): "historical indented prose audit annotation, not a pass-written RE-PINNED note header; it records the pre-contract pin-reproducibility rationale",
+    (
+        "status_reads_sync.txt",
+        "#   RE-PINNED 2026-11-29 (source moved by fd9e0015 \"Carry arithmetic source",
+    ): "historical indented prose audit annotation, not a pass-written RE-PINNED note header; it records the pre-contract source-move audit rationale",
+    (
+        "status_reads_traversal_sync.txt",
+        "#   RE-PINNED 2026-11-29 (source moved by fd9e0015 \"Carry arithmetic source",
+    ): "historical indented prose audit annotation, not a pass-written RE-PINNED note header; it records the pre-contract source-move audit rationale",
+}
+
+
+def validate_all_repin_notes(manifests_dir: pathlib.Path | None = None) -> bool:
+    """Mechanically validate the required-evidence contract for ALL existing
+    RE-PINNED notes in the manifests, not only newly generated notes.
+
+    A note header is a comment line whose stripped form begins "# RE-PINNED".
+    Its block (following contiguous comment lines) must satisfy the contract.
+    Explicit historical exceptions must be listed in
+    REPIN_NOTE_DOCUMENTED_EXCEPTIONS with a reason and must still exist.
+    """
+    root = manifests_dir or (REPO / "proofs/verus")
+    ok = True
+    checked = 0
+    used_exceptions: set[tuple[str, str]] = set()
+    for mf in sorted(root.glob("*_sync.txt")):
+        text = mf.read_text()
+        lines = text.splitlines()
+        block_line_idxs: set[int] = set()
+        blocks = _repin_note_blocks(text)
+        for lineno, block in blocks:
+            block_line_idxs.add(lineno - 1)
+            # Mark all contiguous continuation lines consumed by this block.
+            k = lineno
+            while k < len(lines) and lines[k].lstrip().startswith("#") and not lines[k].lstrip().startswith("# RE-PINNED"):
+                block_line_idxs.add(k)
+                k += 1
+            checked += 1
+            if not _enforce_repin_note_contract(block, None):
+                print(f"FAIL: {mf.name}:{lineno}: non-compliant RE-PINNED note")
+                ok = False
+        for idx, line in enumerate(lines):
+            if idx in block_line_idxs:
+                continue
+            if "RE-PINNED" not in line:
+                continue
+            key = (mf.name, line.strip())
+            if key in REPIN_NOTE_DOCUMENTED_EXCEPTIONS:
+                used_exceptions.add(key)
+                continue
+            print(
+                f"FAIL: {mf.name}:{idx + 1}: undocumented RE-PINNED annotation "
+                f"(not in REPIN_NOTE_DOCUMENTED_EXCEPTIONS): {line.strip()}"
+            )
+            ok = False
+    scanned_names = {mf.name for mf in root.glob("*_sync.txt")}
+    stale_exceptions = {
+        key for key in REPIN_NOTE_DOCUMENTED_EXCEPTIONS
+        if key[0] in scanned_names
+    } - used_exceptions
+    for mf_name, line_text in sorted(stale_exceptions):
+        print(
+            f"FAIL: documented exception no longer matches a manifest line: "
+            f"{mf_name}: {line_text}"
+        )
+        ok = False
+    for key, reason in sorted(REPIN_NOTE_DOCUMENTED_EXCEPTIONS.items()):
+        if key in used_exceptions and not reason.strip():
+            print(f"FAIL: documented exception has empty reason: {key[0]}: {key[1]}")
+            ok = False
+    print(
+        f"RE-PINNED note contract: {checked} note(s) checked, "
+        f"{len(used_exceptions)} documented exception(s) used"
+    )
+    return ok
+
+
 def _cohort_cards() -> dict[str, dict[str, object]]:
     """One cohort card per shared-source key that currently triggers cohort
     handling instead of per-row handling.
@@ -957,6 +1092,9 @@ def main():
     ap.add_argument("--verify", action="store_true", help="run check_sync + sibling proofs + cargo build")
     args = ap.parse_args()
 
+    if not validate_all_repin_notes():
+        print("ABORT: existing RE-PINNED notes violate the required-evidence contract")
+        return 1
     touched = scope_report()
     if args.apply:
         if not touched:
