@@ -27,6 +27,8 @@ import pathlib
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
+from enum import Enum
 
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -35,6 +37,66 @@ VERUS = "/home/john/verus-0.2026.10.18.7d82994/verus"
 # Match the exact recorded-sha validity rule used by check_sync.digest_matches:
 # a recorded source sha must be 12-64 hex chars (12-char prefix up to full 64).
 HEX_RECORDED = re.compile(r"^[0-9a-f]{12,64}$")
+
+# The c_backend cohort identity sha is a cohort-level marker. It is NOT the
+# source sha recorded in the manifests and NOT a sha256 of src/c_backend.rs.
+COHORT_IDENTITY_SHA = "88bbfbdb90cd"
+
+
+class RepinState(str, Enum):
+    """Named state rule for the repin pass and the exact target identity it
+    records. The repin pass deliberately uses only this subset of the checker's
+    semantics:
+
+    * staleness is the authoritative `source_state == ""` result from this
+      module (same decision `check_sync.py` uses);
+    * repin accepts only clean-worktree rows with a committed blob at HEAD, so
+      its target is always COMMITTED_HEAD (the committed blob sha256), never a
+      dirty LIVE_WORKTREE digest and never the COHORT_IDENTITY sha;
+    * the checker's "head" exception for dirty worktrees is reported by the
+      checker but excluded from the repin pass, as are no-committed-blob rows.
+    """
+    LIVE_WORKTREE = "LIVE_WORKTREE"
+    COMMITTED_HEAD = "COMMITTED_HEAD"
+    COHORT_IDENTITY = "COHORT_IDENTITY"
+
+
+@dataclass(frozen=True)
+class RepinDecision:
+    """Authoritative repin decision for one source row.
+
+    `source_state` and `is_stale` come only from `source_state()` above.
+    `eligible` says whether the repin pass may patch the row. When eligible,
+    `target`/`target_sha` name the exact target identity to record.
+    """
+    source_state: str
+    is_stale: bool
+    target: RepinState | None
+    target_sha: str
+    target_file: str
+    worktree_sha: str
+    committed_sha: str
+    eligible: bool
+    reason: str
+
+    def target_identity_text(self) -> str:
+        """Explicit description of the target identity selected for a note."""
+        if self.target is RepinState.COMMITTED_HEAD:
+            return (
+                f"COMMITTED_HEAD committed blob sha256 {self.target_sha} of "
+                f"{self.target_file} at HEAD (not LIVE_WORKTREE worktree digest)"
+            )
+        if self.target is RepinState.LIVE_WORKTREE:
+            return (
+                f"LIVE_WORKTREE worktree digest sha256 {self.target_sha} of "
+                f"{self.target_file}"
+            )
+        if self.target is RepinState.COHORT_IDENTITY:
+            return (
+                f"COHORT_IDENTITY sha {self.target_sha} (cohort-level marker, "
+                "not a source file digest)"
+            )
+        return "none"
 
 
 def page_size() -> str:
@@ -102,7 +164,10 @@ def digest_matches(recorded: str, path: pathlib.Path) -> bool:
     (12+ hex) of THIS file's sha256, or the full 64-char digest."""
     if not HEX_RECORDED.match(recorded or ""):
         return False
-    return sha256_path(path).startswith(recorded)
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return False
+    return sha256_path(p).startswith(recorded)
 
 
 def digest_matches_bytes(recorded: str, data: bytes) -> bool:
@@ -192,6 +257,85 @@ worktree_clean = source_worktree_clean
 def is_stale(recorded: str, path: pathlib.Path, rel: str) -> bool:
     """Convenience for the repin pass: True iff `source_state` returns stale."""
     return source_state(recorded, path, rel) == ""
+
+
+def repin_decision(recorded: str, path: pathlib.Path | str, rel: str) -> RepinDecision:
+    """The repin pass's named state rule: authoritative stale decision plus the
+    exact target identity the pass would record.
+
+    Staleness is decided only by `source_state(recorded, path, rel)`; the repin
+    pass has no local stale rule. The documented subset is: repin acts only on
+    rows where `source_state == ""` AND the worktree copy is clean AND a committed
+    blob exists at HEAD. The selected target is then COMMITTED_HEAD (the committed
+    blob sha256). Dirty-worktree rows (including the checker's accepted "head"
+    exception), no-committed-blob rows, and already-clear rows are not eligible.
+    """
+    path = pathlib.Path(path)
+    state = source_state(recorded, path, rel)
+    stale = state == ""
+    blob = committed_bytes(rel)
+    worktree_sha = sha256_path(path) if path.is_file() else ""
+
+    if blob is None:
+        target = RepinState.LIVE_WORKTREE if worktree_sha else None
+        return RepinDecision(
+            source_state=state,
+            is_stale=stale,
+            target=target,
+            target_sha=worktree_sha,
+            target_file=rel,
+            worktree_sha=worktree_sha,
+            committed_sha="",
+            eligible=False,
+            reason="no committed blob at HEAD",
+        )
+
+    committed_sha = sha256_bytes(blob)
+    if not source_worktree_clean(rel):
+        if state == "head":
+            target = RepinState.COMMITTED_HEAD
+            target_sha = committed_sha
+        else:
+            target = RepinState.LIVE_WORKTREE
+            target_sha = worktree_sha
+        return RepinDecision(
+            source_state=state,
+            is_stale=stale,
+            target=target,
+            target_sha=target_sha,
+            target_file=rel,
+            worktree_sha=worktree_sha,
+            committed_sha=committed_sha,
+            eligible=False,
+            reason="dirty worktree",
+        )
+
+    if state != "":
+        target = RepinState.COMMITTED_HEAD if state == "head" else RepinState.LIVE_WORKTREE
+        target_sha = committed_sha if state == "head" else worktree_sha
+        return RepinDecision(
+            source_state=state,
+            is_stale=stale,
+            target=target,
+            target_sha=target_sha,
+            target_file=rel,
+            worktree_sha=worktree_sha,
+            committed_sha=committed_sha,
+            eligible=False,
+            reason="already clear",
+        )
+
+    return RepinDecision(
+        source_state=state,
+        is_stale=True,
+        target=RepinState.COMMITTED_HEAD,
+        target_sha=committed_sha,
+        target_file=rel,
+        worktree_sha=worktree_sha,
+        committed_sha=committed_sha,
+        eligible=True,
+        reason="",
+    )
 
 
 if __name__ == "__main__":

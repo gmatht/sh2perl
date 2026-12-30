@@ -2,23 +2,31 @@
 """
 Automatable repin pass for check_sync stale-source rows.
 
-Scope (by construction):
-- A manifest row is CLEAR when the recorded sha on its "# source sha:" line
-  is a PREFIX (12-64 hex chars) of the committed source file's sha256
-  (git show HEAD:<path>). Otherwise the row is stale against the committed
-  source, and if the source file is CLEAN today (live sha256 == committed
-  content sha256), it is a repin candidate.
+Stale decision (one authoritative source: scripts/stale_state.py):
+- Both this pass and proofs/verus/check_sync.py derive "is this source stale?"
+  from `stale_state.source_state` / `stale_state.repin_decision`. This tool
+  keeps NO local stale-source rule of its own.
+- Checker semantics (documented in stale_state.source_state):
+  "worktree" = recorded matches the file on disk; "head" = recorded matches
+  the committed blob at HEAD while the worktree is dirty; "" = stale.
+- Repin subset (named rule `stale_state.RepinState.LIVE_WORKTREE` /
+  `COMMITTED_HEAD` / `COHORT_IDENTITY`): the bulk pass acts only when
+  `source_state == ""` AND the worktree is clean AND a committed blob exists
+  at HEAD. Its selected target is then COMMITTED_HEAD (the committed blob
+  sha256). Dirty worktrees (including the checker's accepted "head" state),
+  no-committed-blob rows, and already-clear rows are excluded.
 - Construction exclusions (these never make it into the repin list):
   * c_backend cohort: manifests whose source key resolves to src/c_backend.rs
     (key "c_backend" or "c_backend-walkers") — never folded into a bulk pass,
-    keep as a separate coordinated commit.
+    keep as a separate coordinated commit. The c_backend cohort identity sha
+    (88bbfbdb90cd) is a cohort marker, NOT the manifests' recorded source sha
+    and NOT a source file digest.
   * no-committed-blob rows: manifests whose source file has no committed blob
     at HEAD (e.g. echo_return, type_query today).
-  * dirty rows: manifests whose source file is dirty on disk today (live
-    sha256 != committed content sha256). These are the head-blob-on-dirty
-    exception; the pass does not touch them.
+  * dirty rows: manifests whose source file is dirty on disk today; these are
+    excluded by the documented repin subset.
   * already-clear rows: manifests whose recorded prefix already matches the
-    committed source sha256 (e.g. split_fold_sync.txt, optimize_sync.txt,
+    shared stale decision (e.g. split_fold_sync.txt, optimize_sync.txt,
     loop_int_lift_sync.txt today) — not stale, leave alone.
 
 External report filter (NOT a construction exclusion):
@@ -33,7 +41,9 @@ What a repin does for one manifest:
    full committed sha256, keeping the proof sha and any other keys on the
    line untouched.
 3. Add a one-line RE-PINNED note above the [pins] section if there isn't one
-   already (avoids double-adding on a re-run).
+   already (avoids double-adding on a re-run). The note names the exact target
+   identity selected by the named rule (COMMITTED_HEAD committed blob sha256,
+   never the LIVE_WORKTREE digest or the COHORT_IDENTITY sha).
 4. Leave [pins]/[guards]/[counts]/[exec] and UNMIRRORED rows untouched.
 5. Stage ONLY that manifest.
 
@@ -128,42 +138,14 @@ def parse_source_keys(line: str) -> dict[str, str]:
     return {km.group(1): km.group(2) for km in re.finditer(r"([A-Za-z0-9_-]+)=([0-9a-f]{12,64})", m.group(1))}
 
 
-def _is_stale(key: str, recorded: str, f: str) -> bool:
-    """Use the shared authoritative stale decision.
-
-    A row is stale when `stale_state.source_state(recorded, path, rel)` returns ``
-    (empty), using the SAME semantics as `check_sync.source_state`. This is the
-    point where the repin pass and the checker agree on the worktree/head/stale
-    classification, instead of recomputing it separately here.
-
-    Parameters
-    ----------
-    key : str
-        Manifest source key, used only to resolve the source file path.
-    recorded : str
-        Sha prefix recorded on the manifest's source-sha line.
-    f : str
-        Repository-relative path to the source file (used as both `path` and `rel`;
-        `stale_state.source_state` treats them identically for this repo's paths).
-
-    Returns
-    -------
-    bool
-        True when the row is stale by the authoritative classification.
-    """
-    path = REPO / f
-    state = ss.source_state(recorded, path, f)
-    return state == ""
-
-
 def stale_list():
     """Return the clean-and-stale repin candidate list, independent of any
     report-scope exclude set.
 
-    The construction pass uses the shared stale decision (`stale_state.source_state`)
-    and the same clean-vs-dirty rule that derives from committed == live (worktree
-    clean). The returned list is the construction result; REPORTED_SCOPE_EXCLUDE
-    influences only the reported summary, not this list.
+    The construction pass uses only `stale_state.repin_decision` (the named
+    repin state rule built on `stale_state.source_state`). The returned list is
+    the construction result; REPORTED_SCOPE_EXCLUDE influences only the reported
+    summary, not this list.
 
     Returns
     -------
@@ -190,18 +172,9 @@ def stale_list():
             if key in _SHARED_SOURCE_KEYS() and not cohort_approved_for_one_coordinated_commit(key):
                 continue
 
-            path = REPO / f
-            committed_bytes = ss.committed_bytes(f)
-            if committed_bytes is None:
-                continue
-
-            committed_sha = ss.sha256_bytes(committed_bytes)
-            if not ss.worktree_clean(f):
-                continue
-
-            # Use the shared stale decision, not a separate prefix-compare path.
-            if _is_stale(key, old, f):
-                stale.append((mf, key, old, committed_sha, f))
+            decision = ss.repin_decision(old, REPO / f, f)
+            if decision.eligible:
+                stale.append((mf, key, old, decision.target_sha, f))
 
     return stale
 
@@ -212,7 +185,12 @@ def scope_report():
     excluded: list[tuple[pathlib.Path, str, str, str, str]] = []
     clear: list[tuple[str, str, str, str, str]] = []
 
-    print("=== automatable repin pass: scope (dry-run, prefix semantics) ===")
+    print("=== automatable repin pass: scope (dry-run, shared stale_state decision) ===")
+    print(
+        "stale decision source: scripts/stale_state.py source_state via named rule "
+        "RepinState (LIVE_WORKTREE / COMMITTED_HEAD / COHORT_IDENTITY); "
+        "subset: stale == (source_state == '') on clean-worktree rows, target COMMITTED_HEAD"
+    )
     print(f"{'action':10} {'manifest':42} {'key':18} {'recorded':22} {'committed':22} {'file':34}")
     _reported_count = 0
     _held_count = 0
@@ -236,35 +214,34 @@ def scope_report():
             if key in _SHARED_SOURCE_KEYS() and not cohort_approved_for_one_coordinated_commit(key):
                 print(
                     f"{'COHORT(one-change)':18} {mf.name:42} {key:18} {old[:22]:22} "
-                    f"{'88bbfbdb90cd':22} {f:34}"
+                    f"{ss.COHORT_IDENTITY_SHA:22} {f:34}"
                 )
                 continue
 
             path = REPO / f
-            committed_bytes = ss.committed_bytes(f)
-            if committed_bytes is None:
+            decision = ss.repin_decision(old, path, f)
+            if decision.reason == "no committed blob at HEAD":
                 reason = "no committed blob at HEAD"
                 excluded.append((mf, key, old, f, reason))
                 print(f"{'EXCL':10} {mf.name:42} {key:18} {old[:22]:22} {'<no-commit>':22} {f:34}")
                 continue
 
-            committed_sha = ss.sha256_bytes(committed_bytes)
-
-            if not ss.worktree_clean(f):
-                reason = f"dirty (live {ss.sha256_path(path) or ''} vs committed {committed_sha[:12]})"
+            committed_sha = decision.committed_sha
+            if decision.reason == "dirty worktree":
+                reason = f"dirty (live {decision.worktree_sha or ''} vs committed {committed_sha[:12]})"
                 excluded.append((mf, key, old, f, reason))
                 print(f"{'EXCL':10} {mf.name:42} {key:18} {old[:22]:22} {committed_sha[:22]:22} {f:34}  # dirty")
                 continue
 
-            if ss.digest_matches(old, path):
+            if decision.reason == "already clear":
                 clear.append((mf.name, key, old, committed_sha, f))
                 print(f"{'CLEAR':10} {mf.name:42} {key:18} {old[:22]:22} {committed_sha[:22]:22} {f:34}")
                 continue
 
-            if _is_stale(key, old, f):
-                row = (mf, key, old, committed_sha, f)
+            if decision.eligible:
+                row = (mf, key, old, decision.target_sha, f)
                 touched.append(row)
-                print(f"{'REPIN':10} {mf.name:42} {key:18} {old[:22]:22} {committed_sha[:22]:22} {f:34}")
+                print(f"{'REPIN':10} {mf.name:42} {key:18} {old[:22]:22} {decision.target_sha[:22]:22} {f:34}")
                 if mf.name not in REPORTED_SCOPE_EXCLUDE:
                     _reported_rows.append(row)
                     _reported_count += 1
@@ -378,8 +355,19 @@ def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str, old_sha: str)
     if key not in keys:
         print(f"SKIP {manifest.name}: key {key} not on source-sha line")
         return False
-    if ss.digest_matches(old_sha, REPO / (SOURCE_KEY_TO_FILE.get(key) or key)):
+    src_file = SOURCE_KEY_TO_FILE.get(key) or key
+    decision = ss.repin_decision(old_sha, REPO / src_file, src_file)
+    if decision.reason == "already clear":
         print(f"SKIP {manifest.name}: key {key} prefix {old_sha} already matches committed {new_sha}")
+        return False
+    if not decision.eligible:
+        print(f"SKIP {manifest.name}: key {key} not eligible under shared stale rule ({decision.reason})")
+        return False
+    if decision.target_sha != new_sha:
+        print(
+            f"SKIP {manifest.name}: key {key} target identity mismatch "
+            f"({decision.target} expects {decision.target_sha}, got {new_sha})"
+        )
         return False
 
     # Replace only the stale key prefix with the full committed sha256, keep
@@ -406,38 +394,53 @@ def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str, old_sha: str)
                 break
         if pins_idx is None:
             pins_idx = len(lines)
-        note = _repin_note(key, old_sha, new_sha, manifest.name)
+        note = _repin_note(key, old_sha, new_sha, manifest.name, decision=decision)
         lines.insert(pins_idx, note)
 
     manifest.write_text("\n".join(lines) + "\n")
     return True
 
 
-def _repin_note(key: str, old_sha: str, new_sha: str, manifest_name: str) -> str:
+def _repin_note(
+    key: str,
+    old_sha: str,
+    new_sha: str,
+    manifest_name: str,
+    decision: ss.RepinDecision | None = None,
+) -> str:
     """RE-PINNED note that states the exact target identity being recorded and the
     evidence behind the re-pin.
 
-    The note names the target as the COMMITTED source blob (not the worktree digest
-    and not the c_backend cohort identity sha), and records the exact evidence used:
-    the committed source sha256 computed by `stale_state.sha256_bytes(committed_bytes)`,\n    the git command used to fetch the committed bytes, and the sibling proof file\n    habitually checked against the manifest's recorded proof sha.
+    The target identity comes from the named shared rule `stale_state.repin_decision`
+    (`RepinState.COMMITTED_HEAD` for every bulk repin), and the note names it
+    explicitly: committed blob sha256 at HEAD, NOT the live worktree digest and,
+    for cohort rows, NOT the c_backend cohort identity sha 88bbfbdb90cd.
     """
     src_file = SOURCE_KEY_TO_FILE.get(key) or key
+    if decision is None:
+        decision = ss.repin_decision(old_sha, REPO / src_file, src_file)
+    target_text = decision.target_identity_text()
+    if key in _SHARED_SOURCE_KEYS():
+        target_text += (
+            f"; NOT COHORT_IDENTITY sha {ss.COHORT_IDENTITY_SHA} "
+            "(cohort identity marker, not the manifest's recorded source sha)"
+        )
     diagnosis = (
-        f"source RECORDED {old_sha} is not a prefix of committed {src_file} "
-        f"(committed sha256 {new_sha}), and the worktree copy of {src_file} is "
-        f"clean (worktree sha256 == committed sha256), so the row is stale by "
-        f"the shared authoritative stale decision (stale_state.source_state == '')."
+        f"source RECORDED {old_sha} is stale for {src_file} under the shared "
+        "authoritative stale decision (stale_state.source_state == ''); "
+        f"named repin rule selected {decision.target.value if decision.target else 'none'}."
     )
+
     evidence = (
-        f"evidence: committed source sha256 {new_sha} from "
-        f"`git show HEAD:{src_file}` (sha256 via stale_state.sha256_bytes); "
-        f"worktree clean via stale_state.worktree_clean({src_file}) == True; "
+        f"evidence: target identity {target_text}; committed source sha256 {new_sha} "
+        f"from `git show HEAD:{src_file}` (sha256 via stale_state.sha256_bytes); "
+        f"worktree clean via stale_state.source_worktree_clean({src_file}) == True; "
         f"stale via stale_state.source_state({old_sha!r}, {src_file}, {src_file}) == ''"
     )
     return (
         f"# RE-PINNED {_dt.date.today().isoformat()}: "
-        f"source re-pinned to COMMITTED {src_file} "
-        f"(committed source sha256 {new_sha}); {diagnosis} {evidence}"
+        f"source re-pinned to COMMITTED_HEAD committed blob {src_file} "
+        f"(target identity: {target_text}); {diagnosis} {evidence}"
     )
 
 
@@ -654,8 +657,9 @@ def _recorded_proof_sha(manifest: pathlib.Path) -> str | None:
 
 def apply_repins(touched):
     for mf, key, old, new, f in touched:
-        if not ss.worktree_clean(f):
-            print(f"ABORT {mf.name}: source file {f} no longer clean — bailing")
+        decision = ss.repin_decision(old, REPO / f, f)
+        if not decision.eligible or decision.target_sha != new:
+            print(f"ABORT {mf.name}: source file {f} no longer eligible under the shared stale rule — bailing")
             return False
         if not repin_manifest(mf, key, new, old):
             return False
