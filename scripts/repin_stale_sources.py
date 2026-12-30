@@ -302,6 +302,11 @@ def scope_report():
             )
         print(f"    refusal reason: {card['refusal_reason']}")
         print(f"    authorization state: {card['authorization_state']}")
+        print(
+            f"    authorization record: {card['authorization_record']} "
+            f"(cohort id {key}, approved_for_one_coordinated_commit="
+            f"{str(card['authorization_state'] == 'approved').lower()})"
+        )
         if card["approval_note"]:
             print(f"    approval note: {card['approval_note']}")
         for n in card["manifest_names"]:
@@ -361,6 +366,16 @@ def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str, old_sha: str)
         print(f"SKIP {manifest.name}: no '# source sha:' line")
         return False
 
+    recorded_match = re.search(rf"(?:^|\s){re.escape(key)}=([^\s]+)", source_line)
+    if recorded_match is None:
+        print(f"SKIP {manifest.name}: key {key} not on source-sha line")
+        return False
+    manifest_recorded = recorded_match.group(1)
+    if not _validate_hex_recorded(
+        manifest_recorded,
+        f"manifest-recorded source sha for {key} in {manifest.name}",
+    ):
+        return False
     keys = parse_source_keys(source_line)
     if key not in keys:
         print(f"SKIP {manifest.name}: key {key} not on source-sha line")
@@ -404,10 +419,50 @@ def repin_manifest(manifest: pathlib.Path, key: str, new_sha: str, old_sha: str)
                 break
         if pins_idx is None:
             pins_idx = len(lines)
-        note = _repin_note(key, old_sha, new_sha, manifest.name, decision=decision)
+        note = _repin_note(
+            key, old_sha, new_sha, manifest.name, decision=decision, manifest_path=manifest
+        )
+        if not _enforce_repin_note_contract(note, decision):
+            print(f"ABORT {manifest.name}: RE-PINNED note failed required-evidence contract")
+            return False
         lines.insert(pins_idx, note)
 
     manifest.write_text("\n".join(lines) + "\n")
+    return True
+
+
+REPIN_NOTE_REQUIRED_EVIDENCE = (
+    "# RE-PINNED",
+    "target identity:",
+    "stale_state.source_state",
+    "worktree clean via stale_state.source_worktree_clean",
+    "sibling proof",
+    "evidence:",
+)
+
+
+def _enforce_repin_note_contract(
+    note: str, decision: ss.RepinDecision | None = None
+) -> bool:
+    """Required-evidence contract enforced for every RE-PINNED note.
+
+    Every note must name the target identity, the shared stale decision and
+    worktree-clean evidence, and the sibling proof path + recorded/live sha.
+    A note for a LIVE_WORKTREE target must also carry the explicit uncommitted
+    worktree provenance warning.
+    """
+    missing = [token for token in REPIN_NOTE_REQUIRED_EVIDENCE if token not in note]
+    if decision is not None and decision.target is ss.RepinState.LIVE_WORKTREE:
+        for token in (
+            "PROVENANCE:",
+            "UNCOMMITTED worktree state",
+            "names no committed repository blob",
+        ):
+            if token not in note:
+                missing.append(token)
+    if missing:
+        print(f"FAIL: RE-PINNED note violates required-evidence contract; missing: {missing}")
+        return False
     return True
 
 
@@ -417,18 +472,23 @@ def _repin_note(
     new_sha: str,
     manifest_name: str,
     decision: ss.RepinDecision | None = None,
+    manifest_path: pathlib.Path | None = None,
 ) -> str:
     """RE-PINNED note that states the exact target identity being recorded and the
-    evidence behind the re-pin.
+    evidence behind the re-pin under the required-evidence contract.
 
     The target identity comes from the named shared rule `stale_state.repin_decision`
     (`RepinState.COMMITTED_HEAD` for every bulk repin), and the note names it
     explicitly: committed blob sha256 at HEAD, NOT the live worktree digest and,
     for cohort rows, NOT the c_backend cohort identity sha 88bbfbdb90cd.
+    A LIVE_WORKTREE target adds a distinct PROVENANCE warning that it came from
+    an uncommitted worktree state and names no committed repository blob.
     """
     src_file = SOURCE_KEY_TO_FILE.get(key) or key
     if decision is None:
         decision = ss.repin_decision(old_sha, REPO / src_file, src_file)
+    if manifest_path is None:
+        manifest_path = REPO / "proofs/verus" / manifest_name
     target_text = decision.target_identity_text()
     if key in _SHARED_SOURCE_KEYS():
         target_text += (
@@ -441,17 +501,51 @@ def _repin_note(
         f"named repin rule selected {decision.target.value if decision.target else 'none'}."
     )
 
+    proof_name = (
+        manifest_name[: -len("_sync.txt")] + ".rs"
+        if manifest_name.endswith("_sync.txt")
+        else manifest_name
+    )
+    proof_rel = f"proofs/verus/{proof_name}"
+    proof_path = REPO / proof_rel
+    recorded_proof_sha = (
+        _recorded_proof_sha(manifest_path) if manifest_path.is_file() else None
+    )
+    live_proof_sha = (
+        ss.sha256_bytes(proof_path.read_bytes()) if proof_path.is_file() else ""
+    )
+    proof_match = bool(
+        recorded_proof_sha and live_proof_sha.startswith(recorded_proof_sha)
+    )
+    sibling_evidence = (
+        f"sibling proof {proof_rel}: recorded proof sha {recorded_proof_sha or '<none>'}, "
+        f"live sha256 {live_proof_sha[:12] if live_proof_sha else '<missing>'} "
+        f"(exists={proof_path.is_file()}, matches_recorded={proof_match})"
+    )
     evidence = (
         f"evidence: target identity {target_text}; committed source sha256 {new_sha} "
         f"from `git show HEAD:{src_file}` (sha256 via stale_state.sha256_bytes); "
         f"worktree clean via stale_state.source_worktree_clean({src_file}) == True; "
-        f"stale via stale_state.source_state({old_sha!r}, {src_file}, {src_file}) == ''"
+        f"stale via stale_state.source_state({old_sha!r}, {src_file}, {src_file}) == ''; "
+        f"{sibling_evidence}"
     )
-    return (
-        f"# RE-PINNED {_dt.date.today().isoformat()}: "
-        f"source re-pinned to COMMITTED_HEAD committed blob {src_file} "
-        f"(target identity: {target_text}); {diagnosis} {evidence}"
+    provenance = ""
+    if decision.target is ss.RepinState.LIVE_WORKTREE:
+        header = f"source re-pinned to LIVE_WORKTREE worktree state {src_file}"
+        provenance = (
+            f" PROVENANCE: repin target came from an UNCOMMITTED worktree state "
+            f"(LIVE_WORKTREE sha256 {new_sha} of {src_file}); this target names "
+            "no committed repository blob"
+        )
+    else:
+        target_name = decision.target.value if decision.target else "NONE"
+        header = f"source re-pinned to {target_name} committed blob {src_file}"
+    note = (
+        f"# RE-PINNED {_dt.date.today().isoformat()}: {header} "
+        f"(target identity: {target_text}); {diagnosis} {evidence}{provenance}"
     )
+    _enforce_repin_note_contract(note, decision)
+    return note
 
 
 def _cohort_cards() -> dict[str, dict[str, object]]:
@@ -513,6 +607,7 @@ def _cohort_cards() -> dict[str, dict[str, object]]:
             "cohort_identity_sha": ss.COHORT_IDENTITY_SHA if key in _SHARED_SOURCE_KEYS() else "",
             "refusal_reason": _cohort_refusal_reason(key, f, len(names)),
             "authorization_state": _cohort_authorization_state(key),
+            "authorization_record": APPROVED_STATE_PATH.relative_to(REPO).as_posix(),
             "approval_note": _cohort_approval_note(key),
             "manifest_names": sorted(names),
         }
@@ -562,10 +657,12 @@ def _cohort_approval_note(key: str) -> str:
     """
     if key not in _APPROVED_COHORTS():
         return ""
+    record = APPROVED_STATE_PATH.relative_to(REPO).as_posix()
     return (
         f"cohort approved for one coordinated commit: shared source "
-        f"{SOURCE_KEY_TO_FILE[key]} is approved; scope_report treats these "
-        "rows as repin candidates instead of refusing them."
+        f"{SOURCE_KEY_TO_FILE[key]} is approved by record {record} "
+        f"(cohort id {key}); scope_report treats these rows as repin candidates "
+        "instead of refusing them."
     )
 
 
@@ -672,7 +769,7 @@ def _recorded_proof_sha(manifest: pathlib.Path) -> str | None:
     text = manifest.read_text()
     for line in text.splitlines():
         if line.lstrip().startswith("# source sha:"):
-            m = re.search(r"proof sha:\s*([0-9a-f]{8,40})", line)
+            m = re.search(r"proof sha:\s*([0-9a-f]{12,64})", line)
             if m:
                 return m.group(1)
             return None
@@ -702,9 +799,8 @@ def verify_one_proof(proof_rel: str, recorded_proof_sha: str | None = None) -> b
     invoked against.
 
     The recorded proof sha is taken from the manifest's `# source sha:` line
-    (`proof sha: <hex>`). When the manifest carries no recorded proof sha, the
-    gate does not hash-match (there is nothing to match against) and Verus is
-    invoked anyway; that gap is printed as a NOTE so future turns can see it.
+    (`proof sha: <hex>`). When the manifest carries no valid recorded proof sha,
+    the gate fails clearly and refuses to invoke Verus.
 
     Parameters
     ----------
@@ -724,19 +820,22 @@ def verify_one_proof(proof_rel: str, recorded_proof_sha: str | None = None) -> b
         print(f"FAIL: sibling proof {proof_rel} does not exist on disk")
         return False
 
-    if recorded_proof_sha is not None:
-        if not _validate_hex_recorded(recorded_proof_sha, f"recorded proof sha for {proof_rel}"):
-            return False
-        actual = ss.sha256_bytes(p.read_bytes())
-        if not ss.digest_matches(recorded_proof_sha, p):
-            print(
-                f"FAIL: sibling proof {proof_rel} sha256 {actual[:12]}... "
-                f"does not match recorded proof sha {recorded_proof_sha}"
-            )
-            return False
-        print(f"sibling proof gate ok: {proof_rel} matches recorded proof sha {recorded_proof_sha}")
-    else:
-        print(f"NOTE: no recorded proof sha for {proof_rel} — skipping hash gate")
+    if recorded_proof_sha is None:
+        print(
+            f"FAIL: sibling proof {proof_rel} has no manifest-recorded proof sha "
+            "to verify against; refusing to invoke Verus"
+        )
+        return False
+    if not _validate_hex_recorded(recorded_proof_sha, f"recorded proof sha for {proof_rel}"):
+        return False
+    actual = ss.sha256_bytes(p.read_bytes())
+    if not ss.digest_matches(recorded_proof_sha, p):
+        print(
+            f"FAIL: sibling proof {proof_rel} sha256 {actual[:12]}... "
+            f"does not match recorded proof sha {recorded_proof_sha}"
+        )
+        return False
+    print(f"sibling proof gate ok: {proof_rel} matches recorded proof sha {recorded_proof_sha}")
 
     r = run([VERUS, "--triggers-mode", "silent", "--rlimit", "40", proof_rel], check=False)
     line = r.stdout.strip() or "(no output)"
@@ -782,15 +881,26 @@ def _stale_source_regression_guard(
     print(f"stale-source failures before staging: {len(before)}")
     print(f"stale-source failures after staging:  {len(after)}")
 
+    staged = bool(touched)
     if after == before:
+        if not staged:
+            print("OK: nothing was staged; stale-source failure set unchanged")
+            return True
         print("FAIL: stale-source failure set did not shrink after staging (not a strict subset)")
+        expected = {
+            (mf.name[: -len("_sync.txt")] if mf.name.endswith("_sync.txt") else mf.name, key)
+            for mf, key, _old, _new, _f in touched
+        }
+        stalled = sorted((expected & after) or (before & after) or after)
+        for mf, key in stalled:
+            print(f"  REGRESSING stale-source failure after staging: {mf} [{key}]")
         return False
 
     if not before.issuperset(after):
         new = after - before
         print("FAIL: stale-source failure set is not a subset of the pre-staging set")
         for mf, key in sorted(new):
-            print(f"  NEW stale-source failure: {mf} [{key}]")
+            print(f"  NEW/REGRESSING stale-source failure: {mf} [{key}]")
         return False
 
     cleared = before - after
