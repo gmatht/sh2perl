@@ -192,6 +192,10 @@ int fb_gpu_frame_pending(void);
 int fb_gpu_frame_direct_ready(void);
 /* Retire a pending frame the WSI swapchain has already presented. */
 void _sh_gpu_discard_pending(void);
+/* Present dropped the frame without needing its pixels in S_px: retire the
+ * still-pending frame at the next frame boundary with a fence wait and no
+ * read-back. A capture/dump before that boundary still collects it. */
+void _sh_gpu_pending_defer_discard(void);
 int fb_gpu_async_tris_pending(void);
 /* The CPU firewall for the HUD overlay primitives. The emitter renders
  *   ((_sh_gpu_overlay(payload)) ? (void)0 : (void)(fb_overlay(payload)))

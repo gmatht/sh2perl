@@ -2964,6 +2964,12 @@ int fb_capture(const char *path) {
         fprintf(stderr, "fb_capture: no framebuffer is open; refusing a capture\n");
         return -1;
     }
+    /* Same as fb_dump_ppm: land a frame that is still on the device before
+     * reading S_px. fb_present now leaves a frame it did not need to read
+     * pending (direct swapchain present / no present target), so a capture
+     * that follows a present must collect it or it would write the previous
+     * frame. A no-op when nothing is pending. */
+    fb_world_collect();
     /* Same as fb_dump_ppm: include HUD overlay for headless captures. */
     ov_composite();
     f = fopen(path, "wb");
@@ -5128,6 +5134,28 @@ int fb_hud_layer(int on) {
     return 1;
 }
 
+/* DOES ANYTHING ON THE CPU NEED THIS FRAME'S PIXELS IN S_px?
+ *
+ * The GPU frame's colour image is the frame. Only these read S_px:
+ *   - a real mapped /dev/fb0 (fb_sync_device copies S_px into the mapping),
+ *   - the fbwin X window (fbwin_present blits S_px),
+ *   - the parity/prove gate (it compares the read-back against the CPU
+ *     reference painted into S_px by the replay).
+ * fb_dump_ppm and fb_capture are not listed: each CALLS fb_world_collect()
+ * itself, so a frame that was left uncollected still lands when they read.
+ *
+ * When this returns 0 the frame goes straight from the device to wherever it
+ * is shown (a WSI swapchain present) or to nowhere (a headless run), and the
+ * read-back of the whole colour image — 33MB at 4K — is dead work. */
+static int fb_cpu_needs_surface(void) {
+    if (S_fb_map) return 1;
+    if (fbwin_window_id()) return 1;
+    if (getenv("SH2_FB_PARITY")) return 1;
+    if (getenv("SH2_FB_GPU_PROVE")) return 1;
+    if (getenv("SH2_FB_GPU_VERIFY")) return 1;
+    return 0;
+}
+
 int fb_present(void) {
     /* THE FRAME LEAVES THE DEVICE HERE, or nowhere at all.
      *
@@ -5226,6 +5254,36 @@ int fb_present(void) {
         } else if (getenv("SH2_FB_WSI")) {
             fprintf(stderr, "fbdev: WSI direct present failed, falling back to upload\n");
         }
+    }
+    /* NO CPU CONSUMER: DO NOT READ THE FRAME BACK, AND DO NOT COMPOSITE.
+     *
+     * The frame is on the device and its colour image is complete. If nothing
+     * on the CPU reads S_px — no mapped /dev/fb0, no fbwin window (which also
+     * means no CPU HUD has anywhere to go), no parity gate — then both the 4K
+     * read-back (33MB of pixels plus the mirror/channel-swap) and the CPU
+     * overlay composite over it are dead work: there is no display at all, or
+     * the frame already went to the swapchain above.
+     *
+     * A pending frame is handed to the next boundary for a fence-wait-only
+     * retirement and S_px is left alone; a dump/capture before that boundary
+     * still collects it and composites the overlay, so nothing that asks for
+     * pixels is starved. The overlay extents are deliberately NOT consumed
+     * here (ov_composite is what clears them), so the first present with a
+     * real target still composites the complete HUD.
+     *
+     * A FORCED-DAMAGE FLASH IS NOT SKIPPED. SH2_FB_DAMAGE=flash writes the
+     * transient O_flash layer at every present, and that layer's blend is
+     * straight-alpha INTO the layer — two presents without a composite in
+     * between leave a stronger alpha than one, and the damage goldens
+     * (cases/21-damage-flash) pin the single-application arithmetic. A frame
+     * that carries a flash is exactly the frame whose pixels somebody is
+     * about to look at, so it composites and consumes the flash as it always
+     * did. */
+    if (!_direct_done && !fb_cpu_needs_surface() && !O_flash_dirty &&
+        (!_gpu_frame_was_pending || fb_gpu_frame_direct_ready())) {
+        if (_gpu_frame_was_pending) _sh_gpu_pending_defer_discard();
+        S_clear_deferred = 0;
+        return 0;
     }
     if (!_direct_done) {
         /* THE FRAME WRITES THE SEGMENT NOW, not the present (see

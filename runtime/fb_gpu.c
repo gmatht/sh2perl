@@ -315,6 +315,13 @@ static int SH_tris_first = 1;
 static int G_tris_drew_frame = 0;
 static int G_async_tris_pending = 0;
 static int G_pending_abandoned = 0;
+/* THE PENDING FRAME NOBODY ON THE CPU ASKED FOR. Set by fb_present when the
+ * frame it just presented (direct swapchain present) or dropped (no present
+ * target at all) did not need the pixels in S_px. The frame is deliberately
+ * left pending so that a capture/dump running before the next frame can
+ * still collect it; at the next frame's submit it is retired with a fence
+ * wait and NO read-back. Cleared by every real collect/discard. */
+static int G_pending_defer_readback = 0;
 /* 1 when the pending frame was actually SUBMITTED to the device (as opposed
  * to the per-draw path, which lands at collect time, or a record-time
  * refusal). Only a submitted frame has a colour image the WSI swapchain can
@@ -853,6 +860,7 @@ void _sh_gpu_discard_pending(void) {
     G_pending_buf = NULL;
     G_pending_surf_rw = NULL;
     G_pending_abandoned = 0;
+    G_pending_defer_readback = 0;
     G_frame_pending = 0;
     G_frame_submitted = 0;
     G_tris_drew_frame = 0;
@@ -860,6 +868,22 @@ void _sh_gpu_discard_pending(void) {
     C_frame_submit = 0;
     C_frame_readback = 0;
     queue_reset();
+}
+
+/* Hand a submitted frame to the next frame boundary for retirement WITHOUT a
+ * read-back. fb_present calls this when it presented the frame straight from
+ * the swapchain colour image (nothing read S_px) or when there was no present
+ * target that consumes pixels at all. The frame stays pending and SUBMITTED,
+ * so anything that does need the pixels — fb_dump_ppm, fb_capture,
+ * fb_world_collect — still gets its real read-back; the next submit is the
+ * one that turns "still pending" into "fence wait, no copy".
+ *
+ * An abandoned frame is excluded on purpose: it was never submitted, its
+ * pixels only ever reach the surface through the CPU replay in
+ * _sh_gpu_flush_collect, so it must always collect. */
+void _sh_gpu_pending_defer_discard(void) {
+    if (!G_frame_pending || G_pending_abandoned || !G_frame_submitted) return;
+    G_pending_defer_readback = 1;
 }
 
 int _sh_gpu_flush_collect(void);
@@ -1798,9 +1822,21 @@ static int sh_gpu_hud_submit_front(void) {
 int _sh_gpu_flush_submit(void) {
     size_t need;
 
-    /* If a previous frame is still pending, collect it now - the caller
-     * is about to overwrite world state. */
-    if (G_frame_pending) _sh_gpu_flush_collect();
+    /* If a previous frame is still pending, retire it now - the caller
+     * is about to overwrite world state. A frame whose pixels no CPU
+     * consumer asked for (fb_present deferred the read-back) is retired
+     * with the fence wait only: `begin_frame` would wait that same fence
+     * before reusing the command buffer, so this costs one wait and zero
+     * copies. The wait is taken here, not skipped, so the discard cannot
+     * race a read-back still in flight against the buffer it targets. */
+    if (G_frame_pending) {
+        if (G_pending_defer_readback && !G_pending_abandoned) {
+            if (G_wait && G_dev) (void)G_wait(G_dev);
+            _sh_gpu_discard_pending();
+        } else {
+            _sh_gpu_flush_collect();
+        }
+    }
 
     /* A pass that refused while the frame was being RECORDED abandoned it:
      * nothing was submitted, so the CPU owns every op of the frame. */
@@ -1956,6 +1992,9 @@ int _sh_gpu_flush_collect(void) {
     gprof = G_pending_gprof;
     gt0 = G_pending_gt0;
 
+    /* A real collect is a consumer: whatever wanted these pixels is about to
+     * read them, so the frame is no longer "discard at the next boundary". */
+    G_pending_defer_readback = 0;
     G_frame_pending = 0;
     G_frame_submitted = 0;
     G_pending_buf = NULL;
@@ -2209,28 +2248,49 @@ int _sh_gpu_flush_collect(void) {
 
 int _sh_gpu_flush(void) {
     if (getenv("FB_PROF")) profile_flush_start();
-    /* PRESENT-DIRECT DEFERRAL (WSI + GPU HUD). The emitted present is
-     * `(_sh_gpu_flush(), fb_present())`: without this, the flush lands the
-     * frame through a full-surface CPU read-back and fb_present then uploads
-     * that same surface back to the GPU — two 4K copies per frame for a
-     * picture the swapchain can sample straight from the colour image.
-     * Submitting here and letting fb_present present the colour image
-     * directly (it is the only observer in between) removes both. Every
-     * other caller that needs pixels first follows with a collect, which is
-     * unchanged: the frame is still pending and its read-back target still
-     * allocated. */
-    if (G_dev && getenv("SH2_FB_WSI") && getenv("SH2_FB_GPU_HUD") &&
-        G_wsi_active && G_wsi_active(G_dev)) {
+    /* PRESENT-DIRECT DEFERRAL. The emitted present is
+     * `(_sh_gpu_flush(), fb_present())`: the flush used to land the frame
+     * through a full-surface CPU read-back and fb_present then uploaded that
+     * same surface back to the GPU — two 4K copies per frame for a picture
+     * the swapchain can sample straight from the colour image. It also paid
+     * that read-back on a headless run, where NOTHING consumes the pixels:
+     * measured 66ms/frame of a 68ms frame at 3840x2160.
+     *
+     * So the flush SUBMITS and stops. A frame that is already submitted stays
+     * pending for whichever consumer needs it:
+     *   - fb_present presents it from the colour image (WSI swapchain, no
+     *     read-back) or retires it read-back-free when there is no present
+     *     target at all;
+     *   - fb_dump_ppm / fb_capture / fb_world_collect collect it (a real
+     *     read-back) because they read S_px;
+     *   - the next frame's submit retires it with a fence wait only when
+     *     nobody did (see `_sh_gpu_pending_defer_discard`).
+     * A frame that was never submitted (record-time refusal, per-draw path)
+     * still collects here: its pixels only exist in the CPU replay the
+     * collect performs. */
+    if (G_frame_open) {
         int src = _sh_gpu_flush_submit();
         if (getenv("FB_PROF")) profile_flush_end();
         return src;
     }
-    if (!_sh_gpu_flush_submit()) {
-        if (!G_frame_pending) return 0;
+    if (G_frame_pending) {
+        if (fb_gpu_frame_direct_ready()) {
+            /* Submitted: the consumer decides. Nothing to do here. */
+            if (getenv("FB_PROF")) profile_flush_end();
+            return 1;
+        }
+        int rc = _sh_gpu_flush_collect();
+        if (getenv("FB_PROF")) profile_flush_end();
+        return rc;
     }
-    int rc = _sh_gpu_flush_collect();
-    if (getenv("FB_PROF")) profile_flush_end();
-    return rc;
+    /* Nothing recorded this turn: keep the submit path's refusal diagnostics
+     * and its per-frame HUD/queue cleanup, which is a no-op with no frame
+     * open and is what reports "no GPU frame: <reason>". */
+    {
+        int src = _sh_gpu_flush_submit();
+        if (getenv("FB_PROF")) profile_flush_end();
+        return src;
+    }
 }
 
 /* The GPU arm of the transpiler split for fb_tris: the emitted C calls
