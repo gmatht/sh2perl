@@ -391,6 +391,13 @@ BUILDERS = {
     "case_exit_then_tail": 'vec![case_exit(), echo("live")]',
     "return_then_echo": 'vec![IrStmt::Return(None), echo("live")]',
     "fn_return_then_echo": 'vec![fn_with(vec![IrStmt::Return(None), echo("dead")])]',
+    "process_in_simple": 'vec![ps_redir_proc(vec![ps_exec_call("grep", &["-f"])], "process-in", "echo hi")]',
+    "process_out_simple": 'vec![ps_redir_proc(vec![ps_exec_call("cat", &[])], "process-out", "cat")]',
+    "process_in_consumer": 'vec![ps_redir_proc(vec![ps_loop()], "process-in", "echo hi")]',
+    "process_out_consumer": 'vec![ps_redir_proc(vec![ps_loop()], "process-out", "cat")]',
+    "process_in_status": 'vec![ps_call_redirect("process-in", "echo hi", "grep", &["-f"])]',
+    "process_in_cleanup": 'vec![ps_redir_proc(vec![ps_exec_call("grep", &["-f"])], "process-in", "echo hi")]',
+    "process_invalid_mode": 'vec![ps_redir_proc(vec![ps_exec_call("grep", &["-f"])], "unsupported", "echo hi")]',
 }
 
 WRAP = {
@@ -594,6 +601,33 @@ def emit_uae_pin(pin: dict) -> list[str]:
                 '        other => panic!("expected the function, got {other:?}"),',
                 "    }",
             ]
+    out.append("}")
+    return out
+
+
+def emit_process_subst_pin(pin: dict) -> list[str]:
+    """One test for a `process_subst` pin: run the REAL transform on a
+    built witness. The witness is a redirect (or call-form redirect) whose
+    spec carries a process substitution; the assertions read the returned
+    `changed` flag and the surviving list length."""
+    out = [
+        "",
+        "/// Manifest row: `pin %s` in process_subst_sync.txt." % pin["pin"],
+        "/// " + pin["note"],
+        "#[test]",
+        "fn %s() {" % pin["pin"],
+    ]
+    for case in pin["cases"]:
+        b = case["build"]
+        assert b in BUILDERS, "unknown witness %s" % b
+        out.append("    let mut stmts = %s;" % BUILDERS[b])
+        out.append(
+            '    assert_eq!(transform(&mut stmts), %s, "changed on %s");'
+            % ("true" if case["changed"] else "false", b)
+        )
+        out.append(
+            '    assert_eq!(stmts.len(), %d, "list length on %s");' % (case["len"], b)
+        )
     out.append("}")
     return out
 
@@ -2755,10 +2789,65 @@ def emit_perl_prefix_pin(pin: dict) -> list[str]:
     return out
 
 
+PROC_HELPERS = '''use super::*;
+use crate::ir::{IrExpr, IrRedirect, IrStmt, StrStyle};
+
+fn ps_str(s: &str) -> IrExpr {
+    IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted)
+}
+
+fn ps_words(words: &[&str]) -> Vec<IrExpr> {
+    words.iter().map(|w| ps_str(w)).collect()
+}
+
+fn ps_exec_call(cmd: &str, words: &[&str]) -> IrStmt {
+    IrStmt::Expr(IrExpr::Call {
+        func: "exec".to_string(),
+        args: vec![ps_str(cmd), IrExpr::Array(ps_words(words))],
+    })
+}
+
+fn ps_loop() -> IrStmt {
+    IrStmt::While {
+        cond: IrExpr::Bool(true),
+        body: vec![],
+    }
+}
+
+/// A redirect whose spec is a process substitution: mode "process-in" or
+/// "process-out", target the producer's shell text.
+fn ps_redir_proc(inner: Vec<IrStmt>, mode: &str, target: &str) -> IrStmt {
+    IrStmt::Redirect {
+        inner,
+        redirects: vec![IrRedirect {
+            fd: None,
+            mode: mode.to_string(),
+            target: ps_str(target),
+            interpolate: false,
+        }],
+    }
+}
+
+/// The call-form redirect: `redirect(Arrow([exec …]), [spec …])`.
+fn ps_call_redirect(mode: &str, target: &str, cmd: &str, words: &[&str]) -> IrStmt {
+    IrStmt::Expr(IrExpr::Call {
+        func: "redirect".to_string(),
+        args: vec![
+            IrExpr::Arrow(vec![ps_exec_call(cmd, words)]),
+            IrExpr::Array(vec![IrExpr::Object(vec![
+                ("mode".to_string(), ps_str(mode)),
+                ("target".to_string(), ps_str(target)),
+            ])]),
+        ],
+    })
+}
+'''
+
 FAMILIES = {
     "f1": (RUST_HELPERS, emit_pin),
     "status_reads": (STATUS_HELPERS, emit_status_pin),
     "uae": (UAE_HELPERS, emit_uae_pin),
+    "process_subst": (PROC_HELPERS, emit_process_subst_pin),
     "affix": (AFFIX_HELPERS, emit_affix_pin),
     "grep": (GREP_HELPERS, emit_grep_pin),
     "pipeline": (PIPELINE_HELPERS, emit_pipeline_pin),
@@ -2981,28 +3070,33 @@ def main() -> int:
     if not ("--run" in flags or "--check" in flags):
         return 0
 
-    all_pins = [p["pin"] for _, sp in group for p in sp["pins"]]
-    verdicts = run_tests(all_pins)
-    passed = {n for n, ok in verdicts.items() if ok}
+    # A pin name may be listed by several sibling specs; its generated test
+    # name is the spec's `test` override (default: the pin name). Check every
+    # generated test, not just the pin names.
+    tests_of = [(sp, p, p.get("test", p["pin"])) for _, sp in group for p in sp["pins"]]
+    all_tests = [t for _, _, t in tests_of]
+    verdicts = run_tests(all_tests)
+    passed_tests = {n for n, ok in verdicts.items() if ok}
+    passed = {p["pin"] for _, p, t in tests_of if t in passed_tests}
     for _, sp in group:
         for pin in sp["pins"]:
             state = "PASS" if pin["pin"] in passed else "FAIL/MISSING"
             print(f"  {pin['pin']}: {state}")
 
     if "--check" in flags:
-        return 0 if len(passed) == len(all_pins) else 1
+        return 0 if len(passed_tests) == len(set(all_tests)) else 1
 
     red = 0
     for f, sp in group:
         mp = manifest_path(sp)
         # Only THIS spec's pins may touch its manifest: a sibling spec's
         # verdicts would add exec rows for pins the manifest never lists.
-        own = {p["pin"] for p in sp["pins"] if p["pin"] in passed}
+        own = {p["pin"] for p in sp["pins"] if p.get("test", p["pin"]) in passed_tests}
         new_text, changed = flip(sp, texts[mp], own)
         if changed:
             open(mp, "w", encoding="utf-8").write(new_text)
             print(f"updated {len(changed)} row(s) in {os.path.relpath(mp, REPO)}")
-        red += sum(1 for p in sp["pins"] if p["pin"] not in passed)
+        red += sum(1 for p in sp["pins"] if p.get("test", p["pin"]) not in passed_tests)
     if red:
         print(f"{red} test(s) did not pass; those rows stay UNMIRRORED", file=sys.stderr)
         return 1

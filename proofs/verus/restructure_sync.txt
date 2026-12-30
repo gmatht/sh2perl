@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: restructure
-# source sha: restructure=141a72e456d2  proof sha: 1cbe741977c0
+# source sha: restructure=a5da69fe1eec  proof sha: 1cbe741977c0
 
 [pins]
 pin pin_backward_span -> test backward_goto_becomes_while: MAPPED

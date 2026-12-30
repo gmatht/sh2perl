@@ -18,4 +18,4 @@ const got = sh2.param("slice", "!ref", "0", "2");
 const marker =
   got && typeof got.toString === 'function' ? got.toString() : String(got);
 
-process.stdout.write(`(a) slice/`!` =MARKER= ${marker}\n`);
+process.stdout.write(`(a) slice/\`!\` =MARKER= ${marker}\n`);

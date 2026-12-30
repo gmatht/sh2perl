@@ -13,6 +13,11 @@
 //! Each transform walks the statement list, recognizes a pattern,
 //! and replaces the pipeline/exec with an IrStmt::Expr(IrExpr::Ext(...)).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::*;
 use crate::shir_nodes::*;
 thread_local! {
@@ -1412,18 +1417,108 @@ fn seq_text(args: &[IrExpr]) -> Option<TextSource> {
 /// newline — a control-flow effect, not a byte), `\\uXXXX`/`\\UXXXXXXXX`
 /// (locale-dependent encoding), and NUL (`\\0` with no digits) which a Rust
 /// `String` cannot hold.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Some <==> crate::decode_echo_escapes_spec(s@) is Some,
+        r is Some ==> r->Some_0@ == crate::decode_echo_escapes_spec(s@)->Some_0,
+))]
 fn decode_echo_escapes(s: &str) -> Option<String> {
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
+    #[cfg(verus_only)]
+    proof! {
+        crate::lemma_add_opt_empty(crate::echo_decode(s@, 0));
+    }
+    #[cfg_attr(verus_only, verus_spec(invariant
+        i <= cs.len(),
+        cs@ == s@,
+        crate::echo_decode(s@, 0) == crate::add_opt(out@, crate::echo_decode(s@, i as int)),
+        decreases cs.len() - i,
+    ))]
     while i < cs.len() {
         if cs[i] != '\\' {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::echo_decode(s@, i as int)
+                    == crate::prepend(s@[i as int], crate::echo_decode(s@, (i + 1) as int)));
+                crate::lemma_add_opt_push(out@, s@[i as int], crate::echo_decode(s@, (i + 1) as int));
+            }
             out.push(cs[i]);
             i += 1;
             continue;
         }
+        #[cfg(verus_only)]
+        proof! {
+            if i + 1 >= cs.len() {
+                assert(crate::echo_decode(s@, i as int) is None);
+            }
+        }
         let c = *cs.get(i + 1)?;
         i += 2;
+        #[cfg(verus_only)]
+        proof! {
+            let p: int = i as int - 2;
+            assert(cs@[p] == '\\');
+            assert(cs@[p + 1] == c);
+            assert(crate::echo_decode(s@, 0) == crate::add_opt(out@, crate::echo_decode(s@, p)));
+            if c == 'c' || c == 'u' || c == 'U' {
+                assert(crate::echo_decode(s@, p) is None);
+                assert(crate::echo_decode(s@, 0) is None);
+            }
+        }
+        #[cfg(verus_only)]
+        proof! {
+            match c {
+                'a' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\u{7}', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\u{7}', crate::echo_decode(s@, i as int));
+                }
+                'b' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\u{8}', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\u{8}', crate::echo_decode(s@, i as int));
+                }
+                'e' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\u{1b}', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\u{1b}', crate::echo_decode(s@, i as int));
+                }
+                'E' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\u{1b}', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\u{1b}', crate::echo_decode(s@, i as int));
+                }
+                'f' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\u{c}', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\u{c}', crate::echo_decode(s@, i as int));
+                }
+                'n' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\n', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\n', crate::echo_decode(s@, i as int));
+                }
+                'r' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\r', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\r', crate::echo_decode(s@, i as int));
+                }
+                't' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\t', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\t', crate::echo_decode(s@, i as int));
+                }
+                'v' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\u{b}', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\u{b}', crate::echo_decode(s@, i as int));
+                }
+                '\\' => {
+                    assert(crate::echo_decode(s@, i as int - 2) == crate::prepend('\\', crate::echo_decode(s@, i as int)));
+                    crate::lemma_add_opt_push(out@, '\\', crate::echo_decode(s@, i as int));
+                }
+                other => {
+                    if crate::fixed_echo(other) is None && other != 'x' && !('0' <= other && other <= '7')
+                        && other != 'c' && other != 'u' && other != 'U' {
+                        assert(crate::echo_decode(s@, i as int - 2) == crate::prepend2('\\', other, crate::echo_decode(s@, i as int)));
+                        crate::lemma_add_opt_push2(out@, '\\', other, crate::echo_decode(s@, i as int));
+                    }
+                }
+            }
+        }
         match c {
             'a' => out.push('\u{7}'),
             'b' => out.push('\u{8}'),
@@ -1437,46 +1532,170 @@ fn decode_echo_escapes(s: &str) -> Option<String> {
             '0'..='7' => {
                 // Up to three octal digits, including this one.
                 let mut val: u32 = c.to_digit(8)?;
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::is_oct(c));
+                    assert(crate::oct_digit(c) <= 7);
+                }
+                let start = i;
                 let mut n = 0;
+                #[cfg_attr(verus_only, verus_spec(invariant
+                    i <= cs.len(),
+                    cs@ == s@,
+                    n <= 2,
+                    start as int <= i as int,
+                    i as int - start as int <= 2,
+                    n < 2 ==> n as int == i as int - start as int,
+                    crate::oct_state_ok(s@, start as int, i as int, i as int - start as int),
+                    crate::oct_digit(c) <= 7,
+                    val as nat == crate::oct_val_n(s@, start as int, i as int - start as int, crate::oct_digit(c)),
+                    val as nat <= (if i as int - start as int == 0 { 7nat } else if i as int - start as int == 1 { 63nat } else { 511nat }),
+                    n == 2 ==> i as int - start as int == crate::oct_consumed(s@, start as int),
+                    decreases 2 - n,
+                ))]
                 while n < 2 {
-                    match cs.get(i).and_then(|d| d.to_digit(8)) {
-                        Some(d) => {
-                            val = val * 8 + d;
-                            i += 1;
-                            n += 1;
-                        }
-                        None => break,
+                    match cs.get(i) {
+                        Some(d) => match d.to_digit(8) {
+                            Some(v) => {
+                                #[cfg(verus_only)]
+                                proof! {
+                                    assert(n as int == i as int - start as int);
+                                    assert((i as int) < (s@.len() as int));
+                                    assert(crate::is_oct(s@[i as int]));
+                                    assert(v as nat == crate::oct_digit(s@[i as int]));
+                                    crate::lemma_oct_val_n_le(s@, start as int, n as int, crate::oct_digit(c));
+                                    reveal_with_fuel(crate::oct_val_n, 3);
+                                    assert(crate::oct_val_n(s@, start as int, n as int + 1, crate::oct_digit(c))
+                                        == crate::oct_val_n(s@, start as int, n as int, crate::oct_digit(c)) * 8
+                                            + crate::oct_digit(s@[i as int]));
+                                }
+                                val = val * 8 + v;
+                                i += 1;
+                                n += 1;
+                            }
+                            None => { n = 2; }
+                        },
+                        None => { n = 2; }
                     }
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    reveal_with_fuel(crate::oct_consumed, 1);
+                    reveal_with_fuel(crate::oct_val_n, 3);
+                    assert(i as int - start as int == crate::oct_consumed(s@, start as int));
+                    assert(val as nat == crate::oct_value(s@, start as int, crate::oct_digit(c)));
+                    assert(i as int == crate::echo_next_oct(s@, start as int - 2));
+                    assert(crate::echo_decode(s@, start as int - 2)
+                        == if crate::oct_value(s@, start as int, crate::oct_digit(c)) == 0 {
+                            None
+                        } else {
+                            crate::prepend(
+                                (crate::oct_value(s@, start as int, crate::oct_digit(c)) as int) as char,
+                                crate::echo_decode(s@, i as int))
+                        });
                 }
                 if val == 0 {
                     // A bare `\0` is a NUL byte: not representable.
                     return None;
                 }
-                out.push(char::from_u32(val)?);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(val as nat <= 511);
+                    assert(val <= 0x10FFFF);
+                    assert(val <= 0xD7FF || (0xE000 <= val && val <= 0x10FFFF));
+                }
+                let ch = char::from_u32(val)?;
+                #[cfg(verus_only)]
+                proof! {
+                    assert(ch as nat == val as nat);
+                    crate::lemma_add_opt_push(out@, ch, crate::echo_decode(s@, i as int));
+                }
+                out.push(ch);
             }
             'x' => {
+                let start = i;
                 let mut val: u32 = 0;
                 let mut n = 0;
+                #[cfg_attr(verus_only, verus_spec(invariant
+                    i <= cs.len(),
+                    cs@ == s@,
+                    n <= 2,
+                    start as int <= i as int,
+                    i as int - start as int <= 2,
+                    n < 2 ==> n as int == i as int - start as int,
+                    crate::hex_state_ok(s@, start as int, i as int, i as int - start as int),
+                    val as nat == crate::hex_val_n(s@, start as int, i as int - start as int),
+                    val as nat <= (if i as int - start as int == 0 { 0nat } else if i as int - start as int == 1 { 15nat } else { 255nat }),
+                    n == 2 ==> i as int - start as int == crate::hex_consumed(s@, start as int),
+                    decreases 2 - n,
+                ))]
                 while n < 2 {
-                    match cs.get(i).and_then(|d| d.to_digit(16)) {
-                        Some(d) => {
-                            val = val * 16 + d;
-                            i += 1;
-                            n += 1;
-                        }
-                        None => break,
+                    match cs.get(i) {
+                        Some(d) => match d.to_digit(16) {
+                            Some(v) => {
+                                #[cfg(verus_only)]
+                                proof! {
+                                    assert(n as int == i as int - start as int);
+                                    assert((i as int) < (s@.len() as int));
+                                    assert(crate::is_hex_digit(s@[i as int]));
+                                    assert(v as nat == crate::hex_digit(s@[i as int]));
+                                    crate::lemma_hex_val_n_le(s@, start as int, n as int);
+                                    reveal_with_fuel(crate::hex_val_n, 3);
+                                    assert(crate::hex_val_n(s@, start as int, n as int + 1)
+                                        == crate::hex_val_n(s@, start as int, n as int) * 16
+                                            + crate::hex_digit(s@[i as int]));
+                                }
+                                val = val * 16 + v;
+                                i += 1;
+                                n += 1;
+                            }
+                            None => { n = 2; }
+                        },
+                        None => { n = 2; }
                     }
                 }
-                if n == 0 {
-                    // `\\x` with no hex digit is a literal backslash-x.
-                    out.push_str("\\x");
+                #[cfg(verus_only)]
+                proof! {
+                    reveal_with_fuel(crate::hex_consumed, 1);
+                    reveal_with_fuel(crate::hex_val_n, 3);
+                    assert(i as int - start as int == crate::hex_consumed(s@, start as int));
+                    assert(val as nat == crate::hex_value(s@, start as int));
+                    assert(i as int == crate::echo_next_hex(s@, start as int - 2));
+                }
+                if i == start {
+                    // `\x` with no hex digit is a literal backslash-x.
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(crate::echo_decode(s@, start as int - 2) == crate::prepend2('\\', 'x', crate::echo_decode(s@, i as int)));
+                        crate::lemma_add_opt_push2(out@, '\\', 'x', crate::echo_decode(s@, i as int));
+                    }
+                    out.push('\\');
+                    out.push('x');
                 } else {
                     // A NUL byte cannot live in a Rust `String`, and a shell
                     // variable cannot hold one either — refuse the shape.
                     if val == 0 {
                         return None;
                     }
-                    out.push(char::from_u32(val)?);
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(val as nat <= 255);
+                        assert(val <= 0x10FFFF);
+                        assert(val <= 0xD7FF || (0xE000 <= val && val <= 0x10FFFF));
+                        assert(crate::hex_value(s@, start as int) == val as nat);
+                        assert(crate::echo_decode(s@, start as int - 2)
+                            == crate::prepend(
+                                (crate::hex_value(s@, start as int) as int) as char,
+                                crate::echo_decode(s@, i as int)));
+                    }
+                    let ch = char::from_u32(val)?;
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(ch as nat == val as nat);
+                        assert(ch == (crate::hex_value(s@, start as int) as int) as char);
+                        crate::lemma_add_opt_push(out@, ch, crate::echo_decode(s@, i as int));
+                    }
+                    out.push(ch);
                 }
             }
             'c' | 'u' | 'U' => return None,
@@ -1484,6 +1703,10 @@ fn decode_echo_escapes(s: &str) -> Option<String> {
                 out.push('\\');
                 out.push(other);
             }
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::echo_decode(s@, 0) == crate::add_opt(out@, crate::echo_decode(s@, i as int)));
         }
     }
     Some(out)
@@ -1731,12 +1954,26 @@ fn parse_field_spec(spec: &str, count: Option<usize>) -> Option<Vec<FieldRange>>
 /// A class this table does not carry — `[:space:]` (its members include the
 /// newline the fold cannot represent), `[:alpha:]`, `[:punct:]`, … — stays
 /// refused rather than being approximated.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Some <==> crate::tr_class_members_spec(s@) is Some,
+        r is Some ==> r->Some_0@ == crate::tr_class_members_spec(s@)->Some_0,
+))]
 fn tr_class_members(s: &str) -> Option<&'static str> {
-    match s {
-        "[:lower:]" => Some("abcdefghijklmnopqrstuvwxyz"),
-        "[:upper:]" => Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-        "[:digit:]" => Some("0123456789"),
-        _ => None,
+    if s == "[:lower:]" {
+        #[cfg(verus_only)]
+        proof! { assert(s@ == "[:lower:]"@); }
+        Some("abcdefghijklmnopqrstuvwxyz")
+    } else if s == "[:upper:]" {
+        #[cfg(verus_only)]
+        proof! { assert(s@ == "[:upper:]"@); }
+        Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    } else if s == "[:digit:]" {
+        #[cfg(verus_only)]
+        proof! { assert(s@ == "[:digit:]"@); }
+        Some("0123456789")
+    } else {
+        None
     }
 }
 

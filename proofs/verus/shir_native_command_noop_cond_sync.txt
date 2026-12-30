@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_command_noop_cond
-# source sha: shir_native_stmt=73ce7c16b682  proof sha: df9ec95b9b5d
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: df9ec95b9b5d
 
 [pins]
 pin pin_a_block_inner_is_refused -> test pin_a_block_inner_is_refused: MAPPED

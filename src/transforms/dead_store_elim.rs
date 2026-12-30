@@ -187,6 +187,56 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     let mut escapes: HashSet<String> = HashSet::new();
     census(stmts, &mut reads, &mut writes, &mut escapes);
 
+    // Variables referenced inside string literals (e.g. arith conditions
+    // passed to `test`/builtins as strings like "counter < max_lines") are
+    // invisible to the structural census. Keep their stores alive so the
+    // arith lowering can resolve them instead of `Number("")`.
+    {
+        let mut strs: Vec<String> = Vec::new();
+        fn collect_strs(stmts: &[IrStmt], out: &mut Vec<String>) {
+            for s in stmts {
+                match s {
+                    IrStmt::Expr(e) | IrStmt::Output { value: e, .. } | IrStmt::Exit(Some(e)) | IrStmt::Return(Some(e)) | IrStmt::SetChildError(e) | IrStmt::Warn { expr: e, .. } | IrStmt::Die { expr: e, .. } => collect_str_expr(e, out),
+                    IrStmt::Assign { expr, .. } => collect_str_expr(expr, out),
+                    IrStmt::Declare { init: Some(e), .. } => collect_str_expr(e, out),
+                    IrStmt::If { cond, then, elsifs, else_, .. } => { collect_str_expr(cond, out); collect_strs(then, out); for (_, b) in elsifs { collect_strs(b, out); } collect_strs(else_, out); }
+                    IrStmt::While { cond, body, .. } | IrStmt::DoWhile { body, cond, .. } => { collect_str_expr(cond, out); collect_strs(body, out); }
+                    IrStmt::For { iter, body, .. } => { collect_str_expr(iter, out); collect_strs(body, out); }
+                    IrStmt::ForInit { init, cond, step, body, .. } => { init.iter().for_each(|s| collect_strs(std::slice::from_ref(s), out)); collect_str_expr(cond, out); step.iter().for_each(|s| collect_strs(std::slice::from_ref(s), out)); collect_strs(body, out); }
+                    IrStmt::Case { discriminant, clauses, .. } => { collect_str_expr(discriminant, out); for c in clauses { collect_strs(&c.body, out); } }
+                    IrStmt::Function { body, .. } | IrStmt::Subshell(body) | IrStmt::Background(body) | IrStmt::Block(body) => collect_strs(body, out),
+                    IrStmt::Pipeline { stages, .. } => for st in stages { collect_strs(st, out); },
+                    IrStmt::Redirect { inner, redirects } => { collect_strs(inner, out); for r in redirects { collect_str_expr(&r.target, out); } }
+                    _ => {}
+                }
+            }
+        }
+        fn collect_str_expr(e: &IrExpr, out: &mut Vec<String>) {
+            match e {
+                IrExpr::Str(v, _) => out.push(v.clone()),
+                IrExpr::Interpolate(parts) => for p in parts { if let crate::ir::InterpPart::Lit(t) = p { out.push(t.clone()); } }
+                IrExpr::Call { args, .. } => for a in args { collect_str_expr(a, out); }
+                IrExpr::Array(items) => for i in items { collect_str_expr(i, out); }
+                IrExpr::BinOp { lhs, rhs, .. } => { collect_str_expr(lhs, out); collect_str_expr(rhs, out); }
+                IrExpr::Ternary { cond, then, else_, .. } => { collect_str_expr(cond, out); collect_str_expr(then, out); collect_str_expr(else_, out); }
+                IrExpr::DefinedOr { expr, default } => { collect_str_expr(expr, out); collect_str_expr(default, out); }
+                IrExpr::Capture { expr, .. } => collect_str_expr(expr, out),
+                IrExpr::Index { key, .. } => collect_str_expr(key, out),
+                IrExpr::MethodCall { obj, args, .. } => { collect_str_expr(obj, out); for a in args { collect_str_expr(a, out); } }
+                IrExpr::Object(props) => for (_, v) in props { collect_str_expr(v, out); }
+                IrExpr::Arrow(stmts) | IrExpr::Lambda { body: stmts, .. } => collect_strs(stmts, out),
+                _ => {}
+            }
+        }
+        collect_strs(stmts, &mut strs);
+        let all_strs = strs.join(" ");
+        for w in writes.clone() {
+            if all_strs.contains(&w) {
+                reads.insert(w);
+            }
+        }
+    }
+
     // Only remove stores for CONST variables (single assignment site,
     // never changed) that are never read. The const analysis
     // (analyze_var_const) classifies a var Var when it is multi-assigned,
@@ -194,10 +244,14 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     // those stores MUST survive (the analysis needs to see them to
     // produce the Var verdict). Removing a Const var's single dead store
     // is the mimecroft win (the per-function *_tmp / g_* scratch).
-    let consts: HashSet<String> = crate::shir::analyze_var_const(&crate::ir::IrProgram {
+    // Take ownership of stmts into the temporary program so analyze_var_const
+    // borrows it instead of deep-cloning every statement (and every String
+    // inside them). Restore stmts afterwards.
+    let taken = std::mem::take(stmts);
+    let prog = crate::ir::IrProgram {
         imports: vec![],
         requires: vec![],
-        stmts: stmts.clone(),
+        stmts: taken,
         subs: vec![],
         var_types: vec![],
         stmt_lines: vec![],
@@ -208,11 +262,13 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
         var_storage: vec![],
         var_bash_env: vec![],
         var_int_widths: vec![],
-    })
-    .into_iter()
-    .filter(|(_, k)| matches!(k, crate::ir::VarKind::Const))
-    .map(|(n, _)| n)
-    .collect();
+    };
+    let consts: HashSet<String> = crate::shir::analyze_var_const(&prog)
+        .into_iter()
+        .filter(|(_, k)| matches!(k, crate::ir::VarKind::Const))
+        .map(|(n, _)| n)
+        .collect();
+    *stmts = prog.stmts;
 
     // Keep `dead` as a HashSet so `purge`'s membership tests are O(1)
     // instead of O(n) slice scans (called on every statement).

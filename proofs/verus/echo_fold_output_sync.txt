@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: echo_fold_output
-# source sha: echo_fold=6288fd193ea2  proof sha: 87955b1f08e7
+# source sha: echo_fold=74bbaaac52cf  proof sha: 87955b1f08e7
 
 [pins]
 pin pin_dash_e_unescapes -> test dash_e_unescapes: MAPPED

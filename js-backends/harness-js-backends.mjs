@@ -97,6 +97,39 @@ console.log('=== (d) ${!p*}/${!p@} ===');
   check('${!p@} name listing', at, bashP, (a, b) => Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]));
 }
 
+// Refusal variants — all 10 sliced `!` forms listed in EXEC_GAP.md.
+// For each, classify() must yield the recorded displayName + msg, and sliceBang()
+// must refuse (return BADSUB_MAGIC via .toString()).
+console.log('=== refusal variants (EXEC_GAP.md) ===');
+{
+  const variants = [
+    { real: 'ref', a: '0', b: '2', name: 'ref:0:2', wantName: 'ref', wantMsg: 'invalid indirect expansion' },
+    { real: 'ref', a: 'off', b: '', name: 'ref:off', wantName: 'ref', wantMsg: 'invalid indirect expansion' },
+    { real: 'ref', a: '-off', b: '', name: 'ref:-off', wantName: 'ref', wantMsg: 'invalid indirect expansion' },
+    { real: 'ref', a: 'off', b: 'len', name: 'ref:off:len', wantName: 'ref', wantMsg: 'invalid indirect expansion' },
+    { real: 'a[@]', a: '0', b: '2', name: 'a[@]:0:2', wantName: 'a[@]', wantMsg: 'invalid indirect expansion' },
+    { real: 'a[*]', a: '0', b: '2', name: 'a[*]:0:2', wantName: '!a[*]', wantMsg: 'bad substitution' },
+    { real: 'p*', a: '0', b: '2', name: 'p*:0:2', wantName: '!p*', wantMsg: 'bad substitution' },
+    { real: 'p[@]', a: '0', b: '2', name: 'p[@]:0:2', wantName: 'p[@]', wantMsg: 'invalid indirect expansion' },
+    { real: 'prefix@[@]', a: '0', b: '2', name: 'prefix@[@]:0:2', wantName: 'prefix', wantMsg: 'invalid indirect expansion' },
+    { real: 'prefix*[@]', a: '0', b: '3', name: 'prefix*[@]:0:3', wantName: '!prefix*[@]', wantMsg: 'bad substitution' },
+  ];
+  for (const v of variants) {
+    const { displayName, msg } = classify(v.real, '!' + v.real);
+    const nameOk = displayName === v.wantName;
+    const msgOk = msg === v.wantMsg;
+    const r = sliceBang(v.real, v.a, v.b, arrayItems);
+    const refuseOk = typeof r === 'object' && r !== null && r.toString() === BADSUB_MAGIC;
+    const ok = nameOk && msgOk && refuseOk;
+    console.log(`${ok ? 'OK ' : 'FAIL'} refusal variant ${v.name}: displayName=${JSON.stringify(displayName)} msg=${msg} refuse=${refuseOk}`);
+    if (!ok) {
+      if (!nameOk) console.log(`  want displayName ${JSON.stringify(v.wantName)}`);
+      if (!msgOk) console.log(`  want msg ${JSON.stringify(v.wantMsg)}`);
+      failures++;
+    }
+  }
+}
+
 console.log('=== exit status ===');
 if (failures === 0) {
   console.log('0 failures');

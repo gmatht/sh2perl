@@ -2,15 +2,16 @@
 # source sha: text_capture_fold=79d9e2520f57  proof sha: fce07f78474d
 
 [pins]
-pin pin_a_quote_breaks_the_parse -> test pin_a_quote_breaks_the_parse: MAPPED
+pin pin_quoted_test_operand -> test pin_quoted_test_operand: MAPPED
+pin pin_splice_of_the_test_operand -> test pin_splice_of_the_test_operand: MAPPED
 pin pin_analysis_shapes -> test pin_analysis_shapes: MAPPED
 pin pin_emit_is_richer -> test pin_emit_is_richer: MAPPED
 pin pin_flag_classes_agree -> test pin_flag_classes_agree: MAPPED
-pin pin_gates_imply_the_premise -> test pin_gates_imply_the_premise: MAPPED
-pin pin_printed_assembles_the_text -> test pin_printed_assembles_the_text: MAPPED
-pin pin_quoted_test_operand -> test pin_quoted_test_operand: MAPPED
+pin pin_a_quote_breaks_the_parse -> test pin_a_quote_breaks_the_parse: MAPPED
 pin pin_safe_splice -> test pin_safe_splice: MAPPED
-pin pin_splice_of_the_test_operand -> test pin_splice_of_the_test_operand: MAPPED
+pin pin_gates_imply_the_premise -> test pin_gates_imply_the_premise: MAPPED
+pin constant_output_sound -> test constant_output_sound: MAPPED
+pin pin_printed_assembles_the_text -> test pin_printed_assembles_the_text: MAPPED
 
 [guards]
 guard law constant_output_sound (analysis implies a constant output): PRESENT
@@ -23,7 +24,7 @@ guard law has_ws_is_breaks (the vacuity-2 bridge): PRESENT
 
 [counts]
 proof-fns: 23
-pins: 9
+pins: 10
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -43,3 +44,4 @@ exec pin_printed_assembles_the_text (pin_printed_assembles_the_text): PASS
 exec pin_quoted_test_operand (pin_quoted_test_operand): PASS
 exec pin_safe_splice (pin_safe_splice): PASS
 exec pin_splice_of_the_test_operand (pin_splice_of_the_test_operand): PASS
+exec constant_output_sound (constant_output_sound): PASS

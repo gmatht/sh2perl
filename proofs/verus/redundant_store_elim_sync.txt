@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: redundant_store_elim
-# source sha: redundant_store_elim=95a9d33e5503  proof sha: 209120fd0a54
+# source sha: redundant_store_elim=4ed82cc4d687  proof sha: 209120fd0a54
 
 [pins]
 pin pin_basic_drop -> test drops_store_with_no_read_between: MAPPED

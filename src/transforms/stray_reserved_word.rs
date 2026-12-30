@@ -51,11 +51,19 @@
 //!   (bash quotes the token and the offending line). The gate compares
 //!   stdout and exit status, not stderr.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{IrExpr, IrStmt, StrStyle};
 
 /// A bare shell grammar token that can never be a command name.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (cmd@ == ")"@ || cmd@ == "}"@),
+))]
 fn stray_reserved_word(cmd: &str) -> bool {
-    matches!(cmd, ")" | "}")
+    cmd == ")" || cmd == "}"
 }
 
 /// A literal that round-trips through the A1 contract: `StrStyle::Raw` has
@@ -69,11 +77,16 @@ fn st(s: &str) -> IrExpr {
 }
 
 /// The command-name word of an exec/builtin call, if literal.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Some <==> crate::spec_exec_name(*e) is Some,
+        r is Some ==> r->Some_0@ == crate::spec_exec_name(*e)->Some_0,
+))]
 fn exec_name(e: &IrExpr) -> Option<&str> {
     let IrExpr::Call { func, args } = e else {
         return None;
     };
-    if !matches!(func.as_str(), "exec" | "builtin") {
+    if !(func.as_str() == "exec" || func.as_str() == "builtin") {
         return None;
     }
     match args.first() {
@@ -82,7 +95,40 @@ fn exec_name(e: &IrExpr) -> Option<&str> {
     }
 }
 
+/// Whether a statement is a stray-reserved-word command.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (crate::spec_stray_at(*s) is Some),
+))]
+fn stmt_is_stray(s: &IrStmt) -> bool {
+    match s {
+        IrStmt::Expr(e) => match exec_name(e) {
+            Some(cmd) => stray_reserved_word(cmd),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// The stray token of a statement, as a string (only meaningful when
+/// `stmt_is_stray(s)` holds).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_stray_at(*s) is Some ==> r@ == crate::spec_stray_at(*s)->Some_0,
+))]
+fn stray_token(s: &IrStmt) -> String {
+    match s {
+        IrStmt::Expr(e) => match exec_name(e) {
+            Some(cmd) => cmd.to_string(),
+            None => ")".to_string(),
+        },
+        _ => ")".to_string(),
+    }
+}
+
 /// The unconditional abort statement: bash's syntax-error verdict.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_abort_shape(r, token@),
+))]
 fn syntax_error_exit(token: &str) -> IrStmt {
     IrStmt::Block(vec![
         IrStmt::Warn {
@@ -96,20 +142,64 @@ fn syntax_error_exit(token: &str) -> IrStmt {
     ])
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == crate::spec_has_stray(old(stmts)@),
+        !r ==> final(stmts)@ == old(stmts)@,
+        r ==> crate::spec_replaced(
+            old(stmts)@,
+            final(stmts)@,
+            crate::spec_first_pos(old(stmts)@),
+            crate::spec_first_tok(old(stmts)@),
+        ),
+))]
 pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
-    let Some(pos) = stmts.iter().position(|s| match s {
-        IrStmt::Expr(e) => exec_name(e).is_some_and(stray_reserved_word),
-        _ => false,
-    }) else {
+    let mut pos: usize = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= pos <= stmts@.len(),
+        crate::spec_first_stray_from(stmts@, 0) == crate::spec_first_stray_from(stmts@, pos as int),
+        decreases stmts@.len() - pos,
+    ))]
+    while pos < stmts.len() && !stmt_is_stray(&stmts[pos]) {
+        pos += 1;
+    }
+    if pos >= stmts.len() {
+        #[cfg(verus_only)]
+        proof! {
+            assert(pos as int >= stmts@.len());
+            assert(crate::spec_first_stray_from(stmts@, pos as int) is None);
+        }
         return false;
-    };
-    let IrStmt::Expr(e) = &stmts[pos] else {
-        return false;
-    };
-    let token = exec_name(e).unwrap_or(")").to_string();
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(pos < stmts@.len());
+        assert(crate::spec_stray_at(stmts@[pos as int]) is Some);
+        assert(crate::spec_first_stray_from(stmts@, pos as int)
+            == Some((pos as int, crate::spec_stray_at(stmts@[pos as int])->Some_0)));
+        assert(crate::spec_first_stray_from(stmts@, 0)
+            == Some((pos as int, crate::spec_stray_at(stmts@[pos as int])->Some_0)));
+    }
+    let token = stray_token(&stmts[pos]);
+    #[cfg(verus_only)]
+    proof! {
+        assert(token@ == crate::spec_first_tok(stmts@));
+    }
     // keep the prefix (bash already ran it), drop the stray word and tail
     stmts.truncate(pos);
     stmts.push(syntax_error_exit(&token));
+    #[cfg(verus_only)]
+    proof! {
+        assert(final(stmts)@.subrange(0, pos as int) == old(stmts)@.subrange(0, pos as int));
+        assert(final(stmts)@.len() == pos as int + 1);
+        assert(crate::spec_abort_shape(final(stmts)@[pos as int], crate::spec_first_tok(old(stmts)@)));
+        assert(crate::spec_replaced(
+            old(stmts)@,
+            final(stmts)@,
+            crate::spec_first_pos(old(stmts)@),
+            crate::spec_first_tok(old(stmts)@),
+        ));
+    }
     true
 }
 

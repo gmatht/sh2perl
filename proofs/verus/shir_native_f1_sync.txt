@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_f1
-# source sha: shir_native_stmt=73ce7c16b682  proof sha: bfbad0ada2dd
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: f5d25bd156b3
 
 [pins]
 pin pin_head_beyond_the_last_line_adds_a_newline -> test pin_head_beyond_the_last_line_adds_a_newline: MAPPED

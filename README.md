@@ -310,7 +310,7 @@ backend worktree exposes it as a symlink:
 backends/<lang>/js-backends -> ../../js-backends
 ```
 
-`backends/go/` is the exception: it keeps a real copy and is the template.
+All backends, including `backends/go/`, are symlinked to the shared source.
 
 Rules:
 - Do not replace the symlink with a private copy; the shared source is the

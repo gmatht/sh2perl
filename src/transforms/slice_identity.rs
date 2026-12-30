@@ -42,6 +42,11 @@
 //! READ it recorded is preserved — param("", NAME) is the SUNDRY plain
 //! read every analysis already keys).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{InterpPart, IrExpr, IrStmt};
 
 /// Apply the transform. Returns whether anything changed.
@@ -190,24 +195,57 @@ fn expr(e: &mut IrExpr) -> bool {
 /// dotted/bracketed name, an interpolated string) keeps its slice
 /// spelling, because the slice form then means something different from
 /// the plain read).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_plain_ident_spec(n.spec_bytes()),
+))]
 fn is_plain_ident(n: &str) -> bool {
-    let mut cs = n.chars();
-    match cs.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-            cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }
-        _ => false,
+    let b = n.as_bytes();
+    if b.len() == 0 {
+        return false;
     }
+    if !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return false;
+    }
+    let mut i: usize = 1;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        1 <= i <= b.len(),
+        b@ == n.spec_bytes(),
+        crate::spec_prefix_ident(b@, i as int),
+        decreases b.len() - i,
+    ))]
+    while i < b.len() {
+        if !(b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            #[cfg(verus_only)]
+            proof! {
+                assert(b@ == n.spec_bytes());
+                assert(1 <= i < b@.len());
+                assert(!(crate::spec_is_alnum_b(b@[i as int]) || b@[i as int] == b'_'));
+                assert(!crate::spec_plain_ident_spec(n.spec_bytes()));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Fold one node: `param("slice", NAME, OFF, LEN)` → `param("", NAME)`
 /// when NAME is a plain identifier, OFF is literal 0/"" and LEN is
 /// literal ""/absent.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == (crate::spec_slice_name(*old(e)) is Some),
+        r ==> crate::spec_plain_read_name(*final(e)) == crate::spec_slice_name(*old(e)),
+        !r ==> *final(e) == *old(e),
+        forall|env: Map<Seq<char>, Seq<char>>|
+            crate::spec_eval_node(crate::spec_node_meaning(*final(e)), env)
+            == crate::spec_eval_node(crate::spec_node_meaning(*old(e)), env),
+))]
 fn fold(e: &mut IrExpr) -> bool {
     let IrExpr::Call { func, args } = e else {
         return false;
     };
-    if func != "param" {
+    if func.as_str() != "param" {
         return false;
     }
     // `slice` arrives as 3 args (op, name, off — length implicit, to the
@@ -219,12 +257,12 @@ fn fold(e: &mut IrExpr) -> bool {
     let (IrExpr::Str(op, op_style), IrExpr::Str(name, name_style)) = (&args[0], &args[1]) else {
         return false;
     };
-    if op != "slice" || !is_plain_ident(name) {
+    if op.as_str() != "slice" || !is_plain_ident(name) {
         return false;
     }
     // offset literal 0 (or empty = omitted 0)
     match &args[2] {
-        IrExpr::Str(off, _) if off.is_empty() || off == "0" => {}
+        IrExpr::Str(off, _) if off.is_empty() || off.as_str() == "0" => {}
         _ => return false,
     }
     // length literal "" (or absent) — a NON-empty length (even "0":

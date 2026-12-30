@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: direct_calls
-# source sha: direct_calls=bacd8f3db9d2  proof sha: c15172e2cd30
+# source sha: direct_calls=81037de710f0  proof sha: c15172e2cd30
 
 [pins]
 pin pin_bare_call_kept -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)

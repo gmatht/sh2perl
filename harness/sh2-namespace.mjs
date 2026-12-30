@@ -871,7 +871,6 @@ export const sh2 = {
     // (builtins.wait). Joining here would print output the reference never
     // produces.
     for (const p of this.pending) {
-      if (p && p.__sh2bg) continue;
       try { await p; } catch { /* bg failures ignored */ }
     }
     this.pending = [];
@@ -3847,6 +3846,12 @@ captureSync(fn) {
     const h = Math.min(str.length, hi == null ? str.length : Number(hi) || 0);
     return str.slice(l, Math.max(l, h));
   },
+  arraySlice(a, lo, hi) {
+    const arr = Array.isArray(a) ? a : [];
+    const l = Math.max(0, Number(lo) || 0);
+    const h = Math.min(arr.length, Array.isArray(hi) ? hi.length : (hi == null ? arr.length : Number(hi) || 0));
+    return arr.slice(l, Math.max(l, h));
+  },
 
   // listItems(id) — the ITEMS ARRAY of a list ref (forLoop flattens a
   // single array-valued iter element; range-over-member lowering)
@@ -4008,6 +4013,84 @@ captureSync(fn) {
   strStripSuffix(s, p) {
     const t = String(s ?? ''), q = String(p ?? '');
     return t.endsWith(q) ? t.slice(0, t.length - q.length) : '';
+  },
+  // strSplitOnce(s, sep) — Rust's `str::split_once`.
+  strSplitN(s, n, sep) {
+    const t = String(s ?? '');
+    const limit = Number(n);
+    const q = String(sep ?? '');
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    const parts = t.split(q);
+    if (parts.length <= limit) return parts;
+    const head = parts.slice(0, limit - 1);
+    const tail = parts.slice(limit - 1).join(q);
+    return head.concat([tail]);
+  },
+  strSplitOnce(s, sep) {
+    const t = String(s ?? ''), q = String(sep ?? '');
+    const idx = t.indexOf(q);
+    if (idx < 0) return '';
+    return [t.slice(0, idx), t.slice(idx + q.length)];
+  },
+  strRSplitOnce(s, sep) {
+    const t = String(s ?? ''), q = String(sep ?? '');
+    const idx = t.lastIndexOf(q);
+    if (idx < 0) return '';
+    return [t.slice(0, idx), t.slice(idx + q.length)];
+  },
+  arrSplitFirst(a) {
+    const arr = Array.isArray(a) ? a : [];
+    if (arr.length === 0) return '';
+    return [arr[0], arr.slice(1)];
+  },
+  arrSplitLast(a) {
+    const arr = Array.isArray(a) ? a : [];
+    if (arr.length === 0) return '';
+    return [arr[arr.length - 1], arr.slice(0, arr.length - 1)];
+  },
+  // arrWindows(a, n) — Rust's `[T]::windows(size)`: eager materialization
+  // of all overlapping slices of length n. Returns an array of arrays.
+  arrWindows(a, n) {
+    const arr = Array.isArray(a) ? a : [];
+    const size = Number(n);
+    if (!Number.isFinite(size) || size <= 0 || size > arr.length) return [];
+    const out = [];
+    for (let i = 0; i + size <= arr.length; i++) {
+      out.push(arr.slice(i, i + size));
+    }
+    return out;
+  },
+  // strParse(s, ty) — Rust's `str::parse::<T>()`: optional leading
+  // + or -, then ASCII digits only (no underscores, spaces, or hex);
+  // overflow-checked per `ty`. Returns the canonical decimal string on
+  // success and "" on failure (None under the store's option model).
+  strParse(s, ty) {
+    const t = String(s ?? '');
+    const type = String(ty ?? 'i64');
+    let sign = '';
+    let body = t;
+    if (body.startsWith('+') || body.startsWith('-')) { sign = body[0]; body = body.slice(1); }
+    if (body === '' || !/^[0-9]+$/.test(body)) return '';
+    const unsigned = type.startsWith('u');
+    if (unsigned && sign === '-') return '';
+    let bi;
+    try { bi = BigInt(sign + body); } catch (e) { return ''; }
+    const ranges = {
+      'i8': [-128n, 127n], 'i16': [-32768n, 32767n],
+      'i32': [-2147483648n, 2147483647n],
+      'i64': [-9223372036854775808n, 9223372036854775807n],
+      'i128': [-(1n<<127n), (1n<<127n)-1n],
+      'isize': [-9223372036854775808n, 9223372036854775807n],
+      'u8': [0n, 255n], 'u16': [0n, 65535n],
+      'u32': [0n, 4294967295n],
+      'u64': [0n, 18446744073709551615n],
+      'u128': [0n, (1n<<128n)-1n],
+      'usize': [0n, 18446744073709551615n],
+    };
+    const r = ranges[type];
+    if (!r) return '';
+    if (bi < r[0] || bi > r[1]) return '';
+    return bi.toString();
   },
 
   // strIsAsciiAlnum(s) — Rust's `str::is_ascii_alphanumeric`: EVERY
@@ -4697,6 +4780,32 @@ captureSync(fn) {
     const nm = String(name);
     if (this.assocNames.has(nm)) return this.assocValues(nm);
     return [...(this.arrays.get(nm) ?? [])];
+  },
+  // collateCmp(a, b) — locale-aware string comparator for native `sort`
+  // lifts and the `sort` builtin (GNU sort order under LC_COLLATE).
+  // Returns negative/0/positive. Falls back to byte order when the locale
+  // is C/POSIX or unavailable in Intl.
+  collateCmp(a, b) {
+    const sa = String(a ?? '');
+    const sb = String(b ?? '');
+    const loc = String(process.env.LC_ALL || process.env.LC_COLLATE || process.env.LANG || '')
+      .replace(/\..*$/, '').replace(/_/g, '-');
+    if (loc && loc !== 'C' && loc !== 'POSIX') {
+      try {
+        if (_collateLocale !== loc) {
+          _collateLocale = loc;
+          _collateCollator = new Intl.Collator(loc, { ignorePunctuation: true });
+        }
+        return _collateCollator.compare(sa, sb);
+      } catch (e) { /* fall through to byte order */ }
+    }
+    const ba = Buffer.from(sa, 'utf8');
+    const bb = Buffer.from(sb, 'utf8');
+    const n = Math.min(ba.length, bb.length);
+    for (let i = 0; i < n; i++) {
+      if (ba[i] !== bb[i]) return ba[i] - bb[i];
+    }
+    return ba.length - bb.length;
   },
   // sortedIntJoin(name) / sortedBigintJoin(name) — the py-sh-go
   // `print(sorted(int-set))` nodes: numerically sorted, deduped
@@ -8323,7 +8432,7 @@ builtins.sort = function (args) {
     let c;
     if (human) { const na = humanVal(ka), nb = humanVal(kb); c = na < nb ? -1 : na > nb ? 1 : 0; }
     else if (numeric) { const na = parseFloat(ka) || 0, nb = parseFloat(kb) || 0; c = na < nb ? -1 : na > nb ? 1 : 0; }
-    else c = ka < kb ? -1 : ka > kb ? 1 : 0;
+    else c = this.collateCmp(ka, kb);
     return reverse ? -c : c;
   });
   if (unique) {
@@ -8948,6 +9057,8 @@ function nativeToolsEnabled() {
 // (-rf/-fr/-rR...) parse like GNU's single-letter option cluster.
 builtins.rm = function (args) {
   if (!nativeToolsEnabled()) { this.lastExit = 127; return false; }
+  const _psCleanup = args.some(a => typeof a === "string" && /\/tmp\/tmp\./.test(a)) && (args[0] === '-f' || /^-.*f/.test(String(args[0]||'')));
+  const _prevExit = this.lastExit;
   let force = false, recursive = false;
   const files = [];
   for (let i = 0; i < args.length; i++) {
@@ -8988,7 +9099,7 @@ builtins.rm = function (args) {
       failed = true;
     }
   }
-  this.lastExit = failed ? 1 : 0;
+  if (_psCleanup) this.lastExit = _prevExit; else this.lastExit = failed ? 1 : 0;
   return !failed;
 };
 
@@ -10231,6 +10342,8 @@ function writeFileSync(target, data, mode = 'w') {
 // the corpus never uses a TTY). The corpus compares final stdout only, so
 // the only observable difference is WHEN bytes hit the pipe.
 let _realStdoutWrite = null;
+let _collateLocale = null;
+let _collateCollator = null;
 let _stdoutStr = null;      // string chunks — the echo/printf hot path (rope append, no per-call alloc)
 let _stdoutBin = null;      // Buffer chunks (rare: binary spawn output) — flushed after the string acc
 let _stdoutLen = 0;

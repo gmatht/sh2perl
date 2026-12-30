@@ -8,9 +8,10 @@
 # against bash. A failing test is a bug, never blessed away.
 #
 # Usage: ./fail-js [PREFIX]
-#   SH2PERL_DIR   corpus root (default /home/llm/sh2loop/sh2perl)
-#   OTRANSPILER   mydat's otranspiler binary (default $root/target/debug/otranspiler)
-#   SH2_NAMESPACE the sh2.* runtime module (default /home/llm/sh2loop/harness/sh2-namespace.mjs)
+#   SH2PERL_DIR   corpus root (default: resolved from this script's location)
+#   OTRANSPILER   mydat's otranspiler binary (default: target/debug/otranspiler
+#                 or the repo's otranspiler/otranspiler fallback)
+#   SH2_NAMESPACE the sh2.* runtime module (default: harness/sh2-namespace.mjs)
 use strict;
 use warnings;
 use Cwd qw(abs_path);
@@ -22,10 +23,15 @@ use JSON::PP;
 $| = 1;
 
 my $root = dirname(abs_path($0));
-my $sh2perl = $ENV{SH2PERL_DIR} // "/home/llm/sh2loop/sh2perl";
-my $otranspiler = $ENV{OTRANSPILER} // "$root/target/debug/otranspiler";
+my $default_sh2perl = abs_path("$root");
+my $sh2perl = $ENV{SH2PERL_DIR} // $default_sh2perl;
+my $default_otrans = "$root/../otranspilerl/target/debug/otranspilerl-cli";
+$default_otrans = "$root/../otranspiler/otranspiler"
+    unless -x $default_otrans;
+my $otranspiler = $ENV{OTRANSPILER} // $default_otrans;
 my $runner = "$root/harness/js-runner.mjs";
-my $sh2ns = $ENV{SH2_NAMESPACE} // "/home/llm/sh2loop/harness/sh2-namespace.mjs";
+my $run_mjs = "$root/harness/estree/run.mjs";
+my $sh2ns = $ENV{SH2_NAMESPACE} // "$root/harness/sh2-namespace.mjs";
 my $examples = "$sh2perl/examples";
 my $timeout_per_test = 20;   # seconds per individual test
 
@@ -55,15 +61,12 @@ sub run_one_test {
     my $verdict = 'PASS';
     my $reason = '';
 
-    my $js_out = `timeout $timeout_per_test sh -c '"$otranspiler" "$test_file" - --target js 2>/dev/null'`;
-    if ($? != 0) {
+    my $js_file = "$tmp_dir/prog.js";
+    my $otrans_rc = system("timeout $timeout_per_test \"$otranspiler\" \"$test_file\" \"$js_file\" --target js >/dev/null 2>/dev/null");
+    if ($otrans_rc != 0) {
         $verdict = 'FAIL';
         $reason = 'otranspiler failed';
     } else {
-        my $js_file = "$tmp_dir/prog.js";
-        open my $jfh, '>', $js_file or die "write $js_file: $!";
-        print $jfh $js_out;
-        close $jfh;
         my $run_out = `timeout $timeout_per_test node "$runner" "$js_file" --source "$test_file" --ns "$sh2ns" 2>"$tmp_dir/jserr.txt"`;
         my $run_exit = $? >> 8;
         my $err = '';

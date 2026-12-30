@@ -2,17 +2,22 @@
 # source sha: affix_strip_fold=c7e75ff61cc8  proof sha: 0de59fb31de2
 
 [pins]
-pin pin_dirname_basename -> test pin_dirname_basename: MAPPED
+pin literal_shortest_eq_longest -> test literal_shortest_eq_longest: MAPPED
+pin fold_preserves_value -> test fold_preserves_value: MAPPED
+pin fold_preserves_value_suffix -> test fold_preserves_value_suffix: MAPPED
+pin star_forms_preserve_value -> test star_forms_preserve_value: MAPPED
 pin pin_double_star_differs -> test pin_double_star_differs: MAPPED
+pin pin_dirname_basename -> test pin_dirname_basename: MAPPED
 pin pin_empty_body_star -> test pin_empty_body_star: MAPPED
 pin pin_literal_one_length -> test pin_literal_one_length: MAPPED
 pin pin_magic_is_refused -> test pin_magic_is_refused: MAPPED
-pin pin_middle_star_is_refused -> test pin_middle_star_is_refused: MAPPED
-pin pin_nested_site_is_visited -> test pin_nested_site_is_visited: MAPPED
-pin pin_no_occurrence_is_the_value -> test pin_no_occurrence_is_the_value: MAPPED
-pin pin_non_strip_op_is_not_a_site -> test pin_non_strip_op_is_not_a_site: MAPPED
-pin pin_star_body_magic_is_refused -> test pin_star_body_magic_is_refused: MAPPED
 pin pin_star_shape -> test pin_star_shape: MAPPED
+pin pin_no_occurrence_is_the_value -> test pin_no_occurrence_is_the_value: MAPPED
+pin literal_strip_is_one_occurrence -> test literal_strip_is_one_occurrence: MAPPED
+pin pin_nested_site_is_visited -> test pin_nested_site_is_visited: MAPPED
+pin pin_middle_star_is_refused -> test pin_middle_star_is_refused: MAPPED
+pin pin_star_body_magic_is_refused -> test pin_star_body_magic_is_refused: MAPPED
+pin pin_non_strip_op_is_not_a_site -> test pin_non_strip_op_is_not_a_site: MAPPED
 
 [guards]
 guard law single_star_shape (one star, at an end; the shape gate): PRESENT
@@ -24,7 +29,7 @@ guard law fold_t_preserves (the rewritten tree keeps the value): PRESENT
 
 [counts]
 proof-fns: 34
-pins: 11
+pins: 16
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.
 
@@ -46,3 +51,8 @@ exec pin_no_occurrence_is_the_value (pin_no_occurrence_is_the_value): PASS
 exec pin_non_strip_op_is_not_a_site (pin_non_strip_op_is_not_a_site): PASS
 exec pin_star_body_magic_is_refused (pin_star_body_magic_is_refused): PASS
 exec pin_star_shape (pin_star_shape): PASS
+exec fold_preserves_value (fold_preserves_value): PASS
+exec fold_preserves_value_suffix (fold_preserves_value_suffix): PASS
+exec literal_shortest_eq_longest (literal_shortest_eq_longest): PASS
+exec literal_strip_is_one_occurrence (literal_strip_is_one_occurrence): PASS
+exec star_forms_preserve_value (star_forms_preserve_value): PASS

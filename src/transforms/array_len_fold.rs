@@ -45,6 +45,11 @@
 //! every analysis already keys; estree's var tracker records
 //! `arrayLen` as a read exactly as it recorded the slice).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{InterpPart, IrExpr, IrStmt};
 
 /// Apply the transform. Returns whether anything changed.
@@ -191,24 +196,67 @@ fn expr(e: &mut IrExpr) -> bool {
 /// A name that is just an identifier (after the `#`) can only be a
 /// plain array reference — anything else (`arr[@]`, `@`, `*`, a
 /// positional, a dotted name) keeps its slice spelling.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_plain_ident_spec(n.spec_bytes()),
+))]
 fn is_plain_ident(n: &str) -> bool {
-    let mut cs = n.chars();
-    match cs.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-            cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }
-        _ => false,
+    let b = n.as_bytes();
+    if b.len() == 0 {
+        return false;
     }
+    if !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return false;
+    }
+    let mut i: usize = 1;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        1 <= i <= b.len(),
+        b@ == n.spec_bytes(),
+        crate::spec_prefix_ident(b@, i as int),
+        decreases b.len() - i,
+    ))]
+    while i < b.len() {
+        if !(b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            #[cfg(verus_only)]
+            proof! {
+                assert(b@ == n.spec_bytes());
+                assert(1 <= i < b@.len());
+                assert(!(crate::spec_is_alnum_b(b@[i as int]) || b@[i as int] == b'_'));
+                assert(!crate::spec_plain_ident_spec(n.spec_bytes()));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Some <==> (s@.len() > 0 && s@[0] == '#'),
+        r is Some ==> r->Some_0@ == s@.subrange(1, s@.len() as int),
+))]
+fn strip_hash(s: &str) -> Option<&str> {
+    s.strip_prefix('#')
 }
 
 /// Fold one node: `param("slice", "#NAME", "@", "")` → `arrayLen(NAME)`
 /// when NAME is a plain identifier and the length slot is literal
 /// ""/absent.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == (crate::spec_slice_hash_name(*old(e)) is Some),
+        r ==> crate::spec_array_len_name(*final(e)) == crate::spec_slice_hash_name(*old(e)),
+        !r ==> *final(e) == *old(e),
+        forall|env: Map<Seq<char>, Seq<int>>|
+            crate::spec_eval_node(crate::spec_node_meaning(*final(e)), env)
+            == crate::spec_eval_node(crate::spec_node_meaning(*old(e)), env),
+))]
 fn fold(e: &mut IrExpr) -> bool {
     let IrExpr::Call { func, args } = e else {
         return false;
     };
-    if func != "param" {
+    if func.as_str() != "param" {
         return false;
     }
     // `slice` arrives as 3 args (op, name, off — length implicit) or 4
@@ -220,13 +268,13 @@ fn fold(e: &mut IrExpr) -> bool {
     let (IrExpr::Str(op, _), IrExpr::Str(name, name_style)) = (&args[0], &args[1]) else {
         return false;
     };
-    if op != "slice" {
+    if op.as_str() != "slice" {
         return false;
     }
     // The parser tags the `${#arr[@]}` length read by keeping the `#`
     // in the name slot; no `#` means a whole-LIST read (`${arr[@]}`),
     // which is NOT this fold.
-    let Some(base) = name.strip_prefix('#') else {
+    let Some(base) = strip_hash(name) else {
         return false;
     };
     if !is_plain_ident(base) {
@@ -237,7 +285,7 @@ fn fold(e: &mut IrExpr) -> bool {
     // offset here would be a substring OF THE COUNT (`${#arr:2}` is a
     // 1-char string slice) — never a length.
     match &args[2] {
-        IrExpr::Str(off, _) if off == "@" => {}
+        IrExpr::Str(off, _) if off.as_str() == "@" => {}
         _ => return false,
     }
     // Length slot literal "" (or absent) — a NON-empty length is a real

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: frontend_capture_fold
-# source sha: frontend_capture_fold=6c79807c6733  proof sha: 462d75ca352c
+# source sha: frontend_capture_fold=4f9806c790dd  proof sha: 462d75ca352c
 
 [pins]
 pin pin_constant_echo_folds -> test a_constant_echo_capture_folds_to_its_output: MAPPED

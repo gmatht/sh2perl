@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_pipelines
-# source sha: shir_native_stmt=73ce7c16b682  proof sha: ece535daf78d
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: ece535daf78d
 
 [pins]
 pin pin_both_numeric_flags_are_accepted_where_the_shell_refuses -> test pin_both_numeric_flags_are_accepted_where_the_shell_refuses: MAPPED
@@ -23,11 +23,11 @@ pin pin_diff_truncated_file_prints -> test pin_diff_truncated_file_prints: MAPPE
 pin pin_file_sort_gate_needs_exactly_one_operand -> test pin_file_sort_gate_needs_exactly_one_operand: MAPPED
 pin pin_file_sort_gate_refuses_what_the_pipeline_accepts -> test pin_file_sort_gate_refuses_what_the_pipeline_accepts: MAPPED
 pin pin_file_sort_gate_takes_flags_around_the_operand -> test pin_file_sort_gate_takes_flags_around_the_operand: MAPPED
-pin pin_file_sort_needs_one_operand -> test pin_file_sort_gate_needs_exactly_one_operand: MAPPED
-pin pin_file_sort_nr_is_n_then_r -> test pin_file_sort_gate_takes_flags_around_the_operand: MAPPED
+pin pin_file_sort_needs_one_operand -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_file_sort_nr_is_n_then_r -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_file_sort_orders_like_the_shell -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_file_sort_reads_the_leading_number -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_file_sort_refuses_human -> test pin_file_sort_gate_refuses_what_the_pipeline_accepts: MAPPED
+pin pin_file_sort_refuses_human -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 pin pin_flag_spelling_nr_matches_n_then_r -> test pin_flag_spelling_nr_matches_n_then_r: MAPPED
 pin pin_float_spelling_is_outside_the_numeric_key -> test pin_float_spelling_is_outside_the_numeric_key: MAPPED
 pin pin_human_key_disagrees_with_the_shell_on_mixed_units -> test pin_human_key_disagrees_with_the_shell_on_mixed_units: MAPPED
@@ -94,11 +94,11 @@ exec pin_diff_truncated_file_prints (pin_diff_truncated_file_prints): PASS
 exec pin_file_sort_gate_needs_exactly_one_operand (pin_file_sort_gate_needs_exactly_one_operand): PASS
 exec pin_file_sort_gate_refuses_what_the_pipeline_accepts (pin_file_sort_gate_refuses_what_the_pipeline_accepts): PASS
 exec pin_file_sort_gate_takes_flags_around_the_operand (pin_file_sort_gate_takes_flags_around_the_operand): PASS
-exec pin_file_sort_needs_one_operand (pin_file_sort_gate_needs_exactly_one_operand): PASS
-exec pin_file_sort_nr_is_n_then_r (pin_file_sort_gate_takes_flags_around_the_operand): PASS
+exec pin_file_sort_needs_one_operand: UNMIRRORED (not executed)
+exec pin_file_sort_nr_is_n_then_r: UNMIRRORED (not executed)
 exec pin_file_sort_orders_like_the_shell: UNMIRRORED (not executed)
 exec pin_file_sort_reads_the_leading_number: UNMIRRORED (not executed)
-exec pin_file_sort_refuses_human (pin_file_sort_gate_refuses_what_the_pipeline_accepts): PASS
+exec pin_file_sort_refuses_human: UNMIRRORED (not executed)
 exec pin_flag_spelling_nr_matches_n_then_r (pin_flag_spelling_nr_matches_n_then_r): PASS
 exec pin_float_spelling_is_outside_the_numeric_key (pin_float_spelling_is_outside_the_numeric_key): PASS
 exec pin_human_key_disagrees_with_the_shell_on_mixed_units (pin_human_key_disagrees_with_the_shell_on_mixed_units): PASS

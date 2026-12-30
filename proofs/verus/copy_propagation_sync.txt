@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: copy_propagation
-# source sha: copy_propagation=4bb317be1194  proof sha: f50c25f394b1
+# source sha: copy_propagation=c5d718979f73  proof sha: f50c25f394b1
 
 [pins]
 pin pin_copy_def_not_folded -> test folds_copy_rhs: MAPPED

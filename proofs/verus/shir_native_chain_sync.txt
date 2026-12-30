@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_chain
-# source sha: shir_native_stmt=73ce7c16b682  proof sha: 732154f8d894
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: 35b255040520
 
 [pins]
 pin pin_cd_is_not_chain_native -> test cd_chains_keep_their_dedicated_renderers: MAPPED

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_constant_pipeline
-# source sha: shir_native_stmt=73ce7c16b682  proof sha: e73861d9b638
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: e73861d9b638
 
 [pins]
 pin pin_a_multi_statement_stage_keeps_the_shell_out -> test pin_a_multi_statement_stage_keeps_the_shell_out: MAPPED
@@ -18,7 +18,7 @@ guard shir_native_stmt transform entry: PRESENT
 guard pin-count tie (10 pins in proof): PRESENT
 
 [counts]
-proof-fns: 16
+proof-fns: 15
 pins: 10
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

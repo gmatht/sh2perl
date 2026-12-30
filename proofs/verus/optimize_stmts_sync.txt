@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: optimize_stmts
-# source sha: ir=d9f3e2056150  proof sha: cea66a0e7782
+# source sha: ir=4af0f92157f2  proof sha: cea66a0e7782
 #   RE-PINNED 2026-11-28 (source move by 51706299e): ir=d5bddf2b44dc -> d9f3e2056150.
 #   Audited, not bumped: chunk-by-chunk hashes over the two blobs say the move
 #   changes these chunks of src/ir.rs — `emit_stmt_owned` (a `case`

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: echo_return
-# source sha: echo_return=7a9447d56553  proof sha: dedcdd6c8540
+# source sha: echo_return=dd9e4d0ad6a8  proof sha: dedcdd6c8540
 
 [pins]
 pin pin_bare_is_not_echo -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)

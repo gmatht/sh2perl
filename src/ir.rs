@@ -5978,7 +5978,7 @@ pub(crate) fn emit_sub(out: &mut String, sub: &IrSub) {
 
     // Filter out trailing `return;` (IrStmt::Return(None)) which is
     // unnecessary ceremony — Perl subs return the last expression value.
-    let body: Vec<&IrStmt> = if sub.body.last() == Some(&IrStmt::Return(None)) {
+    let body: Vec<&IrStmt> = if matches!(sub.body.last(), Some(IrStmt::Return(None))) {
         sub.body[..sub.body.len() - 1].iter().collect()
     } else {
         sub.body.iter().collect()

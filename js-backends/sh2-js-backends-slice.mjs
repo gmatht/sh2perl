@@ -115,10 +115,8 @@ function sliceBang(real, a, b, arrayItems) {
     const { displayName, msg } = classify(real, `!${real}`);
     return badsubRefusal(displayName, msg);
   }
-  // The non-slice paths keep the same behavior: the `*` path and the
-  // non-`*` path both fall through to arrayItems at this point. That mirrors
-  // the runtime's behavior after the refusal check.
-  if (real.includes('*')) return arrayItems(real);
+  // The non-slice paths both fall through to arrayItems, mirroring the
+  // runtime's behavior after the refusal check (both `*` and non-`*`).
   return arrayItems(real);
 }
 

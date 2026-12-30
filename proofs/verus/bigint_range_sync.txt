@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: bigint_range
-# source sha: bigint_range=cae01079d6ad  proof sha: e598674d8783
+# source sha: bigint_range=76f2fd1a077b  proof sha: e598674d8783
 
 [pins]
 pin pin_a_literal_is_exact -> test huge_literal_is_exact_not_unknown: MAPPED

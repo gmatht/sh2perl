@@ -1,14 +1,14 @@
 # verus-sync-coverage manifest: process_subst
-# source sha: process_subst=1d2113f934ce  proof sha: eac1e96b12f0
+# source sha: process_subst=1d2113f934ce  proof sha: 853c04878a40
 
 [pins]
-pin pin_call_no_residue_on_success -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_call_preserves_output -> test capture_context_is_materialized: MAPPED
-pin pin_call_preserves_output_on_failure -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_call_residue_on_failure -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_seq_no_residue -> test process_in_materializes_to_temp_file: MAPPED
-pin pin_seq_preserves_other -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
-pin pin_seq_preserves_output -> test process_in_materializes_to_temp_file: MAPPED
+pin pin_process_in_materializes_to_temp_file -> test pin_process_in_materializes_to_temp_file: MAPPED
+pin pin_process_in_preserves_consumer_input -> test pin_process_in_preserves_consumer_input: MAPPED
+pin pin_process_out_materializes_to_temp_file -> test pin_process_out_materializes_to_temp_file: MAPPED
+pin pin_process_out_preserves_producer_output -> test pin_process_out_preserves_producer_output: MAPPED
+pin pin_process_refuses_invalid_mode -> test pin_process_refuses_invalid_mode: MAPPED
+pin pin_process_status_preserved -> test pin_process_status_preserved: MAPPED
+pin pin_process_temp_cleaned_up -> test pin_process_temp_cleaned_up: MAPPED
 
 [guards]
 guard stmt redirect entry: PRESENT
@@ -31,10 +31,10 @@ pins: 7
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_call_no_residue_on_success: UNMIRRORED (not executed)
-exec pin_call_preserves_output (capture_context_is_materialized): PASS
-exec pin_call_preserves_output_on_failure: UNMIRRORED (not executed)
-exec pin_call_residue_on_failure: UNMIRRORED (not executed)
-exec pin_seq_no_residue (process_in_materializes_to_temp_file): PASS
-exec pin_seq_preserves_other: UNMIRRORED (not executed)
-exec pin_seq_preserves_output (process_in_materializes_to_temp_file): PASS
+exec pin_process_in_materializes_to_temp_file (pin_process_in_materializes_to_temp_file): PASS
+exec pin_process_in_preserves_consumer_input (pin_process_in_preserves_consumer_input): PASS
+exec pin_process_out_materializes_to_temp_file (pin_process_out_materializes_to_temp_file): PASS
+exec pin_process_out_preserves_producer_output (pin_process_out_preserves_producer_output): PASS
+exec pin_process_refuses_invalid_mode (pin_process_refuses_invalid_mode): PASS
+exec pin_process_status_preserved (pin_process_status_preserved): PASS
+exec pin_process_temp_cleaned_up (pin_process_temp_cleaned_up): PASS

@@ -108,12 +108,19 @@ pub fn transform_with_types(stmts: &mut Vec<IrStmt>, int_typed: &HashSet<String>
         .filter_map(|v| def_index(stmts, v).map(|i| (v.clone(), i)))
         .collect();
     let mut changed = false;
+    // Build the foldable set incrementally: a var becomes foldable once its
+    // def index is strictly less than the current statement index. Sorting
+    // defs by index lets us add each var exactly once instead of rebuilding
+    // the whole set (and re-cloning every key) for every statement.
+    let mut by_def: Vec<(&String, usize)> = def_at.iter().map(|(v, &i)| (v, i)).collect();
+    by_def.sort_by_key(|&(_, i)| i);
+    let mut cursor = 0usize;
+    let mut foldable: HashSet<String> = HashSet::new();
     for (i, st) in stmts.iter_mut().enumerate() {
-        let foldable: HashSet<String> = def_at
-            .iter()
-            .filter(|(_, &di)| di < i)
-            .map(|(v, _)| v.clone())
-            .collect();
+        while cursor < by_def.len() && by_def[cursor].1 < i {
+            foldable.insert(by_def[cursor].0.clone());
+            cursor += 1;
+        }
         // fold reads within each top-level statement; the def-before-read
         // ordering is enforced per statement list
         changed |= fold_stmt(st, &defs, &resolved, &foldable);
@@ -844,10 +851,12 @@ fn fold_expr(
     let mut c = false;
     match e {
         IrExpr::Var(_, _) => {
-            // peek the name without holding a borrow across the write
-            let name = if let IrExpr::Var(v, _) = e { v.clone() } else { unreachable!() };
-            if foldable.contains(&name) {
-                if let Some(rep) = resolved.get(&name) {
+            // Borrow the name out of `e` first; only clone the replacement
+            // IrExpr (a literal) when we actually fold. Avoids a String
+            // clone on every Var node even when it is not foldable.
+            let name_ref = if let IrExpr::Var(v, _) = e { v.as_str() } else { unreachable!() };
+            if foldable.contains(name_ref) {
+                if let Some(rep) = resolved.get(name_ref) {
                     *e = rep.clone();
                     c = true;
                 }

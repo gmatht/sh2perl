@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: run_spec
-# source sha: run_spec=2fc5a9870e24  proof sha: ef9cdeb7059b
+# source sha: run_spec=4ac632150159  proof sha: ef9cdeb7059b
 
 [pins]
 pin pin_bare_command_run -> test a_bare_literal_command_is_a_run_without_stdin: MAPPED

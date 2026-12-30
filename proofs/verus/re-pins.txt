@@ -662,7 +662,7 @@ guard fold_arith_ast cond recursion: PRESENT
 #  counters in native_echo_write_file_stmt / emit_file_op / native_ls_stmt;
 #  the F1 functions modelled here — native_echo_tr_sort_stmt, tr_set_escape,
 #  native_wc_l_pipeline, native_head_tail_stmt/_pipeline, native_sort_stmt —
-#  are byte-identical.)  proof sha: bfbad0ada2dd
+#  are byte-identical.)  proof sha: f5d25bd156b3
 #   RE-AUDITED: the drift from 82418386dc5a to 2590419de896 is the generated pin-test module
 #   registration appended at EOF (outside every fold this manifest models);
 #   the modelled fns are untouched.
@@ -3043,7 +3043,7 @@ guard fold_arith_ast cond recursion: PRESENT
 #  counters in native_echo_write_file_stmt / emit_file_op / native_ls_stmt;
 #  the F1 functions modelled here — native_echo_tr_sort_stmt, tr_set_escape,
 #  native_wc_l_pipeline, native_head_tail_stmt/_pipeline, native_sort_stmt —
-#  are byte-identical.)  proof sha: bfbad0ada2dd
+#  are byte-identical.)  proof sha: f5d25bd156b3
 #   RE-AUDITED: the drift from 82418386dc5a to 2590419de896 is the generated pin-test module
 #   registration appended at EOF (outside every fold this manifest models);
 #   the modelled fns are untouched.

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_files_invariant
-# source sha: shir_native_stmt=73ce7c16b682  proof sha: 509205a08e05
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: 509205a08e05
 
 [pins]
 pin pin_append_is_not_recorded -> test pin_append_is_not_recorded: MAPPED

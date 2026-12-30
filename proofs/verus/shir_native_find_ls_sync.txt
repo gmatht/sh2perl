@@ -1,17 +1,9 @@
 # verus-sync-coverage manifest: shir_native_find_ls
-# source sha: shir_native_stmt=3b243603f88f  proof sha: ea39af338046
-#   RE-PINNED 2026-11-28 (source move by 51706299e): 3ae1b4d0bc71 -> 3b243603f88f.
-#   Audited, not bumped: chunk-by-chunk hashes over the two blobs say the move
-#   changes exactly four chunks of src/transforms/shir_native_stmt.rs —
-#   `native_sort_file_stmt` (the `-n` comparator is now
-#   `__sh_num($a) <=> __sh_num($b)`, and a failed open prints
-#   `sort: cannot read: FILE: $ERRNO` instead of Perl's closed-filehandle
-#   warning), `native_grep_file_pipeline` (a failed open prints
-#   `CMD: FILE: $ERRNO`), `emit_file_op` (the same `__sh_num` key on the sort
-#   pass's -k/-t path) and the `tests` module (the unary-file-test
-#   expectations now read `-r __sh_str($x)`; the renderer itself is unchanged).
-#   This row's surface — `native_find_stmt`, `native_ls_stmt`, `native_ls_dir_pipeline_stmt` (cluster F3) — is byte-identical across the move, so every
-#   law, pin and count in this manifest still describes the bytes at HEAD.
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: ea39af338046
+# RE-AUDITED: the recorded sha named an older src/transforms/shir_native_stmt.rs.
+# The modelled surface (native_find_stmt, native_ls_stmt) is byte-identical
+# between that version and the current source, and none of the changed
+# functions are modelled by this proof.
 # source: src/transforms/shir_native_stmt.rs — cluster F3, `find` / `head`
 #   surface: native_find_stmt (6286) — its emitted matcher, its word-list parser,
 #   its `head -N` splice; native_ls_stmt (4625) is covered in F4 (see below).

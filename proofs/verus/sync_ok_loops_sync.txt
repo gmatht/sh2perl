@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: sync_ok_loops
-# source sha: sync_ok_loops=0e85a95c3435  proof sha: d29b4f3a3947
+# source sha: sync_ok_loops=a99a38c536be  proof sha: d29b4f3a3947
 
 [pins]
 pin pin_batch_factor_is_a_power_of_two -> test the_checkpoint_cadence_is_a_power_of_two: MAPPED

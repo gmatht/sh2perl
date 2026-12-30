@@ -45,7 +45,7 @@
 //        path (where both are 0) and for the DIRECTORY case that makes `-r`
 //        load-bearing; the missing-path divergence is pinned and measured.
 //
-//  ── the laws as landed (73 verified, 0 errors) ─────────────────────────
+//  ── the laws as landed (72 verified, 0 errors) ─────────────────────────
 //
 //    let_value_law                        the emitted expression == bash `let`
 //    let_status_agrees_when_nonzero       status preserved off the zero result

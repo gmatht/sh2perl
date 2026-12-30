@@ -1130,7 +1130,7 @@ checks the signature, two-element destructure, `let` name check, one-word
 destructure, core call, assignment condition, trim predicate, dead `=`
 refusal, `parse_arith` call and `Arith` construction in order, plus every
 spec, helper, law and pin name. When `OUT_TMP` is set it emits
-`try_normalize_let_cond_sync.txt`.
+`try_normalize_let_cond_spec_sync.txt`.
 
 **Not modelled.** IR extraction beyond the three element shapes, the
 `Arith` node construction, the arithmetic parser itself (input boolean),
@@ -13248,3 +13248,197 @@ the required spec fragments.
 **Not modelled.** IR extraction beyond command shapes, `try_lower_cut`'s
 own decision (input boolean; proved in `try_lower_cut_spec.rs`), and node
 construction.
+
+## normalize_frontend_constructs_spec.rs — the `read`/`let`/unquoted-var normalisations (21)
+
+```
+    verus --triggers-mode silent --rlimit 40 normalize_frontend_constructs_spec.rs
+    -> verification results:: 21 verified, 0 errors
+```
+
+**What is proved.** The three helpers inside
+`sh2perl/src/transforms/text_ops.rs::normalize_frontend_constructs`.
+`normalize_read` rewrites a statement-level `exec`/`builtin` call
+`read VAR` into `ReadLine` only for exactly `[Str("read"), Array([Str(var)])]`
+with a word that does not start with `-`; other names, call shapes, arities,
+word kinds and dash-prefixed words refuse. `cond_let` rewrites `let TEXT`
+only for the same call shape `[Str("let"), Array([Str(text)])]` and when the
+`let_cond_from_text` parser verdict accepts. `wrap_unquoted_vars` replaces
+bare `getVar` words at argument position 1 with `split(getVar)`, leaves
+already-wrapped words alone, and reports `changed = true` iff at least one
+bare `getVar` exists.
+
+**Laws and pins.** General laws cover the accepted-shape iff for `read` and
+`cond_let`, parser refusal blocking `cond_let`, item/argument wrapping length,
+index, idempotence, head-unchanged, and `changed` iff a bare `getVar` exists.
+Pins cover accepted and refused `read`/`let` shapes and wrapped/unwrapped
+argument lists.
+
+**Drift.** `gen_normalize_frontend_constructs_spec.py` re-extracts the outer
+walk and all three helpers from the live source and checks their anchors,
+order and the required spec fragments; the gate runs it in the GUARDS loop.
+
+**Not modelled.** IR extraction beyond these shapes, `parse_arith`, the
+`offered` manifest gate, debug output and runtime execution.
+
+## collect_array_names_spec.rs — the array-variable census (18)
+
+```
+    verus --triggers-mode silent --rlimit 40 collect_array_names_spec.rs
+    -> verification results:: 18 verified, 0 errors
+```
+
+**What is proved.** The real `sh2perl/src/transforms/text_ops.rs::collect_array_names`
+census. A name is collected when a `DeclareArray` declares it; an `Assign`
+has an indexed target, an array literal RHS, or a `setArray`/`setArrayAppend`
+RHS (the RHS marker covers every target); an `exec`-shape call is
+`setArray`, `setArrayAppend`, `readarray` or `mapfile` with a `Str` first
+argument (leading `-` stripped); or a recursive nested body contains a
+marker. The model is a fuel-bounded membership predicate `census`; the real
+`HashSet` order is irrelevant.
+
+**Laws and pins.** `census_monotone_fuel` shows that enough fuel matches one
+more step; general laws cover each marker arm and refusal (empty, unrelated
+statement/call, plain scalar assign, indexed vs plain targets) and
+parenthesis search. Pins cover dash stripping, markers and recursion.
+
+**Drift.** `gen_collect_array_names_spec.py` re-extracts every concrete
+statement arm, order and marker from the live source and checks the required
+spec fragments; the gate runs it in the GUARDS loop.
+
+**Not modelled.** IR extraction beyond the represented shapes, string
+clones and runtime execution.
+
+## collect_scalar_writes_spec.rs — the subshell snapshot walker (41)
+
+```
+    verus --triggers-mode silent --rlimit 40 collect_scalar_writes_spec.rs
+    -> verification results:: 41 verified, 0 errors
+```
+
+**What is proved.** The real `collect_scalar_writes` and
+`collect_scalar_writes_expr` walker. It appends plain scalar assignment
+targets, the `For` loop variable first, and the first `Str` argument of an
+`assign(...)` call; it refuses indexed or sigiled targets, dynamic store
+calls, `Arith` `Assign`/`IncDec`, `Capture`, `Function`/`Declare`/
+`DeclareArray` and the source wildcard. The model records names appended
+before a later refusal. The general laws prove `&&` composition and sticky
+refusal, that an accepted target list contains only plain scalar targets,
+and that every accepted name comes from a plain scalar target, a `For`
+variable or an `assign` `Str` argument.
+
+**Pins.** Fifteen local-fuel pin lemmas cover plain assign, `assign` call,
+two targets, plain-then-indexed, sigiled, `For`, `If` order, wrappers,
+nested assign, bad assign, `For`/`If` capture refusal, pipeline bad assign,
+and accepted/refused name lists.
+
+**Drift.** `gen_collect_scalar_writes_spec.py` re-extracts both functions
+(states, expressions and order) and the required spec fragments; the gate
+runs it in the GUARDS loop.
+
+**Not modelled.** `IrStmt`/`IrExpr` beyond the represented shapes,
+`Ext::children()`, string clones and runtime execution.
+
+## streaming_line_count_spec.rs — the O(1) line counter block (7)
+
+```
+    verus --triggers-mode silent --rlimit 40 streaming_line_count_spec.rs
+    -> verification results:: 7 verified, 0 errors
+```
+
+**What is proved.** The real `sh2perl/src/transforms/text_ops.rs::streaming_line_count`
+and `loop_var_read`. The builder refuses unless `offered("ForEachLine")` is
+true. Otherwise it takes one fresh id `k` and returns exactly a
+three-statement `Block`: `cnt = 0`; a `ForEachLine` with source, loop
+variable `__l{k}`, no limit, and a body that is either the bare increment
+`cnt = cnt + 1` or an `If StringContains { text: loop_var_read(lv), pattern }`
+wrapping that increment; and an `Output` of `getVar("__lc{k}")` with a
+newline. `loop_var_read(lv)` is a plain unscoped `Var`.
+
+**Laws and pins.** General laws prove accepted iff offered, exact block
+shape, guard-body selection and the plain `Var` of `loop_var_read`.
+Accepted and refusal pins cover the block with/without a guard and the
+unoffered refusal.
+
+**Drift.** `gen_streaming_line_count_spec.py` re-extracts both functions and
+checks the anchors, order and required spec fragments; the gate runs it in
+the GUARDS loop.
+
+**Not modelled.** The `next_seq` counter, the `offered` manifest lookup,
+string formatting and runtime execution.
+
+## literal_text_spec.rs — literal text extraction (13)
+
+```
+    verus --triggers-mode silent --rlimit 40 literal_text_spec.rs
+    -> verification results:: 13 verified, 0 errors
+```
+
+**What is proved.** The real `sh2perl/src/transforms/text_ops.rs::literal_text`.
+A `Str` is accepted with its own bytes. A non-empty `Interpolate` whose
+parts are all literal is accepted with the concatenation of the part bytes.
+An empty interpolation, an interpolation with any `Expr` part, and every
+other expression shape refuse.
+
+**Laws and pins.** General laws prove every `Str` accepts, every other shape
+refuses, empty interpolation refuses, all-literal interpolation accepts with
+concatenation, any `Expr` part refuses, and `all_lit` is exactly "has no
+`Expr` part". Accepted and refused pins cover the shapes.
+
+**Drift.** `gen_literal_text_spec.py` re-extracts the decision arms, order
+and final fallback from the live source and checks the required spec
+fragments; the gate runs it in the GUARDS loop.
+
+**Not modelled.** `String` allocation/cloning, the rest of `IrExpr` and
+runtime execution.
+
+## append_trailing_newline_spec.rs — append one command newline (9)
+
+```
+    verus --triggers-mode silent --rlimit 40 append_trailing_newline_spec.rs
+    -> verification results:: 9 verified, 0 errors
+```
+
+**What is proved.** The real
+`sh2perl/src/transforms/text_ops.rs::append_trailing_newline`. A literal
+`Str(s, style)` becomes `Str(s + "\n", style)`: exactly one newline is
+appended and the quoting style is kept. Every other expression `e` becomes
+`Interpolate([Expr(e), Lit("\n")])`. The main law
+`appends_one_newline` proves that for every input the rendered output equals
+the input text followed by exactly one newline; `str_keeps_style` and
+`non_str_is_wrap` state the two shapes.
+
+**Pins.** Pins cover the empty string, a string that already ends in a
+newline, style preservation, and non-string wrapping.
+
+**Drift.** `gen_append_trailing_newline_spec.py` re-extracts the decision
+arms and order from the live source and checks the required spec fragments;
+the gate runs it in the GUARDS loop.
+
+**Not modelled.** `IrExpr` beyond the represented shapes, `format!`, `Box`
+and runtime execution.
+
+## param_var_spec.rs — variable name to `param("", name)` (5)
+
+```
+    verus --triggers-mode silent --rlimit 40 param_var_spec.rs
+    -> verification results:: 5 verified, 0 errors
+```
+
+**What is proved.** The real `sh2perl/src/transforms/text_ops.rs::param_var`.
+A `Str` name produces `Some(Call { func: "param", args: [Str(""), Str(name)] })`
+(the model records the empty scope and the name). Every other expression
+shape (`Var`, `Int`, `Call`, `Interpolate`, ...) refuses with `None`. The
+source marks the function `#[allow(dead_code)]`; live callers use
+`param_var_read`, and the model matches the definition exactly.
+
+**Laws and pins.** General laws prove accepted iff `Str` and every accepted
+result is the two-argument `param` call. Accepted and refusal pins cover the
+shapes.
+
+**Drift.** `gen_param_var_spec.py` re-extracts the function, checks the
+`#[allow(dead_code)]` annotation, anchors and order, and checks the required
+proof fragments; the gate runs it in the GUARDS loop.
+
+**Not modelled.** The Rust IR enum itself, the `StrStyle` on the argument
+strings, and runtime evaluation.

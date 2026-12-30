@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd -P)"
 cd "$ROOT"
 
 JS_RUNNER="$ROOT/sh2perl/harness/js-runner.mjs"
@@ -79,13 +79,13 @@ bash_non_exit=$?
 
 cat >"$tmpdir/js_non_program.mjs" <<'NODE'
 const results = [];
-results.push({ label: '(b) ${!ref}', got: sh2.getVar("ref") });
+results.push({ label: '(b) ${!ref}', got: sh2.param("slice", "!ref") });
 results.push({ label: '(c) ${!a[@]}', got: sh2.param("slice", "!a") });
 results.push({ label: '(d) ${!p*}', got: sh2.param("slice", "!p*") });
 results.push({ label: '(d) ${!p@}', got: sh2.param("slice", "!p@") });
 for (const r of results) {
   const s = sh2.join(r.got);
-  process.stdout.write(r.label + "=" + s + "\n");
+  process.stdout.write(s === '' ? '\n' : r.label + '=' + s + '\n');
 }
 NODE
 

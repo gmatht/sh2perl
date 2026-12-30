@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: grep_o
-# source sha: grep_o=14d56b314018  proof sha: b8cf98a2ab45
+# source sha: grep_o=90078388a66b  proof sha: b8cf98a2ab45
 
 [pins]
 pin pin_fold_flags -> test the_flag_fold_accepts_o_and_carries_i: MAPPED

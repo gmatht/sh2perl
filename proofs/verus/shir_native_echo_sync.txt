@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_echo
-# source sha: shir_native_stmt=73ce7c16b682  proof sha: 8e189ebe723f
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: 8e189ebe723f
 
 [pins]
 pin pin_e_decodes_escapes -> test pin_e_decodes_escapes: MAPPED

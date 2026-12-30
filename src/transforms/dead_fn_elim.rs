@@ -22,6 +22,11 @@
 //! Registered in `transforms.rs` (SH2_TRANSFORMS gated), so it runs in
 //! `ast_to_ir` for every backend.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{InterpPart, IrExpr, IrStmt};
 use std::collections::HashSet;
 
@@ -63,20 +68,57 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
     if dead.is_empty() {
         return false;
     }
-    let dead_set: HashSet<&str> = dead.iter().map(|s| s.as_str()).collect();
-
     // Pass 4: remove the dead function definitions (and prune the same
-    // names out of nested scopes / subshells / named blocks).
+    // names out of nested scopes / subshells / named blocks). The dead
+    // names are already collected into `dead`, so membership is tested on
+    // that slice directly (a `HashSet<&str>` copy is not needed).
     let before = stmts.len();
-    stmts.retain(|st| !is_dead_function(st, &dead_set));
+    stmts.retain(|st| !is_dead_function(st, &dead));
     let changed = stmts.len() != before;
-    prune(stmts, &dead_set);
+    prune(stmts, &dead);
     changed
 }
 
-fn is_dead_function(st: &IrStmt, dead: &HashSet<&str>) -> bool {
-    if let IrStmt::Function { name, .. } = st {
-        return dead.contains(name.as_str());
+/// Is `st` a `Function` definition whose name is in `dead`?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_dead_function(st, dead@),
+))]
+fn is_dead_function(st: &IrStmt, dead: &[String]) -> bool {
+    let IrStmt::Function { name, .. } = st else {
+        return false;
+    };
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= dead@.len(),
+        crate::spec_is_function(st),
+        crate::spec_name_of(st) == name@,
+        forall|j: int| 0 <= j < i ==> dead@[j]@ != name@,
+        decreases dead@.len() - i,
+    ))]
+    while i < dead.len() {
+        if dead[i].as_str() == name.as_str() {
+            #[cfg(verus_only)]
+            proof! {
+                assert(dead@[i as int]@ == name@);
+                assert(crate::spec_is_function(st));
+                assert(crate::spec_name_of(st) == name@);
+                crate::lemma_dead_has_from(dead@, name@, 0, i as int);
+                assert(crate::spec_is_dead_function(st, dead@));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == dead@.len());
+        assert forall|j: int| 0 <= j < dead@.len() implies dead@[j]@ != name@ by {
+            assert(0 <= j < dead@.len());
+        };
+        assert(crate::spec_is_function(st));
+        assert(crate::spec_name_of(st) == name@);
+        crate::lemma_dead_has_none(dead@, name@, 0);
+        assert(!crate::spec_is_dead_function(st, dead@));
     }
     false
 }
@@ -125,7 +167,7 @@ fn collect_str_literals(stmts: &[IrStmt], out: &mut HashSet<String>) {
 /// Recursively remove dead function definitions from nested scopes too
 /// (so a dead nested function doesn't survive a recursion we'd otherwise
 /// skip in pass 4, which only prunes the top level).
-fn prune(stmts: &mut Vec<IrStmt>, dead: &HashSet<&str>) {
+fn prune(stmts: &mut Vec<IrStmt>, dead: &[String]) {
     for st in stmts.iter_mut() {
         match st {
             IrStmt::Function { body, named_blocks, .. } => {
@@ -148,15 +190,61 @@ fn prune(stmts: &mut Vec<IrStmt>, dead: &HashSet<&str>) {
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r@.len() == crate::spec_stmts_bodies(*st).len(),
+        forall|j: int| 0 <= j < r@.len() ==> r@[j]@ == crate::spec_stmts_bodies(*st)[j],
+))]
 fn stmts_bodies(st: &IrStmt) -> Vec<&Vec<IrStmt>> {
     let mut v = Vec::new();
     match st {
         IrStmt::If { then, elsifs, else_, .. } => {
             v.push(then);
-            for (_, b) in elsifs {
-                v.push(b);
+            let mut k = 0;
+            #[cfg_attr(verus_only, verus_spec(invariant
+                0 <= k <= elsifs@.len(),
+                v@.len() == 1 + k,
+                v@[0]@ == then@,
+                forall|j: int| 0 <= j < k ==> v@[j + 1]@ == crate::spec_elsif_body(elsifs@[j]),
+                decreases elsifs@.len() - k,
+            ))]
+            while k < elsifs.len() {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(v@.len() == 1 + k);
+                    assert(elsifs@[k as int].1@ == crate::spec_elsif_body(elsifs@[k as int]));
+                }
+                v.push(&elsifs[k].1);
+                k += 1;
             }
             v.push(else_);
+            #[cfg(verus_only)]
+            proof! {
+                let rest = v@.subrange(1, v@.len() as int - 1);
+                assert(rest.len() == elsifs@.len());
+                assert forall|j: int| 0 <= j < rest.len()
+                    implies rest[j]@ == crate::spec_elsif_body(elsifs@[j]) by {
+                    assert(rest[j] == v@[j + 1]);
+                    assert(v@[j + 1]@ == crate::spec_elsif_body(elsifs@[j]));
+                };
+                crate::lemma_elsif_bodies_prefix(elsifs@, rest);
+                assert(crate::spec_stmts_bodies(*st)
+                    == seq![then@].add(crate::spec_elsif_bodies(elsifs@)).push(else_@));
+                assert(v@.len() == 1 + elsifs@.len() + 1);
+                assert(v@[0]@ == then@);
+                assert(v@[v@.len() as int - 1]@ == else_@);
+                assert forall|j: int| 0 <= j < v@.len()
+                    implies v@[j]@ == crate::spec_stmts_bodies(*st)[j] by {
+                    if j == 0 {
+                    } else if j == v@.len() as int - 1 {
+                        assert(crate::spec_stmts_bodies(*st)[j] == else_@);
+                    } else {
+                        assert(v@[j] == rest[j - 1]);
+                        assert(crate::spec_stmts_bodies(*st)[j]
+                            == crate::spec_elsif_bodies(elsifs@)[j - 1]);
+                    }
+                };
+            }
         }
         IrStmt::For { body, .. } | IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } => {
             v.push(body)
@@ -174,8 +262,21 @@ fn stmts_bodies(st: &IrStmt) -> Vec<&Vec<IrStmt>> {
             v.push(body);
         }
         IrStmt::Case { clauses, .. } => {
-            for c in clauses {
-                v.push(&c.body);
+            let mut k = 0;
+            #[cfg_attr(verus_only, verus_spec(invariant
+                0 <= k <= clauses@.len(),
+                v@.len() == k,
+                forall|j: int| 0 <= j < k ==> v@[j]@ == crate::spec_case_body(clauses@[j]),
+                decreases clauses@.len() - k,
+            ))]
+            while k < clauses.len() {
+                v.push(&clauses[k].body);
+                k += 1;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                crate::lemma_case_bodies_prefix(clauses@, v@);
+                assert(crate::spec_stmts_bodies(*st) == crate::spec_case_bodies(clauses@));
             }
         }
         IrStmt::Subshell(b) | IrStmt::Block(b) | IrStmt::Background(b) | IrStmt::Redirect { inner: b, .. } => {
@@ -183,11 +284,47 @@ fn stmts_bodies(st: &IrStmt) -> Vec<&Vec<IrStmt>> {
         }
         IrStmt::Try { body, excepts, else_body, finally_body } => {
             v.push(body);
-            for e in excepts {
-                v.push(&e.body);
+            let mut k = 0;
+            #[cfg_attr(verus_only, verus_spec(invariant
+                0 <= k <= excepts@.len(),
+                v@.len() == 1 + k,
+                v@[0]@ == body@,
+                forall|j: int| 0 <= j < k ==> v@[j + 1]@ == crate::spec_except_body(excepts@[j]),
+                decreases excepts@.len() - k,
+            ))]
+            while k < excepts.len() {
+                v.push(&excepts[k].body);
+                k += 1;
             }
             v.push(else_body);
             v.push(finally_body);
+            #[cfg(verus_only)]
+            proof! {
+                let mid = v@.subrange(1, v@.len() as int - 2);
+                assert(mid.len() == excepts@.len());
+                assert forall|j: int| 0 <= j < mid.len()
+                    implies mid[j]@ == crate::spec_except_body(excepts@[j]) by {
+                    assert(mid[j] == v@[j + 1]);
+                    assert(v@[j + 1]@ == crate::spec_except_body(excepts@[j]));
+                };
+                crate::lemma_except_bodies_prefix(excepts@, mid);
+                assert(crate::spec_stmts_bodies(*st)
+                    == seq![body@].add(crate::spec_except_bodies(excepts@)).push(else_body@).push(finally_body@));
+                assert(v@.len() == 1 + excepts@.len() + 2);
+                assert forall|j: int| 0 <= j < v@.len()
+                    implies v@[j]@ == crate::spec_stmts_bodies(*st)[j] by {
+                    if j == 0 {
+                    } else if j == v@.len() as int - 2 {
+                        assert(crate::spec_stmts_bodies(*st)[j] == else_body@);
+                    } else if j == v@.len() as int - 1 {
+                        assert(crate::spec_stmts_bodies(*st)[j] == finally_body@);
+                    } else {
+                        assert(v@[j] == mid[j - 1]);
+                        assert(crate::spec_stmts_bodies(*st)[j]
+                            == crate::spec_except_bodies(excepts@)[j - 1]);
+                    }
+                };
+            }
         }
         _ => {}
     }
@@ -267,7 +404,9 @@ fn collect_stmt_strs(st: &IrStmt, out: &mut HashSet<String>) {
             // (coarse on purpose: keeping a function is the safe side).
             for c in clauses {
                 for p in &c.patterns {
-                    collect_identifiers(p, out);
+                    for id in collect_identifiers(p) {
+                        out.insert(id);
+                    }
                 }
             }
         }
@@ -361,26 +500,88 @@ fn collect_str_from_str(s: &str, out: &mut HashSet<String>) {
 /// `case` pattern string. A pattern such as `$(_docker_to_extglob "$x")`
 /// carries the callee's name only as text; harvesting the runs makes a
 /// function referenced SOLELY from a pattern count as referenced.
-fn collect_identifiers(s: &str, out: &mut HashSet<String>) {
-    let b = s.as_bytes();
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_views(r@) == crate::spec_identifiers(s@),
+))]
+fn collect_identifiers(s: &str) -> Vec<String> {
+    let cs: Vec<char> = s.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut word = String::new();
     let mut i = 0;
-    while i < b.len() {
-        let c = b[i] as char;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= cs@.len(),
+        cs@ == s@,
+        crate::spec_views(out@).add(crate::spec_ident_go(s@, i as int, word@))
+            == crate::spec_identifiers(s@),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        let c = cs[i];
         if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
-            while i < b.len() {
-                let d = b[i] as char;
-                if d.is_ascii_alphanumeric() || d == '_' {
-                    i += 1;
-                } else {
-                    break;
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::spec_ident_go(s@, i as int, word@)
+                    == crate::spec_ident_go(s@, i as int + 1, word@.push(c)));
+            }
+            word.push(c);
+        } else if !word.is_empty() && (c.is_ascii_alphanumeric() || c == '_') {
+            #[cfg(verus_only)]
+            proof! {
+                assert(word@.len() > 0);
+                assert(crate::spec_ident_go(s@, i as int, word@)
+                    == crate::spec_ident_go(s@, i as int + 1, word@.push(c)));
+            }
+            word.push(c);
+        } else {
+            if !word.is_empty() {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(word@.len() > 0);
+                    assert(crate::spec_ident_go(s@, i as int, word@)
+                        == seq![word@].add(crate::spec_ident_go(s@, i as int + 1, Seq::empty())));
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    crate::lemma_views_push(out@, word);
+                }
+                out.push(word);
+                word = String::new();
+                #[cfg(verus_only)]
+                proof! {
+                    assert(word@.len() == 0);
+                }
+            } else {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(word@.len() == 0);
+                    assert(crate::spec_ident_go(s@, i as int, word@)
+                        == crate::spec_ident_go(s@, i as int + 1, word@));
                 }
             }
-            out.insert(s[start..i].to_string());
-        } else {
-            i += 1;
+        }
+        i += 1;
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::spec_views(out@).add(crate::spec_ident_go(s@, i as int, word@))
+                == crate::spec_identifiers(s@));
         }
     }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        if word@.len() > 0 {
+            assert(crate::spec_ident_go(s@, i as int, word@) == seq![word@]);
+            crate::lemma_views_push(out@, word);
+            assert(crate::spec_views(out@.push(word)) == crate::spec_identifiers(s@));
+        } else {
+            assert(crate::spec_ident_go(s@, i as int, word@) == Seq::empty());
+            assert(crate::spec_views(out@) == crate::spec_identifiers(s@));
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
 }
 
 #[cfg(test)]

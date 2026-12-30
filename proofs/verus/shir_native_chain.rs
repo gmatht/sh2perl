@@ -71,19 +71,19 @@
 //
 //  ── measured mutants (restored byte-identically; sha in the sync) ──────
 //
-//  baseline 18 verified, 0 errors. All six go red:
+//  baseline 21 verified, 0 errors. All six go red:
 //    m1 drop the always-success gate (`requires always_ok(then)` removed):
-//       17 verified, 1 error (the law's precondition cannot be met).
-//    m2 `cmd_and_chain_to_if` tests `true` instead of `$? == 0`: 17v/1e,
+//       20 verified, 1 error (the law's precondition cannot be met).
+//    m2 `cmd_and_chain_to_if` tests `true` instead of `$? == 0`: 20v/1e,
 //       the chain law's status postcondition fails.
-//    m3 `chain_stmt_expr` accepts `cd`: 17v/1e at
+//    m3 `chain_stmt_expr` accepts `cd`: 20v/1e at
 //       pin_cd_is_not_chain_native.
-//    m4 the fold accepts a pure-boolean lead: 17v/1e at
+//    m4 the fold accepts a pure-boolean lead: 20v/1e at
 //       pin_pure_bool_lead_refused.
 //    m5 the mixed `&&`/`||` gate accepts everything: rejected before
 //       verification — `all_and` stops being recursive, so the pin's
 //       `reveal_with_fuel` cannot be satisfied (pin_mixed_and_or_refused).
-//    m6 `test_chain_to_if` drops the else branch: 17v/1e, the chain law's
+//    m6 `test_chain_to_if` drops the else branch: 20v/1e, the chain law's
 //       status and effect postconditions fail.
 //  Each mutated file was restored byte-identically and its sha re-checked.
 //

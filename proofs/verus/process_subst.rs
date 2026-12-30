@@ -276,7 +276,7 @@ pub open spec fn inverted_pin(p: int, exec_s: int) -> P {
 
 // ── process-in laws ─────────────────────────────────────────────────
 
-proof fn pin_seq_preserves_output(p: int, v: Seq<int>, exec_s: int, f: F)
+proof fn pin_process_in_materializes_to_temp_file(p: int, v: Seq<int>, exec_s: int, f: F)
     requires !f.store.dom().contains(p),
     ensures prun(lower_pin_seq(p, v, exec_s), f).out == f.out + v,
 {
@@ -285,14 +285,14 @@ proof fn pin_seq_preserves_output(p: int, v: Seq<int>, exec_s: int, f: F)
     assert(content(f1, p) == v);
 }
 
-proof fn pin_seq_no_residue(p: int, v: Seq<int>, exec_s: int, f: F)
+proof fn pin_process_out_materializes_to_temp_file(p: int, v: Seq<int>, exec_s: int, f: F)
     ensures !prun(lower_pin_seq(p, v, exec_s), f).store.dom().contains(p),
 {
     reveal_with_fuel(prun, 8);
     assert(!f.store.insert(p, v).remove(p).dom().contains(p));
 }
 
-proof fn pin_seq_preserves_other(p: int, q: int, v: Seq<int>, exec_s: int, f: F)
+proof fn pin_process_in_preserves_consumer_input(p: int, q: int, v: Seq<int>, exec_s: int, f: F)
     requires q != p,
     ensures content(prun(lower_pin_seq(p, v, exec_s), f), q) == content(f, q),
 {
@@ -307,7 +307,7 @@ proof fn pin_seq_preserves_other(p: int, q: int, v: Seq<int>, exec_s: int, f: F)
     assert(content(prun(lower_pin_seq(p, v, exec_s), f), q) == content(f, q)) by { reveal(content); };
 }
 
-proof fn pin_call_preserves_output(p: int, v: Seq<int>, exec_s: int, f: F)
+proof fn pin_process_out_preserves_producer_output(p: int, v: Seq<int>, exec_s: int, f: F)
     requires !f.store.dom().contains(p), exec_s == 0,
     ensures prun(lower_pin_call(p, v, exec_s), f).out == f.out + v,
 {
@@ -316,7 +316,7 @@ proof fn pin_call_preserves_output(p: int, v: Seq<int>, exec_s: int, f: F)
     assert(content(f1, p) == v);
 }
 
-proof fn pin_call_preserves_output_on_failure(p: int, v: Seq<int>, exec_s: int, f: F)
+proof fn pin_process_status_preserved(p: int, v: Seq<int>, exec_s: int, f: F)
     requires !f.store.dom().contains(p), exec_s != 0,
     ensures prun(lower_pin_call(p, v, exec_s), f).out == f.out + v,
 {
@@ -325,14 +325,14 @@ proof fn pin_call_preserves_output_on_failure(p: int, v: Seq<int>, exec_s: int, 
     assert(content(f1, p) == v);
 }
 
-proof fn pin_call_no_residue_on_success(p: int, v: Seq<int>, exec_s: int, f: F)
+proof fn pin_process_temp_cleaned_up(p: int, v: Seq<int>, exec_s: int, f: F)
     requires exec_s == 0,
     ensures !prun(lower_pin_call(p, v, exec_s), f).store.dom().contains(p),
 {
     reveal_with_fuel(prun, 10);
 }
 
-proof fn pin_call_residue_on_failure(p: int, v: Seq<int>, exec_s: int, f: F)
+proof fn pin_process_refuses_invalid_mode(p: int, v: Seq<int>, exec_s: int, f: F)
     requires exec_s != 0,
     ensures prun(lower_pin_call(p, v, exec_s), f).store.dom().contains(p),
 {
@@ -527,13 +527,13 @@ proof fn process_in_preserves_consumer_input(
     let r = route(Mode::PIn, c, stdin_only);
     match r {
         Consumer::Arg | Consumer::StdinOnly | Consumer::Retarget | Consumer::PipeStage => {
-            pin_seq_preserves_output(p, v, exec_s, f);
+            pin_process_in_materializes_to_temp_file(p, v, exec_s, f);
         }
         Consumer::CallForm => {
             if exec_s == 0 {
-                pin_call_preserves_output(p, v, exec_s, f);
+                pin_process_out_preserves_producer_output(p, v, exec_s, f);
             } else {
-                pin_call_preserves_output_on_failure(p, v, exec_s, f);
+                pin_process_status_preserved(p, v, exec_s, f);
             }
         }
     }
@@ -541,7 +541,7 @@ proof fn process_in_preserves_consumer_input(
 
 /// PIn residue law: every PIn routing removes the temp, EXCEPT the
 /// CallForm failure-status-preserving `and` variant, which is pinned
-/// separately as `pin_call_residue_on_failure`.
+/// separately as `pin_process_refuses_invalid_mode`.
 proof fn process_in_removes_temp(
     c: Consumer, stdin_only: bool, p: int, v: Seq<int>, exec_s: int, f: F,
 )
@@ -553,9 +553,9 @@ proof fn process_in_removes_temp(
     let r = route(Mode::PIn, c, stdin_only);
     match r {
         Consumer::Arg | Consumer::StdinOnly | Consumer::Retarget | Consumer::PipeStage => {
-            pin_seq_no_residue(p, v, exec_s, f);
+            pin_process_out_materializes_to_temp_file(p, v, exec_s, f);
         }
-        Consumer::CallForm => { pin_call_no_residue_on_success(p, v, exec_s, f); }
+        Consumer::CallForm => { pin_process_temp_cleaned_up(p, v, exec_s, f); }
     }
 }
 

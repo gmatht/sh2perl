@@ -110,11 +110,21 @@ fn split_loop(st: &IrStmt, fns: &HoistCtx) -> (Vec<IrStmt>, Option<Vec<IrStmt>>)
         IrStmt::For { body, var, .. } => (body, vec![var.clone()]),
         _ => return (Vec::new(), None),
     };
-    let hoisted = hoist_body(body, fns, &loop_vars);
+    let (hoisted, hoisted_idx) = hoist_body(body, fns, &loop_vars);
     if hoisted.is_empty() {
         return (Vec::new(), None);
     }
-    let kept: Vec<IrStmt> = body.iter().filter(|s| !hoisted.contains(*s)).cloned().collect();
+    // Filter by index instead of deep statement equality: hoisted holds
+    // clones of the body statements, so `.contains` would walk the whole
+    // IrStmt tree (O(N^2) with string comparisons). Index membership is
+    // O(1) and avoids IrStmt PartialEq entirely.
+    let idx_set: std::collections::HashSet<usize> = hoisted_idx.into_iter().collect();
+    let kept: Vec<IrStmt> = body
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !idx_set.contains(i))
+        .map(|(_, s)| s.clone())
+        .collect();
     (hoisted, Some(kept))
 }
 
@@ -156,7 +166,7 @@ fn set_loop_body(st: &IrStmt, body: Vec<IrStmt>) -> IrStmt {
 /// hoisted var is not read before its write in the same pass).
 /// `loop_vars` are the loop's own counters (the `For` variable): reads
 /// of them are loop-carried exactly like reads of body-written vars.
-fn hoist_body(body: &[IrStmt], fns: &HoistCtx, loop_vars: &[String]) -> Vec<IrStmt> {
+fn hoist_body(body: &[IrStmt], fns: &HoistCtx, loop_vars: &[String]) -> (Vec<IrStmt>, Vec<usize>) {
     // total assigned-in-body (for loop-invariance of the candidate's reads)
     let mut assigned: HashSet<String> = HashSet::new();
     for s in body {
@@ -168,12 +178,13 @@ fn hoist_body(body: &[IrStmt], fns: &HoistCtx, loop_vars: &[String]) -> Vec<IrSt
         stmt_writes(s, &mut assigned, fns);
     }
     if assigned.contains("*") {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if std::env::var("SH2_T").is_ok() {
         eprintln!("[hb] assigned={:?}", assigned);
     }
     let mut hoisted: Vec<IrStmt> = Vec::new();
+    let mut hoisted_idx: Vec<usize> = Vec::new();
     for (j, st) in body.iter().enumerate() {
         let (target, expr) = match st {
             IrStmt::Assign { targets, expr, .. } if targets.len() == 1 && targets[0].indices.is_empty() => {
@@ -216,8 +227,9 @@ fn hoist_body(body: &[IrStmt], fns: &HoistCtx, loop_vars: &[String]) -> Vec<IrSt
             continue;
         }
         hoisted.push(st.clone());
+        hoisted_idx.push(j);
     }
-    hoisted
+    (hoisted, hoisted_idx)
 }
 
 fn stmt_reads(st: &IrStmt, var: &str, fns: &HoistCtx) -> bool {

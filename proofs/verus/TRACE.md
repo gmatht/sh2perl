@@ -120,6 +120,7 @@ the gate does not diff it. They are not in the table above; to register
 one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 
 - `affix_strip_fold.rs` — `affix_strip_fold.rs:52:40`
+- `append_trailing_newline_spec.rs` — `append_trailing_newline_spec.rs:9:40`
 - `arith_identity.rs` — `arith_identity.rs:19:60`
 - `background_decide.rs` — `background_decide.rs:27:40`
 - `bc_float_clean.rs` — `bc_float_clean.rs:32:40`
@@ -151,6 +152,8 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `c_write_arm.rs` — `c_write_arm.rs:17:40`
 - `capture_trim_one_newline_spec.rs` — `capture_trim_one_newline_spec.rs:8:40`
 - `cat_read.rs` — `cat_read.rs:18:40`
+- `collect_array_names_spec.rs` — `collect_array_names_spec.rs:18:40`
+- `collect_scalar_writes_spec.rs` — `collect_scalar_writes_spec.rs:41:40`
 - `dead_fn_elim.rs` — `dead_fn_elim.rs:25:40`
 - `definedor_hoist.rs` — `definedor_hoist.rs:9:40`
 - `div_mod_pow2.rs` — `div_mod_pow2.rs:32:60`
@@ -165,11 +168,14 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `grep_pcre.rs` — `grep_pcre.rs:47:60`
 - `i32_emit.rs` — `i32_emit.rs:20:40`
 - `inline_pure_fns.rs` — `inline_pure_fns.rs:15:40`
+- `literal_text_spec.rs` — `literal_text_spec.rs:13:40`
 - `loop_return_lift.rs` — `loop_return_lift.rs:22:40`
 - `lower_text_cmd_spec.rs` — `lower_text_cmd_spec.rs:10:40`
 - `merge_init_assignments.rs` — `merge_init_assignments.rs:15:40`
+- `normalize_frontend_constructs_spec.rs` — `normalize_frontend_constructs_spec.rs:21:40`
 - `optimize_fold.rs` — `optimize_fold.rs:23:40`
 - `optimize_stmts.rs` — `optimize_stmts.rs:8:40`
+- `param_var_spec.rs` — `param_var_spec.rs:5:40`
 - `parse_find_args_spec.rs` — `parse_find_args_spec.rs:8:40`
 - `perl_str_escape.rs` — `perl_str_escape.rs:17:40`
 - `pipeline_compose.rs` — `pipeline_compose.rs:54:40`
@@ -186,6 +192,7 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `split_fold.rs` — `split_fold.rs:41:40`
 - `split_inplace.rs` — `split_inplace.rs:29:40`
 - `status_reads_traversal.rs` — `status_reads_traversal.rs:70:40`
+- `streaming_line_count_spec.rs` — `streaming_line_count_spec.rs:7:40`
 - `string_accumulator.rs` — `string_accumulator.rs:22:40`
 - `sync_ok_loops.rs` — `sync_ok_loops.rs:39:40`
 - `terminator_binop.rs` — `terminator_binop.rs:19:40`

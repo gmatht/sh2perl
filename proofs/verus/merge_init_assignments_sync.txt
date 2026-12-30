@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: merge_init_assignments
-# source sha: merge_init_assignments=6490d1721aff  proof sha: b44c63c68f95
+# source sha: merge_init_assignments=4ffe15221833  proof sha: b44c63c68f95
 
 [pins]
 pin pin_merged_to_the_first_value -> test the_declaration_default_merges_into_the_first_assignment: MAPPED

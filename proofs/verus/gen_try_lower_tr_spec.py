@@ -65,10 +65,10 @@ ANCHORS = {
         ("result", "Some(out)"),
     ],
     "tr_class_members": [
-        ("lower", '"[:lower:]" => Some("abcdefghijklmnopqrstuvwxyz"),'),
-        ("upper", '"[:upper:]" => Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),'),
-        ("digit", '"[:digit:]" => Some("0123456789"),'),
-        ("other", "_ => None,"),
+        ("lower", 'if s == "[:lower:]"'),
+        ("upper", 'else if s == "[:upper:]"'),
+        ("digit", 'else if s == "[:digit:]"'),
+        ("other", "} else { None }"),
     ],
     "decode_tr_escapes": [
         ("iterator", "let mut it = s.chars();"),

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: c_process_subst
-# source sha: c_backend=1efaf9332817  proof sha: d372f563ecba
+# source sha: c_backend=68afdc3ad197  proof sha: d372f563ecba
 
 [pins]
 pin pin_c_render_agrees -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: cat_read
-# source sha: cat_read=e2dcc22cc671  proof sha: 71d67f222da9
+# source sha: cat_read=a234bdf2c26b  proof sha: 71d67f222da9
 
 [pins]
 pin pin_flag_after_file_refused -> test a_flag_after_a_file_is_refused: MAPPED

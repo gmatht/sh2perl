@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: dead_store_elim
-# source sha: dead_store_elim=b14844564410  proof sha: f4aef395c41f
+# source sha: dead_store_elim=99e9eeabe86e  proof sha: f4aef395c41f
 
 [pins]
 pin pin_dyn_freezes -> test a_dynamic_write_freezes_the_whole_program: MAPPED

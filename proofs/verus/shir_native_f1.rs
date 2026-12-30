@@ -122,7 +122,7 @@
 //       pin_unknown_sort_flags_keep_the_shell_out.
 //    s4 source_lines omits its newline: 44v/3e at the head-line pins.
 //    s5 join_lines adds a trailing newline: 43v/4e at the head-line pins.
-//  third measurement (general line-mode law): baseline 62 verified, 0 errors.
+//  third measurement (general line-mode law): baseline 74 verified, 0 errors.
 //    t1 join_lines adds a newline to a one-line selection: 55v/7e.
 //    t2 take_lines does not decrement its line counter: 61v/1e.
 //    t3 nonempty_lines admits empty lines: 59v/3e.

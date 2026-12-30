@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: grep_literal_fold
-# source sha: shir_native_stmt=152d7b2aa831  proof sha: 01140df8b4f0
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: 01140df8b4f0
 
 [pins]
 pin pin_adjacent_windows_merge -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
@@ -31,7 +31,7 @@ guard refusal metacharacter patterns (a literal-only matcher): PRESENT
 guard law ranges_select_the_context (the range list IS the window, both directions): PRESENT
 
 [counts]
-proof-fns: 34
+proof-fns: 33
 pins: 16
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: c_decl_coverage
-# source sha: c_backend-walkers=91945db5e836  proof sha: 70d63fefe961
+# source sha: c_backend-walkers=68afdc3ad197  proof sha: 70d63fefe961
 
 [pins]
 pin pin_array_elem -> test an_array_element_target_is_not_a_scalar_write: MAPPED

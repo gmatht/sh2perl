@@ -45,10 +45,10 @@ fn contains_str(s: &str, needle: &str) -> bool {
 
 #[cfg_attr(verus_only, verus_spec(r =>
     ensures
-        crate::spec_walk_stmts_ok(old(prog).stmts@, crate::spec_fuel(), final(prog).stmts@),
-        crate::spec_walk_subs_ok(old(prog).subs@, crate::spec_fuel(), final(prog).subs@),
-        r == (crate::spec_changed_stmts(old(prog).stmts@, crate::spec_fuel())
-              || crate::spec_changed_subs(old(prog).subs@, crate::spec_fuel())),
+        crate::spec_walk_stmts_ok(old(prog).stmts@, usize::MAX, final(prog).stmts@),
+        crate::spec_walk_subs_ok(old(prog).subs@, usize::MAX, final(prog).subs@),
+        r == (crate::spec_changed_stmts(old(prog).stmts@, usize::MAX)
+              || crate::spec_changed_subs(old(prog).subs@, usize::MAX)),
 ))]
 pub fn transform_program(prog: &mut IrProgram) -> bool {
     let (new_stmts, c1) = walk_stmts_pure(&prog.stmts, usize::MAX);
@@ -171,8 +171,8 @@ fn ternary_cond(cond: &IrExpr) -> Option<IrExpr> {
 
 #[cfg_attr(verus_only, verus_spec(r =>
     ensures
-        crate::spec_walk_expr_ok(*old(e), crate::spec_fuel(), *final(e)),
-        r == crate::spec_changed_expr(*old(e), crate::spec_fuel()),
+        crate::spec_walk_expr_ok(*old(e), usize::MAX, *final(e)),
+        r == crate::spec_changed_expr(*old(e), usize::MAX),
 ))]
 fn walk_expr(e: &mut IrExpr) -> bool {
     let (new_e, changed) = walk_expr_pure(e, usize::MAX);
@@ -220,7 +220,6 @@ fn walk_expr_pure(e: &IrExpr, fuel: usize) -> (IrExpr, bool) {
                             assert(args@[2] == *else_);
                             assert(crate::spec_ternary_applies(*cond));
                             assert(crate::spec_cond_ok(*cond, cnd));
-                            assert(crate::spec_ternary_ok(*cond, *then, *else_, out));
                             assert(crate::spec_ternary_ok(args@[0], args@[1], args@[2], out));
                             assert(crate::spec_walk_expr_ok(*e, fuel, out));
                             assert(crate::spec_changed_expr(*e, fuel));
@@ -237,7 +236,6 @@ fn walk_expr_pure(e: &IrExpr, fuel: usize) -> (IrExpr, bool) {
                             assert(args@.len() == 3);
                             assert(args@[0] == *cond);
                             assert(!crate::spec_ternary_applies(*cond));
-                            assert(!crate::spec_ternary_applies(args@[0]));
                             assert(!(func@ == "ternary"@ && args@.len() == 3
                                 && crate::spec_ternary_applies(args@[0])));
                             assert(crate::spec_walk_exprs_ok(
@@ -677,7 +675,12 @@ fn walk_elsifs_pure(
         out@.len() == i,
         changed == crate::spec_changed_elsifs_prefix(elsifs@, fuel, i as int),
         forall|j: int| 0 <= j < i
-            ==> crate::spec_walk_elsif_ok(elsifs@[j], fuel, out@[j]),
+            ==> #[trigger] elsifs@[j] == elsifs@[j] && {
+                let (c, b) = elsifs@[j];
+                let (oc, ob) = out@[j];
+                crate::spec_walk_expr_ok(c, (fuel - 1) as usize, oc)
+                    && crate::spec_walk_stmts_ok(b@, (fuel - 1) as usize, ob@)
+            },
         decreases elsifs@.len() - i,
     ))]
     while i < elsifs.len() {

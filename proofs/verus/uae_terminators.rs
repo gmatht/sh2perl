@@ -70,15 +70,15 @@
 //     counts, each restored byte-identically with the proof sha re-verified;
 //     sha in the sync file) ──
 //
-//  baseline 31 verified, 0 errors (the current baseline is 33; see the
+//  baseline 33 verified, 0 errors (see the
 //  2026-12-13 ForInit entries below)
 //
 //  counted (a verification failure, after the mutation compiles):
-//    m2  truncate after a terminator nested in an `if`      30 verified, 1 error
+//    m2  truncate after a terminator nested in an `if`      32 verified, 1 error
 //        (`trunc_sound`)
-//    m3  treat a top-level `Return` as a terminator         29 verified, 2 errors
+//    m3  treat a top-level `Return` as a terminator         31 verified, 2 errors
 //        (`trunc_sound`, `return_truncates_only_a_function_body`)
-//    m4  truncate after a `case`-nested `Exit`              30 verified, 1 error
+//    m4  truncate after a `case`-nested `Exit`              32 verified, 1 error
 //        (`trunc_sound`)
 //
 //  refuted one stage EARLIER, at simplification, by a concrete pin (the
@@ -101,16 +101,16 @@
 //    m2  a conditional terminator deadens the enclosing list
 //        (`Stmt::If { cond, .. } => cond` in `terminates`, i.e. a taken `if`
 //         counts as ending the list)
-//        -> 30 verified, 1 error, postcondition in `terminates_stops`
+//        -> 32 verified, 1 error, postcondition in `terminates_stops`
 //    m3  `Return` is a terminator at top level (`Stmt::Return => true`)
-//        -> 29 verified, 2 errors, `trunc_sound` and
+//        -> 31 verified, 2 errors, `trunc_sound` and
 //           `return_truncates_only_a_function_body`
 //    m4  a `case`-nested `Exit` deadens the enclosing list
 //        (`Stmt::Case { fires, .. } => fires`, i.e. a firing `case` ends it)
-//        -> 30 verified, 1 error, postcondition in `terminates_stops`
+//        -> 32 verified, 1 error, postcondition in `terminates_stops`
 //    twin for m2/m4 at law level, on an arm no pin covers: a terminator
 //        nested in a `Block` ending the list (`blk_ends` added to `trunc`'s
-//        stop condition) -> 30 verified, 1 error, `trunc_sound`'s assertion
+//        stop condition) -> 32 verified, 1 error, `trunc_sound`'s assertion
 //
 //  ── re-measured 2026-12-13, after the loop law was extended to the
 //     source's SECOND loop arm (`ForInit`, modelled as `ForS`), each mutant
@@ -118,11 +118,11 @@
 //
 //    c1  the `ForInit` arm loses its escape test
 //        (`Stmt::ForS { .. } => cond_const && cond`)
-//        -> 30 verified, 1 error, `terminates_stops`' `ForInit` assert
+//        -> 32 verified, 1 error, `terminates_stops`' `ForInit` assert
 //    c2  `Return` a terminator at top level (`Stmt::Return => true`)
-//        -> 29 verified, 2 errors, `trunc_sound` and
+//        -> 31 verified, 2 errors, `trunc_sound` and
 //           `return_truncates_only_a_function_body`
-//    restored: 31 verified, 0 errors
+//    restored: 33 verified, 0 errors
 //
 //  The cruder verdict-side spellings (`Stmt::If { .. } => true`,
 //  `Stmt::Case { .. } => true`) are rejected one stage earlier, at
@@ -140,8 +140,8 @@
 //     tail's), and its generated test in
 //     `src/transforms/uae_terminators_pin_tests.rs` drives the REAL
 //     transform on `IrStmt::ForInit { cond: Bool(true), body: [echo tick] }`
-//     followed by `echo dead`. Baseline moved 31 -> 32 verified, so the
-//     counted mutants above shift by one with it: 31/1, 30/2, 31/1 (the
+//     followed by `echo dead`. Baseline moved 32 -> 33 verified, so the
+//     counted mutants above shift by one with it: 32/1, 31/2, 32/1 (the
 //     simplification-rejected ones are unchanged). Re-measured by
 //     `mutate.py --only uae`: 7/7 as declared, all files restored.
 //

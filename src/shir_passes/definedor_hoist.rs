@@ -34,6 +34,11 @@
 //! deterministic (the corpus gates compare output text) and two hoists in one
 //! program cannot collide.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{AssignTarget, IrExpr, IrProgram, IrStmt};
 use crate::shir_passes::{PassContext, Transform};
 
@@ -55,6 +60,9 @@ impl Transform for DefinedOrHoist {
 }
 
 /// Is the subject cheap enough that a temp is pure overhead?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_leaf(*e),
+))]
 fn is_leaf(e: &IrExpr) -> bool {
     matches!(
         e,
@@ -62,47 +70,93 @@ fn is_leaf(e: &IrExpr) -> bool {
     )
 }
 
+/// The per-run temp name `__sh2_dor_<n>`. Trusted (`external_body`): Verus
+/// does not model `format!`, so its contract is the spec `spec_temp_name`.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r@ == crate::spec_temp_name(n as int),
+))]
+fn temp_name(n: usize) -> String {
+    format!("__sh2_dor_{n}")
+}
+
+/// Try to hoist one statement. `x = <subject> ?? <default>` with a single
+/// target and a non-leaf subject becomes `tmp = <subject>; x = tmp ?? <default>`:
+/// the temp binding is returned to splice in before the rewritten statement
+/// (returned in its place).
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires *n < usize::MAX,
+    ensures
+        match r {
+            Ok((bind, assign)) => {
+                let tmp = crate::spec_temp_name(*old(n) as int);
+                crate::spec_hoistable(st)
+                    && crate::spec_bind_matches(bind, st, tmp)
+                    && crate::spec_rewrite_shape(assign, st, tmp)
+                    && *final(n) == *old(n) + 1
+            }
+            Err(e) => {
+                e == st
+                    && !crate::spec_hoistable(st)
+                    && *final(n) == *old(n)
+            }
+        },
+))]
+fn hoist_one(st: IrStmt, n: &mut usize) -> Result<(IrStmt, IrStmt), IrStmt> {
+    let IrStmt::Assign { targets, expr, asm } = st else {
+        return Err(st);
+    };
+    if targets.len() != 1 {
+        return Err(IrStmt::Assign { targets, expr, asm });
+    }
+    let IrExpr::DefinedOr { expr: subject, default } = expr else {
+        return Err(IrStmt::Assign { targets, expr, asm });
+    };
+    if is_leaf(&subject) {
+        return Err(IrStmt::Assign {
+            targets,
+            expr: IrExpr::DefinedOr { expr: subject, default },
+            asm,
+        });
+    }
+    let tmp = temp_name(*n);
+    *n += 1;
+    let bind = IrStmt::Assign {
+        targets: vec![AssignTarget {
+            var: tmp.clone(),
+            sigil: None,
+            indices: Vec::new(),
+        }],
+        expr: *subject,
+        asm: None,
+    };
+    let assign = IrStmt::Assign {
+        targets,
+        expr: IrExpr::DefinedOr {
+            expr: Box::new(IrExpr::Var(tmp, None)),
+            default,
+        },
+        asm,
+    };
+    Ok((bind, assign))
+}
+
 /// Rewrite one statement list, splicing in the hoist assignments.
 fn rewrite_block(stmts: &mut Vec<IrStmt>, n: &mut usize) {
     let mut out: Vec<IrStmt> = Vec::with_capacity(stmts.len());
-    for mut st in stmts.drain(..) {
-        // `x = <subject> ?? <default>` with a single target and a non-leaf
-        // subject: bind the subject to a temp first, then reuse the temp.
-        if let IrStmt::Assign { targets, expr, asm } = &mut st {
-            if targets.len() == 1 {
-                if let IrExpr::DefinedOr { expr: subject, default } = expr {
-                    if !is_leaf(subject) {
-                        let tmp = format!("__sh2_dor_{n}");
-                        *n += 1;
-                        let subject = std::mem::replace(&mut **subject, IrExpr::Int(0));
-                        let default = std::mem::replace(&mut **default, IrExpr::Int(0));
-                        let target = targets[0].clone();
-                        let asm = asm.clone();
-                        out.push(IrStmt::Assign {
-                            targets: vec![AssignTarget {
-                                var: tmp.clone(),
-                                sigil: None,
-                                indices: Vec::new(),
-                            }],
-                            expr: subject,
-                            asm: None,
-                        });
-                        out.push(IrStmt::Assign {
-                            targets: vec![target],
-                            expr: IrExpr::DefinedOr {
-                                expr: Box::new(IrExpr::Var(tmp, None)),
-                                default: Box::new(default),
-                            },
-                            asm,
-                        });
-                        continue;
-                    }
-                }
+    for st in stmts.drain(..) {
+        match hoist_one(st, n) {
+            Ok((bind, assign)) => {
+                out.push(bind);
+                out.push(assign);
+            }
+            Err(mut st) => {
+                // Recurse into nested statement lists. Everything else is a
+                // leaf here.
+                descend(&mut st, n);
+                out.push(st);
             }
         }
-        // Recurse into nested statement lists. Everything else is a leaf here.
-        descend(&mut st, n);
-        out.push(st);
     }
     *stmts = out;
 }

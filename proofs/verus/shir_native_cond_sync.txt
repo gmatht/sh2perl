@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: shir_native_cond
-# source sha: shir_native_stmt=152d7b2aa831  proof sha: 44da0201ee1c
+# source sha: shir_native_stmt=a83ae74d3e4c  proof sha: 44da0201ee1c
 
 [pins]
 pin pin_body_failure_wins -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)

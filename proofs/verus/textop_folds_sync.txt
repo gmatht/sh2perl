@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: textop_folds
-# source sha: text_ops=1e3ea1c8b2f0  proof sha: 4f885f265c26
+# source sha: text_ops=570aef0753cd  proof sha: 4f885f265c26
 
 [pins]
 pin pin_basename_interior_slashes -> test a_slashed_operand_stays_a_path_name: MAPPED

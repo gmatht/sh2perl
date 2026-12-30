@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: optimize
-# source sha: optimize=83b44c3178ae  proof sha: 0d6ebdc7d85d
+# source sha: optimize=ef2d16ac393c  proof sha: 0d6ebdc7d85d
 
 [pins]
 pin pin_baked_index_keeps -> test dce_keeps_store_read_only_by_a_baked_index_name: MAPPED

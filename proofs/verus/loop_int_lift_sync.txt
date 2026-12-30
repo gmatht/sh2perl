@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: loop_int_lift
-# source sha: loop_int_lift=19a0f53c35d6  proof sha: 6988022240d8
+# source sha: loop_int_lift=5e4b63faa374  proof sha: 6988022240d8
 
 [pins]
 pin pin_all_canonical_lifts -> test lifts_int_typed_loop: MAPPED
