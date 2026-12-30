@@ -52,6 +52,10 @@ from dataclasses import dataclass, field
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+SCRIPTS = os.path.join(REPO, "scripts")
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+import stale_state as ss
 
 # Source keys that are not `{key}.rs` anywhere under src/.
 ALIASES = {
@@ -184,86 +188,6 @@ def sha256_prefix(path: str, n: int = SHA_LEN) -> str:
     return sha256_full(path)[:n]
 
 
-def digest_matches(recorded: str, path: str) -> bool:
-    """The ONE way a recorded sha matches the file ON DISK: it must be the
-    leading 12+ hex characters of THIS file's sha256 (or the full 64-char
-    digest).
-
-    There is deliberately no second rule here: no alternate digest of the same
-    file, no shortened stub, no annotation, nothing that could let a row that
-    no longer describes the file read as a match. Which STATE of the file a row
-    may name is decided in `source_state`, and only there.
-    """
-    if not re.fullmatch(r"[0-9a-f]{12,64}", recorded or ""):
-        return False
-    return sha256_full(path).startswith(recorded)
-
-
-def digest_matches_bytes(recorded: str, data: bytes) -> bool:
-    if not re.fullmatch(r"[0-9a-f]{12,64}", recorded or ""):
-        return False
-    return hashlib.sha256(data).hexdigest().startswith(recorded)
-
-
-_blob_cache: dict[str, bytes | None] = {}
-
-
-def committed_bytes(rel: str) -> bytes | None:
-    """The file's bytes as committed at HEAD, or None (no git work tree,
-    or the path is not tracked/committed)."""
-    if rel in _blob_cache:
-        return _blob_cache[rel]
-    data: bytes | None = None
-    try:
-        r = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=REPO,
-                           capture_output=True, timeout=120)
-        if r.returncode == 0:
-            data = r.stdout
-    except (OSError, subprocess.TimeoutExpired):
-        data = None
-    _blob_cache[rel] = data
-    return data
-
-
-def worktree_dirty(rel: str) -> bool:
-    """Does the worktree copy of `rel` differ from HEAD (staged or not)?"""
-    try:
-        r = subprocess.run(["git", "status", "--porcelain", "--", rel], cwd=REPO,
-                           capture_output=True, text=True, timeout=120)
-        return r.returncode == 0 and r.stdout.strip() != ""
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
-def source_state(recorded: str, path: str, rel: str) -> str:
-    """"worktree", "head" or "" (stale): which real state of the source the
-    recorded sha names.
-
-    A row must describe bytes that exist in the repository. Normally that is
-    the file on disk, and a mismatch is rot. But the working tree can hold
-    ANOTHER worker's uncommitted edit to a shared source file, and a row that
-    names the COMMITTED blob then still describes bytes that exist in the
-    repository — it must not read as rot, and it must not be "repaired" by
-    pinning bytes nobody can check out. So:
-
-      * the on-disk digest is authoritative whenever it matches ("worktree");
-      * otherwise, only when the worktree copy is DIRTY, the committed blob may
-        match ("head"), and the caller prints that it did;
-      * a row that matches neither is stale, exactly as before.
-
-    A clean worktree makes the two states identical, so this rule changes
-    nothing there: it only stops an unrelated dirty file from staling a row
-    that names what HEAD commits.
-    """
-    if digest_matches(recorded, path):
-        return "worktree"
-    if worktree_dirty(rel):
-        blob = committed_bytes(rel)
-        if blob is not None and digest_matches_bytes(recorded, blob):
-            return "head"
-    return ""
-
-
 def resolve_source(key: str) -> str | None:
     """Map a manifest source key onto a file in src/ (or an alias).
 
@@ -361,7 +285,7 @@ def check(m: Manifest, verdicts: dict[str, list[str]] | None, verbose: bool) -> 
         bad("sha", "no `proof sha:` line")
     else:
         actual = sha256_prefix(m.proof)
-        if not digest_matches(m.proof_sha, m.proof):
+        if not ss.digest_matches(m.proof_sha, m.proof):
             bad("sha", f"proof sha {m.proof_sha} != sha256 {actual} of {os.path.basename(m.proof)}")
         elif verbose:
             print(f"  {m.name}: proof sha ok ({actual})")
@@ -374,7 +298,7 @@ def check(m: Manifest, verdicts: dict[str, list[str]] | None, verbose: bool) -> 
             continue
         actual = sha256_prefix(src)
         rel = os.path.relpath(src, REPO)
-        state = source_state(recorded, src, rel)
+        state = ss.source_state(recorded, src, rel)
         if state == "worktree":
             if verbose:
                 print(f"  {m.name}: {key} ok ({actual} = sha256 of {rel})")
@@ -383,7 +307,7 @@ def check(m: Manifest, verdicts: dict[str, list[str]] | None, verbose: bool) -> 
             print(f"  {m.name}: {key} ok ({recorded} = HEAD blob of {rel}; "
                   "the worktree copy has uncommitted edits)")
             continue
-        blob = committed_bytes(rel)
+        blob = ss.committed_bytes(rel)
         at_head = (
             f", {hashlib.sha256(blob).hexdigest()[:SHA_LEN]} at HEAD"
             if blob is not None

@@ -29,7 +29,7 @@ import subprocess
 import sys
 
 
-REPO = pathlib.Path("/home/john/src/sh2loop/sh2perl")
+REPO = pathlib.Path(__file__).resolve().parent.parent
 VERUS = "/home/john/verus-0.2026.10.18.7d82994/verus"
 
 # Match the exact recorded-sha validity rule used by check_sync.digest_matches:
@@ -93,14 +93,14 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def sha256_path(path: pathlib.Path) -> str:
-    return sha256_bytes(path.read_bytes())
+def sha256_path(path: pathlib.Path | str) -> str:
+    return sha256_bytes(pathlib.Path(path).read_bytes())
 
 
 def digest_matches(recorded: str, path: pathlib.Path) -> bool:
     """Check_sync.digest_matches semantics: recorded must be a leading prefix
     (12+ hex) of THIS file's sha256, or the full 64-char digest."""
-    if not HEX_RECORDED.match(recorded):
+    if not HEX_RECORDED.match(recorded or ""):
         return False
     return sha256_path(path).startswith(recorded)
 
@@ -108,7 +108,7 @@ def digest_matches(recorded: str, path: pathlib.Path) -> bool:
 def digest_matches_bytes(recorded: str, data: bytes) -> bool:
     """Check_sync.digest_matches_bytes semantics: recorded must be a leading
     prefix (12+ hex) of the sha256 of `data`."""
-    if not HEX_RECORDED.match(recorded):
+    if not HEX_RECORDED.match(recorded or ""):
         return False
     return sha256_bytes(data).startswith(recorded)
 
