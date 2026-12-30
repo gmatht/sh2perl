@@ -5165,7 +5165,7 @@ int fb_present(void) {
         static unsigned long wsi_win = 0;
         if (getenv("SH2_FB_WSI")) {
             unsigned long win = fbwin_window_id();
-            if (win && win != wsi_win) {
+            if (win && (win != wsi_win || !_sh_gpu_wsi_active())) {
                 (void)_sh_gpu_wsi_set(NULL, fbwin_display(), win);
                 wsi_win = win;
             }
