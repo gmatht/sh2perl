@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: cat_heredoc
-# source sha: cat_heredoc=380442846941  proof sha: dd28ccee4141
+# source sha: cat_heredoc=b62a01c0cc89  proof sha: dd28ccee4141
 
 [pins]
 pin pin_interpolating_body_with_expansion_refuses -> test interpolating_body_with_expansion_refuses: MAPPED

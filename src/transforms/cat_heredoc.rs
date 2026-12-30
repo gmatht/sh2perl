@@ -287,4 +287,67 @@ mod tests {
             "quoted heredoc: the `$` is a character, not an expansion"
         );
     }
+
+    #[test]
+    fn heredoc_tabs_and_other_fds_refuse() {
+        for (mode, fd) in [("heredoc-tabs", 0), ("heredoc", 1), ("herestring", 0)] {
+            let mut stmts = vec![cat_heredoc("x\n", false, mode, fd)];
+            let before = stmts.clone();
+            assert!(!transform(&mut stmts), "{mode}/{fd} must refuse");
+            assert_eq!(stmts, before);
+        }
+    }
+
+    #[test]
+    fn cat_with_operands_and_extra_redirects_refuse() {
+        // `cat FILE` belongs to cat-read; `cat <<EOF > f` to shir-native-stmt
+        let mut with_arg = cat_heredoc("x\n", false, "heredoc", 0);
+        if let IrStmt::Redirect { inner, .. } = &mut with_arg {
+            if let IrStmt::Expr(IrExpr::Call { args, .. }) = &mut inner[0] {
+                args[1] = IrExpr::Array(vec![IrExpr::Str(
+                    "file.txt".to_string(),
+                    StrStyle::DoubleQuoted,
+                )]);
+            }
+        }
+        let before = with_arg.clone();
+        let mut stmts = vec![with_arg];
+        assert!(!transform(&mut stmts), "an operand is not a pure print");
+        assert_eq!(stmts[0], before);
+
+        let mut two = cat_heredoc("x\n", false, "heredoc", 0);
+        if let IrStmt::Redirect { redirects, .. } = &mut two {
+            let extra = redirects[0].clone();
+            redirects.push(extra);
+        }
+        let before = two.clone();
+        let mut stmts = vec![two];
+        assert!(!transform(&mut stmts), "two redirects: not this shape");
+        assert_eq!(stmts[0], before);
+    }
+
+    #[test]
+    fn nested_bodies_are_reached() {
+        let mut stmts = vec![IrStmt::While {
+            cond: IrExpr::Str("1".to_string(), StrStyle::DoubleQuoted),
+            body: vec![cat_heredoc("inside\n", false, "heredoc", 0), {
+                IrStmt::Assign {
+                    targets: vec![AssignTarget {
+                        var: "i".to_string(),
+                        sigil: None,
+                        indices: vec![],
+                    }],
+                    expr: IrExpr::Int(1),
+                    asm: None,
+                }
+            }],
+        }];
+        assert!(transform(&mut stmts));
+        match &stmts[0] {
+            IrStmt::While { body, .. } => {
+                assert_eq!(output_of(&body[0]), Some(("inside\n", false)))
+            }
+            other => panic!("not a While: {other:?}"),
+        }
+    }
 }

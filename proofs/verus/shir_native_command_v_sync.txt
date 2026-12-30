@@ -19,7 +19,7 @@ guard shir_native_stmt transform entry: PRESENT
 guard pin-count tie (11 pins in proof): PRESENT
 
 [counts]
-proof-fns: 18
+proof-fns: 19
 pins: 11
 # NOTE: proof-fns is a file-shape fact (change detector), NOT the
 # Verus obligation count — the gate asserts N verified separately.

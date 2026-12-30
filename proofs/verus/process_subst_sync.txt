@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: process_subst
-# source sha: process_subst=1d2113f934ce  proof sha: 853c04878a40
+# source sha: process_subst=8cd8b9a87670  proof sha: 853c04878a40
 
 [pins]
 pin pin_process_in_materializes_to_temp_file -> test pin_process_in_materializes_to_temp_file: MAPPED
