@@ -10751,6 +10751,10 @@ fn expand_static_evals(stmts: &mut Vec<IrStmt>, depth: usize) {
     *stmts = out;
 }
 
+pub fn shir_to_c_named(prog: &crate::ir::IrProgram, _source: Option<&str>) -> Result<String, String> {
+    Ok(shir_to_c(prog))
+}
+
 pub fn shir_to_c(prog: &IrProgram) -> String {
     let mut prog = prog.clone();
     // STATIC `eval` INLINING, HERE and not at render time. A literal
