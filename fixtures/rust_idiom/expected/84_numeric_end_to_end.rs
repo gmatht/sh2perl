@@ -13,6 +13,8 @@ fn __sh_sub(a: i64, b: i64) -> i64 { a.wrapping_sub(b) }
 
 fn __sh_mul(a: i64, b: i64) -> i64 { a.wrapping_mul(b) }
 
+fn __sh_neg(a: i64) -> i64 { a.wrapping_neg() }
+
 /// bash's arithmetic coercion of a shell VALUE (base 0, like `strtol`):
 /// surrounding blanks are ignored, an optional sign is honoured, `0x`/`0X`
 /// selects hex, a leading `0` selects octal, everything else is decimal, and
@@ -226,4 +228,9 @@ fn main() {
         acc = __sh_sub(acc, 100);
     }
     println!("acc={} len={}", acc, __sh_int_len(acc));
+    let neg: i64 = __sh_neg(42);
+    println!("neglen={}", __sh_int_len(neg));
+    __sh_print_words::<Word>(&[&[format!("|{}|\n", __sh_int_len(neg)).into()]]);
+    let w: i64 = __sh_add(__sh_int_len(neg), 1);
+    println!("w={w}");
 }

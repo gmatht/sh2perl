@@ -648,9 +648,10 @@ const PRINTF_CONV_PER_FIXTURE_MAX: usize = 21;
 /// (a numeric home, a `(3i64)` literal, a call this program declares
 /// `-> i64`) goes to `format!` directly — `format!("{}", i)` IS bash's `%d`
 /// of that integer, and rounding it through `.to_string()` + parse was the
-/// round trip this census removes. Measured before the slice: 11 sites over
-/// 9 fixtures (`71_idiom_census` kept two); after it, 9 — the two round trips
-/// in `71_idiom_census`, and every other fixture unchanged.
+/// round trip this census removes. The per-fixture pins below sum to exactly
+/// 60, and `ato` is enforced as an EQUALITY (`==`, not `<=`): a fixture that
+/// gains or loses an `__sh_atoi` call fails by name (`ATOI-PIN`,
+/// `ATOI-ROUNDTRIP`) instead of passing quietly.
 const ATOI_TOTAL: usize = 60;
 const ATOI_FIXTURES: &[(&str, usize, &str)] = &[
     (
@@ -809,7 +810,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
     ("67_arith_overflow", 1, "every format here is a render-time literal"),
     ("69_unwrap_arms", 3, "every format here is a render-time literal"),
     ("70_stdout_order", 17, "every format here is a render-time literal (17 after the F1:/F2:/G1: block)"),
-    ("84_numeric_end_to_end", 2, "`n=%d len=%d` and `%d %d` are render-time literal formats"),
+    ("84_numeric_end_to_end", 3, "`n=%d len=%d`, `%d %d` and `|%d|` are render-time literal formats"),
     ("85_numeric_text_coercion", 3, "the three `%d` formats are render-time literals"),
     ("71_idiom_census", 4, "every format here is a render-time literal"),
     ("72_promote_local_fn", 1, "every format here is a render-time literal"),
@@ -827,7 +828,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
 
 /// Corpus total of specialized call sites, pinned exactly. It may only grow:
 /// a literal format that falls back to the interpreter fails the run.
-const PRINTF_SPECIALIZED_TOTAL: usize = 151;
+const PRINTF_SPECIALIZED_TOTAL: usize = 152;
 
 /// The ONLY call sites still on `__sh_printf`, with the reason each cannot be
 /// specialized. All three formats are VALUES at run time (a store read or a
@@ -1606,7 +1607,7 @@ const WVO_FIXTURES: &[(&str, usize, &str)] = &[];
 /// harness still demands pin == measured, so the direction documents intent
 /// and never buys slack. A widening that touches a listed program moves this
 /// total AND that program's own row.
-const PROMOTED_TOTAL: usize = 107;
+const PROMOTED_TOTAL: usize = 109;
 
 /// The promotion counter per fixture, at its measured value. Every program
 /// listed promotes exactly this many names; every program NOT listed promotes
@@ -1645,7 +1646,7 @@ const PROMOTED_FIXTURES: &[(&str, usize)] = &[
     ("35_printf_computed_fields", 1),
     ("36_printf_fields", 2),
     ("37_arith_wrap", 11),
-    ("84_numeric_end_to_end", 3),
+    ("84_numeric_end_to_end", 5),
     ("85_numeric_text_coercion", 8),
     ("38_arith_oor", 1),
     ("39_printf_field_dynamic", 3),
@@ -2048,7 +2049,7 @@ const WRAP_HELPERS: &[&str] = &["add", "sub", "mul", "shl", "shr", "neg", "div",
 /// named — so a path that starts emitting a plain `+` *loses* a call here and
 /// the fixture that lost it fails by name. `__sh_pow` is not in this list: it
 /// is the one hand-written wrapping routine and is counted separately.
-const WRAP_TOTAL: usize = 197;
+const WRAP_TOTAL: usize = 199;
 
 /// Per-fixture `wrap` counts, exact. A fixture not listed must emit no
 /// wrapping-helper call at all; a listed one must emit exactly this many, so
@@ -2072,8 +2073,9 @@ const WRAP_FIXTURE_PINS: &[(&str, usize)] = &[
     ("26_local_array_index", 1),
     ("28_promote_safe", 1),
     ("37_arith_wrap", 44),
-    // six: `6 * 7`, `n + len`, `acc + i * n` (two), `acc / 7`, `acc - 100`
-    ("84_numeric_end_to_end", 6),
+    // eight: `6 * 7`, `n + len`, `acc + i * n` (two), `acc / 7`,
+    // `acc - 100`, `neg = -42`, `w = ${#neg} + 1`
+    ("84_numeric_end_to_end", 8),
     // eleven: the six coercions of the base-0 fixture, `oct * hex`, `hex - oct`,
     // `max * 10`, `n + 1` and the `%d` slots' comparisons
     ("85_numeric_text_coercion", 11),
@@ -4055,7 +4057,7 @@ fn main() {
             total.bash_fallback,
             "<=",
         ),
-        ("ato  __sh_atoi call sites", ATOI_TOTAL, atoi_total, "<="),
+        ("ato  __sh_atoi call sites", ATOI_TOTAL, atoi_total, "=="),
         ("nrt  numeric round trips", NUMSTR_TOTAL, numstr_total, "<="),
         ("let  promoted to `let` bindings", PROMOTED_TOTAL, total.promoted, ">="),
         ("wvo  owned word-vector groups", WVO_MAX, wvo_total, "<="),

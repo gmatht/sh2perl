@@ -1236,11 +1236,20 @@ reason each one is genuinely TEXT at run time (a store read, the interpreter's
 
 `84_numeric_end_to_end` is the fixture that proves the first rule end to end:
 arithmetic, `${#…}` lengths, a comparison, a `%d` field and a loop accumulator,
-with `ato = 0` and `nrt = 0` in its emitted text. `85_numeric_text_coercion` is
+with `ato = 1` (the `%d` of the length read from the store cell) and `nrt = 0`
+in its emitted text. It also covers the sign boundary: `${#neg}` of `-42` is
+3, not 2, both as a bare expansion and as a `%d` argument and an arithmetic
+operand; the emitted `__sh_int_len(neg)` keeps the value an `i64` end to end,
+with no formatting round trip. `85_numeric_text_coercion` is
 the mirror: `012` (octal 10), `0x1f` (31), `" 7 "` (7), the empty value (0),
 `-5`, `+9` and a wrapping `max * 10`, every one printed byte-for-byte as bash
 does in both profiles, because the names stay TEXT and every numeric read goes
 through `__sh_atoi`.
+
+The `ato` census is exact, not a ceiling: the per-fixture pins sum to **60**,
+and the corpus row is `==` (not `<=`), so a fixture that gains or loses an
+`__sh_atoi` call fails by name (`ATOI-PIN`, `ATOI-ROUNDTRIP`) instead of
+passing quietly.
 
 Interleaving discipline (POLICY: flush before handing off inherited stdout, in
 every profile). shell output goes out through `print!`/`println!` (Rust's
