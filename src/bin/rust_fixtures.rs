@@ -537,7 +537,7 @@ const BASH_FALLBACK_FIXTURES: &[&str] = &[];
 /// 305 -> 311 for `70_stdout_order`'s F/G blocks: six more borrowed
 /// `&[&["…"]]` word vectors (`F1:`, `F2:`, `F3`, `G1:`, `rm`, `-f`), the same
 /// shape every other literal print produces — nothing became owned.
-const WBV_MIN: usize = 318;
+const WBV_MIN: usize = 321;
 
 /// Owned `String` built from a LITERAL (`"…".to_string()`) in emitted text.
 ///
@@ -588,7 +588,7 @@ const WBV_MIN: usize = 318;
 // `p0: String` only because a copy into a formatted local counted as a
 // hand-over. Those three now emit `p0: &str` and pass the literal bare, and
 // the table above names every remaining site with its reason.
-const LIT_TOS_MAX: usize = 4;
+const LIT_TOS_MAX: usize = 5;
 // 7 -> 8 when `66_store_forms` landed: its one element write into a WORD array
 // built `"B".to_string()` only for `.into()` to wrap it as `Word::Owned`.
 // 14 -> 9 for the `&'static str` word-vector slice: that element write now hands
@@ -812,6 +812,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
     ("70_stdout_order", 17, "every format here is a render-time literal (17 after the F1:/F2:/G1: block)"),
     ("84_numeric_end_to_end", 3, "`n=%d len=%d`, `%d %d` and `|%d|` are render-time literal formats"),
     ("85_numeric_text_coercion", 3, "the three `%d` formats are render-time literals"),
+    ("87_div_zero_quoted", 1, "the `%s\\n` format in the zero-divisor `printf` line is a render-time literal"),
     ("71_idiom_census", 4, "every format here is a render-time literal"),
     ("72_promote_local_fn", 1, "every format here is a render-time literal"),
     ("73_promote_local_poison", 2, "every format here is a render-time literal"),
@@ -828,7 +829,7 @@ const PRINTF_SPECIALIZED_FIXTURES: &[(&str, usize, &str)] = &[
 
 /// Corpus total of specialized call sites, pinned exactly. It may only grow:
 /// a literal format that falls back to the interpreter fails the run.
-const PRINTF_SPECIALIZED_TOTAL: usize = 152;
+const PRINTF_SPECIALIZED_TOTAL: usize = 153;
 
 /// The ONLY call sites still on `__sh_printf`, with the reason each cannot be
 /// specialized. All three formats are VALUES at run time (a store read or a
@@ -947,7 +948,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// them the store's own string path for the `export`ed width/precision words
 /// (which is exactly why they cannot be promoted). No emitted literal gained
 /// an allocation: `ltos` stayed at 4.
-const TOS_MAX: usize = 185;
+const TOS_MAX: usize = 194;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -1070,6 +1071,9 @@ const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
     ("70_stdout_order", 3, "one store, one state, one cells block — the program's whole static set"),
     ("84_numeric_end_to_end", 3, "the status cell, the state and the cells block; no variable store"),
     ("85_numeric_text_coercion", 3, "the status cell, the state and the cells block; no variable store"),
+    ("86_array_elem_write", 1, "one store block; the array-element write stays in the store"),
+    ("87_div_zero_quoted", 3, "one store, one state, one cells block — the program's whole static set"),
+    ("88_len_in_arith", 1, "one store block; the promoted `s` reads its length through it"),
     ("71_idiom_census", 3, "one store, one state, one cells block — the program's whole static set"),
     ("72_promote_local_fn", 3, "one store, one state, one cells block — the program's whole static set"),
     ("73_promote_local_poison", 3, "one store, one state, one cells block — the program's whole static set"),
@@ -1147,7 +1151,7 @@ const STATICS_FIXTURES: &[(&str, usize, &str)] = &[
 // them before because it only used `echo`.
 /// 170 -> 173 for `83_printf_star_dynamic` (one store, one state, one cells
 /// block - the corpus's whole static set per program).
-const STATICS_TOTAL: usize = 179;
+const STATICS_TOTAL: usize = 184;
 // 174 -> 177 for `67_arith_overflow`'s three: the same ONE store, `__SH_RC`
 // and `__SH_STATE`.
 // 171 -> 174 for `66_store_forms`'s three: the ONE `__SH_VARS` store, the
@@ -1538,10 +1542,10 @@ const VSTORE_MAX: usize = 1;
 /// name leaving without being promised), a leaked store access in a fully
 /// promoted program, or a second store, all move a pin.
 /// 42 -> 43 for `83_printf_star_dynamic`'s single store declaration.
-const STORE_DECLS_TOTAL: usize = 44;
+const STORE_DECLS_TOTAL: usize = 46;
 /// 103 -> 107 for `83_printf_star_dynamic`'s four `export`ed words (w, neg,
 /// p, pneg), each a store key by construction (`export` poisons promotion).
-const STORE_KEYS_TOTAL: usize = 118;
+const STORE_KEYS_TOTAL: usize = 113;
 
 /// Programs whose every store-resident name is a `let`: they must declare no
 /// store and address no key. This is the promotion boundary seen from the
@@ -1607,7 +1611,7 @@ const WVO_FIXTURES: &[(&str, usize, &str)] = &[];
 /// harness still demands pin == measured, so the direction documents intent
 /// and never buys slack. A widening that touches a listed program moves this
 /// total AND that program's own row.
-const PROMOTED_TOTAL: usize = 109;
+const PROMOTED_TOTAL: usize = 110;
 
 /// The promotion counter per fixture, at its measured value. Every program
 /// listed promotes exactly this many names; every program NOT listed promotes
@@ -1648,6 +1652,7 @@ const PROMOTED_FIXTURES: &[(&str, usize)] = &[
     ("37_arith_wrap", 11),
     ("84_numeric_end_to_end", 5),
     ("85_numeric_text_coercion", 8),
+    ("88_len_in_arith", 1),
     ("38_arith_oor", 1),
     ("39_printf_field_dynamic", 3),
     ("41_capture_store_isolation", 3),
@@ -2049,7 +2054,7 @@ const WRAP_HELPERS: &[&str] = &["add", "sub", "mul", "shl", "shr", "neg", "div",
 /// named — so a path that starts emitting a plain `+` *loses* a call here and
 /// the fixture that lost it fails by name. `__sh_pow` is not in this list: it
 /// is the one hand-written wrapping routine and is counted separately.
-const WRAP_TOTAL: usize = 199;
+const WRAP_TOTAL: usize = 202;
 
 /// Per-fixture `wrap` counts, exact. A fixture not listed must emit no
 /// wrapping-helper call at all; a listed one must emit exactly this many, so
@@ -2079,6 +2084,8 @@ const WRAP_FIXTURE_PINS: &[(&str, usize)] = &[
     // eleven: the six coercions of the base-0 fixture, `oct * hex`, `hex - oct`,
     // `max * 10`, `n + 1` and the `%d` slots' comparisons
     ("85_numeric_text_coercion", 11),
+    ("86_array_elem_write", 1),
+    ("88_len_in_arith", 2),
     ("38_arith_oor", 13),
     ("40_pipeline_store_isolation", 1),
     ("41_capture_store_isolation", 1),
@@ -2150,6 +2157,11 @@ const LITERAL_TO_STRING_FIXTURES: &[(&str, usize, &str)] = &[
         "46_declare_assoc",
         1,
         "an associative-array KEY: the map is `HashMap<String, _>`, which owns its keys",
+    ),
+    (
+        "87_div_zero_quoted",
+        1,
+        "a `${x-unset}` default inside a block over a temporary: `__v.to_string()` in the other arm needs an owned String",
     ),
 ];
 

@@ -55,6 +55,7 @@ pub static __SH_TRAPS: std::sync::Mutex<Vec<Box<dyn FnMut() + Send>>> = std::syn
 pub static __SH_BGPID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 pub static __SH_ARITH_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static __SH_ARITH_WORD_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static __SH_ARITH_SKIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static __SH_RET: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 thread_local! { pub static __SH_VARS: std::cell::RefCell<__ShStore> = const { std::cell::RefCell::new(__ShStore { vars: std::collections::BTreeMap::new(), ro_trip: false, unwind: false, at_line: 0 }) }; }
 thread_local! { pub static __SH_OUTFILE_TL: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) }; }
@@ -226,6 +227,25 @@ pub fn __sh_div(a: i64, b: i64) -> i64 {
 // @@sh_rt:key=mod
 pub fn __sh_mod(a: i64, b: i64) -> i64 {
     if b == 0 { __SH_ARITH_ERR.store(true, Ordering::SeqCst); 0 } else { a.wrapping_rem(b) }
+}
+// @@sh_rt:endkey
+
+// @@sh_rt:key=arith_at
+pub fn __sh_arith_at(a: i64, b: i64, is_mod: bool, line: u32, expr: &str, tok: &str) -> i64 {
+    if b == 0 {
+        __SH_ARITH_ERR.store(true, Ordering::SeqCst);
+        let who = std::env::args().next().unwrap_or_default();
+        if line > 0 {
+            eprintln!("{who}: line {line}: {expr}: division by 0 (error token is \"{tok}\")");
+        } else {
+            eprintln!("{who}: {expr}: division by 0 (error token is \"{tok}\")");
+        }
+        0
+    } else if is_mod {
+        a.wrapping_rem(b)
+    } else {
+        a.wrapping_div(b)
+    }
 }
 // @@sh_rt:endkey
 
@@ -2560,7 +2580,7 @@ mod tests {
     fn every_group_is_present_and_non_empty() {
         for key in [
             "lines", "q", "q_printf", "wq", "cat", "pow", "add", "sub", "mul", "neg", "shl",
-            "shr", "div", "mod", "printf_b", "echo_esc", "num_i64", "atoi",
+            "shr", "div", "mod", "arith_at", "printf_b", "echo_esc", "num_i64", "atoi",
             "atou", "atof", "print_words", "print_words_noesc", "local_guard", "puts",
             "printf_conv", "printf", "capture", "cap_bytes", "capture_rc", "vars_fork", "vars",
             "vars_put", "vars_put_ro", "vars_unset", "vars_unset_ro", "vars_ro", "vars_i",

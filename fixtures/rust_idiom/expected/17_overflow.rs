@@ -53,8 +53,8 @@ fn main() {
     println!("{}", __sh_shr(__sh_neg(1), 64));
     let mut mmax: i64 = 1;
     mmax = __sh_shl(mmax, 63);
-    println!("{}", __sh_div(mmax, __sh_neg(1)));
-    println!("{}", __sh_mod(mmax, __sh_neg(1)));
+    println!("{}", (__sh_div(mmax, __sh_neg(1))));
+    println!("{}", (__sh_mod(mmax, __sh_neg(1))));
     println!("{}", __sh_neg(mmax));
     println!("{}", __sh_sub(mmax, 1));
     println!("{}", __sh_add(mmax, mmax));

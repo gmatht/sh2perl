@@ -466,6 +466,10 @@ pub struct Render {
     /// `print_words_noesc` was chosen, so the always-`false` `esc` argument
     /// is dropped from every call site (`drop_esc_arg`).
     esc_args_dropped: bool,
+    /// A division/modulo whose divisor is not a nonzero constant was
+    /// rendered: the program needs the runtime zero-divisor diagnostic and
+    /// statement-level abort machinery.
+    arith_fallible: bool,
     /// the shared `RuntimeFootprint` verdict: this program uses no
     /// redirect/capture/pipeline construct, so prints can go straight to
     /// `print!` (set once before rendering).
@@ -2530,7 +2534,7 @@ fn prune_unused_statics(text: String) -> String {
         "__SH_RC", "__SH_ARGV", "__SH_OUT", "__SH_OUTFILE_TL", "__SH_STDIN",
         "__SH_STDIN_PATH", "__SH_BG", "__SH_BGTHREADS", "__SH_PIPESTATUS",
         "__SH_TRAPS", "__SH_BGPID", "__SH_ARITH_ERR", "__SH_ARITH_WORD_FAIL",
-        "__SH_RET",
+        "__SH_ARITH_SKIP", "__SH_RET",
     ];
     /// A user-var declaration line yields its static name: the
     /// `thread_local! { static __SHV_<base>: … }` shape `decl_stmt`
@@ -4603,7 +4607,7 @@ fn merge_state_stores(t: &str) -> String {
 /// tidiness with an attribute.
 fn merge_atomic_cells(t: &str) -> String {
     // (static name, struct field, atomic type, const initialiser)
-    const CELLS: [(&str, &str, &str, &str); 4] = [
+    const CELLS: [(&str, &str, &str, &str); 5] = [
         ("__SH_RC", "rc", "std::sync::atomic::AtomicI32", "std::sync::atomic::AtomicI32::new(0)"),
         (
             "__SH_BGPID",
@@ -4622,6 +4626,12 @@ fn merge_atomic_cells(t: &str) -> String {
             "arith_word_fail",
             "std::sync::atomic::AtomicBool",
             "std::sync::atomic::AtomicBool::new(false)",
+        ),
+        (
+            "__SH_ARITH_SKIP",
+            "arith_skip",
+            "std::sync::atomic::AtomicU32",
+            "std::sync::atomic::AtomicU32::new(0)",
         ),
     ];
     let mut s = t.to_string();
@@ -6555,6 +6565,165 @@ fn drop_single_use_clones(t: &str, promoted_locals: &[String]) -> String {
 /// prove numeric (a `read`, `printf -v`, a decl word `name=`, a capture, an
 /// array element, a `for` loop var, an `unset`) disqualifies the name and it
 /// stays text — exactly what bash stores.
+/// Does a rendered divisor expression prove a NONZERO compile-time integer?
+/// Used to keep the zero-divisor diagnostic machinery off the plain constant
+/// divisions so ordinary arithmetic renders exactly as before.
+fn rendered_nonzero_const(r: &str) -> bool {
+    let mut t = r.trim();
+    while t.starts_with('(') && t.ends_with(')') {
+        t = &t[1..t.len() - 1];
+    }
+    if let Some(inner) = t.strip_prefix("__sh_neg(").and_then(|s| s.strip_suffix(')')) {
+        t = inner.trim();
+    }
+    t = t.strip_prefix('-').unwrap_or(t).trim();
+    t = t.strip_suffix("i64").unwrap_or(t);
+    let digits: String = t.chars().filter(|&c| c != '_').collect();
+    !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && digits.chars().any(|c| c != '0')
+}
+
+fn arith_may_zero(a: &ArithAst) -> bool {
+    match a {
+        ArithAst::Bin { op, lhs, rhs } => {
+            (matches!(op.as_str(), "/" | "%") && !matches!(**rhs, ArithAst::Num(n) if n != 0))
+                || arith_may_zero(lhs)
+                || arith_may_zero(rhs)
+        }
+        ArithAst::Un { arg, .. } | ArithAst::Cast { arg, .. } => arith_may_zero(arg),
+        ArithAst::Index { key, .. } => arith_may_zero(key),
+        ArithAst::Cond { test, then, else_ } => {
+            arith_may_zero(test) || arith_may_zero(then) || arith_may_zero(else_)
+        }
+        ArithAst::Assign { rhs, .. } => arith_may_zero(rhs),
+        _ => false,
+    }
+}
+
+fn arith_src(a: &ArithAst) -> String {
+    match a {
+        ArithAst::Num(n) => n.to_string(),
+        ArithAst::Var(v) | ArithAst::Ident(v) => v.clone(),
+        ArithAst::Index { var, key } => format!("{}[{}]", var, arith_src(key)),
+        ArithAst::Bin { op, lhs, rhs } => {
+            format!("{} {} {}", arith_src(lhs), op, arith_src(rhs))
+        }
+        ArithAst::Un { op, arg } => match op.as_str() {
+            "!" => format!("!{}", arith_src(arg)),
+            "~" => format!("~{}", arith_src(arg)),
+            _ => format!("-{}", arith_src(arg)),
+        },
+        ArithAst::Cond { test, then, else_ } => {
+            format!("{} ? {} : {}", arith_src(test), arith_src(then), arith_src(else_))
+        }
+        ArithAst::Assign { var, op, rhs } => {
+            format!("{} {} {}", var, op, arith_src(rhs))
+        }
+        ArithAst::IncDec { var, delta, prefix } => {
+            let op = if *delta >= 0 { "++" } else { "--" };
+            if *prefix { format!("{op}{var}") } else { format!("{var}{op}") }
+        }
+        ArithAst::Sizeof(_) => "sizeof".to_string(),
+        ArithAst::Cast { arg, .. } => arith_src(arg),
+    }
+}
+
+fn expr_may_arith_error(e: &IrExpr) -> bool {
+    match e {
+        IrExpr::Arith(a) => arith_may_zero(a),
+        IrExpr::Call { func, args } => {
+            if func == "arith" {
+                if let Some(IrExpr::Str(t, _)) = args.first() {
+                    return t.contains('/') || t.contains('%');
+                }
+            }
+            args.iter().any(expr_may_arith_error)
+        }
+        IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
+            crate::ir::InterpPart::Expr(x) => expr_may_arith_error(x),
+            crate::ir::InterpPart::Lit(_) => false,
+        }),
+        IrExpr::BinOp { lhs, rhs, .. } => expr_may_arith_error(lhs) || expr_may_arith_error(rhs),
+        IrExpr::Ternary { cond, then, else_ } => {
+            expr_may_arith_error(cond)
+                || expr_may_arith_error(then)
+                || expr_may_arith_error(else_)
+        }
+        IrExpr::DefinedOr { expr, default, .. } => {
+            expr_may_arith_error(expr) || expr_may_arith_error(default)
+        }
+        IrExpr::Capture { expr, .. } => expr_may_arith_error(expr),
+        IrExpr::Index { key, .. } => expr_may_arith_error(key),
+        IrExpr::Array(items) => items.iter().any(expr_may_arith_error),
+        IrExpr::Object(fields) => fields.iter().any(|(_, x)| expr_may_arith_error(x)),
+        IrExpr::MethodCall { obj, args, .. } => {
+            expr_may_arith_error(obj) || args.iter().any(expr_may_arith_error)
+        }
+        IrExpr::Arrow(body) => body.iter().any(stmt_may_arith_error),
+        _ => false,
+    }
+}
+
+fn stmt_may_arith_error(s: &IrStmt) -> bool {
+    match s {
+        IrStmt::Assign { expr, .. } => expr_may_arith_error(expr),
+        IrStmt::Output { value, .. } => expr_may_arith_error(value),
+        IrStmt::WriteFile { path, content, .. } => {
+            expr_may_arith_error(path) || expr_may_arith_error(content)
+        }
+        IrStmt::Declare { init, .. } => init.as_ref().is_some_and(expr_may_arith_error),
+        IrStmt::DeclareArray { elements, .. } => elements.iter().any(expr_may_arith_error),
+        IrStmt::Expr(e) => expr_may_arith_error(e),
+        IrStmt::If { cond, then, elsifs, else_, .. } => {
+            expr_may_arith_error(cond)
+                || then.iter().any(stmt_may_arith_error)
+                || elsifs.iter().any(|(c, b)| {
+                    expr_may_arith_error(c) || b.iter().any(stmt_may_arith_error)
+                })
+                || else_.iter().any(stmt_may_arith_error)
+        }
+        IrStmt::While { cond, body } | IrStmt::For { iter: cond, body, .. } => {
+            expr_may_arith_error(cond) || body.iter().any(stmt_may_arith_error)
+        }
+        IrStmt::ForInit { init, cond, step, body, .. } => {
+            init.iter().any(stmt_may_arith_error)
+                || expr_may_arith_error(cond)
+                || step.iter().any(stmt_may_arith_error)
+                || body.iter().any(stmt_may_arith_error)
+        }
+        IrStmt::Case { discriminant, clauses } => {
+            expr_may_arith_error(discriminant)
+                || clauses.iter().any(|c| c.body.iter().any(stmt_may_arith_error))
+        }
+        IrStmt::DoWhile { body, cond, .. } => {
+            expr_may_arith_error(cond) || body.iter().any(stmt_may_arith_error)
+        }
+        IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => {
+            b.iter().any(stmt_may_arith_error)
+        }
+        IrStmt::Redirect { inner, .. } => inner.iter().any(stmt_may_arith_error),
+        IrStmt::Pipeline { stages, .. } => stages
+            .iter()
+            .any(|stage| stage.iter().any(stmt_may_arith_error)),
+        _ => false,
+    }
+}
+
+fn fallible_assign_vars(prog: &IrProgram) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    crate::ir::walk_stmt_preorder(&prog.stmts, &mut |s| {
+        if let IrStmt::Assign { targets, expr, .. } = s {
+            if expr_may_arith_error(expr) {
+                for t in targets {
+                    out.insert(t.var.split('[').next().unwrap_or(&t.var).to_string());
+                }
+            }
+        }
+    });
+    out
+}
+
 fn collect_int_writes(
     prog: &IrProgram,
     arrays: &BTreeSet<String>,
@@ -6698,7 +6867,9 @@ fn collect_int_writes(
                             a.bad.insert(base.to_string());
                             a.elem_text.insert(base.to_string());
                         } else {
-                            note(a, &t.var, int_valued(expr, &a.int_elems));
+                            let numeric = int_valued(expr, &a.int_elems)
+                                && !expr_may_arith_error(expr);
+                            note(a, &t.var, numeric);
                         }
                     }
                     poison_expr(expr, a);
@@ -8095,6 +8266,15 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // constant, not a runtime parameter — bake it and drop the argument. A
     // program that mixes `echo` and `echo -n` keeps the parameter.
     let text = drop_constant_nl_arg(&text);
+    // Fold the IFS default BEFORE helper discovery: the helper scanner runs
+    // on the emitted text, so a call left in place would pull in `__sh_ifs`
+    // and its whole store dependency chain after the preamble (which decides
+    // `__SH_VARS` from the render-time helper set) has already been built.
+    let text = if r.ifs_dynamic {
+        text
+    } else {
+        text.replace(", &__sh_ifs()", ", \" \\t\\n\"")
+    };
     let text = prune_unused_helpers(append_named_helpers(text));
     let text = prune_unused_statics(text);
     // The statics/helpers above may have been the only `Ordering` users; an
@@ -8230,7 +8410,20 @@ pub fn shir_to_rust_with_census(prog: &IrProgram) -> RustEmit {
     // them (the arith text rewrite, the status rewrite) can no longer outrun
     // the helper bookkeeping — a named-but-undefined helper is a compile error
     // and this appends the text of any that is missing.
-    let text = append_named_helpers(text);
+    let mut text = append_named_helpers(text);
+    // A helper appended by the late repair can itself reach the store
+    // (`__sh_v_*`). The preamble already ran, so its `__SH_VARS` declaration
+    // would be missing; re-add it here when the text now names the store.
+    if text.contains("__SH_VARS.with")
+        && !text.contains("thread_local! { static __SH_VARS")
+    {
+        let d = crate::sh_rt::decl("SH_VARS");
+        if let Some(pos) = text.find("\nfn main(") {
+            text.insert_str(pos + 1, &format!("{d}\n"));
+        } else if let Some(pos) = text.find("fn main(") {
+            text.insert_str(pos, &format!("{d}\n"));
+        }
+    }
     let defined = if text.contains("\nfn __sh_printf(") { 1 } else { 0 };
     RustEmit {
         printf_interpreted: text.matches("__sh_printf(").count().saturating_sub(defined),
@@ -10855,9 +11048,15 @@ impl Render {
                 return format!("{}.to_string()", Self::atom_or_paren(&b));
             }
         }
+        let e = self.arith(a);
+        if self.arith_fallible {
+            // The enclosing statement's guard consumes the error flag and
+            // aborts the whole command; consuming it here first would turn
+            // the failure into a silent empty value and let the command run.
+            return format!("({e}).to_string()");
+        }
         format!(
-            "{{ let __v = ({}).to_string(); if __SH_ARITH_ERR.swap(false, Ordering::SeqCst) {{ String::new() }} else {{ __v }} }}",
-            self.arith(a)
+            "{{ let __v = ({e}).to_string(); if __SH_ARITH_ERR.swap(false, Ordering::SeqCst) {{ String::new() }} else {{ __v }} }}"
         )
     }
 
@@ -11536,6 +11735,22 @@ impl Render {
             ArithAst::Bin { op, lhs, rhs } => {
                 let l = self.arith(lhs);
                 let r = self.arith(rhs);
+                if matches!(op.as_str(), "/" | "%") && !rendered_nonzero_const(&r) {
+                    self.arith_fallible = true;
+                    self.add_helper("arith_at");
+                    let src_expr = format!("{} {} {}", arith_src(lhs), op, arith_src(rhs));
+                    let tok = arith_src(rhs);
+                    let line = self.cur_line_num();
+                    return format!(
+                        "__sh_arith_at({}, {}, {}, {}, {}, {})",
+                        l,
+                        r,
+                        op == "%",
+                        line,
+                        Self::rust_str(&src_expr),
+                        Self::rust_str(&tok)
+                    );
+                }
                 match op.as_str() {
                     "**" => {
                         self.add_helper("pow");
@@ -11734,6 +11949,22 @@ impl Render {
     /// Ops that cannot overflow (`& | ^ ~`, comparisons, `&& || !`) stay
     /// plain operators.
     fn num_binop(&mut self, op: &str, l: &str, r: &str) -> String {
+        if matches!(op, "/" | "%") && !rendered_nonzero_const(r) {
+            self.arith_fallible = true;
+            self.add_helper("arith_at");
+            let src_expr = format!("{} {} {}", Self::unparen(l), op, Self::unparen(r));
+            let tok = Self::unparen(r);
+            let line = self.cur_line_num();
+            return format!(
+                "__sh_arith_at({}, {}, {}, {}, {}, {})",
+                l,
+                r,
+                op == "%",
+                line,
+                Self::rust_str(&src_expr),
+                Self::rust_str(&tok)
+            );
+        }
         let helper = match op {
             "+" => "add",
             "-" => "sub",
@@ -16534,6 +16765,45 @@ impl Render {
         }
     }
 
+    /// Emit a statement guarded by the arithmetic-error protocol: run
+    /// `prelude`, consume the error/word-fail flags, skip the action when the
+    /// current source line was already aborted or an error was raised, then
+    /// record rc and remember the aborted line so later commands on it skip.
+    fn emit_arith_guard(&mut self, line: u32, prelude: &str, action: &str, word_fail: bool) {
+        let wf_clear = if word_fail {
+            "__SH_ARITH_WORD_FAIL.store(false, Ordering::SeqCst); "
+        } else {
+            ""
+        };
+        let wf_decl = if word_fail {
+            " let __wf = __SH_ARITH_WORD_FAIL.swap(false, Ordering::SeqCst);"
+        } else {
+            ""
+        };
+        let cond = if word_fail {
+            "!__same && !__wf && !__ae"
+        } else {
+            "!__same && !__ae"
+        };
+        let cond0 = if word_fail { "!__wf && !__ae" } else { "!__ae" };
+        let rc = if word_fail {
+            "i32::from(__wf || __ae)"
+        } else {
+            "i32::from(__ae)"
+        };
+        if line == 0 {
+            // No line markup (a pass rewrote the statement): no line can be
+            // remembered for a same-line skip, so clear any stale one and run.
+            self.emit(&format!(
+                "{{ {wf_clear}{prelude} let __ae = __SH_ARITH_ERR.swap(false, Ordering::SeqCst);{wf_decl} if __SH_ARITH_SKIP.load(Ordering::SeqCst) != 0 {{ __SH_ARITH_SKIP.store(0, Ordering::SeqCst); }}\n if {cond0} {{ {action} }}\n __SH_RC.store({rc}, Ordering::SeqCst); }}"
+            ));
+            return;
+        }
+        self.emit(&format!(
+            "{{ {wf_clear}{prelude} let __ae = __SH_ARITH_ERR.swap(false, Ordering::SeqCst);{wf_decl} let __sk = __SH_ARITH_SKIP.load(Ordering::SeqCst); let __same = __sk != 0 && __sk == {line};\n if __sk != 0 && !__same {{ __SH_ARITH_SKIP.store(0, Ordering::SeqCst); }}\n if {cond} {{ {action} }}\n __SH_RC.store(if __same {{ 1 }} else {{ {rc} }}, Ordering::SeqCst);\n if __ae {{ __SH_ARITH_SKIP.store({line}, Ordering::SeqCst); }} }}"
+        ));
+    }
+
     fn echo_stmt(&mut self, words: &[&IrExpr]) {
         self.word_fail_guard = false;
         let (parts, nl, esc) = self.echo_parts(words);
@@ -16547,7 +16817,7 @@ impl Render {
         // function is never called under one (the per-function sink
         // verdict) — that is a bare `print!`; otherwise route through
         // `__sh_puts`, which honours the active sinks.
-        if !self.word_fail_guard {
+        if !self.word_fail_guard && !self.arith_fallible {
             if let Some(text) = Self::const_echo_text(&parts, nl, esc) {
                 if self.sink_free_here() {
                     // the string is a Rust literal, so no `{}` placeholder
@@ -16601,7 +16871,22 @@ impl Render {
             }
         }
         self.add_helper("print_words");
-        if self.word_fail_guard {
+        if self.arith_fallible {
+            // A zero divisor aborts the command (bash discards the rest of
+            // the line too): evaluate the words first, then print only when
+            // neither the word-fail flag nor __SH_ARITH_ERR was raised.
+            self.add_helper("cat");
+            let line = self.cur_line_num();
+            // Break each word-list literal after `vec![` so an owned word
+            // expression (a `${x-default}` arm) is not on the `vec![` line.
+            let words: Vec<String> = ws
+                .iter()
+                .map(|w| w.replacen("vec![", "vec![\n    ", 1))
+                .collect();
+            let prelude = format!("let __ws = __sh_cat(&[{}]);", words.join(", "));
+            let action = format!("__sh_print_words(&[__ws.as_slice()], {}, {});", nl, esc);
+            self.emit_arith_guard(line, &prelude, &action, true);
+        } else if self.word_fail_guard {
             // a guarded word may raise the fail flag while its args
             // evaluate — clear it first, then evaluate into a local,
             // print only on success, and report rc 1 on failure (bash
@@ -16726,20 +17011,40 @@ impl Render {
         } else {
             format!("__sh_printf(&{fmt}, &__sh_cat(&[{}]))", arg_exprs.join(", "))
         };
+        let guarded = self.arith_fallible;
+        let line = self.cur_line_num();
         if let Some(t) = target {
             self.mark_written(&t);
-            if self.is_num(&t) {
+            if guarded {
+                let pv = self.gensym("__sh_pv");
+                let st = if self.is_num(&t) {
+                    self.write_num(&t, &format!("__sh_atoi(&{pv})"))
+                } else {
+                    self.write_str(&t, &pv)
+                };
+                self.emit_arith_guard(line, &format!("let {pv} = {call};"), &st, false);
+            } else if self.is_num(&t) {
                 let st = self.write_num(&t, &format!("__sh_atoi(&{call})"));
                 self.emit(&st);
             } else {
                 let st = self.write_str(&t, &call);
                 self.emit(&st);
             }
+        } else if guarded {
+            self.add_helper("print_words");
+            self.emit_arith_guard(
+                line,
+                &format!("let __pv = {call};"),
+                "__sh_print_words(&[vec![__pv.into()]], false, false);",
+                false,
+            );
         } else {
             self.add_helper("print_words");
             self.emit(&format!("__sh_print_words(&[vec![{call}.into()]], false, false);"));
         }
-        self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+        if !guarded {
+            self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+        }
     }
 
     // ── param expansion ──────────────────────────────────────────────
@@ -18004,6 +18309,29 @@ impl Render {
                 if targets.len() > 1 {
                     self.mark_todo("multi-target assign");
                 }
+                // A scalar assignment whose arithmetic can fail at runtime
+                // must leave the variable untouched (bash aborts the whole
+                // expansion before storing anything) and report status 1.
+                if expr_may_arith_error(expr)
+                    && targets.len() == 1
+                    && t.indices.is_empty()
+                    && !t.var.contains('[')
+                {
+                    let val = match expr {
+                        IrExpr::Arith(a) => self.arith(a),
+                        _ => self.expr_num(expr),
+                    };
+                    self.mark_written(&t.var);
+                    let v = self.gensym("__sh_av");
+                    let st = if self.is_num(&t.var) {
+                        self.write_num(&t.var, &v)
+                    } else {
+                        self.write_str(&t.var, &format!("{v}.to_string()"))
+                    };
+                    let line = self.cur_line_num();
+                    self.emit_arith_guard(line, &format!("let {v} = {val};"), &st, false);
+                    return;
+                }
                 let has_capture = expr_mentions_capture(expr);
                 // `((i++))` arrives as Assign{i, Arith(IncDec)} — the
                 // arith block ALREADY writes the var; the outer write
@@ -18318,36 +18646,46 @@ impl Render {
                 // A constant `echo` lowered by the shared EchoFold pass
                 // arrives as `Output { value: Str(text), newline }`. Emit
                 // the native print directly (no helper), unless a
-                // redirect/capture sink is active.
-                if let IrExpr::Str(s, _) = value {
-                    if self.runtime_free {
-                        // `Output.newline` carries the trailing newline
-                        self.emit(&Self::print_literal_stmt(&format!(
-                            "{s}{}",
-                            if *newline { "\n" } else { "" }
-                        )));
+                // redirect/capture sink is active or a zero-divisor error
+                // can leave a line-abort pending.
+                let may_fail = expr_may_arith_error(value);
+                if !may_fail && !self.arith_fallible {
+                    if let IrExpr::Str(s, _) = value {
+                        if self.runtime_free {
+                            // `Output.newline` carries the trailing newline
+                            self.emit(&Self::print_literal_stmt(&format!(
+                                "{s}{}",
+                                if *newline { "\n" } else { "" }
+                            )));
+                            self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+                            return;
+                        }
+                    }
+                    // A single INTEGER-valued echo (EchoFold's numeric arm):
+                    // print the number itself — `{}` formats it, so the
+                    // `.to_string()` a word list would force is pure waste.
+                    if self.runtime_free && crate::shir_passes::echo_fold::numeric_word(value) {
+                        let v = self.expr_num(value);
+                        let mac = if *newline { "println!" } else { "print!" };
+                        self.emit(&format!("{mac}(\"{{}}\", {});", Self::drop_trailing_clone(&v)));
                         self.emit("__SH_RC.store(0, Ordering::SeqCst);");
                         return;
                     }
                 }
-                // A single INTEGER-valued echo (EchoFold's numeric arm):
-                // print the number itself — `{}` formats it, so the
-                // `.to_string()` a word list would force is pure waste.
-                if self.runtime_free && crate::shir_passes::echo_fold::numeric_word(value) {
-                    let v = self.expr_num(value);
-                    let mac = if *newline { "println!" } else { "print!" };
-                    self.emit(&format!("{mac}(\"{{}}\", {});", Self::drop_trailing_clone(&v)));
-                    self.emit("__SH_RC.store(0, Ordering::SeqCst);");
-                    return;
-                }
                 let w = self.words_expr(value);
                 self.add_helper("print_words");
-                self.emit(&format!(
-                    "__sh_print_words({}, {}, false);",
-                    word_groups_arg(std::slice::from_ref(&w)),
-                    newline
-                ));
-                self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+                if self.arith_fallible {
+                    let line = self.cur_line_num();
+                    let action = format!("__sh_print_words(&[__ws.as_slice()], {}, false);", newline);
+                    self.emit_arith_guard(line, &format!("let __ws = {w};"), &action, false);
+                } else {
+                    self.emit(&format!(
+                        "__sh_print_words({}, {}, false);",
+                        word_groups_arg(std::slice::from_ref(&w)),
+                        newline
+                    ));
+                    self.emit("__SH_RC.store(0, Ordering::SeqCst);");
+                }
             }
             IrStmt::WriteFile { path, content, append } => {
                 let p = self.expr_str(path);
@@ -20186,6 +20524,9 @@ impl Render {
         self.emit(&crate::sh_rt::decl("SH_BGPID"));
         self.emit(&crate::sh_rt::decl("SH_ARITH_ERR"));
         self.emit(&crate::sh_rt::decl("SH_ARITH_WORD_FAIL"));
+        if self.arith_fallible {
+            self.emit(&crate::sh_rt::decl("SH_ARITH_SKIP"));
+        }
     self.emit("static __SH_RET: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());");
         self.emit("");
         self.out.extend(decl_out.iter().cloned());
@@ -20383,7 +20724,7 @@ const HELPER_ORDER: &[&str] = &[
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
     "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg", "bg_argv",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
-    "div", "mod", "capture", "trap_fn", "run_traps", "lines", "exit",
+    "div", "mod", "arith_at", "capture", "trap_fn", "run_traps", "lines", "exit",
     "vars", "vars_put", "vars_put_ro", "vars_unset", "vars_unset_ro", "vars_ro", "vars_fork",
     "vars_i", "vars_s", "vars_w", "vars_n", "vars_m", "vars_len",
 ];
@@ -22399,7 +22740,10 @@ fn arith_tokens(t: &str) -> Option<Vec<String>> {
         }
         if c == '$' {
             i += 1;
-            if i < ch.len() && ch[i] == '{' {
+            if i < ch.len() && matches!(ch[i], '#' | '?' | '@' | '*' | '!' | '$' | '-') {
+                out.push(format!("${}", ch[i]));
+                i += 1;
+            } else if i < ch.len() && ch[i] == '{' {
                 i += 1;
                 let start = i;
                 while i < ch.len() && ch[i] != '}' { i += 1; }
@@ -22787,6 +23131,14 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                     self.render.add_helper("len");
                     let v = self.render.getvar_str(inner);
                     Some(format!("__sh_len(&{v})"))
+                }
+            }
+            Some(t) if matches!(t, "$#" | "$?" | "$$" | "$@" | "$*" | "$!" | "$-") => {
+                self.pos += 1;
+                let name = &t[1..];
+                match name {
+                    "#" | "?" | "$" => Some(self.render.getvar_num(name)),
+                    _ => Some("0".to_string()),
                 }
             }
             Some(t) if t.starts_with('$') && t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()) => {
@@ -25521,6 +25873,7 @@ fn compute_local_vars(
     if program_binds_nameref(prog) {
         return (HashMap::new(), need_mut);
     }
+    let fallible = fallible_assign_vars(prog);
     let mut out: HashMap<String, Scope> = HashMap::new();
     for (name, us) in use_scopes(prog) {
         // *declared* vars only (an undeclared name reads the process
@@ -25542,6 +25895,7 @@ fn compute_local_vars(
             || arrays.contains(&name)
             || assoc.contains(&name)
             || dyns.contains(&name)
+            || fallible.contains(&name)
         {
             continue;
         }
@@ -30287,12 +30641,22 @@ mod arith_wrap_tests {
             "__sh_mul(",
             "__sh_shl(",
             "__sh_shr(",
-            "__sh_div(",
-            "__sh_mod(",
             "__sh_neg(",
         ] {
             assert!(out.contains(h), "missing {h}:\n{out}");
         }
+        // variable divisors go through the guarded helper (line + error
+        // report) and its wrapping div/rem body carries the wrap itself.
+        assert!(
+            out.contains("__sh_arith_at(a, b, false,"),
+            "division helper missing:\n{out}"
+        );
+        assert!(
+            out.contains("__sh_arith_at(a, b, true,"),
+            "modulo helper missing:\n{out}"
+        );
+        assert!(out.contains("a.wrapping_div(b)"), "div wrap lost:\n{out}");
+        assert!(out.contains("a.wrapping_rem(b)"), "mod wrap lost:\n{out}");
         // unary minus is the wrap too: `-i64::MIN` is `i64::MIN` in bash
         assert!(out.contains("a.wrapping_neg()"), "unary minus lost its wrap:\n{out}");
     }

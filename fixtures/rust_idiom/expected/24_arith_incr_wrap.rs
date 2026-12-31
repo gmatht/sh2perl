@@ -57,8 +57,8 @@ fn main() {
     println!("{hi}");
     let mut n: i64 = 1;
     n = __sh_shl(n, 63);
-    println!("{}", __sh_div(n, __sh_neg(1)));
-    println!("{}", __sh_mod(n, __sh_neg(1)));
+    println!("{}", (__sh_div(n, __sh_neg(1))));
+    println!("{}", (__sh_mod(n, __sh_neg(1))));
     println!("{}", __sh_neg(n));
     println!("{}", __sh_shl(1, 70));
     println!("{}", __sh_shr(__sh_neg(1), 70));

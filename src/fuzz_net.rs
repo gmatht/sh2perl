@@ -1145,20 +1145,13 @@ pub fn replay_regressions(profiles: &[&'static str]) -> (u64, u64) {
 /// these are not fuzz-only escape hatches: the table is asserted by
 /// `recorded_gaps_still_diverge_exactly_as_recorded`, which fails if the gap is
 /// fixed (delete the entry) or if either side drifts.
-pub const KNOWN_GAPS: [(&str, &str, &str); 2] = [
+pub const KNOWN_GAPS: [(&str, &str, &str); 1] = [
     (
         "negative exponent",
         "x=$(( 2 ** -1 ))\necho \"x=$x rc=$?\"\n",
         "bash refuses a negative exponent (`2 ** -1 : exponent less than 0`, value unset, \
          rc 1); the emitted runtime returns 1 and leaves rc 0 — the diagnostic class \
          `$(( 1 / 0 ))` shares, recorded rather than half-fixed.",
-    ),
-    (
-        "division by zero",
-        "x=$(( 1 / 0 ))\necho \"x=$x rc=$?\"\n",
-        "bash aborts the expansion with `1 / 0 : division by 0` and rc 1; the emitted \
-         `__sh_div` sets `__SH_ARITH_ERR`, yields 0 and leaves rc 0 — the runtime carries \
-         the flag but not bash's diagnostic.",
     ),
 ];
 
