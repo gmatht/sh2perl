@@ -137,6 +137,8 @@ pub struct Render {
     need_ifs_join: bool,
     /// `cmd <a >b` as an expression (`__sh_redirect_run`).
     need_redirect_run: bool,
+    /// `shopt` state dict emitted natively (no `sh2_shopt` helper).
+    need_shopt_state: bool,
     /// `${s:off:len}` in SUBSCRIPT position (`__sh_substr`).
     need_substr: bool,
     /// fork-based process substitution (`__sh_ps_spawn`).
@@ -6509,6 +6511,44 @@ impl Render {
                 }
                 self.sh2_stub("assign", args, "assign")
             }
+            // `shopt OPTION on_off` is a shell-option toggle, not a program:
+            // record the two options the runtime reads (extglob/nocasematch)
+            // in the module state dict and return success; any other option or
+            // an unrecognized/non-literal shape keeps the runtime stub + TODO.
+            "shopt" => {
+                if let (Some(IrExpr::Str(opt, _)), Some(IrExpr::Bool(on))) =
+                    (args.first(), args.get(1))
+                {
+                    if matches!(opt.as_str(), "extglob" | "nocasematch") {
+                        self.need_shopt_state = true;
+                        return format!(
+                            "(__sh_shopt_state.__setitem__({}, {}) or True)",
+                            Self::py_str(opt),
+                            if *on { "True" } else { "False" }
+                        );
+                    }
+                }
+                self.sh2_stub(func, args, func)
+            }
+            // `lc(v)`/`uc(v)`: the shell's `typeset -l`/`-u` transforms are
+            // plain Python case methods (the helper's `str(v or "")` rule).
+            "lc" | "uc" => {
+                if let Some(a) = args.first() {
+                    let v = self.expr(a);
+                    let m = if func == "lc" { "lower" } else { "upper" };
+                    return format!("str(({v}) or \"\").{m}()");
+                }
+                self.sh2_stub(func, args, func)
+            }
+            // `strHasSuffix(s, suf)` is Python's `endswith` (str on both).
+            "strHasSuffix" => {
+                if let (Some(s), Some(suf)) = (args.first(), args.get(1)) {
+                    let sv = self.expr(s);
+                    let pv = self.expr(suf);
+                    return format!("str({sv}).endswith(str({pv}))");
+                }
+                self.sh2_stub(func, args, func)
+            }
             // everything else → compile-able sh2.* stub
             // `grepMatches(text, pattern, flags)` — the `grep -o` lift:
             // native re.findall (one match per line, grep -o's output).
@@ -11768,9 +11808,17 @@ impl Render {
                 }
             }
         }
-        if self.var_types.contains_key(t) {
+        // A quoted operand is a LITERAL string unless it was a `$` read:
+        // `[[ -n "x" ]]` tests the text "x", not the variable `x` (070
+        // raised NameError when `x` was assigned later in the script).
+        let var_operand = !was_quoted || was_dollar;
+        if var_operand && self.var_types.contains_key(t) {
             self.py_ident(t)
-        } else if self.written.contains(t) && !self.store_written.contains(t) && Self::is_plain_name(t) {
+        } else if var_operand
+            && self.written.contains(t)
+            && !self.store_written.contains(t)
+            && Self::is_plain_name(t)
+        {
             self.py_ident(t)
         } else if !self.written.contains(t) && Self::is_plain_name(t) && was_dollar {
             // unset in-script name from a `$` read: the environment
@@ -14935,6 +14983,11 @@ impl Render {
             self.emit("        n = 0");
             self.emit("    return s[o:o + n]");
             self.emit("");
+        }
+        if self.need_shopt_state {
+            // The match helpers read this through `globals().get(...)`; the
+            // native shopt arm mutates it, so emit it before the body.
+            self.emit("__sh_shopt_state = {'extglob': False, 'nocasematch': False}");
         }
         if self.need_redirect_run {
             // `cmd <a >b` in VALUE position: open the redirections FIRST so a

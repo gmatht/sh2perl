@@ -1530,3 +1530,136 @@ fn a_subshell_pipeline_stage_lowers_natively() {
     );
 }
 
+
+/// `shopt -s/-u` toggles the two flags the matcher reads; it is native dict
+/// state now, not a `sh2_shopt` helper call with a TODO marker.
+#[test]
+fn shopt_updates_the_case_state_without_a_runtime_stub() {
+    let py = render_and_compare(
+        "shopt_native",
+        "shopt -s nocasematch\n[[ \"ABC\" == \"abc\" ]] && echo nocase\nshopt -u nocasematch\n[[ \"ABC\" == \"abc\" ]] && echo folded || echo sensitive\nshopt -s extglob\nshopt -u extglob\necho done\n",
+    );
+    assert!(
+        py.contains("__sh_shopt_state.__setitem__(\"nocasematch\", True)")
+            && py.contains("__sh_shopt_state.__setitem__(\"nocasematch\", False)")
+            && py.contains("__sh_shopt_state.__setitem__(\"extglob\", True)")
+            && py.contains("__sh_shopt_state.__setitem__(\"extglob\", False)"),
+        "the flags are native state updates:\n{py}"
+    );
+    assert!(
+        !py.contains("TODO(unsupported): shopt") && !py.contains("sh2_shopt("),
+        "no shopt stub or marker survives:\n{py}"
+    );
+}
+
+/// Options the Python runtime does not read must keep the `sh2_shopt`
+/// fallback and its TODO marker; recording them as native state would claim
+/// support the runtime does not implement.
+#[test]
+fn unsupported_shopt_options_keep_the_stub_and_todo() {
+    let py = render_and_compare(
+        "shopt_fallback",
+        "shopt -s nullglob\nshopt -u globstar\nshopt -s failglob\nshopt -u dotglob\necho done\n",
+    );
+    for (opt, on) in [
+        ("nullglob", "True"),
+        ("globstar", "False"),
+        ("failglob", "True"),
+        ("dotglob", "False"),
+    ] {
+        assert!(
+            py.contains(&format!("sh2_shopt(\"{opt}\", {on})")),
+            "`{opt}` must keep the runtime fallback:\n{py}"
+        );
+    }
+    assert_eq!(
+        py.matches("# TODO(unsupported): shopt").count(),
+        4,
+        "every unsupported option keeps its TODO marker:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_shopt_state.__setitem__("),
+        "unsupported options must not write native shopt state:\n{py}"
+    );
+}
+
+/// `typeset -l/-u` lowers a later assignment to `lc(...)`/`uc(...)`; those
+/// are plain Python case methods, not runtime stubs with TODO markers.
+#[test]
+fn typeset_case_calls_are_native_without_a_todo() {
+    use crate::ir::{IrExpr, IrStmt, StrStyle};
+    // The parser's declaration lowering already consumed the `typeset`
+    // statement in the CLI path, so build the same `builtin("typeset", …)`
+    // call the shared transform sees and prepend it to the parsed
+    // assignments.
+    let mut p = crate::Parser::new(
+        "comb=42\ncomb=comb+1\ncomb2=99\ncomb2=comb2+1\necho \"$comb|$comb2\"\n",
+    );
+    let cmds = p.parse().expect("parse");
+    let mut prog = crate::shir::ast_to_ir(&cmds);
+    let decl = |flag: &str, name: &str| {
+        IrStmt::Expr(IrExpr::Call {
+            func: "builtin".to_string(),
+            args: vec![
+                IrExpr::Str("typeset".to_string(), StrStyle::DoubleQuoted),
+                IrExpr::Array(vec![
+                    IrExpr::Str(flag.to_string(), StrStyle::DoubleQuoted),
+                    IrExpr::Str(name.to_string(), StrStyle::DoubleQuoted),
+                ]),
+            ],
+        })
+    };
+    prog.stmts.insert(0, decl("-iu", "comb2=99"));
+    prog.stmts.insert(0, decl("-il", "comb=42"));
+    assert!(crate::transforms::typeset_attrs::transform(&mut prog.stmts));
+    let src = "typeset -il comb=42\ncomb=comb+1\ntypeset -iu comb2=99\ncomb2=comb2+1\necho \"$comb|$comb2\"\n";
+    let py = run_and_compare("case", src, shir_to_python(&prog));
+    assert!(
+        py.contains(".lower()") && py.contains(".upper()"),
+        "case attributes are native methods:\n{py}"
+    );
+    assert!(
+        !py.contains("TODO(unsupported): lc") && !py.contains("TODO(unsupported): uc"),
+        "no case-stub marker:\n{py}"
+    );
+}
+
+/// `[[ $s == *.txt ]]` lowers to `strHasSuffix`, spelled as Python
+/// `endswith` rather than a runtime helper with a TODO marker.
+#[test]
+fn a_suffix_test_is_native_without_a_todo() {
+    // The `[[ ]]` lowering runs in the shared test-lowering transform, the
+    // same way the CLI path applies it before rendering.
+    let src = "s=file.txt\n[[ $s == *.txt ]] && echo suffix\n[[ $s == *.sh ]] || echo not-sh\n";
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    let mut prog = crate::shir::ast_to_ir(&cmds);
+    crate::transforms::test_lowering::transform(&mut prog.stmts);
+    let py = run_and_compare("suffix", src, shir_to_python(&prog));
+    assert!(py.contains(".endswith("), "native suffix test:\n{py}");
+    assert!(
+        !py.contains("TODO(unsupported): strHasSuffix") && !py.contains("sh2_strHasSuffix("),
+        "no suffix-stub marker:\n{py}"
+    );
+}
+
+/// A quoted operand in `[[ -n "x" ]]` is the literal text `"x"`, never the
+/// variable `x`. 070_gnuisms_thorough tested `"x"` before assigning `x`, so
+/// resolving it as a variable raised NameError. The `$` read must stay a read.
+#[test]
+fn a_quoted_test_operand_stays_a_literal() {
+    let src = "[[ -n \"x\" ]]; echo \"lit-nonempty=$?\"\n[[ -z \"x\" ]]; echo \"lit-not-empty=$?\"\nv=\"value\"\n[[ -n \"$v\" ]]; echo \"var-nonempty=$?\"\nx=\"later\"\necho \"x=$x\"\n";
+    let py = render_and_compare("quoted_test_operand", src);
+    assert!(
+        py.contains("0 if ((\"x\")) else 1") || py.contains("0 if (\"x\") else 1"),
+        "quoted literal must be emitted as a string:\n{py}"
+    );
+    assert!(
+        !py.contains("0 if ((x)) else 1"),
+        "quoted literal must not resolve to the variable x:\n{py}"
+    );
+    assert!(
+        py.contains("v") && py.contains("value"),
+        "a `$v` read must still resolve the variable:\n{py}"
+    );
+}
