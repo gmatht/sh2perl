@@ -946,7 +946,7 @@ const PRINTF_INTERPRETER_FIXTURES: &[&str] = &[
 /// them the store's own string path for the `export`ed width/precision words
 /// (which is exactly why they cannot be promoted). No emitted literal gained
 /// an allocation: `ltos` stayed at 4.
-const TOS_MAX: usize = 188;
+const TOS_MAX: usize = 185;
 // 152 -> 151 when the int-array element write/read stopped round-tripping
 // through a String: the write had stringified the arith result and parsed it
 // back (one `.to_string()`), and the read inside the arith parsed the word
@@ -1222,6 +1222,10 @@ fn numeric_roundtrips(code: &str) -> Vec<(&'static str, usize)> {
         (".len() as i64", "length measured through a cast"),
         ("borrow().len()", "length measured through a borrow"),
         ("__sh_len(&format!", "format! built only to be measured"),
+        (
+            "to_string().chars().count()",
+            "length measured through formatted text",
+        ),
     ] {
         let n = program.matches(pat).count();
         if n > 0 {

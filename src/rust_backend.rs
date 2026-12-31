@@ -7516,7 +7516,7 @@ fn store_rhs_is_side_effect_free(rhs: &str) -> bool {
     const PURE: &[&str] = &[
         // arithmetic + string helpers this renderer emits (pure by construction)
         "add", "sub", "mul", "shl", "shr", "neg", "div", "mod", "pow", "atoi", "atou",
-        "atof", "v_i", "v_s", "v_len", "len", "q", "wq", "basename", "dirname", "substr",
+        "atof", "v_i", "v_s", "v_len", "len", "int_len", "q", "wq", "basename", "dirname", "substr",
         "case", "fnmatch", "globlike", "strippre", "stripsuf", "arg", "env",
         // macros / constructors / methods that only build or read a value
         "format", "vec", "write", "String", "Vec", "Word", "Some", "Ok", "Owned",
@@ -10567,19 +10567,24 @@ impl Render {
                 if op == "len" {
                     let name = str_arg(args, 1).unwrap_or("");
                     if !name.is_empty() {
-                        self.add_helper("len");
+                        // A numeric home is an `i64` whose shell text is its
+                        // decimal spelling (`${#n}` of -10 is 3 — the sign
+                        // counts), so `__sh_int_len` measures it without
+                        // formatting the number to text. A name bash may read
+                        // before it is written keeps the text view: "" is 0
+                        // characters, not the 1 of the digits "0".
+                        if self.is_num(name)
+                            && (!self.maybe_unset.contains(name)
+                                || self.local_vars.contains_key(name))
+                        {
+                            self.add_helper("int_len");
+                            return format!("__sh_int_len({})", self.read_num(name));
+                        }
                         // `__sh_len` takes `&str`; a borrowable TEXT local
                         // IS a `&str` already, so hand it over without a
-                        // `.to_string()` round-trip. A numeric home is the
-                        // other case: its shell text is the DECIMAL TEXT of
-                        // the integer (`${#n}` of -10 is 3 — the sign counts),
-                        // so the `i64` is stringified for the measurement and
-                        // never parsed back.
-                        let s = if self.is_num(name) {
-                            format!("{}.to_string()", self.read_num(name))
-                        } else {
-                            self.read_str(name)
-                        };
+                        // `.to_string()` round-trip.
+                        self.add_helper("len");
+                        let s = self.read_str(name);
                         return format!("__sh_len(&{})", Render::unparen(&s));
                     }
                 }
@@ -16870,6 +16875,18 @@ impl Render {
         };
         // `${#x}` — string length (the `#` op WITHOUT a pattern arg)
         if op == "len" || (op == "#" && args.len() < 3) {
+            // A numeric home measures its decimal spelling as an integer
+            // (`__sh_int_len`); the word is a String, so it keeps the
+            // `.to_string()`. A name bash may read before it is written keeps
+            // the store's text view: "" has 0 characters, not the 1 of "0".
+            if !name.is_empty()
+                && self.is_num(name)
+                && (!self.maybe_unset.contains(name) || self.local_vars.contains_key(name))
+            {
+                self.add_helper("int_len");
+                let n = self.read_num(name);
+                return format!("__sh_int_len({n}).to_string()");
+            }
             self.add_helper("len");
             return format!("__sh_len(&{var_expr}).to_string()");
         }
@@ -16982,8 +16999,16 @@ impl Render {
                 format!("__sh_substr(&{var_expr}, {off}, {len})")
             }
             "len" => {
-                self.add_helper("len");
-                format!("__sh_len(&{var_expr}).to_string()")
+                if !name.is_empty()
+                    && self.is_num(name)
+                    && (!self.maybe_unset.contains(name) || self.local_vars.contains_key(name))
+                {
+                    self.add_helper("int_len");
+                    format!("__sh_int_len({}).to_string()", self.read_num(name))
+                } else {
+                    self.add_helper("len");
+                    format!("__sh_len(&{var_expr}).to_string()")
+                }
             }
             "^^" | "^^:" | ",," | ",,:" | "^" | "^:" | "," | ",:" => {
                 let mode = op.trim_end_matches(':');
@@ -20354,7 +20379,7 @@ const HELPER_ORDER: &[&str] = &[
     "add", "sub", "mul", "neg", "shl", "shr", "bigw64",
     "q", "q_printf", "wq", "cat", "pow", "echo_esc", "printf_b", "printf_conv", "num_i64", "atoi", "atou", "atof", "print_words", "print_words_noesc", "puts", "nonempty", "local_guard", "printf",
     "cap_bytes", "capture_rc", "spawn", "exec", "pipe", "stage", "ps", "run", "run_argv", "run_argv_err", "readline", "ifs", "read_fields", "split_ifs",
-    "fnmatch", "status", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "basename",
+    "fnmatch", "status", "globlike", "strippre", "stripsuf", "replace", "substr", "case", "len", "int_len", "basename",
     "dirname", "env", "arg", "glob", "brace", "sleep", "rand", "grepmatches", "regex", "re_ere",
     "mtime", "samefile", "fmode", "fowner", "fgroup", "fnewer", "wait_all", "bg", "bg_argv",
     "fexists", "fdir", "freg", "fsym", "fread", "fwrite", "fexec", "fsize", "aindex",
@@ -22750,6 +22775,14 @@ impl<'a, 'r> ArithParser<'a, 'r> {
                     Some(format!("__sh_v_len({m})"))
                 } else if self.render.is_array(inner) {
                     Some(self.render.array_len(inner))
+                } else if self.render.is_num(inner)
+                    && (!self.render.maybe_unset.contains(inner)
+                        || self.render.local_vars.contains_key(inner))
+                {
+                    // a numeric home measures its decimal text as an i64
+                    // (`__sh_int_len`); the sign counts as a character.
+                    self.render.add_helper("int_len");
+                    Some(format!("__sh_int_len({})", self.render.read_num(inner)))
                 } else {
                     self.render.add_helper("len");
                     let v = self.render.getvar_str(inner);

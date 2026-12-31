@@ -2008,6 +2008,22 @@ pub fn __sh_len(s: &str) -> i64 {
 }
 // @@sh_rt:endkey
 
+// @@sh_rt:key=int_len
+pub fn __sh_int_len(n: i64) -> i64 {
+    // bash's `${#n}` for a numeric home is the character count of its
+    // decimal text: the digits of `|n|`, plus the sign when it is negative.
+    // Kept in i64 end to end — nothing is formatted and no usize cast is
+    // needed.
+    let mut v = n.unsigned_abs();
+    let mut digits = 1i64;
+    while v >= 10 {
+        v /= 10;
+        digits += 1;
+    }
+    if n < 0 { digits + 1 } else { digits }
+}
+// @@sh_rt:endkey
+
 // @@sh_rt:key=basename
 pub fn __sh_basename(s: &str) -> String {
     match s.rfind('/') { Some(i) => s[i + 1..].to_string(), None => s.to_string() }
@@ -2594,6 +2610,14 @@ mod tests {
         // measured: `bash -c 'echo $(( 010 ))'` prints 8 (octal, base 0)
         assert_eq!(__sh_atoi("010"), 8);
         assert_eq!(__sh_atoi("0xzz"), 0);
+    }
+
+    #[test]
+    fn int_len_counts_the_decimal_text() {
+        for n in [0i64, 1, 7, -7, 42, -42, 1000, -1000, i64::MAX, i64::MIN] {
+            let want = i64::try_from(n.to_string().chars().count()).unwrap_or(i64::MAX);
+            assert_eq!(__sh_int_len(n), want, "int_len of {n}");
+        }
     }
 
     #[test]

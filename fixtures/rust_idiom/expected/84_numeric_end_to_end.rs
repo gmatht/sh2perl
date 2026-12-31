@@ -81,6 +81,20 @@ fn __sh_print_words<W: AsRef<str>>(ws: &[&[W]]) {
     print!("{s}");
 }
 
+fn __sh_int_len(n: i64) -> i64 {
+    // bash's `${#n}` for a numeric home is the character count of its
+    // decimal text: the digits of `|n|`, plus the sign when it is negative.
+    // Kept in i64 end to end â nothing is formatted and no usize cast is
+    // needed.
+    let mut v = n.unsigned_abs();
+    let mut digits = 1i64;
+    while v >= 10 {
+        v /= 10;
+        digits += 1;
+    }
+    if n < 0 { digits + 1 } else { digits }
+}
+
 fn __sh_div(a: i64, b: i64) -> i64 {
     if b == 0 { __SH_CELLS.arith_err.store(true, Ordering::SeqCst); 0 } else { a.wrapping_div(b) }
 }
@@ -195,7 +209,7 @@ static __SH_CELLS: __ShCells = __ShCells {
 };
 fn main() {
     let n = __sh_mul(6, 7);
-    __sh_v_set_i("len", { use std::convert::TryFrom as _; i64::try_from(n.to_string().chars().count()).unwrap_or(i64::MAX) });
+    __sh_v_set_i("len", __sh_int_len(n));
     __sh_print_words::<Word>(&[&[format!("n={} len={}\n", n, __sh_atoi(&__sh_v_s("len"))).into()]]);
     let m: i64 = __sh_add(n, __sh_v_i("len"));
     println!("m={m}");
@@ -207,9 +221,9 @@ fn main() {
         acc = __sh_add(acc, __sh_mul(i, n));
     }
     println!("acc={acc}");
-    __sh_print_words::<Word>(&[&[format!("{} {}\n", { let __v = __sh_div(acc, 7); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { 0i64 } else { __v } }, { use std::convert::TryFrom as _; i64::try_from(acc.to_string().chars().count()).unwrap_or(i64::MAX) }).into()]]);
+    __sh_print_words::<Word>(&[&[format!("{} {}\n", { let __v = __sh_div(acc, 7); if __SH_CELLS.arith_err.swap(false, Ordering::SeqCst) { 0i64 } else { __v } }, __sh_int_len(acc)).into()]]);
     while { let __b = acc > 200; __SH_CELLS.rc.store(i32::from(!__b), Ordering::SeqCst); __b } {
         acc = __sh_sub(acc, 100);
     }
-    println!("acc={} len={}", acc, { use std::convert::TryFrom as _; i64::try_from(acc.to_string().chars().count()).unwrap_or(i64::MAX) });
+    println!("acc={} len={}", acc, __sh_int_len(acc));
 }
