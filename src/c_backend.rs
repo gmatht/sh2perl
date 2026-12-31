@@ -26431,6 +26431,8 @@ fn param_copy_alias(
             "fb_hud_invalidate" => Some(&[]),
             "fb_set_camera_milli" => Some(&['i', 'i', 'i', 'i', 'i']),
             "fb_clear_black" => Some(&[]),
+            // bash-controllable presentation policy: 0=auto (default), 1=immediate clear
+            "fb_clear_policy" => Some(&['i']),
             "fb_present" => Some(&[]),                 // no args
             "fb_dump_ppm" => Some(&['s']),             // path
             // the WINDOW (runtime/fbwin.h): a game asks these four
@@ -26494,6 +26496,7 @@ fn param_copy_alias(
             call.split('(').next().unwrap_or(call),
             "fb_clear"
                 | "fb_clear_black"
+                | "fb_clear_policy"
                 | "fb_blocks"
                 | "fb_frame"
                 | "fb_frame_b"

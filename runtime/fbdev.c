@@ -74,6 +74,11 @@ static float *S_zb;
  * is skipped and performed later only if the CPU has to rasterize (see
  * fb_clear_black / fb_blocks / fb_present) */
 static int S_clear_deferred = 0;
+/* Bash-controllable clear policy (presentation policy, not device mechanism).
+ * 0 = auto (default): defer only when a GPU world frame is pending.
+ * 1 = immediate: never defer, always clear now. */
+static int S_clear_policy = 0;
+void fb_clear_policy(int mode) { S_clear_policy = mode ? 1 : 0; }
 /* A device frame that has LANDED on the surface this frame wrote every pixel,
  * so the frame's opening clear is redundant: the read-back IS the frame. See
  * fb_present. Reset when the clear is recorded (the frame's start). */
@@ -4142,13 +4147,17 @@ void fb_clear_black(void) {
      * BEFORE the decision below, not only before the present. */
     fb_wait_window();
     if (getenv("SH2_FB_WSI")) { fb_win_open_req(); }
-    /* Defer only while a GPU world frame is in flight: the read-back of
-     * that frame will overwrite every pixel, so the CPU clear would be dead
-     * work.  A HUD-only/menu present has no pending GPU frame — deferring
-     * here left S_px uninitialised and the later present painted only the
-     * overlay (which may be transparent) over stale/black surface.  Clearing
-     * immediately keeps S_px in a known state for ov_composite(). */
-    if (!fb_gpu_replaying() && fb_gpu_blocks_ready(S_w, S_h) && fb_gpu_frame_pending()) {
+    /* POLICY (bash-controllable via fb_clear_policy): when to defer the clear.
+     * Default/auto (S_clear_policy==0): defer only while a GPU world frame is
+     * in flight — the read-back of that frame will overwrite every pixel, so
+     * the CPU clear would be dead work.  A HUD-only/menu present has no pending
+     * GPU frame, so deferring would leave S_px uninitialised and the later
+     * present would paint only the overlay over stale/black surface (the
+     * menu/ESC black-frame bug).  Clearing immediately keeps S_px in a known
+     * state for ov_composite().  Immediate (S_clear_policy==1): bash asserts
+     * no world frame will land; always clear now. */
+    if (S_clear_policy == 0 &&
+        !fb_gpu_replaying() && fb_gpu_blocks_ready(S_w, S_h) && fb_gpu_frame_pending()) {
         fb_try_gpu_surface();
         S_clear_deferred = 1;
         S_landed = 0;
@@ -5561,11 +5570,20 @@ int fb_present(void) {
      * composite+present and leave the window blank until a world frame
      * arrives. Likewise do not skip when CPU overlay was blended into
      * S_px (it must be uploaded). */
-    if (!_direct_done && !fb_cpu_needs_surface() && !O_flash_dirty && !_overlay_cpu &&
-        _gpu_frame_was_pending && fb_gpu_frame_direct_ready()) {
-        _sh_gpu_pending_defer_discard();
-        S_clear_deferred = 0;
-        return 0;
+    {
+        /* POLICY: skip readback/composite only when there is no CPU consumer,
+         * no transient flash/overlay CPU pixels to apply, and a direct-ready
+         * GPU world frame is pending. This keeps menu/HUD-only CPU frames on
+         * the composite+present path (menu/ESC black-frame fix) and preserves
+         * damage-flash parity (21-damage-flash). */
+        int skip_readback = (!_direct_done && !fb_cpu_needs_surface() &&
+                             !O_flash_dirty && !_overlay_cpu &&
+                             _gpu_frame_was_pending && fb_gpu_frame_direct_ready());
+        if (skip_readback) {
+            _sh_gpu_pending_defer_discard();
+            S_clear_deferred = 0;
+            return 0;
+        }
     }
     if (!_direct_done) {
         /* THE FRAME WRITES THE SEGMENT NOW, not the present (see
@@ -5579,9 +5597,18 @@ int fb_present(void) {
          * that segment would stall a frame that never touches it. The wait
          * lives here, on the one branch that writes/lands into S_px. */
         fb_wait_window();
-        if (!_pend_at_entry && S_clear_deferred && !S_landed) {
-            S_clear_deferred = 0;
-            fb_clear(0xFF000000u);
+        /* POLICY: apply a deferred clear when no world frame was pending at
+         * entry and none landed. This materialises the "clear now" fallback for
+         * frames that never reached the device (HUD-only/menu paths). It is the
+         * present-side counterpart to fb_clear_black()'s deferral policy; the
+         * S_clear_policy==immediate mode prevents deferral upstream so this is a
+         * no-op in that case. */
+        {
+            int apply_deferred_clear = (!_pend_at_entry && S_clear_deferred && !S_landed);
+            if (apply_deferred_clear) {
+                S_clear_deferred = 0;
+                fb_clear(0xFF000000u);
+            }
         }
         /* Collect any async GPU world frame before compositing HUD/presenting. */
         fb_world_collect();

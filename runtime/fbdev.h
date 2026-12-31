@@ -241,6 +241,12 @@ int fb_surface_claim_readback(void);
  * named so a fixed-point renderer never has to pass a 32-bit literal
  * through a shell integer. */
 void fb_clear_black(void);
+/* Clear policy (bash-controllable presentation policy). 0 = auto (default):
+ * fb_clear_black defers only while a GPU world frame is pending, which is the
+ * safe default for both world frames and HUD-only/menu frames. 1 = immediate:
+ * never defer, always clear S_px now (explicit bash policy for paths that
+ * know no world frame will land). Default preserves existing behaviour. */
+void fb_clear_policy(int mode);
 /* Sleep `us` microseconds with nanosleep (no fork, no overshoot). */
 void fb_sleep_us(long long us);
 void fb_blend_px(int x, int y, int r, int g, int b, int a);
