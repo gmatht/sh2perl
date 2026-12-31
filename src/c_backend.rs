@@ -11229,7 +11229,10 @@ impl Render {
                     // Strength-reduce power-of-2 divisors: % 2^k -> & (2^k-1),
                     // / 2^k -> >> k. Eliminates ~30-cycle div (1-cycle and/shift).
                     if let crate::ir::ArithAst::Num(d) = rhs.as_ref() {
-                        if *d > 0 && (*d & (*d - 1)) == 0 {
+                        if *d > 0
+                            && (*d & (*d - 1)) == 0
+                            && self.arith_proven_nonneg(lhs)
+                        {
                             if *op == "%" {
                                 let mask = *d - 1;
                                 return format!("((unsigned long long)({l}) & {mask}ull)");
@@ -39309,8 +39312,10 @@ mod tests {
         let mut prog = empty_prog(vec![assign("v", cast(A::Num(1))), assign("v", rhs)]);
         prog.var_types = vec![("v".to_string(), crate::ir::IrType::Int)];
         let c = shir_to_c(&prog);
+        // `/ 2` strength-reduces to a shift, still a native mpz_set_si
+        // store (no GMP division call).
         assert!(
-            c.contains("mpz_set_si(v, (long long)((unsigned long long)(28) / (unsigned long long)(2)))"),
+            c.contains("mpz_set_si(v, ((unsigned long long)(28) >> 1u))"),
             "division bigint store not native:\n{c}"
         );
         assert!(
@@ -43980,7 +43985,9 @@ mod tests {
         // flows to a print guard as empty output) — no bare strdup
         // calls, no macro hiding the check. A capture+echo program has
         // strdup sites; pure arithmetic has none.
-        let src = "x=$(echo hi); echo \"$x\"";
+        // dynamic capture keeps a runtime capture (a constant echo folds
+        // to a literal and needs no strdup at all).
+        let src = "x=$(echo \"$RANDOM\"); echo \"$x\"";
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = crate::shir::ast_to_ir(&cmds);
         let out = shir_to_c(&prog);
