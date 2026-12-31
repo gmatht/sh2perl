@@ -2257,6 +2257,7 @@ int fb_hud_invalidate(void) {
     /* The layer is CLEAN now, so the next activation must not clear it
      * again (that would be a second 4K clear for one rebuild). */
     O_hud_live = 0;
+    O_static_target = 0;
     return 1;
 }
 
@@ -2527,6 +2528,46 @@ static int fb_try_dev(const char *dev, int w, int h) {
 #endif
 }
 
+/* MIMECROFT_CANVAS_MAX=WxH -> the opt-in render-scale cap. Returns 1
+ * and fills *ow/*oh for a well-formed "WxH" with positive values; the
+ * cap is a CEILING on the render surface only (S_w/S_h, the GPU runner
+ * extent, the WSI swapchain extent), never on the fbwin window
+ * request (S_req keeps the caller's requested size). */
+static int canvas_max_parse(const char *s, int *ow, int *oh) {
+    const char *x;
+    char *end;
+    long w, h;
+    if (!s || !*s) return 0;
+    x = strchr(s, 'x');
+    if (!x || x == s || x[1] == '\0') return 0;
+    w = strtol(s, &end, 10);
+    if (*end != 'x') return 0;
+    h = strtol(x + 1, &end, 10);
+    if (h <= 0 || *end != '\0') return 0;
+    if (w <= 0 || w > 1000000 || h > 1000000) return 0;
+    *ow = (int)w;
+    *oh = (int)h;
+    return 1;
+}
+
+/* Non-zero when MIMECROFT_CANVAS_MAX holds a valid WxH cap. */
+static int canvas_max_active(void) {
+    const char *cmax = getenv("MIMECROFT_CANVAS_MAX");
+    int w = 0, h = 0;
+    return cmax && *cmax && canvas_max_parse(cmax, &w, &h);
+}
+
+/* Open the fbwin window for the WSI paths: at the surface's size,
+ * or — with the opt-in render-scale cap (MIMECROFT_CANVAS_MAX) —
+ * at the requested size (S_req), because the window request stays
+ * at the requested/window size while the surface is capped. */
+static void fb_win_open_req(void) {
+    int rw = S_w, rh = S_h;
+    if (canvas_max_active() && S_req_w > 0) rw = S_req_w;
+    if (canvas_max_active() && S_req_h > 0) rh = S_req_h;
+    (void)fbwin_open(rw, rh);
+}
+
 int fb_open(int w, int h) {
     const char *dev = getenv("FB0_DEV");
     if (w <= 0) w = 320;
@@ -2552,6 +2593,21 @@ int fb_open(int w, int h) {
         if (want_win) {
             int fw = w, fh = h;
             if (fbwin_fit_size(w, h, &fw, &fh)) { w = fw; h = fh; }
+        }
+    }
+    /* OPT-IN RENDER-SCALE CAP (MIMECROFT_CANVAS_MAX=WxH, exported by
+     * play.sh --max-render WxH): the SURFACE (S_w/S_h, the GPU runner
+     * extent, the WSI swapchain extent) is min(requested, cap). S_req
+     * keeps the caller's requested size, so the fbwin window request
+     * stays at the requested size; the presenter scales the smaller
+     * surface up to the window. A malformed value is ignored (the cap
+     * is opt-in; an invalid value must not silently cap anything). */
+    {
+        const char *cmax = getenv("MIMECROFT_CANVAS_MAX");
+        int ccap_w = 0, ccap_h = 0;
+        if (cmax && *cmax && canvas_max_parse(cmax, &ccap_w, &ccap_h)) {
+            if (w > ccap_w) w = ccap_w;
+            if (h > ccap_h) h = ccap_h;
         }
     }
 
@@ -3805,7 +3861,7 @@ void fb_world(const char *payload) {
         T_atlas_sync();     /* before the first textured submit */
     }
     if (!fb_gpu_replaying()) {
-        if (getenv("SH2_FB_WSI")) { fbwin_open(S_w, S_h); }
+        if (getenv("SH2_FB_WSI")) { fb_win_open_req(); }
         if (fb_gpu_blocks_ready(S_w, S_h)) {
             fb_try_gpu_surface();
             /* _sh_gpu_blocks returns NON-ZERO when it recorded the payload on
@@ -3887,8 +3943,14 @@ void fb_clear_black(void) {
     /* A real clear writes the surface, so the segment has to be free
      * BEFORE the decision below, not only before the present. */
     fb_wait_window();
-    if (getenv("SH2_FB_WSI")) { fbwin_open(S_w, S_h); }
-    if (!fb_gpu_replaying() && fb_gpu_blocks_ready(S_w, S_h)) {
+    if (getenv("SH2_FB_WSI")) { fb_win_open_req(); }
+    /* Defer only while a GPU world frame is in flight: the read-back of
+     * that frame will overwrite every pixel, so the CPU clear would be dead
+     * work.  A HUD-only/menu present has no pending GPU frame — deferring
+     * here left S_px uninitialised and the later present painted only the
+     * overlay (which may be transparent) over stale/black surface.  Clearing
+     * immediately keeps S_px in a known state for ov_composite(). */
+    if (!fb_gpu_replaying() && fb_gpu_blocks_ready(S_w, S_h) && fb_gpu_frame_pending()) {
         fb_try_gpu_surface();
         S_clear_deferred = 1;
         S_landed = 0;
@@ -4085,7 +4147,7 @@ static unsigned int *tris_tex_store_build(int *words_out)
 static int tris_gpu_ready(void)
 {
     if (S_tris_gpu == 0) return 0;
-    if (getenv("SH2_FB_WSI")) { fbwin_open(S_w, S_h); }
+    if (getenv("SH2_FB_WSI")) { fb_win_open_req(); }
     if (!fb_gpu_blocks_ready(S_w, S_h)) return 0;  /* opens the device once */
     if (!fb_gpu_tris_ready(S_w, S_h)) return 0;
     return 1;
@@ -4989,10 +5051,20 @@ int fb_window_open(void) {
     S_window_requested = 1;
     if (S_fb_map) return 1;
     if (!S_px) return 0;
-    if (fbwin_open(S_w, S_h)) {
-        fb_clear(0xFF000000u);
-        fbwin_present(S_px, S_w, S_h);
-        return 1;
+    {
+        /* OPT-IN RENDER-SCALE CAP (MIMECROFT_CANVAS_MAX): the fbwin
+         * WINDOW request stays at the requested size (S_req), not the
+         * capped surface size (S_w/S_h); the presenter scales the
+         * smaller surface up to the window. Without the cap the size
+         * is unchanged (the surface's own size). */
+        int rw = S_w, rh = S_h;
+        if (canvas_max_active() && S_req_w > 0) rw = S_req_w;
+        if (canvas_max_active() && S_req_h > 0) rh = S_req_h;
+        if (fbwin_open(rw, rh)) {
+            fb_clear(0xFF000000u);
+            fbwin_present(S_px, S_w, S_h);
+            return 1;
+        }
     }
     return 0;
 }
@@ -5284,9 +5356,16 @@ int fb_present(void) {
      * that carries a flash is exactly the frame whose pixels somebody is
      * about to look at, so it composites and consumes the flash as it always
      * did. */
-    if (!_direct_done && !fb_cpu_needs_surface() && !O_flash_dirty &&
-        (!_gpu_frame_was_pending || fb_gpu_frame_direct_ready())) {
-        if (_gpu_frame_was_pending) _sh_gpu_pending_defer_discard();
+    /* ONLY SKIP WHEN A GPU FRAME IS PENDING AND DIRECT-READY. A CPU-only
+     * frame (no pending GPU world frame) — the pre-game menu, HUD-only
+     * screens, or any draw that never went through the GPU world path —
+     * has its pixels in S_px / the overlay; skipping here would drop the
+     * composite+present and leave the window blank until a world frame
+     * arrives. Likewise do not skip when CPU overlay was blended into
+     * S_px (it must be uploaded). */
+    if (!_direct_done && !fb_cpu_needs_surface() && !O_flash_dirty && !_overlay_cpu &&
+        _gpu_frame_was_pending && fb_gpu_frame_direct_ready()) {
+        _sh_gpu_pending_defer_discard();
         S_clear_deferred = 0;
         return 0;
     }

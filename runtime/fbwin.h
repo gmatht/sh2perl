@@ -123,7 +123,15 @@ int  fbwin_fit_size(int w, int h, int *ow, int *oh);
  * rebuilt at the surface's size to follow it, and this frame is dropped —
  * the caller re-binds through fbwin_surface() for the next one. A WINDOW
  * resize that the game did not ask for (the user dragging an edge) does not
- * come through here at all: it is announced with fbwin_msg(). */
+ * come through here at all: it is announced with fbwin_msg().
+ *
+ * The opt-in render-scale cap (MIMECROFT_CANVAS_MAX=WxH, exported by
+ * play.sh --max-render WxH) breaks that coupling on purpose: the surface
+ * (S_w/S_h) can be SMALLER than the window (the window request stays at
+ * the requested size). The window is NOT resized for that; the frame is
+ * sampled UP (nearest) into the window image and presented, so the
+ * window keeps its size and the display is the capped render scaled to
+ * it. */
 int  fbwin_present(const uint32_t *argb, int w, int h);
 
 /* The window's own pixel buffer (SHM or the XImage's), so a caller can

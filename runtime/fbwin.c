@@ -1880,17 +1880,19 @@ static int x_resize_surface(int w, int h) {
     return 1;
 }
 
-/* SAMPLE THE CALLER'S FRAME INTO THE IMAGE, for the clamp transient only.
+/* SAMPLE THE CALLER'S FRAME INTO THE WINDOW IMAGE (nearest-neighbour).
  *
- * The window was clamped to the visible desktop while the caller is still
- * rendering the larger size it asked for (it learns the new size from the
- * queued "resize" message). Dropping those frames would leave the window
- * black for a caller that does not read fbwin_msg, so the frame is sampled
- * down instead. Nearest-neighbour on purpose: this runs for one or two
- * frames, and a box filter would cost a full pass over the surface for a
- * picture that is about to be redrawn at the right size. The layout branch
- * is the same one the full pack uses, so 16-bit and byte-swapped visuals
- * land correctly here too.
+ * Two cases land here. (a) The clamp transient: the window was clamped to
+ * the visible desktop while the caller is still rendering the larger size it
+ * asked for, so the frame is sampled DOWN for a frame or two until the
+ * caller adopts the queued "resize" message. (b) The opt-in render-scale
+ * cap (MIMECROFT_CANVAS_MAX / --max-render): the render surface is smaller
+ * than the window (the window request stays at the requested size) and the
+ * frame is sampled UP to fill the window; the window is never resized.
+ *
+ * Nearest-neighbour on purpose: cheap, and for (a) the picture is about to
+ * be redrawn at the right size anyway. The layout branch is the same one
+ * the full pack uses, so 16-bit and byte-swapped visuals land correctly.
  */
 static void x_pack_scaled(const uint32_t *argb, int w, int h) {
     int dw = X_w, dh = X_h, bps = X_bpp / 8;
@@ -1955,8 +1957,16 @@ int fbwin_present(const uint32_t *argb, int w, int h) {
      * to avoid. */
     if ((w != X_w || h != X_h) &&
         !(w == X_intent_w && h == X_intent_h && w > X_w)) {
-        (void)x_resize_surface(w, h);
-        return 0;
+        /* With the opt-in render-scale cap (MIMECROFT_CANVAS_MAX) the
+         * surface (S_w/S_h) can be SMALLER than the window (the window
+         * request stays at the requested size). The window is not
+         * resized for that; the frame is scaled up (nearest) into the
+         * window image below. Only a size that is neither the window's
+         * own nor smaller than it still forces a resize. */
+        if (!(w <= X_w && h <= X_h)) {
+            (void)x_resize_surface(w, h);
+            return 0;
+        }
     }
     /* THE SERVER MAY STILL BE READING THE SHARED SEGMENT from the last
      * present, so this frame's pack waits for it to say otherwise. Before
@@ -1989,7 +1999,15 @@ int fbwin_present(const uint32_t *argb, int w, int h) {
      * rather than dropping it; the queued resize makes the next frame
      * native. */
     if (w != X_w || h != X_h) {
-        if (w == X_intent_w && h == X_intent_h && w > X_w) {
+        if ((w == X_intent_w && h == X_intent_h && w > X_w) ||
+            (w <= X_w && h <= X_h)) {
+            /* The clamp transient, or the opt-in cap: the caller has
+             * a frame that is not the window image's size — either
+             * still rendering the size it asked for (larger than the
+             * clamped window) or smaller (the capped surface). In
+             * both cases sample the frame into the window image and
+             * present; the window keeps its size in the smaller case.
+             */
             x_pack_scaled(argb, w, h);
             goto packed;
         }
