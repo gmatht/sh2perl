@@ -3361,6 +3361,70 @@ static void lerp_v(const Vtx *a, const Vtx *b, double t, Vtx *out) {
 
 /* ── payload parsing ──────────────────────────────────────────────── */
 
+static int fb_blocks_cull_disabled(void) {
+    static int init = 0, disabled = 0;
+    if (!init) {
+        const char *v = getenv("SH2_FB_NO_CULL");
+        /* Match Rust: any set SH2_FB_NO_CULL disables the cull (for A/B). */
+        disabled = (v != NULL) ? 1 : 0;
+        init = 1;
+    }
+    return disabled;
+}
+
+/* Conservative whole-block frustum test (parity-safe). Returns 1 only when
+ * the block AABB is provably outside the view: fully behind the near plane,
+ * or fully outside left/right/bottom/top clip planes. Behind-camera corners
+ * are treated as "may be inside" for side-plane tests so straddling blocks
+ * are never wrongly culled. sx/sy/sz are milli scale (world*1000) as passed
+ * to draw_cube. */
+static int fb_block_culled_by_frustum(double ox, double oy, double oz,
+                                      double sx, double sy, double sz) {
+    /* Keep in sync with bash-o4/src/fb_draw.rs block_culled_by_frustum(). */
+    static const double corners[8][3] = {
+        {-1.0, -1.0, -1.0}, {1.0, -1.0, -1.0},
+        {-1.0,  1.0, -1.0}, {1.0,  1.0, -1.0},
+        {-1.0, -1.0,  1.0}, {1.0, -1.0,  1.0},
+        {-1.0,  1.0,  1.0}, {1.0,  1.0,  1.0},
+    };
+    const double W_NEAR_CULL = 0.0001;
+    double hx = (sx / 1000.0) * 0.5;
+    double hy = (sy / 1000.0) * 0.5;
+    double hz = (sz / 1000.0) * 0.5;
+    double proj_x = (double)FB_PROG_PROJ_XNUM / (double)FB_PROG_PROJ_XDEN;
+    double proj_y = (double)FB_PROG_PROJ_YNUM / (double)FB_PROG_PROJ_YDEN;
+    int all_behind = 1, all_left = 1, all_right = 1, all_bottom = 1, all_top = 1;
+    int i;
+    for (i = 0; i < 8; i++) {
+        double wx = ox + corners[i][0] * hx;
+        double wy = oy + corners[i][1] * hy;
+        double wz = oz + corners[i][2] * hz;
+        double dx = wx - C_x;
+        double dy = wy - (C_y + 0.5);
+        double dz = wz - C_z;
+        double vx = dx * C_cos + dz * C_sin;
+        double vy = dy;
+        double vw_ = dx * C_sin - dz * C_cos;
+        if (vw_ >= W_NEAR_CULL) {
+            double wc = vw_;
+            double cxv = vx * proj_x + C_shift * wc;
+            double cyv = vy * proj_y;
+            all_behind = 0;
+            if (cxv + wc >= 0.0) all_left = 0;
+            if (wc - cxv >= 0.0) all_right = 0;
+            if (cyv + wc >= 0.0) all_bottom = 0;
+            if (wc - cyv >= 0.0) all_top = 0;
+        } else {
+            /* Behind camera: cannot prove outside on side planes. */
+            all_left = 0;
+            all_right = 0;
+            all_bottom = 0;
+            all_top = 0;
+        }
+    }
+    return all_behind || all_left || all_right || all_bottom || all_top;
+}
+
 /* Draw one cube record: centre (ox,oy,oz), scale ×1000, colour 0..1. */
 static void draw_cube(double ox, double oy, double oz,
                       double sx, double sy, double sz,
@@ -3369,6 +3433,13 @@ static void draw_cube(double ox, double oy, double oz,
     int i;
     int wide_box, thin_box;
     uint32_t rgb;
+
+    /* Conservative whole-block frustum rejection (parity-safe). Skip only
+     * when the whole AABB is provably outside the view; passing blocks keep
+     * original face order and full geometry. Honored by SH2_FB_NO_CULL=1. */
+    if (!fb_blocks_cull_disabled() &&
+        fb_block_culled_by_frustum(ox, oy, oz, sx, sy, sz))
+        return;
     damage = fb_effective_damage(damage);   /* SH2_FB_DAMAGE=crack=N */
     int cr = (int)(r * 255.0 + 0.5);
     int cg = (int)(g * 255.0 + 0.5);
