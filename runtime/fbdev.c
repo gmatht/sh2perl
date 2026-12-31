@@ -3907,6 +3907,133 @@ static void fb_try_gpu_surface(void) {
     S_px_gpu_alias = 1;
 }
 
+
+/* ---- binary/typed world record path (no per-cell string build) ---- */
+typedef struct {
+    double v[9]; /* ox,oy,oz,sx,sy,sz,r,g,b */
+    int tex;
+    int dam;
+} FbBlockRec;
+
+static FbBlockRec *B_rec = NULL;
+static int B_n = 0;
+static int B_cap = 0;
+static FbBlockRec *B_saved = NULL;
+static int B_saved_n = 0;
+static int B_saved_cap = 0;
+
+void fb_world_bin_clear(void) {
+    B_n = 0;
+}
+
+void fb_world_bin_append(double ox, double oy, double oz,
+                         double sx, double sy, double sz,
+                         double r, double g, double b,
+                         int tex, int dam) {
+    if (B_n >= B_cap) {
+        int nc = B_cap ? B_cap * 2 : 256;
+        FbBlockRec *nr = (FbBlockRec *)realloc(B_rec, (size_t)nc * sizeof(*nr));
+        if (!nr) return;
+        B_rec = nr;
+        B_cap = nc;
+    }
+    {
+        FbBlockRec *rec = &B_rec[B_n++];
+        rec->v[0]=ox; rec->v[1]=oy; rec->v[2]=oz;
+        rec->v[3]=sx; rec->v[4]=sy; rec->v[5]=sz;
+        rec->v[6]=r;  rec->v[7]=g;  rec->v[8]=b;
+        rec->tex = tex;
+        rec->dam = dam;
+    }
+}
+
+static void fb_blocks_bin_draw(const FbBlockRec *rec, int n) {
+    int i;
+    if (!rec || !S_px) return;
+    if (S_clear_deferred) {
+        S_clear_deferred = 0;
+        fb_clear(0xFF000000u);
+    }
+    for (i = 0; i < n; i++) {
+        const FbBlockRec *r = &rec[i];
+        draw_cube(r->v[0], r->v[1], r->v[2],
+                  r->v[3] * 1000.0, r->v[4] * 1000.0, r->v[5] * 1000.0,
+                  r->v[6], r->v[7], r->v[8],
+                  r->tex, r->dam);
+    }
+}
+
+void fb_world(const char *payload); /* forward decl */
+static void fb_world_bin_flush_buf(const FbBlockRec *rec, int n) {
+    if (n <= 0 || !S_px) return;
+    /* GPU path: serialize once (compat with existing GPU/damage/queue
+     * logic) and reuse fb_world(). This keeps the GPU path identical. */
+    if (!fb_gpu_replaying() && fb_gpu_blocks_ready(S_w, S_h)) {
+        size_t cap = (size_t)n * 96 + 1;
+        char *buf = (char *)malloc(cap);
+        if (buf) {
+            size_t off = 0;
+            int ok = 1;
+            int i;
+            for (i = 0; i < n; i++) {
+                const FbBlockRec *r = &rec[i];
+                int m;
+                while (1) {
+                    size_t avail = cap - off;
+                    m = snprintf(buf + off, avail,
+                        "%.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %d %d\n",
+                        r->v[0],r->v[1],r->v[2],r->v[3],r->v[4],r->v[5],
+                        r->v[6],r->v[7],r->v[8],r->tex,r->dam);
+                    if (m < 0) { ok = 0; break; }
+                    if ((size_t)m < avail) { off += (size_t)m; break; }
+                    {
+                        size_t nc = cap * 2 + (size_t)m + 1;
+                        char *nb = (char *)realloc(buf, nc);
+                        if (!nb) { ok = 0; break; }
+                        buf = nb; cap = nc;
+                    }
+                }
+                if (!ok) break;
+            }
+            if (ok) {
+                buf[off] = '\0';
+                fb_world(buf);
+                free(buf);
+                return;
+            }
+            free(buf);
+            /* alloc/format failure: fall through to direct CPU draw */
+        }
+    }
+    /* CPU direct path (also replay fallback): no string formatting/parsing. */
+    O_ov_on_surface = 0;
+    if (T_dirty) {
+        T_dirty = 0;
+        T_atlas_sync();
+    }
+    fb_blocks_bin_draw(rec, n);
+}
+
+void fb_world_bin_flush(void) {
+    fb_world_bin_flush_buf(B_rec, B_n);
+    B_n = 0;
+}
+
+void fb_world_bin_save(void) {
+    if (B_n > B_saved_cap) {
+        FbBlockRec *nr = (FbBlockRec *)realloc(B_saved, (size_t)B_n * sizeof(*nr));
+        if (!nr) return;
+        B_saved = nr;
+        B_saved_cap = B_n;
+    }
+    if (B_n > 0) memcpy(B_saved, B_rec, (size_t)B_n * sizeof(FbBlockRec));
+    B_saved_n = B_n;
+}
+
+void fb_world_bin_flush_saved(void) {
+    fb_world_bin_flush_buf(B_saved, B_saved_n);
+}
+
 void fb_world(const char *payload) {
     if (!payload || !S_px) return;
     O_ov_on_surface = 0;

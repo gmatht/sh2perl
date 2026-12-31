@@ -197,6 +197,23 @@ void fb_world(const char *payload);
 /* Collect a world frame submitted by fb_world when async GPU overlap is
  * active. No-op when no frame is pending. Call before HUD draws/present. */
 void fb_world_collect(void);
+
+/* Binary/typed block record path (hot-path world build without per-cell
+ * string formatting/concatenation). Fixed-width record fields:
+ * ox,oy,oz,sx,sy,sz,r,g,b,tex,dam (same 11-field shape as fb_blocks text).
+ * The string fb_world()/fb_blocks() path remains supported (compat). */
+void fb_world_bin_clear(void);
+void fb_world_bin_append(double ox, double oy, double oz,
+                         double sx, double sy, double sz,
+                         double r, double g, double b,
+                         int tex, int dam);
+/* Submit accumulated binary records as the world frame and clear buffer.
+ * Equivalent to fb_world(<text of same records>) but the caller appends
+ * typed records instead of building a string. */
+void fb_world_bin_flush(void);
+/* Snapshot/restore for the "reuse unchanged world" optimization. */
+void fb_world_bin_save(void);
+void fb_world_bin_flush_saved(void);
 /* THE PRECEDENCE BOUNDARY, as one named step: whoever wrote last owns the
  * surface. A written frame (fb_frame/fb_frame_b, including a lifted
  * `printf '%b' > /dev/fb0`) is the newest statement about the surface, so

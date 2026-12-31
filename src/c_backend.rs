@@ -26372,6 +26372,13 @@ fn param_copy_alias(
             // the world instead of under the next flush.
             "fb_world" => Some(&['s']),
             "fb_world_collect" => Some(&[]),
+            // Binary/typed world record path: append fixed-width block
+            // records (no per-cell string build) and flush once per frame.
+            "fb_world_bin_clear" => Some(&[]),
+            "fb_world_bin_append" => Some(&['d', 'd', 'd', 'd', 'd', 'd', 'd', 'd', 'd', 'i', 'i']),
+            "fb_world_bin_flush" => Some(&[]),
+            "fb_world_bin_save" => Some(&[]),
+            "fb_world_bin_flush_saved" => Some(&[]),
             // the rasterizer's clipped triangles, filled by the device's own
             // integer rasterizer (runtime/fbdev.c fb_tris). One payload, the
             // same geometry the row-string path draws itself.
@@ -26492,6 +26499,11 @@ fn param_copy_alias(
                 | "fb_frame_b"
                 | "fb_world"
                 | "fb_world_collect"
+                | "fb_world_bin_clear"
+                | "fb_world_bin_append"
+                | "fb_world_bin_flush"
+                | "fb_world_bin_save"
+                | "fb_world_bin_flush_saved"
                 | "fb_sleep_us"
                 | "fb_span"
                 | "fb_blend_px"
