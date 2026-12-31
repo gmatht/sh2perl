@@ -57914,9 +57914,12 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
         let cmds = crate::Parser::new(src).parse().expect("parse");
         let prog = ast_to_ir(&cmds);
         let perl = crate::ir::shir_to_perl(&prog);
+        // native mkdir lowering uses make_path (parents implied), so the
+        // `-p` word is consumed rather than printed; the two expansions
+        // must still be separate arguments.
         assert!(
-            perl.contains("-p") && perl.contains("a/x") && perl.contains("a/y"),
-            "separate `-p` word must stay separate: {perl}"
+            perl.contains("make_path") && perl.contains("a/x") && perl.contains("a/y"),
+            "separate words must stay separate: {perl}"
         );
         assert!(
             !perl.contains("-pa/x"),

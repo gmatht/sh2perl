@@ -4795,6 +4795,12 @@ fn parse_brace_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> {
     // can consist of multiple tokens (Identifier, Dot, Identifier, etc.) that
     // should be merged into a single BraceItem::Literal.
     let mut acc: Option<String> = None;
+    // Current comma-separated alternative's parts when it contains a nested
+    // brace (`x/{p,q}`): the literal prefix, the nested group, and any
+    // literal suffix are ONE Compound item (cartesian product), not sibling
+    // alternatives.
+    let mut parts: Vec<BraceItem> = Vec::new();
+    let mut has_compound = false;
 
     /// Helper: flush the accumulator as a BraceItem::Literal.
     fn flush_acc(items: &mut Vec<BraceItem>, acc: &mut Option<String>) {
@@ -4805,11 +4811,37 @@ fn parse_brace_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> {
         }
     }
 
+    /// Finish one comma-separated alternative: a nested factor groups its
+    /// surrounding literal pieces into a Compound; a plain alternative just
+    /// flushes its accumulated literal.
+    fn finish_alt(
+        items: &mut Vec<BraceItem>,
+        parts: &mut Vec<BraceItem>,
+        has_compound: &mut bool,
+        acc: &mut Option<String>,
+    ) {
+        if *has_compound {
+            if let Some(text) = acc.take() {
+                if !text.is_empty() {
+                    parts.push(BraceItem::Literal(text));
+                }
+            }
+            *has_compound = false;
+            if parts.len() == 1 {
+                items.push(parts.pop().unwrap());
+            } else if !parts.is_empty() {
+                items.push(BraceItem::Compound(std::mem::take(parts)));
+            }
+        } else {
+            flush_acc(items, acc);
+        }
+    }
+
     // Parse the content inside braces
     loop {
         match lexer.peek() {
             Some(Token::BraceClose) => {
-                flush_acc(&mut items, &mut acc);
+                finish_alt(&mut items, &mut parts, &mut has_compound, &mut acc);
                 lexer.next(); // consume '}'
                 break;
             }
@@ -4911,10 +4943,15 @@ fn parse_brace_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> {
                 }
             }
             Some(Token::BraceOpen) => {
-                flush_acc(&mut items, &mut acc);
+                if let Some(text) = acc.take() {
+                    if !text.is_empty() {
+                        parts.push(BraceItem::Literal(text));
+                    }
+                }
+                has_compound = true;
                 let nested = parse_brace_expansion(lexer)?;
                 if let Word::BraceExpansion(be, _) = nested {
-                    items.push(BraceItem::Nested(Box::new(be)));
+                    parts.push(BraceItem::Nested(Box::new(be)));
                 } else {
                     return Err(ParserError::InvalidSyntax(
                         "Expected brace expansion from nested brace".to_string(),
@@ -4923,7 +4960,7 @@ fn parse_brace_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> {
             }
             Some(Token::Comma) => {
                 // Comma terminates the current accumulated item.
-                flush_acc(&mut items, &mut acc);
+                finish_alt(&mut items, &mut parts, &mut has_compound, &mut acc);
                 lexer.next(); // consume ','
             }
             Some(
@@ -4975,7 +5012,7 @@ fn parse_brace_expansion(lexer: &mut Lexer) -> Result<Word, ParserError> {
     }
 
     // Flush any remaining accumulated text
-    flush_acc(&mut items, &mut acc);
+    finish_alt(&mut items, &mut parts, &mut has_compound, &mut acc);
 
     // bash: a RANGE is only expanded when it is the ENTIRE brace content
     // (`{1..5}` → 1..5). A brace with a top-level comma (`{1..3,7..9}`)
