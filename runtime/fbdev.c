@@ -457,7 +457,10 @@ static void T_atlas_sync(void) {
         unsigned char *d = atlas + (size_t)i * layer_bytes;
         size_t k;
         for (k = 0; k < (size_t)S * (size_t)S; k++) {
-            d[k * 4u] = 255; d[k * 4u + 1u] = 255; d[k * 4u + 2u] = 255; d[k * 4u + 3u] = 255;
+            d[k * 4u] = (unsigned char)FB_PROG_ATLAS_WHITE_R;
+            d[k * 4u + 1u] = (unsigned char)FB_PROG_ATLAS_WHITE_G;
+            d[k * 4u + 2u] = (unsigned char)FB_PROG_ATLAS_WHITE_B;
+            d[k * 4u + 3u] = (unsigned char)FB_PROG_ATLAS_WHITE_A;
         }
     }
     for (i = 0; i < L; i++) {
