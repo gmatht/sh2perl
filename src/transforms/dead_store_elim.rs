@@ -693,6 +693,11 @@ fn string_read_names(s: &str, reads: &mut HashSet<String>) {
             let mut j = start;
             if bytes[j] == b'{' {
                 j += 1;
+                // `${#name}` / `${!name}` name the variable after the
+                // modifier, not the modifier itself.
+                if j < bytes.len() && (bytes[j] == b'#' || bytes[j] == b'!') {
+                    j += 1;
+                }
                 let w = j;
                 while j < bytes.len()
                     && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')

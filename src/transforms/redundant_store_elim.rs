@@ -80,8 +80,12 @@ fn drop_redundant(stmts: &mut Vec<IrStmt>) -> bool {
 /// A single scalar-target Assign whose value is pure; returns the var.
 fn scalar_pure_assign(st: &IrStmt) -> Option<String> {
     match st {
-        IrStmt::Assign { targets, expr, .. } if targets.len() == 1 && targets[0].indices.is_empty() => {
-            if expr_pure(expr) {
+        IrStmt::Assign { targets, expr, .. }
+            if targets.len() == 1
+                && targets[0].indices.is_empty()
+                && !targets[0].var.contains('[') =>
+        {
+            if expr_pure(expr) && !expr_may_arith_error(expr) {
                 Some(targets[0].var.clone())
             } else {
                 None
@@ -95,9 +99,60 @@ fn scalar_pure_assign(st: &IrStmt) -> Option<String> {
 /// impure store still overwrites the value; we drop the EARLIER pure one).
 fn scalar_assign_to(st: &IrStmt, var: &str) -> bool {
     match st {
-        IrStmt::Assign { targets, .. } => {
-            targets.len() == 1 && targets[0].indices.is_empty() && targets[0].var == var
+        IrStmt::Assign { targets, expr, .. } => {
+            targets.len() == 1
+                && targets[0].indices.is_empty()
+                && !targets[0].var.contains('[')
+                && targets[0].var == var
+                && !expr_may_arith_error(expr)
         }
+        _ => false,
+    }
+}
+
+/// A division/modulo that can fail at runtime means the assignment may not
+/// store at all (bash aborts the expansion before writing), so it cannot kill
+/// an earlier store to the same variable.
+fn expr_may_arith_error(e: &IrExpr) -> bool {
+    match e {
+        IrExpr::Arith(a) => arith_may_zero(a),
+        IrExpr::Call { func, args } => {
+            if func == "arith" {
+                if let Some(IrExpr::Str(t, _)) = args.first() {
+                    return t.contains('/') || t.contains('%');
+                }
+            }
+            args.iter().any(expr_may_arith_error)
+        }
+        IrExpr::Interpolate(parts) => parts.iter().any(|p| match p {
+            crate::ir::InterpPart::Expr(x) => expr_may_arith_error(x),
+            crate::ir::InterpPart::Lit(_) => false,
+        }),
+        IrExpr::BinOp { lhs, rhs, .. } => expr_may_arith_error(lhs) || expr_may_arith_error(rhs),
+        IrExpr::Ternary { cond, then, else_ } => {
+            expr_may_arith_error(cond)
+                || expr_may_arith_error(then)
+                || expr_may_arith_error(else_)
+        }
+        IrExpr::Capture { expr, .. } => expr_may_arith_error(expr),
+        IrExpr::Array(items) => items.iter().any(expr_may_arith_error),
+        _ => false,
+    }
+}
+
+fn arith_may_zero(a: &ArithAst) -> bool {
+    match a {
+        ArithAst::Bin { op, lhs, rhs } => {
+            (matches!(op.as_str(), "/" | "%") && !matches!(**rhs, ArithAst::Num(n) if n != 0))
+                || arith_may_zero(lhs)
+                || arith_may_zero(rhs)
+        }
+        ArithAst::Un { arg, .. } | ArithAst::Cast { arg, .. } => arith_may_zero(arg),
+        ArithAst::Index { key, .. } => arith_may_zero(key),
+        ArithAst::Cond { test, then, else_ } => {
+            arith_may_zero(test) || arith_may_zero(then) || arith_may_zero(else_)
+        }
+        ArithAst::Assign { rhs, .. } => arith_may_zero(rhs),
         _ => false,
     }
 }
