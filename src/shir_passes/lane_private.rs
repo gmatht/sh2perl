@@ -22,6 +22,11 @@
 use crate::ir::{ArithAst, IrExpr, IrStmt};
 use std::collections::BTreeSet;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 /// Right-hand side of a lane init: literal or pure arith (cloned).
 #[derive(Debug, Clone, PartialEq)]
 pub enum InitRhs {
@@ -234,6 +239,10 @@ pub fn classify_seq_chain(
 }
 
 /// Peel frontend `Cast` markers (identity for the signed-i64 lane model).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures *r == crate::spec_strip_cast(*a),
+    decreases *a,
+))]
 fn strip_cast(a: &ArithAst) -> &ArithAst {
     match a {
         ArithAst::Cast { arg, .. } => strip_cast(arg),
@@ -308,6 +317,10 @@ fn init_rhs_free(rhs: &InitRhs, out: &mut BTreeSet<String>) {
 /// Chain-arith purity: no Index (array reads can't run per-lane without
 /// buffers — V2), no Assign/IncDec (side-effecting). Calls are
 /// unrepresentable in ArithAst; Sizeof/Cast deterministic.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_pure_chain_arith(*a),
+    decreases *a,
+))]
 fn pure_chain_arith(a: &ArithAst) -> bool {
     match a {
         ArithAst::Index { .. } | ArithAst::Assign { .. } | ArithAst::IncDec { .. } => false,
@@ -352,15 +365,71 @@ fn arith_free_vars(a: &ArithAst, out: &mut BTreeSet<String>) {
     }
 }
 
+/// ASCII identifier start character (what `is_plain_scalar` accepts first).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_ident_start(c),
+))]
+fn is_ident_start(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+/// ASCII identifier continuation character.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_ident_continue(c),
+))]
+fn is_ident_continue(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
 /// Plain scalar name (twin of transforms::fuse_fill_consume's —
 /// excludes `$?`, `$@`, positionals, non-identifiers).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_plain_scalar(name@),
+))]
 fn is_plain_scalar(name: &str) -> bool {
-    let mut cs = name.chars();
-    match cs.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
+    let cs: Vec<char> = name.chars().collect();
+    if cs.is_empty() {
+        #[cfg(verus_only)]
+        proof! { assert(!crate::spec_is_plain_scalar(name@)); }
+        return false;
     }
-    cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    if !is_ident_start(cs[0]) {
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::spec_ident_start(name@[0]));
+            assert(!crate::spec_is_plain_scalar(name@));
+        }
+        return false;
+    }
+    let mut i = 1;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        1 <= i <= cs@.len(),
+        cs@ == name@,
+        forall|j: int| 1 <= j < i ==> crate::spec_ident_continue(cs@[j]),
+        decreases cs@.len() - i,
+    ))]
+    while i < cs.len() {
+        if !is_ident_continue(cs[i]) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(0 <= i < cs@.len());
+                assert(!crate::spec_ident_continue(cs@[i as int]));
+                assert(!crate::spec_is_plain_scalar(name@));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(i as int == cs@.len());
+        assert forall|j: int| 1 <= j < name@.len()
+            implies crate::spec_ident_continue(name@[j]) by {
+            assert(0 <= j < cs@.len());
+        };
+        assert(crate::spec_is_plain_scalar(name@));
+    }
+    true
 }
 
 /// A pure boolean test over readable vars: builtin/exec-let TEXT

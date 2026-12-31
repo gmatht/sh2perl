@@ -30,21 +30,42 @@
 //! the literal is the same `Str` the shell pipeline already produces for
 //! the same source.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use crate::ir::{IrExpr, IrProgram, IrStmt, StrStyle};
 
 use super::{PassContext, Transform};
 
 pub struct FrontendCaptureFold;
 
-fn fold_expr(e: &mut IrExpr) -> bool {
-    let replacement = match e {
-        IrExpr::Capture { expr, native } if !*native => {
-            crate::transforms::const_capture_fold::fold_const_echo(expr)
-        }
-        IrExpr::Call { func, args } if func == "capture" => {
-            args.first().and_then(crate::transforms::const_capture_fold::fold_const_echo)
-        }
+/// The capture expression a fold may replace:
+///
+/// * `IrExpr::Capture { expr, native: false }` (a frontend's shell capture);
+/// * `IrExpr::Call { func: "capture", args }` whose first argument is `expr`.
+///
+/// A `native: true` capture carries an already-stripped value and is never a
+/// fold site, and a non-`capture` call has no fold site.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        match r {
+            Some(inner) => crate::spec_capture_site(*e) == Some(*inner),
+            None => crate::spec_capture_site(*e).is_none(),
+        },
+))]
+fn capture_site(e: &IrExpr) -> Option<&IrExpr> {
+    match e {
+        IrExpr::Capture { expr, native } if !*native => Some(&**expr),
+        IrExpr::Call { func, args } if func.as_str() == "capture" => args.first(),
         _ => None,
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn fold_expr(e: &mut IrExpr) -> bool {
+    let replacement = match capture_site(e) {
+        Some(inner) => crate::transforms::const_capture_fold::fold_const_echo(inner),
+        None => None,
     };
     if let Some(text) = replacement {
         *e = IrExpr::Str(text, StrStyle::DoubleQuoted);
@@ -56,6 +77,7 @@ fn fold_expr(e: &mut IrExpr) -> bool {
 /// Descend into an expression's sub-expressions (the containers the
 /// frontends put around a capture). Statements inside an `Arrow`/`Lambda`
 /// are walked by [`fold_stmts`] at their own position.
+#[cfg_attr(verus_only, verus_verify(external_body))]
 fn fold_children(e: &mut IrExpr) -> bool {
     match e {
         IrExpr::Array(items) => items.iter_mut().map(fold_expr).fold(false, |a, b| a | b),
@@ -85,6 +107,7 @@ fn fold_children(e: &mut IrExpr) -> bool {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify(external_body))]
 fn fold_stmts(stmts: &mut [IrStmt]) -> bool {
     let mut c = false;
     for st in stmts.iter_mut() {

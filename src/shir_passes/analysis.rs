@@ -9,6 +9,11 @@
 //! The list of analyses is the canonical one from `Pipeline::canonical`.
 //! Each one has a name (for diagnostics) and a single `run` method.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::IrProgram;
 use crate::shir_passes::PassContext;
 
@@ -205,6 +210,82 @@ impl super::Analysis for RuntimeFootprint {
     }
 }
 
+/// The pure-call allowlist: a `Call` whose name is one of these 15 names is
+/// data/control work that does not by itself require the runtime.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_pure_call_name(func@),
+))]
+fn pure_call_name(func: &str) -> bool {
+    func == "builtin"
+        || func == "exec"
+        || func == "test"
+        || func == "arith"
+        || func == "getVar"
+        || func == "param"
+        || func == "arrayLen"
+        || func == "arrayIndex"
+        || func == "assign"
+        || func == "return"
+        || func == "break"
+        || func == "continue"
+        || func == "and"
+        || func == "setArray"
+        || func == "setArrayAppend"
+}
+
+/// An `Output` with a filehandle target needs the runtime; stdout output does not.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_output_target_runtime(has_target),
+))]
+fn output_target_is_runtime(has_target: bool) -> bool {
+    has_target
+}
+
+/// Pure leaf expressions: integer/boolean/string/variable reads.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_pure_leaf(*e),
+))]
+fn expr_pure_leaf(e: &crate::ir::IrExpr) -> bool {
+    matches!(
+        e,
+        crate::ir::IrExpr::Int(_)
+            | crate::ir::IrExpr::Bool(_)
+            | crate::ir::IrExpr::Str(..)
+            | crate::ir::IrExpr::Var(..)
+    )
+}
+
+/// Pure leaf arithmetic nodes (and `++`/`--`, which only touch a variable).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arith_pure_leaf(*a),
+))]
+fn arith_pure_leaf(a: &crate::ir::ArithAst) -> bool {
+    matches!(
+        a,
+        crate::ir::ArithAst::Num(_)
+            | crate::ir::ArithAst::Var(_)
+            | crate::ir::ArithAst::Ident(_)
+            | crate::ir::ArithAst::Sizeof(_)
+            | crate::ir::ArithAst::IncDec { .. }
+    )
+}
+
+/// Pure control-flow leaves: labels/gotos, bare return/exit, break/continue.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_stmt_pure_leaf(*s),
+))]
+fn stmt_pure_leaf(s: &crate::ir::IrStmt) -> bool {
+    matches!(
+        s,
+        crate::ir::IrStmt::Label(_)
+            | crate::ir::IrStmt::Goto(_)
+            | crate::ir::IrStmt::Return(None)
+            | crate::ir::IrStmt::Exit(None)
+            | crate::ir::IrStmt::Break
+            | crate::ir::IrStmt::Continue
+    )
+}
+
 /// The `RuntimeFootprint` walk — see that struct's docs for the contract.
 pub fn needs_runtime(prog: &IrProgram) -> bool {
     use crate::ir::{InterpPart, IrExpr, IrStmt};
@@ -213,10 +294,13 @@ pub fn needs_runtime(prog: &IrProgram) -> bool {
         if *out {
             return;
         }
+        if stmt_pure_leaf(s) {
+            return;
+        }
         match s {
             // pure data / control flow — recurse into children
             IrStmt::Output { value, target, .. } => {
-                if target.is_some() {
+                if output_target_is_runtime(target.is_some()) {
                     *out = true; // `>&N`-style fd target
                 }
                 expr_needs(value, out);
@@ -385,6 +469,9 @@ pub fn needs_runtime(prog: &IrProgram) -> bool {
         if *out {
             return;
         }
+        if expr_pure_leaf(e) {
+            return;
+        }
         match e {
             IrExpr::Int(_) | IrExpr::Bool(_) | IrExpr::Str(..) | IrExpr::Var(..) => {}
             IrExpr::Index { key, .. } => expr_needs(key, out),
@@ -415,13 +502,7 @@ pub fn needs_runtime(prog: &IrProgram) -> bool {
                 // `a = [1,2,3]` does not by itself drag in the runtime —
                 // that verdict gates the runtime-free fast paths (a
                 // straight-line `print`s program can then lower natively).
-                let pure = matches!(
-                    func.as_str(),
-                    "builtin" | "exec" | "test" | "arith" | "getVar" | "param"
-                        | "arrayLen" | "arrayIndex" | "assign" | "return"
-                        | "break" | "continue" | "and"
-                        | "setArray" | "setArrayAppend"
-                );
+                let pure = pure_call_name(func.as_str());
                 if !pure {
                     *out = true;
                 }
@@ -446,6 +527,9 @@ pub fn needs_runtime(prog: &IrProgram) -> bool {
     fn arith_needs(a: &crate::ir::ArithAst, out: &mut bool) {
         use crate::ir::ArithAst;
         if *out {
+            return;
+        }
+        if arith_pure_leaf(a) {
             return;
         }
         match a {

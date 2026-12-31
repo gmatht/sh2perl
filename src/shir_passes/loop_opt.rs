@@ -50,6 +50,11 @@
 //! agnostic: every backend consumes the hoisted A1 (the rewrite is
 //! value-preserving by the guards above).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{
     is_mem_seam_call, mem_seam_target, scan_mem_seam_program, str_arg_at, ArithAst, IrExpr,
     IrProgram, IrStmt, InterpPart, MemSeamScan,
@@ -744,42 +749,80 @@ fn collect_arith_writes(a: &ArithAst, out: &mut HashSet<String>) {
 
 // ── guards ─────────────────────────────────────────────────────────────
 
-fn has_control_escape(stmts: &[IrStmt]) -> bool {
-    stmts.iter().any(|st| match st {
+/// A statement that is itself a loop/function control escape.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_control_escape_leaf(*st),
+))]
+fn is_control_escape_leaf(st: &IrStmt) -> bool {
+    matches!(
+        st,
         IrStmt::Break | IrStmt::Continue | IrStmt::Return(_) | IrStmt::Exit(_)
-        | IrStmt::Goto(_) | IrStmt::Die { .. } | IrStmt::Warn { .. } | IrStmt::Label(_) => true,
-        IrStmt::If { then, elsifs, else_, .. } => {
-            has_control_escape(then)
-                || elsifs.iter().any(|(_, b)| has_control_escape(b))
-                || has_control_escape(else_)
+        | IrStmt::Goto(_) | IrStmt::Die { .. } | IrStmt::Warn { .. } | IrStmt::Label(_)
+    )
+}
+
+fn has_control_escape(stmts: &[IrStmt]) -> bool {
+    stmts.iter().any(|st| {
+        if is_control_escape_leaf(st) {
+            return true;
         }
-        IrStmt::Case { clauses, .. } => clauses.iter().any(|c| has_control_escape(&c.body)),
-        IrStmt::Redirect { inner, .. } | IrStmt::Subshell(inner) | IrStmt::Background(inner) => {
-            has_control_escape(inner)
+        match st {
+            IrStmt::If { then, elsifs, else_, .. } => {
+                has_control_escape(then)
+                    || elsifs.iter().any(|(_, b)| has_control_escape(b))
+                    || has_control_escape(else_)
+            }
+            IrStmt::Case { clauses, .. } => clauses.iter().any(|c| has_control_escape(&c.body)),
+            IrStmt::Redirect { inner, .. } | IrStmt::Subshell(inner) | IrStmt::Background(inner) => {
+                has_control_escape(inner)
+            }
+            IrStmt::Try { body, excepts, else_body, finally_body } => {
+                has_control_escape(body)
+                    || excepts.iter().any(|e| has_control_escape(&e.body))
+                    || has_control_escape(else_body)
+                    || has_control_escape(finally_body)
+            }
+            IrStmt::For { body, .. } | IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } => {
+                has_control_escape(body)
+            }
+            IrStmt::Block(b) => has_control_escape(b),
+            _ => false,
         }
-        IrStmt::Try { body, excepts, else_body, finally_body } => {
-            has_control_escape(body)
-                || excepts.iter().any(|e| has_control_escape(&e.body))
-                || has_control_escape(else_body)
-                || has_control_escape(finally_body)
-        }
-        IrStmt::For { body, .. } | IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } => {
-            has_control_escape(body)
-        }
-        IrStmt::Block(b) => has_control_escape(b),
-        _ => false,
     })
+}
+
+/// A statement-level status call name observed by [`observes_status`].
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_observes_status_call(func@),
+))]
+fn observes_status_call(func: &str) -> bool {
+    func == "lastStatus"
+        || func == "lastexit"
+        || func == "status"
+        || func == "getStatus"
+        || func == "exitCode"
+}
+
+/// An expression-level status call name observed by [`expr_has_status`].
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_expr_status_call(func@),
+))]
+fn expr_status_call(func: &str) -> bool {
+    func == "lastStatus" || func == "lastexit" || func == "status" || func == "getStatus"
+}
+
+/// Is the arithmetic variable name the `$?` status pseudo-variable?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arith_status_var(n@),
+))]
+fn arith_status_var(n: &str) -> bool {
+    n == "?"
 }
 
 /// Does any statement in the remaining body OBSERVE `$?`?
 fn observes_status(stmts: &[IrStmt]) -> bool {
     stmts.iter().any(|st| match st {
-        IrStmt::Expr(IrExpr::Call { func, .. }) => {
-            matches!(
-                func.as_str(),
-                "lastStatus" | "lastexit" | "status" | "getStatus" | "exitCode"
-            )
-        }
+        IrStmt::Expr(IrExpr::Call { func, .. }) => observes_status_call(func.as_str()),
         IrStmt::Output { value, .. } | IrStmt::Assign { expr: value, .. } => expr_has_status(value),
         _ => false,
     })
@@ -796,8 +839,7 @@ fn expr_has_status(e: &IrExpr) -> bool {
         }
         IrExpr::Arith(a, _) => arith_has_status(a),
         IrExpr::Call { func, args } => {
-            matches!(func.as_str(), "lastStatus" | "lastexit" | "status" | "getStatus")
-                || args.iter().any(expr_has_status)
+            expr_status_call(func.as_str()) || args.iter().any(expr_has_status)
         }
         _ => false,
     }
@@ -805,7 +847,7 @@ fn expr_has_status(e: &IrExpr) -> bool {
 
 fn arith_has_status(a: &ArithAst) -> bool {
     match a {
-        ArithAst::Var(n) => n == "?",
+        ArithAst::Var(n) => arith_status_var(n.as_str()),
         ArithAst::Num(_) | ArithAst::Ident(_) | ArithAst::Sizeof(_) => false,
         ArithAst::Index { key, .. } => arith_has_status(key),
         ArithAst::Bin { lhs, rhs, .. } => arith_has_status(lhs) || arith_has_status(rhs),
@@ -865,7 +907,7 @@ fn hoist_group_len(
         collect_stmt_reads(st, fns, &mut reads);
         let reads_ok = reads
             .iter()
-            .all(|r| r != "*" && (!writer_count.contains_key(r) || g_writes.contains(r) || r == "?"));
+            .all(|r| hoist_read_is_invariant(r, writer_count.contains_key(r), g_writes.contains(r)));
         if !reads_ok {
             break;
         }
@@ -875,7 +917,7 @@ fn hoist_group_len(
         let writes_ok = writes.iter().all(|t| {
             let total = writer_count.get(t).copied().unwrap_or(0);
             let in_group = g_writes.contains(t);
-            total == (usize::from(in_group) + 1)
+            hoist_write_is_unclobbered(total, in_group)
         });
         if !writes_ok {
             break;
@@ -885,7 +927,7 @@ fn hoist_group_len(
         group_ends = i + 1;
     }
 
-    if group_ends == 0 || group_ends >= body.len() {
+    if !hoist_group_bounds_ok(group_ends, body.len()) {
         return 0;
     }
     if has_control_escape(body) {
@@ -893,7 +935,7 @@ fn hoist_group_len(
     }
     let group_has_call = body[..group_ends]
         .iter()
-        .any(|s| matches!(s, IrStmt::Expr(IrExpr::Call { func, .. }) if func == "exec" || func == "fnCall"));
+        .any(|s| matches!(s, IrStmt::Expr(IrExpr::Call { func, .. }) if hoist_group_call_function(func)));
     // a hoisted group must not include the ONLY statement that would make
     // the loop terminate — guaranteed by `group_ends < body.len()`, but a
     // full-body group is additionally blocked above.
@@ -902,6 +944,44 @@ fn hoist_group_len(
         return 0;
     }
     group_ends
+}
+
+/// One read in the group is invariant: not the wildcard, and either
+/// unassigned in the body, assigned by an earlier group member, or `$?`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_hoist_read_is_invariant(read@, in_writer_count, in_group),
+))]
+fn hoist_read_is_invariant(read: &str, in_writer_count: bool, in_group: bool) -> bool {
+    read != "*" && (!in_writer_count || in_group || read == "?")
+}
+
+/// One target is unclobbered outside the group: its total writer count is
+/// exactly its own write plus one more group write when already in the group.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_hoist_write_is_unclobbered(total as int, in_group),
+))]
+fn hoist_write_is_unclobbered(total: usize, in_group: bool) -> bool {
+    if in_group {
+        total == 2
+    } else {
+        total == 1
+    }
+}
+
+/// The hoisted group is non-empty and a strict subset of the loop body.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_hoist_group_bounds_ok(group_ends as int, body_len as int),
+))]
+fn hoist_group_bounds_ok(group_ends: usize, body_len: usize) -> bool {
+    group_ends > 0 && group_ends < body_len
+}
+
+/// A call that makes the hoisted group observable for `$?` status order.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_hoist_group_call_function(func@),
+))]
+fn hoist_group_call_function(func: &str) -> bool {
+    func == "exec" || func == "fnCall"
 }
 
 fn stmt_hoistable(st: &IrStmt, fns: &HashMap<String, FnInfo>) -> bool {

@@ -171,6 +171,7 @@ pub mod interval; // generic integer intervals (bash wrapping + Python floor-mod
 pub mod bigint_range; // exact unbounded intervals for the Python reading (past i128, no wrapping)
 pub mod used_before_decl; // use-before-declaration lint (the "definitely uninitialized" dataflow)
 pub mod decl_defaults; // which names a renderer must bind a default for (consumes used_before_decl)
+pub mod gpu_lift;
 pub mod definedor_hoist; // v136: bind a `DefinedOr` subject to an IR temp so it is evaluated once
 
 pub use context::PassContext;

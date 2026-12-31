@@ -38,6 +38,9 @@
 
 use crate::ir::{ArithAst, IrProgram, IrStmt};
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use super::{PassContext, Transform};
 
 pub struct FrontendIntLift;
@@ -117,14 +120,38 @@ fn count_writes(prog: &IrProgram) -> std::collections::HashMap<String, usize> {
     out
 }
 
+/// HashSet membership as a trusted contract under Verus (std HashSet is
+/// not modelled); normal builds call `contains` directly.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_set_contains(set, name@),
+))]
+fn set_contains(set: &std::collections::HashSet<String>, name: &str) -> bool {
+    set.contains(name)
+}
+
+/// The literal arithmetic operators the pass folds. Trusted string table;
+/// normal builds use the same `matches!` test.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_add_sub_mul(op@),
+))]
+fn is_add_sub_mul(op: &str) -> bool {
+    matches!(op, "+" | "-" | "*")
+}
+
 /// Does this arith tree mention anything that is not a literal or an
 /// INT-typed name?
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_arith_is_int(*ast, ints),
+    decreases *ast,
+))]
 fn arith_is_int(ast: &ArithAst, ints: &std::collections::HashSet<String>) -> bool {
     match ast {
         ArithAst::Num(_) => true,
-        ArithAst::Var(n) | ArithAst::Ident(n) => ints.contains(n),
+        ArithAst::Var(n) | ArithAst::Ident(n) => set_contains(ints, n),
         ArithAst::Bin { op, lhs, rhs } => {
-            matches!(op.as_str(), "+" | "-" | "*")
+            is_add_sub_mul(op.as_str())
                 && arith_is_int(lhs, ints)
                 && arith_is_int(rhs, ints)
         }
@@ -134,17 +161,38 @@ fn arith_is_int(ast: &ArithAst, ints: &std::collections::HashSet<String>) -> boo
 
 /// Evaluate an arith tree already proven `arith_is_int`. `None` on
 /// overflow (the value is then left to the renderer's own arithmetic).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures match r {
+        Some(v) => match crate::spec_arith_eval(*ast) {
+            Some(s) => s == v@,
+            None => false,
+        },
+        None => crate::spec_arith_eval(*ast) is None,
+    },
+    decreases *ast,
+))]
 fn arith_eval(ast: &ArithAst) -> Option<i64> {
     match ast {
         ArithAst::Num(n) => Some(*n),
         ArithAst::Bin { op, lhs, rhs } => {
-            let l = arith_eval(lhs)?;
-            let r = arith_eval(rhs)?;
-            match op.as_str() {
-                "+" => l.checked_add(r),
-                "-" => l.checked_sub(r),
-                "*" => l.checked_mul(r),
-                _ => None,
+            let l = match arith_eval(lhs) {
+                Some(v) => v,
+                None => return None,
+            };
+            let r = match arith_eval(rhs) {
+                Some(v) => v,
+                None => return None,
+            };
+            if is_add_sub_mul(op.as_str()) {
+                if op.as_str() == "+" {
+                    l.checked_add(r)
+                } else if op.as_str() == "-" {
+                    l.checked_sub(r)
+                } else {
+                    l.checked_mul(r)
+                }
+            } else {
+                None
             }
         }
         _ => None,

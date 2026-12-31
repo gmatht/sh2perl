@@ -11796,6 +11796,11 @@ export function evalArith(src, sh) {
   // what every baked subscript — `args[i]`, `matrix[$r]` — pays through
   // arrayIndex/getVar/setVar).
   const raw = String(src);
+  const bashForm = raw.replace(/\$(\d+)/g, (_, n) => sh.getVar(n) ?? '');
+  const trimmed = bashForm.trim();
+  if (trimmed !== '' && trimmed !== raw.trim()) {
+    evalArithGeneral(trimmed, sh);
+  }
   const fast = arithFast(raw, sh);
   if (fast !== undefined) return fast;
   return evalArithGeneral(raw, sh);

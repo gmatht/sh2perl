@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: loop_opt
-# source sha: loop_opt=e85e7c50ae99  proof sha: 246708486f86
+# source sha: loop_opt=5bb857e858b5  proof sha: 246708486f86
 
 [pins]
 pin pin_arith_hoists -> test invariant_arith_hoists_counter_arith_stays: MAPPED

@@ -36,6 +36,11 @@
 //! and tests/goto_restructure_e2e.rs (the Go frontend's own gotos, against
 //! native `go run`).
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::*;
 use crate::shir_passes::{PassContext, Transform};
 
@@ -56,12 +61,21 @@ impl Transform for RestructureGoto {
 
 // ── helpers ─────────────────────────────────────────────────────────
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_quoted_str(s@, r),
+))]
 fn st(s: &str) -> IrExpr {
     IrExpr::Str(s.to_string(), StrStyle::DoubleQuoted)
 }
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_var_expr(name@, r),
+))]
 fn var(name: &str) -> IrExpr {
     IrExpr::Var(name.to_string(), None)
 }
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_assign_stmt_ok(name@, value, r),
+))]
 fn assign_stmt(name: &str, value: IrExpr) -> IrStmt {
     IrStmt::Assign {
         targets: vec![AssignTarget {
@@ -73,6 +87,9 @@ fn assign_stmt(name: &str, value: IrExpr) -> IrStmt {
         asm: None,
     }
 }
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_break_stmt(r),
+))]
 fn break_stmt() -> IrStmt {
     IrStmt::Expr(IrExpr::Call {
         func: "break".to_string(),
@@ -81,11 +98,108 @@ fn break_stmt() -> IrStmt {
 }
 /// The canonical `while true` condition — exec the `true` builtin, the
 /// same shape the shell parser produces for an empty while condition.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_truthy_expr(r),
+))]
 fn truthy() -> IrExpr {
     IrExpr::Call {
         func: "exec".to_string(),
         args: vec![st("true")],
     }
+}
+/// The exit arm appended to a backward guarded loop body:
+/// `if (cond) {} else { break }` (the model's `Branch([], [Brk])`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_backward_guard_if(cond, r),
+))]
+fn backward_guard_if(cond: IrExpr) -> IrStmt {
+    IrStmt::If {
+        cond,
+        then: vec![],
+        elsifs: vec![],
+        else_: vec![break_stmt()],
+    }
+}
+/// The forward guarded inversion: `if (cond) {} else { skipped }`
+/// (the model's `Branch([], skip)`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_forward_inverted_if(cond, skipped@, r),
+))]
+fn forward_inverted_if(cond: IrExpr, skipped: Vec<IrStmt>) -> IrStmt {
+    IrStmt::If {
+        cond,
+        then: vec![],
+        elsifs: vec![],
+        else_: skipped,
+    }
+}
+/// The unconditional loop wrapper (the model's `Loop(body)`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_while_true(body@, r),
+))]
+fn while_true(body: Vec<IrStmt>) -> IrStmt {
+    IrStmt::While {
+        cond: truthy(),
+        body,
+    }
+}
+/// The conditional loop wrapper (the model's `CondLoop(body)`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_cond_while(cond, body@, r),
+))]
+fn cond_while(cond: IrExpr, body: Vec<IrStmt>) -> IrStmt {
+    IrStmt::While { cond, body }
+}
+/// The dead-region wrapper for a forward skip (the model's `Dead(skipped)`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_dead_region_if(skipped@, r),
+))]
+fn dead_region_if(skipped: Vec<IrStmt>) -> IrStmt {
+    IrStmt::If {
+        cond: IrExpr::Str("false".to_string(), StrStyle::DoubleQuoted),
+        then: vec![],
+        elsifs: vec![],
+        else_: skipped,
+    }
+}
+/// The outer-loop guard for a nested flag exit: `if (flag) { break }`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_flag_guard_if(flag@, r),
+))]
+fn flag_guard_if(flag: &str) -> IrStmt {
+    IrStmt::If {
+        cond: var(flag),
+        then: vec![break_stmt()],
+        elsifs: vec![],
+        else_: vec![],
+    }
+}
+/// The guarded tail after a nested exit: `if (flag) {} else { tail }`
+/// (the model's `FlagGuard(tail)`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_flag_tail_guard_if(flag@, tail@, r),
+))]
+fn flag_tail_guard_if(flag: &str, tail: Vec<IrStmt>) -> IrStmt {
+    IrStmt::If {
+        cond: var(flag),
+        then: vec![],
+        elsifs: vec![],
+        else_: tail,
+    }
+}
+/// The nested-exit flag set: `flag = 1` (the model's `FlagSet`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_flag_set_stmt(flag@, r),
+))]
+fn flag_set_stmt(flag: &str) -> IrStmt {
+    assign_stmt(flag, st("1"))
+}
+/// The nested-exit flag clear at the label: `flag = 0` (`FlagClear`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_flag_clear_stmt(flag@, r),
+))]
+fn flag_clear_stmt(flag: &str) -> IrStmt {
+    assign_stmt(flag, st("0"))
 }
 /// Fresh flag variable name (unique across the whole program run).
 fn fresh_flag(label: &str, n: &mut usize) -> String {
@@ -213,7 +327,7 @@ fn restructure_pass(stmts: &mut Vec<IrStmt>, n: &mut usize) -> bool {
                             let mut body: Vec<IrStmt> =
                                 then[..then.len() - 1].to_vec();
                             restructure_stmts(&mut body, n);
-                            let while_stmt = IrStmt::While { cond, body };
+                            let while_stmt = cond_while(cond, body);
                             stmts[*lpos] = IrStmt::Block(vec![while_stmt]);
                             stmts.remove(i);
                             return true;
@@ -276,10 +390,7 @@ fn handle_bare_goto(stmts: &mut Vec<IrStmt>, gpos: usize, lpos: usize, _n: &mut 
         };
         let mut span: Vec<IrStmt> = stmts.drain(lpos + 1..gpos).collect();
         let converted = convert_successor_exits(&mut span, successor_label.as_deref());
-        let while_stmt = IrStmt::While {
-            cond: truthy(),
-            body: span,
-        };
+        let while_stmt = while_true(span);
         // after the drain the list is [Label, Goto] at lpos, lpos+1 —
         // the splice must use the POST-drain positions (the old
         // `lpos..=gpos` panicked for any non-empty loop body: a real
@@ -320,16 +431,8 @@ fn handle_guarded_goto(
         // (portable: DoWhile is Perl-only, the ESTree renderer refuses
         // it). Successor-label exits inside the span fold to `break`.
         let _converted = convert_successor_exits(&mut span, successor_label.as_deref());
-        span.push(IrStmt::If {
-            cond,
-            then: vec![],
-            elsifs: vec![],
-            else_: vec![break_stmt()],
-        });
-        let replaced = IrStmt::While {
-            cond: truthy(),
-            body: span,
-        };
+        span.push(backward_guard_if(cond));
+        let replaced = while_true(span);
         stmts.splice(lpos..=lpos + 1, [replaced]);
         // after the splice the successor label (if any) sits at lpos+1
         if !matches!(&stmts.get(lpos + 1), Some(IrStmt::Label(_))) {
@@ -344,12 +447,7 @@ fn handle_guarded_goto(
     } else {
         // forward: `if (c) goto L; skip; L:` -> `if (c) {} else { skip }`
         let skipped: Vec<IrStmt> = stmts.drain(i + 1..lpos).collect();
-        let new_if = IrStmt::If {
-            cond,
-            then: vec![],
-            elsifs: vec![],
-            else_: skipped,
-        };
+        let new_if = forward_inverted_if(cond, skipped);
         // after the drain the label sits at i+1
         stmts.splice(i..=i + 1, [new_if]);
         true
@@ -416,6 +514,9 @@ fn find_nested(root: &IrStmt, top_idx: usize, labels: &[(String, usize)]) -> Opt
 /// `break`). Blocks/Subshells/Functions have a `body` too, but a `break`
 /// inside them targets an enclosing loop of the SOURCE, not the node —
 /// so they must never be recorded as loop steps or receive a guard.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_loop_stmt(*s),
+))]
 fn is_loop_stmt(s: &IrStmt) -> bool {
     matches!(
         s,
@@ -609,15 +710,7 @@ fn handle_nested(stmts: &mut Vec<IrStmt>, hit: Hit, n: &mut usize) -> bool {
             // by construction, so a jump inside it can never be taken.
             strip_jumps(&mut skipped);
             if !skipped.is_empty() {
-                list.insert(
-                    from,
-                    IrStmt::If {
-                        cond: IrExpr::Str("false".to_string(), StrStyle::DoubleQuoted),
-                        then: vec![],
-                        elsifs: vec![],
-                        else_: skipped,
-                    },
-                );
+                list.insert(from, dead_region_if(skipped));
             }
         }
         return true;
@@ -625,7 +718,7 @@ fn handle_nested(stmts: &mut Vec<IrStmt>, hit: Hit, n: &mut usize) -> bool {
     let flag = fresh_flag(&hit.label, n);
     // 1. replace the goto with `flag = 1; break`
     let final_list = descend_mut(stmts, &hit.path);
-    final_list[hit.goto_index] = assign_stmt(&flag, st("1"));
+    final_list[hit.goto_index] = flag_set_stmt(&flag);
     final_list.insert(hit.goto_index + 1, break_stmt());
     // 2. guard every outer LOOP body (skip the innermost — its break is
     //    already in place). The parent at each `step` may be a Block
@@ -642,12 +735,7 @@ fn handle_nested(stmts: &mut Vec<IrStmt>, hit: Hit, n: &mut usize) -> bool {
             continue;
         }
         let body = descend_loop_body_mut(stmts, &hit.path, *step);
-        body.push(IrStmt::If {
-            cond: var(&flag),
-            then: vec![break_stmt()],
-            elsifs: vec![],
-            else_: vec![],
-        });
+        body.push(flag_guard_if(&flag));
     }
     // 2b. GUARD THE TAIL between the goto and its label. After the
     //     innermost `break` unwinds, every statement that sits between
@@ -689,12 +777,7 @@ fn handle_nested(stmts: &mut Vec<IrStmt>, hit: Hit, n: &mut usize) -> bool {
         // (which is exactly what an immediate exit needs — the loop body
         // already broke out, and the flag must be consumed once).
         let tail: Vec<IrStmt> = stmts.drain(aidx + 1..lpos_now).collect();
-        let guarded = IrStmt::If {
-            cond: var(&flag),
-            then: vec![],
-            elsifs: vec![],
-            else_: tail,
-        };
+        let guarded = flag_tail_guard_if(&flag, tail);
         stmts.insert(aidx + 1, guarded);
     }
     // clear the flag where the label was (fall-through entry point)
@@ -702,7 +785,7 @@ fn handle_nested(stmts: &mut Vec<IrStmt>, hit: Hit, n: &mut usize) -> bool {
         .iter()
         .position(|s| matches!(s, IrStmt::Label(nm) if nm == &hit.label));
     if let Some(lp) = lpos_after {
-        stmts[lp] = assign_stmt(&flag, st("0"));
+        stmts[lp] = flag_clear_stmt(&flag);
     }
     true
 }
