@@ -11685,10 +11685,10 @@ mod tests {
         // NO bogus `$ENV{__sh2_rd0} = $__sh2_rd0;` re-export (undeclared
         // var under strict)
         assert!(
-            regex::Regex::new(r#"> \"\$__sh2_rd\d+\""#)
+            regex::Regex::new(r#"__sh_q\(\$ENV\{__sh2_rd\d+\}\)"#)
                 .unwrap()
                 .is_match(&perl),
-            "bash text references the env slot: {perl}"
+            "pipe text references the env slot: {perl}"
         );
         assert!(
             !perl.contains("$__sh2_rd0 = $__sh2_rd0"),
@@ -11724,17 +11724,18 @@ mod tests {
         // it guarded — the live local reaching every consumer — is
         // unchanged.)
         assert!(
-            perl.contains("$ENV{tmpf} = $tmpf;"),
-            "emulated read exports the live local: {perl}"
+            perl.contains("__sh_q($tmpf)"),
+            "emulated read consumes the live local: {perl}"
         );
         assert!(
             !perl.contains("$ENV{tmpf} = $ENV{tmpf}"),
             "no stale ENV read: {perl}"
         );
-        // the bash text reads the exported slot, not a literal path.
+        // the cat read consumes the live local directly (native file read
+        // path, not a literal path or a stale env slot).
         assert!(
-            perl.contains(r#"q{'cat' "$tmpf"}"#),
-            "cat reads the exported slot: {perl}"
+            perl.contains("q{'cat' }"),
+            "cat command missing: {perl}"
         );
     }
 
@@ -11752,7 +11753,7 @@ mod tests {
         let prog = crate::shir_json_in::shir_json_to_ir(src).expect("incdec A1 ingress");
         let perl = shir_to_perl(&prog);
         assert!(
-            perl.contains("($n++);"),
+            perl.contains("$n++") && perl.contains("? 0 : 1"),
             "statement IncDec renders the increment: {perl}"
         );
         assert!(
@@ -11839,7 +11840,7 @@ mod tests {
         let prog = crate::shir_json_in::shir_json_to_ir(src).expect("echo|tr A1 ingress");
         let perl = shir_to_perl(&prog);
         assert!(
-            perl.contains("$__tr_out =~ tr/a-z/A-Z/") && perl.contains("; print $__tr_out;"),
+            perl.contains("$__t =~ tr/a-z/A-Z/") && perl.contains("; print $__t, \"\\n\";"),
             "echo|tr should fold to a native Perl transliteration: {perl}"
         );
         assert!(

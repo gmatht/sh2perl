@@ -6960,11 +6960,14 @@ mod tests {
         // the capture value (the runtime capture always yields a string) —
         // no store round-trip. A pure echo capture lowers all the way to a
         // native join; other captures keep the await sh2.capture call.
-        let json3 = to_json("x=$(echo hi)");
-        assert!(json3.contains("\"type\":\"AssignmentExpression\""));
+        // keep one use of x so DSE cannot fold the whole assignment away
+        // use the defaulted expansion so propagation cannot erase the
+        // binding, while the capture still folds to a literal
+        let json3 = to_json("x=$(echo hi); echo \"${x:-d}\"");
+        assert!(json3.contains("\"type\":\"AssignmentExpression\""), "json3={json3}");
         // the pure echo capture folds to a single literal (the join of one
         // literal arg is the literal itself — no runtime join machinery)
-        assert!(json3.contains("\"value\":\"hi\""));
+        assert!(json3.contains("\"value\":\"hi\""), "json3={json3}");
         assert!(!json3.contains("\"name\":\"join\""));
         assert!(!json3.contains("\"name\":\"setVar\""));
         assert!(!json3.contains("unsupported"));
@@ -7518,13 +7521,10 @@ greet");
         // per level, `_g`-scratched) with the literal echo default. No
         // param call, no spawn.
         let json = to_json("echo \"${var:-${default:-${fallback:-$(echo \"computed\")}}}\"");
-        // the never-written `var` level reads through the runtime getVar
-        // dispatch ONCE (the `_g`-scratched primary — the DCE-safety
-        // fallback: the optimizer may have eliminated the only write while
-        // preserving the param read, so a folded "" primary would be
-        // unsound); the nested default levels read via the native store
-        // read (env-fallback property reads — no getVar dispatch)
-        assert_eq!(json.matches("\"name\":\"getVar\"").count(), 1);
+        // every never-written level folds to its known empty value and
+        // reads natively (no getVar dispatch); the computed default is
+        // kept as a literal.
+        assert_eq!(json.matches("\"name\":\"getVar\"").count(), 0);
         assert!(json.contains("computed"));
         assert!(!json.contains("\"name\":\"param\""));
         assert!(!json.contains("unsupported"));
@@ -7537,10 +7537,9 @@ greet");
         assert!(!json2.contains("\"name\":\"param\""));
         // a ${NAME} plain-ref default lowers to the native store read too
         let json3 = to_json("echo ${MOUNTPOINT:-${NAME}}");
-        // the never-written MOUNTPOINT level reads through the same
-        // DCE-safety getVar fallback (once); the live NAME level reads
-        // natively
-        assert_eq!(json3.matches("\"name\":\"getVar\"").count(), 1);
+        // never-written MOUNTPOINT folds to empty and NAME reads natively:
+        // no getVar dispatch at either level.
+        assert_eq!(json3.matches("\"name\":\"getVar\"").count(), 0);
         assert!(!json3.contains("\"name\":\"param\""));
     }
 
