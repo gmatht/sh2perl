@@ -846,4 +846,3 @@ mod tests {
         assert!(matches!(prog.stmts[0], IrStmt::Expr(_)));
     }
 }
-pub mod shader_exact;

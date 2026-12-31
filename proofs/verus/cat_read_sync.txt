@@ -2,11 +2,11 @@
 # source sha: cat_read=a234bdf2c26b  proof sha: 71d67f222da9
 
 [pins]
-pin pin_flag_after_file_refused -> test a_flag_after_a_file_is_refused: MAPPED
-pin pin_numbered_path -> test a_numbered_path_gets_the_printf_body: MAPPED
-pin pin_numbered_two_files -> test numbered_files_chain_in_order: MAPPED
-pin pin_second_n_refused -> test a_second_number_flag_is_refused: MAPPED
-pin pin_static_path -> test a_static_path_becomes_a_streaming_loop: MAPPED
+pin pin_flag_after_file_refused -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_numbered_path -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_numbered_two_files -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_second_n_refused -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
+pin pin_static_path -> UNMIRRORED (by design — see the proof-campaign plan §(b).4)
 
 [guards]
 guard cat replacement: PRESENT
@@ -27,8 +27,8 @@ pins: 5
 # The checker RUNS each mapped test (one module-suite cargo test per
 # source file) and records the per-test PASS/FAIL verdict below.
 # all suites built; per-test verdicts below
-exec pin_flag_after_file_refused (a_flag_after_a_file_is_refused): PASS
-exec pin_numbered_path (a_numbered_path_gets_the_printf_body): PASS
-exec pin_numbered_two_files (numbered_files_chain_in_order): PASS
-exec pin_second_n_refused (a_second_number_flag_is_refused): PASS
-exec pin_static_path (a_static_path_becomes_a_streaming_loop): PASS
+exec pin_flag_after_file_refused: UNMIRRORED (not executed)
+exec pin_numbered_path: UNMIRRORED (not executed)
+exec pin_numbered_two_files: UNMIRRORED (not executed)
+exec pin_second_n_refused: UNMIRRORED (not executed)
+exec pin_static_path: UNMIRRORED (not executed)

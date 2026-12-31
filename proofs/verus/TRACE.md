@@ -196,7 +196,6 @@ one, add a guard arm and a `SYNCS` line (see tranche 34 in `VERUS.md`).
 - `string_accumulator.rs` — `string_accumulator.rs:22:40`
 - `sync_ok_loops.rs` — `sync_ok_loops.rs:39:40`
 - `terminator_binop.rs` — `terminator_binop.rs:19:40`
-- `test_lowering_stmt.rs` — `test_lowering_stmt.rs:18:40`
 - `text_capture_fold.rs` — `text_capture_fold.rs:43:40`
 - `text_ops_decisions_spec.rs` — `text_ops_decisions_spec.rs:17:40`
 - `text_ops_field_spec.rs` — `text_ops_field_spec.rs:24:40`

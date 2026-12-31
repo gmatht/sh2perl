@@ -31,11 +31,17 @@
 //!   a pipeline stage wrapper) is refused. The append/dup/compound classes
 //!   are W7's later RunSpec-as-value work, not this cut.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::*;
+
 use crate::ir::{InterpPart, IrExpr, IrRedirect, IrStmt, StrStyle};
 use crate::transforms::type_query::is_bash_builtin;
 
 /// A statement that is a plain process run plus representable redirections.
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(verus_only), derive(Debug, Clone, PartialEq))]
+#[cfg_attr(verus_only, derive(Clone))]
 pub struct RunSpec {
     /// The command and its words. The HEAD is always a literal `Str` (the
     /// builtin check reads it); a word after it may be a value, which the
@@ -53,7 +59,8 @@ pub struct RunSpec {
     pub stderr_append: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(verus_only), derive(Debug, Clone, PartialEq))]
+#[cfg_attr(verus_only, derive(Clone))]
 pub enum StderrTarget {
     MergeStdout,
     /// `2> file` — the child's diagnostics go to this path. A capture can
@@ -62,7 +69,8 @@ pub enum StderrTarget {
     File(IrExpr),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(verus_only), derive(Debug, Clone, PartialEq))]
+#[cfg_attr(verus_only, derive(Clone))]
 pub enum StdinPayload {
     HereString(IrExpr),
     /// `<<EOF` / `<<'EOF'` — the body (which already ends in `\n`) is the
@@ -73,7 +81,8 @@ pub enum StdinPayload {
     File(IrExpr),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(verus_only), derive(Debug, Clone, PartialEq))]
+#[cfg_attr(verus_only, derive(Clone))]
 pub struct StdoutTarget {
     pub path: IrExpr,
     pub append: bool,
@@ -82,9 +91,18 @@ pub struct StdoutTarget {
 impl RunSpec {
     /// The command word: literal, because every rule about the head (`is a
     /// bash builtin`, `is a rewritten word`) is decided on its text.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures match r {
+            Some(s) => crate::spec_head(self.argv@) == Some(s@),
+            None => crate::spec_head(self.argv@) is None,
+        },
+    ))]
     pub fn head(&self) -> Option<&str> {
-        match self.argv.first() {
-            Some(IrExpr::Str(c, _)) => Some(c.as_str()),
+        if self.argv.is_empty() {
+            return None;
+        }
+        match &self.argv[0] {
+            IrExpr::Str(c, _) => Some(c.as_str()),
             _ => None,
         }
     }
@@ -92,6 +110,9 @@ impl RunSpec {
     /// The whole argv as literal strings, or `None` when any word is a value
     /// (or a word the shell still rewrites): only the builtin-head rule needs
     /// this, because bash's `echo` and a system `echo` differ for options.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures crate::spec_literal_words_match(self.argv@, r),
+    ))]
     pub fn literal(&self) -> Option<Vec<String>> {
         literal_words(&self.argv)
     }
@@ -101,22 +122,32 @@ impl RunSpec {
     /// run; and a stderr merge needs the `__sh_cap` arm, which takes `__err`
     /// — the FILE-stdin spelling goes through `__sh_cap_file`, which has no
     /// stderr channel. Everything else keeps the shell text.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r == crate::spec_is_capture(self.stdout, self.argv@, self.stderr, self.stdin),
+    ))]
     pub fn is_capture(&self) -> bool {
-        self.stdout.is_none()
-            && !self
-                .argv
-                .iter()
-                .any(|w| matches!(w, IrExpr::Str(s, _) if s.is_empty()))
-            // A stderr FILE beside a herestring/heredoc payload has no helper
-            // (`__sh_here` has no stderr channel and `__sh_cap`'s `__err` is a
-            // merge, not a file), so that shape keeps the shell text. A file
-            // stdin with a stderr file/merge is a capture: `__sh_cap_file`
-            // carries both (M6c).
-            && !(matches!(self.stderr, Some(StderrTarget::File(_)))
-                && matches!(
-                    self.stdin,
-                    Some(StdinPayload::HereString(_)) | Some(StdinPayload::Heredoc(_))
-                ))
+        let mut has_empty = false;
+        let mut i = 0;
+        #[cfg_attr(verus_only, verus_spec(invariant
+            0 <= i <= self.argv@.len(),
+            has_empty == crate::spec_argv_has_empty_prefix(self.argv@, i as int),
+            decreases self.argv@.len() - i,
+        ))]
+        while i < self.argv.len() {
+            if matches!(&self.argv[i], IrExpr::Str(s, _) if s.is_empty()) {
+                has_empty = true;
+            }
+            i += 1;
+        }
+        proof! {
+            assert(has_empty == crate::spec_argv_has_empty(self.argv@));
+        };
+        let stderr_file = matches!(self.stderr, Some(StderrTarget::File(_)));
+        let payload = matches!(
+            self.stdin,
+            Some(StdinPayload::HereString(_)) | Some(StdinPayload::Heredoc(_))
+        );
+        self.stdout.is_none() && !has_empty && !(stderr_file && payload)
     }
 }
 
@@ -125,8 +156,99 @@ impl RunSpec {
 /// bash), and a leading `~` is tilde expansion; neither is an argv word, so
 /// passing either to `subprocess` runs a literal `\x01SH2GLOB\x01…`/`~…`
 /// path that no file has.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_has_glob_marker(s@),
+))]
+fn has_glob_marker(s: &str) -> bool {
+    s.contains("\u{1}SH2GLOB\u{1}")
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_str_starts_tilde(s@),
+))]
+fn starts_tilde(s: &str) -> bool {
+    s.starts_with('~')
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (a@ == b@),
+))]
+fn str_eq(a: &str, b: &str) -> bool {
+    a == b
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_str_starts_amp(s@),
+))]
+fn str_starts_amp(s: &str) -> bool {
+    s.starts_with('&')
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_str_starts_dash(s@),
+))]
+fn str_starts_dash(s: &str) -> bool {
+    s.starts_with('-')
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_str_contains_bs(s@),
+))]
+fn str_contains_bs(s: &str) -> bool {
+    s.contains('\\')
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_word_tail_ok(*w),
+))]
+fn word_tail_ok(w: &IrExpr) -> bool {
+    match w {
+        IrExpr::Str(s, _) => !starts_tilde(s),
+        _ => true,
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_target_starts_amp(*t),
+))]
+fn target_starts_amp(t: &IrExpr) -> bool {
+    match t {
+        IrExpr::Str(s, _) => str_starts_amp(s),
+        _ => false,
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_target_is_amp1(*t),
+))]
+fn target_is_amp1(t: &IrExpr) -> bool {
+    match t {
+        IrExpr::Str(s, _) => str_eq(s, "&1"),
+        _ => false,
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_target_bad_input(*t),
+))]
+fn target_bad_input(t: &IrExpr) -> bool {
+    match t {
+        IrExpr::Str(s, _) => str_starts_amp(s) || is_rewritten_word(s),
+        _ => false,
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_is_rewritten_word(s@),
+))]
 fn is_rewritten_word(s: &str) -> bool {
-    s.contains("\u{1}SH2GLOB\u{1}") || s.starts_with('~')
+    has_glob_marker(s) || starts_tilde(s)
 }
 
 /// A `$` reference in a heredoc body: its name and the index just past it.
@@ -138,6 +260,7 @@ fn is_rewritten_word(s: &str) -> bool {
 /// forms only; any operator (`${v:-d}`, `${#v}`, `${v/a/b}`), a command
 /// substitution (`$( … )`), arithmetic (`$(( … ))`) or a backtick is refused
 /// — that body would need a parser, so it keeps the shell.
+#[cfg_attr(verus_only, verus_verify(external_body))]
 fn heredoc_param(chars: &[char], i: usize) -> Option<(String, usize)> {
     let c = *chars.get(i)?;
     // `$( … )` is a command substitution and `$(( … ))` arithmetic: both
@@ -194,6 +317,7 @@ fn heredoc_param(chars: &[char], i: usize) -> Option<(String, usize)> {
 /// The expansion target is spelled `getVar(name)` — the same read the rest of
 /// the IR uses — so `$?`, `$1`, `$#` and a plain variable keep their native
 /// readings instead of a second, divergent expansion table.
+#[cfg_attr(verus_only, verus_verify(external_body))]
 pub fn heredoc_payload(r: &IrRedirect) -> Option<IrExpr> {
     let body = match &r.target {
         IrExpr::Str(s, _) => s.as_str(),
@@ -269,13 +393,49 @@ pub fn heredoc_payload(r: &IrRedirect) -> Option<IrExpr> {
 
 /// An argv whose every word is literal text: `None` as soon as one is a
 /// value or a word the shell would still rewrite (a glob splice, `~file`).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures crate::spec_literal_words_match(argv@, r),
+))]
 fn literal_words(argv: &[IrExpr]) -> Option<Vec<String>> {
-    argv.iter()
-        .map(|w| match w {
-            IrExpr::Str(s, _) if !is_rewritten_word(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect()
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= argv@.len(),
+        out@.len() == i,
+        forall|j: int| 0 <= j < i
+            ==> crate::spec_word_is_plain(argv@[j])
+                && out@[j]@ == crate::spec_word_text(argv@[j]),
+        decreases argv@.len() - i,
+    ))]
+    while i < argv.len() {
+        match &argv[i] {
+            IrExpr::Str(s, _) if !is_rewritten_word(s) => {
+                proof! {
+                    assert(crate::spec_word_is_plain(argv@[i as int]));
+                    assert(out@.len() == i as int);
+                };
+                out.push(s.clone());
+            }
+            _ => {
+                proof! {
+                    assert(argv@.len() > i as int);
+                    assert(!crate::spec_word_is_plain(argv@[i as int]));
+                    assert(exists|j: int| 0 <= j < argv@.len()
+                        && !crate::spec_word_is_plain(argv@[j]));
+                };
+                return None;
+            }
+        }
+        i += 1;
+    }
+    proof! {
+        assert(i as int == argv@.len());
+        assert(out@.len() == argv@.len());
+        assert(forall|j: int| 0 <= j < argv@.len()
+            ==> crate::spec_word_is_plain(argv@[j])
+                && out@[j]@ == crate::spec_word_text(argv@[j]));
+    };
+    Some(out)
 }
 
 /// The spec for a destructured `IrStmt::Redirect` (this is the form the
@@ -309,21 +469,101 @@ pub fn run_spec_capture(inner: &[IrStmt]) -> Option<RunSpec> {
 /// that are not options and contain no backslash — `-e`/`-n` handling differs
 /// between bash's builtin and a system `echo`, and that difference is exactly
 /// why a builtin head is refused elsewhere.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == crate::spec_execable_builtin(crate::spec_views_strings(argv@)),
+))]
 pub fn execable_builtin(argv: &[String]) -> bool {
-    match argv.first().map(String::as_str) {
-        Some("true") | Some("false") => argv.len() == 1,
-        // bash's `pwd` prints the LOGICAL `$PWD`; `/bin/pwd` prints the
-        // physical directory. They differ only when the cwd was reached
-        // through a symlink, and our model tracks a `cd` with `os.chdir`
-        // alone (no logical path), so the program's answer is the one that
-        // agrees with everything else the program does. `-P`/`-L` are
-        // options and stay refused.
-        Some("pwd") => argv.len() == 1,
-        Some("echo") => argv[1..]
-            .iter()
-            .all(|w| !w.starts_with('-') && !w.contains('\\')),
-        _ => false,
+    if argv.len() == 0 {
+        return false;
     }
+    let head = argv[0].as_str();
+    if str_eq(head, "true") || str_eq(head, "false") {
+        proof! {
+            assert(argv@.len() > 0);
+            assert(argv@[0]@ == head@);
+            crate::lemma_views_strings_index(argv@, 0);
+            assert(crate::spec_views_strings(argv@)[0] == argv@[0]@);
+            assert(crate::spec_views_strings(argv@)[0] == "true"@
+                || crate::spec_views_strings(argv@)[0] == "false"@);
+        };
+        return argv.len() == 1;
+    }
+    if str_eq(head, "pwd") {
+        proof! {
+            assert(argv@.len() > 0);
+            assert(argv@[0]@ == head@);
+            crate::lemma_views_strings_index(argv@, 0);
+            assert(crate::spec_views_strings(argv@)[0] == argv@[0]@);
+            assert(crate::spec_views_strings(argv@)[0] == "pwd"@);
+        };
+        return argv.len() == 1;
+    }
+    if str_eq(head, "echo") {
+        let mut i = 1;
+        #[cfg_attr(verus_only, verus_spec(invariant
+            1 <= i <= argv@.len(),
+            argv@[0]@ == head@,
+            head@ == "echo"@,
+            forall|j: int| 1 <= j < i
+                ==> !crate::spec_str_starts_dash(argv@[j]@)
+                    && !crate::spec_str_contains_bs(argv@[j]@),
+            decreases argv@.len() - i,
+        ))]
+        while i < argv.len() {
+            let w = argv[i].as_str();
+            if str_starts_dash(w) || str_contains_bs(w) {
+                proof! {
+                    assert(argv@.len() > i as int);
+                    assert(w@ == argv@[i as int]@);
+                    assert(argv@[0]@ == head@);
+                    assert(crate::spec_str_starts_dash(argv@[i as int]@)
+                        || crate::spec_str_contains_bs(argv@[i as int]@));
+                    assert(exists|j: int| 1 <= j < argv@.len()
+                        && (crate::spec_str_starts_dash(argv@[j]@)
+                            || crate::spec_str_contains_bs(argv@[j]@)));
+                    crate::lemma_views_strings_index(argv@, 0);
+                    crate::lemma_views_strings_index(argv@, i as int);
+                    assert(crate::spec_views_strings(argv@)[0] == "echo"@);
+                    assert(crate::spec_views_strings(argv@)[i as int]
+                        == crate::spec_views_strings(argv@)[i as int]);
+                    assert(exists|j: int| 1 <= j < crate::spec_views_strings(argv@).len()
+                        && (crate::spec_str_starts_dash(crate::spec_views_strings(argv@)[j])
+                            || crate::spec_str_contains_bs(crate::spec_views_strings(argv@)[j])));
+                };
+                return false;
+            }
+            i += 1;
+        }
+        proof! {
+            assert(i as int == argv@.len());
+            assert(forall|j: int| 1 <= j < argv@.len()
+                ==> !crate::spec_str_starts_dash(argv@[j]@)
+                    && !crate::spec_str_contains_bs(argv@[j]@));
+            assert(argv@.len() > 0);
+            assert(argv@[0]@ == head@);
+            crate::lemma_views_strings_index(argv@, 0);
+            assert(crate::spec_views_strings(argv@)[0] == "echo"@);
+            assert forall|j: int| 1 <= j < crate::spec_views_strings(argv@).len() implies
+                !crate::spec_str_starts_dash(crate::spec_views_strings(argv@)[j])
+                    && !crate::spec_str_contains_bs(crate::spec_views_strings(argv@)[j]) by {
+                assert(crate::spec_views_strings(argv@).len() == argv@.len());
+                crate::lemma_views_strings_index(argv@, j);
+                assert(crate::spec_views_strings(argv@)[j] == argv@[j]@);
+            };
+        };
+        return true;
+    }
+    proof! {
+        assert(argv@.len() > 0);
+        assert(argv@[0]@ == head@);
+        crate::lemma_views_strings_index(argv@, 0);
+        assert(crate::spec_views_strings(argv@)[0] == argv@[0]@);
+        assert(crate::spec_views_strings(argv@)[0] != "true"@);
+        assert(crate::spec_views_strings(argv@)[0] != "false"@);
+        assert(crate::spec_views_strings(argv@)[0] != "pwd"@);
+        assert(crate::spec_views_strings(argv@)[0] != "echo"@);
+    };
+    false
 }
 
 /// `echo word…` where a system `echo` prints exactly what the builtin would,
@@ -331,31 +571,70 @@ pub fn execable_builtin(argv: &[String]) -> bool {
 /// be an option or hold a backslash (see [`execable_builtin`]); a non-literal
 /// word is refused because bash would split/expand it.
 pub fn execable_echo_argv(args: &[IrExpr]) -> Option<Vec<String>> {
-    let head = match args.first() {
-        Some(IrExpr::Str(c, _)) => c,
-        _ => return None,
-    };
-    if head != "echo" {
+    if args.len() == 0 {
         return None;
     }
-    let words = match args.get(1) {
-        Some(IrExpr::Array(items)) => items,
+    let head = match &args[0] {
+        IrExpr::Str(c, _) => c.as_str(),
+        _ => return None,
+    };
+    if !str_eq(head, "echo") {
+        return None;
+    }
+    if args.len() < 2 {
+        return None;
+    }
+    let words = match &args[1] {
+        IrExpr::Array(items) => items,
         _ => return None,
     };
     let mut argv = vec!["echo".to_string()];
-    for w in words {
-        match w {
-            IrExpr::Str(s, _) if !is_rewritten_word(s) => argv.push(s.clone()),
-            _ => return None,
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= i <= words@.len(),
+        argv@.len() == i + 1,
+        argv@[0]@ == "echo"@,
+        forall|j: int| 0 <= j < i
+            ==> crate::spec_word_is_plain(words@[j])
+                && argv@[j + 1]@ == crate::spec_word_text(words@[j]),
+        decreases words@.len() - i,
+    ))]
+    while i < words.len() {
+        match &words[i] {
+            IrExpr::Str(s, _) if !is_rewritten_word(s) => {
+                proof! {
+                    assert(crate::spec_word_is_plain(words@[i as int]));
+                };
+                argv.push(s.clone());
+            }
+            _ => {
+                proof! {
+                    assert(words@.len() > i as int);
+                    assert(!crate::spec_word_is_plain(words@[i as int]));
+                    assert(exists|j: int| 0 <= j < words@.len()
+                        && !crate::spec_word_is_plain(words@[j]));
+                };
+                return None;
+            }
         }
+        i += 1;
     }
-    execable_builtin(&argv).then_some(argv)
+    proof! {
+        assert(i as int == words@.len());
+        assert(argv@.len() == words@.len() + 1);
+    };
+    if execable_builtin(&argv) {
+        Some(argv)
+    } else {
+        None
+    }
 }
 
 /// `execable`: accept a builtin head whose PROGRAM prints the same bytes for
 /// this literal argv ([`execable_builtin`]) — a capture, a side of a `||`
 /// (`/bin/true` and friends), or a statement whose redirect the native fold
 /// cannot carry.
+#[cfg_attr(verus_only, verus_verify(external_body))]
 fn run_spec_parts_impl(
     inner: &[IrStmt],
     redirects: &[IrRedirect],
@@ -369,8 +648,27 @@ fn run_spec_parts_impl(
         redirects: more,
     }] = inner
     {
-        let mut all: Vec<IrRedirect> = redirects.to_vec();
-        all.extend(more.iter().cloned());
+        let mut all: Vec<IrRedirect> = Vec::new();
+        let mut ai = 0;
+        #[cfg_attr(verus_only, verus_spec(invariant
+            0 <= ai <= redirects@.len(),
+            all@.len() == ai,
+            decreases redirects@.len() - ai,
+        ))]
+        while ai < redirects.len() {
+            all.push(redirects[ai].clone());
+            ai += 1;
+        }
+        let mut mi = 0;
+        #[cfg_attr(verus_only, verus_spec(invariant
+            0 <= mi <= more@.len(),
+            all@.len() == redirects@.len() + mi,
+            decreases more@.len() - mi,
+        ))]
+        while mi < more.len() {
+            all.push(more[mi].clone());
+            mi += 1;
+        }
         return run_spec_parts_impl(nested, &all, execable);
     }
     // `( cmd ) <<< x`: a group/subshell around ONE simple command adds no
@@ -378,7 +676,7 @@ fn run_spec_parts_impl(
     // single external command has nothing whose state the fork protects), so
     // unwrap it. A group with two statements is refused by the recursion.
     if let [IrStmt::Expr(IrExpr::Call { func, args })] = inner {
-        if func == "subshell" || func == "group" {
+        if str_eq(func.as_str(), "subshell") || str_eq(func.as_str(), "group") {
             if let Some(IrExpr::Arrow(body)) = args.first() {
                 return run_spec_parts_impl(body, redirects, execable);
             }
@@ -388,7 +686,7 @@ fn run_spec_parts_impl(
     let [IrStmt::Expr(IrExpr::Call { func, args })] = inner else {
         return None;
     };
-    if func != "exec" && func != "builtin" {
+    if !str_eq(func.as_str(), "exec") && !str_eq(func.as_str(), "builtin") {
         return None;
     }
     // The command word stays literal: `~cmd` and a glob word are still
@@ -403,15 +701,23 @@ fn run_spec_parts_impl(
     };
     let mut argv: Vec<IrExpr> = Vec::with_capacity(words.len() + 1);
     argv.push(IrExpr::Str(cmd.clone(), StrStyle::SingleQuoted));
-    for w in words {
+    let mut wi = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= wi <= words@.len(),
+        argv@.len() == wi + 1,
+        decreases words@.len() - wi,
+    ))]
+    while wi < words.len() {
+        let w = &words[wi];
         // A leading `~` is tilde expansion: `subprocess` would hand the child
         // the literal `~…` path, which no file has. Glob words are fine (the
         // renderer splices `*__sh_glob(…)`), and a value word is ONE word,
         // which is exactly what the capture path already assumes for `"$f"`.
-        if matches!(w, IrExpr::Str(s, _) if s.starts_with('~')) {
+        if !word_tail_ok(w) {
             return None;
         }
         argv.push(w.clone());
+        wi += 1;
     }
     if is_bash_builtin(&cmd) && !(execable && execable_builtin(&literal_words(&argv)?)) {
         return None;
@@ -420,67 +726,86 @@ fn run_spec_parts_impl(
     let mut stdout = None;
     let mut stderr = None;
     let mut stderr_append = false;
-    for r in redirects {
+    let mut ri = 0;
+    #[cfg_attr(verus_only, verus_spec(invariant
+        0 <= ri <= redirects@.len(),
+        decreases redirects@.len() - ri,
+    ))]
+    while ri < redirects.len() {
+        let r = &redirects[ri];
         // bash's default descriptor depends on the operator: an input
         // redirect (`<`, `<<<`) targets fd 0, an output one fd 1. A caller
         // dialect that omits `fd` must not be read as stdout.
-        let fd = if matches!(r.mode.as_str(), "r" | "herestring" | "heredoc") {
+        let mode = r.mode.as_str();
+        let fd = if str_eq(mode, "r") || str_eq(mode, "herestring") || str_eq(mode, "heredoc") {
             r.fd.unwrap_or(0)
         } else {
             r.fd.unwrap_or(1)
         };
-        match (fd, r.mode.as_str()) {
-            (0, "herestring") if stdin.is_none() => {
-                stdin = Some(StdinPayload::HereString(r.target.clone()));
-            }
-            // `<<-` (`heredoc-tabs`) is deliberately NOT here: the parser
-            // already strips its leading tabs, but no program needs the seam
-            // yet (its `<<-` bodies are `cat`, which folds), so the mode keeps
-            // the shell path instead of carrying an unmeasured branch.
-            (0, "heredoc") if stdin.is_none() => {
-                stdin = Some(StdinPayload::Heredoc(heredoc_payload(r)?));
-            }
-            (0, "r") if stdin.is_none() => {
-                // A redirect target is a path, not a word the shell splits
-                // or globs. `&0` is a descriptor dup (`0<&0`), never a file;
-                // a glob/tilde `Str` keeps the shell path (same refusal as
-                // an argv word). A dynamic target (`$file`) is fine: its
-                // rendered value is the path.
-                if matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&') || is_rewritten_word(t)) {
-                    return None;
-                }
-                stdin = Some(StdinPayload::File(r.target.clone()));
-            }
-            // `2> file` / `2>> file` — a real file target, order-independent
-            // beside a separate `>out`. A dup OTHER than `&1` (`2>&3`) is not
-            // a file. Append (`2>>`) is representable now: the capture helper
-            // opens with "a" when stderr_append is set (M6c).
-            (2, "w") | (2, "a") if stderr.is_none() && !matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) => {
-                stderr = Some(StderrTarget::File(r.target.clone()));
-                stderr_append = r.mode == "a";
-            }
-            (2, "w") if stderr.is_none() && matches!(&r.target, IrExpr::Str(t, _) if t == "&1") => {
-                // `2>&1`: merge fd 2 into the CURRENT fd 1. Exact only while
-                // fd 1 is the pipe the capture reads; a stdout redirect makes
-                // the order matter (`cmd 2>&1 1>f` keeps stderr on the pipe,
-                // `cmd 1>f 2>&1` sends it to the file), so any stdout target
-                // refuses below.
-                stderr = Some(StderrTarget::MergeStdout);
-            }
-            (1, "w") | (1, "a") if stdout.is_none() => {
-                // `2>&1` / `>&3` is a DESCRIPTOR DUP spelled as a target
-                // (`&2`); `open("&2", "w")` would create a file, so it is
-                // not a file target at all.
-                if matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&')) {
-                    return None;
-                }
-                stdout = Some(StdoutTarget {
-                    path: r.target.clone(),
-                    append: r.mode == "a",
-                });
-            }
-            _ => return None,
+        if fd == 0 && str_eq(mode, "herestring") && stdin.is_none() {
+            stdin = Some(StdinPayload::HereString(r.target.clone()));
         }
+        // `<<-` (`heredoc-tabs`) is deliberately NOT here: the parser
+        // already strips its leading tabs, but no program needs the seam
+        // yet (its `<<-` bodies are `cat`, which folds), so the mode keeps
+        // the shell path instead of carrying an unmeasured branch.
+        else if fd == 0 && str_eq(mode, "heredoc") && stdin.is_none() {
+            stdin = Some(StdinPayload::Heredoc(heredoc_payload(r)?));
+        }
+        else if fd == 0 && str_eq(mode, "r") && stdin.is_none() {
+            // A redirect target is a path, not a word the shell splits
+            // or globs. `&0` is a descriptor dup (`0<&0`), never a file;
+            // a glob/tilde `Str` keeps the shell path (same refusal as
+            // an argv word). A dynamic target (`$file`) is fine: its
+            // rendered value is the path.
+            if target_bad_input(&r.target) {
+                return None;
+            }
+            stdin = Some(StdinPayload::File(r.target.clone()));
+        }
+        // `2> file` / `2>> file` — a real file target, order-independent
+        // beside a separate `>out`. A dup OTHER than `&1` (`2>&3`) is not
+        // a file. Append (`2>>`) is representable now: the capture helper
+        // opens with "a" when stderr_append is set (M6c).
+        else if fd == 2
+            && (str_eq(mode, "w") || str_eq(mode, "a"))
+            && stderr.is_none()
+            && !target_starts_amp(&r.target)
+        {
+            stderr = Some(StderrTarget::File(r.target.clone()));
+            stderr_append = str_eq(mode, "a");
+        }
+        else if fd == 2
+            && str_eq(mode, "w")
+            && stderr.is_none()
+            && target_is_amp1(&r.target)
+        {
+            // `2>&1`: merge fd 2 into the CURRENT fd 1. Exact only while
+            // fd 1 is the pipe the capture reads; a stdout redirect makes
+            // the order matter (`cmd 2>&1 1>f` keeps stderr on the pipe,
+            // `cmd 1>f 2>&1` sends it to the file), so any stdout target
+            // refuses below.
+            stderr = Some(StderrTarget::MergeStdout);
+        }
+        else if fd == 1
+            && (str_eq(mode, "w") || str_eq(mode, "a"))
+            && stdout.is_none()
+        {
+            // `2>&1` / `>&3` is a DESCRIPTOR DUP spelled as a target
+            // (`&2`); `open("&2", "w")` would create a file, so it is
+            // not a file target at all.
+            if target_starts_amp(&r.target) {
+                return None;
+            }
+            stdout = Some(StdoutTarget {
+                path: r.target.clone(),
+                append: str_eq(mode, "a"),
+            });
+        }
+        else {
+            return None;
+        }
+        ri += 1;
     }
     if stderr.is_some() && stdout.is_some() {
         // `cmd 1>file 2>&1` and `cmd 2>&1 1>file` differ; neither is

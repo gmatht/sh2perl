@@ -699,17 +699,3 @@ mod tests {
         assert!(!transform_applies("str-splice-fold"));
     }
 }
-pub mod hud_threadable;
-
-pub fn unlifted_write_refusal(
-    _stmts: &[crate::ir::IrStmt],
-    _stmt_lines: &[(usize, usize)],
-    _label: &str,
-    _source: Option<&str>,
-) -> Option<String> {
-    None
-}
-
-pub fn retired_selection_diagnostics() -> Vec<String> {
-    Vec::new()
-}

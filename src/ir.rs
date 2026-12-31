@@ -6854,18 +6854,59 @@ fn arith_str_to_perl(s: &str) -> Option<String> {
         // leaves text like ` * 100 + ` for the parser to reject
         // ("operand expected"), and the failed expansion ABANDONS the whole
         // command: `echo $(($1 * 100 + $2))` with no args prints nothing
-        // and leaves $? = 1 (parse-dollar-in-arithmetic). Flag any empty
-        // operand HERE — `emit_echo` scans for this `$__SH2_AE = 1` write
-        // and skips the print when it is still set after evaluating args.
-        out = out.replace(
-            &format!("${}", sent),
-            &format!(
+        // and leaves $? = 1 (parse-dollar-in-arithmetic). Flag an empty
+        // operand HERE only when removing it leaves an expression that
+        // still does NOT parse (e.g. `$1 * 2` → ` * 2`), so `emit_echo`
+        // skips the print. When the expression still parses with the
+        // operand removed (e.g. `$1 + 3` → ` + 3`, `$1` alone → empty),
+        // bash evaluates it (empty → 0 in unary/whole positions) and
+        // prints the result, so do NOT set the AE flag; coerce the empty
+        // value to 0 instead.
+        let removed = remove_sentinel_token(&t, &sent);
+        let trimmed = removed.trim();
+        let flag = !trimmed.is_empty()
+            && crate::shir::parse_arith(trimmed).is_none();
+        let replacement = if flag {
+            format!(
                 "(do {{ no warnings; my $__t = ({}); !(defined($__t) && length($__t)) && ($__SH2_AE = 1); $__t }})",
                 val
-            ),
-        );
+            )
+        } else {
+            format!(
+                "(do {{ no warnings; my $__t = ({}); (defined($__t) && length($__t)) ? $__t : 0 }})",
+                val
+            )
+        };
+        out = out.replace(&format!("${}", sent), &replacement);
     }
     Some(out)
+}
+
+/// Remove a sentinel identifier token from an arithmetic expression string,
+/// respecting identifier boundaries, so parseability of the remaining
+/// expression can be tested.
+fn remove_sentinel_token(s: &str, token: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let tchars: Vec<char> = token.chars().collect();
+    let n = chars.len();
+    let tn = tchars.len();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < n {
+        if i + tn <= n && chars[i..i + tn] == tchars {
+            let prev_ok = i == 0
+                || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+            let next_ok = i + tn == n
+                || !(chars[i + tn].is_ascii_alphanumeric() || chars[i + tn] == '_');
+            if prev_ok && next_ok {
+                i += tn;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Source spelling carried alongside an arithmetic tree, so a runtime

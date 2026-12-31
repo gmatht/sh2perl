@@ -24,6 +24,15 @@ macro_rules! pdebug {
     };
 }
 
+/// In Verus builds the `proof!` macro comes from `vstd`; in ordinary builds
+/// there is no verifier, so make every `proof!` block a no-op. This keeps
+/// the (Verus-annotated but otherwise normal) code compiling without the
+/// `#[cfg(verus_only)]` guards on every call site.
+#[cfg(not(verus_only))]
+macro_rules! proof {
+    ($($t:tt)*) => {};
+}
+
 pub mod ast;
 pub mod ast_words;
 pub mod lexer;
