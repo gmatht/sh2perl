@@ -26383,6 +26383,11 @@ fn param_copy_alias(
             // integer rasterizer (runtime/fbdev.c fb_tris). One payload, the
             // same geometry the row-string path draws itself.
             "fb_tris" => Some(&['s']),
+            "fb_tris_bin_clear" => Some(&[]),
+            "fb_tris_bin_append" => Some(&['i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i','i']),
+            "fb_tris_bin_flush" => Some(&[]),
+            "fb_tris_bin_save" => Some(&[]),
+            "fb_tris_bin_flush_saved" => Some(&[]),
             // frame pacing: one microsecond count, nanosleep in the runtime
             // (the shell's `sleep` forks /bin/sleep and overshoots the slot).
             "fb_sleep_us" => Some(&['l']),
@@ -26507,6 +26512,11 @@ fn param_copy_alias(
                 | "fb_world_bin_flush"
                 | "fb_world_bin_save"
                 | "fb_world_bin_flush_saved"
+                | "fb_tris_bin_clear"
+                | "fb_tris_bin_append"
+                | "fb_tris_bin_flush"
+                | "fb_tris_bin_save"
+                | "fb_tris_bin_flush_saved"
                 | "fb_sleep_us"
                 | "fb_span"
                 | "fb_blend_px"

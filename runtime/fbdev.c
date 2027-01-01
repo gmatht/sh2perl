@@ -4042,6 +4042,96 @@ void fb_world_bin_flush_saved(void) {
     fb_world_bin_flush_buf(B_saved, B_saved_n);
 }
 
+/* ---- binary/typed tris record path ---- */
+typedef struct { long long v[28]; } FbTriRec;
+static FbTriRec *T_rec = NULL;
+static int T_nrec = 0, T_cap = 0;
+static FbTriRec *T_saved = NULL;
+static int T_saved_n = 0, T_saved_cap = 0;
+
+void fb_tris_bin_clear(void) { T_nrec = 0; }
+
+void fb_tris_bin_append(long long v0, long long v1, long long v2, long long v3,
+                        long long v4, long long v5, long long v6, long long v7,
+                        long long v8, long long v9, long long v10, long long v11,
+                        long long v12, long long v13, long long v14, long long v15,
+                        long long v16, long long v17, long long v18, long long v19,
+                        long long v20, long long v21, long long v22, long long v23,
+                        long long v24, long long v25, long long v26, long long v27) {
+    if (T_nrec >= T_cap) {
+        int nc = T_cap ? T_cap*2 : 256;
+        FbTriRec *nr = (FbTriRec*)realloc(T_rec, (size_t)nc*sizeof(*nr));
+        if (!nr) return;
+        T_rec = nr; T_cap = nc;
+    }
+    T_rec[T_nrec].v[0]=v0;T_rec[T_nrec].v[1]=v1;T_rec[T_nrec].v[2]=v2;T_rec[T_nrec].v[3]=v3;
+    T_rec[T_nrec].v[4]=v4;T_rec[T_nrec].v[5]=v5;T_rec[T_nrec].v[6]=v6;T_rec[T_nrec].v[7]=v7;
+    T_rec[T_nrec].v[8]=v8;T_rec[T_nrec].v[9]=v9;T_rec[T_nrec].v[10]=v10;T_rec[T_nrec].v[11]=v11;
+    T_rec[T_nrec].v[12]=v12;T_rec[T_nrec].v[13]=v13;T_rec[T_nrec].v[14]=v14;T_rec[T_nrec].v[15]=v15;
+    T_rec[T_nrec].v[16]=v16;T_rec[T_nrec].v[17]=v17;T_rec[T_nrec].v[18]=v18;T_rec[T_nrec].v[19]=v19;
+    T_rec[T_nrec].v[20]=v20;T_rec[T_nrec].v[21]=v21;T_rec[T_nrec].v[22]=v22;T_rec[T_nrec].v[23]=v23;
+    T_rec[T_nrec].v[24]=v24;T_rec[T_nrec].v[25]=v25;T_rec[T_nrec].v[26]=v26;T_rec[T_nrec].v[27]=v27;
+    T_nrec++;
+}
+
+static void fb_tris_bin_flush_buf(const FbTriRec *rec, int n) {
+    if (n <= 0) return;
+    {
+        size_t cap = (size_t)n*256+1;
+        char *buf = (char*)malloc(cap);
+        if (!buf) return;
+        size_t off=0; int ok=1;
+        for (int i=0;i<n;i++){
+            const FbTriRec *r=&rec[i];
+            int m;
+            while (1) {
+                size_t avail=cap-off;
+                m=snprintf(buf+off,avail,"%lld", (long long)r->v[0]);
+                /* build full 28-field line */
+                break;
+            }
+            /* simpler: format whole line */
+            {
+                char line[1024];
+                int ll=snprintf(line,sizeof(line),
+                    "%lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\n",
+                    r->v[0],r->v[1],r->v[2],r->v[3],r->v[4],r->v[5],r->v[6],r->v[7],
+                    r->v[8],r->v[9],r->v[10],r->v[11],r->v[12],r->v[13],r->v[14],r->v[15],
+                    r->v[16],r->v[17],r->v[18],r->v[19],r->v[20],r->v[21],r->v[22],r->v[23],
+                    r->v[24],r->v[25],r->v[26],r->v[27]);
+                if (off+(size_t)ll>=cap) {
+                    size_t nc=cap*2+(size_t)ll+1;
+                    char *nb=realloc(buf,nc);
+                    if(!nb){ok=0;break;}
+                    buf=nb;cap=nc;
+                }
+                memcpy(buf+off,line,ll);
+                off+=(size_t)ll;
+            }
+            if(!ok) break;
+        }
+        if (ok) { buf[off]='\0'; fb_tris(buf); }
+        free(buf);
+    }
+}
+
+void fb_tris_bin_flush(void) {
+    fb_tris_bin_flush_buf(T_rec, T_nrec);
+    T_nrec=0;
+}
+void fb_tris_bin_save(void) {
+    if (T_nrec > T_saved_cap) {
+        FbTriRec *nr = (FbTriRec*)realloc(T_saved, (size_t)T_nrec*sizeof(*nr));
+        if (!nr) return;
+        T_saved=nr; T_saved_cap=T_nrec;
+    }
+    if (T_nrec>0) memcpy(T_saved, T_rec, (size_t)T_nrec*sizeof(FbTriRec));
+    T_saved_n=T_nrec;
+}
+void fb_tris_bin_flush_saved(void) {
+    fb_tris_bin_flush_buf(T_saved, T_saved_n);
+}
+
 void fb_world(const char *payload) {
     if (!payload || !S_px) return;
     O_ov_on_surface = 0;

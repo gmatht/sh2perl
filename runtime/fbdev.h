@@ -214,6 +214,19 @@ void fb_world_bin_flush(void);
 /* Snapshot/restore for the "reuse unchanged world" optimization. */
 void fb_world_bin_save(void);
 void fb_world_bin_flush_saved(void);
+/* Binary/typed tris record path (hot path). 28 int64 fields per record,
+ * matching fb_tris() payload lines. */
+void fb_tris_bin_clear(void);
+void fb_tris_bin_append(long long v0, long long v1, long long v2, long long v3,
+                        long long v4, long long v5, long long v6, long long v7,
+                        long long v8, long long v9, long long v10, long long v11,
+                        long long v12, long long v13, long long v14, long long v15,
+                        long long v16, long long v17, long long v18, long long v19,
+                        long long v20, long long v21, long long v22, long long v23,
+                        long long v24, long long v25, long long v26, long long v27);
+void fb_tris_bin_flush(void);
+void fb_tris_bin_save(void);
+void fb_tris_bin_flush_saved(void);
 /* THE PRECEDENCE BOUNDARY, as one named step: whoever wrote last owns the
  * surface. A written frame (fb_frame/fb_frame_b, including a lifted
  * `printf '%b' > /dev/fb0`) is the newest statement about the surface, so
