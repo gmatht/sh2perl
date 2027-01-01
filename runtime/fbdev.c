@@ -29,6 +29,7 @@
 #include "fbwin.h"
 #include "fb_gpu.h"   /* fb_blocks routes the payload here when SH2_FB_GPU=1 */
 #include "fbdev_program_gen.h"
+#include "stone_tex_gen.h"
 
 #include <stdio.h>
 #include <errno.h>
