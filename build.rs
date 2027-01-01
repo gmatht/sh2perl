@@ -83,11 +83,13 @@ fn main() {
     let mut hmods = String::new();
     let mut hchain = String::new();
     if let Ok(rd) = fs::read_dir(render_dir) {
-        for entry in rd
+        let mut files: Vec<String> = rd
             .filter_map(Result::ok)
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        {
-            let file = entry.file_name().to_string_lossy().into_owned();
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        for file in files {
             if !file.ends_with(".rs") || file == "mod.rs" {
                 continue;
             }
@@ -121,11 +123,13 @@ fn main() {
     let mut expr_hmods = String::new();
     let mut expr_hchain = String::new();
     if let Ok(rd) = fs::read_dir(expr_handler_dir) {
-        for entry in rd
+        let mut files: Vec<String> = rd
             .filter_map(Result::ok)
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        {
-            let file = entry.file_name().to_string_lossy().into_owned();
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        for file in files {
             if !file.ends_with(".rs") || file == "mod.rs" {
                 continue;
             }
@@ -175,8 +179,13 @@ fn main() {
     let mut s_hmods = String::new();
     let mut s_hchain = String::new();
     if let Ok(rd) = fs::read_dir(st_dir) {
-        for entry in rd.filter_map(Result::ok) {
-            let file = entry.file_name().to_string_lossy().into_owned();
+        let mut files: Vec<String> = rd
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        for file in files {
             if !file.ends_with(".rs") || file == "mod.rs" {
                 continue;
             }

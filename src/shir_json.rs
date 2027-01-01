@@ -118,6 +118,7 @@ fn program_json(p: &IrProgram, contract_version: u32) -> Value {
         "var_lifetimes": p.var_lifetimes.iter().map(|(n, l)| json!({"name": n, "first": l.first, "last": l.last, "escapes": l.escapes})).collect::<Vec<_>>(),
         "var_nospace": p.var_nospace.iter().map(|(n, b)| json!({"name": n, "nospace": b})).collect::<Vec<_>>(),
         "var_bash_env": p.var_bash_env,
+        "var_int_widths": p.var_int_widths.iter().map(|(n, w)| json!({"name": n, "width": w})).collect::<Vec<_>>(),
         "subs": p.subs.iter().map(sub_json).collect::<Vec<_>>(),
         "stmts": p.stmts.iter().map(stmt_json).collect::<Vec<_>>(),
     })

@@ -10913,7 +10913,15 @@ pub fn analyze_i64_omittable(prog: &IrProgram) -> I64OmitInfo {
     use std::collections::HashSet;
 
     let ranges = analyze_var_ranges(prog);
-    let widths = analyze_widths(&prog.stmts, &ranges);
+    let mut widths = analyze_widths(&prog.stmts, &ranges);
+    // Seed widths from declared integer widths (advisory): a declared
+    // i8/i16/i32 var cannot exceed i32, so it qualifies for i64-omit even
+    // when range analysis is conservative.
+    for (name, w) in &prog.var_int_widths {
+        if w == "i8" || w == "i16" || w == "i32" {
+            widths.insert(name.clone(), "i32".to_string());
+        }
+    }
 
     // Collect every variable name that appears as an array-index KEY in
     // the IR. The Rust backend renders index keys as i64 temporaries
