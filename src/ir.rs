@@ -993,6 +993,9 @@ pub struct IrProgram {
     /// backends that ignore it are unaffected.  Sorted for deterministic
     /// serialization.
     pub var_bash_env: Vec<String>,
+    /// Decoupled integer-width annotation (advisory): (var name, width string
+    /// like i8/i16/i32/i64/i128/u8/.../u128). Never consulted by arithmetic.
+    pub var_int_widths: Vec<(String, String)>,
 }
 
 // ── Backend: IR → Perl text ─────────────────────────────────────────
@@ -11647,6 +11650,7 @@ impl IrProgram {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -11899,6 +11903,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let perl = shir_to_perl(&prog);

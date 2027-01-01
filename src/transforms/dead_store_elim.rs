@@ -186,6 +186,7 @@ pub fn transform(stmts: &mut Vec<IrStmt>) -> bool {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
         stmt_line_seq: vec![],
     })
     .into_iter()

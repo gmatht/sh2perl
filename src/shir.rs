@@ -6601,6 +6601,7 @@ pub fn ast_to_ir_with_lines(commands: &[Command], lines: &[usize]) -> IrProgram 
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
         
     }
 }
@@ -6627,6 +6628,7 @@ pub fn ast_to_ir_raw(commands: &[Command]) -> IrProgram {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
         stmt_line_seq: vec![],
     }
 }
@@ -58043,6 +58045,7 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
             var_lifetimes: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         // bare try/except: TryStatement + CatchClause + instanceof ladder
@@ -58137,6 +58140,7 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
             var_lifetimes: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let json = serde_json::to_string(&shir_to_estree(&prog)).unwrap();
@@ -58297,6 +58301,7 @@ if printf "%s\n" "$x" | grep world > /dev/null; then echo yes; fi"#;
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let r = analyze_var_ranges(&prog);
@@ -58789,6 +58794,7 @@ mod sink_context_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         assert_eq!(
@@ -58828,6 +58834,7 @@ mod sink_context_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         assert_eq!(
@@ -59100,6 +59107,7 @@ mod bigint_hoist_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -59933,6 +59941,7 @@ mod static_word_list_tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         };
@@ -59995,6 +60004,7 @@ mod static_word_list_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let v = analyze_static_arrays(&prog);
@@ -60040,6 +60050,7 @@ mod static_word_list_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let v = analyze_static_arrays(&prog);
@@ -60073,6 +60084,7 @@ mod static_word_list_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         // the old position-keyed verdict is gone; a For over a NAMED
@@ -60109,6 +60121,7 @@ mod const_len_array_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -60305,6 +60318,7 @@ mod unread_status_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -60382,6 +60396,7 @@ mod whole_argv_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -60473,6 +60488,7 @@ mod shift_offset_tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }

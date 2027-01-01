@@ -197,6 +197,7 @@ mod tests {
             var_lifetimes: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json(&prog);
@@ -250,6 +251,7 @@ mod tests {
             var_lifetimes: vec![],
             var_nospace: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let perl = crate::ir::shir_to_perl(&prog);

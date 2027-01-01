@@ -73,6 +73,7 @@ fn sorted_bigint_join_exact() {
         var_nospace: vec![],
         var_storage: vec![],
         var_bash_env: vec![],
+        var_int_widths: vec![],
     };
     let c = debashl::c_backend::shir_to_c(&prog);
     assert!(c.contains("_sh_sorted_bigint_join"), "no bigint lowering");

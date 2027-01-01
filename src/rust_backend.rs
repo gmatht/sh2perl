@@ -28702,6 +28702,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_rust(&prog);
@@ -28904,6 +28905,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_rust(&prog);
@@ -28973,6 +28975,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_rust(&prog);
@@ -29104,6 +29107,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_rust(&prog);

@@ -38822,6 +38822,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -38864,6 +38865,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -38906,6 +38908,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -39092,6 +39095,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -39211,6 +39215,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -39910,6 +39915,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -39982,6 +39988,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40064,6 +40071,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40145,6 +40153,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40193,6 +40202,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40246,6 +40256,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40308,6 +40319,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             };
             let out = shir_to_c(&prog);
@@ -40374,6 +40386,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40441,6 +40454,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40494,6 +40508,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40553,6 +40568,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40593,6 +40609,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40666,6 +40683,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -40745,6 +40763,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         fold_hoist_pairs(&mut prog);
@@ -40817,6 +40836,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -40990,6 +41010,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -41114,6 +41135,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -41199,6 +41221,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let native = analyze_native_num_fns(&prog);
@@ -41261,6 +41284,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let big = analyze_bigint_param_fns(&prog);
@@ -41325,6 +41349,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let arr = analyze_array_return_fns(&prog);
@@ -41381,6 +41406,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         // the array must exist as a plain array for the trigger
@@ -41542,6 +41568,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -41625,6 +41652,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -41701,6 +41729,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -41765,6 +41794,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -41861,6 +41891,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -41915,6 +41946,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -41970,6 +42002,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -42016,6 +42049,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -42250,6 +42284,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -42896,6 +42931,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         }
     }
@@ -43217,6 +43253,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -43286,6 +43323,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -43408,6 +43446,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -43715,6 +43754,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let vt = HashMap::new();
@@ -43786,6 +43826,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -43893,6 +43934,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -44056,6 +44098,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let out = shir_to_c(&prog);
@@ -44186,6 +44229,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -44459,6 +44503,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             };
             let out = shir_to_c(&prog);

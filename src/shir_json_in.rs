@@ -151,6 +151,17 @@ fn program_from_value(v: &Value) -> Result<IrProgram, String> {
             .collect(),
         _ => vec![],
     };
+    let var_int_widths = match obj.get("var_int_widths") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| {
+                let n = v.get("name")?.as_str()?.to_string();
+                let w = v.get("width")?.as_str()?.to_string();
+                Some((n, w))
+            })
+            .collect(),
+        _ => vec![],
+    };
     Ok(IrProgram {
         imports,
         requires,
@@ -164,6 +175,7 @@ fn program_from_value(v: &Value) -> Result<IrProgram, String> {
         var_lifetimes,
         var_nospace,
         var_bash_env,
+        var_int_widths,
         var_storage: Vec::new(),
         
     })
@@ -1469,6 +1481,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json_raw(&prog);
@@ -1516,6 +1529,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             };
             let json = crate::shir_json::shir_to_shir_json_raw(&prog);
@@ -1595,6 +1609,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json_raw(&prog);
@@ -1740,6 +1755,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let json = shir_to_shir_json(&prog);
@@ -1828,6 +1844,7 @@ mod tests {
                 var_nospace: vec![],
                 var_storage: vec![],
                 var_bash_env: vec![],
+                var_int_widths: vec![],
                 stmt_line_seq: vec![],
             }
         }
@@ -2012,6 +2029,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json_raw(&prog);
@@ -2077,6 +2095,7 @@ mod tests {
             var_nospace: vec![],
             var_storage: vec![],
             var_bash_env: vec![],
+            var_int_widths: vec![],
             stmt_line_seq: vec![],
         };
         let json = crate::shir_json::shir_to_shir_json_raw(&prog);
