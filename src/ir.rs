@@ -995,8 +995,8 @@ pub struct IrProgram {
     pub var_bash_env: Vec<String>,
     /// Conservative integer-width annotations (additive, advisory only):
     /// per variable, the declared Rust integer width ("i8".."i128" /
-    /// "u8".."u128"). Populated by the rust frontend from cx.vars. Used by
-    /// the core only for rendering/optimization hints (i64-omit, loop-int-lift);
+    /// "u8".."u128"). Supplied by frontends through the A1 JSON. Used by
+    /// `analyze_i64_omittable` (i8/i16/i32 qualify a variable for i64-omit);
     /// never consulted by arithmetic or BigInt-homing. Existing backends ignore
     /// it. Sorted by name for deterministic serialization.
     pub var_int_widths: Vec<(String, String)>,

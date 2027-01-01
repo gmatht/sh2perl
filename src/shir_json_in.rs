@@ -1462,6 +1462,47 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// Declared integer widths survive the A1 JSON round-trip and feed
+    /// `analyze_i64_omittable`: i8/i16/i32 make a variable with no range
+    /// proof i64-omittable; no annotation leaves it i64 (not omittable).
+    #[test]
+    fn var_int_widths_drive_i64_omission() {
+        fn src(width: Option<&str>) -> String {
+            let widths = match width {
+                Some(w) => format!(r#"[{{"name":"n","width":"{w}"}}]"#),
+                None => "[]".to_string(),
+            };
+            format!(
+                r#"{{"type":"Program","contract_version":1,"imports":[],"requires":[],"var_types":[{{"name":"n","type":"Int"}}],"stmt_lines":[],"var_lengths":[],"var_const":[],"var_lifetimes":[],"var_nospace":[],"var_bash_env":[],"var_int_widths":{widths},"subs":[],"stmts":[]}}"#
+            )
+        }
+        for width in ["i8", "i16", "i32"] {
+            let prog = shir_json_to_ir(&src(Some(width))).expect("ingress with declared width");
+            assert_eq!(
+                prog.var_int_widths,
+                vec![("n".to_string(), width.to_string())],
+                "{width} width must survive ingress"
+            );
+            let out = crate::shir_json::shir_to_shir_json_raw(&prog);
+            assert!(
+                out.contains(&format!(r#""var_int_widths":[{{"name":"n","width":"{width}"}}]"#)),
+                "serializer must emit var_int_widths: {out}"
+            );
+            let info = crate::shir::analyze_i64_omittable(&prog);
+            assert!(
+                info.omittable.contains("n"),
+                "declared {width} width must make n i64-omittable: {:?}",
+                info.omittable
+            );
+        }
+        let unannotated = shir_json_to_ir(&src(None)).expect("ingress without width");
+        let info = crate::shir::analyze_i64_omittable(&unannotated);
+        assert!(
+            !info.omittable.contains("n"),
+            "without a declared width, an unproven range keeps n's i64 annotation"
+        );
+    }
+
     /// IrType::Float(32/64) round-trips through the A1 JSON: serialized
     /// as {"kind":"Float","width":N} and re-ingested (core request
     /// c-sh-go-20260807-114757 — the C frontend's float/double type layer).
