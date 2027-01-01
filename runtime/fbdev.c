@@ -4612,9 +4612,9 @@ static int tris_fill(const char *payload, int ylo, int yhi)
                     vr = sh * ur / FB_PROG_TINT_DIV; vr = vr * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (vr < 0) vr = 0;
                     vg = sh * ug / FB_PROG_TINT_DIV; vg = vg * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (vg < 0) vg = 0;
                     vb = sh * ub / FB_PROG_TINT_DIV; vb = vb * FB_PROG_TINT_MAX / FB_PROG_TINT_DIV; if (vb < 0) vb = 0;
-                    r = vr * 255 / FB_PROG_TEX_DIV;
-                    g = vg * 255 / FB_PROG_TEX_DIV;
-                    b = vb * 255 / FB_PROG_TEX_DIV;
+                    r = vr * 127 / FB_PROG_TEX_DIV;
+                    g = vg * 127 / FB_PROG_TEX_DIV;
+                    b = vb * 127 / FB_PROG_TEX_DIV;
 
                 }
                 put_px(x, y, ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
