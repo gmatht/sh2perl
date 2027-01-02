@@ -357,17 +357,14 @@ fn classify_grep_flags(s: &str) -> Option<(bool, String)> {
     // -i PAT` (single flag). Multi-flag forms stay un-lifted.
     let mut case_insensitive = false;
     let mut accepted = String::new();
-    for tok in s.split_whitespace() {
-        match tok {
-            "" => {}
-            "-F" | "-H" | "-h" => accepted.push_str(tok),
-            "-i" => {
-                case_insensitive = true;
-                accepted.push_str(tok);
-            }
-            // everything else has no case analog — refuse the lift
-            _ => return None,
-        }
+    if s.is_empty() {
+    } else if s == "-i" {
+        case_insensitive = true;
+        accepted.push_str("-i");
+    } else if s == "-F" || s == "-H" || s == "-h" {
+        accepted.push_str(s);
+    } else {
+        return None;
     }
     Some((case_insensitive, accepted))
 }
