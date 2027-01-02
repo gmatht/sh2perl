@@ -334,6 +334,21 @@ int fb_texture(int idx, const char *r, const char *g, const char *b,
     const char *src[3];
     int i, c, total;
     Tex *t;
+    /* Stone texture slot: use the compile-time const blob. */
+    if (idx == 1) {
+        int stotal = STONE_TEX_SIZE * STONE_TEX_SIZE;
+        t = &T_tex[idx];
+        free(t->px);
+        t->px = (uint8_t *)malloc((size_t)stotal * 4);
+        if (!t->px) { t->used = 0; return -1; }
+        memcpy(t->px, STONE_TEX_BLOB, (size_t)stotal * 4);
+        t->size = STONE_TEX_SIZE;
+        t->rgba = 0;
+        t->used = 1;
+        if (idx + 1 > T_n) T_n = idx + 1;
+        T_dirty = 1;
+        return 0;
+    }
     if (idx < 0 || idx >= FB_TEX_MAX || size <= 0 || size > FB_TEX_MAXSZ)
         return -1;
     if (n <= 0) return -1;
@@ -1080,71 +1095,6 @@ static double ov_poly_px_area(const double *corner, int n, int x, int y) {
     n = ov_clip_half(b, n, a, 1, (double)y + 1.0, 0);
     if (n < 3) return 0.0;
     return ov_poly_area(a, n);
-}
-
-static void ov_fill_aa_poly(uint8_t *layer, const double *corner, int n,
-                            int r, int g, int b, int a) {
-    int i, x, y, minx, maxx, miny, maxy;
-    if (a <= 0 || n < 3) return;
-    minx = maxx = (int)floor(corner[0]);
-    miny = maxy = (int)floor(corner[1]);
-    for (i = 1; i < n; i++) {
-        int fx = (int)floor(corner[i*2]), fy = (int)floor(corner[i*2+1]);
-        int cx = (int)ceil(corner[i*2]),  cy = (int)ceil(corner[i*2+1]);
-        if (fx < minx) minx = fx; if (cx > maxx) maxx = cx;
-        if (fy < miny) miny = fy; if (cy > maxy) maxy = cy;
-    }
-    if (minx < 0) minx = 0;
-    if (miny < 0) miny = 0;
-    if (maxx > S_w - 1) maxx = S_w - 1;
-    if (maxy > S_h - 1) maxy = S_h - 1;
-    if (layer == O_flash && O_have) ov_mark_extent(O_f_rx0, O_f_rx1, minx, miny, maxx, maxy);
-    {
-    /* A rectangle whose corners are the bbox corners is axis-aligned:
-     * Skia covers it separably, quantizing each axis to a 0..256 grid and
-     * multiplying ((qx*qy)>>8). Exact-double area rounded to 0..255 lands
-     * one unit low where the product crosses .5 (measured vs a real Brave
-     * canvas: 222 vs 223). */
-    int axis_aligned = 1;
-    double rx0 = corner[0], rx1 = corner[0], ry0 = corner[1], ry1 = corner[1];
-    for (i = 1; i < n; i++) {
-        if (corner[i*2]   < rx0) rx0 = corner[i*2];
-        if (corner[i*2]   > rx1) rx1 = corner[i*2];
-        if (corner[i*2+1] < ry0) ry0 = corner[i*2+1];
-        if (corner[i*2+1] > ry1) ry1 = corner[i*2+1];
-    }
-    for (i = 0; i < n; i++)
-        if ((corner[i*2] != rx0 && corner[i*2] != rx1) ||
-            (corner[i*2+1] != ry0 && corner[i*2+1] != ry1)) { axis_aligned = 0; break; }
-    for (y = miny; y <= maxy; y++) {
-        for (x = minx; x <= maxx; x++) {
-            int ae;
-            if (axis_aligned) {
-                double cx = (rx1 < (double)x + 1.0 ? rx1 : (double)x + 1.0) - (rx0 > (double)x ? rx0 : (double)x);
-                double cy = (ry1 < (double)y + 1.0 ? ry1 : (double)y + 1.0) - (ry0 > (double)y ? ry0 : (double)y);
-                int qx, qy, cov8;
-                if (cx <= 0.0 || cy <= 0.0) continue;
-                if (cx > 1.0) cx = 1.0;
-                if (cy > 1.0) cy = 1.0;
-                qx = (int)(cx * 256.0 + 0.5);
-                qy = (int)(cy * 256.0 + 0.5);
-                cov8 = (qx * qy) >> 8;
-                if (cov8 > 255) cov8 = 255;
-                ae = (a * cov8 + 127) / 255;
-            } else {
-                double sc[16];
-                int k;
-                double cov;
-                for (k = 0; k < n * 2; k++) sc[k] = floor(corner[k] * 256.0 + 0.5) / 256.0;
-                cov = ov_poly_px_area(sc, n, x, y);
-                if (cov <= 0.0) continue;
-                if (cov > 1.0) cov = 1.0;
-                ae = (int)((double)a * cov + 0.5);
-            }
-            ov_blend_px(layer, ((size_t)y * S_w + x) * 4, r, g, b, ae);
-        }
-    }
-    }
 }
 
 typedef int32_t SkFixed;
@@ -1946,33 +1896,6 @@ static void ov_fill(uint8_t *layer, const int *corners,
  * no diagnostic, and the result is a plausible-looking wrong position
  * rather than a build failure, so this is worth stating: every
  * coordinate in the overlay payload is a double. */
-static void ov_erase_rect(uint8_t *layer, double cx, double cy,
-                          double wfrac, double hfrac) {
-    int corners[8], x, y, minx, maxx, miny, maxy, i;
-    ov_corners(cx, cy, wfrac, hfrac, 0.0, corners);
-    minx = maxx = corners[0];
-    miny = maxy = corners[1];
-    for (i = 1; i < 4; i++) {
-        if (corners[i*2]   < minx) minx = corners[i*2];
-        if (corners[i*2]   > maxx) maxx = corners[i*2];
-        if (corners[i*2+1] < miny) miny = corners[i*2+1];
-        if (corners[i*2+1] > maxy) maxy = corners[i*2+1];
-    }
-    if (minx < 0) minx = 0;
-    if (miny < 0) miny = 0;
-    if (maxx > S_w - 1) maxx = S_w - 1;
-    if (maxy > S_h - 1) maxy = S_h - 1;
-    if (getenv("SH2_DBG_ERASE"))
-        fprintf(stderr, "ERASE cx=%.6f cy=%.6f w=%.6f h=%.6f corners=%d,%d %d,%d %d,%d %d,%d box=%d,%d..%d,%d\n",
-                cx, cy, wfrac, hfrac, corners[0],corners[1],corners[2],corners[3],
-                corners[4],corners[5],corners[6],corners[7], minx,miny,maxx,maxy);
-    for (y = miny; y <= maxy; y++)
-        for (x = minx; x <= maxx; x++) {
-            size_t o = ((size_t)y * S_w + x) * 4;
-            layer[o] = 0; layer[o+1] = 0; layer[o+2] = 0; layer[o+3] = 0;
-        }
-}
-
 /* Blit a TEXTURE into the layer, unrotated (the I record). The game's
  * label textures are name banners; the texidx is its slot in the
  * texture table, which is the same table fb_texture fills. */
@@ -3078,11 +3001,6 @@ const char *fb_geom(void) {
 /* Half-plane coverage test, shared by the flat and the shaded paths, so
  * both cover IDENTICAL pixel sets (a mismatch would leave seams between
  * adjacent cube faces). Uses the standard edge-function sign test. */
-static int tri_covers(double ax, double ay, double bx, double by,
-                      double px, double py) {
-    return (bx - ax) * (py - ay) - (by - ay) * (px - ax) >= 0.0;
-}
-
 /* The same test with the fill rule a hardware rasterizer (and the oracle's
  * llvmpipe/SwiftShader) uses: a pixel centre exactly ON an edge belongs to
  * the triangle only when that edge is a TOP or LEFT edge. Without it the
@@ -3362,12 +3280,6 @@ static void project(const Vtx *v, double *outx, double *outy) {
  * component: the shader's clip is a straight line in view space (the
  * divide happens after), so a crossing point is the same linear mix
  * whether it is found before or after projection. */
-static void lerp_v(const Vtx *a, const Vtx *b, double t, Vtx *out) {
-    out->x = a->x + (b->x - a->x) * t;
-    out->y = a->y + (b->y - a->y) * t;
-    out->w = a->w + (b->w - a->w) * t;
-}
-
 /* ── payload parsing ──────────────────────────────────────────────── */
 
 static int fb_blocks_cull_disabled(void) {
