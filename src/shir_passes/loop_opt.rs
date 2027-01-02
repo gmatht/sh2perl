@@ -791,18 +791,6 @@ fn has_control_escape(stmts: &[IrStmt]) -> bool {
     })
 }
 
-/// A statement-level status call name observed by [`observes_status`].
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_observes_status_call(func@),
-))]
-fn observes_status_call(func: &str) -> bool {
-    func == "lastStatus"
-        || func == "lastexit"
-        || func == "status"
-        || func == "getStatus"
-        || func == "exitCode"
-}
-
 /// An expression-level status call name observed by [`expr_has_status`].
 #[cfg_attr(verus_only, verus_spec(r =>
     ensures r == crate::spec_expr_status_call(func@),
@@ -811,12 +799,12 @@ fn expr_status_call(func: &str) -> bool {
     func == "lastStatus" || func == "lastexit" || func == "status" || func == "getStatus"
 }
 
-/// Is the arithmetic variable name the `$?` status pseudo-variable?
+/// A statement-level status call name observed by [`observes_status`].
 #[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_arith_status_var(n@),
+    ensures r == crate::spec_observes_status_call(func@),
 ))]
-fn arith_status_var(n: &str) -> bool {
-    n == "?"
+fn observes_status_call(func: &str) -> bool {
+    expr_status_call(func) || func == "exitCode"
 }
 
 /// Does any statement in the remaining body OBSERVE `$?`?
@@ -847,7 +835,7 @@ fn expr_has_status(e: &IrExpr) -> bool {
 
 fn arith_has_status(a: &ArithAst) -> bool {
     match a {
-        ArithAst::Var(n) => arith_status_var(n.as_str()),
+        ArithAst::Var(n) => n == "?",
         ArithAst::Num(_) | ArithAst::Ident(_) | ArithAst::Sizeof(_) => false,
         ArithAst::Index { key, .. } => arith_has_status(key),
         ArithAst::Bin { lhs, rhs, .. } => arith_has_status(lhs) || arith_has_status(rhs),

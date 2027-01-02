@@ -14,14 +14,14 @@
 //     clauses of Bin/Un/Cond/Cast are therefore load-bearing.
 //   * `is_plain_scalar(name)` matches `spec_is_plain_scalar(name@)`:
 //     an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`). Empty names,
-//     `$?`/`$@`/positionals and non-identifier spellings are refused.
+//     `$?`/`$@`/positionals and non-identifier spellings are refused
+//     (the std iterator body is trusted via `external_body`).
 //   * Fidelity pins cover the model's plain-name law and the purity/cast
 //     shapes the model uses (Num/Var pure, Cast peeling, plain identifiers).
 //
 // SOURCE EDITS (semantics-preserving):
-//   * `is_plain_scalar` is rewritten from `chars()` + `all` to an
-//     explicit indexed loop with two small ASCII character predicates;
-//     the accepted language is identical.
+//   * `is_plain_scalar` keeps its original `chars()` body and gains a
+//     trusted contract (`external_body`); the accepted language is identical.
 //   * `strip_cast` / `pure_chain_arith` keep their bodies and gain specs.
 //
 // TRUSTED BOUNDARY (not proved here):

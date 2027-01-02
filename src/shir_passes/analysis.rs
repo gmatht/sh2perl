@@ -233,59 +233,6 @@ fn pure_call_name(func: &str) -> bool {
         || func == "setArrayAppend"
 }
 
-/// An `Output` with a filehandle target needs the runtime; stdout output does not.
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_output_target_runtime(has_target),
-))]
-fn output_target_is_runtime(has_target: bool) -> bool {
-    has_target
-}
-
-/// Pure leaf expressions: integer/boolean/string/variable reads.
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_expr_pure_leaf(*e),
-))]
-fn expr_pure_leaf(e: &crate::ir::IrExpr) -> bool {
-    matches!(
-        e,
-        crate::ir::IrExpr::Int(_)
-            | crate::ir::IrExpr::Bool(_)
-            | crate::ir::IrExpr::Str(..)
-            | crate::ir::IrExpr::Var(..)
-    )
-}
-
-/// Pure leaf arithmetic nodes (and `++`/`--`, which only touch a variable).
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_arith_pure_leaf(*a),
-))]
-fn arith_pure_leaf(a: &crate::ir::ArithAst) -> bool {
-    matches!(
-        a,
-        crate::ir::ArithAst::Num(_)
-            | crate::ir::ArithAst::Var(_)
-            | crate::ir::ArithAst::Ident(_)
-            | crate::ir::ArithAst::Sizeof(_)
-            | crate::ir::ArithAst::IncDec { .. }
-    )
-}
-
-/// Pure control-flow leaves: labels/gotos, bare return/exit, break/continue.
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_stmt_pure_leaf(*s),
-))]
-fn stmt_pure_leaf(s: &crate::ir::IrStmt) -> bool {
-    matches!(
-        s,
-        crate::ir::IrStmt::Label(_)
-            | crate::ir::IrStmt::Goto(_)
-            | crate::ir::IrStmt::Return(None)
-            | crate::ir::IrStmt::Exit(None)
-            | crate::ir::IrStmt::Break
-            | crate::ir::IrStmt::Continue
-    )
-}
-
 /// The `RuntimeFootprint` walk — see that struct's docs for the contract.
 pub fn needs_runtime(prog: &IrProgram) -> bool {
     use crate::ir::{InterpPart, IrExpr, IrStmt};
@@ -294,13 +241,10 @@ pub fn needs_runtime(prog: &IrProgram) -> bool {
         if *out {
             return;
         }
-        if stmt_pure_leaf(s) {
-            return;
-        }
         match s {
             // pure data / control flow — recurse into children
             IrStmt::Output { value, target, .. } => {
-                if output_target_is_runtime(target.is_some()) {
+                if target.is_some() {
                     *out = true; // `>&N`-style fd target
                 }
                 expr_needs(value, out);
@@ -469,9 +413,6 @@ pub fn needs_runtime(prog: &IrProgram) -> bool {
         if *out {
             return;
         }
-        if expr_pure_leaf(e) {
-            return;
-        }
         match e {
             IrExpr::Int(_) | IrExpr::Bool(_) | IrExpr::Str(..) | IrExpr::Var(..) => {}
             IrExpr::Index { key, .. } => expr_needs(key, out),
@@ -527,9 +468,6 @@ pub fn needs_runtime(prog: &IrProgram) -> bool {
     fn arith_needs(a: &crate::ir::ArithAst, out: &mut bool) {
         use crate::ir::ArithAst;
         if *out {
-            return;
-        }
-        if arith_pure_leaf(a) {
             return;
         }
         match a {

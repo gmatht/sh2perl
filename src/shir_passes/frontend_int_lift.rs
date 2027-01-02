@@ -121,7 +121,7 @@ fn count_writes(prog: &IrProgram) -> std::collections::HashMap<String, usize> {
 }
 
 /// HashSet membership as a trusted contract under Verus (std HashSet is
-/// not modelled); normal builds call `contains` directly.
+/// not modelled); normal builds keep the same `set.contains(name)` call.
 #[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(r =>
     ensures r == crate::spec_set_contains(set, name@),
@@ -175,22 +175,14 @@ fn arith_eval(ast: &ArithAst) -> Option<i64> {
     match ast {
         ArithAst::Num(n) => Some(*n),
         ArithAst::Bin { op, lhs, rhs } => {
-            let l = match arith_eval(lhs) {
-                Some(v) => v,
-                None => return None,
-            };
-            let r = match arith_eval(rhs) {
-                Some(v) => v,
-                None => return None,
-            };
-            if is_add_sub_mul(op.as_str()) {
-                if op.as_str() == "+" {
-                    l.checked_add(r)
-                } else if op.as_str() == "-" {
-                    l.checked_sub(r)
-                } else {
-                    l.checked_mul(r)
-                }
+            let l = arith_eval(lhs)?;
+            let r = arith_eval(rhs)?;
+            if op.as_str() == "+" {
+                l.checked_add(r)
+            } else if op.as_str() == "-" {
+                l.checked_sub(r)
+            } else if op.as_str() == "*" {
+                l.checked_mul(r)
             } else {
                 None
             }

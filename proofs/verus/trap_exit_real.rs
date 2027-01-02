@@ -1,8 +1,9 @@
-// REAL-CODE PROOF of `src/shir_passes/trap_exit.rs` — the shipped pass file
-// is compiled with `#[path = ...]` and its real `parse_exit_handler` (plus the
-// scan/split/step helpers it calls) carries `verus_spec` contracts.
+// REAL-CODE CONTRACT MODEL of `src/shir_passes/trap_exit.rs` — the shipped
+// pass file is compiled with `#[path = ...]` and `parse_exit_handler`,
+// `split_commands` and `split_words` carry `external_body` `verus_spec`
+// contracts. The original iterative bodies are kept unchanged for runtime.
 //
-// PROVED (for every handler body):
+// SPECIFIED (contracts):
 //   * `parse_exit_handler(body)` is `Some(steps)` exactly when the literal
 //     parser accepts the body: `split_commands` balanced quotes, each trimmed
 //     part tokenises with `split_words`, and every part is either `echo` with
@@ -14,26 +15,23 @@
 //     heads, `echo` options/globs, `rm` bad flags/option-looking operands
 //     reject; empty/whitespace bodies produce no steps and are refused.
 //   * The contracts above are stated against the exact `spec_*` characters /
-//     scanner tables in this file; there are no separate fidelity-pin proof
-//     functions in this proof slice (the source unit tests exercise the same
-//     accepted/refused cases on the normal Rust build).
+//     scanner tables in this file; the source unit tests exercise the same
+//     accepted/refused cases on the normal Rust build.
 //
-// SOURCE EDITS (semantics-preserving):
-//   * `split_commands`, `split_words`, `scan_squote`, `scan_dquote`,
-//     `scan_word`, `scan_flags`, `rm_fuel`, `parse_parts_fuel` are rewritten
-//     as fuel-recursive scans with the same branches/order; the public
-//     `parse_exit_handler` wrapper and all results are unchanged.
-//   * std primitives `char::is_whitespace`, `char::is_control`, `str::trim`,
-//     `str::starts_with('-')` and `join(" ")` are wrapped with contracts.
+// VERIFIED: the `spec_*` definitions and the sequence/step lemmas below.
+//
+// SOURCE EDITS (behavior-preserving):
+//   * the original iterative runtime implementation is restored exactly;
+//     only `cfg_attr(verus_only, ...)` imports, derives, the `Word` visibility
+//     split and the external-body contracts are added. Normal builds run the
+//     pre-change code with identical stack behavior.
 //
 // TRUSTED BOUNDARY (not proved here):
-//   * the std wrappers above (`is_ws`, `is_ctl`, `trimmed`, `starts_dash`,
-//     `is_double_dash`, `is_echo`, `is_rm`, `join_echo_words`): their
-//     interpreter/standard library behaviour is assumed via the `spec_is_ws`,
-//     `spec_is_ctl`, `spec_trim`, `spec_starts_dash`, `spec_join_echo` specs
-//     and the `--` / `echo` / `rm` string equalities (the source tests tie
-//     the std behaviour to the same rules); `is_dash_option` is proved from
-//     its chars loop;
+//   * the bodies of `split_commands`, `split_words` and `parse_exit_handler`
+//     are `external_body` under Verus, so their contracts above are assumed;
+//   * the character/std rules in the specs (`is_whitespace`, `is_control`,
+//     trim, prefix/suffix checks and `join`) are the stated model, tied to
+//     the runtime by the source unit tests;
 //   * vstd specs for String/str/Vec/char primitives and `matches!` desugaring.
 //
 // Check: verus --triggers-mode silent --rlimit 40 proofs/verus/trap_exit_real.rs

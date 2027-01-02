@@ -20,9 +20,8 @@
 //     `Goto`/`Die`/`Warn`/`Label`), the no_escape guard's leaf rule.
 //   * `observes_status_call(func)` is true iff `func` is one of the five
 //     statement-level status calls; `expr_status_call(func)` is true iff
-//     `func` is one of the four expression-level status calls;
-//     `arith_status_var(n)` is true iff `n == "?"` — the status veto's
-//     name rules (model guard `no_status`).
+//     `func` is one of the four expression-level status calls — the status
+//     veto's name rules (model guard `no_status`).
 //   * `hoist_read_is_invariant(read, in_writer_count, in_group)` is true iff
 //     `read != "*"` and (not written in the body OR written by an earlier
 //     group member OR `read == "?"`) — the model's `invariant_reads` rule.
@@ -44,9 +43,9 @@
 //   * the leaf control-escape test is extracted into
 //     `is_control_escape_leaf`; `has_control_escape` calls it first and keeps
 //     the same recursive match for nested bodies.
-//   * the status-call name tests are extracted into `observes_status_call`,
-//     `expr_status_call` and `arith_status_var`; `observes_status`,
-//     `expr_has_status` and `arith_has_status` call them in the same arms.
+//   * the status-call name tests are extracted into `expr_status_call` and
+//     `observes_status_call` (the latter reuses the former plus `exitCode`);
+//     `observes_status` and `expr_has_status` call them in the same arms.
 //   * the invariant-read test, unclobbered-writer test, strict-subset bound
 //     test and group-call-name test are extracted into
 //     `hoist_read_is_invariant`, `hoist_write_is_unclobbered`,
@@ -316,18 +315,13 @@ pub open spec fn spec_is_control_escape_leaf(st: ir::IrStmt) -> bool {
     }
 }
 
-pub open spec fn spec_observes_status_call(func: Seq<char>) -> bool {
-    func == "lastStatus"@ || func == "lastexit"@ || func == "status"@
-        || func == "getStatus"@ || func == "exitCode"@
-}
-
 pub open spec fn spec_expr_status_call(func: Seq<char>) -> bool {
     func == "lastStatus"@ || func == "lastexit"@ || func == "status"@
         || func == "getStatus"@
 }
 
-pub open spec fn spec_arith_status_var(n: Seq<char>) -> bool {
-    n == "?"@
+pub open spec fn spec_observes_status_call(func: Seq<char>) -> bool {
+    spec_expr_status_call(func) || func == "exitCode"@
 }
 
 pub open spec fn spec_hoist_read_is_invariant(read: Seq<char>, in_writer_count: bool, in_group: bool) -> bool {
@@ -389,13 +383,6 @@ proof fn pin_status_call_names() {
     // expression status does NOT include exitCode (statement-level only)
     assert(!spec_expr_status_call("exitCode"@));
     assert(!spec_expr_status_call("echo"@));
-}
-
-proof fn pin_arith_status_var() {
-    assert(spec_arith_status_var("?"@));
-    assert(!spec_arith_status_var(""@));
-    assert(!spec_arith_status_var("??"@));
-    assert(!spec_arith_status_var("x"@));
 }
 
 proof fn pin_control_escape_leaves(s: String, t: String, v: Vec<ir::IrStmt>) {

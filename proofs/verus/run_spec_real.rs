@@ -25,32 +25,32 @@
 //     redirect/compound/builtin-head shapes above.
 //
 // NOT COVERED HERE (kept out of the gate unless added below):
-//   * `run_spec_parts_impl` (the recursive redirect/unwrap loop) and the
-//     `heredoc_payload` loop are `external_body` under Verus and have no
-//     `verus_spec` contract in this file; `heredoc_param`/`heredoc_payload`
-//     are also `external_body`. Their pure shape rules are modelled by the
+//   * `run_spec_parts_impl` (the recursive redirect/unwrap loop, with its
+//     original body) and the `heredoc_payload` loop are `external_body` under
+//     Verus and have no `verus_spec` contract in this file;
+//     `heredoc_param`/`heredoc_payload` are also `external_body`. Their pure
+//     shape rules are modelled by the
 //     `spec_top_shape_ok`, `spec_redirect_safe` and `spec_builtin_head_ok`
 //     predicates above. The abstract M6c shape laws stay in
 //     `proofs/verus/run_spec.rs`.
 //
 // SOURCE EDITS (semantics-preserving):
-//   * std string operations (`contains`, `starts_with('~')`, `starts_with('&')`,
-//     `starts_with('-')`, `contains('\\')`, string equality) are wrapped by
-//     `str_eq` and friends with contracts; `is_rewritten_word`,
-//     `literal_words`, `RunSpec::head`, `RunSpec::is_capture`,
+//   * std string operations (`contains`, `starts_with('~')`,
+//     `starts_with('-')`, `contains('\\')`) are wrapped by `has_glob_marker`,
+//     `starts_tilde`, `str_starts_dash` and `str_contains_bs` with contracts;
+//     `is_rewritten_word`, `literal_words`, `RunSpec::is_capture`,
 //     `execable_builtin` and `execable_echo_argv` use explicit index loops.
+//     `RunSpec::head` keeps its original `argv.first()` match.
 //   * `execable_echo_argv` uses an explicit `if ... { Some } else { None }`
 //     in place of `bool::then_some`.
-//   * `run_spec_parts_impl` uses explicit index loops for collecting nested
-//     redirects and words, and if/else mode dispatch instead of `matches!`
-//     on `&str`; `run_spec_parts_impl` is marked `external_body` only under
-//     `verus_only` so the recursive call does not need a Verus decreases
-//     clause. Behavior is unchanged.
+//   * `run_spec_parts_impl` keeps its original body and is marked
+//     `external_body` only under `verus_only` so the recursive call does not
+//     need a Verus decreases clause. Normal builds are unchanged.
 //
 // TRUSTED BOUNDARY (not proved here):
-//   * the string wrappers above (`has_glob_marker`, `starts_tilde`, `str_eq`,
-//     `str_starts_amp`, `str_starts_dash`, `str_contains_bs`): std str
-//     behaviour is assumed via the `spec_*` characters/substring specs;
+//   * the string wrappers above (`has_glob_marker`, `starts_tilde`,
+//     `str_starts_dash`, `str_contains_bs`): std str behaviour is assumed via
+//     the `spec_*` characters/substring specs;
 //   * `crate::transforms::type_query::is_bash_builtin` is stubbed with the
 //     61-entry table as `spec_bash_builtin`;
 //   * `heredoc_param`/`heredoc_payload` and `run_spec_parts_impl` are

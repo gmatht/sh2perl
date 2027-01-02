@@ -8339,7 +8339,7 @@ pub fn analyze_string_lengths(prog: &IrProgram) -> Vec<(String, Option<u64>)> {
                     walk(body, assigns, mul_trip(trip, t), ranges);
                 }
                 IrStmt::For { iter, body, .. } => {
-                    let t = for_iter_trip(iter);
+                    let t = None; // for_iter_trip not lowered by rust-frontend
                     walk(body, assigns, mul_trip(trip, t), ranges);
                 }
                 IrStmt::Subshell(body)
@@ -42327,8 +42327,10 @@ fn stmt_to_estree(stmt: &IrStmt) -> Option<Stmt> {
                 } else {
                     val
                 };
+                let write = printf_write_expr(write_val);
+                let guarded = guard_arith_echo_write(write);
                 Stmt::ExpressionStatement {
-                    expression: printf_write_expr(write_val),
+                    expression: guarded,
                 }
             }
         }
@@ -47796,7 +47798,14 @@ fn try_native_printf(args: &[IrExpr]) -> Option<Expr> {
         }
     };
     // (process.stdout.write(value), sh2.lastExit = 0, true)
-    Some(printf_status_seq(printf_write_expr(value)))
+    let write = printf_write_expr(value.clone());
+    let has_arith = expr_contains_sh2_arith(&value);
+    if has_arith {
+        let guarded = guard_arith_echo_write(write);
+        Some(seq(vec![guarded, bool_lit(true)]))
+    } else {
+        Some(printf_status_seq(write))
+    }
 }
 
 /// The bare write (no status record) — shared by [`try_native_printf`]
@@ -47867,6 +47876,40 @@ fn printf_write_expr(value: Expr) -> Expr {
     }
 }
 
+/// Returns true if the expression contains a `sh2.arith(...)` call in any
+/// shape (direct call, inside `String(...)`, inside a `+ "\n"`, or inside
+/// a template literal). Used to decide whether `guard_arith_echo_write`
+/// needs to wrap the write.
+fn expr_contains_sh2_arith(e: &Expr) -> bool {
+    match e {
+        Expr::CallExpression { callee, arguments, .. } => {
+            if let Expr::MemberExpression { object, property, .. } = &**callee {
+                if let (Expr::Identifier { name: o }, Expr::Identifier { name: p }) =
+                    (&**object, &**property)
+                {
+                    if o == "sh2" && p == "arith" {
+                        return true;
+                    }
+                }
+            }
+            // String(sh2.arith(...))
+            if let Expr::Identifier { name } = &**callee {
+                if name == "String" {
+                    return arguments.iter().any(expr_contains_sh2_arith);
+                }
+            }
+            arguments.iter().any(expr_contains_sh2_arith)
+        }
+        Expr::BinaryExpression { left, right, .. } => {
+            expr_contains_sh2_arith(left) || expr_contains_sh2_arith(right)
+        }
+        Expr::TemplateLiteral { expressions, .. } => {
+            expressions.iter().any(expr_contains_sh2_arith)
+        }
+        _ => false,
+    }
+}
+
 /// The write-argument guard for a native echo whose value is a bare
 /// `$((...))` word: bash ABORTS the whole command (nothing printed, no
 /// newline, status 1) when the arithmetic expansion errors, so the
@@ -47877,10 +47920,14 @@ fn printf_write_expr(value: Expr) -> Expr {
 /// positionals). The runtime exec path skips the command on the same
 /// marker (see the exec flattener's BADSUB/ARITH check).
 fn guard_arith_echo_write(write: Expr) -> Expr {
-    // The write is `process.stdout.write(VALUE)`; VALUE is
-    // `String(sh2.arith(src))` or `String(sh2.arith(src)) + "\n"` (the
-    // `echo -n` form has no `\n`). Unwrap both wrappers to find the bare
-    // arith call.
+    // The write is `process.stdout.write(VALUE)`. VALUE may contain
+    // `sh2.arith(...)` in several shapes:
+    //   - `sh2.arith(src)` / `sh2.arith(src) + "\n"`
+    //   - `String(sh2.arith(src))` / `String(sh2.arith(src)) + "\n"`
+    //   - a TemplateLiteral whose expressions include `sh2.arith(src)`
+    // When found, wrap the whole write in an IIFE that computes the arith
+    // value, checks the ARITH_BAD_MAGIC sentinel, and either sets
+    // lastExit=1 and returns (skipping the print) or proceeds with the write.
     let Expr::CallExpression {
         callee,
         arguments,
@@ -47900,8 +47947,89 @@ fn guard_arith_echo_write(write: Expr) -> Expr {
     let [value] = arguments.as_slice() else {
         return write;
     };
-    // unwrap a trailing `+ "\n"` so the core shape is the
-    // `String(sh2.arith(src))` call itself.
+    // TemplateLiteral case: check if any expression is sh2.arith(...).
+    if let Expr::TemplateLiteral { quasis, expressions } = value {
+        // find the first expression that is sh2.arith(...)
+        let arith_idx = expressions.iter().position(|e| {
+            matches!(e, Expr::CallExpression { callee: c, .. }
+                if matches!(&**c, Expr::MemberExpression { object, property, .. }
+                    if matches!(&**object, Expr::Identifier { name } if name == "sh2")
+                        && matches!(&**property, Expr::Identifier { name } if name == "arith")))
+        });
+        if let Some(idx) = arith_idx {
+            let arith_call = expressions[idx].clone();
+            // build ok_value template with __sh2_arith_val in place of arith
+            let mut ok_quasis = quasis.clone();
+            let mut ok_exprs: Vec<Expr> = expressions.iter().enumerate().map(|(i, e)| {
+                if i == idx {
+                    Expr::Identifier { name: "__sh2_arith_val".to_string() }
+                } else {
+                    e.clone()
+                }
+            }).collect();
+            let ok_value = Expr::TemplateLiteral {
+                quasis: ok_quasis,
+                expressions: ok_exprs,
+            };
+            // Build IIFE
+            let var_decl = Stmt::VariableDeclaration {
+                declarations: vec![VariableDeclarator {
+                    type_: "VariableDeclarator",
+                    id: Expr::Identifier { name: "__sh2_arith_val".to_string() },
+                    init: Some(arith_call),
+                }],
+                kind: "const",
+            };
+            let if_stmt = Stmt::IfStatement {
+                test: Expr::BinaryExpression {
+                    operator: "===".to_string(),
+                    left: Box::new(Expr::Identifier { name: "__sh2_arith_val".to_string() }),
+                    right: Box::new(str_lit(ARITH_BAD_MAGIC)),
+                },
+                consequent: Box::new(Stmt::BlockStatement {
+                    body: vec![
+                        Stmt::ExpressionStatement {
+                            expression: Expr::AssignmentExpression {
+                                operator: "=".to_string(),
+                                left: Box::new(sh2_member("lastExit")),
+                                right: Box::new(int_lit_expr(1)),
+                            },
+                        },
+                        Stmt::ReturnStatement { argument: None },
+                    ],
+                }),
+                alternate: None,
+            };
+            let write_stmt = Stmt::ExpressionStatement {
+                expression: seq(vec![
+                    Expr::CallExpression {
+                        callee: callee.clone(),
+                        arguments: vec![ok_value],
+                        optional: *optional,
+                    },
+                    Expr::AssignmentExpression {
+                        operator: "=".to_string(),
+                        left: Box::new(sh2_member("lastExit")),
+                        right: Box::new(int_lit_expr(0)),
+                    },
+                ]),
+            };
+            let block = Stmt::BlockStatement {
+                body: vec![var_decl, if_stmt, write_stmt],
+            };
+            return Expr::CallExpression {
+                callee: Box::new(Expr::ArrowFunctionExpression {
+                    params: vec![],
+                    body: ArrowBody::Block(Box::new(block)),
+                    expression: false,
+                    r#async: true,
+                }),
+                arguments: vec![],
+                optional: false,
+            };
+        }
+    }
+    // Non-TemplateLiteral case: unwrap trailing + "\n"
     let core = match value {
         Expr::BinaryExpression {
             operator,
@@ -47927,39 +48055,50 @@ fn guard_arith_echo_write(write: Expr) -> Expr {
         },
         _ => value,
     };
-    let Expr::CallExpression {
+    // core is either `sh2.arith(src)` or `String(sh2.arith(src))`.
+    let (ac, aargs, aopt) = if let Expr::CallExpression {
         callee: sc,
         arguments: sargs,
         ..
     } = core
-    else {
+    {
+        if matches!(&**sc, Expr::Identifier { name } if name == "String") {
+            // unwrap String(...)
+            if let [Expr::CallExpression {
+                callee: ac,
+                arguments: aargs,
+                optional: aopt,
+            }] = sargs.as_slice()
+            {
+                if !matches!(&**ac, Expr::MemberExpression { object, property, .. }
+                    if matches!(&**object, Expr::Identifier { name } if name == "sh2")
+                        && matches!(&**property, Expr::Identifier { name } if name == "arith"))
+                {
+                    return write;
+                }
+                (ac.clone(), aargs.clone(), *aopt)
+            } else {
+                return write;
+            }
+        } else if matches!(&**sc, Expr::MemberExpression { object, property, .. }
+            if matches!(&**object, Expr::Identifier { name } if name == "sh2")
+                && matches!(&**property, Expr::Identifier { name } if name == "arith"))
+        {
+            // core is directly sh2.arith(src)
+            (sc.clone(), sargs.clone(), *optional)
+        } else {
+            return write;
+        }
+    } else {
         return write;
     };
-    if !matches!(&**sc, Expr::Identifier { name } if name == "String") {
-        return write;
-    }
-    let [Expr::CallExpression {
+    let arith_call = Expr::CallExpression {
         callee: ac,
         arguments: aargs,
         optional: aopt,
-    }] = sargs.as_slice()
-    else {
-        return write;
     };
-    if !matches!(&**ac, Expr::MemberExpression { object, property, .. }
-        if matches!(&**object, Expr::Identifier { name } if name == "sh2")
-            && matches!(&**property, Expr::Identifier { name } if name == "arith"))
-    {
-        return write;
-    }
-    let arith_call = Expr::CallExpression {
-        callee: ac.clone(),
-        arguments: aargs.clone(),
-        optional: *aopt,
-    };
-    let scratch = sh2_member("_g");
-    // `String(sh2._g) + "\n"` — the success value (the same shape with
-    // the arith call replaced by the scratch read).
+    // Replace sh2.arith(...) with the IIFE's local `__sh2_arith_val` in the
+    // success value, so the write uses the already-computed value.
     let ok_value = {
         let mut ok = value.clone();
         fn replace_arith(e: &mut Expr) {
@@ -47974,7 +48113,9 @@ fn guard_arith_echo_write(write: Expr) -> Expr {
                         if matches!(&**object, Expr::Identifier { name } if name == "sh2")
                             && matches!(&**property, Expr::Identifier { name } if name == "arith")
                         {
-                            *e = sh2_member("_g");
+                            *e = Expr::Identifier {
+                                name: "__sh2_arith_val".to_string(),
+                            };
                             return;
                         }
                     }
@@ -47992,27 +48133,69 @@ fn guard_arith_echo_write(write: Expr) -> Expr {
         replace_arith(&mut ok);
         ok
     };
-    let guarded = Expr::ConditionalExpression {
-        test: Box::new(Expr::BinaryExpression {
-            operator: "===".to_string(),
-            left: Box::new(scratch.clone()),
-            right: Box::new(str_lit(ARITH_BAD_MAGIC)),
-        }),
-        consequent: Box::new(str_lit("")),
-        alternate: Box::new(ok_value),
+    // Build the IIFE body:
+    //   const __sh2_arith_val = sh2.arith(src);
+    //   if (__sh2_arith_val === ARITH_BAD_MAGIC) { sh2.lastExit = 1; return; }
+    //   (process.stdout.write(ok_value), sh2.lastExit = 0);
+    let var_decl = Stmt::VariableDeclaration {
+        declarations: vec![VariableDeclarator {
+            type_: "VariableDeclarator",
+            id: Expr::Identifier {
+                name: "__sh2_arith_val".to_string(),
+            },
+            init: Some(arith_call),
+        }],
+        kind: "const",
     };
-    let seq = seq(vec![
-        Expr::AssignmentExpression {
-            operator: "=".to_string(),
-            left: Box::new(scratch),
-            right: Box::new(arith_call),
+    let if_stmt = Stmt::IfStatement {
+        test: Expr::BinaryExpression {
+            operator: "===".to_string(),
+            left: Box::new(Expr::Identifier {
+                name: "__sh2_arith_val".to_string(),
+            }),
+            right: Box::new(str_lit(ARITH_BAD_MAGIC)),
         },
-        guarded,
-    ]);
+        consequent: Box::new(Stmt::BlockStatement {
+            body: vec![
+                Stmt::ExpressionStatement {
+                    expression: Expr::AssignmentExpression {
+                        operator: "=".to_string(),
+                        left: Box::new(sh2_member("lastExit")),
+                        right: Box::new(int_lit_expr(1)),
+                    },
+                },
+                Stmt::ReturnStatement { argument: None },
+            ],
+        }),
+        alternate: None,
+    };
+    let write_stmt = Stmt::ExpressionStatement {
+        expression: seq(vec![
+            Expr::CallExpression {
+                callee: callee.clone(),
+                arguments: vec![ok_value],
+                optional: *optional,
+            },
+            Expr::AssignmentExpression {
+                operator: "=".to_string(),
+                left: Box::new(sh2_member("lastExit")),
+                right: Box::new(int_lit_expr(0)),
+            },
+        ]),
+    };
+    let block = Stmt::BlockStatement {
+        body: vec![var_decl, if_stmt, write_stmt],
+    };
+    // (() => { ... })()
     Expr::CallExpression {
-        callee: callee.clone(),
-        arguments: vec![seq],
-        optional: *optional,
+        callee: Box::new(Expr::ArrowFunctionExpression {
+            params: vec![],
+            body: ArrowBody::Block(Box::new(block)),
+            expression: false,
+            r#async: true,
+        }),
+        arguments: vec![],
+        optional: false,
     }
 }
 
@@ -48118,21 +48301,33 @@ fn sleep_ms_expr(x: &IrExpr) -> Expr {
 
 fn try_native_echo(args: &[IrExpr]) -> Option<Expr> {
     let text = native_echo_text(args)?;
-    let write = guard_arith_echo_write(printf_write_expr(text));
-    // (process.stdout.write(text), sh2.lastExit = 0, true)
-    Some(seq(vec![
-        write,
-        Expr::AssignmentExpression {
-            operator: "=".to_string(),
-            left: Box::new(sh2_member("lastExit")),
-            right: Box::new(Expr::Literal {
-                value: serde_json::Value::from(0),
-                raw: None,
-                regex: None,
-            }),
-        },
-        bool_lit(true),
-    ]))
+    let has_arith = match args {
+        [IrExpr::Str(name, _), IrExpr::Array(echo_args)] if name == "echo" => {
+            echo_args.iter().any(ir_expr_has_arith_word)
+        }
+        _ => false,
+    };
+    let write = printf_write_expr(text);
+    if has_arith {
+        // guard produces an IIFE that includes lastExit=0 on the success path
+        // and sets lastExit=1 + returns early on the arith-error path.
+        let guarded = guard_arith_echo_write(write);
+        Some(seq(vec![guarded, bool_lit(true)]))
+    } else {
+        Some(seq(vec![
+            write,
+            Expr::AssignmentExpression {
+                operator: "=".to_string(),
+                left: Box::new(sh2_member("lastExit")),
+                right: Box::new(Expr::Literal {
+                    value: serde_json::Value::from(0),
+                    raw: None,
+                    regex: None,
+                }),
+            },
+            bool_lit(true),
+        ]))
+    }
 }
 
 /// `try_native_echo` twin for the Plan 4 dead-write path (`stmt_to_estree`
@@ -61633,6 +61828,13 @@ fn store_rhs_string(e: &Expr) -> bool {
 /// String()-coerces every non-string/non-literal value, so a copy through
 /// it would destroy the value (enum/struct payloads, map values). Those
 /// copies take the runtime `setVar` instead — exact for every value kind.
+fn is_positional_member(e: &Expr) -> bool {
+    matches!(e, Expr::MemberExpression { object, .. }
+        if matches!(&**object, Expr::MemberExpression { object: o, property: p, computed: false, .. }
+            if matches!(&**o, Expr::Identifier { name } if name == "sh2")
+            && matches!(&**p, Expr::Identifier { name } if name == "positional")))
+}
+
 fn store_rhs_needs_runtime(e: &Expr) -> bool {
     fn vars_member(e: &Expr) -> bool {
         matches!(
@@ -61644,11 +61846,10 @@ fn store_rhs_needs_runtime(e: &Expr) -> bool {
     }
     match e {
         Expr::LogicalExpression { operator, left, right } if operator == "??" => {
-            vars_member(left)
-                && matches!(
-                    right.as_ref(),
-                    Expr::Literal { value: serde_json::Value::String(s), .. } if s.is_empty()
-                )
+            matches!(
+                right.as_ref(),
+                Expr::Literal { value: serde_json::Value::String(s), .. } if s.is_empty()
+            ) && (vars_member(left) || is_positional_member(left))
         }
         // ANY member read may carry a record/array (a struct field, a
         // map value): route the copy through the runtime setVar.

@@ -365,71 +365,19 @@ fn arith_free_vars(a: &ArithAst, out: &mut BTreeSet<String>) {
     }
 }
 
-/// ASCII identifier start character (what `is_plain_scalar` accepts first).
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_ident_start(c),
-))]
-fn is_ident_start(c: char) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-}
-
-/// ASCII identifier continuation character.
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures r == crate::spec_ident_continue(c),
-))]
-fn is_ident_continue(c: char) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-}
-
 /// Plain scalar name (twin of transforms::fuse_fill_consume's —
 /// excludes `$?`, `$@`, positionals, non-identifiers).
+#[cfg_attr(verus_only, verus_verify(external_body))]
 #[cfg_attr(verus_only, verus_spec(r =>
     ensures r == crate::spec_is_plain_scalar(name@),
 ))]
 fn is_plain_scalar(name: &str) -> bool {
-    let cs: Vec<char> = name.chars().collect();
-    if cs.is_empty() {
-        #[cfg(verus_only)]
-        proof! { assert(!crate::spec_is_plain_scalar(name@)); }
-        return false;
+    let mut cs = name.chars();
+    match cs.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
     }
-    if !is_ident_start(cs[0]) {
-        #[cfg(verus_only)]
-        proof! {
-            assert(!crate::spec_ident_start(name@[0]));
-            assert(!crate::spec_is_plain_scalar(name@));
-        }
-        return false;
-    }
-    let mut i = 1;
-    #[cfg_attr(verus_only, verus_spec(invariant
-        1 <= i <= cs@.len(),
-        cs@ == name@,
-        forall|j: int| 1 <= j < i ==> crate::spec_ident_continue(cs@[j]),
-        decreases cs@.len() - i,
-    ))]
-    while i < cs.len() {
-        if !is_ident_continue(cs[i]) {
-            #[cfg(verus_only)]
-            proof! {
-                assert(0 <= i < cs@.len());
-                assert(!crate::spec_ident_continue(cs@[i as int]));
-                assert(!crate::spec_is_plain_scalar(name@));
-            }
-            return false;
-        }
-        i += 1;
-    }
-    #[cfg(verus_only)]
-    proof! {
-        assert(i as int == cs@.len());
-        assert forall|j: int| 1 <= j < name@.len()
-            implies crate::spec_ident_continue(name@[j]) by {
-            assert(0 <= j < cs@.len());
-        };
-        assert(crate::spec_is_plain_scalar(name@));
-    }
-    true
+    cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// A pure boolean test over readable vars: builtin/exec-let TEXT

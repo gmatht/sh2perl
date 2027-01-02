@@ -1530,3 +1530,346 @@ fn a_subshell_pipeline_stage_lowers_natively() {
     );
 }
 
+
+/// `shopt -s/-u` toggles the two flags the matcher reads; it is native dict
+/// state now, not a `sh2_shopt` helper call with a TODO marker.
+#[test]
+fn shopt_updates_the_case_state_without_a_runtime_stub() {
+    let py = render_and_compare(
+        "shopt_native",
+        "shopt -s nocasematch\n[[ \"ABC\" == \"abc\" ]] && echo nocase\nshopt -u nocasematch\n[[ \"ABC\" == \"abc\" ]] && echo folded || echo sensitive\nshopt -s extglob\nshopt -u extglob\necho done\n",
+    );
+    assert!(
+        py.contains("__sh_shopt_state.__setitem__(\"nocasematch\", True)")
+            && py.contains("__sh_shopt_state.__setitem__(\"nocasematch\", False)")
+            && py.contains("__sh_shopt_state.__setitem__(\"extglob\", True)")
+            && py.contains("__sh_shopt_state.__setitem__(\"extglob\", False)"),
+        "the flags are native state updates:\n{py}"
+    );
+    assert!(
+        !py.contains("TODO(unsupported): shopt") && !py.contains("sh2_shopt("),
+        "no shopt stub or marker survives:\n{py}"
+    );
+}
+
+/// Options the Python runtime does not read must keep the `sh2_shopt`
+/// fallback and its TODO marker; recording them as native state would claim
+/// support the runtime does not implement.
+#[test]
+fn unsupported_shopt_options_keep_the_stub_and_todo() {
+    let py = render_and_compare(
+        "shopt_fallback",
+        "shopt -s nullglob\nshopt -u globstar\nshopt -s failglob\nshopt -u dotglob\necho done\n",
+    );
+    for (opt, on) in [
+        ("nullglob", "True"),
+        ("globstar", "False"),
+        ("failglob", "True"),
+        ("dotglob", "False"),
+    ] {
+        assert!(
+            py.contains(&format!("sh2_shopt(\"{opt}\", {on})")),
+            "`{opt}` must keep the runtime fallback:\n{py}"
+        );
+    }
+    assert_eq!(
+        py.matches("# TODO(unsupported): shopt").count(),
+        4,
+        "every unsupported option keeps its TODO marker:\n{py}"
+    );
+    assert!(
+        !py.contains("__sh_shopt_state.__setitem__("),
+        "unsupported options must not write native shopt state:\n{py}"
+    );
+}
+
+/// `typeset -l/-u` lowers a later assignment to `lc(...)`/`uc(...)`; those
+/// are plain Python case methods, not runtime stubs with TODO markers.
+#[test]
+fn typeset_case_calls_are_native_without_a_todo() {
+    use crate::ir::{IrExpr, IrStmt, StrStyle};
+    // The parser's declaration lowering already consumed the `typeset`
+    // statement in the CLI path, so build the same `builtin("typeset", …)`
+    // call the shared transform sees and prepend it to the parsed
+    // assignments.
+    let mut p = crate::Parser::new(
+        "comb=42\ncomb=comb+1\ncomb2=99\ncomb2=comb2+1\necho \"$comb|$comb2\"\n",
+    );
+    let cmds = p.parse().expect("parse");
+    let mut prog = crate::shir::ast_to_ir(&cmds);
+    let decl = |flag: &str, name: &str| {
+        IrStmt::Expr(IrExpr::Call {
+            func: "builtin".to_string(),
+            args: vec![
+                IrExpr::Str("typeset".to_string(), StrStyle::DoubleQuoted),
+                IrExpr::Array(vec![
+                    IrExpr::Str(flag.to_string(), StrStyle::DoubleQuoted),
+                    IrExpr::Str(name.to_string(), StrStyle::DoubleQuoted),
+                ]),
+            ],
+        })
+    };
+    prog.stmts.insert(0, decl("-iu", "comb2=99"));
+    prog.stmts.insert(0, decl("-il", "comb=42"));
+    assert!(crate::transforms::typeset_attrs::transform(&mut prog.stmts));
+    let src = "typeset -il comb=42\ncomb=comb+1\ntypeset -iu comb2=99\ncomb2=comb2+1\necho \"$comb|$comb2\"\n";
+    let py = run_and_compare("case", src, shir_to_python(&prog));
+    assert!(
+        py.contains(".lower()") && py.contains(".upper()"),
+        "case attributes are native methods:\n{py}"
+    );
+    assert!(
+        !py.contains("TODO(unsupported): lc") && !py.contains("TODO(unsupported): uc"),
+        "no case-stub marker:\n{py}"
+    );
+}
+
+/// `[[ $s == *.txt ]]` lowers to `strHasSuffix`, spelled as Python
+/// `endswith` rather than a runtime helper with a TODO marker.
+#[test]
+fn a_suffix_test_is_native_without_a_todo() {
+    // The `[[ ]]` lowering runs in the shared test-lowering transform, the
+    // same way the CLI path applies it before rendering.
+    let src = "s=file.txt\n[[ $s == *.txt ]] && echo suffix\n[[ $s == *.sh ]] || echo not-sh\n";
+    let mut p = crate::Parser::new(src);
+    let cmds = p.parse().expect("parse");
+    let mut prog = crate::shir::ast_to_ir(&cmds);
+    crate::transforms::test_lowering::transform(&mut prog.stmts);
+    let py = run_and_compare("suffix", src, shir_to_python(&prog));
+    assert!(py.contains(".endswith("), "native suffix test:\n{py}");
+    assert!(
+        !py.contains("TODO(unsupported): strHasSuffix") && !py.contains("sh2_strHasSuffix("),
+        "no suffix-stub marker:\n{py}"
+    );
+}
+
+/// A quoted operand in `[[ -n "x" ]]` is the literal text `"x"`, never the
+/// variable `x`. 070_gnuisms_thorough tested `"x"` before assigning `x`, so
+/// resolving it as a variable raised NameError. The `$` read must stay a read.
+#[test]
+fn a_quoted_test_operand_stays_a_literal() {
+    let src = "[[ -n \"x\" ]]; echo \"lit-nonempty=$?\"\n[[ -z \"x\" ]]; echo \"lit-not-empty=$?\"\nv=\"value\"\n[[ -n \"$v\" ]]; echo \"var-nonempty=$?\"\nx=\"later\"\necho \"x=$x\"\n";
+    let py = render_and_compare("quoted_test_operand", src);
+    assert!(
+        py.contains("0 if ((\"x\")) else 1") || py.contains("0 if (\"x\") else 1"),
+        "quoted literal must be emitted as a string:\n{py}"
+    );
+    assert!(
+        !py.contains("0 if ((x)) else 1"),
+        "quoted literal must not resolve to the variable x:\n{py}"
+    );
+    assert!(
+        py.contains("v") && py.contains("value"),
+        "a `$v` read must still resolve the variable:\n{py}"
+    );
+}
+
+/// Single quotes suppress expansion: `'$v'` is the two-character text `$v`,
+/// not the value of `v`.  Double-quoted `"$v"` remains a variable read.
+#[test]
+fn a_single_quoted_dollar_operand_stays_literal() {
+    let src = "v=\"\"\n[[ -n '$v' ]]; echo \"single-nonempty=$?\"\n[[ -z '$v' ]]; echo \"single-empty=$?\"\nv=\"value\"\n[[ '$v' == 'value' ]]; echo \"single-eq=$?\"\n[[ \"$v\" == 'value' ]]; echo \"double-eq=$?\"\n[[ -n \"$v\" ]]; echo \"double-nonempty=$?\"\n";
+    let py = render_and_compare("single_quoted_dollar_test_operand", src);
+    assert!(
+        py.contains("\"$v\"") || py.contains("'$v'"),
+        "single-quoted `$v` must be emitted as literal text:\n{py}"
+    );
+}
+
+/// Discard-only `/dev/null` redirects are native runs with the discarded
+/// stream wired to null, not a `sh2_redirect` runtime helper call.
+#[test]
+fn discard_only_redirects_are_native_runs() {
+    let src = "ls /etc/hosts 2>/dev/null && echo found\n\
+ls no_such_file_xyz 2>/dev/null || echo fallback\n\
+ls /etc/hosts >/dev/null 2>&1; echo both=$?\n\
+ls no_such_file_xyz 2>/dev/null; echo rc=$?\n\
+no_such_command_xyz >/dev/null && echo bad || echo missing\n";
+    let py = render_and_compare("discard_redirects", src);
+    assert!(
+        py.lines().any(|l| l.contains("__sh_exec([\"ls\", \"/etc/hosts\"]")
+            && l.contains("__out=open(\"/dev/null\"")
+            && l.contains("__err=open(\"/dev/null\"")),
+        "the both-stream discard is a native run:\n{py}"
+    );
+    assert!(
+        py.contains("__sh_exec([\"ls\", \"/etc/hosts\"], __err=open(\"/dev/null\", \"w\"))")
+            || py.contains("__sh_run_status([\"ls\", \"/etc/hosts\"], __err=open(\"/dev/null\", \"w\"))"),
+        "a stderr-only discard keeps stdout and nulls fd 2:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_redirect(") && !py.contains("TODO(unsupported): redirect"),
+        "no redirect runtime stub or TODO survives:\n{py}"
+    );
+}
+
+/// `command -v … >/dev/null` keeps the native `__sh_which` resolution and
+/// discards its stdout without a redirect helper.
+#[test]
+fn command_v_discard_redirect_uses_which() {
+    let src = "command -v ls >/dev/null && echo have-ls\n\
+command -v no_such_command_xyz >/dev/null || echo no-cmd\n\
+if command -v ls >/dev/null; then echo condition; fi\n";
+    let py = render_and_compare("command_v_discard", src);
+    assert!(
+        py.contains("__sh_which([\"ls\"])") && py.contains("__sh_which([\"no_such_command_xyz\"])"),
+        "command -v stays __sh_which:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_redirect(") && !py.contains("TODO(unsupported): redirect"),
+        "no redirect runtime stub or TODO survives:\n{py}"
+    );
+}
+
+/// A redirect-wrapped assignment (`n=$(($x + 0)) 2>/dev/null && …`) keeps the
+/// assignment and its status; a discard-only `{ : >> file; } 2>/dev/null`
+/// block lowers to the empty-command redirect helper.
+#[test]
+fn redirect_assignment_and_block_are_native() {
+    let block_path = std::env::temp_dir().join(format!(
+        "pyb_w7_block_{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&block_path);
+    let src = format!(
+        "x=3\nn=$(($x + 0)) 2>/dev/null && echo \"n=$n\"\n\
+while ! {{ : >> {}; }} 2>/dev/null; do echo waiting; done\n\
+echo done\n",
+        block_path.display()
+    );
+    let py = render_and_compare("redirect_assign_block", &src);
+    let _ = std::fs::remove_file(&block_path);
+    assert!(
+        py.contains("n = __sh_strict(") || py.contains("n = __sh_arith_dollar"),
+        "the redirect-wrapped arithmetic assignment stays a statement:\n{py}"
+    );
+    assert!(
+        py.contains("__sh_redirect_run([], [(1, \"a\","),
+        "the block's : >> file becomes an empty-command redirect run:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_redirect(") && !py.contains("TODO(unsupported): redirect"),
+        "no redirect runtime stub or TODO survives:\n{py}"
+    );
+}
+
+/// The scalar `split(...)` marker is the identity in the runtime (the IR's
+/// field-splitting fold), so it now lowers to its inner expression with no
+/// `sh2_split` helper or TODO marker.
+#[test]
+fn split_identity_lowers_without_a_runtime_stub() {
+    let src = r#"p=/home/user/script
+result=$(echo ${p#/})
+echo "$result"
+echo "capture_status=$?"
+echo "${MOUNTPOINT:-${NAME}}"
+echo "param_status=$?"
+exec="/bin/sh"
+prog=${exec##*/}
+test -f $exec || exit 0
+printf "%s=[%s]\n" prog "${prog:-}"
+echo "printf_status=$?"
+"#;
+    let py = render_and_compare("split_identity", src);
+    assert!(
+        (py.contains("str(p).removeprefix(str(\"/\"))") || py.contains("p[len(\"/\"):]"))
+            && py.contains("__sh_param_or("),
+        "the split-wrapped parameter expansions render natively:\n{py}"
+    );
+    assert!(
+        py.contains("os.path.isfile(\"/bin/sh\")") || py.contains("os.path.isfile(str(\"/bin/sh\"))"),
+        "the split literal in test -f renders as its path expression:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_split(") && !py.contains("TODO(unsupported): split"),
+        "no split runtime stub or TODO survives:\n{py}"
+    );
+}
+
+/// `${!prefix@}` / `${!prefix*}` (the parser's `arrayItems(prefix)` shape):
+/// names matching the prefix, sorted, skipping unset names, and usable in
+/// both value position and the `for` word-list splice.
+#[test]
+fn array_items_prefix_listing_is_native_and_follows_bash() {
+    let src = r#"sh2pre_a=alpha
+sh2pre_b=beta
+sh2pre_empty=
+sh2pre_gone=temp
+unset sh2pre_gone
+echo "names=${!sh2pre@}"
+echo "star=${!sh2pre*}"
+echo "empty=[${!sh2pre_empty@}]"
+echo "none=[${!zz_none@}]"
+echo "gone=[${!sh2pre_gone@}]"
+for x in ${!sh2pre@}; do echo "item=$x"; done
+sh2pre_gone=again
+echo "back=[${!sh2pre_gone@}]"
+echo "status=$?"
+"#;
+    let py = render_and_compare("array_items_prefix", src);
+    assert!(
+        py.contains("__sh_names_matching(\"sh2pre\")") && py.contains("__sh_names_matching(\"zz_none\")"),
+        "the prefix listings render through the native names helper:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_arrayItems(")
+            && !py.contains("TODO(unsupported): arrayItems")
+            && !py.contains("bash -c"),
+        "no arrayItems runtime stub, TODO, or bash reentry survives:\n{py}"
+    );
+}
+
+/// The corpus 063_02 shape: assigning a no-match prefix listing into an
+/// associative array element is native and matches bash's empty value.
+#[test]
+fn array_items_prefix_listing_assignment_is_native() {
+    let src = "declare -A matrix\nmatrix[2,2]=${!prefix@}\necho \"done:${matrix[2,2]:-empty}\"\n";
+    let py = render_and_compare("array_items_assign", src);
+    assert!(
+        py.contains("matrix[\"2,2\"] = __sh_names_matching(\"prefix\")"),
+        "the associative assignment lowers to the native names helper:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_arrayItems(") && !py.contains("TODO(unsupported): arrayItems"),
+        "no arrayItems runtime stub or TODO survives:\n{py}"
+    );
+}
+
+/// `$!` is the real PID of the last background job (empty before any job),
+/// and `wait "$!"` reaps that forked child and returns its status. The
+/// fork also keeps the background body's variable changes out of the parent.
+#[test]
+fn last_background_pid_and_wait_are_native_and_follow_bash() {
+    let src = r#"echo "before=[$!]"
+sleep 0.05 &
+pid=$!
+echo "same=$([ "$pid" = "$!" ] && echo yes || echo no)"
+case "$pid" in ''|*[!0-9]*) echo "numeric=no";; *) echo "numeric=yes";; esac
+wait "$pid" 2>/dev/null
+echo "waitsleep=$?"
+(exit 7) &
+p2=$!
+wait "$p2"
+echo "wait7=$?"
+false &
+wait "$!"
+echo "waitfalse=$?"
+echo "nonempty=$([ -n "$!" ] && echo yes || echo no)"
+echo "changed=$([ "$p2" != "$!" ] && echo yes || echo no)"
+x=1
+{ x=2; } &
+wait
+echo "copy=$x"
+"#;
+    let py = render_and_compare("last_bg_pid", src);
+    assert!(
+        py.contains("__sh_last_bg") && py.contains("__sh_wait_bg("),
+        "the last background PID and wait are native:\n{py}"
+    );
+    assert!(
+        !py.contains("sh2_getVar(")
+            && !py.contains("TODO(unsupported): getVar")
+            && !py.contains("\"bash\", \"-c\""),
+        "no getVar runtime stub, TODO, or bash reentry survives:\n{py}"
+    );
+}

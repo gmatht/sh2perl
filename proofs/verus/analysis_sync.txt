@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: analysis
-# source sha: analysis=15aec9d087d7  proof sha: 6b014e8dcad0
+# source sha: analysis=2ac0ee4075e4  proof sha: 6b014e8dcad0
 
 [pins]
 pin pin_capture_marks -> test a_capture_marks_the_runtime: MAPPED

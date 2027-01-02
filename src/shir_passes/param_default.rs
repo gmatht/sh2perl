@@ -276,7 +276,6 @@ fn to_strings(words: &[&str]) -> Vec<String> {
 #[cfg_attr(verus_only, verus_spec(r =>
     ensures
         (r is None) <==> crate::spec_parse_is_none(text@),
-        (r is Some) <==> !crate::spec_parse_is_none(text@),
         r is Some ==> crate::spec_parse_ok(r->Some_0, text@),
 ))]
 pub fn parse(text: &str) -> Option<ParamDefault> {
@@ -314,15 +313,7 @@ pub fn parse(text: &str) -> Option<ParamDefault> {
         }
         return None;
     }
-    if words.len() == 0 {
-        #[cfg(verus_only)]
-        proof! {
-            assert(crate::spec_split_ws(inner@).len() == 0);
-            assert(crate::spec_parse_is_none(text@));
-        }
-        return None;
-    }
-    let head = words[0];
+    let head = *words.first()?;
     if !plain_head(head) {
         #[cfg(verus_only)]
         proof! {

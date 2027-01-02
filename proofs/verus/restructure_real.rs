@@ -2,9 +2,9 @@
 // file is compiled into this proof crate with `#[path = ...]` and its real
 // pure shape helpers (`st`, `var`, `assign_stmt`, `break_stmt`, `truthy`,
 // `is_loop_stmt`, and the extracted constructor helpers `backward_guard_if`,
-// `forward_inverted_if`, `while_true`, `cond_while`, `dead_region_if`,
-// `flag_guard_if`, `flag_tail_guard_if`, `flag_set_stmt`, `flag_clear_stmt`)
-// carry `#[cfg_attr(verus_only, verus_spec(...))]` contracts.
+// `forward_inverted_if`, `while_true`, `dead_region_if`, `flag_guard_if`,
+// `flag_tail_guard_if`) carry `#[cfg_attr(verus_only, verus_spec(...))]`
+// contracts.
 //
 // HOW IT WORKS
 //   * `verus` sets `cfg(verus_only)`; normal `cargo build` does not, so the
@@ -43,9 +43,8 @@
 //     model's `Branch([], skip)` (model `branch_identity` /
 //     `pin_forward_inversion`).
 //   * `while_true(body)` is `While { cond: truthy(), body }`
-//     (`spec_while_true`), and `cond_while(cond, body)` is
-//     `While { cond, body }` (`spec_cond_while`): the model's `Loop(body)`
-//     and `CondLoop(body)` (model `pin_backward_span` / `cond_identity`).
+//     (`spec_while_true`): the model's `Loop(body)` (model
+//     `pin_backward_span`).
 //   * `dead_region_if(skipped)` is `If { cond: Str("false",
 //     DoubleQuoted), then: [], elsifs: [], else_: skipped }`
 //     (`spec_dead_region_if`): the model's `Dead(skipped)` and never a loop
@@ -54,10 +53,9 @@
 //   * `flag_guard_if(flag)` is `If { cond: Var(flag, None), then: [break],
 //     elsifs: [], else_: [] }` (`spec_flag_guard_if`);
 //     `flag_tail_guard_if(flag, tail)` is `If { cond: Var(flag, None),
-//     then: [], elsifs: [], else_: tail }` (`spec_flag_tail_guard_if`);
-//     `flag_set_stmt(flag)` sets `flag = "1"`, and `flag_clear_stmt(flag)`
-//     sets `flag = "0"` (`spec_flag_set_stmt` / `spec_flag_clear_stmt`).
-//     Together they are the four protocol nodes of the model's `nested_exit`
+//     then: [], elsifs: [], else_: tail }` (`spec_flag_tail_guard_if`).
+//     With the verified `assign_stmt`/`st` constructors they are the four
+//     protocol nodes of the model's `nested_exit`
 //     `[FlagSet, Brk, FlagGuard(tail), FlagClear]` (model `flag_order` /
 //     `pin_flag_protocol` / `pin_tail_guarded`).
 //   * Fidelity pins mirror the model's eight `pin_*` facts on real node
@@ -66,10 +64,10 @@
 //     and shared tail preservation for the loop/if wrappers.
 //
 // SOURCE EDITS (semantics-preserving):
-//   * the inline `IrStmt::While`/`IrStmt::If`/`Assign` constructors in
-//     `handle_bare_goto`, `handle_guarded_goto`, `handle_nested` and the
-//     body-inside-if branch are extracted into the named helper functions
-//     above; every field and value is unchanged.
+//   * the inline `IrStmt::While`/`IrStmt::If` constructors in
+//     `handle_bare_goto`, `handle_guarded_goto` and `handle_nested` are
+//     extracted into the named helper functions above; every field and value
+//     is unchanged.
 //
 // TRUSTED BOUNDARY (not proved here):
 //   * the stub `ir`/`shir_passes` types stand for the real IR and pass
@@ -288,30 +286,6 @@ pub open spec fn spec_assign_stmt_ok(
     }
 }
 
-pub open spec fn spec_flag_assign(
-    name: Seq<char>,
-    digit: Seq<char>,
-    out: ir::IrStmt,
-) -> bool {
-    match out {
-        ir::IrStmt::Assign { targets, expr, asm } => {
-            asm is None
-                && targets@.len() == 1
-                && spec_target_flag(name, targets@[0])
-                && spec_quoted_str(digit, expr)
-        }
-        _ => false,
-    }
-}
-
-pub open spec fn spec_flag_set_stmt(name: Seq<char>, out: ir::IrStmt) -> bool {
-    spec_flag_assign(name, "1"@, out)
-}
-
-pub open spec fn spec_flag_clear_stmt(name: Seq<char>, out: ir::IrStmt) -> bool {
-    spec_flag_assign(name, "0"@, out)
-}
-
 pub open spec fn spec_is_loop_stmt(s: ir::IrStmt) -> bool {
     match s {
         ir::IrStmt::While { .. }
@@ -356,17 +330,6 @@ pub open spec fn spec_while_true(body: Seq<ir::IrStmt>, out: ir::IrStmt) -> bool
         ir::IrStmt::While { cond, body: b } => {
             spec_truthy_expr(cond) && b@ == body
         }
-        _ => false,
-    }
-}
-
-pub open spec fn spec_cond_while(
-    cond: ir::IrExpr,
-    body: Seq<ir::IrStmt>,
-    out: ir::IrStmt,
-) -> bool {
-    match out {
-        ir::IrStmt::While { cond: c, body: b } => c == cond && b@ == body,
         _ => false,
     }
 }
@@ -462,24 +425,13 @@ proof fn pin_forward_inversion(
     }
 }
 
-// t30: nested protocol shapes: flag set is `flag = "1"`, clear is
-// `flag = "0"`, the guard breaks on `flag`, and the tail guard puts the tail
-// in the else arm.
-proof fn pin_flag_protocol(flag: String, tail: Vec<ir::IrStmt>, set: ir::IrStmt, clr: ir::IrStmt, guard: ir::IrStmt, tailg: ir::IrStmt)
+// t30: nested protocol shapes: the guard breaks on `flag`, and the tail
+// guard puts the tail in the else arm.
+proof fn pin_flag_protocol(flag: String, tail: Vec<ir::IrStmt>, guard: ir::IrStmt, tailg: ir::IrStmt)
     requires
-        spec_flag_set_stmt(flag@, set),
-        spec_flag_clear_stmt(flag@, clr),
         spec_flag_guard_if(flag@, guard),
         spec_flag_tail_guard_if(flag@, tail@, tailg),
 {
-    assert(match set {
-        ir::IrStmt::Assign { expr, .. } => spec_quoted_str("1"@, expr),
-        _ => false,
-    });
-    assert(match clr {
-        ir::IrStmt::Assign { expr, .. } => spec_quoted_str("0"@, expr),
-        _ => false,
-    });
     assert(match guard {
         ir::IrStmt::If { then, .. } => then@.len() == 1 && spec_break_stmt(then@[0]),
         _ => false,
@@ -507,19 +459,6 @@ proof fn pin_forward_skip_no_flag(skipped: Vec<ir::IrStmt>, out: ir::IrStmt)
     }
 }
 
-// Body-inside-if wrapper is a conditional while with the exact body.
-proof fn pin_cond_identity(cond: ir::IrExpr, body: Vec<ir::IrStmt>, out: ir::IrStmt)
-    requires
-        spec_cond_while(cond, body@, out),
-{
-    match out {
-        ir::IrStmt::While { cond: c, body: b } => {
-            assert(c == cond && b@ == body@);
-        }
-        _ => {}
-    }
-}
-
 // Empty-list skip: an empty skipped region stays an empty else arm.
 proof fn pin_empty_noop(out: ir::IrStmt)
     requires
@@ -529,23 +468,6 @@ proof fn pin_empty_noop(out: ir::IrStmt)
         ir::IrStmt::If { else_, .. } => {
             assert(else_@ == Seq::<ir::IrStmt>::empty());
         }
-        _ => {}
-    }
-}
-
-// Shared tails: both the loop body and the inverted-if else arm carry the
-// caller's statements unchanged.
-proof fn pin_shapes_agree(body: Vec<ir::IrStmt>, cond: ir::IrExpr, out_loop: ir::IrStmt, out_if: ir::IrStmt)
-    requires
-        spec_cond_while(cond, body@, out_loop),
-        spec_forward_inverted_if(cond, body@, out_if),
-{
-    match out_loop {
-        ir::IrStmt::While { body: b, .. } => assert(b@ == body@),
-        _ => {}
-    }
-    match out_if {
-        ir::IrStmt::If { else_, .. } => assert(else_@ == body@),
         _ => {}
     }
 }

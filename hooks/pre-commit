@@ -45,6 +45,22 @@ MARKER='^\+(<<<<<<<|>>>>>>>)( |$)'
 ALL=0
 [ "${1:-}" = "--all" ] && ALL=1
 
+# Rust include_str!/include_bytes! guard: every target must exist and be
+# tracked in git, or a commit builds locally and breaks in a clean checkout.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+checker="$here/../harness/check-tracked-includes.py"
+if [ -f "$checker" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "o4 guard: python3 missing; cannot check include_str!/include_bytes! targets" >&2
+    exit 2
+  fi
+  if ! out=$(python3 "$checker" 2>&1); then
+    printf '%s\n' "$out" >&2
+    echo "o4 guard: include_str!/include_bytes! target check failed; commit aborted" >&2
+    exit 1
+  fi
+fi
+
 # Default 8 MiB, NOT 1 MiB.  The cap exists to catch artifacts, and the
 # project's own sources are large text files: sh2perl/src/shir.rs is 2.1 MB and
 # src/c_backend.rs 1.9 MB, so a 1 MiB default refused every commit touching them

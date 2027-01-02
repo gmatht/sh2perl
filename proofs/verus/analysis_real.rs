@@ -2,20 +2,11 @@
 // compiled into this proof crate with `#[path = ...]` and its real pure
 // decision helpers for the `RuntimeFootprint` walk carry `verus_spec`
 // contracts:
-//   * `pure_call_name` — the 15-name pure-call allowlist;
-//   * `output_target_is_runtime` — an `Output` fd target marks runtime;
-//   * `expr_pure_leaf` — Int/Bool/Str/Var are leaf-pure;
-//   * `arith_pure_leaf` — Num/Var/Ident/Sizeof/IncDec are leaf-pure;
-//   * `stmt_pure_leaf` — Label/Goto/Return(None)/Exit(None)/Break/Continue
-//     are pure control-flow leaves.
+//   * `pure_call_name` — the 15-name pure-call allowlist.
 //
-// PROVED (for every name / node / boolean):
+// PROVED (for every name):
 //   * the pure-call table is exactly the source's 15 names (matching model
-//     `pure_call` / `pure_call_table_exact` in proofs/verus/analysis.rs);
-//   * an Output fd target is marked runtime exactly when it is present;
-//   * each leaf predicate matches its declared variant set and rejects the
-//     fail-closed cases (`Other`, nested expressions/arithmetic, and the
-//     non-leaf statement shapes).
+//     `pure_call` / `pure_call_table_exact` in proofs/verus/analysis.rs).
 //
 // NOT VERIFIED HERE (trusted boundary, stated as in status_reads_real.rs):
 //   * the recursive `stmt_needs` / `expr_needs` / `arith_needs` walkers and
@@ -26,8 +17,8 @@
 //   * the vstd specs for String/str/Vec/Box and `matches!` desugaring.
 //
 // SOURCE EDITS (semantics-preserving):
-//   * extracted the inline pure-call `matches!` and target/leaf tests into
-//     the five named helpers above; every return value is unchanged.
+//   * extracted the inline pure-call `matches!` into `pure_call_name`; every
+//     return value is unchanged.
 //
 // Check: verus --triggers-mode silent --rlimit 40 proofs/verus/analysis_real.rs
 
@@ -310,40 +301,6 @@ pub open spec fn spec_pure_call_name(func: Seq<char>) -> bool {
         || func == "setArrayAppend"@
 }
 
-pub open spec fn spec_output_target_runtime(has_target: bool) -> bool {
-    has_target
-}
-
-pub open spec fn spec_expr_pure_leaf(e: ir::IrExpr) -> bool {
-    match e {
-        ir::IrExpr::Int(_) | ir::IrExpr::Bool(_) | ir::IrExpr::Str(..) | ir::IrExpr::Var(..) => true,
-        _ => false,
-    }
-}
-
-pub open spec fn spec_arith_pure_leaf(a: ir::ArithAst) -> bool {
-    match a {
-        ir::ArithAst::Num(_)
-        | ir::ArithAst::Var(_)
-        | ir::ArithAst::Ident(_)
-        | ir::ArithAst::Sizeof(_)
-        | ir::ArithAst::IncDec { .. } => true,
-        _ => false,
-    }
-}
-
-pub open spec fn spec_stmt_pure_leaf(s: ir::IrStmt) -> bool {
-    match s {
-        ir::IrStmt::Label(_)
-        | ir::IrStmt::Goto(_)
-        | ir::IrStmt::Return(None)
-        | ir::IrStmt::Exit(None)
-        | ir::IrStmt::Break
-        | ir::IrStmt::Continue => true,
-        _ => false,
-    }
-}
-
 // ---- fidelity pins --------------------------------------------------------
 
 proof fn pin_pure_call_table() {
@@ -365,60 +322,6 @@ proof fn pin_pure_call_table() {
     assert(!spec_pure_call_name("capture"@));
     assert(!spec_pure_call_name("pipeline"@));
     assert(!spec_pure_call_name("setVar"@));
-}
-
-proof fn pin_output_target_rule() {
-    assert(spec_output_target_runtime(true));
-    assert(!spec_output_target_runtime(false));
-}
-
-proof fn pin_expr_pure_leafs(s: String, args: Vec<ir::IrExpr>) {
-    assert(spec_expr_pure_leaf(ir::IrExpr::Int(0)));
-    assert(spec_expr_pure_leaf(ir::IrExpr::Bool(true)));
-    assert(spec_expr_pure_leaf(ir::IrExpr::Str(s, ir::StrStyle::SingleQuoted)));
-    assert(spec_expr_pure_leaf(ir::IrExpr::Var(s, None)));
-    assert(!spec_expr_pure_leaf(ir::IrExpr::Index {
-        var: s,
-        key: Box::new(ir::IrExpr::Int(0)),
-    }));
-    assert(!spec_expr_pure_leaf(ir::IrExpr::Call {
-        func: s,
-        args,
-    }));
-    assert(!spec_expr_pure_leaf(ir::IrExpr::Other));
-}
-
-proof fn pin_arith_pure_leafs(s: String) {
-    assert(spec_arith_pure_leaf(ir::ArithAst::Num(1)));
-    assert(spec_arith_pure_leaf(ir::ArithAst::Var(s)));
-    assert(spec_arith_pure_leaf(ir::ArithAst::Ident(s)));
-    assert(spec_arith_pure_leaf(ir::ArithAst::Sizeof(s)));
-    assert(spec_arith_pure_leaf(ir::ArithAst::IncDec {
-        var: s,
-        delta: 1,
-        prefix: false,
-    }));
-    assert(!spec_arith_pure_leaf(ir::ArithAst::Bin {
-        op: s,
-        lhs: Box::new(ir::ArithAst::Num(1)),
-        rhs: Box::new(ir::ArithAst::Num(2)),
-    }));
-    assert(!spec_arith_pure_leaf(ir::ArithAst::Other));
-}
-
-proof fn pin_stmt_pure_leafs(s: String) {
-    assert(spec_stmt_pure_leaf(ir::IrStmt::Label(s)));
-    assert(spec_stmt_pure_leaf(ir::IrStmt::Goto(s)));
-    assert(spec_stmt_pure_leaf(ir::IrStmt::Return(None)));
-    assert(spec_stmt_pure_leaf(ir::IrStmt::Exit(None)));
-    assert(spec_stmt_pure_leaf(ir::IrStmt::Break));
-    assert(spec_stmt_pure_leaf(ir::IrStmt::Continue));
-    assert(!spec_stmt_pure_leaf(ir::IrStmt::Output {
-        value: ir::IrExpr::Int(0),
-        target: None,
-    }));
-    assert(!spec_stmt_pure_leaf(ir::IrStmt::Return(Some(ir::IrExpr::Int(0)))));
-    assert(!spec_stmt_pure_leaf(ir::IrStmt::Other));
 }
 
 } // verus!

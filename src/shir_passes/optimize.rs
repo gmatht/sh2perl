@@ -1914,6 +1914,13 @@ fn collect_expr_read_names(e: &IrExpr, out: &mut Vec<String>) {
                         out.push(n[..pos].to_string());
                     }
                     star_join_reads_ifs(n, out);
+                    // The bash parser lowers `${!prefix@}` / `${!prefix*}`
+                    // to `arrayItems("prefix")` (MapKeys). Mark it as a
+                    // prefix listing so `has_var_prefix_listing` keeps every
+                    // store a match could observe.
+                    if func == "arrayItems" {
+                        out.push(format!("!{n}*"));
+                    }
                 }
             } else if matches!(
                 func.as_str(),

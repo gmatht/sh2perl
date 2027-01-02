@@ -137,6 +137,8 @@ pub struct Render {
     need_ifs_join: bool,
     /// `cmd <a >b` as an expression (`__sh_redirect_run`).
     need_redirect_run: bool,
+    /// `shopt` state dict emitted natively (no `sh2_shopt` helper).
+    need_shopt_state: bool,
     /// `${s:off:len}` in SUBSCRIPT position (`__sh_substr`).
     need_substr: bool,
     /// fork-based process substitution (`__sh_ps_spawn`).
@@ -155,6 +157,12 @@ pub struct Render {
     /// needs `import io` + the `__sh_bg` pending-output buffer
     /// (background `&` bodies)
     need_io: bool,
+    /// needs the `__sh_last_bg` global: `$!` reads and Background update it.
+    need_bg: bool,
+    /// needs `__sh_bg_pids` tracking for forked Background children.
+    need_bg_fork: bool,
+    /// needs the `__sh_wait_bg` helper (`wait [pid…]`).
+    need_bg_wait: bool,
     /// needs the `__sh_read_lines` tolerant file reader (fd-0 `< file`
     /// hoists — a missing file yields [], like bash continuing with
     /// empty stdin, instead of crashing)
@@ -362,666 +370,49 @@ struct PipeStage {
 impl Render {
     /// Real runtime implementations for the sh2.* names the preamble can
     /// emit (ported from harness/sh2-namespace.mjs — the C memory arena
-    /// slice 2, the var store, the array store, the test fallback). A name
-    /// MISSING from this table still gets the compile-able TODO-exit stub.
-    /// The mem handles are the tagged strings `\x01mem:<id>:<off>`; the
-    /// arena is a flat byte-slot array with the load/store offset scaled by
-    /// the type's element size (p + n gets its sizeof(*p) semantics).
+    /// slice 2, the var store, the array store, the test fallback), one
+    /// ordinary Python template file per name under `python_backend/runtime/`
+    /// loaded with `include_str!`. A name MISSING from this table still gets
+    /// the compile-able TODO-exit stub. The mem handles are the tagged strings
+    /// `\x01mem:<id>:<off>`; the arena is a flat byte-slot array with the
+    /// load/store offset scaled by the type's element size (p + n gets its
+    /// sizeof(*p) semantics).
     const RUNTIME: &'static [(&'static str, &'static str)] = &[
-        (
-            "getVar",
-            "def sh2_getVar(name):\n    return __sh_store.get(name, \"\")\n",
-        ),
-        (
-            "setVar",
-            "def sh2_setVar(name, value):\n    __sh_store[name] = \"\" if value is None else str(value)\n",
-        ),
-        (
-            "param",
-            concat!(
-                "def sh2_param(op, key, *rest):\n",
-                "    key = str(key or \"\")\n",
-                "    a = rest[0] if len(rest) > 0 else \"\"\n",
-                "    b = rest[1] if len(rest) > 1 else \"\"\n",
-                "    if '[' in key and key.endswith(']'):\n",
-                "        name, _, idx = key.partition('[')\n",
-                "        idx = idx[:-1]\n",
-                "        arr = __sh_arrays.get(name)\n",
-                "        if arr is not None:\n",
-                "            try:\n",
-                "                k = int(idx)\n",
-                "                return str(arr[k]) if -len(arr) <= k < len(arr) else \"\"\n",
-                "            except Exception:\n",
-                "                return \"\"\n",
-                "        v = __sh_store.get(name, \"\")\n",
-                "        v = \"\" if v is None else str(v)\n",
-                "        try:\n",
-                "            k = int(idx)\n",
-                "            return v[k] if -len(v) <= k < len(v) else \"\"\n",
-                "        except Exception:\n",
-                "            return \"\"\n",
-                "    v = __sh_store.get(key, \"\")\n",
-                "    v = \"\" if v is None else str(v)\n",
-                "    if op == \"len\":\n",
-                "        return str(len(v))\n",
-                "    if op == \"^^\":\n",
-                "        return v.upper()\n",
-                "    if op == \",,\":\n",
-                "        return v.lower()\n",
-                "    if op == \"^\":\n",
-                "        return v[:1].upper() + v[1:] if v else \"\"\n",
-                "    if op == \",\":\n",
-                "        return v[:1].lower() + v[1:] if v else \"\"\n",
-                "    if op in (\"#\", \"##\", \"%\", \"%%\"):\n",
-                "        import fnmatch\n",
-                "        pat = str(a)\n",
-                "        if op in (\"#\", \"##\"):\n",
-                "            best = 0\n",
-                "            for i in range(len(v) + 1):\n",
-                "                if fnmatch.fnmatch(v[:i], pat):\n",
-                "                    best = i\n",
-                "                    if op == \"#\":\n",
-                "                        break\n",
-                "            return v[best:]\n",
-                "        best = len(v)\n",
-                "        for i in range(len(v), -1, -1):\n",
-                "            if fnmatch.fnmatch(v[i:], pat):\n",
-                "                best = i\n",
-                "                if op == \"%\":\n",
-                "                    break\n",
-                "        return v[:best]\n",
-                "    if op in (\"/\", \"//\"):\n",
-                "        import fnmatch\n",
-                "        pat = str(a); repl = str(b)\n",
-                "        out = []; i = 0\n",
-                "        while i < len(v):\n",
-                "            m = 0\n",
-                "            for L in range(len(v) - i, 0, -1):\n",
-                "                if fnmatch.fnmatch(v[i:i+L], pat):\n",
-                "                    m = L; break\n",
-                "            if m:\n",
-                "                out.append(repl); i += m\n",
-                "                if op == \"/\":\n",
-                "                    out.append(v[i:]); break\n",
-                "            else:\n",
-                "                out.append(v[i]); i += 1\n",
-                "        return \"\".join(out)\n",
-                "    if op in (\":-\", \"-\"):\n",
-                "        return v if v != \"\" else str(a)\n",
-                "    if op in (\":=\", \"=\"):\n",
-                "        if v == \"\":\n",
-                "            __sh_store[key] = str(a); return str(a)\n",
-                "        return v\n",
-                "    if op in (\":+\", \"+\"):\n",
-                "        return str(a) if v != \"\" else \"\"\n",
-                "    if op == \"slice\":\n",
-                "        try:\n",
-                "            off = int(float(str(a))) if str(a).strip() else 0\n",
-                "        except Exception:\n",
-                "            off = 0\n",
-                "        if str(b).strip() == \"\":\n",
-                "            return v[off:]\n",
-                "        try:\n",
-                "            ln = int(float(str(b)))\n",
-                "        except Exception:\n",
-                "            ln = 0\n",
-                "        return v[off:off+ln]\n",
-                "    return v\n",
-            ),
-        ),
-        (
-            "shopt",
-            concat!(
-                "__sh_shopt_state = {'extglob': False, 'nocasematch': False}\n",
-                "def sh2_shopt(name, on_off):\n",
-                "    if name in __sh_shopt_state:\n",
-                "        __sh_shopt_state[name] = bool(on_off)\n",
-                "    return True\n",
-            ),
-        ),
-        (
-            "split",
-            "def sh2_split(v):\n    return v\n",
-        ),
-        (
-            "listVar",
-            concat!(
-                "def sh2_listVar(name):\n",
-                "    name = str(name or \"\")\n",
-                "    if name in (\"@\", \"*\"):\n",
-                "        return list(sys.argv[1:])\n",
-                "    return list(__sh_arrays.get(name, []))\n",
-            ),
-        ),
-        (
-            "fnValue",
-            concat!(
-                "def sh2_fnValue(name, args):\n",
-                "    fn = globals().get(str(name))\n",
-                "    if not callable(fn):\n",
-                "        return \"\"\n",
-                "    import io, contextlib\n",
-                "    buf = io.StringIO()\n",
-                "    try:\n",
-                "        with contextlib.redirect_stdout(buf):\n",
-                "            res = fn(*(list(args or [])))\n",
-                "    except Exception:\n",
-                "        globals()[\"__sh_rc\"] = 1\n",
-                "        return \"\"\n",
-                "    out = buf.getvalue()\n",
-                "    if out:\n",
-                "        return out.rstrip(\"\\n\")\n",
-                "    # a function whose body ends in `echo` lowers to\n",
-                "    # `return <text>` (the echo-as-value transform), so a\n",
-                "    # STATEMENT-level call produced no output at all while bash\n",
-                "    # printed the echo. The buffer still wins when the function\n",
-                "    # really wrote to stdout: bash output is the echoes, and the\n",
-                "    # return value is only a status.\n",
-                "    if isinstance(res, str):\n",
-                "        return res.rstrip(\"\\n\")\n",
-                "    # numeric echoes lower to the same `return <value>` shape\n",
-                "    # (`echo $((x * y))`); bool is excluded because a function\n",
-                "    # ending in a test does not print True in bash.\n",
-                "    if isinstance(res, (int, float)) and not isinstance(res, bool):\n",
-                "        return str(res)\n",
-                "    return \"\"\n",
-            ),
-        ),
-        (
-            "block",
-            concat!(
-                "def sh2_block(body):\n",
-                "    global __sh_rc\n",
-                "    if body is None:\n",
-                "        return False\n",
-                "    if isinstance(body, str):\n",
-                "        if body:\n",
-                "            sys.stdout.write(body if body.endswith(\"\\n\") else body + \"\\n\")\n",
-                "        return __sh_rc == 0\n",
-                "    cmd = getattr(body, '_sh_cmd', None)\n",
-                "    if cmd is None:\n",
-                "        return False\n",
-                "    import subprocess as _sp\n",
-                "    try:\n",
-                "        p = _sp.run(cmd, env=__sh_env(), stdout=_sp.PIPE, stderr=_sp.PIPE)\n",
-                "    except OSError:\n",
-                "        __sh_rc = 127; return False\n",
-                "    __sh_rc = p.returncode\n",
-                "    if p.stdout:\n",
-                "        sys.stdout.write(p.stdout.decode(errors=\"replace\"))\n",
-                "    return p.returncode == 0\n",
-            ),
-        ),
-        (
-            "arith",
-            concat!(
-                "def sh2_arith(s=None):\n",
-                "    global __sh_rc\n",
-                "    if s is None:\n",
-                "        return \"\"\n",
-                "    s = str(s).strip()\n",
-                "    if not s:\n",
-                "        return \"\"\n",
-                "    try:\n",
-                "        import re as _re\n",
-                "        t = _re.sub(r'\\$([a-zA-Z_][a-zA-Z0-9_]*)',\n",
-                "            lambda m: str(__sh_store.get(m.group(1), \"\")), s)\n",
-                "        t = _re.sub(r'\\$([0-9]+)',\n",
-                "            lambda m: str(sys.argv[int(m.group(1))\n",
-                "                if len(sys.argv) > int(m.group(1)) else 0]), t)\n",
-                "        return str(eval(t, {\"__builtins__\": {}, 'int': int, 'True': True, 'False': False}))\n",
-                "    except Exception:\n",
-                "        __sh_rc = 1\n",
-                "        return \"\"\n",
-            ),
-        ),
-        (
-            "int",
-            "def sh2_int(v):
-    try:
-        return int(float(str(v)))
-    except Exception:
-        return 0\n",
-        ),
-        (
-            "lc",
-            "def sh2_lc(v):
-    return str(v or \"\").lower()\n",
-        ),
-        (
-            "uc",
-            "def sh2_uc(v):
-    return str(v or \"\").upper()\n",
-        ),
-        (
-            "strHasSuffix",
-            "def sh2_strHasSuffix(s, suf):\n    return str(s).endswith(str(suf))\n",
-        ),
-        (
-            "continue",
-            "def sh2_continue():\n    return None\n",
-        ),
-        (
-            "break",
-            "def sh2_break():\n    return None\n",
-        ),
-        (
-            "arrayItems",
-            concat!(
-                "def sh2_arrayItems(name):\n",
-                "    # `${name[*]}` in OUTPUT position: bash joins the words\n",
-                "    # with IFS (a space) and an unset array is EMPTY —\n",
-                "    # returning a list printed `[]` (brace-expansion-fail).\n",
-                "    return \" \".join(str(_e) for _e in __sh_arrays.get(str(name), []))\n",
-            ),
-        ),
-        (
-            "arrow",
-            concat!(
-                "class __sh_arrow:\n",
-                "    __slots__ = ('_sh_cmd',)\n",
-                "    def __init__(self, cmd=None):\n",
-                "        self._sh_cmd = cmd\n",
-                "    def __str__(self):\n",
-                "        c = self._sh_cmd\n",
-                "        if c is None:\n",
-                "            return \"\"\n",
-                "        import subprocess as _sp\n",
-                "        try:\n",
-                "            out = _sp.check_output(c, env=__sh_env())\n",
-                "        except _sp.CalledProcessError as _e:\n",
-                "            globals()[\"__sh_rc\"] = _e.returncode\n",
-                "            out = _e.output or b\"\"\n",
-                "        except OSError:\n",
-                "            globals()[\"__sh_rc\"] = 127\n",
-                "            out = b\"\"\n",
-                "        globals()[\"__sh_rc\"] = 0\n",
-                "        return out.decode(errors=\"replace\").rstrip(\"\\n\")\n",
-                "    def __repr__(self):\n",
-                "        return str(self)\n",
-                "def sh2_arrow(*args):\n",
-                "    return __sh_arrow(args[0] if args else None)\n",
-            ),
-        ),
-        (
-            "capture",
-            concat!(
-                "def sh2_capture(*args):\n",
-                "    if args:\n",
-                "        a = args[0]\n",
-                "        return a if isinstance(a, str) else str(a)\n",
-                "    cmd = globals().get(\"__sh_last_cmd\")\n",
-                "    if cmd is None:\n",
-                "        return \"\"\n",
-                "    import subprocess as _sp\n",
-                "    try:\n",
-                "        out = _sp.check_output(cmd, env=__sh_env())\n",
-                "    except Exception:\n",
-                "        return \"\"\n",
-                "    return out.decode(errors=\"replace\").rstrip(\"\\n\")\n",
-            ),
-        ),
-        (
-            "captureWords",
-            "def sh2_captureWords(v):
-    return str(v).split()\n",
-        ),
-        (
-            "pipeline",
-            concat!(
-                "def sh2_pipeline(stages):\n",
-                "    global __sh_rc\n",
-                "    out = \"\"\n",
-                "    for st in (stages or []):\n",
-                "        if isinstance(st, str):\n",
-                "            out = st\n",
-                "        elif st is not None:\n",
-                "            cmd = getattr(st, '_sh_cmd', None)\n",
-                "            if cmd is not None:\n",
-                "                import subprocess as _sp\n",
-                "                try:\n",
-                "                    p = _sp.run(cmd, env=__sh_env(), stdout=_sp.PIPE, stderr=_sp.PIPE)\n",
-                "                    out = p.stdout.decode(errors=\"replace\")\n",
-                "                    __sh_rc = p.returncode\n",
-                "                except OSError:\n",
-                "                    __sh_rc = 127\n",
-                "    globals()[\"__sh_last_cmd\"] = out.rstrip(\"\\n\")\n",
-                "    return out.rstrip(\"\\n\")\n",
-            ),
-        ),
-        (
-            "redirect",
-            concat!(
-                "def sh2_redirect(cap, redirects):\n",
-                "    global __sh_rc\n",
-                "    data = \"\"\n",
-                "    _has_fd1 = False\n",
-                "    # fd-0 heredoc/herestring: the body IS the command's stdin.\n",
-                "    # Without this the redirect was dropped and the child read the\n",
-                "    # script's own stdin (a subshell heredoc printed nothing —\n",
-                "    # subshell-heredoc-close). chr() keeps the emitted source free\n",
-                "    # of backslash escapes.\n",
-                "    _stdin = None\n",
-                "    for _r in (redirects or []):\n",
-                "        if _r.get('fd') == 0 and _r.get('mode') in ('heredoc', 'heredoc-tabs', 'herestring'):\n",
-                "            _t = _r.get('target', '')\n",
-                "            if isinstance(_t, str):\n",
-                "                _stdin = _t\n",
-                "                if _r.get('mode') == 'heredoc-tabs':\n",
-                "                    _stdin = chr(10).join(_l.lstrip(chr(9)) for _l in _t.split(chr(10)))\n",
-                "                elif _r.get('mode') == 'herestring':\n",
-                "                    _stdin = _t + chr(10)\n",
-                // `<$file` is a FILE, not text: bash fails the whole
-                // command with status 1 when it cannot be opened, and
-                // otherwise feeds its bytes to stdin. Ignoring the
-                // descriptor made `command <$DEST.new` succeed, so the
-                // `if ! …` arm never ran (lex-dot-in-var,
-                // parse-dot-after-var printed no `failed`).
-                "    _infile = None\n",
-                "    for _r in (redirects or []):\n",
-                "        if _r.get('fd') == 0 and _r.get('mode') == 'r':\n",
-                "            try:\n",
-                "                _infile = open(_r.get('target', ''), 'rb')\n",
-                "            except OSError:\n",
-                "                globals()['__sh_rc'] = 1\n",
-                "                return False\n",
-                "    if isinstance(cap, str):\n",
-                "        data = cap\n",
-                "    else:\n",
-                "        cmd = getattr(cap, '_sh_cmd', None) if cap is not None else None\n",
-                "        if cmd is None and isinstance(cap, (list, tuple)):\n",
-                "            # a captured argv (`__sh_cap([\"bash\", \"-c\", …])`)\n",
-                "            # is already runnable: without this the redirect ran\n",
-                "            # NOTHING and returned early, so a heredoc body never\n",
-                "            # reached the child (subshell-heredoc-close).\n",
-                "            cmd = [str(_a) for _a in cap]\n",
-                "        if cmd is None:\n",
-                "            return __sh_rc == 0\n",
-                "        import subprocess as _sp\n",
-                "        try:\n",
-                "            if _infile is not None:\n",
-                "                p = _sp.run(cmd, env=__sh_env(), stdin=_infile, stdout=_sp.PIPE, stderr=_sp.PIPE)\n",
-                "            else:\n",
-                "                p = _sp.run(cmd, env=__sh_env(), input=(None if _stdin is None else _stdin.encode()), stdout=_sp.PIPE, stderr=_sp.PIPE)\n",
-                "        except OSError:\n",
-                "            __sh_rc = 127; return False\n",
-                "        __sh_rc = p.returncode\n",
-                "        data = p.stdout.decode(errors=\"replace\")\n",
-                "    for _r in (redirects or []):\n",
-                "        _fd = _r.get('fd', 1)\n",
-                "        _mode = _r.get('mode', 'w')\n",
-                "        _tgt = _r.get('target', '')\n",
-                "        if _fd == 1 and isinstance(_tgt, str) and _tgt and not _tgt.startswith('&'):\n",
-                "            _has_fd1 = True\n",
-                "            try:\n",
-                "                with open(_tgt, 'ab' if _mode == 'a' else 'wb') as _f:\n",
-                "                    _f.write(data.encode())\n",
-                "            except OSError:\n",
-                "                pass\n",
-                "    # no fd-1 redirect into a file: the command's stdout passes\n",
-                "    # through (bash semantics; the captured value is consumed as\n",
-                "    # the bool only)\n",
-                "    if not _has_fd1 and data:\n",
-                "        sys.stdout.write(data if data.endswith('\\n') else data + '\\n')\n",
-                "    return __sh_rc == 0\n",
-            ),
-        ),
-        (
-            "strip",
-            concat!(
-                "__SH_GLOB_RX = {}\n",
-                "def __sh_glob_rx(pat):\n",
-                "    import re\n",
-                "    cls_map = {'alnum': '0-9A-Za-z', 'alpha': 'A-Za-z',\n",
-                "               'blank': ' \\t', 'cntrl': '\\x00-\\x1f\\x7f',\n",
-                "               'digit': '0-9', 'graph': '!-~', 'lower': 'a-z',\n",
-                "               'print': ' -~', 'punct': r'!-/:-@\\[-`{-~',\n",
-                "               'space': r'\\s', 'upper': 'A-Z',\n",
-                "               'xdigit': '0-9A-Fa-f'}\n",
-                "    out = ['(?s)\\\\A']\n",
-                "    i = 0\n",
-                "    n = len(pat)\n",
-                "    while i < n:\n",
-                "        c = pat[i]\n",
-                "        if c == '*':\n",
-                "            out.append('.*'); i += 1\n",
-                "        elif c == '?':\n",
-                "            out.append('.'); i += 1\n",
-                "        elif c == '[':\n",
-                "            j = i + 1\n",
-                "            neg = False\n",
-                "            if j < n and pat[j] in '!^':\n",
-                "                neg = True; j += 1\n",
-                "            body = []\n",
-                "            first = True\n",
-                "            closed = False\n",
-                "            while j < n:\n",
-                "                if pat[j] == ']' and not first:\n",
-                "                    closed = True; j += 1; break\n",
-                "                if pat.startswith('[:', j):\n",
-                "                    k = pat.find(':]', j + 2)\n",
-                "                    if k != -1:\n",
-                "                        body.append(cls_map.get(pat[j+2:k], ''))\n",
-                "                        j = k + 2; first = False; continue\n",
-                "                body.append(re.escape(pat[j]))\n",
-                "                j += 1; first = False\n",
-                "            if closed:\n",
-                "                out.append('[' + ('^' if neg else '') + ''.join(body) + ']')\n",
-                "                i = j\n",
-                "            else:\n",
-                "                out.append('\\\\['); i += 1\n",
-                "        elif c == '\\\\' and i + 1 < n:\n",
-                "            out.append(re.escape(pat[i+1])); i += 2\n",
-                "        else:\n",
-                "            out.append(re.escape(c)); i += 1\n",
-                "    out.append('\\\\Z')\n",
-                "    return ''.join(out)\n",
-                "def __sh_glob_match(s, pat):\n",
-                "    # shell glob semantics, not fnmatch: `[!...]` negates and\n",
-                "    # `[[:space:]]` is a POSIX class (fnmatch reads both\n",
-                "    # literally, so `${v##*[![:space:]]}` never matched)\n",
-                "    rx = __SH_GLOB_RX.get(pat)\n",
-                "    if rx is None:\n",
-                "        import re\n",
-                "        rx = re.compile(__sh_glob_rx(pat))\n",
-                "        __SH_GLOB_RX[pat] = rx\n",
-                "    return rx.match(s) is not None\n",
-                "def sh2_strip(v, pat, which):\n",
-                "    if which == 'p':\n",
-                "        m = 0\n",
-                "        for i in range(1, len(v)+1):\n",
-                "            if __sh_glob_match(v[:i], pat):\n",
-                "                m = i; break\n",
-                "        return v[m:]\n",
-                "    if which == 'P':\n",
-                "        m = 0\n",
-                "        for i in range(1, len(v)+1):\n",
-                "            if __sh_glob_match(v[:i], pat):\n",
-                "                m = i\n",
-                "        return v[m:]\n",
-                "    if which == 's':\n",
-                "        n = len(v)\n",
-                "        for i in range(len(v)-1, -1, -1):\n",
-                "            if __sh_glob_match(v[i:], pat):\n",
-                "                n = i; break\n",
-                "        return v[:n]\n",
-                "    # 'S' longest suffix: the SMALLEST i whose tail matches\n",
-                "    # (no break — the descending scan must keep overwriting n;\n",
-                "    # breaking on the first hit is the SHORTEST suffix, i.e. '%')\n",
-                "    n = len(v)\n",
-                "    for i in range(len(v)-1, -1, -1):\n",
-                "        if __sh_glob_match(v[i:], pat):\n",
-                "            n = i\n",
-                "    return v[:n]\n",
-            ),
-        ),
-        (
-            "memAlloc",
-            concat!(
-                "def sh2_memAlloc(size):\n",
-                "    global __sh_mem_seq\n",
-                "    __sh_mem_seq += 1\n",
-                "    n = int(float(str(size or 0)))\n",
-                "    n = n if n > 0 else 0\n",
-                "    __sh_mem[__sh_mem_seq] = [0] * n\n",
-                "    return \"\\x01mem:%d:0\" % __sh_mem_seq\n",
-            ),
-        ),
-        (
-            "memElemSize",
-            concat!(
-                "def sh2_memElemSize(t):\n",
-                "    sizes = {'char': 1, 'signed char': 1, 'unsigned char': 1, 'short': 2, ",
-                "'short int': 2, 'int': 4, 'unsigned int': 4, 'unsigned': 4, 'long': 8, ",
-                "'long int': 8, 'long long': 8, 'unsigned long': 8, 'unsigned long long': 8, ",
-                "'float': 4, 'double': 8, 'void*': 8, 'ptr': 8, 'pointer': 8, 'int8': 1, ",
-                "'int16': 2, 'int32': 4, 'int64': 8, 'u32': 4, 'u64': 8}\n",
-                "    return sizes.get(str(t), 1)\n",
-            ),
-        ),
-        (
-            "memLoad",
-            concat!(
-                // the A1 calls may carry only the handle (slice-1 form
-                // `memLoad(h)` — t83_const_ptr.c, the estree reference's
-                // slice-2 override defaults offset/type the same way);
-                // the arena lookup fails on a null handle → "".
-                "def sh2_memLoad(h, offset=0, t=4):\n",
-                "    p = __sh_mem_parse(h)\n",
-                "    if p is None or p[0] not in __sh_mem:\n",
-                "        return \"\"\n",
-                "    i = (p[1] + int(offset or 0)) * sh2_memElemSize(t)\n",
-                "    a = __sh_mem[p[0]]\n",
-                "    return str(a[i]) if 0 <= i < len(a) else \"\"\n",
-            ),
-        ),
-        (
-            "memStore",
-            concat!(
-                "def sh2_memStore(h, offset=0, t=4, v=None):\n",
-                "    p = __sh_mem_parse(h)\n",
-                "    if p is None or p[0] not in __sh_mem:\n",
-                "        return\n",
-                "    i = (p[1] + int(offset or 0)) * sh2_memElemSize(t)\n",
-                "    a = __sh_mem[p[0]]\n",
-                "    if 0 <= i < len(a):\n",
-                "        a[i] = \"\" if v is None else str(v)\n",
-            ),
-        ),
-        (
-            "memAdvance",
-            concat!(
-                "def sh2_memAdvance(h, n):\n",
-                "    p = __sh_mem_parse(h)\n",
-                "    if p is None:\n",
-                "        return h\n",
-                "    return \"\\x01mem:%d:%d\" % (p[0], p[1] + int(n or 0))\n",
-            ),
-        ),
-        (
-            "memFree",
-            concat!(
-                "def sh2_memFree(h):\n",
-                "    p = __sh_mem_parse(h)\n",
-                "    if p is not None and p[0] in __sh_mem:\n",
-                "        del __sh_mem[p[0]]\n",
-            ),
-        ),
-        (
-            "memTest",
-            concat!(
-                "def sh2_memTest(op, a, b):\n",
-                "    pa = __sh_mem_pos(a)\n",
-                "    pb = __sh_mem_pos(b)\n",
-                "    return {'<': pa < pb, '<=': pa <= pb, '>': pa > pb, '>=': pa >= pb, ",
-                "'==': pa == pb, '!=': pa != pb}.get(op, False)\n",
-            ),
-        ),
-        (
-            "setArray",
-            concat!(
-                "def sh2_setArray(name, elements, isAssoc):\n",
-                "    __sh_arrays[name] = list(elements or [])\n",
-            ),
-        ),
-        (
-            "arrayIndex",
-            concat!(
-                "def sh2_arrayIndex(name, key):\n",
-                "    try:\n",
-                "        return str(__sh_arrays.get(name, [])[int(key)])\n",
-                "    except Exception:\n",
-                "        return \"\"\n",
-            ),
-        ),
-        (
-            "test",
-            concat!(
-                "def sh2_test(s):\n",
-                "    t = str(s or \"\").split()\n",
-                "    if len(t) == 3:\n",
-                "        a, op, b = t\n",
-                "        va = __sh_test_val(a)\n",
-                "        vb = __sh_test_val(b)\n",
-                "        if op in ('-gt', '-lt', '-ge', '-le'):\n",
-                "            try:\n",
-                "                return {'-gt': va > vb, '-lt': va < vb, '-ge': va >= vb, ",
-                "'-le': va <= vb}[op]\n",
-                "            except TypeError:\n",
-                "                return False\n",
-                "        return {'-eq': va == vb, '=': va == vb, '==': va == vb, ",
-                "'-ne': va != vb, '!=': va != vb}.get(op, False)\n",
-                "    if len(t) == 2 and t[0] == '-n':\n",
-                "        return bool(__sh_test_val(t[1]))\n",
-                "    if len(t) == 2 and t[0] == '-z':\n",
-                "        return not bool(__sh_test_val(t[1]))\n",
-                "    if len(t) == 1:\n",
-                "        return bool(__sh_test_val(t[0]))\n",
-                "    return False\n",
-            ),
-        ),
-        (
-            "testVal",
-            concat!(
-                "def __sh_test_val(x):\n",
-                "    x = str(x).strip().strip(\"\\\"\")\n",
-                "    if x.startswith('$'):\n",
-                "        return sh2_getVar(x[1:])\n",
-                "    try:\n",
-                "        return int(x)\n",
-                "    except ValueError:\n",
-                "        return x\n",
-            ),
-        ),
-        (
-            "memParse",
-            concat!(
-                "def __sh_mem_parse(h):\n",
-                "    h = str(h or \"\")\n",
-                "    if not h.startswith(\"\\x01mem:\"):\n",
-                "        return None\n",
-                "    r = h[5:].split(':')\n",
-                "    if len(r) != 2:\n",
-                "        return None\n",
-                "    try:\n",
-                "        return int(r[0]), int(r[1])\n",
-                "    except ValueError:\n",
-                "        return None\n",
-            ),
-        ),
-        (
-            "memPos",
-            concat!(
-                "def __sh_mem_pos(h):\n",
-                "    p = __sh_mem_parse(h)\n",
-                "    if p is not None:\n",
-                "        return p[1]\n",
-                "    try:\n",
-                "        return int(h) or 0\n",
-                "    except (TypeError, ValueError):\n",
-                "        return 0\n",
-            ),
-        ),
+        ("getVar", include_str!("python_backend/runtime/getVar.py")),
+        ("setVar", include_str!("python_backend/runtime/setVar.py")),
+        ("param", include_str!("python_backend/runtime/param.py")),
+        ("shopt", include_str!("python_backend/runtime/shopt.py")),
+        ("split", include_str!("python_backend/runtime/split.py")),
+        ("listVar", include_str!("python_backend/runtime/listVar.py")),
+        ("fnValue", include_str!("python_backend/runtime/fnValue.py")),
+        ("block", include_str!("python_backend/runtime/block.py")),
+        ("arith", include_str!("python_backend/runtime/arith.py")),
+        ("int", include_str!("python_backend/runtime/int.py")),
+        ("lc", include_str!("python_backend/runtime/lc.py")),
+        ("uc", include_str!("python_backend/runtime/uc.py")),
+        ("strHasSuffix", include_str!("python_backend/runtime/strHasSuffix.py")),
+        ("continue", include_str!("python_backend/runtime/continue.py")),
+        ("break", include_str!("python_backend/runtime/break.py")),
+        ("arrayItems", include_str!("python_backend/runtime/arrayItems.py")),
+        ("arrow", include_str!("python_backend/runtime/arrow.py")),
+        ("capture", include_str!("python_backend/runtime/capture.py")),
+        ("captureWords", include_str!("python_backend/runtime/captureWords.py")),
+        ("pipeline", include_str!("python_backend/runtime/pipeline.py")),
+        ("redirect", include_str!("python_backend/runtime/redirect.py")),
+        ("strip", include_str!("python_backend/runtime/strip.py")),
+        ("memAlloc", include_str!("python_backend/runtime/memAlloc.py")),
+        ("memElemSize", include_str!("python_backend/runtime/memElemSize.py")),
+        ("memLoad", include_str!("python_backend/runtime/memLoad.py")),
+        ("memStore", include_str!("python_backend/runtime/memStore.py")),
+        ("memAdvance", include_str!("python_backend/runtime/memAdvance.py")),
+        ("memFree", include_str!("python_backend/runtime/memFree.py")),
+        ("memTest", include_str!("python_backend/runtime/memTest.py")),
+        ("setArray", include_str!("python_backend/runtime/setArray.py")),
+        ("arrayIndex", include_str!("python_backend/runtime/arrayIndex.py")),
+        ("test", include_str!("python_backend/runtime/test.py")),
+        ("testVal", include_str!("python_backend/runtime/testVal.py")),
+        ("memParse", include_str!("python_backend/runtime/memParse.py")),
+        ("memPos", include_str!("python_backend/runtime/memPos.py")),
     ];
 
     /// Emit one runtime body (multi-line python, depth 0) plus a blank line.
@@ -1874,6 +1265,16 @@ impl Render {
         // outright instead.
         if let [IrStmt::Expr(IrExpr::Call { func, args })] = body.as_slice() {
             if func == "assign" || func == "setVar" {
+                // A discard-only redirect assignment is already lowered by
+                // `discard_redirect_expr` when the enclosing expression was
+                // rendered; do it here only for the other redirect shapes.
+                if let IrExpr::Call { args: rargs, .. } = e {
+                    if let Some((_, reds)) = self.redirect_call_parts(rargs) {
+                        if crate::shir_passes::run_spec::discard_only(&reds).is_some() {
+                            return None;
+                        }
+                    }
+                }
                 let name = match args.first() {
                     Some(IrExpr::Str(n, _)) => n.clone(),
                     _ => return None,
@@ -2441,12 +1842,22 @@ impl Render {
     /// `${a[@]}` / `${a[*]}` / `arrayItems(a)` spliced into a python list
     /// literal (`[*a]`): bash expands the whole array as separate words,
     /// so `for x in "${a[@]}"` iterates the elements.
-    fn array_splice(&self, e: &IrExpr) -> Option<String> {
+    fn array_splice(&mut self, e: &IrExpr) -> Option<String> {
         if let IrExpr::Call { func, args } = e {
             match func.as_str() {
                 "arrayItems" => {
                     if let Some(IrExpr::Str(n, _)) = args.first() {
-                        return Some(format!("*{}", self.py_ident(n)));
+                        if self.assoc.contains(n) || self.array_names.contains(n) {
+                            let m = self.py_ident(n);
+                            return Some(format!("*{m}"));
+                        }
+                        // The bash parser's prefix listing (`${!prefix@}`)
+                        // has no array binding; expand its names as words.
+                        self.need_indirect = true;
+                        return Some(format!(
+                            "*__sh_names_matching({}).split()",
+                            Self::py_str(n)
+                        ));
                     }
                 }
                 // `"$@"` in a list context — the whole positional set spliced
@@ -2793,6 +2204,13 @@ impl Render {
                         // (`__sh_mkdir(…)`) returns 0, which a bare `and`
                         // treats as failure — the redirect never ran
                         // (018_grep_params).
+                        if matches!(x, IrExpr::Call { func, .. } if func == "redirect") {
+                            if s.starts_with("__sh_exec(") {
+                                need_rs.set(true);
+                                return format!("__sh_run_status{}", &s["__sh_exec".len()..]);
+                            }
+                            return s;
+                        }
                         if matches!(x, IrExpr::Call { func, .. } if func == "exec" || func == "builtin") {
                             if s.starts_with("__sh_exec(") {
                                 need_rs.set(true);
@@ -4145,6 +3563,18 @@ impl Render {
                         lit.push_str(s);
                         continue;
                     }
+                    // `$?` known to hold 0 is the literal `0`, not a field
+                    // whose rendered spelling is `"0"` (`f"exit: {"0"}"`).
+                    if self.rc_zero {
+                        if let IrExpr::Call { func, args } = x.as_ref() {
+                            if func == "getVar"
+                                && matches!(args.first(), Some(IrExpr::Str(n, _)) if n == "?")
+                            {
+                                lit.push_str("0");
+                                continue;
+                            }
+                        }
+                    }
                     if !lit.is_empty() {
                         pieces.push(FPart::Lit(std::mem::take(&mut lit)));
                     }
@@ -4310,7 +3740,7 @@ impl Render {
             }
             IrExpr::Call { func, args } if func == "getVar" => match args.first() {
                 Some(IrExpr::Str(n, _)) => {
-                    matches!(n.as_str(), "?" | "$")
+                    matches!(n.as_str(), "?" | "$" | "!")
                         || (!self.array_names.contains(n) && !self.store_written.contains(n))
                 }
                 _ => false,
@@ -4409,6 +3839,12 @@ impl Render {
                 // native bool arm, and a discard-only redirect has no side
                 // effect on it. Keep every other target on the runtime path.
                 if let Some(v) = self.native_redirect_test(args) {
+                    return v;
+                }
+                // A discard-only `/dev/null` redirect around a native body is
+                // a plain run with the discarded stream wired to null, not a
+                // `sh2_redirect` runtime call.
+                if let Some(v) = self.discard_redirect_expr(args) {
                     return v;
                 }
                 // The bare no-command form (`command <in >out`): the
@@ -4981,17 +4417,24 @@ impl Render {
                     if cmd == "declare" || cmd == "readonly" || cmd == "typeset" {
                         return self.render_declare_call(args);
                     }
-                    // `wait` — join pending background output (replay the
-                    // buffered bodies in order, like bash delivering a
-                    // waited job's stdout before continuing). No pending
-                    // jobs → no output. rc 0 (the model tracks no pids).
+                    // `wait [pid…]` — reap the tracked forked background
+                    // children; no args returns 0, a pid returns its exit
+                    // status (bash's `$?` after `wait "$!"`).
                     if cmd == "wait" {
-                        if self.need_io {
-                            self.emit("sys.stdout.write(\"\".join(__sh_bg))");
-                            self.emit("__sh_bg = []");
-                        }
-                        self.rc_reset();
-                        return "0".into();
+                        self.need_bg_wait = true;
+                        let arg = match args.get(1) {
+                            Some(IrExpr::Array(items)) if !items.is_empty() => {
+                                let ps: Vec<String> =
+                                    items.iter().map(|a| self.expr(a)).collect();
+                                if ps.len() == 1 {
+                                    ps[0].clone()
+                                } else {
+                                    format!("[{}]", ps.join(", "))
+                                }
+                            }
+                            _ => "None".to_string(),
+                        };
+                        return format!("__sh_wait_bg({arg})");
                     }
                     // `. file` / `source file` — source a script: run it
                     // through bash and import the exported variables into
@@ -5364,6 +4807,13 @@ impl Render {
                         // it through bash, where `$$` was the child's pid).
                         "$" => {
                             return "str(os.getpid())".into();
+                        }
+                        // `$!` — PID of the most recently started background
+                        // job, and empty when no background job has run.
+                        // The Background arm records the real forked PID.
+                        "!" => {
+                            self.need_bg = true;
+                            return "__sh_last_bg".into();
                         }
                         // `$-` — the option flags of the running shell. A
                         // non-interactive script executed as `bash <file>`
@@ -6460,14 +5910,27 @@ impl Render {
                 self.sh2_stub        (
             "getVar", args, "test")
             }
-            // split(getVar(name)) — IFS field-split of a scalar read is a
-            // no-op (mirrors the estree nospace fold); the read's own
-            // rendering is the value
-            "split" => {
-                if let Some(IrExpr::Call { func, args: inner }) = args.first() {
-                    if func == "getVar" {
-                        return self.call("getVar", inner);
+            // arrayItems(name) — the bash parser's `${!prefix@}` /
+            // `${!prefix*}` variable-NAME listing: sorted names of the shell
+            // variables that begin with the prefix (no match is empty).
+            // Array subscript forms (`${!a[@]}`) arrive as `param("slice", …)`
+            // and are handled there; non-literal shapes keep the runtime stub.
+            "arrayItems" => {
+                if let Some(IrExpr::Str(name, _)) = args.first() {
+                    if Self::is_plain_name(name) {
+                        self.need_indirect = true;
+                        return format!("__sh_names_matching({})", Self::py_str(name));
                     }
+                }
+                self.sh2_stub(func, args, func)
+            }
+            // split(v) — IFS field-split of a scalar read is a no-op
+            // (mirrors the estree nospace fold); the runtime helper is the
+            // identity, so render the inner expression directly instead of
+            // emitting a sh2_split stub/TODO.
+            "split" => {
+                if let Some(inner) = args.first() {
+                    return self.expr(inner);
                 }
                 self.sh2_stub("split", args, "split")
             }
@@ -6508,6 +5971,44 @@ impl Render {
                     }
                 }
                 self.sh2_stub("assign", args, "assign")
+            }
+            // `shopt OPTION on_off` is a shell-option toggle, not a program:
+            // record the two options the runtime reads (extglob/nocasematch)
+            // in the module state dict and return success; any other option or
+            // an unrecognized/non-literal shape keeps the runtime stub + TODO.
+            "shopt" => {
+                if let (Some(IrExpr::Str(opt, _)), Some(IrExpr::Bool(on))) =
+                    (args.first(), args.get(1))
+                {
+                    if matches!(opt.as_str(), "extglob" | "nocasematch") {
+                        self.need_shopt_state = true;
+                        return format!(
+                            "(__sh_shopt_state.__setitem__({}, {}) or True)",
+                            Self::py_str(opt),
+                            if *on { "True" } else { "False" }
+                        );
+                    }
+                }
+                self.sh2_stub(func, args, func)
+            }
+            // `lc(v)`/`uc(v)`: the shell's `typeset -l`/`-u` transforms are
+            // plain Python case methods (the helper's `str(v or "")` rule).
+            "lc" | "uc" => {
+                if let Some(a) = args.first() {
+                    let v = self.expr(a);
+                    let m = if func == "lc" { "lower" } else { "upper" };
+                    return format!("str(({v}) or \"\").{m}()");
+                }
+                self.sh2_stub(func, args, func)
+            }
+            // `strHasSuffix(s, suf)` is Python's `endswith` (str on both).
+            "strHasSuffix" => {
+                if let (Some(s), Some(suf)) = (args.first(), args.get(1)) {
+                    let sv = self.expr(s);
+                    let pv = self.expr(suf);
+                    return format!("str({sv}).endswith(str({pv}))");
+                }
+                self.sh2_stub(func, args, func)
             }
             // everything else → compile-able sh2.* stub
             // `grepMatches(text, pattern, flags)` — the `grep -o` lift:
@@ -8110,8 +7611,13 @@ impl Render {
     fn render_run_spec(&mut self, spec: &crate::shir_passes::run_spec::RunSpec) -> Option<String> {
         // A statement's `2>&1` merges stderr into the REAL stdout, not the
         // captured value — there is no helper for that shape, so keep the
-        // shell-text path (it runs real bash).
-        if spec.stderr.is_some() {
+        // shell-text path (it runs real bash). A literal `/dev/null` stderr
+        // target IS representable: `__sh_exec(..., __err=open(...))`.
+        let discard_err = matches!(
+            &spec.stderr,
+            Some(StderrTarget::File(IrExpr::Str(p, _))) if p == "/dev/null"
+        );
+        if spec.stderr.is_some() && !discard_err {
             return None;
         }
         let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
@@ -8119,6 +7625,9 @@ impl Render {
         // `$(cmd < file)` — the capture helper with an input file.  This is
         // the statement-path twin of the capture-arm `__sh_cap_file`.
         if let Some(StdinPayload::File(ref p)) = spec.stdin {
+            if discard_err {
+                return None;
+            }
             self.need_cap_file = true;
             let path = self.expr(p);
             return Some(format!("__sh_cap_file([{argv_str}], {path})"));
@@ -8128,6 +7637,9 @@ impl Render {
         // the command's own status via rc_effect (unlike the __sh_bash_in
         // text path that printed the capture and lost $?).
         if let Some(ref payload) = spec.stdin {
+            if discard_err {
+                return None;
+            }
             let (text, newline) = match payload {
                 StdinPayload::HereString(d) => (self.expr(d), true),
                 StdinPayload::Heredoc(body) => (self.expr(body), false),
@@ -8144,9 +7656,21 @@ impl Render {
         if let Some(ref t) = spec.stdout {
             let p = self.expr(&t.path);
             let mode = if t.append { "'a'" } else { "'w'" };
+            let err_arg = if discard_err {
+                ", __err=open(\"/dev/null\", \"w\")"
+            } else {
+                ""
+            };
             // __sh_exec with __out: the helper opens the file and passes it
             // to subprocess.call's stdout.
-            return Some(format!("__sh_exec([{argv_str}], __out=open({p}, {mode}))"));
+            return Some(format!(
+                "__sh_exec([{argv_str}], __out=open({p}, {mode}){err_arg})"
+            ));
+        }
+        if discard_err {
+            return Some(format!(
+                "__sh_exec([{argv_str}], __err=open(\"/dev/null\", \"w\"))"
+            ));
         }
         // Plain run with no redirects: `__sh_exec([argv...])`.
         // The rc_effect call in the caller records $? from the helper's
@@ -9868,6 +9392,7 @@ impl Render {
             || c.starts_with("__sh_mkdir(")
             || c.starts_with("__sh_touch(")
             || c.starts_with("(time.sleep(")
+            || c.starts_with("__sh_wait_bg(")
     }
 
     /// Split an `exec` call into (flags, operand expressions), or None when
@@ -10571,7 +10096,9 @@ impl Render {
                         terms.push("str(os.getpid())".to_string());
                     }
                     Some(n) if n == "!" => {
-                        // no background jobs — empty (drop it)
+                        flush(&mut lit, &mut terms);
+                        self.need_bg = true;
+                        terms.push("__sh_last_bg".to_string());
                     }
                     Some(n) => {
                         flush(&mut lit, &mut terms);
@@ -11646,21 +11173,34 @@ impl Render {
         // branch below must not fire for it — it parsed `010` to `10` and
         // printed the `bad` arm (test-literal-string-compare).
         let trimmed = t.trim();
-        let was_quoted = {
+        let (was_quoted, single_quoted) = {
             let b = trimmed.as_bytes();
-            b.len() >= 2
-                && (b[0] == b'"' || b[0] == b'\'')
-                && b[b.len() - 1] == b[0]
+            if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
+                (true, b[0] == b'\'')
+            } else {
+                (false, false)
+            }
         };
         let t = trimmed.trim_matches(|c| c == '"' || c == '\'');
         // Whether the token came from a `$` read (vs a bare literal):
         // only a `$`-originated name may fall back to the environment —
         // a bare literal (`hello` in `[ "$x" = "hello" ]`) must stay a
         // literal, never os.environ.get("hello") (090 broke this way).
-        let (t, was_dollar) = match t.strip_prefix('$') {
-            Some(rest) => (rest, true),
-            None => (t, false),
+        // Single quotes suppress expansion: `'$v'` is the literal text
+        // `$v`, while `"$v"` and bare `$v` are still reads.
+        let (t, was_dollar) = if single_quoted {
+            (t, false)
+        } else {
+            match t.strip_prefix('$') {
+                Some(rest) => (rest, true),
+                None => (t, false),
+            }
         };
+        if t == "!" && was_dollar {
+            // `$!` — PID of the most recent background job (empty before one).
+            self.need_bg = true;
+            return "__sh_last_bg".into();
+        }
         if t == "?" {
             // bound to the statement before it (shared `status_site`): the
             // producer's status expression IS this value
@@ -11768,9 +11308,17 @@ impl Render {
                 }
             }
         }
-        if self.var_types.contains_key(t) {
+        // A quoted operand is a LITERAL string unless it was a `$` read:
+        // `[[ -n "x" ]]` tests the text "x", not the variable `x` (070
+        // raised NameError when `x` was assigned later in the script).
+        let var_operand = !was_quoted || was_dollar;
+        if var_operand && self.var_types.contains_key(t) {
             self.py_ident(t)
-        } else if self.written.contains(t) && !self.store_written.contains(t) && Self::is_plain_name(t) {
+        } else if var_operand
+            && self.written.contains(t)
+            && !self.store_written.contains(t)
+            && Self::is_plain_name(t)
+        {
             self.py_ident(t)
         } else if !self.written.contains(t) && Self::is_plain_name(t) && was_dollar {
             // unset in-script name from a `$` read: the environment
@@ -11904,6 +11452,126 @@ impl Render {
         };
         self.need_substr = true;
         Some(format!("__sh_substr({v}, {o}, {l})"))
+    }
+
+    /// The `inner` statements and redirect list of a Call-dialect
+    /// `redirect(Arrow(body), specs…)`, normalised through `stage_dialect`.
+    /// Returns `None` when the call is not a redirect or carries no surviving
+    /// redirect specs.
+    fn redirect_call_parts(
+        &self,
+        args: &[IrExpr],
+    ) -> Option<(Vec<IrStmt>, Vec<crate::ir::IrRedirect>)> {
+        let one = [IrStmt::Expr(IrExpr::Call {
+            func: "redirect".to_string(),
+            args: args.to_vec(),
+        })];
+        let conv = self.stage_dialect(&one)?;
+        match conv.as_slice() {
+            [IrStmt::Redirect { inner, redirects }] => Some((inner.clone(), redirects.clone())),
+            _ => None,
+        }
+    }
+
+    /// A discard-only redirect around a native body, lowered without the
+    /// `sh2_redirect` runtime helper: a simple external command becomes
+    /// `__sh_exec([argv], __out=…/__err=open("/dev/null", "w"))`, `command -v`
+    /// becomes `__sh_which`, an assignment keeps its integer status, and a
+    /// `{ : >> file; }` block becomes `__sh_redirect_run([], …)`.
+    fn discard_redirect_expr(&mut self, args: &[IrExpr]) -> Option<String> {
+        let (inner, redirects) = self.redirect_call_parts(args)?;
+        let disc = crate::shir_passes::run_spec::discard_only(&redirects)?;
+        let flat = Self::flatten_subs(&inner);
+        let [IrStmt::Expr(IrExpr::Call { func, args: cargs })] = flat.as_slice() else {
+            return None;
+        };
+        match func.as_str() {
+            "assign" | "setVar" => {
+                let name = match cargs.first() {
+                    Some(IrExpr::Str(n, _)) => n.clone(),
+                    _ => return None,
+                };
+                let value = if func == "assign" { cargs.get(2) } else { cargs.get(1) };
+                let ex = self.expr(value?);
+                self.emit(&format!("{} = {}", self.py_ident(&name), ex));
+                self.emit("__sh_rc = 0");
+                Some("(__sh_rc == 0)".to_string())
+            }
+            "block" => {
+                let [IrExpr::Arrow(body)] = cargs.as_slice() else {
+                    return None;
+                };
+                // `{ : >> file; }` is a file-only WriteFile after the
+                // transform, or a Redirect of `:` before it.
+                if let [IrStmt::WriteFile { path, content, append }] = body.as_slice() {
+                    if !matches!(content, IrExpr::Str(c, _) if c.is_empty()) {
+                        return None;
+                    }
+                    let p = self.expr(path);
+                    let mode = Self::py_str(if *append { "a" } else { "w" });
+                    self.need_redirect_run = true;
+                    self.need_subprocess = true;
+                    return Some(format!("(__sh_redirect_run([], [(1, {mode}, {p})]) == 0)"));
+                }
+                let [IrStmt::Redirect { inner: cinner, redirects: creds }] = body.as_slice()
+                else {
+                    return None;
+                };
+                let [IrStmt::Expr(IrExpr::Call { func: bf, args: bargs })] = cinner.as_slice()
+                else {
+                    return None;
+                };
+                if bf != "exec" && bf != "builtin" {
+                    return None;
+                }
+                if !matches!(bargs.first(), Some(IrExpr::Str(h, _)) if h == ":") {
+                    return None;
+                }
+                let [r] = creds.as_slice() else {
+                    return None;
+                };
+                if !matches!(r.fd, None | Some(1))
+                    || !matches!(r.mode.as_str(), "w" | "a")
+                    || matches!(&r.target, IrExpr::Str(t, _) if t.starts_with('&'))
+                {
+                    return None;
+                }
+                let p = self.expr(&r.target);
+                let mode = Self::py_str(if r.mode == "a" { "a" } else { "w" });
+                self.need_redirect_run = true;
+                self.need_subprocess = true;
+                Some(format!("(__sh_redirect_run([], [(1, {mode}, {p})]) == 0)"))
+            }
+            "exec" | "builtin" => {
+                let head = match cargs.first() {
+                    Some(IrExpr::Str(h, _)) => h.as_str(),
+                    _ => return None,
+                };
+                if head == "command" {
+                    if disc.stdout {
+                        if let Some(v) = self.command_v(cargs) {
+                            return Some(v);
+                        }
+                    }
+                    return None;
+                }
+                let spec = crate::shir_passes::run_spec::run_spec_parts(&flat, &[])?;
+                let argv: Vec<String> = spec.argv.iter().map(|w| self.expr(w)).collect();
+                let mut out = String::from("__sh_exec([");
+                out.push_str(&argv.join(", "));
+                out.push(']');
+                if disc.stdout {
+                    out.push_str(", __out=open(\"/dev/null\", \"w\")");
+                }
+                if disc.stderr {
+                    out.push_str(", __err=open(\"/dev/null\", \"w\")");
+                }
+                out.push(')');
+                self.need_subprocess = true;
+                Some(out)
+            }
+            _ => None,
+        }
     }
 
     /// `test "$A" -ef "$B" 2>/dev/null` (or `[ … ]` with `>/dev/null`) as an
@@ -12509,6 +12177,12 @@ impl Render {
                 // buffers the head), so probing it first would execute the
                 // pipeline twice (091_while_pipe_var's `count` kept counting).
                 let x = self.expr(e);
+                // A no-output builtin (`local`, `declare`, `trap`, …) emits
+                // its own assignments and returns the sentinel `None`; do not
+                // emit a bare `None` statement.
+                if x == "None" {
+                    return;
+                }
                 // an external command's exit status is `$?`-visible (bash
                 // records every command's rc): `grep pat missing; echo $?`
                 // prints 2. Native statements reset it to 0 (bash: a
@@ -12906,15 +12580,16 @@ impl Render {
                     self.emit("try:");
                     self.depth += 1;
                 }
+                let pv = Self::strip_str(&v);
                 if let Some(t) = target {
                     self.sh2_calls.insert("output".into());
                     self.mark_todo("output to filehandle");
                     self.emit(&format!("sh2_output({}, {v})", Self::py_str(t)));
                 } else if *newline {
-                    self.emit(&format!("print({v})"));
+                    self.emit(&format!("print({pv})"));
                     self.rc_reset();
                 } else {
-                    self.emit(&format!("print({v}, end=\"\")"));
+                    self.emit(&format!("print({pv}, end=\"\")"));
                     self.rc_reset();
                 }
                 if guarded {
@@ -12975,14 +12650,15 @@ impl Render {
                 if !else_.is_empty() {
                     self.emit("else:");
                     self.live_block(else_);
-                } else {
+                } else if self.rc_live() {
                     // bash: an `if` whose conditions all failed leaves `$?`
                     // at 0, but our condition's own test had just set it to
                     // 1 (`if ps …; then …; fi; echo $?` printed 1 —
                     // ps-system-call, parse-multi-command-while-condition).
                     // The condition may itself have stored (its evaluation
                     // runs a command or a capture), so the 0 has to be put
-                    // back on this path.
+                    // back on this path. When no observer can read the
+                    // status, the empty `else: pass` is only noise.
                     self.emit("else:");
                     self.depth += 1;
                     self.rc_reset();
@@ -13079,7 +12755,25 @@ impl Render {
                 // observe this reset.
                 self.rc_reset_now();
                 let v = self.py_ident(var);
-                let it = self.expr(iter);
+                let mut it = self.expr(iter);
+                // `for a in "$@"` / `for x in "${a[@]}"` is one splice; a
+                // python `for` iterates the sequence directly, without the
+                // one-element list wrapper.
+                if matches!(iter, IrExpr::Array(items) if items.len() == 1)
+                    && it.starts_with("[*")
+                    && it.ends_with(']')
+                {
+                    it = it[2..it.len() - 1].to_string();
+                }
+                // A numeric brace list (`{1..5}`) on an Int-typed loop variable
+                // is a range loop, not a list of strings.
+                if self.is_num(var) {
+                    if let IrExpr::Array(items) = iter {
+                        if let Some((start, stop)) = py_consecutive_ints(items) {
+                            it = format!("range({start}, {stop})");
+                        }
+                    }
+                }
                 self.emit(&format!("for {v} in {it}:"));
                 self.loop_depth += 1;
                 self.live_block(body);
@@ -13453,12 +13147,15 @@ impl Render {
                 // `global` lines in an arbitrary order that varied between two
                 // renders of the same source (harness/py-determinism.sh
                 // caught 7 examples). One line, stable, and shorter.
+                let mut locals: BTreeSet<String> = BTreeSet::new();
+                collect_local_names(body, &mut locals);
                 let mut globs: Vec<String> = fn_writes
                     .iter()
                     .filter(|w| {
                         Self::is_plain_name(w)
                             && !self.store_written.contains(*w)
                             && !w.contains('[')
+                            && !locals.contains(*w)
                     })
                     .map(|w| self.py_ident(w))
                     .collect();
@@ -13657,12 +13354,66 @@ impl Render {
                 self.isolated_body(body, false);
             }
             IrStmt::Background(body) => {
-                // `… &` forks: copy semantics like a subshell, PLUS the
-                // output discipline — bash exits without waiting, so a
-                // job's stdout only survives if a later `wait` joins it
-                // (048 prints just "b"; a waited `(echo a)&` replays "a").
-                // Buffer the body; `wait` replays, program end drops.
-                self.isolated_body(body, true);
+                // `… &` forks a real child: bash runs the job concurrently,
+                // `$!` is its PID, and a later `wait` reaps it. The fork's
+                // memory copy also gives subshell variable isolation for
+                // free. Flush buffered parent output BEFORE forking so the
+                // child cannot duplicate it.
+                self.need_bg = true;
+                self.need_bg_fork = true;
+                self.need_sys = true;
+                self.emit("sys.stdout.flush()");
+                self.emit("_sh_bg_pid = os.fork()");
+                self.emit("if _sh_bg_pid == 0:");
+                self.depth += 1;
+                self.emit("try:");
+                self.depth += 1;
+                // The child's status is observed by `wait`, so keep status
+                // stores live while rendering its body (the parent's own
+                // liveness decision belongs to the parent statement).
+                let saved_live = self.rc_live_stmt.clone();
+                let saved_body_live = self.rc_body_live;
+                let saved_fold = self.rc_fold;
+                let saved_zero = self.rc_zero;
+                let n = saved_live.len().max(1);
+                self.rc_live_stmt = vec![true; n];
+                self.rc_body_live = true;
+                self.rc_fold = false;
+                self.rc_zero = false;
+                for s in body {
+                    self.stmt(s);
+                }
+                self.rc_live_stmt = saved_live;
+                self.rc_body_live = saved_body_live;
+                self.rc_fold = saved_fold;
+                self.rc_zero = saved_zero;
+                self.depth -= 1;
+                self.emit("except SystemExit as _sh_bg_e:");
+                self.depth += 1;
+                self.emit("_sh_bg_code = _sh_bg_e.code if isinstance(_sh_bg_e.code, int) else (1 if _sh_bg_e.code else 0)");
+                self.depth -= 1;
+                self.emit("except BaseException:");
+                self.depth += 1;
+                self.emit("_sh_bg_code = 1");
+                self.depth -= 1;
+                self.emit("else:");
+                self.depth += 1;
+                self.emit("_sh_bg_code = int(globals().get(\"__sh_rc\", 0) or 0)");
+                self.depth -= 1;
+                self.emit("try:");
+                self.depth += 1;
+                self.emit("sys.stdout.flush()");
+                self.emit("sys.stderr.flush()");
+                self.depth -= 1;
+                self.emit("except BaseException:");
+                self.depth += 1;
+                self.emit("pass");
+                self.depth -= 1;
+                self.emit("os._exit(_sh_bg_code)");
+                self.depth -= 1;
+                self.emit("__sh_last_bg = str(_sh_bg_pid)");
+                self.emit("__sh_bg_pids[_sh_bg_pid] = True");
+                self.rc_reset();
             }
             IrStmt::Block(body) => {
                 for s in body {
@@ -14200,6 +13951,29 @@ impl Render {
                 // subprocess.call.
                 if let [IrStmt::Expr(IrExpr::Call { func, args })] = inner.as_slice() {
                     if func == "exec" {
+                        // A discard-only `/dev/null` set is threaded straight
+                        // into `__sh_exec` as kwargs: `2>&1` after a fd-1
+                        // discard follows stdout to null instead of opening a
+                        // file literally named `&1`.
+                        if let Some(disc) =
+                            crate::shir_passes::run_spec::discard_only(redirects)
+                        {
+                            let rendered = self.call("exec", args);
+                            if rendered.starts_with("__sh_exec([") && rendered.ends_with("])") {
+                                let list =
+                                    &rendered["__sh_exec(".len()..rendered.len() - 1];
+                                let mut call = format!("__sh_exec({list}");
+                                if disc.stdout {
+                                    call.push_str(", __out=open(\"/dev/null\", 'w')");
+                                }
+                                if disc.stderr {
+                                    call.push_str(", __err=open(\"/dev/null\", 'w')");
+                                }
+                                call.push(')');
+                                self.emit(&format!("__sh_rc = {call}"));
+                                return;
+                            }
+                        }
                         let is_file = |r: &&crate::ir::IrRedirect| {
                             matches!(r.mode.as_str(), "w" | "a" | "clobber")
                         };
@@ -14936,6 +14710,11 @@ impl Render {
             self.emit("    return s[o:o + n]");
             self.emit("");
         }
+        if self.need_shopt_state {
+            // The match helpers read this through `globals().get(...)`; the
+            // native shopt arm mutates it, so emit it before the body.
+            self.emit("__sh_shopt_state = {'extglob': False, 'nocasematch': False}");
+        }
         if self.need_redirect_run {
             // `cmd <a >b` in VALUE position: open the redirections FIRST so a
             // missing input is status 1 like bash, then run the command with
@@ -15140,17 +14919,47 @@ impl Render {
             // (064_20 died with no output at all).
             self.emit("    globals()[py_name] = \"\"");
             self.emit("    os.environ.pop(shell_name, None)");
+            self.emit("    globals().setdefault(\"__sh_unset_names\", set()).add(shell_name)");
             self.emit("");
         }
         if self.need_indirect {
-            // `${!prefix*}` — variable NAMES matching the prefix,
-            // space-separated (bash order is lexicographic).
+            // `${!prefix*}` / `${!prefix@}` — variable NAMES matching the
+            // prefix, sorted lexicographically. Include every shell variable
+            // the program can write (a native python binding or the runtime
+            // store) plus the inherited environment; unset names are skipped.
+            let mut cand: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for n in self
+                .written
+                .iter()
+                .chain(self.var_types.keys())
+                .chain(self.assoc.iter())
+                .chain(self.array_names.iter())
+                .chain(self.store_written.iter())
+            {
+                if Self::is_plain_name(n) {
+                    cand.insert(n.clone());
+                }
+            }
+            let pairs: Vec<String> = cand
+                .iter()
+                .map(|n| {
+                    format!(
+                        "({}, {})",
+                        Self::py_str(n),
+                        Self::py_str(&self.py_ident(n))
+                    )
+                })
+                .collect();
             self.emit("def __sh_names_matching(prefix):");
-            self.emit("    keys = set()");
-            self.emit("    _n = globals().get(\"__sh_names\")");
-            self.emit("    if isinstance(_n, dict):");
-            self.emit("        keys.update(str(_k) for _k in _n)");
             self.emit("    import os");
+            self.emit("    keys = set()");
+            self.emit("    _unset = globals().get(\"__sh_unset_names\", ())");
+            self.emit("    _store = globals().get(\"__sh_store\", {})");
+            self.emit(&format!("    for _s, _p in [{}]:", pairs.join(", ")));
+            self.emit("        if _s in _store or _p in globals() or _s in globals():");
+            self.emit("            if _s not in _unset or _s in _store or globals().get(_p, \"\") != \"\":");
+            self.emit("                keys.add(_s)");
             self.emit("    keys.update(os.environ.keys())");
             self.emit("    return \" \".join(sorted(_k for _k in keys if _k.startswith(prefix)))");
             self.emit("");
@@ -15437,6 +15246,53 @@ impl Render {
             self.emit("        del __sh_bg[:]");
             self.emit("import atexit as _bg_atexit");
             self.emit("_bg_atexit.register(__sh_bg_flush)");
+            self.emit("");
+        }
+        if self.need_bg {
+            // `$!` starts empty (no background job yet); Background stores
+            // each real forked PID.
+            self.emit("__sh_last_bg = \"\"");
+        }
+        if self.need_bg_fork || self.need_bg_wait {
+            self.emit("__sh_bg_pids = {}");
+        }
+        if self.need_bg_wait {
+            self.emit("def __sh_wait_bg(pids=None):");
+            self.emit("    import os");
+            self.emit("    if pids is None:");
+            self.emit("        for p in list(__sh_bg_pids):");
+            self.emit("            try:");
+            self.emit("                os.waitpid(p, 0)");
+            self.emit("            except (ChildProcessError, OSError):");
+            self.emit("                pass");
+            self.emit("            __sh_bg_pids.pop(p, None)");
+            self.emit("        return 0");
+            self.emit("    if not isinstance(pids, (list, tuple)):");
+            self.emit("        pids = [pids]");
+            self.emit("    code = 0");
+            self.emit("    for pid in pids:");
+            self.emit("        try:");
+            self.emit("            p = int(str(pid).strip())");
+            self.emit("        except (TypeError, ValueError):");
+            self.emit("            code = 1");
+            self.emit("            continue");
+            self.emit("        if p not in __sh_bg_pids:");
+            self.emit("            code = 127");
+            self.emit("            continue");
+            self.emit("        try:");
+            self.emit("            _, st = os.waitpid(p, 0)");
+            self.emit("        except (ChildProcessError, OSError):");
+            self.emit("            __sh_bg_pids.pop(p, None)");
+            self.emit("            code = 127");
+            self.emit("            continue");
+            self.emit("        __sh_bg_pids.pop(p, None)");
+            self.emit("        if os.WIFEXITED(st):");
+            self.emit("            code = os.WEXITSTATUS(st)");
+            self.emit("        elif os.WIFSIGNALED(st):");
+            self.emit("            code = 128 + os.WTERMSIG(st)");
+            self.emit("        else:");
+            self.emit("            code = 1");
+            self.emit("    return code");
             self.emit("");
         }
         if self.need_elem {
@@ -16052,11 +15908,13 @@ impl Render {
             // exec operand inside an &&/|| chain: bash truth (rc == 0),
             // stdout captured then replayed in order (backend/python 3a5f5d5d)
             self.emit("");
-            self.emit("def __sh_run_status(argv):");
+            self.emit("def __sh_run_status(argv, __out=None, __err=None):");
             self.emit("    import subprocess, sys");
             self.emit("    sys.stdout.flush()");
             self.emit("    try:");
-            self.emit("        r = subprocess.run(argv, stdout=subprocess.PIPE)");
+            self.emit("        if __out is not None:");
+            self.emit("            return subprocess.run(argv, stdout=__out, stderr=__err).returncode == 0");
+            self.emit("        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=__err)");
             self.emit("        out = r.stdout.decode(errors='replace')");
             self.emit("        if out:");
             self.emit("            sys.stdout.write(out)");
@@ -16531,7 +16389,11 @@ fn first_touch_writes(stmts: &[IrStmt]) -> std::collections::HashSet<String> {
                 // `setArrayAppend("z", …)` with the name in the ARG TEXT,
                 // not as a Var read. Those targets need the shell's ""
                 // default, so they are classified as reads, not writes.
-                let impure_rhs = matches!(expr, IrExpr::Call { .. } | IrExpr::MethodCall { .. });
+                // `setArray(name, ...)` is a fresh list/dict assignment, not
+                // a read of the old target.
+                let fresh_array = matches!(expr, IrExpr::Call { func, .. } if func == "setArray");
+                let impure_rhs = matches!(expr, IrExpr::Call { .. } | IrExpr::MethodCall { .. })
+                    && !fresh_array;
                 for t in targets {
                     if seen.insert(t.var.clone()) && !impure_rhs {
                         writes.insert(t.var.clone());
@@ -16931,6 +16793,111 @@ fn collect_vars_arith(a: &ArithAst, out: &mut BTreeSet<String>) {
         }
         ArithAst::Assign { rhs, .. } => collect_vars_arith(rhs, out),
         _ => {}
+    }
+}
+
+/// Consecutive integer elements of a list: `["1", "2", "3"]` -> `(1, 4)`
+/// (start, exclusive stop). Only ascending step-1 lists of at least two
+/// elements qualify; any non-integer or non-consecutive element refuses.
+fn py_consecutive_ints(items: &[IrExpr]) -> Option<(i64, i64)> {
+    if items.len() < 2 {
+        return None;
+    }
+    let mut vals: Vec<i64> = Vec::with_capacity(items.len());
+    for it in items {
+        let n = match it {
+            IrExpr::Int(n) => *n,
+            IrExpr::Str(s, _) => s.trim().parse::<i64>().ok()?,
+            _ => return None,
+        };
+        vals.push(n);
+    }
+    for w in vals.windows(2) {
+        if w[1] != w[0] + 1 {
+            return None;
+        }
+    }
+    Some((vals[0], vals[vals.len() - 1] + 1))
+}
+
+/// Names declared `local` anywhere in a function body (including
+/// `local name=value` builtin payloads and `IrStmt::Declare{local:true}`).
+/// Used to keep shell locals out of the function's `global` line.
+fn collect_local_names(stmts: &[IrStmt], out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            IrStmt::Declare { vars, local: true, .. } => {
+                for d in vars {
+                    if Render::is_plain_name(&d.name) {
+                        out.insert(d.name.clone());
+                    }
+                }
+            }
+            IrStmt::Expr(IrExpr::Call { func, args })
+                if func == "exec" || func == "builtin" =>
+            {
+                if matches!(args.first(), Some(IrExpr::Str(c, _)) if c == "local") {
+                    if let Some(IrExpr::Array(items)) = args.get(1) {
+                        for it in items {
+                            match it {
+                                IrExpr::Str(s, _) if !s.starts_with('-') => {
+                                    let name = s.split('=').next().unwrap_or("");
+                                    if Render::is_plain_name(name) {
+                                        out.insert(name.to_string());
+                                    }
+                                }
+                                IrExpr::Call { func, args } if func == "setArray" => {
+                                    if let Some(IrExpr::Str(name, _)) = args.first() {
+                                        if Render::is_plain_name(name) {
+                                            out.insert(name.clone());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            IrStmt::If { then, elsifs, else_, .. } => {
+                collect_local_names(then, out);
+                for (_, b) in elsifs {
+                    collect_local_names(b, out);
+                }
+                collect_local_names(else_, out);
+            }
+            IrStmt::While { body, .. } | IrStmt::DoWhile { body, .. } | IrStmt::For { body, .. } => {
+                collect_local_names(body, out)
+            }
+            IrStmt::ForInit { init, step, body, .. } => {
+                collect_local_names(init, out);
+                collect_local_names(step, out);
+                collect_local_names(body, out);
+            }
+            IrStmt::Case { clauses, .. } => {
+                for cl in clauses {
+                    collect_local_names(&cl.body, out);
+                }
+            }
+            IrStmt::Try { body, excepts, else_body, finally_body } => {
+                collect_local_names(body, out);
+                for e in excepts {
+                    collect_local_names(&e.body, out);
+                }
+                collect_local_names(else_body, out);
+                collect_local_names(finally_body, out);
+            }
+            IrStmt::Block(b) | IrStmt::Subshell(b) | IrStmt::Background(b) => {
+                collect_local_names(b, out)
+            }
+            IrStmt::Redirect { inner, .. } => collect_local_names(inner, out),
+            IrStmt::Pipeline { stages, .. } => {
+                for st in stages {
+                    collect_local_names(st, out);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -17745,3 +17712,5 @@ mod w7_tests;
 mod word_split_tests;
 #[cfg(test)]
 mod m6_verifier;
+#[cfg(test)]
+mod runtime_tests;

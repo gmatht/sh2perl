@@ -212,73 +212,103 @@ fn extract_test_grep(producer: &[IrStmt], grepper: &[IrStmt]) -> Option<(IrExpr,
     // The producer/grepper calls are `exec("echo", [...])` /
     // `exec("grep", [...])` — the command NAME is args[0] of each call,
     // the payload is the Array at args[1].
-    let (producer_payload, grep_args) = match (&producer[0], &grepper[0]) {
-        (
-            IrStmt::Expr(IrExpr::Call { func: _, args: pa }),
-            IrStmt::Expr(IrExpr::Call { func: gf, args: ga }),
-        ) => {
-            if *gf != "exec" {
-                return None;
-            }
-            (pa.as_slice(), ga.as_slice())
-        }
-        _ => return None,
+    let pe = &producer[0];
+    let ge = &grepper[0];
+    let pe_expr = match pe {
+        IrStmt::Expr(e) => Some(e),
+        _ => None,
     };
+    let ge_expr = match ge {
+        IrStmt::Expr(e) => Some(e),
+        _ => None,
+    };
+    let pa_opt = match pe_expr {
+        Some(IrExpr::Call { args, .. }) => Some(args),
+        _ => None,
+    };
+    let gf_opt = match ge_expr {
+        Some(IrExpr::Call { func, .. }) => Some(func),
+        _ => None,
+    };
+    let ga_opt = match ge_expr {
+        Some(IrExpr::Call { args, .. }) => Some(args),
+        _ => None,
+    };
+    let Some(pa) = pa_opt else { return None; };
+    let Some(gf) = gf_opt else { return None; };
+    let Some(ga) = ga_opt else { return None; };
+    if *gf != "exec" {
+        return None;
+    }
+    let producer_payload = pa;
+    let grep_args = ga;
     // Producer: `echo <one-arg>` or `printf '%s\n' <one-arg>`. The
     // discriminant is the value (a Var for the common `echo "$x"` shape).
-    let disc_expr: IrExpr = match producer_payload {
-        [IrExpr::Str(cmd, _), IrExpr::Array(els)] if cmd == "echo" => {
-            if els.len() != 1 {
-                return None;
-            }
-            els[0].clone()
+    let disc_expr_opt: Option<IrExpr> = match producer_payload {
+        [IrExpr::Str(cmd, _), IrExpr::Array(els)] if cmd == "echo" && els.len() == 1 => {
+            Some(els[0].clone())
         }
-        [IrExpr::Str(cmd, _), IrExpr::Array(els)] if cmd == "printf" => {
-            if els.len() != 2 {
-                return None;
-            };
+        [IrExpr::Str(cmd, _), IrExpr::Array(els)] if cmd == "printf" && els.len() == 2 => {
             let fmt = interp_literal(&els[0])?;
-            if !fmt_is_plain_percent_s(&fmt) {
-                return None;
+            if fmt_is_plain_percent_s(&fmt) {
+                Some(els[1].clone())
+            } else {
+                None
             }
-            els[1].clone()
         }
-        _ => return None,
+        _ => None,
+    };
+    let Some(disc_expr) = disc_expr_opt else {
+        return None;
     };
     // The discriminant must be a Var or a getVar(name) call (the
     // standard `echo "$x"` shape — the parser lowers `$x` to a
     // getVar call). The strong form needs a bare `$x` in the case
     // discriminant.
-    let disc_var = match &disc_expr {
-        IrExpr::Var(name, _) => name.clone(),
+    let disc_var_opt: Option<String> = match &disc_expr {
+        IrExpr::Var(name, _) => Some(name.clone()),
         IrExpr::Call { func, args } if *func == "getVar" => {
-            if let [IrExpr::Str(name, _)] = args.as_slice() {
-                name.clone()
+            if let [IrExpr::Str(name, _)] = args {
+                Some(name.clone())
             } else {
-                return None;
+                None
             }
         }
-        _ => return None,
+        _ => None,
+    };
+    let Some(disc_var) = disc_var_opt else {
+        return None;
     };
     // Consumer: `exec("grep", [..., pattern])`. The grep's positional
     // args arrive as an Array: either [pattern] (no flags) or
     // [flags, pattern]. Extract the pattern (always the LAST element)
     // and the flags (the first element, if there are 2).
-    let pattern_text = match grep_args {
+    let pattern_text_opt = match grep_args {
         [_, IrExpr::Array(ga)] if !ga.is_empty() => {
-            let last = ga.last()?;
-            interp_literal(last)?
+            let last = &ga[ga.len() - 1];
+            interp_literal(last)
         }
-        _ => return None,
+        _ => None,
+    };
+    let Some(pattern_text) = pattern_text_opt else {
+        return None;
     };
     let flags_text = match grep_args {
         [_, IrExpr::Array(ga)] if ga.len() == 2 => interp_literal(&ga[0])?,
         _ => String::new(),
     };
     let (case_insensitive, _clean_flags) = classify_grep_flags(&flags_text)?;
-    if pattern_text
-        .chars()
-        .any(|c| REGEX_METACHARS.contains(&c) || ANCHORS.contains(&c))
+    if pattern_text.contains('.')
+        || pattern_text.contains('+')
+        || pattern_text.contains('?')
+        || pattern_text.contains('(')
+        || pattern_text.contains(')')
+        || pattern_text.contains('|')
+        || pattern_text.contains('\\')
+        || pattern_text.contains('{')
+        || pattern_text.contains('}')
+        || pattern_text.contains('^')
+        || pattern_text.contains('$')
     {
         return None;
     }

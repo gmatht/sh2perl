@@ -143,13 +143,6 @@ fn while_true(body: Vec<IrStmt>) -> IrStmt {
         body,
     }
 }
-/// The conditional loop wrapper (the model's `CondLoop(body)`).
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures crate::spec_cond_while(cond, body@, r),
-))]
-fn cond_while(cond: IrExpr, body: Vec<IrStmt>) -> IrStmt {
-    IrStmt::While { cond, body }
-}
 /// The dead-region wrapper for a forward skip (the model's `Dead(skipped)`).
 #[cfg_attr(verus_only, verus_spec(r =>
     ensures crate::spec_dead_region_if(skipped@, r),
@@ -186,20 +179,6 @@ fn flag_tail_guard_if(flag: &str, tail: Vec<IrStmt>) -> IrStmt {
         elsifs: vec![],
         else_: tail,
     }
-}
-/// The nested-exit flag set: `flag = 1` (the model's `FlagSet`).
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures crate::spec_flag_set_stmt(flag@, r),
-))]
-fn flag_set_stmt(flag: &str) -> IrStmt {
-    assign_stmt(flag, st("1"))
-}
-/// The nested-exit flag clear at the label: `flag = 0` (`FlagClear`).
-#[cfg_attr(verus_only, verus_spec(r =>
-    ensures crate::spec_flag_clear_stmt(flag@, r),
-))]
-fn flag_clear_stmt(flag: &str) -> IrStmt {
-    assign_stmt(flag, st("0"))
 }
 /// Fresh flag variable name (unique across the whole program run).
 fn fresh_flag(label: &str, n: &mut usize) -> String {
@@ -327,7 +306,7 @@ fn restructure_pass(stmts: &mut Vec<IrStmt>, n: &mut usize) -> bool {
                             let mut body: Vec<IrStmt> =
                                 then[..then.len() - 1].to_vec();
                             restructure_stmts(&mut body, n);
-                            let while_stmt = cond_while(cond, body);
+                            let while_stmt = IrStmt::While { cond, body };
                             stmts[*lpos] = IrStmt::Block(vec![while_stmt]);
                             stmts.remove(i);
                             return true;
@@ -718,7 +697,7 @@ fn handle_nested(stmts: &mut Vec<IrStmt>, hit: Hit, n: &mut usize) -> bool {
     let flag = fresh_flag(&hit.label, n);
     // 1. replace the goto with `flag = 1; break`
     let final_list = descend_mut(stmts, &hit.path);
-    final_list[hit.goto_index] = flag_set_stmt(&flag);
+    final_list[hit.goto_index] = assign_stmt(&flag, st("1"));
     final_list.insert(hit.goto_index + 1, break_stmt());
     // 2. guard every outer LOOP body (skip the innermost — its break is
     //    already in place). The parent at each `step` may be a Block
@@ -785,7 +764,7 @@ fn handle_nested(stmts: &mut Vec<IrStmt>, hit: Hit, n: &mut usize) -> bool {
         .iter()
         .position(|s| matches!(s, IrStmt::Label(nm) if nm == &hit.label));
     if let Some(lp) = lpos_after {
-        stmts[lp] = flag_clear_stmt(&flag);
+        stmts[lp] = assign_stmt(&flag, st("0"));
     }
     true
 }

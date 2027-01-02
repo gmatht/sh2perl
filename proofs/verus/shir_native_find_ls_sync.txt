@@ -73,7 +73,12 @@ ea39af338046):
   grammar entry (M3) are each caught.
 
 [exec]
-# NONE, by design: the two source tests that exercise this fold
-# (find_with_head_short_circuits_the_walk, find_without_head_keeps_the_full_walk)
-# assert the EMITTED TEXT of the walk, not the matcher, the grammar or the
-# splice law, so no [exec] row is claimed and no pin is marked MAPPED.
+# The four pins are UNMIRRORED by design: the two source tests that
+# exercise this fold (find_with_head_short_circuits_the_walk,
+# find_without_head_keeps_the_full_walk) assert the EMITTED TEXT of
+# the walk, not the matcher, the grammar or the splice law. The exec
+# rows below record them as UNMIRRORED (not executed).
+exec pin_a_dotted_glob_selects_the_suffix: UNMIRRORED (not executed)
+exec pin_a_short_name_is_not_selected: UNMIRRORED (not executed)
+exec pin_two_name_flags_keep_the_last: UNMIRRORED (not executed)
+exec pin_head_two_of_four: UNMIRRORED (not executed)

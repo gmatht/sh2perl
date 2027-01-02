@@ -30,7 +30,7 @@
 /// statements inside a helper and are never candidates.
 pub fn zero_init_name(line: &str) -> Option<&str> {
     let (name, value) = line.split_once(" = ")?;
-    if name.is_empty() || !value_starts_zero(value) {
+    if name == "" || !value_starts_zero(value) {
         return None;
     }
     let mut chars = name.chars();
@@ -42,7 +42,7 @@ pub fn zero_init_name(line: &str) -> Option<&str> {
     }
     // exactly one of the four zero literals fills the line — `= {}` plus a
     // trailing comment is not a predeclaration (the census agrees).
-    matches!(value, "\"\"" | "0" | "[]" | "{}").then_some(name)
+    (value == "\"\"" || value == "0" || value == "[]" || value == "{}").then_some(name)
 }
 
 fn value_starts_zero(value: &str) -> bool {
@@ -74,7 +74,7 @@ pub fn line_mentions(line: &str, name: &str) -> bool {
 }
 
 fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    ((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')) || b == b'_'
 }
 
 /// The emitted text with every unread predeclaration removed.

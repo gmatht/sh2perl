@@ -67,7 +67,7 @@ file_00[0-9]
 1
 ?*$ENV{*
 ?*${*
-test.py
+/test.py
 x.py
 
 # ── repo-size hygiene (see ../GIT_SIZE_CLEANUP.md) ──────────────────

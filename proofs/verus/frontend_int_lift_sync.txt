@@ -1,5 +1,5 @@
 # verus-sync-coverage manifest: frontend_int_lift
-# source sha: frontend_int_lift=fa631677be50  proof sha: 8d8e2c4f8e12
+# source sha: frontend_int_lift=e92394d8bf57  proof sha: 8d8e2c4f8e12
 
 [pins]
 pin pin_float_refused -> test a_float_spelling_is_not_an_int: MAPPED
