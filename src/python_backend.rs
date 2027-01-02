@@ -2117,8 +2117,20 @@ impl Render {
                 }
                 let l = self.expr(lhs);
                 // `not` is unary in python; the IR only ever pairs it with a
-                // meaningful lhs (the rhs is ignored)
+                // meaningful lhs (the rhs is ignored). `not (x != "")` is
+                // the shell's `if [ -z "$x" ]` idiom: spell it `not x`.
                 if matches!(op, crate::ir::BinOpKind::Not) {
+                    if let IrExpr::BinOp {
+                        lhs: inner,
+                        op: crate::ir::BinOpKind::Ne,
+                        rhs,
+                    } = lhs.as_ref()
+                    {
+                        if matches!(rhs.as_ref(), IrExpr::Str(s, _) if s.is_empty()) {
+                            let v = self.expr(inner);
+                            return format!("(not {v})");
+                        }
+                    }
                     return format!("(not {l})");
                 }
                 let r = self.expr(rhs);
@@ -6562,6 +6574,9 @@ impl Render {
                 .and_then(|t| t.strip_suffix('}'))
                 .unwrap_or(v);
             if Self::is_plain_name(v) {
+                if self.written.contains(v) || self.var_types.contains_key(v) {
+                    return self.py_ident(v);
+                }
                 return format!(
                     "({n} if ({q} in dir() or {q} in globals()) else 0)",
                     n = self.py_ident(v),

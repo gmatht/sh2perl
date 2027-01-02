@@ -1873,3 +1873,96 @@ echo "copy=$x"
         "no getVar runtime stub, TODO, or bash reentry survives:\n{py}"
     );
 }
+
+/// Brace ranges on numeric loop vars become `range`, and `for x in "$@"` /
+/// `"${a[@]}"` iterates the sequence without a one-element list wrapper.
+#[test]
+fn range_loops_and_splices_are_idiomatic() {
+    let src = r#"for i in {1..5}; do echo "Number: $i"; done
+j=0
+for i in {1..3}; do j=$((j + 1)); done
+echo "$j"
+arr=(one two)
+for x in "${arr[@]}"; do echo "Item: $x"; done
+for a in "$@"; do echo "Arg: $a"; done
+"#;
+    let py = render_and_compare("range_splices", src);
+    assert!(
+        py.contains("for i in range(1, 6):") && py.contains("for i in range(1, 4):"),
+        "numeric brace ranges lower to range loops:\n{py}"
+    );
+    assert!(
+        py.contains("for x in arr:") && py.contains("for a in sys.argv[1:]:"),
+        "splices iterate their sequence directly:\n{py}"
+    );
+    assert!(
+        !py.contains("[\"1\", \"2\"") && !py.contains("[*arr]") && !py.contains("[*sys.argv"),
+        "no list-of-strings or wrapped splice survives:\n{py}"
+    );
+}
+
+/// `local` bindings stay python locals: no `global` line for them, and the
+/// no-output declaration calls emit no bare `None` statements.
+#[test]
+fn local_declarations_stay_local_and_emit_no_none() {
+    let src = r#"show() {
+    local n=$1
+    local x=2
+    echo "$n $x"
+}
+show 3
+"#;
+    let py = render_and_compare("locals_no_global", src);
+    assert!(!py.contains("global "), "locals must not be globals:\n{py}");
+    assert!(
+        !py.lines().any(|l| l.trim() == "None"),
+        "no bare None statement may remain:\n{py}"
+    );
+    assert!(py.contains("n = ") && py.contains("x = 2"), "locals assign natively:\n{py}");
+}
+
+/// A provably-zero `$?` folds to literal text, an empty `if` has no
+/// `else: pass`, and `not (x != "")` spells the shell's empty-test as
+/// `not x`.
+#[test]
+fn constant_status_and_empty_tests_are_idiomatic() {
+    let src = r#"echo hi
+echo "exit: $?"
+if [ -n "$missing" ]; then echo yes; fi
+empty() {
+    local s=""
+    if [ -z "$s" ]; then echo empty; fi
+}
+empty
+"#;
+    let py = render_and_compare("const_status_empty_test", src);
+    assert!(
+        py.contains("print(\"exit: 0\")") && !py.contains("f\"exit:"),
+        "the constant status folds into a plain string:\n{py}"
+    );
+    assert!(
+        !py.contains("else: pass"),
+        "an unobserved empty else is omitted:\n{py}"
+    );
+    assert!(
+        py.contains("(not s)") && !py.contains("not (s != \"\")"),
+        "the empty-string negation is simplified:\n{py}"
+    );
+}
+
+/// Associative arrays use native dict reads and keys for `${m[k]}` and
+/// `${!m[@]}` instead of the generic `__sh_elem` helper.
+#[test]
+fn associative_arrays_use_native_dict_access() {
+    let src = r#"declare -A m
+m[a]=1
+echo "${m[a]}"
+for k in "${!m[@]}"; do echo "$k=${m[$k]}"; done
+"#;
+    let py = render_and_compare("assoc_native", src);
+    assert!(
+        py.contains("m.get(\"a\", \"\")") && py.contains("for k in m.keys():"),
+        "associative reads and keys are native dict operations:\n{py}"
+    );
+    assert!(!py.contains("__sh_elem("), "no __sh_elem helper for a dict:\n{py}");
+}
