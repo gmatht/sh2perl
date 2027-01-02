@@ -240,8 +240,8 @@ fn extract_test_grep(producer: &[IrStmt], grepper: &[IrStmt]) -> Option<(IrExpr,
     if *gf != "exec" {
         return None;
     }
-    let producer_payload = pa;
-    let grep_args = ga;
+    let producer_payload = pa.as_slice();
+    let grep_args = ga.as_slice();
     // Producer: `echo <one-arg>` or `printf '%s\n' <one-arg>`. The
     // discriminant is the value (a Var for the common `echo "$x"` shape).
     let disc_expr_opt: Option<IrExpr> = match producer_payload {
@@ -268,7 +268,7 @@ fn extract_test_grep(producer: &[IrStmt], grepper: &[IrStmt]) -> Option<(IrExpr,
     let disc_var_opt: Option<String> = match &disc_expr {
         IrExpr::Var(name, _) => Some(name.clone()),
         IrExpr::Call { func, args } if *func == "getVar" => {
-            if let [IrExpr::Str(name, _)] = args {
+            if let [IrExpr::Str(name, _)] = args.as_slice() {
                 Some(name.clone())
             } else {
                 None

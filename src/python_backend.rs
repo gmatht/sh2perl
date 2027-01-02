@@ -1885,6 +1885,9 @@ impl Render {
                                         // `${!m[@]}` — keys/indices, not the
                                         // elements.
                                         let vb = self.py_ident(v);
+                                        if self.assoc.contains(v) {
+                                            return Some(format!("*{vb}.keys()"));
+                                        }
                                         return Some(format!(
                                             "*({vb}.keys() if isinstance({vb}, dict) else range(len({vb})))"
                                         ));
@@ -1900,6 +1903,9 @@ impl Render {
                                     if let Some(v) = name.strip_prefix('!') {
                                         // `${!m[@]}` — keys/indices.
                                         let vb = self.py_ident(v);
+                                        if self.assoc.contains(v) {
+                                            return Some(format!("*{vb}.keys()"));
+                                        }
                                         return Some(format!(
                                             "*({vb}.keys() if isinstance({vb}, dict) else range(len({vb})))"
                                         ));
@@ -3068,7 +3074,9 @@ impl Render {
                     return self.py_ident(name);
                 }
                 if self.is_num(name) {
-                    return format!("int({})", self.py_ident(name));
+                    // A typed-int binding is already a python int; `int(x)`
+                    // around it is a no-op a reader should not see.
+                    return self.py_ident(name);
                 }
                 self.need_atoi = true;
                 if self.written.contains(name) && !self.store_written.contains(name) {
@@ -3582,6 +3590,11 @@ impl Render {
                 }
             }
         }
+        if pieces.is_empty() {
+            // Every field folded to literal text: emit a plain string, not a
+            // pointless one-piece f-string (`f"exit: 0"`).
+            return Self::py_str(&lit);
+        }
         if !lit.is_empty() {
             pieces.push(FPart::Lit(lit));
         }
@@ -4036,6 +4049,16 @@ impl Render {
                                 }
                                 return "print()".into();
                             }
+                            let rendered: Vec<String> = rendered
+                                .iter()
+                                .map(|r| {
+                                    if r.starts_with('*') {
+                                        r.clone()
+                                    } else {
+                                        Self::strip_str(r).to_string()
+                                    }
+                                })
+                                .collect();
                             if no_nl {
                                 // print(..., end="") keeps print's own
                                 // space-joining (and *splices) — a manual
@@ -5510,6 +5533,11 @@ impl Render {
                                     );
                                 }
                                 let k = self.element_key(base, sub);
+                                if self.assoc.contains(base) {
+                                    // Associative array is a python dict: a
+                                    // missing key is bash's empty string.
+                                    return format!("{b}.get({k}, \"\")");
+                                }
                                 self.need_elem = true;
                                 return format!("__sh_elem({b}, {k})");
                             }
@@ -16356,6 +16384,34 @@ fn first_touch_writes(stmts: &[IrStmt]) -> std::collections::HashSet<String> {
     }
     for s in stmts {
         match s {
+            IrStmt::Expr(IrExpr::Call { func, args })
+                if func == "exec" || func == "builtin" =>
+            {
+                let cmd = match args.first() {
+                    Some(IrExpr::Str(c, _)) => Some(c.as_str()),
+                    _ => None,
+                };
+                if matches!(cmd, Some("declare" | "typeset" | "readonly" | "local")) {
+                    if let Some(IrExpr::Array(items)) = args.get(1) {
+                        for it in items {
+                            if let IrExpr::Str(s, _) = it {
+                                if s.starts_with('-') {
+                                    continue;
+                                }
+                                let name = s.split('=').next().unwrap_or("");
+                                let mut cs = name.chars();
+                                let plain = matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+                                    && cs.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                                if plain && seen.insert(name.to_string()) {
+                                    writes.insert(name.to_string());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                reads(std::slice::from_ref(s), &mut seen);
+            }
             IrStmt::For { var, iter, body } => {
                 // A `for` var is bound at entry ONLY if the iterable is
                 // provably non-empty: `for z in <empty>` leaves z unset in
