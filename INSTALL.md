@@ -100,11 +100,21 @@ perl --version
 # Check Perl::Critic
 perl -MPerl::Critic -e "print Perl::Critic->VERSION"
 
-# Build the project
+# Build the core library and in-repo renderer binaries
 cargo build
+
+# Build the user-facing CLI in the sibling ../otranspilerl crate
+(cd ../otranspilerl && cargo build --bin otranspilerl-cli)
 
 # Test with Perl::Critic
 cargo run --bin otranspilerl-cli -- fail 000 --perl-critic
+```
+
+To render a fixture to Rust from the `sh2perl` repo root:
+
+```bash
+(cd ../otranspilerl && cargo build -q --bin otranspilerl-cli) && \
+  ../otranspilerl/target/debug/otranspilerl-cli examples/054_fibonacci.sh t.rs --target rust
 ```
 
 ## Requirements

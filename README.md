@@ -62,42 +62,71 @@ This tool is ideal for:
 
 ## Installation
 
+This repository (`sh2perl`) is the core library and its own renderer binaries
+(`shir_render`, `sh_backend`, `c_backend`, ...). It does not define an
+`otranspilerl-cli` bin target. The user-facing CLI is a bin target named
+`otranspilerl-cli` in the sibling Cargo crate `../otranspilerl`, which links
+this crate.
+
+Build it once from a workspace checkout:
+
 ```bash
-git clone https://github.com/gmatht/otranspilerl-cli.git
-cd otranspilerl-cli
-cargo build --release
+(cd ../otranspilerl && cargo build --bin otranspilerl-cli)
+```
+
+## Rendering a shell fixture to Rust
+
+From the `sh2perl` repository root, this single command builds the sibling CLI
+and renders `examples/054_fibonacci.sh` to Rust in `t.rs`:
+
+```bash
+(cd ../otranspilerl && cargo build -q --bin otranspilerl-cli) && \
+  ../otranspilerl/target/debug/otranspilerl-cli examples/054_fibonacci.sh t.rs --target rust
+```
+
+`t.rs` is non-empty Rust; `cat t.rs` shows it. The shorter form after the
+one-time build is:
+
+```bash
+../otranspilerl/target/debug/otranspilerl-cli examples/054_fibonacci.sh t.rs --target rust
+```
+
+`shir_render` in this repository consumes A1 shIR JSON, not shell source. To
+use the in-repo renderer with the same bytes:
+
+```bash
+../otranspilerl/target/debug/otranspilerl-cli examples/054_fibonacci.sh --target shir --raw | \
+  cargo run --quiet --bin shir_render -- --target rust - > t.rs
 ```
 
 ## Usage
 
 ### Command Line Interface
 
-The `otranspilerl-cli` binary provides several commands for analyzing and converting shell scripts:
+The CLI lives in `../otranspilerl`, not in this crate. Run
+`../otranspilerl/target/debug/otranspilerl-cli --help` for its options. Basic
+form:
 
 ```bash
-# Tokenize a shell script
-otranspilerl-cli lex "echo hello world"
+otranspilerl <input> [<output>] [flags]
+  --source-lang L   force the source language
+  --target L        force the target language
+```
 
-# Parse a shell script to AST
-otranspilerl-cli parse "ls | grep test"
+Examples (from this repository root, after building the sibling CLI):
 
-# Parse a shell script from file
-otranspilerl-cli file examples/simple.sh
+```bash
+# Convert shell script file to Rust
+../otranspilerl/target/debug/otranspilerl-cli examples/054_fibonacci.sh t.rs --target rust
 
-# Convert shell script to Perl
-otranspilerl-cli parse --perl "ls | grep test"
+# Convert shell script file to Perl on stdout
+../otranspilerl/target/debug/otranspilerl-cli examples/054_fibonacci.sh --target pl
 
-# Convert shell script to Rust
-otranspilerl-cli parse --rust "ls | grep test"
+# Convert shell script file to A1 shIR JSON on stdout
+../otranspilerl/target/debug/otranspilerl-cli examples/054_fibonacci.sh --target shir --raw
 
-# Convert shell script to Python
-otranspilerl-cli parse --python "ls | grep test"
-
-# Convert shell script file to Perl
-otranspilerl-cli --target pl examples/simple.sh
-
-# Interactive mode
-otranspilerl-cli interactive
+# The in-repo renderer reads A1 JSON (file or stdin) and emits Rust
+cargo run --quiet --bin shir_render -- --target rust - < a1.json
 ```
 
 ### Library Usage
@@ -500,6 +529,10 @@ cargo run --bin otranspilerl-cli -- test-all
 
 # Test with Perl::Critic enabled
 cargo run --bin otranspilerl-cli -- test-all --perl-critic
+
+# Render an example to Rust using the sibling CLI
+(cd ../otranspilerl && cargo build -q --bin otranspilerl-cli) && \
+  ../otranspilerl/target/debug/otranspilerl-cli examples/054_fibonacci.sh t.rs --target rust
 ```
 
 ### 10. **Example Structure Template**
