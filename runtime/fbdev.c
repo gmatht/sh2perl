@@ -3229,7 +3229,7 @@ typedef struct {
  * times closer than that, which is margin enough that no cube the game
  * can draw is ever clipped, while bounding a clipped vertex to ~5600 px
  * off screen. */
-#define W_NEAR 0.0001 /* JS oracle: w clamp 0.0001, no near-plane Sutherland clip */
+#define W_NEAR 0.001 /* aligned to bash RB_WNEAR=1 (0.001 world, milli-units) */
 
 /* object-space vertex -> view space. The world transform (aPosition *
  * uScale + uObjPos) and the yaw rotation are the shader's, verbatim;
@@ -3308,7 +3308,7 @@ static int fb_block_culled_by_frustum(double ox, double oy, double oz,
         {-1.0, -1.0,  1.0}, {1.0, -1.0,  1.0},
         {-1.0,  1.0,  1.0}, {1.0,  1.0,  1.0},
     };
-    const double W_NEAR_CULL = 0.0001;
+    const double W_NEAR_CULL = 0.001; /* match RB_WNEAR=1 */
     double hx = (sx / 1000.0) * 0.5;
     double hy = (sy / 1000.0) * 0.5;
     double hz = (sz / 1000.0) * 0.5;
