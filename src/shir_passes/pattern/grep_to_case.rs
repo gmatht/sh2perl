@@ -240,11 +240,11 @@ fn extract_test_grep(producer: &[IrStmt], grepper: &[IrStmt]) -> Option<(IrExpr,
     if *gf != "exec" {
         return None;
     }
-    let producer_payload = pa.as_slice();
-    let grep_args = ga.as_slice();
+    let producer_payload = pa;
+    let grep_args = ga;
     // Producer: `echo <one-arg>` or `printf '%s\n' <one-arg>`. The
     // discriminant is the value (a Var for the common `echo "$x"` shape).
-    let disc_expr_opt: Option<IrExpr> = match producer_payload {
+    let disc_expr_opt: Option<IrExpr> = match producer_payload.as_slice() {
         [IrExpr::Str(cmd, _), IrExpr::Array(els)] if cmd == "echo" && els.len() == 1 => {
             Some(els[0].clone())
         }
@@ -283,7 +283,7 @@ fn extract_test_grep(producer: &[IrStmt], grepper: &[IrStmt]) -> Option<(IrExpr,
     // args arrive as an Array: either [pattern] (no flags) or
     // [flags, pattern]. Extract the pattern (always the LAST element)
     // and the flags (the first element, if there are 2).
-    let pattern_text_opt = match grep_args {
+    let pattern_text_opt = match grep_args.as_slice() {
         [_, IrExpr::Array(ga)] if !ga.is_empty() => {
             let last = &ga[ga.len() - 1];
             interp_literal(last)
@@ -293,7 +293,7 @@ fn extract_test_grep(producer: &[IrStmt], grepper: &[IrStmt]) -> Option<(IrExpr,
     let Some(pattern_text) = pattern_text_opt else {
         return None;
     };
-    let flags_text = match grep_args {
+    let flags_text = match grep_args.as_slice() {
         [_, IrExpr::Array(ga)] if ga.len() == 2 => interp_literal(&ga[0])?,
         _ => String::new(),
     };

@@ -2115,6 +2115,9 @@ impl Render {
                         return guarded;
                     }
                 }
+                let str_cmp = matches!(op, crate::ir::BinOpKind::Eq | crate::ir::BinOpKind::Ne)
+                    && (matches!(lhs.as_ref(), crate::ir::IrExpr::Str(_, _))
+                        || matches!(rhs.as_ref(), crate::ir::IrExpr::Str(_, _)));
                 let l = self.expr(lhs);
                 // `not` is unary in python; the IR only ever pairs it with a
                 // meaningful lhs (the rhs is ignored). `not (x != "")` is
@@ -2282,7 +2285,11 @@ impl Render {
                     }
                     return chained;
                 }
-                format!("({l} {py_op} {r})")
+                if str_cmp {
+                    format!("(str({l}) {py_op} str({r}))")
+                } else {
+                    format!("({l} {py_op} {r})")
+                }
             }
             IrExpr::Arith(a, _) => self.arith(a),
             IrExpr::Call { func, args } => self.call(func, args),
@@ -9009,8 +9016,8 @@ impl Render {
                 match op.as_str() {
                     // string comparison: bash compares the WORD values as text
                     // (a numeric-lifted var still compares as its string form).
-                    "=" | "==" => Some(format!("({ap} == {bp})")),
-                    "!=" => Some(format!("({ap} != {bp})")),
+                    "=" | "==" => Some(format!("(str({ap}) == str({bp}))")),
+                    "!=" => Some(format!("(str({ap}) != str({bp}))")),
                     "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge" => {
                         let pyop = match op.as_str() {
                             "-eq" => "==",
@@ -9248,7 +9255,10 @@ impl Render {
                     Some(format!("(str({va}) {py_op} str({vb}))"))
                 }
             }
-            [flag, v] if flag == "-n" => Some(format!("({})", self.test_value(v))),
+            [flag, v] if flag == "-n" => {
+                let r = self.test_value(v);
+                Some(format!("({})", r))
+            }
             [flag, v] if flag == "-z" => Some(format!("(not {})", self.test_value(v))),
             [flag, v]
                 if matches!(
@@ -12809,8 +12819,10 @@ impl Render {
                     it = it[2..it.len() - 1].to_string();
                 }
                 // A numeric brace list (`{1..5}`) on an Int-typed loop variable
-                // is a range loop, not a list of strings.
-                if self.is_num(var) {
+                // is a range loop, not a list of strings. Only when the body
+                // never uses the variable as text (string compare, subscript
+                // text, etc.) — bash loop variables are strings.
+                if self.is_num(var) && !loop_body_uses_var_as_text(body, var) {
                     if let IrExpr::Array(items) = iter {
                         if let Some((start, stop)) = py_consecutive_ints(items) {
                             it = format!("range({start}, {stop})");
@@ -16865,6 +16877,16 @@ fn collect_vars_arith(a: &ArithAst, out: &mut BTreeSet<String>) {
         ArithAst::Assign { rhs, .. } => collect_vars_arith(rhs, out),
         _ => {}
     }
+}
+
+/// Does the loop body use `var` as text (direct Var/tests or `$var`/`${var}`
+/// inside a string/param expansion)? Converting the iterable to ints would
+/// break those uses. The conservative check reads the IR's debug spelling.
+fn loop_body_uses_var_as_text(body: &[IrStmt], var: &str) -> bool {
+    let dbg = format!("{body:?}");
+    dbg.contains(&format!("Var({var:?}"))
+        || dbg.contains(&format!("${var}"))
+        || dbg.contains(&format!("${{{var}"))
 }
 
 /// Consecutive integer elements of a list: `["1", "2", "3"]` -> `(1, 4)`

@@ -17710,17 +17710,27 @@ fn cond_bound_resolved(
 /// only (`-lt/-le/-gt/-ge/-eq`); `<`/`>` are string compares and are NOT
 /// trusted as numeric bounds.
 fn test_text_bound(text: &str) -> Option<(String, Cmp, i128)> {
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    if parts.len() != 3 {
+    let t = text.trim();
+    let (p0, rest) = t.split_once(' ')?;
+    let rest = rest.trim_start();
+    let (p1, p2) = rest.split_once(' ')?;
+    let p2 = p2.trim();
+    if p2.contains(' ') {
         return None;
     }
-    let var = |s: &str| {
-        s.strip_prefix('$')
-            .filter(|n| !n.is_empty())
-            .map(str::to_string)
+    let var0 = if let Some(n) = p0.strip_prefix('$') {
+        if !n.is_empty() { Some(n.to_string()) } else { None }
+    } else {
+        None
     };
-    let num = |s: &str| s.parse::<i128>().ok();
-    let cmp = |s: &str| match s {
+    let var2 = if let Some(n) = p2.strip_prefix('$') {
+        if !n.is_empty() { Some(n.to_string()) } else { None }
+    } else {
+        None
+    };
+    let num0: Option<i128> = p0.parse::<i128>().ok();
+    let num2: Option<i128> = p2.parse::<i128>().ok();
+    let cmp1 = match p1 {
         "-lt" => Some(Cmp::Lt),
         "-le" => Some(Cmp::Le),
         "-gt" => Some(Cmp::Gt),
@@ -17728,9 +17738,9 @@ fn test_text_bound(text: &str) -> Option<(String, Cmp, i128)> {
         "-eq" => Some(Cmp::Eq),
         _ => None,
     };
-    if let (Some(v), Some(c), Some(n)) = (var(parts[0]), cmp(parts[1]), num(parts[2])) {
+    if let (Some(v), Some(c), Some(n)) = (var0, cmp1, num2) {
         Some((v, c, n))
-    } else if let (Some(n), Some(c), Some(v)) = (num(parts[0]), cmp(parts[1]), var(parts[2])) {
+    } else if let (Some(n), Some(c), Some(v)) = (num0, cmp1, var2) {
         // `[ 100 -gt $i ]` ⇔ `$i -lt 100`
         Some((v, cmp_flip(c), n))
     } else {
@@ -17740,19 +17750,47 @@ fn test_text_bound(text: &str) -> Option<(String, Cmp, i128)> {
 
 /// `let "i < 100"` — numeric arithmetic comparisons only.
 fn arith_text_bound(text: &str) -> Option<(String, Cmp, i128)> {
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    if parts.len() != 3 {
+    let t = text.trim();
+    let (p0, rest) = t.split_once(' ')?;
+    let rest = rest.trim_start();
+    let (p1, p2) = rest.split_once(' ')?;
+    let p2 = p2.trim();
+    if p2.contains(' ') {
         return None;
     }
-    let var = |s: &str| {
-        if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            Some(s.to_string())
-        } else {
-            None
+    let var0 = if !p0.is_empty() {
+        let mut ok = true;
+        for c in p0.chars() {
+            if !((c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '_')
+            {
+                ok = false;
+            }
         }
+        if ok { Some(p0.to_string()) } else { None }
+    } else {
+        None
     };
-    let num = |s: &str| s.parse::<i128>().ok();
-    let cmp = |s: &str| match s {
+    let var2 = if !p2.is_empty() {
+        let mut ok = true;
+        for c in p2.chars() {
+            if !((c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '_')
+            {
+                ok = false;
+            }
+        }
+        if ok { Some(p2.to_string()) } else { None }
+    } else {
+        None
+    };
+    let num0: Option<i128> = p0.parse::<i128>().ok();
+    let num2: Option<i128> = p2.parse::<i128>().ok();
+    let cmp1 = match p1 {
         "<" => Some(Cmp::Lt),
         "<=" => Some(Cmp::Le),
         ">" => Some(Cmp::Gt),
@@ -17760,9 +17798,9 @@ fn arith_text_bound(text: &str) -> Option<(String, Cmp, i128)> {
         "==" | "=" => Some(Cmp::Eq),
         _ => None,
     };
-    if let (Some(v), Some(c), Some(n)) = (var(parts[0]), cmp(parts[1]), num(parts[2])) {
+    if let (Some(v), Some(c), Some(n)) = (var0, cmp1, num2) {
         Some((v, c, n))
-    } else if let (Some(n), Some(c), Some(v)) = (num(parts[0]), cmp(parts[1]), var(parts[2])) {
+    } else if let (Some(n), Some(c), Some(v)) = (num0, cmp1, var2) {
         Some((v, cmp_flip(c), n))
     } else {
         None
